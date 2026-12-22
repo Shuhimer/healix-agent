@@ -29,6 +29,10 @@ pub struct Config {
     pub remediation: RemediationConfig,
     pub reports: ReportConfig,
     pub mcp: BTreeMap<String, McpServerConfig>,
+    pub limits: Limits,
+    /// Session profiles, extending or replacing the built-in ones.
+    pub profiles: BTreeMap<String, SessionPreset>,
+    pub remotes: BTreeMap<String, RemoteConfig>,
 }
 defaults!(Config {
     version: CONFIG_VERSION,
@@ -44,7 +48,163 @@ defaults!(Config {
     remediation: Default::default(),
     reports: Default::default(),
     mcp: Default::default(),
+    limits: Default::default(),
+    profiles: Default::default(),
+    remotes: Default::default(),
 });
+
+/// Daemon-wide resource limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_sessions: usize,
+    pub max_running_tasks: usize,
+    /// Slots only `critical` and `high` tasks may use.
+    pub reserved_tasks: usize,
+    pub max_queued_tasks: usize,
+    /// Simultaneous requests across all model providers.
+    pub max_llm_requests: usize,
+    pub max_monitors: usize,
+    pub max_clients: usize,
+    /// Events sent to a client in one batch.
+    pub event_batch: usize,
+    /// How deep sessions and subagents may delegate work.
+    pub max_delegation_depth: u32,
+}
+defaults!(Limits {
+    max_sessions: 64,
+    max_running_tasks: 6,
+    reserved_tasks: 2,
+    max_queued_tasks: 500,
+    max_llm_requests: 8,
+    max_monitors: 200,
+    max_clients: 64,
+    event_batch: 200,
+    max_delegation_depth: 3,
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Critical,
+    High,
+    #[default]
+    Normal,
+    Low,
+    Background,
+}
+
+impl Priority {
+    pub fn from_level(n: u8) -> Self {
+        [Self::Critical, Self::High, Self::Normal, Self::Low, Self::Background][usize::from(n.min(4))]
+    }
+}
+
+/// Defaults for a kind of session. Stored with each session when it is
+/// created, so later edits do not change existing sessions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionPreset {
+    pub instructions: String,
+    /// Tool name patterns; empty means every tool.
+    pub tools: Vec<String>,
+    pub deny_tools: Vec<String>,
+    /// `provider/model`.
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_output_tokens: Option<u32>,
+    /// Requested permission profile; never exceeds what `[policy]` permits.
+    pub permission: Option<Profile>,
+    /// Skills loaded from the start.
+    pub skills: Vec<String>,
+    pub memory: MemoryScope,
+    pub priority: Priority,
+    pub max_steps: Option<u32>,
+    pub max_turn_secs: Option<u64>,
+    /// Total tokens the session may ever use.
+    pub token_budget: Option<u64>,
+    /// Notify through the configured channels when a background task ends.
+    pub notify: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    /// Shared operational memory.
+    #[default]
+    Shared,
+    /// Shared memory can be read; new memories stay in the workspace.
+    Workspace,
+    /// Neither reads nor writes anything outside the session.
+    Session,
+}
+
+impl Config {
+    /// Built-in and configured session profiles.
+    pub fn session_presets(&self) -> BTreeMap<String, SessionPreset> {
+        let p = |instructions: &str| SessionPreset { instructions: instructions.into(), ..Default::default() };
+        let read_only = Some(Profile::ReadOnly);
+        let mut all: BTreeMap<String, SessionPreset> = [
+            ("coding", p("This session is for software development. Follow the project's conventions, keep changes focused, and run the relevant build and tests before reporting success.")),
+            ("operations", SessionPreset { priority: Priority::High, notify: true, ..p("This session operates systems. Observe first, change as little as possible, verify recovery, and keep incidents and their timeline up to date.") }),
+            ("monitoring", SessionPreset { priority: Priority::High, permission: read_only, ..p("This session watches systems. Prefer persistent monitors to repeated manual checks, and create incidents for real problems.") }),
+            ("investigation", SessionPreset { priority: Priority::High, ..p("This session investigates a problem. Collect evidence, state hypotheses with their confidence, and separate verified causes from guesses.") }),
+            ("analysis", SessionPreset { permission: read_only, ..p("This session analyses code or data without changing anything.") }),
+            ("reporting", SessionPreset { priority: Priority::Low, ..p("This session writes reports. Take every number from stored data; never estimate one.") }),
+            ("automation", SessionPreset { priority: Priority::Low, notify: true, ..p("This session runs unattended. If a decision needs a person, record the question and stop.") }),
+            ("custom", SessionPreset::default()),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .into();
+        all.extend(self.profiles.clone());
+        all
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTransport {
+    #[default]
+    Ssh,
+    Kubernetes,
+    /// Any program that carries the bridge protocol on its standard streams.
+    Command,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteConfig {
+    pub transport: RemoteTransport,
+    pub default_session: String,
+    /// Remote program, if it is not found as the default name on the remote `PATH`.
+    pub executable: String,
+    /// Value of the home variable for the remote bridge.
+    pub remote_home: String,
+    /// Start the remote daemon if it is not running.
+    pub start_daemon: bool,
+    /// Expected daemon identity, recorded on first use.
+    pub server_id: String,
+    pub connect_timeout_secs: Option<u64>,
+    // SSH
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub identity_file: String,
+    pub jump_host: String,
+    /// `posix` (default) or `windows`: how the remote login shell parses commands.
+    pub platform: String,
+    pub forward_agent: bool,
+    // Kubernetes
+    pub context: String,
+    pub kubeconfig: String,
+    pub namespace: String,
+    pub pod: String,
+    /// Label selector that must match exactly one running pod.
+    pub selector: String,
+    pub container: String,
+    // Command
+    pub command: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -124,6 +284,9 @@ pub struct ProviderConfig {
     pub max_retries: u32,
     /// Script file for `kind = "mock"`.
     pub script: Option<PathBuf>,
+    /// Simultaneous requests to this provider; a local inference server often
+    /// needs a low value.
+    pub max_concurrency: usize,
 }
 defaults!(ProviderConfig {
     kind: ProviderKind::Openai,
@@ -142,6 +305,7 @@ defaults!(ProviderConfig {
     idle_timeout_secs: 120,
     max_retries: 4,
     script: None,
+    max_concurrency: 4,
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +343,12 @@ defaults!(AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionConfig {
+    /// `auto`, `standalone` or `daemon`; see the user guide.
+    pub default_mode: String,
+    pub auto_start_daemon: bool,
+    /// Continue the latest session of the current directory instead of
+    /// starting a new one.
+    pub auto_resume_session: bool,
     /// `auto`, or a shell name reported by `doctor`.
     pub shell: String,
     /// `auto`, or an encoding label such as `euc-kr`.
@@ -193,6 +363,9 @@ pub struct ExecutionConfig {
     pub scrub_env: Vec<String>,
 }
 defaults!(ExecutionConfig {
+    default_mode: "auto".into(),
+    auto_start_daemon: false,
+    auto_resume_session: false,
     shell: "auto".into(),
     encoding: "auto".into(),
     timeout_secs: 120,
@@ -274,6 +447,10 @@ pub struct CommandRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
+    /// Local accounts besides the daemon's own that may control it (Unix).
+    pub operators: Vec<String>,
+    /// Local accounts that may only watch (Unix).
+    pub observers: Vec<String>,
     pub event_queue: usize,
     pub max_investigations: usize,
     pub investigation_cooldown_secs: u64,
@@ -287,6 +464,8 @@ pub struct DaemonConfig {
     pub safe_mode_after: u32,
 }
 defaults!(DaemonConfig {
+    operators: vec![],
+    observers: vec![],
     event_queue: 1024,
     max_investigations: 2,
     investigation_cooldown_secs: 300,
@@ -629,6 +808,24 @@ impl Config {
                 bad(format!("notifications.escalation_channels: unknown channel {c:?}"));
             }
         }
+        if !["auto", "standalone", "daemon"].contains(&self.execution.default_mode.as_str()) {
+            bad("execution.default_mode must be auto, standalone or daemon".into());
+        }
+        if self.limits.reserved_tasks >= self.limits.max_running_tasks {
+            bad("limits.reserved_tasks must be smaller than limits.max_running_tasks".into());
+        }
+        for (name, p) in &self.profiles {
+            if let Some(m) = &p.model
+                && !self.providers.contains_key(m.split_once('/').map_or(self.model.provider.as_str(), |(p, _)| p))
+            {
+                bad(format!("profiles.{name}.model: unknown provider in {m:?}"));
+            }
+        }
+        for (name, r) in &self.remotes {
+            for m in r.problems() {
+                bad(format!("remotes.{name}: {m}"));
+            }
+        }
         for (name, m) in &self.mcp {
             if m.command.is_empty() == m.url.is_empty() {
                 bad(format!("mcp.{name}: set exactly one of command or url"));
@@ -657,6 +854,39 @@ impl Config {
             }
         }
         refs.into_iter().filter_map(secret::env_var).map(String::from).collect()
+    }
+}
+
+impl RemoteConfig {
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        // These become program arguments; a leading dash would make an option of them.
+        for (k, v) in [
+            ("host", &self.host),
+            ("user", &self.user),
+            ("jump_host", &self.jump_host),
+            ("context", &self.context),
+            ("namespace", &self.namespace),
+            ("pod", &self.pod),
+            ("container", &self.container),
+            ("selector", &self.selector),
+        ] {
+            if v.starts_with('-') || v.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                out.push(format!("{k} contains characters that are not allowed"));
+            }
+        }
+        match self.transport {
+            RemoteTransport::Ssh if self.host.is_empty() => out.push("host is required".into()),
+            RemoteTransport::Kubernetes if self.pod.is_empty() == self.selector.is_empty() => {
+                out.push("set exactly one of pod or selector".into());
+            }
+            RemoteTransport::Command if self.command.is_empty() => out.push("command is required".into()),
+            _ => {}
+        }
+        if !matches!(self.platform.as_str(), "" | "posix" | "windows") {
+            out.push("platform must be posix or windows".into());
+        }
+        out
     }
 }
 

@@ -1,4 +1,5 @@
 //! Model selection, bounded retries, circuit breaking and fallback.
+use crate::gate::Gate;
 use crate::types::*;
 use healix_core::config::Config;
 use std::collections::HashMap;
@@ -35,11 +36,20 @@ pub struct ModelRouter {
     breakers: Mutex<HashMap<String, Breaker>>,
     /// Replaces the configured default for this process.
     selected: Mutex<Option<ModelRef>>,
+    total: Gate,
+    gates: HashMap<String, Gate>,
 }
 
 impl ModelRouter {
     pub fn new(config: Config) -> Self {
-        Self { config, clients: Default::default(), breakers: Default::default(), selected: Default::default() }
+        Self {
+            total: Gate::new(config.limits.max_llm_requests),
+            gates: config.providers.iter().map(|(k, p)| (k.clone(), Gate::new(p.max_concurrency))).collect(),
+            config,
+            clients: Default::default(),
+            breakers: Default::default(),
+            selected: Default::default(),
+        }
     }
 
     pub fn configured(&self) -> bool {
@@ -71,6 +81,14 @@ impl ModelRouter {
 
     /// The model for a kind of task, or the default model.
     pub fn resolve(&self, task: &str) -> Result<ModelRef, ProviderError> {
+        self.resolve_for(None, task)
+    }
+
+    /// Like [`resolve`](Self::resolve), with a session's own model first.
+    pub fn resolve_for(&self, session_model: Option<&str>, task: &str) -> Result<ModelRef, ProviderError> {
+        if let Some(m) = session_model {
+            return self.parse(m);
+        }
         if let Some(m) = self.config.model.tasks.get(task) {
             return self.parse(m);
         }
@@ -95,8 +113,8 @@ impl ModelRouter {
         Ok(c)
     }
 
-    pub fn capabilities(&self, task: &str) -> Result<Capabilities, ProviderError> {
-        Ok(self.client(&self.resolve(task)?.provider)?.capabilities())
+    pub fn capabilities(&self, session_model: Option<&str>, task: &str) -> Result<Capabilities, ProviderError> {
+        Ok(self.client(&self.resolve_for(session_model, task)?.provider)?.capabilities())
     }
 
     /// Send a request for `task`, retrying and falling back as configured.
@@ -107,7 +125,7 @@ impl ModelRouter {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let mut chain = vec![self.resolve(task)?];
+        let mut chain = vec![self.resolve_for(req.model_override.as_deref(), task)?];
         for f in &self.config.model.fallback {
             let m = self.parse(f)?;
             if !chain.contains(&m) {
@@ -143,7 +161,16 @@ impl ModelRouter {
         let max = self.config.providers.get(&m.provider).map_or(0, |p| p.max_retries);
         let mut n = 0;
         loop {
-            let err = match client.chat(req, sink, cancel).await {
+            // The provider's queue first, so that waiting for a busy server
+            // does not take a slot from requests to other servers.
+            let own = match self.gates.get(&m.provider) {
+                Some(g) => Some(g.enter(req.priority, &req.owner, cancel).await?),
+                None => None,
+            };
+            let slot = self.total.enter(req.priority, &req.owner, cancel).await?;
+            let result = client.chat(req, sink, cancel).await;
+            drop((own, slot));
+            let err = match result {
                 Ok(r) => {
                     self.breakers.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.provider);
                     return Ok(r);

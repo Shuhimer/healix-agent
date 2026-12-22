@@ -81,6 +81,11 @@ pub fn tools() -> Vec<Tool> {
         Tool::new("agents", "agent_message", "Send a subagent further instructions.", json!({"id": string, "message": {"type": "string", "minLength": 1}}))
             .output("JSON status")
             .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.subagents.message(&c.rt, c.ui.clone(), s(&a, "id"), s(&a, "message"))?)) }),
+        Tool::new("agents", "agent_cancel", "Cancel a subagent.", id.clone())
+            .run(|a, c| async move {
+                c.rt.subagents.cancel(s(&a, "id"))?;
+                Ok(ToolOutput::text("Cancelled."))
+            }),
         Tool::new(
             "discovery", "tool_search", "Find and load tools that are not loaded yet, by name or purpose.",
             json!({"query": {"type": "string", "minLength": 1}}),
@@ -167,7 +172,7 @@ pub fn tools() -> Vec<Tool> {
         .output("JSON array")
         // Memories may quote external data, so they carry no authority.
         .run(|a, c| async move {
-            let v = memory::search(&c.rt.db, s(&a, "query"), a["limit"].as_u64().unwrap_or(8) as usize)?;
+            let v = memory::search(&c.rt.db, s(&a, "query"), a["limit"].as_u64().unwrap_or(8) as usize, &memory::scopes(&c.session).1)?;
             Ok(ToolOutput::external(serde_json::to_string_pretty(&v)?))
         }),
         Tool::new(
@@ -177,7 +182,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .assess(|a, _| Assessment::new(Risk::R1, format!("remember {}", s(a, "title"))).mutating(true))
         .run(|a, c| async move {
-            let id = memory::save(&c.rt.db, opt(&a, "kind").unwrap_or("fact"), s(&a, "title"), s(&a, "content"), s(&a, "tags"), &c.session.id)?;
+            let id = memory::save(&c.rt.db, opt(&a, "kind").unwrap_or("fact"), s(&a, "title"), s(&a, "content"), s(&a, "tags"), &c.session.id,&memory::scopes(&c.session).0)?;
             Ok(ToolOutput::json(&json!({"id": id})))
         }),
         Tool::new("memory", "memory_update", "Correct a memory.", json!({"id": string, "content": {"type": "string", "minLength": 1}}))

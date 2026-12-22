@@ -1,11 +1,13 @@
 //! Provider-independent language model interface.
 mod anthropic;
+mod gate;
 mod mock;
 mod openai;
 mod router;
 mod sse;
 pub mod types;
 
+pub use gate::Gate;
 pub use router::{ModelRef, ModelRouter};
 pub use types::*;
 

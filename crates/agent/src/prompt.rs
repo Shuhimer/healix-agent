@@ -66,7 +66,7 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
     let loaded = s.live().activated.clone();
     let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
     for t in rt.registry.all() {
-        if !t.core && !loaded.contains(&t.name) && rt.policy.tool_available(&t.name) {
+        if !t.core && !loaded.contains(&t.name) && rt.tool_allowed(s, &t.name) {
             groups.entry(t.category).or_default().push(t.name.clone());
         }
     }
@@ -90,6 +90,14 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
         for a in actions {
             let _ = writeln!(p, "- {}: {} (resource {})", a.name, a.description, a.resource);
         }
+    }
+    for name in &s.settings.skills {
+        for k in rt.skills.load(&s.workspace, name).unwrap_or_default() {
+            let _ = write!(p, "\n# Skill {}\n{}\n", k.name, k.body);
+        }
+    }
+    if !s.settings.instructions.is_empty() {
+        let _ = write!(p, "\n# Session instructions\n{}\n", s.settings.instructions);
     }
     if let Some(text) = project_instructions(s) {
         let _ = write!(

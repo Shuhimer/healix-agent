@@ -77,7 +77,16 @@ impl Subagents {
         if running >= rt.config.agent.max_subagents {
             bail!("{running} subagents are already running; wait for one to finish");
         }
-        let info = rt.sessions.create("subagent", &parent.workspace, parent.profile, Some(&parent.id))?;
+        let info = rt.sessions.create_with(crate::session::NewSession {
+            kind: "subagent".into(),
+            workspace: parent.workspace.clone(),
+            profile: parent.profile,
+            parent: Some(parent.id.clone()),
+            preset: "coding".into(),
+            // Same tool restrictions and model as the parent.
+            settings: parent.settings.clone(),
+            ..Default::default()
+        })?;
         let session = rt.open_with(&info, parent.incident.clone(), parent.depth + 1)?;
         let id = format!("agent_{}", &info.id[info.id.len() - 6..]);
         let cancel = parent_cancel.child_token();
@@ -140,6 +149,14 @@ impl Subagents {
 
     pub fn list(&self) -> Vec<AgentStatus> {
         self.map().values().map(|c| c.status.clone()).collect()
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<()> {
+        match self.map().get(id) {
+            Some(c) => c.cancel.cancel(),
+            None => bail!("no subagent {id:?}"),
+        }
+        Ok(())
     }
 
     /// Wait until the child finishes or `limit` passes.

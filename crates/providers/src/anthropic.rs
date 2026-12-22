@@ -90,7 +90,7 @@ impl Anthropic {
         if !req.system.is_empty() {
             b["system"] = json!([{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}]);
         }
-        if let Some(t) = self.cfg.temperature {
+        if let Some(t) = req.temperature.or(self.cfg.temperature) {
             b["temperature"] = json!(t);
         }
         if self.cfg.supports_tools && !req.tools.is_empty() {

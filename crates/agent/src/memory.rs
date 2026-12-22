@@ -32,15 +32,15 @@ pub fn similarity(query: &str, text: &str) -> f64 {
     if q.is_empty() { 0.0 } else { q.intersection(&t).count() as f64 / q.len() as f64 }
 }
 
-pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source: &str) -> Result<String> {
+pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source: &str, scope: &str) -> Result<String> {
     if content.len() > MAX_CONTENT {
         bail!("a memory is limited to {MAX_CONTENT} bytes; store the essence");
     }
     let id = new_id("mem");
     let t = now();
     db.exec(
-        "INSERT INTO memories VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
-        params![id, kind, redact(title), redact(content), tags, source, t],
+        "INSERT INTO memories VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+        params![id, kind, redact(title), redact(content), tags, source, t, scope],
     )?;
     Ok(id)
 }
@@ -59,9 +59,12 @@ pub fn delete(db: &Db, id: &str) -> Result<bool> {
     Ok(db.exec("DELETE FROM memories WHERE id=?1", [id])? > 0)
 }
 
-/// Best matches first; everything recent when the query is empty.
-pub fn search(db: &Db, query: &str, limit: usize) -> Result<Vec<Value>> {
+/// Best matches first; everything recent when the query is empty. Only
+/// memories of the given scopes are considered; no scope means all of them.
+pub fn search(db: &Db, query: &str, limit: usize, scopes: &[String]) -> Result<Vec<Value>> {
     let rows = db.rows("SELECT * FROM memories ORDER BY updated_at DESC LIMIT 5000", [])?;
+    let rows: Vec<Value> =
+        rows.into_iter().filter(|r| scopes.is_empty() || scopes.iter().any(|s| r["scope"] == s.as_str())).collect();
     if query.trim().is_empty() {
         return Ok(rows.into_iter().take(limit).collect());
     }
@@ -79,6 +82,18 @@ pub fn search(db: &Db, query: &str, limit: usize) -> Result<Vec<Value>> {
     Ok(scored.into_iter().take(limit).map(|(_, r)| r).collect())
 }
 
+/// Scope new memories get, and the scopes a session may read.
+pub fn scopes(s: &crate::session::Session) -> (String, Vec<String>) {
+    use healix_core::config::MemoryScope::*;
+    let ws = format!("workspace:{}", s.workspace.display());
+    let own = format!("session:{}", s.id);
+    match s.settings.memory {
+        Shared => ("shared".into(), vec!["shared".into(), ws]),
+        Workspace => (ws.clone(), vec!["shared".into(), ws]),
+        Session => (own.clone(), vec![own]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,13 +101,15 @@ mod tests {
     #[test]
     fn finds_korean_and_english() {
         let db = Db::memory().unwrap();
-        save(&db, "fact", "결제서버 재시작 절차", "nginx를 먼저 내린다", "payment", "t").unwrap();
-        let id = save(&db, "fact", "disk cleanup", "logs rotate at 3am, password=hunter2222", "", "t").unwrap();
-        assert_eq!(search(&db, "결제 서버", 5).unwrap().len(), 1);
-        let hit = search(&db, "disk full cleanup", 5).unwrap();
+        save(&db, "fact", "결제서버 재시작 절차", "nginx를 먼저 내린다", "payment", "t", "shared").unwrap();
+        let id =
+            save(&db, "fact", "disk cleanup", "logs rotate at 3am, password=hunter2222", "", "t", "shared").unwrap();
+        assert_eq!(search(&db, "결제 서버", 5, &[]).unwrap().len(), 1);
+        let hit = search(&db, "disk full cleanup", 5, &[]).unwrap();
         assert_eq!(hit[0]["id"], id.as_str());
         assert!(!hit[0]["content"].as_str().unwrap().contains("hunter2222"));
-        assert!(search(&db, "kubernetes", 5).unwrap().is_empty());
+        assert!(search(&db, "kubernetes", 5, &[]).unwrap().is_empty());
+        assert!(search(&db, "disk", 5, &["session:x".into()]).unwrap().is_empty());
         update(&db, &id, "new").unwrap();
         assert!(update(&db, "mem_x", "new").is_err() && delete(&db, &id).unwrap());
     }

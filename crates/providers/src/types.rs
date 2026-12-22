@@ -92,6 +92,13 @@ pub struct ChatRequest {
     /// Ask for output matching this JSON Schema.
     pub json_schema: Option<Value>,
     pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    /// `provider/model` that replaces the configured choice.
+    pub model_override: Option<String>,
+    /// Order in the queue when providers are busy.
+    pub priority: healix_core::config::Priority,
+    /// Whose request this is; the queue alternates between owners.
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

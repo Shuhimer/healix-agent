@@ -79,6 +79,8 @@ const PROGRAMS: &[&str] = &[
 pub enum StopKind {
     Completed,
     Cancelled,
+    /// Stopped at a safe point; continue with an empty input.
+    Paused,
     StepBudget,
     TokenBudget,
     TimeBudget,
@@ -172,8 +174,10 @@ impl Runtime {
             id: info.id.clone(),
             workspace: info.workspace.clone().into(),
             profile: info.profile,
-            incident,
+            incident: incident.or(info.incident_id.clone()),
             depth,
+            settings: info.settings.clone(),
+            pause: Default::default(),
             live: Mutex::new(live),
         }))
     }
@@ -199,7 +203,8 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome> {
         // Fail before recording anything if no model can answer.
-        self.router.resolve(task)?;
+        let model = s.settings.model.as_deref();
+        self.router.resolve_for(model, task)?;
         self.sessions.repair(&s.id)?;
         if !input.is_empty() {
             self.sessions.set_objective(&s.id, &redact(input))?;
@@ -209,7 +214,9 @@ impl Runtime {
             self.mcp.connect_all(self).await;
         }
         let r = self.run_loop(task, s, ui, cancel).await;
-        self.checkpoint(s, "idle", 0)?;
+        if !matches!(&r, Ok(o) if o.stop == StopKind::Paused) {
+            self.checkpoint(s, "idle", 0)?;
+        }
         r
     }
 
@@ -227,7 +234,7 @@ impl Runtime {
     ) -> Result<TurnOutcome> {
         let started = Instant::now();
         let cfg = &self.config.agent;
-        let caps = self.router.capabilities(task)?;
+        let caps = self.router.capabilities(s.settings.model.as_deref(), task)?;
         let window = caps.context_window.saturating_sub(caps.max_output_tokens as usize).max(2048);
         let mut out = TurnOutcome {
             session: s.id.clone(),
@@ -245,11 +252,16 @@ impl Runtime {
                 out.stop = StopKind::Cancelled;
                 return Ok(out);
             }
-            let limit = if out.steps >= cfg.max_steps {
+            if s.pause.load(std::sync::atomic::Ordering::Relaxed) {
+                out.stop = StopKind::Paused;
+                self.checkpoint(s, "paused", out.steps)?;
+                return Ok(out);
+            }
+            let limit = if out.steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
                 Some(StopKind::StepBudget)
-            } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens {
+            } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens || self.over_budget(s)? {
                 Some(StopKind::TokenBudget)
-            } else if started.elapsed() >= Duration::from_secs(cfg.max_turn_secs) {
+            } else if started.elapsed() >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs)) {
                 Some(StopKind::TimeBudget)
             } else if out.stop == StopKind::Loop {
                 Some(StopKind::Loop)
@@ -281,6 +293,11 @@ impl Runtime {
                 system,
                 tools: if limit.is_some() { vec![] } else { self.tool_specs(s) },
                 messages,
+                max_output_tokens: s.settings.max_output_tokens,
+                temperature: s.settings.temperature,
+                model_override: s.settings.model.clone(),
+                priority: s.settings.priority,
+                owner: s.id.clone(),
                 ..Default::default()
             };
             let sink_ui = ui.clone();
@@ -316,6 +333,10 @@ impl Runtime {
             out.output_tokens += resp.usage.output;
             out.model = resp.model.clone();
             self.sessions.add_usage(&s.id, &resp.usage)?;
+            self.db.exec(
+                "INSERT INTO usage_daily VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5",
+                params![&now()[..10], resp.model, s.id, resp.usage.input as i64, resp.usage.output as i64],
+            )?;
             ui.event(AgentEvent::Usage {
                 model: resp.model.clone(),
                 input: out.input_tokens,
@@ -364,12 +385,28 @@ impl Runtime {
         }
     }
 
+    fn over_budget(&self, s: &Session) -> Result<bool> {
+        let Some(max) = s.settings.token_budget else { return Ok(false) };
+        let i = self.sessions.get(&s.id)?;
+        Ok(i.input_tokens + i.output_tokens >= max)
+    }
+
+    /// Whether this session may use a tool: the operator's policy first, then
+    /// the session's own restrictions.
+    pub fn tool_allowed(&self, s: &Session, tool: &str) -> bool {
+        let hit =
+            |l: &[String]| l.iter().any(|p| globset::Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
+        self.policy.tool_available(tool)
+            && (s.settings.tools.is_empty() || hit(&s.settings.tools))
+            && !hit(&s.settings.deny_tools)
+    }
+
     fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
         let on = s.live().activated.clone();
         self.registry
             .all()
             .iter()
-            .filter(|t| (t.core || on.contains(&t.name)) && self.policy.tool_available(&t.name))
+            .filter(|t| (t.core || on.contains(&t.name)) && self.tool_allowed(s, &t.name))
             .map(|t| t.spec())
             .collect()
     }
@@ -490,7 +527,12 @@ impl Runtime {
                 &json!({"summary": summary, "risk": a.risk, "profile": s.profile, "detail": extra}),
             )
         };
-        let denied = match self.policy.decide(&tool.name, &a, s.profile, &s.workspace) {
+        let decision = if self.tool_allowed(s, &tool.name) {
+            self.policy.decide(&tool.name, &a, s.profile, &s.workspace)
+        } else {
+            Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
+        };
+        let denied = match decision {
             Decision::Allow => None,
             Decision::Deny { reason } => {
                 Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
@@ -566,6 +608,10 @@ impl Runtime {
             args: healix_core::redact::redact_json(args),
             can_remember: scope.is_some(),
         };
+        // What an operator needs to judge the request from anywhere.
+        let context = json!({"host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
+            "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some()});
+        self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
         let me = healix_platform::sys::username();
         let answer = tokio::select! {
             a = ctx.ui.approve(&req) => a,
@@ -606,7 +652,14 @@ impl Runtime {
             }
             match self.db.approval_status(&id)?.as_str() {
                 "pending" => {}
-                "approved" if self.db.consume_approval(&fp)? => return Ok(None),
+                "approved" if self.db.consume_approval(&fp)? => {
+                    if self.db.count("SELECT remember FROM approvals WHERE id=?1", [&id])? != 0
+                        && let Some(sc) = scope
+                    {
+                        ctx.session.live().allowed.insert(sc);
+                    }
+                    return Ok(None);
+                }
                 "denied" => return Ok(Some("DENIED by the operator.".into())),
                 _ => {
                     return Ok(Some(format!(

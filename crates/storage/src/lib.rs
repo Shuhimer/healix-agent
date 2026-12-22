@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MIGRATIONS: &[&str] = &[include_str!("migrations/001_initial.sql"), include_str!("migrations/002_learning.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_initial.sql"),
+    include_str!("migrations/002_learning.sql"),
+    include_str!("migrations/003_sessions.sql"),
+];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
 /// processes may use the same file because it runs in WAL mode.
@@ -228,6 +232,13 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Like [`decide_approval`](Self::decide_approval), also covering similar
+    /// actions for the rest of the session.
+    pub fn approve_for_session(&self, id: &str, by: &str) -> Result<bool> {
+        self.exec("UPDATE approvals SET remember=1 WHERE id=?1 AND status='pending'", [id])?;
+        self.decide_approval(id, true, by)
+    }
+
     pub fn approval_status(&self, id: &str) -> Result<String> {
         self.expire_approvals()?;
         self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
@@ -335,6 +346,9 @@ impl Db {
                 Ok(())
             };
             del("events", "DELETE FROM events WHERE created_at<?1 AND handled<>'pending'", &ev)?;
+            del("session_events", "DELETE FROM session_events WHERE at<?1", &ev)?;
+            del("client_requests", "DELETE FROM client_requests WHERE at<?1", &ev)?;
+            del("background_processes", "DELETE FROM background_processes WHERE finished_at<?1", &ev)?;
             del("samples", "DELETE FROM samples WHERE at<?1", &ev)?;
             del("schedule_runs", "DELETE FROM schedule_runs WHERE started_at<?1 AND finished_at IS NOT NULL", &ev)?;
             del("notifications", "DELETE FROM notifications WHERE created_at<?1 AND status<>'pending'", &ev)?;

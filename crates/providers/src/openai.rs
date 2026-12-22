@@ -72,7 +72,7 @@ impl OpenAi {
         }
         let mut b = json!({"model": req.model, "messages": messages});
         b[&self.cfg.max_tokens_field] = json!(req.max_output_tokens.unwrap_or(self.cfg.max_output_tokens));
-        if let Some(t) = self.cfg.temperature {
+        if let Some(t) = req.temperature.or(self.cfg.temperature) {
             b["temperature"] = json!(t);
         }
         if self.cfg.supports_tools && !req.tools.is_empty() {

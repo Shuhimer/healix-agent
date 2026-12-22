@@ -1,6 +1,6 @@
 //! Durable conversations.
 use anyhow::{Result, bail};
-use healix_core::config::Profile;
+use healix_core::config::{Profile, SessionPreset};
 use healix_core::{new_id, now};
 use healix_providers::{Message, ToolCall, Usage};
 use healix_storage::Db;
@@ -19,6 +19,9 @@ pub struct Session {
     pub incident: Option<String>,
     /// Nesting level of subagents.
     pub depth: u8,
+    pub settings: SessionPreset,
+    /// Set to stop at the next safe point between steps.
+    pub pause: std::sync::atomic::AtomicBool,
     pub live: Mutex<Live>,
 }
 
@@ -55,10 +58,48 @@ pub struct SessionInfo {
     pub output_tokens: u64,
     pub created_at: String,
     pub updated_at: String,
+    pub name: Option<String>,
+    pub description: String,
+    pub labels: Vec<String>,
+    /// Session profile it was created from.
+    pub preset: String,
+    pub state: String,
+    pub settings: SessionPreset,
+    pub incident_id: Option<String>,
+}
+
+impl SessionInfo {
+    /// Name if it has one, otherwise a short identifier.
+    pub fn label(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.id[self.id.len().saturating_sub(8)..].to_string())
+    }
+}
+
+/// Everything that can be chosen for a new session.
+#[derive(Debug, Clone, Default)]
+pub struct NewSession {
+    pub kind: String,
+    pub workspace: PathBuf,
+    pub profile: Profile,
+    pub parent: Option<String>,
+    pub name: Option<String>,
+    pub description: String,
+    pub labels: Vec<String>,
+    pub preset: String,
+    pub settings: SessionPreset,
+    pub incident: Option<String>,
 }
 
 fn profile_name(p: Profile) -> String {
     serde_json::to_value(p).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+
+fn check_name(n: &str) -> Result<()> {
+    let ok = !n.is_empty()
+        && n.chars().count() <= 64
+        && n.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+        && !n.starts_with('-');
+    if ok { Ok(()) } else { bail!("a session name may contain letters, digits, '-', '_' and '.', up to 64 characters") }
 }
 
 #[derive(Clone)]
@@ -68,16 +109,63 @@ pub struct Sessions {
 
 impl Sessions {
     pub fn create(&self, kind: &str, workspace: &Path, profile: Profile, parent: Option<&str>) -> Result<SessionInfo> {
+        self.create_with(NewSession {
+            kind: kind.into(),
+            workspace: workspace.into(),
+            profile,
+            parent: parent.map(String::from),
+            preset: "coding".into(),
+            ..Default::default()
+        })
+    }
+
+    pub fn create_with(&self, n: NewSession) -> Result<SessionInfo> {
+        if let Some(name) = &n.name {
+            check_name(name)?;
+            if self.db.count("SELECT count(*) FROM sessions WHERE name=?1", [name])? > 0 {
+                bail!("a session named {name:?} already exists");
+            }
+        }
         let id = new_id("ses");
-        let t = now();
         self.db.exec(
-            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-            params![id, parent, kind, workspace.to_string_lossy(), profile_name(profile), t],
+            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,title)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,coalesce(?7,''))",
+            params![
+                id, n.parent, n.kind, n.workspace.to_string_lossy(), profile_name(n.profile), now(), n.name, n.description,
+                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident
+            ],
         )?;
         self.get(&id)
     }
 
-    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at";
+    pub fn rename(&self, id: &str, name: Option<&str>) -> Result<()> {
+        if let Some(n) = name {
+            check_name(n)?;
+            if self.db.count("SELECT count(*) FROM sessions WHERE name=?1 AND id<>?2", params![n, id])? > 0 {
+                bail!("a session named {n:?} already exists");
+            }
+        }
+        self.db.exec("UPDATE sessions SET name=?2 WHERE id=?1", params![id, name])?;
+        Ok(())
+    }
+
+    pub fn set_state(&self, id: &str, state: &str) -> Result<bool> {
+        Ok(self.db.exec("UPDATE sessions SET state=?2 WHERE id=?1 AND state<>?2", params![id, state])? > 0)
+    }
+
+    pub fn update_settings(&self, id: &str, s: &SessionPreset) -> Result<()> {
+        self.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", params![id, serde_json::to_string(s)?])?;
+        Ok(())
+    }
+
+    /// Remove a session and its conversation. Audit and incident records stay.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
+        self.db.exec("DELETE FROM sessions WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id";
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
@@ -95,16 +183,27 @@ impl Sessions {
             output_tokens: r.get::<_, i64>(10)? as u64,
             created_at: r.get(11)?,
             updated_at: r.get(12)?,
+            name: r.get(13)?,
+            description: r.get(14)?,
+            labels: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
+            preset: r.get(16)?,
+            state: r.get(17)?,
+            settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
+            incident_id: r.get(19)?,
         })
     }
 
     /// Find by full identifier or unique suffix, which is the varying part.
     pub fn get(&self, id: &str) -> Result<SessionInfo> {
-        let sql =
-            format!("SELECT {} FROM sessions WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", Self::COLS);
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE id=?1 OR name=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) ORDER BY name=?1 DESC, id=?1 DESC LIMIT 2",
+            Self::COLS
+        );
         let mut v: Vec<SessionInfo> = self.db.with(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())?;
         match v.len() {
             1 => Ok(v.remove(0)),
+            // An exact name wins over an identifier suffix that looks the same.
+            2 if v[0].name.as_deref() == Some(id) => Ok(v.remove(0)),
             0 => bail!("no session {id:?}"),
             _ => bail!("{id:?} matches several sessions"),
         }
@@ -191,10 +290,25 @@ impl Sessions {
         })
     }
 
-    /// Copy a session so that both can continue independently.
-    pub fn branch(&self, id: &str) -> Result<SessionInfo> {
+    /// Copy a session so that both can continue independently. Processes,
+    /// approvals, locks and schedules stay with the original.
+    pub fn branch(&self, id: &str, name: Option<&str>, history: bool) -> Result<SessionInfo> {
         let s = self.get(id)?;
-        let new = self.create(&s.kind, Path::new(&s.workspace), s.profile, Some(&s.id))?;
+        let new = self.create_with(NewSession {
+            kind: s.kind.clone(),
+            workspace: s.workspace.clone().into(),
+            profile: s.profile,
+            parent: Some(s.id.clone()),
+            name: name.map(String::from),
+            description: s.description.clone(),
+            labels: s.labels.clone(),
+            preset: s.preset.clone(),
+            settings: s.settings.clone(),
+            incident: None,
+        })?;
+        if !history {
+            return Ok(new);
+        }
         self.db.tx(|c| {
             c.execute(
                 "INSERT INTO messages(session_id,role,body,active,created_at)
@@ -306,7 +420,7 @@ mod tests {
         s.append(&a.id, &Message::Assistant { text: "네".into(), tool_calls: vec![], meta }).unwrap();
         assert_eq!(s.get(&a.id[a.id.len() - 8..]).unwrap().id, a.id);
         assert!(s.get("zz").is_err());
-        let b = s.branch(&a.id).unwrap();
+        let b = s.branch(&a.id, Some("가지"), true).unwrap();
         s.append(&b.id, &Message::user("only in branch")).unwrap();
         assert_eq!((s.active(&a.id).unwrap().len(), s.active(&b.id).unwrap().len()), (2, 3));
         assert_eq!((b.parent_id.as_deref(), b.profile), (Some(a.id.as_str()), Profile::Supervised));
