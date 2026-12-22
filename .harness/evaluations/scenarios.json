@@ -37,9 +37,10 @@
     "id": "remote",
     "scenario": "Remote development over SSH",
     "tests": [
-      "crates/app/tests/ssh.rs::remote_work_over_ssh"
+      "crates/app/tests/ssh.rs::remote_work_over_ssh",
+      "crates/app/tests/ssh_windows.rs::remote_work_on_a_windows_host"
     ],
-    "open": "Linux to Linux; Windows to Linux was not tried"
+    "open": "Linux to Linux and Windows to Windows on loopback; between the two systems it was not tried"
   },
   {
     "id": "kubernetes",
@@ -86,10 +87,11 @@
     "id": "dashboard-incident",
     "scenario": "Incident on a production host with approval",
     "tests": [
+      "crates/app/tests/dashboard.rs::a_production_incident_is_handled_from_here",
       "crates/tui/tests/dashboard.rs::destructive_requests_need_a_deliberate_answer",
       "crates/tui/tests/dashboard.rs::an_approval_closed_elsewhere_cannot_be_answered"
     ],
-    "open": "No single end-to-end test"
+    "open": "Hosts are daemons on one machine"
   },
   {
     "id": "dashboard-network",

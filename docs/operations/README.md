@@ -46,7 +46,7 @@ does the same on purpose.
 healix data backup                 # while the daemon runs
 healix data check                  # database and audit chain
 healix data restore FILE           # with the daemon stopped
-healix data export > everything.json
+healix data export everything.json
 ```
 
 Old events, sessions and audit entries are removed after the days in

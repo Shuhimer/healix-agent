@@ -64,7 +64,13 @@ impl Sshd {
     /// Cut every connection, and refuse new ones until `start`.
     fn cut(&mut self) {
         let mut c = self.child.take().unwrap();
-        let _ = Command::new("pkill").args(["-9", "-P", &c.id().to_string()]).status();
+        // How many processes serve one connection depends on version and account.
+        for p in descendants(c.id()) {
+            let name = std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default();
+            if name.starts_with("sshd") {
+                let _ = Command::new("kill").args(["-9", &p.to_string()]).stderr(Stdio::null()).status();
+            }
+        }
         c.kill().unwrap();
         c.wait().unwrap();
         wait("the port is closed", || std::net::TcpStream::connect(("127.0.0.1", self.port)).is_err().then_some(()));
@@ -81,6 +87,15 @@ impl Drop for Sshd {
             let _ = c.wait();
         }
     }
+}
+
+fn descendants(pid: u32) -> Vec<u32> {
+    let o = Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+    let mut v: Vec<u32> = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.parse().ok()).collect();
+    for c in v.clone() {
+        v.extend(descendants(c));
+    }
+    v
 }
 
 fn which(p: &str) -> PathBuf {

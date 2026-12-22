@@ -17,7 +17,8 @@ fn background_work_survives_detach_and_daemon_restart() {
     c.wait("Working on it.");
     c.send("\x02d");
     assert_eq!(c.exit_code(), 0);
-    assert!(c.screen().contains("Work continues in the background"), "{}", c.screen());
+    // ConPTY may deliver the last text after the program has ended.
+    c.wait("Work continues in the background");
     assert_eq!(e.json(&["task", "show", id])["state"], "running");
 
     // A restart in the middle: the finished step is kept, the rest is redone.
@@ -46,7 +47,7 @@ fn the_same_through_a_transport() {
     c.wait("[PRODUCTION]");
     c.send("\x02d");
     c.exit_code();
-    assert!(c.screen().contains("attach --remote far job"), "{}", c.screen());
+    c.wait("attach --remote far job");
     e.wait_task(t["id"].as_str().unwrap(), "completed");
 }
 

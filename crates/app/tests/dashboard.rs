@@ -144,3 +144,57 @@ fn offline_contacts_nobody() {
     d.exit_code();
     assert!(!mark.exists());
 }
+
+/// A log line on a production host becomes an incident, the agent looks into
+/// it and wants to change something, and a person decides that here.
+#[test]
+fn a_production_incident_is_handled_from_here() {
+    let (a, b) = (Env::new(), Env::new());
+    let conf = b.work().join("pool.conf");
+    let script = serde_json::json!([
+        {"when": "[conn-pool]", "step": 0, "text": "The pool is exhausted.\n",
+         "tool_calls": [{"name": "write", "arguments": {"path": conf, "content": "size = 50\n"}}]},
+        {"when": "[conn-pool]", "step": 1, "text": "The pool is larger now."},
+        {"when": "", "text": "Hello"}
+    ]);
+    std::fs::write(b.dir.path().join("script.json"), script.to_string()).unwrap();
+    let log = b.work().join("app.log");
+    std::fs::write(&log, "started\n").unwrap();
+    a.daemon();
+    b.daemon();
+    b.ok(&["monitor", "add", "app", "--log", log.to_str().unwrap(), "--interval", "1s", "--filter", "ERROR"]
+        .into_iter()
+        .chain(["--on-event", "investigate", "--severity", "P1"])
+        .collect::<Vec<_>>());
+    let bridge = format!("'{}' --home '{}' bridge --stdio", BIN, b.home().display());
+    a.ok(&["remote", "add", "prod", "--command", &bridge, "--environment", "production"]);
+    let mut d = open(&a, &["--view", "monitors"]);
+    d.wait_until("the monitor", |s| s.contains("Hosts 2/2") && s.contains("Monitors (1)"));
+    wait("the monitor has looked once", || {
+        (!b.json(&["monitor", "show", "app"])["last_run_at"].is_null()).then_some(())
+    });
+    std::fs::write(&log, "started\nERROR [conn-pool] exhausted\n").unwrap();
+    d.send("6");
+    d.wait_until("the incident", |s| s.contains("Incidents (1)") && s.contains("prod"));
+    d.send("7");
+    d.wait("Approvals (1)");
+    d.send("\r");
+    let s = d.wait_until("the exact operation", |s| s.contains("pool.conf") && s.contains("Approve once"));
+    assert!(s.contains("PRODUCTION") && s.contains("size = 50"), "{s}");
+    d.send("\x1b[C");
+    d.wait("Type “prod” to confirm");
+    // Not without the name of the host.
+    d.send("\r");
+    d.wait("Not confirmed");
+    assert!(!conf.exists());
+    d.line("prod");
+    wait("the approved change", || std::fs::read_to_string(&conf).ok().filter(|s| s == "size = 50\n"));
+    d.wait("Approvals (0)");
+    let id = b.json(&["incident", "list"])[0]["id"].as_str().unwrap().to_string();
+    wait("findings", || {
+        b.json(&["incident", "show", &id])["timeline"].to_string().contains("The pool is larger now").then_some(())
+    });
+    assert!(b.ok(&["--json", "audit"]).contains("approv"));
+    d.send("q");
+    assert_eq!(d.exit_code(), 0);
+}

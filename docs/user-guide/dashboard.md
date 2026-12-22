@@ -28,7 +28,7 @@ monitors become unknown, and the connection is retried. `R` retries now.
 ```sh
 healix dashboard --readonly      # the daemons refuse changes
 healix dashboard --offline       # contacts nobody; shows what was last seen
-healix dashboard --host build --view tasks
+healix dashboard --view tasks
 ```
 
 `[dashboard]` in the [configuration](configuration.md) sets the first view,

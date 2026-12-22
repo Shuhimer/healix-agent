@@ -204,7 +204,8 @@ fn main() -> Result<()> {
             tests(&["-p", "healix-client", "--lib"])?;
             tests(&["-p", "healix", "--test", "sessions", "transport"])?;
             if !r.no_ssh {
-                tests(&["-p", "healix", "--test", "ssh", "--", "--ignored"])?;
+                let t = if cfg!(windows) { "ssh_windows" } else { "ssh" };
+                tests(&["-p", "healix", "--test", t, "--", "--ignored"])?;
             }
             if r.kubernetes {
                 tests(&["-p", "healix", "--test", "kubernetes", "--", "--ignored"])?;
