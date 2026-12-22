@@ -72,6 +72,12 @@ pub struct Known {
     pub last_connected: String,
 }
 
+/// The daemon keeps 80 characters. A long host name must not push out what the
+/// client is.
+fn client_name(who: &str, host: &str, purpose: &str) -> String {
+    format!("{}@{} ({purpose})", healix_core::text::fit(who, 24), healix_core::text::fit(host, 32))
+}
+
 impl App {
     pub fn load(global: Global) -> Result<Self> {
         Self::load_for(global, false)
@@ -115,7 +121,7 @@ impl App {
     pub fn identity(&self, purpose: &str) -> Identity {
         let who = healix_platform::sys::username();
         let host = healix_platform::host::info().hostname;
-        Identity::new(&format!("{who}@{host} ({purpose})"), Role::Operator)
+        Identity::new(&client_name(&who, &host, purpose), Role::Operator)
     }
 
     // ---- remembered remote identities ----
@@ -230,5 +236,15 @@ impl App {
 
     pub async fn daemon_running(&self) -> bool {
         Local::new(&self.paths).open().await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_host_names_do_not_hide_what_a_client_is() {
+        let n = super::client_name(&"u".repeat(40), &"sjc22-build-machine-".repeat(5), "dashboard");
+        assert!(n.chars().count() <= 80 && n.ends_with(" (dashboard)"), "{n}");
+        assert_eq!(super::client_name("me", "box", "terminal"), "me@box (terminal)");
     }
 }
