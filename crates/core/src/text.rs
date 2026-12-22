@@ -1,0 +1,175 @@
+//! Terminal width, truncation and subprocess output decoding.
+pub use encoding_rs::Encoding;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Display columns, counting CJK characters as two.
+pub fn width(s: &str) -> usize {
+    s.width()
+}
+
+/// Shorten to at most `max` columns, ending in an ellipsis when cut.
+pub fn fit(s: &str, max: usize) -> String {
+    let s = s.replace(['\n', '\r', '\t'], " ");
+    if width(&s) <= max {
+        return s;
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    if max > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Fit and right-pad to exactly `cols` columns.
+pub fn pad(s: &str, cols: usize) -> String {
+    let s = fit(s, cols);
+    let w = width(&s);
+    s + &" ".repeat(cols.saturating_sub(w))
+}
+
+/// Keep the head and tail of long text, on character boundaries.
+pub fn truncate_middle(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let head = floor_boundary(s, max_bytes * 6 / 10);
+    let tail = ceil_boundary(s, s.len() - max_bytes * 4 / 10);
+    let omitted = tail - head;
+    (format!("{}\n[... {omitted} bytes omitted ...]\n{}", &s[..head], &s[tail..]), true)
+}
+
+pub fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i.min(s.len())
+}
+
+/// Decode subprocess bytes. `label` is `auto` or an encoding label such as
+/// `euc-kr`; `fallback` is the OS code page encoding used by `auto` when the
+/// bytes are neither UTF-8 nor UTF-16.
+pub fn decode(bytes: &[u8], label: &str, fallback: Option<&'static Encoding>) -> String {
+    if label != "auto"
+        && let Some(enc) = Encoding::for_label(label.as_bytes())
+    {
+        return enc.decode(bytes).0.into_owned();
+    }
+    if let Some((enc, skip)) = Encoding::for_bom(bytes) {
+        return enc.decode_without_bom_handling(&bytes[skip..]).0.into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        // UTF-16LE ASCII is valid UTF-8 full of NULs; Windows tools emit it without a BOM.
+        let nuls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+        if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && nuls * 10 > bytes.len() / 2 * 7 {
+            return encoding_rs::UTF_16LE.decode_without_bom_handling(bytes).0.into_owned();
+        }
+        return s.to_string();
+    }
+    if let Some(enc) = fallback {
+        let (s, _, bad) = enc.decode(bytes);
+        if !bad {
+            return s.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Rough token estimate that does not undercount Korean: about four ASCII
+/// characters, or one CJK character, per token.
+pub fn estimate_tokens(s: &str) -> usize {
+    let ascii = s.bytes().filter(u8::is_ascii).count();
+    let other = s.chars().filter(|c| !c.is_ascii()).count();
+    ascii.div_ceil(4) + other
+}
+
+/// Remove terminal control sequences so untrusted output cannot drive the
+/// operator's terminal.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\u{1b}' => match it.next() {
+                Some('[') => {
+                    for c in it.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = it.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' | '\t' | '\r' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn korean_counts_double_width() {
+        assert_eq!(width("서버 ok"), 7);
+        assert_eq!(width(&pad("서버", 10)), 10);
+        let f = fit("서버가 응답하지 않습니다", 9);
+        assert!(width(&f) <= 9 && f.ends_with('…'));
+    }
+
+    #[test]
+    fn truncation_respects_boundaries() {
+        let s = "가나다라마바사".repeat(100);
+        let (t, cut) = truncate_middle(&s, 200);
+        assert!(cut && t.contains("omitted") && t.len() < 300);
+        assert_eq!(truncate_middle("short", 100), ("short".into(), false));
+    }
+
+    #[test]
+    fn decodes_utf8_utf16_and_korean_code_page() {
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("한글 출력");
+        assert_eq!(decode(&euc, "euc-kr", None), "한글 출력");
+        assert_eq!(decode(&euc, "auto", Some(encoding_rs::EUC_KR)), "한글 출력");
+        assert_eq!(decode("한글".as_bytes(), "auto", Some(encoding_rs::EUC_KR)), "한글");
+        let utf16: Vec<u8> = "Status OK".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode(&utf16, "auto", None), "Status OK");
+        let mut bom = vec![0xff, 0xfe];
+        bom.extend("한글".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode(&bom, "auto", None), "한글");
+    }
+
+    #[test]
+    fn strips_escape_sequences() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok\x08"), "red ok");
+    }
+}

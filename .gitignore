@@ -1,0 +1,6 @@
+target/
+dist/
+*.swp
+.env
+*.pfx
+*.pem

@@ -1,0 +1,205 @@
+//! Small OS queries and lifecycle helpers.
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+
+/// Whether the process has root or elevated administrator rights.
+pub fn is_privileged() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().is_root()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: plain Win32 calls with valid out-pointers of the documented size.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut e).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && e.TokenIsElevated != 0
+        }
+    }
+}
+
+pub fn username() -> String {
+    ["USER", "USERNAME", "LOGNAME"].iter().find_map(|v| std::env::var(v).ok()).unwrap_or_else(|| "operator".into())
+}
+
+/// Encoding of the Windows ANSI code page; `None` where UTF-8 is the norm.
+pub fn legacy_encoding_label() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        // SAFETY: no preconditions.
+        let cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        Some(match cp {
+            949 => "euc-kr",
+            932 => "shift_jis",
+            936 => "gbk",
+            950 => "big5",
+            65001 => return None,
+            866 => "ibm866",
+            _ => "windows-1252",
+        })
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Completes when the OS asks the process to end.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
+        else {
+            return std::future::pending().await;
+        };
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {} }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (Ok(mut c), Ok(mut b), Ok(mut cl), Ok(mut sh)) =
+            (windows::ctrl_c(), windows::ctrl_break(), windows::ctrl_close(), windows::ctrl_shutdown())
+        else {
+            return std::future::pending().await;
+        };
+        tokio::select! { _ = c.recv() => {}, _ = b.recv() => {}, _ = cl.recv() => {}, _ = sh.recv() => {} }
+    }
+}
+
+/// Start a process that outlives this one, with no terminal and its output
+/// appended to `log`.
+pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Result<u32> {
+    use std::process::{Command, Stdio};
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
+        }
+        cmd.spawn().map(|c| c.id())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        const DETACHED_PROCESS: u32 = 0x8;
+        const NEW_GROUP: u32 = 0x200;
+        const BREAKAWAY: u32 = 0x0100_0000;
+        // Otherwise the daemon inherits our pipes, and whoever reads our
+        // output waits until the daemon exits.
+        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: changing a flag on our own standard handles; failure is harmless.
+            unsafe { SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0) };
+        }
+        cmd.creation_flags(DETACHED_PROCESS | NEW_GROUP | BREAKAWAY);
+        cmd.spawn()
+            .or_else(|_| {
+                cmd.creation_flags(DETACHED_PROCESS | NEW_GROUP);
+                cmd.spawn()
+            })
+            .map(|c| c.id())
+    }
+}
+
+/// Exclusive lock held for the life of the value.
+pub struct FileLock(#[allow(dead_code)] std::fs::File);
+
+impl FileLock {
+    /// `None` if another process holds the lock.
+    pub fn acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Self(f))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// Tell systemd about readiness or liveness. Does nothing elsewhere.
+pub fn sd_notify(state: &str) {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let bytes = path.as_bytes();
+        let addr = match bytes.strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name),
+            None => SocketAddr::from_pathname(&path),
+        };
+        if let (Ok(addr), Ok(sock)) = (addr, UnixDatagram::unbound()) {
+            let _ = sock.send_to_addr(state.as_bytes(), &addr);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+}
+
+/// Run a possibly blocking filesystem operation with a deadline, so that a
+/// dead network mount stalls one worker thread instead of the runtime.
+pub async fn with_deadline<T: Send + 'static>(
+    limit: std::time::Duration,
+    cancel: &CancellationToken,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::select! {
+        r = tokio::time::timeout(limit, tokio::task::spawn_blocking(f)) => match r {
+            Ok(r) => Ok(r?),
+            Err(_) => anyhow::bail!("filesystem operation did not finish within {}s", limit.as_secs()),
+        },
+        _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_lock_is_exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("잠금.lock");
+        let a = FileLock::acquire(&p).unwrap();
+        assert!(a.is_some());
+        assert!(FileLock::acquire(&p).unwrap().is_none());
+        drop(a);
+        assert!(FileLock::acquire(&p).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn blocked_filesystem_call_times_out() {
+        let c = CancellationToken::new();
+        let r = with_deadline(std::time::Duration::from_millis(50), &c, || {
+            std::thread::sleep(std::time::Duration::from_millis(400))
+        })
+        .await;
+        assert!(r.is_err());
+    }
+}

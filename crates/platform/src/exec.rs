@@ -1,0 +1,529 @@
+//! Running child processes with deadlines, output limits, cancellation and
+//! whole-tree termination.
+use healix_core::{brand, text};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// How long after the main process exits its output pipes may stay open.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+/// Time between the polite and the forced termination signal.
+const TERM_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+pub struct ExecSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Appended to the Windows command line without quoting.
+    pub raw_tail: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    /// Names or `*` patterns removed from the inherited environment.
+    pub scrub: Vec<String>,
+    pub stdin: Option<String>,
+    pub timeout: Duration,
+    pub max_output: usize,
+    pub encoding: String,
+}
+
+impl ExecSpec {
+    pub fn new<S: Into<String>>(program: impl Into<String>, args: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            raw_tail: None,
+            cwd: None,
+            env: vec![],
+            scrub: vec![],
+            stdin: None,
+            timeout: Duration::from_secs(120),
+            max_output: 8 * 1024 * 1024,
+            encoding: "auto".into(),
+        }
+    }
+
+    /// Program and arguments from one list; fails if it is empty.
+    pub fn from_argv(argv: &[String]) -> anyhow::Result<Self> {
+        let (p, a) = argv.split_first().ok_or_else(|| anyhow::anyhow!("empty command"))?;
+        Ok(Self::new(p.clone(), a.iter().cloned()))
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.program);
+        c.args(&self.args);
+        #[cfg(windows)]
+        {
+            if let Some(raw) = &self.raw_tail {
+                c.raw_arg(raw);
+            }
+            // New group so that Ctrl+C in our console is not delivered to it;
+            // no console window when running as a service.
+            c.creation_flags(0x200 | 0x0800_0000);
+        }
+        #[cfg(unix)]
+        c.process_group(0);
+        if let Some(d) = &self.cwd {
+            c.current_dir(d);
+        }
+        for (k, _) in std::env::vars_os() {
+            if self.is_scrubbed(&k) {
+                c.env_remove(k);
+            }
+        }
+        c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        c.env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1");
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.kill_on_drop(true);
+        c
+    }
+
+    pub(crate) fn is_scrubbed(&self, name: &OsString) -> bool {
+        let n = name.to_string_lossy().to_uppercase();
+        self.scrub.iter().any(|p| wildcard(&p.to_uppercase(), &n))
+    }
+
+    pub fn spawn(&self) -> std::io::Result<Running> {
+        self.spawn_inner(self.stdin.is_some())
+    }
+
+    /// Like [`spawn`](Self::spawn), leaving an open pipe in `child.stdin`.
+    pub fn spawn_with_stdin(&self) -> std::io::Result<Running> {
+        self.spawn_inner(true)
+    }
+
+    fn spawn_inner(&self, stdin: bool) -> std::io::Result<Running> {
+        if let Some(d) = &self.cwd
+            && !d.is_dir()
+        {
+            let m = format!("working directory does not exist: {}", d.display());
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, m));
+        }
+        let mut cmd = self.command();
+        cmd.stdin(if stdin { Stdio::piped() } else { Stdio::null() });
+        let mut child =
+            cmd.spawn().map_err(|e| std::io::Error::new(e.kind(), format!("cannot start {:?}: {e}", self.program)))?;
+        let tree = Tree::attach(&child);
+        let pid = child.id().unwrap_or(0);
+        if let Some(input) = self.stdin.clone()
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(input.as_bytes()).await;
+            });
+        }
+        Ok(Running { child, tree, pid, started: Instant::now() })
+    }
+
+    pub async fn run(&self, cancel: &CancellationToken) -> std::io::Result<ExecOutput> {
+        self.run_streaming(cancel, None).await
+    }
+
+    /// Run to completion. Output chunks are also offered to `live`; a slow
+    /// consumer misses chunks rather than slowing the process down.
+    pub async fn run_streaming(
+        &self,
+        cancel: &CancellationToken,
+        live: Option<mpsc::Sender<String>>,
+    ) -> std::io::Result<ExecOutput> {
+        let mut run = self.spawn()?;
+        let fallback = crate::sys::legacy_encoding_label().and_then(encoding);
+        let out = Reader::start(run.child.stdout.take(), self.max_output, live.clone());
+        let err = Reader::start(run.child.stderr.take(), self.max_output, live);
+        let (mut timed_out, mut cancelled) = (false, false);
+        let status = tokio::select! {
+            s = run.child.wait() => Some(s?),
+            _ = tokio::time::sleep(self.timeout) => { timed_out = true; None }
+            _ = cancel.cancelled() => { cancelled = true; None }
+        };
+        let status = match status {
+            Some(s) => Some(s),
+            None => {
+                run.terminate().await;
+                run.child.try_wait().ok().flatten()
+            }
+        };
+        let deadline = Instant::now() + PIPE_GRACE;
+        let (stdout, open1) = out.finish(deadline).await;
+        let (stderr, open2) = err.finish(deadline).await;
+        let leaked = open1 || open2;
+        if leaked {
+            // A background child still holds our pipes; do not leave it orphaned.
+            run.tree.kill();
+        } else {
+            run.tree.release();
+        }
+        #[cfg(unix)]
+        let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        let truncated = stdout.truncated() || stderr.truncated();
+        let dec = |c: Capture| {
+            let omitted = c.omitted();
+            let mut s = text::decode(&c.head, &self.encoding, fallback);
+            if omitted > 0 || !c.tail.is_empty() {
+                let tail: Vec<u8> = c.tail.into();
+                if omitted > 0 {
+                    s.push_str(&format!("\n[... {omitted} bytes not captured ...]\n"));
+                }
+                s.push_str(&text::decode(&tail, &self.encoding, fallback));
+            }
+            s
+        };
+        Ok(ExecOutput {
+            stdout: dec(stdout),
+            stderr: dec(stderr),
+            exit_code: status.and_then(|s| s.code()),
+            signal,
+            pid: run.pid,
+            duration_ms: run.started.elapsed().as_millis() as u64,
+            truncated,
+            timed_out,
+            cancelled,
+            background_killed: leaked && !timed_out && !cancelled,
+        })
+    }
+}
+
+fn encoding(label: &str) -> Option<&'static healix_core::text::Encoding> {
+    healix_core::text::Encoding::for_label(label.as_bytes())
+}
+
+/// `*` matches any run of characters.
+fn wildcard(pattern: &str, s: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == s,
+        Some((pre, rest)) => {
+            s.strip_prefix(pre).is_some_and(|s| (0..=s.len()).any(|i| s.is_char_boundary(i) && wildcard(rest, &s[i..])))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub pid: u32,
+    pub duration_ms: u64,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    /// Background children that kept the output open were terminated.
+    pub background_killed: bool,
+}
+
+impl ExecOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out && !self.cancelled
+    }
+    /// One-line result, e.g. `exit 1 in 23 ms`.
+    pub fn status_line(&self) -> String {
+        let what = if self.timed_out {
+            "timed out".into()
+        } else if self.cancelled {
+            "cancelled".into()
+        } else if let Some(c) = self.exit_code {
+            format!("exit {c}")
+        } else {
+            format!("killed by signal {}", self.signal.unwrap_or(0))
+        };
+        format!("{what} in {} ms (pid {})", self.duration_ms, self.pid)
+    }
+}
+
+/// Head and tail of a stream; the middle is counted and dropped.
+#[derive(Default)]
+pub(crate) struct Capture {
+    pub head: Vec<u8>,
+    pub tail: VecDeque<u8>,
+    total: usize,
+    max: usize,
+}
+
+impl Capture {
+    fn push(&mut self, data: &[u8]) {
+        self.total += data.len();
+        let room = (self.max / 2).saturating_sub(self.head.len()).min(data.len());
+        self.head.extend_from_slice(&data[..room]);
+        self.tail.extend(&data[room..]);
+        let excess = self.tail.len().saturating_sub(self.max - self.max / 2);
+        self.tail.drain(..excess);
+    }
+    fn omitted(&self) -> usize {
+        self.total - self.head.len() - self.tail.len()
+    }
+    fn truncated(&self) -> bool {
+        self.omitted() > 0
+    }
+}
+
+struct Reader {
+    task: tokio::task::JoinHandle<()>,
+    cap: std::sync::Arc<std::sync::Mutex<Capture>>,
+}
+
+impl Reader {
+    fn start(
+        src: Option<impl AsyncRead + Unpin + Send + 'static>,
+        max: usize,
+        live: Option<mpsc::Sender<String>>,
+    ) -> Self {
+        let cap = std::sync::Arc::new(std::sync::Mutex::new(Capture { max, ..Default::default() }));
+        let sink = cap.clone();
+        let task = tokio::spawn(async move {
+            let Some(mut src) = src else { return };
+            let mut buf = vec![0; 16 * 1024];
+            while let Ok(n) = src.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(&buf[..n]);
+                if let Some(tx) = &live {
+                    let _ = tx.try_send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+            }
+        });
+        Self { task, cap }
+    }
+
+    /// Returns the capture and whether the pipe was still open at the deadline.
+    async fn finish(mut self, deadline: Instant) -> (Capture, bool) {
+        let open = tokio::time::timeout_at(deadline.into(), &mut self.task).await.is_err();
+        self.task.abort();
+        (std::mem::take(&mut *self.cap.lock().unwrap_or_else(|e| e.into_inner())), open)
+    }
+}
+
+/// A started process and everything it starts.
+pub struct Running {
+    pub child: Child,
+    pub tree: Tree,
+    pub pid: u32,
+    pub started: Instant,
+}
+
+impl Running {
+    /// Ask the tree to stop, then force it.
+    pub async fn terminate(&mut self) {
+        self.tree.request_stop();
+        if tokio::time::timeout(TERM_GRACE, self.child.wait()).await.is_err() {
+            self.tree.kill();
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(TERM_GRACE, self.child.wait()).await;
+        }
+        // Members that ignored the request or outlived the leader.
+        self.tree.kill();
+    }
+}
+
+#[cfg(unix)]
+pub struct Tree {
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl Tree {
+    pub fn attach(child: &Child) -> Self {
+        Self { pgid: child.id().unwrap_or(0) as i32 }
+    }
+    pub fn from_pid(pid: u32) -> Self {
+        Self { pgid: pid as i32 }
+    }
+    fn signal(&self, sig: nix::sys::signal::Signal) {
+        if self.pgid > 1 {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), sig);
+        }
+    }
+    pub fn request_stop(&self) {
+        self.signal(nix::sys::signal::Signal::SIGTERM);
+    }
+    pub fn kill(&self) {
+        self.signal(nix::sys::signal::Signal::SIGKILL);
+    }
+    /// Give up ownership: children that detached deliberately keep running.
+    pub fn release(&mut self) {
+        self.pgid = 0;
+    }
+}
+
+#[cfg(windows)]
+pub struct Tree {
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a job handle may be used from any thread.
+#[cfg(windows)]
+unsafe impl Send for Tree {}
+#[cfg(windows)]
+unsafe impl Sync for Tree {}
+
+#[cfg(windows)]
+impl Tree {
+    pub fn attach(child: &Child) -> Self {
+        Self::from_handle(child.raw_handle())
+    }
+
+    /// Put a process in a new job that dies with its handle. Children started
+    /// before the assignment would escape; the window is the few microseconds
+    /// after process creation.
+    pub fn from_handle(process: Option<std::os::windows::io::RawHandle>) -> Self {
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: null attributes and name are allowed; `process` is a live handle.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let t = Self { job };
+            t.kill_on_close(true);
+            if let Some(h) = process {
+                AssignProcessToJobObject(job, h as _);
+            }
+            t
+        }
+    }
+
+    fn kill_on_close(&self, on: bool) {
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: the struct is plain data and the size matches the class.
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            if on {
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            }
+            SetInformationJobObject(
+                self.job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+    }
+
+    /// Console-less Windows processes have no polite stop request.
+    pub fn request_stop(&self) {
+        self.kill();
+    }
+    pub fn kill(&self) {
+        // SAFETY: `job` is owned by self.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
+    }
+    pub fn release(&mut self) {
+        self.kill_on_close(false);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        // SAFETY: closing the handle we own, once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shell;
+
+    fn sh(unix: &str, windows: &str) -> ExecSpec {
+        Shell::select("auto").unwrap().command(if cfg!(windows) { windows } else { unix })
+    }
+
+    #[test]
+    fn wildcards() {
+        for (p, s, want) in [
+            ("*_API_KEY", "X_API_KEY", true),
+            ("*_SECRET_*", "AWS_SECRET_KEY", true),
+            ("HOME", "HOMES", false),
+            ("*", "", true),
+        ] {
+            assert_eq!(wildcard(p, s), want, "{p} {s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn captures_output_exit_code_and_unicode() {
+        let c = CancellationToken::new();
+        let o = sh("echo 안녕; echo err >&2; exit 3", "Write-Output '안녕'; [Console]::Error.WriteLine('err'); exit 3")
+            .run(&c)
+            .await
+            .unwrap();
+        assert_eq!((o.stdout.trim(), o.stderr.trim(), o.exit_code), ("안녕", "err", Some(3)));
+        assert!(!o.success() && !o.timed_out);
+    }
+
+    #[tokio::test]
+    async fn direct_arguments_are_not_interpreted() {
+        let c = CancellationToken::new();
+        let me = std::env::current_exe().unwrap();
+        let o = ExecSpec::new(me.to_string_lossy(), ["--list", "no such; test && $(x)"]).run(&c).await.unwrap();
+        assert!(o.success(), "{o:?}");
+        assert!(ExecSpec::new("no-such-program-xyz", [""; 0]).run(&c).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_the_whole_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("alive");
+        let unix = format!("(sleep 1.5; echo x > '{}') & sleep 30", f.display());
+        let win = format!(
+            "Start-Process -NoNewWindow powershell -ArgumentList '-Command','Start-Sleep 3; Set-Content ''{}'' x'; Start-Sleep 30",
+            f.display()
+        );
+        let mut s = sh(&unix, &win);
+        s.timeout = Duration::from_millis(if cfg!(windows) { 1500 } else { 300 });
+        let o = s.run(&CancellationToken::new()).await.unwrap();
+        assert!(o.timed_out);
+        tokio::time::sleep(Duration::from_secs(if cfg!(windows) { 4 } else { 2 })).await;
+        assert!(!f.exists(), "grandchild survived");
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_prompt() {
+        let c = CancellationToken::new();
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c2.cancel();
+        });
+        let t = Instant::now();
+        let o = sh("sleep 30", "Start-Sleep 30").run(&c).await.unwrap();
+        assert!(o.cancelled && t.elapsed() < Duration::from_secs(8));
+    }
+
+    #[tokio::test]
+    async fn output_is_bounded_and_keeps_both_ends() {
+        let mut s =
+            sh("echo FIRST; yes 0123456789 | head -c 3000000; echo LAST", "'FIRST'; '0123456789' * 300000; 'LAST'");
+        s.max_output = 10_000;
+        let o = s.run(&CancellationToken::new()).await.unwrap();
+        assert!(o.truncated && o.stdout.len() < 11_000);
+        assert!(o.stdout.starts_with("FIRST") && o.stdout.trim_end().ends_with("LAST"));
+    }
+
+    #[tokio::test]
+    async fn environment_is_scrubbed() {
+        // PATH is always present; scrub something harmless that also is.
+        let var = if cfg!(windows) { "SystemDrive" } else { "PATH" };
+        let mut s = sh("echo \"[$PATH][$EXTRA]\"", "Write-Output \"[$env:SystemDrive][$env:EXTRA]\"");
+        s.scrub = vec![var.into()];
+        s.env = vec![("EXTRA".into(), "값".into())];
+        let o = s.run(&CancellationToken::new()).await.unwrap();
+        let inherited = std::env::var(var).unwrap();
+        assert!(!o.stdout.contains(&inherited) && o.stdout.contains("[값]"), "{o:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_child_holding_pipes_does_not_hang() {
+        let t = Instant::now();
+        let o = sh("sleep 20 & echo done", "").run(&CancellationToken::new()).await.unwrap();
+        assert!(o.success() && o.background_killed && t.elapsed() < Duration::from_secs(5));
+    }
+}

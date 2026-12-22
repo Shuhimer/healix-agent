@@ -1,0 +1,73 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/shuhimer/healix-agent"
+publish = false
+
+[workspace.dependencies]
+healix-core = { path = "crates/core" }
+healix-storage = { path = "crates/storage" }
+healix-platform = { path = "crates/platform" }
+healix-providers = { path = "crates/providers" }
+healix-agent = { path = "crates/agent" }
+healix-ops = { path = "crates/ops" }
+
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
+croner = "3"
+crossterm = "0.29"
+encoding_rs = "0.8"
+futures = "0.3"
+globset = "0.4"
+ignore = "0.4"
+jsonschema = { version = "0.67", default-features = false }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+notify = "9"
+portable-pty = "0.9"
+ratatui = "0.30"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "charset", "system-proxy"] }
+rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rusqlite = { version = "0.40", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustyline = { version = "19", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+similar = "3"
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "network"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+toml = "1"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v7"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 4
+panic = "unwind"
+
+[profile.dev]
+debug = "line-tables-only"

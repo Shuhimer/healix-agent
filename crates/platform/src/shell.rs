@@ -1,0 +1,154 @@
+//! Discovery of programs and shells.
+use crate::exec::ExecSpec;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+/// Find a program on `PATH`. A name containing a separator is checked as is.
+pub fn which(name: &str) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.components().count() > 1 {
+        return candidates(direct).into_iter().find(|p| is_executable(p));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| !d.as_os_str().is_empty())
+        .flat_map(|d| candidates(&d.join(name)))
+        .find(|p| is_executable(p))
+}
+
+fn candidates(base: &Path) -> Vec<PathBuf> {
+    if !cfg!(windows) || base.extension().is_some() {
+        return vec![base.to_path_buf()];
+    }
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    exts.split(';')
+        .filter(|e| !e.is_empty())
+        .map(|e| PathBuf::from(format!("{}{}", base.display(), e.to_ascii_lowercase())))
+        .collect()
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(m) = p.metadata() else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    m.is_file()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellKind {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Shell {
+    pub name: &'static str,
+    pub kind: ShellKind,
+    pub path: PathBuf,
+}
+
+const KNOWN: &[(&str, ShellKind)] = if cfg!(windows) {
+    &[
+        ("pwsh", ShellKind::PowerShell),
+        ("powershell", ShellKind::PowerShell),
+        ("cmd", ShellKind::Cmd),
+        ("bash", ShellKind::Posix),
+    ]
+} else {
+    &[("bash", ShellKind::Posix), ("sh", ShellKind::Posix), ("zsh", ShellKind::Posix), ("pwsh", ShellKind::PowerShell)]
+};
+
+impl Shell {
+    /// Installed shells in order of preference.
+    pub fn discover() -> Vec<Shell> {
+        KNOWN.iter().filter_map(|&(name, kind)| Some(Shell { name, kind, path: which(name)? })).collect()
+    }
+
+    /// The configured shell, or the best available one for `auto`.
+    pub fn select(preference: &str) -> anyhow::Result<Shell> {
+        let mut all = Self::discover();
+        let i = if preference == "auto" {
+            (!all.is_empty()).then_some(0)
+        } else {
+            all.iter().position(|s| s.name == preference)
+        };
+        match i {
+            Some(i) => Ok(all.swap_remove(i)),
+            None => anyhow::bail!(
+                "shell {preference:?} is not available; found: {}",
+                all.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+
+    pub fn command(&self, script: &str) -> ExecSpec {
+        let program = self.path.to_string_lossy().into_owned();
+        match self.kind {
+            ShellKind::Posix => ExecSpec::new(program, ["-c", script]),
+            ShellKind::Cmd => {
+                // cmd parses its own command line, so it must be passed verbatim.
+                let mut s = ExecSpec::new(program, ["/D", "/S", "/C"]);
+                s.raw_tail = Some(format!("\"{script}\""));
+                s
+            }
+            ShellKind::PowerShell => {
+                // -EncodedCommand avoids every quoting problem. Windows
+                // PowerShell writes the console code page unless told otherwise.
+                let full = format!(
+                    "$ProgressPreference='SilentlyContinue'\ntry {{ [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding }} catch {{}}\n$global:LASTEXITCODE=0\n{script}\nif ($?) {{ exit 0 }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }}"
+                );
+                let bytes: Vec<u8> = full.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                ExecSpec::new(
+                    program,
+                    [
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-OutputFormat",
+                        "Text",
+                        "-EncodedCommand",
+                        &base64(&bytes),
+                    ],
+                )
+            }
+        }
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn finds_a_shell_and_rejects_unknown_names() {
+        assert!(!Shell::discover().is_empty());
+        assert!(Shell::select("auto").is_ok());
+        assert!(Shell::select("no-such-shell").is_err());
+        assert!(which("definitely-not-a-program-xyz").is_none());
+    }
+}

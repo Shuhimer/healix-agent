@@ -1,0 +1,793 @@
+//! Application configuration: schema, defaults, migration and validation.
+use crate::{Lang, secret};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Current schema version. Older files are migrated in memory by [`migrate`].
+pub const CONFIG_VERSION: i64 = 2;
+
+macro_rules! defaults {
+    ($ty:ident { $($f:ident : $v:expr),* $(,)? }) => {
+        impl Default for $ty { fn default() -> Self { Self { $($f: $v),* } } }
+    };
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub version: i64,
+    pub language: Language,
+    pub model: ModelConfig,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub agent: AgentConfig,
+    pub execution: ExecutionConfig,
+    pub policy: PolicyConfig,
+    pub daemon: DaemonConfig,
+    pub storage: StorageConfig,
+    pub notifications: NotificationConfig,
+    pub remediation: RemediationConfig,
+    pub reports: ReportConfig,
+    pub mcp: BTreeMap<String, McpServerConfig>,
+}
+defaults!(Config {
+    version: CONFIG_VERSION,
+    language: Default::default(),
+    model: Default::default(),
+    providers: Default::default(),
+    agent: Default::default(),
+    execution: Default::default(),
+    policy: Default::default(),
+    daemon: Default::default(),
+    storage: Default::default(),
+    notifications: Default::default(),
+    remediation: Default::default(),
+    reports: Default::default(),
+    mcp: Default::default(),
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Language {
+    pub interface: String,
+    pub conversation: String,
+    pub notification: String,
+    pub report: String,
+    pub fallback: String,
+}
+defaults!(Language {
+    interface: "en".into(),
+    conversation: "auto".into(),
+    notification: "auto".into(),
+    report: "auto".into(),
+    fallback: "en".into(),
+});
+
+impl Language {
+    pub fn interface(&self) -> Lang {
+        Lang::resolve(&self.interface, &self.fallback)
+    }
+    pub fn notification(&self) -> Lang {
+        Lang::resolve(&self.notification, &self.fallback)
+    }
+    pub fn report(&self) -> Lang {
+        Lang::resolve(&self.report, &self.fallback)
+    }
+}
+
+/// Which provider and model to use, with optional per-task overrides written
+/// as `"provider/model"`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    pub provider: String,
+    pub name: String,
+    /// Tried in order when the selected model is unavailable.
+    pub fallback: Vec<String>,
+    /// Keys: `investigate`, `summarize`, `report`, `subagent`.
+    pub tasks: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Chat Completions: OpenAI, DeepSeek, vLLM and compatible servers.
+    #[default]
+    Openai,
+    Anthropic,
+    /// Deterministic scripted provider for tests and demonstrations.
+    Mock,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub base_url: String,
+    /// Secret reference: `env:NAME`, `file:/path` or `command:prog args`.
+    pub api_key: Option<String>,
+    pub models: Vec<String>,
+    pub headers: BTreeMap<String, String>,
+    pub context_window: usize,
+    pub max_output_tokens: u32,
+    pub temperature: Option<f32>,
+    pub supports_tools: bool,
+    pub supports_streaming: bool,
+    /// Name of the output limit field; newer OpenAI models require
+    /// `max_completion_tokens`.
+    pub max_tokens_field: String,
+    /// Extra top-level request fields, merged verbatim.
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
+    pub request_timeout_secs: u64,
+    /// Longest silence tolerated in the middle of a stream.
+    pub idle_timeout_secs: u64,
+    pub max_retries: u32,
+    /// Script file for `kind = "mock"`.
+    pub script: Option<PathBuf>,
+}
+defaults!(ProviderConfig {
+    kind: ProviderKind::Openai,
+    base_url: String::new(),
+    api_key: None,
+    models: vec![],
+    headers: BTreeMap::new(),
+    context_window: 128_000,
+    max_output_tokens: 8192,
+    temperature: None,
+    supports_tools: true,
+    supports_streaming: true,
+    max_tokens_field: "max_tokens".into(),
+    extra_body: Default::default(),
+    request_timeout_secs: 600,
+    idle_timeout_secs: 120,
+    max_retries: 4,
+    script: None,
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub max_steps: u32,
+    pub max_turn_tokens: u64,
+    pub max_turn_secs: u64,
+    /// Fraction of the context window that triggers compaction.
+    pub compact_at: f64,
+    /// Recent messages always kept verbatim by compaction.
+    pub keep_recent: usize,
+    /// Largest tool result placed in model context; the rest goes to a file.
+    pub max_result_bytes: usize,
+    pub max_parallel_tools: usize,
+    /// Identical tool calls allowed in one turn before the loop guard acts.
+    pub max_identical_calls: u32,
+    pub max_subagents: usize,
+    /// Extra instructions appended to the system prompt.
+    pub instructions: String,
+}
+defaults!(AgentConfig {
+    max_steps: 60,
+    max_turn_tokens: 2_000_000,
+    max_turn_secs: 3600,
+    compact_at: 0.75,
+    keep_recent: 12,
+    max_result_bytes: 24_000,
+    max_parallel_tools: 6,
+    max_identical_calls: 3,
+    max_subagents: 4,
+    instructions: String::new(),
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExecutionConfig {
+    /// `auto`, or a shell name reported by `doctor`.
+    pub shell: String,
+    /// `auto`, or an encoding label such as `euc-kr`.
+    pub encoding: String,
+    pub timeout_secs: u64,
+    pub max_timeout_secs: u64,
+    /// Bytes captured per stream; output beyond this is discarded.
+    pub max_output_bytes: usize,
+    pub max_background: usize,
+    /// Variables removed from child environments, in addition to those named
+    /// by secret references. `*` matches any suffix or prefix.
+    pub scrub_env: Vec<String>,
+}
+defaults!(ExecutionConfig {
+    shell: "auto".into(),
+    encoding: "auto".into(),
+    timeout_secs: 120,
+    max_timeout_secs: 3600,
+    max_output_bytes: 8 * 1024 * 1024,
+    max_background: 16,
+    scrub_env: ["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"].map(String::from).to_vec(),
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    ReadOnly,
+    #[default]
+    Interactive,
+    Supervised,
+    Autonomous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Profile for interactive use.
+    pub profile: Profile,
+    /// Profile for work the daemon starts by itself.
+    pub daemon_profile: Profile,
+    /// If not empty, only these tools exist (glob patterns).
+    pub allow_tools: Vec<String>,
+    pub deny_tools: Vec<String>,
+    /// Directories the file tools may write to, besides the workspace.
+    pub write_paths: Vec<PathBuf>,
+    /// Paths (globs) the agent may neither read nor write.
+    pub deny_paths: Vec<String>,
+    /// Restrict file reads to the workspace, `write_paths` and artifacts.
+    pub restrict_reads: bool,
+    /// Do not prompt for file edits inside the workspace.
+    pub auto_accept_edits: bool,
+    /// Commands an operator classifies explicitly. First match wins.
+    pub commands: Vec<CommandRule>,
+    /// Hosts network tools may reach (globs); empty means any public host.
+    pub allow_hosts: Vec<String>,
+    /// Allow network tools to reach loopback and private addresses.
+    pub allow_private_hosts: bool,
+    pub approval_timeout_secs: u64,
+}
+defaults!(PolicyConfig {
+    profile: Profile::Interactive,
+    daemon_profile: Profile::Supervised,
+    allow_tools: vec![],
+    deny_tools: vec![],
+    write_paths: vec![],
+    deny_paths: ["**/.ssh/**", "**/.gnupg/**", "**/.aws/credentials", "/etc/shadow*", "**/id_rsa*", "**/id_ed25519*"]
+        .map(String::from)
+        .to_vec(),
+    restrict_reads: false,
+    auto_accept_edits: false,
+    commands: vec![],
+    allow_hosts: vec![],
+    allow_private_hosts: true,
+    approval_timeout_secs: 900,
+});
+
+/// Operator classification of a command by program and leading arguments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandRule {
+    /// Program name without directory or `.exe`.
+    pub program: String,
+    /// Glob per leading argument. A rule only matches when the command has
+    /// exactly this many arguments, unless `any_args` is set.
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub any_args: bool,
+    /// `R0` to `R5`.
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub event_queue: usize,
+    pub max_investigations: usize,
+    pub investigation_cooldown_secs: u64,
+    /// Resident memory above which new investigations are refused.
+    pub memory_soft_mb: u64,
+    /// Resident memory above which the daemon exits for its supervisor to restart.
+    pub memory_hard_mb: u64,
+    pub stall_secs: u64,
+    pub shutdown_grace_secs: u64,
+    /// Unclean starts within ten minutes that trigger safe mode.
+    pub safe_mode_after: u32,
+}
+defaults!(DaemonConfig {
+    event_queue: 1024,
+    max_investigations: 2,
+    investigation_cooldown_secs: 300,
+    memory_soft_mb: 1024,
+    memory_hard_mb: 2048,
+    stall_secs: 120,
+    shutdown_grace_secs: 15,
+    safe_mode_after: 4,
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    pub event_retention_days: u32,
+    pub session_retention_days: u32,
+    pub audit_retention_days: u32,
+    pub artifact_quota_mb: u64,
+    pub log_files: usize,
+    pub log_level: String,
+}
+defaults!(StorageConfig {
+    event_retention_days: 30,
+    session_retention_days: 180,
+    audit_retention_days: 365,
+    artifact_quota_mb: 512,
+    log_files: 14,
+    log_level: "info".into(),
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationConfig {
+    pub channels: BTreeMap<String, ChannelConfig>,
+    pub max_retries: u32,
+    pub dedup_secs: u64,
+    /// Re-notify `escalation_channels` if a P0/P1 incident is not acknowledged.
+    pub escalate_after_secs: u64,
+    pub escalation_channels: Vec<String>,
+}
+defaults!(NotificationConfig {
+    channels: BTreeMap::new(),
+    max_retries: 4,
+    dedup_secs: 300,
+    escalate_after_secs: 900,
+    escalation_channels: vec![],
+});
+
+// `deny_unknown_fields` cannot be combined with `flatten`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    #[serde(flatten)]
+    pub kind: ChannelKind,
+    /// Least severe level delivered: `P0` only critical, `P4` everything.
+    #[serde(default = "p4")]
+    pub min_severity: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub language: Option<String>,
+}
+fn p4() -> String {
+    "P4".into()
+}
+fn yes() -> bool {
+    true
+}
+
+/// `url`, `token` and `password` are secret references.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChannelKind {
+    Console,
+    Desktop,
+    Webhook {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    Slack {
+        url: String,
+    },
+    Teams {
+        url: String,
+    },
+    Telegram {
+        token: String,
+        chat_id: String,
+        #[serde(default)]
+        api_base: Option<String>,
+    },
+    Email {
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        from: String,
+        to: Vec<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        /// `starttls` (default), `tls`, or `none` for a trusted local relay.
+        #[serde(default)]
+        security: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemediationConfig {
+    pub enabled: bool,
+    /// Limit across all actions, a brake on cascading restarts.
+    pub max_total_per_hour: u32,
+    pub actions: Vec<RemediationAction>,
+}
+defaults!(RemediationConfig { enabled: true, max_total_per_hour: 10, actions: vec![] });
+
+/// A pre-authorized, bounded action (risk class R2). Only operators define
+/// these; the agent can run them by name but not change them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemediationAction {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Program and arguments, run without a shell.
+    pub command: Vec<String>,
+    /// Lock name; two actions on one resource never overlap.
+    pub resource: String,
+    /// Must exit 0 before the action runs.
+    #[serde(default)]
+    pub precondition: Vec<String>,
+    /// Must exit 0 for the action to count as a recovery.
+    pub verify: Vec<String>,
+    #[serde(default)]
+    pub rollback: Vec<String>,
+    #[serde(default = "n3")]
+    pub max_per_hour: u32,
+    #[serde(default = "n60")]
+    pub cooldown_secs: u64,
+    #[serde(default = "n60")]
+    pub timeout_secs: u64,
+    #[serde(default = "n5")]
+    pub verify_attempts: u32,
+    #[serde(default = "n2")]
+    pub verify_delay_secs: u64,
+    /// Safe to run again after an interruption.
+    #[serde(default)]
+    pub idempotent: bool,
+}
+fn n2() -> u64 {
+    2
+}
+fn n3() -> u32 {
+    3
+}
+fn n5() -> u32 {
+    5
+}
+fn n60() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReportConfig {
+    /// Add a model-written interpretation when a provider is available.
+    pub narrative: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// Program and arguments of a stdio server.
+    pub command: Vec<String>,
+    /// Streamable HTTP endpoint; used when `command` is empty.
+    pub url: String,
+    pub env: BTreeMap<String, String>,
+    /// Secret reference sent as a bearer token to an HTTP server.
+    pub auth_token: Option<String>,
+    pub enabled: bool,
+    /// Risk class of this server's tools unless overridden.
+    pub risk: String,
+    pub tool_risk: BTreeMap<String, String>,
+    pub timeout_secs: u64,
+}
+defaults!(McpServerConfig {
+    command: vec![],
+    url: String::new(),
+    env: BTreeMap::new(),
+    auth_token: None,
+    enabled: true,
+    risk: "R3".into(),
+    tool_risk: BTreeMap::new(),
+    timeout_secs: 60,
+});
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {0}: {1}")]
+    Read(PathBuf, std::io::Error),
+    #[error("cannot write {0}: {1}")]
+    Write(PathBuf, std::io::Error),
+    #[error("invalid configuration in {0}: {1}")]
+    Parse(PathBuf, String),
+    #[error("configuration version {0} is newer than this program supports ({CONFIG_VERSION})")]
+    TooNew(i64),
+    #[error("{0}")]
+    Edit(String),
+}
+
+/// Upgrade an older document. Version 1 had `[agent] profile` and
+/// `[llm] provider/model`; version 2 has `[policy] profile` and `[model]`.
+pub fn migrate(doc: &mut toml::Table) -> Result<bool, ConfigError> {
+    let version = doc.get("version").and_then(|v| v.as_integer()).unwrap_or(CONFIG_VERSION);
+    if version > CONFIG_VERSION {
+        return Err(ConfigError::TooNew(version));
+    }
+    if version < 2 {
+        if let Some(toml::Value::Table(llm)) = doc.remove("llm") {
+            let model = doc.entry("model").or_insert_with(|| toml::Table::new().into());
+            if let Some(m) = model.as_table_mut() {
+                for (old, new) in [("provider", "provider"), ("model", "name")] {
+                    if let Some(v) = llm.get(old) {
+                        m.entry(new).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
+        let profile = doc.get_mut("agent").and_then(|a| a.as_table_mut()).and_then(|a| a.remove("profile"));
+        if let Some(p) = profile {
+            let policy = doc.entry("policy").or_insert_with(|| toml::Table::new().into());
+            if let Some(t) = policy.as_table_mut() {
+                t.entry("profile").or_insert(p);
+            }
+        }
+        doc.insert("version".into(), CONFIG_VERSION.into());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+impl Config {
+    /// Load the file, or defaults if it does not exist.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match std::fs::read_to_string(path) {
+            // Windows editors commonly write a byte order mark.
+            Ok(s) => Self::parse(s.trim_start_matches('\u{feff}'), path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(ConfigError::Read(path.into(), e)),
+        }
+    }
+
+    pub fn parse(src: &str, path: &Path) -> Result<Self, ConfigError> {
+        let err = |e: toml::de::Error| ConfigError::Parse(path.into(), e.to_string());
+        let mut doc: toml::Table = toml::from_str(src).map_err(err)?;
+        if migrate(&mut doc)? {
+            doc.try_into().map_err(err)
+        } else {
+            // Parse the original text so that errors carry line numbers.
+            toml::from_str(src).map_err(err)
+        }
+    }
+
+    /// Semantic problems that parsing cannot catch.
+    pub fn validate(&self) -> Vec<String> {
+        let mut out = vec![];
+        let mut bad = |m: String| out.push(m);
+        for (key, v) in [
+            ("interface", &self.language.interface),
+            ("conversation", &self.language.conversation),
+            ("notification", &self.language.notification),
+            ("report", &self.language.report),
+            ("fallback", &self.language.fallback),
+        ] {
+            // Conversation may be any language the model speaks.
+            if key != "conversation" && v != "auto" && Lang::parse(v).is_none() {
+                bad(format!("language.{key}: unsupported value {v:?} (use auto, en or ko)"));
+            }
+        }
+        if !self.model.provider.is_empty() && !self.providers.contains_key(&self.model.provider) {
+            bad(format!("model.provider: no [providers.{}] section", self.model.provider));
+        }
+        for m in self.model.fallback.iter().chain(self.model.tasks.values()) {
+            let p = m.split_once('/').map_or(self.model.provider.as_str(), |(p, _)| p);
+            if !self.providers.contains_key(p) {
+                bad(format!("model reference {m:?}: unknown provider {p:?}"));
+            }
+        }
+        for (name, p) in &self.providers {
+            if p.kind != ProviderKind::Mock && !p.base_url.starts_with("http://") && !p.base_url.starts_with("https://")
+            {
+                bad(format!("providers.{name}.base_url must be an http(s) URL"));
+            }
+            if let Some(k) = &p.api_key
+                && let Err(e) = secret::validate(k)
+            {
+                bad(format!("providers.{name}.api_key: {e}"));
+            }
+        }
+        if !(0.1..=0.95).contains(&self.agent.compact_at) {
+            bad("agent.compact_at must be between 0.1 and 0.95".into());
+        }
+        for r in &self.policy.commands {
+            if parse_risk(&r.risk).is_none() {
+                bad(format!("policy.commands: invalid risk {:?} for {}", r.risk, r.program));
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        for a in &self.remediation.actions {
+            if !names.insert(&a.name) {
+                bad(format!("remediation action {:?} is defined twice", a.name));
+            }
+            if a.command.is_empty() {
+                bad(format!("remediation action {:?}: command is empty", a.name));
+            }
+            if a.verify.is_empty() {
+                bad(format!(
+                    "remediation action {:?}: verify is required; an unverified action cannot count as recovery",
+                    a.name
+                ));
+            }
+        }
+        for (name, c) in &self.notifications.channels {
+            if parse_severity(&c.min_severity).is_none() {
+                bad(format!("notifications.channels.{name}.min_severity: use P0 to P4"));
+            }
+            let refs: Vec<&String> = match &c.kind {
+                ChannelKind::Webhook { url, .. } | ChannelKind::Slack { url } | ChannelKind::Teams { url } => vec![url],
+                ChannelKind::Telegram { token, .. } => vec![token],
+                ChannelKind::Email { password: Some(p), .. } => vec![p],
+                _ => vec![],
+            };
+            for r in refs {
+                if let Err(e) = secret::validate(r) {
+                    bad(format!("notifications.channels.{name}: {e}"));
+                }
+            }
+        }
+        for c in &self.notifications.escalation_channels {
+            if !self.notifications.channels.contains_key(c) {
+                bad(format!("notifications.escalation_channels: unknown channel {c:?}"));
+            }
+        }
+        for (name, m) in &self.mcp {
+            if m.command.is_empty() == m.url.is_empty() {
+                bad(format!("mcp.{name}: set exactly one of command or url"));
+            }
+            for r in m.tool_risk.values().chain([&m.risk]) {
+                if parse_risk(r).is_none() {
+                    bad(format!("mcp.{name}: invalid risk {r:?}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Environment variables that hold credentials for this program.
+    pub fn secret_env_names(&self) -> Vec<String> {
+        let mut refs: Vec<&str> = self.providers.values().filter_map(|p| p.api_key.as_deref()).collect();
+        refs.extend(self.mcp.values().filter_map(|m| m.auth_token.as_deref()));
+        for c in self.notifications.channels.values() {
+            match &c.kind {
+                ChannelKind::Webhook { url, .. } | ChannelKind::Slack { url } | ChannelKind::Teams { url } => {
+                    refs.push(url)
+                }
+                ChannelKind::Telegram { token, .. } => refs.push(token),
+                ChannelKind::Email { password: Some(p), .. } => refs.push(p),
+                _ => {}
+            }
+        }
+        refs.into_iter().filter_map(secret::env_var).map(String::from).collect()
+    }
+}
+
+pub fn parse_risk(s: &str) -> Option<u8> {
+    level(s, 'R', 5)
+}
+pub fn parse_severity(s: &str) -> Option<u8> {
+    level(s, 'P', 4)
+}
+fn level(s: &str, prefix: char, max: u8) -> Option<u8> {
+    let rest = s.strip_prefix([prefix, prefix.to_ascii_lowercase()])?;
+    rest.parse().ok().filter(|n| *n <= max)
+}
+
+/// Change one dotted key in the file, keeping comments and layout. The result
+/// must still parse, otherwise the file is left untouched.
+pub fn set_value(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("version = {CONFIG_VERSION}\n"),
+        Err(e) => return Err(ConfigError::Read(path.into(), e)),
+    };
+    let mut doc: toml_edit::DocumentMut =
+        src.trim_start_matches('\u{feff}').parse().map_err(|e| ConfigError::Parse(path.into(), format!("{e}")))?;
+    let parts: Vec<&str> = key.split('.').collect();
+    let (last, parents) = parts.split_last().ok_or_else(|| ConfigError::Edit("empty key".into()))?;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for p in parents {
+        table = table
+            .entry(p)
+            .or_insert_with(|| {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml_edit::Item::Table(t)
+            })
+            .as_table_like_mut()
+            .ok_or_else(|| ConfigError::Edit(format!("{p} is not a table")))?;
+    }
+    // Accept TOML literals; anything else is a string.
+    let v: toml_edit::Value = value.parse().unwrap_or_else(|_| value.into());
+    table.insert(last, toml_edit::value(v));
+    let out = doc.to_string();
+    Config::parse(&out, path)?;
+    write_private(path, &out)
+}
+
+/// Write through a temporary file so a crash never leaves a partial file.
+pub fn write_private(path: &Path, content: &str) -> Result<(), ConfigError> {
+    let err = |e| ConfigError::Write(path.into(), e);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, content).map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+    }
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<Config, ConfigError> {
+        Config::parse(s, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn defaults_are_valid_and_round_trip() {
+        let c = Config::default();
+        assert!(c.validate().is_empty());
+        let s = toml::to_string(&c).unwrap();
+        assert!(parse(&s).unwrap().validate().is_empty());
+    }
+
+    #[test]
+    fn migrates_version_one() {
+        let c =
+            parse("version = 1\n[llm]\nprovider='ds'\nmodel='m'\n[agent]\nprofile='read_only'\nmax_steps=5\n").unwrap();
+        assert_eq!((c.model.provider.as_str(), c.model.name.as_str()), ("ds", "m"));
+        assert_eq!(c.policy.profile, Profile::ReadOnly);
+        assert_eq!((c.agent.max_steps, c.version), (5, CONFIG_VERSION));
+        assert!(matches!(parse("version = 99"), Err(ConfigError::TooNew(99))));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_raw_secrets() {
+        assert!(parse("[agent]\nmax_stepz = 1").is_err());
+        let c = parse("[providers.x]\nbase_url='https://e.x'\napi_key='sk-raw-key-value'").unwrap();
+        assert!(c.validate().iter().any(|m| m.contains("raw secrets")));
+    }
+
+    #[test]
+    fn validates_channels_actions_and_mcp() {
+        let c = parse(
+            r#"
+            [notifications.channels.ops]
+            type = "slack"
+            url = "env:SLACK_URL"
+            min_severity = "P1"
+            [notifications.channels.bad]
+            type = "webhook"
+            url = "https://raw"
+            [[remediation.actions]]
+            name = "a"
+            command = ["true"]
+            resource = "x"
+            verify = []
+            [mcp.both]
+            "#,
+        )
+        .unwrap();
+        let p = c.validate();
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert_eq!(c.secret_env_names(), ["SLACK_URL"]);
+    }
+
+    #[test]
+    fn set_value_keeps_comments_and_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("한글 설정.toml");
+        std::fs::write(&f, "# keep me\n[agent]\nmax_steps = 5 # note\n").unwrap();
+        set_value(&f, "agent.max_steps", "9").unwrap();
+        set_value(&f, "model.name", "my-model").unwrap();
+        let s = std::fs::read_to_string(&f).unwrap();
+        assert!(s.contains("# keep me") && s.contains("max_steps = 9"));
+        assert_eq!(Config::load(&f).unwrap().model.name, "my-model");
+        assert!(set_value(&f, "agent.max_steps", "many").is_err());
+        assert_eq!(Config::load(&f).unwrap().agent.max_steps, 9);
+    }
+}

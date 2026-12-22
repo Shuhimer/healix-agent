@@ -1,0 +1,250 @@
+//! Long-running background processes started by the agent.
+use crate::exec::ExecSpec;
+use anyhow::{Result, bail};
+use healix_core::text;
+use serde::Serialize;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+const BUFFER: usize = 1024 * 1024;
+const KEEP_FINISHED: usize = 32;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessInfo {
+    pub id: String,
+    pub command: String,
+    pub pid: u32,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub runtime_secs: u64,
+    /// Total bytes produced so far; pass as `since` to read only newer output.
+    pub output_bytes: u64,
+}
+
+struct Output {
+    buf: VecDeque<u8>,
+    total: u64,
+}
+
+struct Entry {
+    command: String,
+    pid: u32,
+    started: Instant,
+    output: Arc<Mutex<Output>>,
+    done: watch::Receiver<Option<Option<i32>>>,
+    stop: tokio_util::sync::CancellationToken,
+    stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
+}
+
+/// Owns every background process; dropping it stops them all.
+#[derive(Default)]
+pub struct ProcessManager {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    next: std::sync::atomic::AtomicU32,
+}
+
+impl ProcessManager {
+    pub fn start(&self, spec: ExecSpec, label: &str, max: usize) -> Result<ProcessInfo> {
+        if self.list().iter().filter(|p| p.running).count() >= max {
+            bail!("the limit of {max} background processes is reached; stop one first");
+        }
+        let mut run = spec.spawn_with_stdin()?;
+        let output = Arc::new(Mutex::new(Output { buf: VecDeque::new(), total: 0 }));
+        let out = pump(run.child.stdout.take(), output.clone());
+        let err = pump(run.child.stderr.take(), output.clone());
+        let stdin = Arc::new(tokio::sync::Mutex::new(run.child.stdin.take()));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (tx, done) = watch::channel(None);
+        let pid = run.pid;
+        let cancelled = stop.clone();
+        tokio::spawn(async move {
+            let code = tokio::select! {
+                s = run.child.wait() => s.ok().and_then(|s| s.code()),
+                _ = cancelled.cancelled() => {
+                    run.terminate().await;
+                    run.child.try_wait().ok().flatten().and_then(|s| s.code())
+                }
+            };
+            run.tree.kill();
+            for t in [out, err] {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), t).await;
+            }
+            let _ = tx.send(Some(code));
+        });
+        let id = format!("proc_{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let entry = Entry { command: label.into(), pid, started: Instant::now(), output, done, stop, stdin };
+        let info = entry.info(&id);
+        let mut map = self.map();
+        let finished: Vec<String> =
+            map.iter().filter(|(_, e)| e.done.borrow().is_some()).map(|(k, _)| k.clone()).collect();
+        if finished.len() >= KEEP_FINISHED {
+            map.remove(&finished[0]);
+        }
+        map.insert(id, entry);
+        Ok(info)
+    }
+
+    fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn list(&self) -> Vec<ProcessInfo> {
+        self.map().iter().map(|(id, e)| e.info(id)).collect()
+    }
+
+    pub fn status(&self, id: &str) -> Result<ProcessInfo> {
+        match self.map().get(id) {
+            Some(e) => Ok(e.info(id)),
+            None => bail!("no background process {id:?}"),
+        }
+    }
+
+    /// Output produced after byte offset `since`, and the new offset.
+    pub fn output(&self, id: &str, since: u64) -> Result<(String, u64)> {
+        let map = self.map();
+        let Some(e) = map.get(id) else { bail!("no background process {id:?}") };
+        let o = e.output.lock().unwrap_or_else(|e| e.into_inner());
+        let start = o.total - o.buf.len() as u64;
+        let skip = since.saturating_sub(start).min(o.buf.len() as u64) as usize;
+        let bytes: Vec<u8> = o.buf.iter().skip(skip).copied().collect();
+        let fallback = crate::sys::legacy_encoding_label().and_then(|l| text::Encoding::for_label(l.as_bytes()));
+        let mut s = text::decode(&bytes, "auto", fallback);
+        if since < start {
+            s.insert_str(0, &format!("[... {} earlier bytes discarded ...]\n", start - since));
+        }
+        Ok((s, o.total))
+    }
+
+    pub async fn write_stdin(&self, id: &str, input: &str) -> Result<()> {
+        let stdin = match self.map().get(id) {
+            Some(e) => e.stdin.clone(),
+            None => bail!("no background process {id:?}"),
+        };
+        match stdin.lock().await.as_mut() {
+            Some(s) => Ok(s.write_all(input.as_bytes()).await?),
+            None => bail!("standard input of {id} is closed"),
+        }
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<ProcessInfo> {
+        let mut done = match self.map().get(id) {
+            Some(e) => {
+                e.stop.cancel();
+                e.done.clone()
+            }
+            None => bail!("no background process {id:?}"),
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), done.wait_for(Option::is_some)).await;
+        self.status(id)
+    }
+
+    pub async fn stop_all(&self) {
+        let ids: Vec<String> = self.list().into_iter().filter(|p| p.running).map(|p| p.id).collect();
+        for id in &ids {
+            if let Some(e) = self.map().get(id) {
+                e.stop.cancel();
+            }
+        }
+        for id in &ids {
+            let _ = self.stop(id).await;
+        }
+    }
+}
+
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        for e in self.map().values() {
+            if e.done.borrow().is_none() {
+                #[cfg(unix)]
+                crate::exec::Tree::from_pid(e.pid).kill();
+                e.stop.cancel();
+            }
+        }
+    }
+}
+
+impl Entry {
+    fn info(&self, id: &str) -> ProcessInfo {
+        let done = *self.done.borrow();
+        ProcessInfo {
+            id: id.into(),
+            command: self.command.clone(),
+            pid: self.pid,
+            running: done.is_none(),
+            exit_code: done.flatten(),
+            runtime_secs: self.started.elapsed().as_secs(),
+            output_bytes: self.output.lock().unwrap_or_else(|e| e.into_inner()).total,
+        }
+    }
+}
+
+fn pump(src: Option<impl AsyncRead + Unpin + Send + 'static>, out: Arc<Mutex<Output>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(mut src) = src else { return };
+        let mut buf = vec![0; 8192];
+        while let Ok(n) = src.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+            o.total += n as u64;
+            o.buf.extend(&buf[..n]);
+            let excess = o.buf.len().saturating_sub(BUFFER);
+            o.buf.drain(..excess);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shell;
+    use std::time::Duration;
+
+    fn sh(unix: &str, win: &str) -> ExecSpec {
+        Shell::select("auto").unwrap().command(if cfg!(windows) { win } else { unix })
+    }
+
+    async fn wait_for(pm: &ProcessManager, id: &str, needle: &str) -> String {
+        for _ in 0..200 {
+            let (s, _) = pm.output(id, 0).unwrap();
+            if s.contains(needle) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no {needle:?} in {:?}", pm.output(id, 0));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_output_and_stop() {
+        let pm = ProcessManager::default();
+        let p = pm.start(sh("echo ready; sleep 60", "'ready'; Start-Sleep 60"), "svc", 1).unwrap();
+        wait_for(&pm, &p.id, "ready").await;
+        assert!(pm.start(sh("true", "1"), "second", 1).is_err(), "limit enforced");
+        let (_, off) = pm.output(&p.id, 0).unwrap();
+        assert_eq!(pm.output(&p.id, off).unwrap().0, "");
+        let s = pm.stop(&p.id).await.unwrap();
+        assert!(!s.running);
+        assert!(pm.status("proc_999").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_and_exit_code() {
+        let pm = ProcessManager::default();
+        let p = pm.start(sh("read x; echo got $x; exit 4", ""), "r", 4).unwrap();
+        pm.write_stdin(&p.id, "한글\n").await.unwrap();
+        wait_for(&pm, &p.id, "got 한글").await;
+        for _ in 0..100 {
+            if !pm.status(&p.id).unwrap().running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pm.status(&p.id).unwrap().exit_code, Some(4));
+    }
+}

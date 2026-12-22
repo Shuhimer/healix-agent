@@ -1,0 +1,496 @@
+//! Embedded SQLite database: opening, migrations, audit log, approvals,
+//! locks, retention, backup and integrity checks.
+//!
+//! Domain queries live next to their domain logic and go through [`Db::with`].
+use anyhow::{Context, Result, bail};
+use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
+pub use rusqlite;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::ValueRef};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MIGRATIONS: &[&str] = &[include_str!("migrations/001_initial.sql"), include_str!("migrations/002_learning.sql")];
+
+/// Cheap to clone. Calls are short and serialized by a mutex; several
+/// processes may use the same file because it runs in WAL mode.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+pub fn latest_version() -> usize {
+    MIGRATIONS.len()
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let existed = path.exists();
+        let conn = Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let db = Self::init(conn, path.into(), existed)?;
+        Ok(db)
+    }
+
+    pub fn memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, ":memory:".into(), false)
+    }
+
+    fn init(conn: Connection, path: PathBuf, existed: bool) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(10))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+            .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
+        let db = Self { conn: Arc::new(Mutex::new(conn)), path };
+        db.migrate(existed)?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Run a closure with the connection.
+    pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f(&conn)?)
+    }
+
+    /// Run a closure in a write transaction, rolled back on error.
+    pub fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
+        self.with(|c| c.execute(sql, p))
+    }
+
+    /// Run a query and return each row as a JSON object. Text columns holding
+    /// JSON arrays or objects are returned parsed.
+    pub fn rows(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Value>> {
+        self.with(|c| c.prepare_cached(sql)?.query_map(p, row_json)?.collect())
+    }
+
+    pub fn row(&self, sql: &str, p: impl rusqlite::Params) -> Result<Option<Value>> {
+        self.with(|c| c.prepare_cached(sql)?.query_row(p, row_json).optional())
+    }
+
+    pub fn count(&self, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
+        self.with(|c| c.prepare_cached(sql)?.query_row(p, |r| Ok(r.get::<_, Option<i64>>(0)?.unwrap_or(0))))
+    }
+
+    pub fn schema_version(&self) -> Result<usize> {
+        self.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).map(|v| v as usize)
+    }
+
+    fn migrate(&self, existed: bool) -> Result<()> {
+        let current = self.schema_version()?;
+        if current > MIGRATIONS.len() {
+            bail!("database schema {current} was written by a newer version (this one supports {})", MIGRATIONS.len());
+        }
+        if current == MIGRATIONS.len() {
+            return Ok(());
+        }
+        if existed && current > 0 {
+            let dest = self.path.with_extension(format!("pre-v{}.bak", MIGRATIONS.len()));
+            self.backup(&dest).context("backing up before migration")?;
+        }
+        self.tx(|c| {
+            // Another process may have migrated while this one waited for the lock.
+            let current: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+                c.execute_batch(sql).with_context(|| format!("migration {}", i + 1))?;
+            }
+            c.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+            Ok(())
+        })
+    }
+
+    // ---- key/value ----
+
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        self.with(|c| c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0)).optional())
+    }
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.exec(
+            "INSERT INTO kv VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=?2, updated_at=?3",
+            params![key, value, now()],
+        )?;
+        Ok(())
+    }
+    pub fn unset(&self, key: &str) -> Result<()> {
+        self.exec("DELETE FROM kv WHERE key=?1", [key])?;
+        Ok(())
+    }
+
+    // ---- audit ----
+
+    /// Append a hash-chained record. Secrets are redacted here so no caller
+    /// can forget to.
+    pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &Value) -> Result<()> {
+        let detail = redact::redact_json(detail).to_string();
+        let target = redact::redact(target);
+        self.tx(|c| {
+            let prev: String = c
+                .query_row("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+                .optional()?
+                .or(c.query_row("SELECT value FROM kv WHERE key='audit_anchor'", [], |r| r.get(0)).optional()?)
+                .unwrap_or_default();
+            let at = now();
+            let hash = audit_hash(&prev, &at, actor, action, &target, &detail);
+            c.execute(
+                "INSERT INTO audit(at,actor,action,target,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![at, actor, action, target, detail, prev, hash],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Recompute the chain; returns the number of records or the first bad one.
+    pub fn verify_audit(&self) -> Result<std::result::Result<u64, i64>> {
+        let mut prev = self.get("audit_anchor")?.unwrap_or_default();
+        self.with(|c| {
+            let mut st =
+                c.prepare("SELECT seq,at,actor,action,target,detail,prev_hash,hash FROM audit ORDER BY seq")?;
+            let mut rows = st.query([])?;
+            let mut n = 0;
+            while let Some(r) = rows.next()? {
+                let s = |i| r.get::<_, String>(i);
+                let hash = audit_hash(&prev, &s(1)?, &s(2)?, &s(3)?, &s(4)?, &s(5)?);
+                if s(6)? != prev || s(7)? != hash {
+                    return Ok(Err(r.get(0)?));
+                }
+                prev = hash;
+                n += 1;
+            }
+            Ok(Ok(n))
+        })
+    }
+
+    // ---- approvals ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_approval(
+        &self,
+        session: &str,
+        incident: Option<&str>,
+        tool: &str,
+        args: &Value,
+        risk: &str,
+        fingerprint: &str,
+        reason: &str,
+        ttl: Duration,
+    ) -> Result<String> {
+        let id = new_id("apr");
+        let expires = fmt_time(chrono::Utc::now() + ttl);
+        self.exec(
+            "INSERT INTO approvals(id,session_id,incident_id,tool,args,risk,fingerprint,reason,requested_at,expires_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                id,
+                session,
+                incident,
+                tool,
+                redact::redact_json(args).to_string(),
+                risk,
+                fingerprint,
+                reason,
+                now(),
+                expires
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Decide a pending approval. Returns false if it is not pending any more.
+    pub fn decide_approval(&self, id: &str, approve: bool, by: &str) -> Result<bool> {
+        self.expire_approvals()?;
+        let status = if approve { "approved" } else { "denied" };
+        let n = self.exec(
+            "UPDATE approvals SET status=?2, decided_at=?3, decided_by=?4 WHERE id=?1 AND status='pending'",
+            params![id, status, now(), by],
+        )?;
+        if n > 0 {
+            self.audit(by, &format!("approval.{status}"), id, &Value::Null)?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn approval_status(&self, id: &str) -> Result<String> {
+        self.expire_approvals()?;
+        self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
+    }
+
+    /// Use up an approval for exactly this action. Each approval authorizes a
+    /// single execution, even if several processes race for it.
+    pub fn consume_approval(&self, fingerprint: &str) -> Result<bool> {
+        let n = self.exec(
+            "UPDATE approvals SET status='used' WHERE id=(SELECT id FROM approvals
+             WHERE fingerprint=?1 AND status='approved' AND expires_at>?2 ORDER BY decided_at LIMIT 1)",
+            params![fingerprint, now()],
+        )?;
+        Ok(n > 0)
+    }
+
+    fn expire_approvals(&self) -> Result<()> {
+        self.exec("UPDATE approvals SET status='expired' WHERE status='pending' AND expires_at<=?1", [now()])?;
+        Ok(())
+    }
+
+    // ---- locks ----
+
+    /// Take a named lock unless someone else holds an unexpired one.
+    pub fn lock(&self, resource: &str, owner: &str, ttl: Duration) -> Result<bool> {
+        let n = self.exec(
+            "INSERT INTO locks VALUES(?1,?2,?3) ON CONFLICT(resource) DO UPDATE SET owner=?2, expires_at=?3
+             WHERE locks.owner=?2 OR locks.expires_at<=?4",
+            params![resource, owner, fmt_time(chrono::Utc::now() + ttl), now()],
+        )?;
+        Ok(n > 0)
+    }
+    pub fn unlock(&self, resource: &str, owner: &str) -> Result<()> {
+        self.exec("DELETE FROM locks WHERE resource=?1 AND owner=?2", params![resource, owner])?;
+        Ok(())
+    }
+
+    // ---- maintenance ----
+
+    pub fn backup(&self, dest: &Path) -> Result<()> {
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = dest.with_extension("partial");
+        let _ = std::fs::remove_file(&tmp);
+        self.with(|c| c.backup("main", &tmp, None))?;
+        check_file(&tmp)?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    }
+
+    /// Replace the database with a verified backup. The previous file is kept
+    /// beside it. Nothing else may have the database open.
+    pub fn restore(path: &Path, from: &Path) -> Result<PathBuf> {
+        check_file(from)?;
+        let stamp = now().replace([':', '.'], "-");
+        let kept = path.with_extension(format!("replaced-{stamp}.db"));
+        for ext in ["", "-wal", "-shm"] {
+            let f = PathBuf::from(format!("{}{ext}", path.display()));
+            if f.exists() {
+                std::fs::rename(&f, format!("{}{ext}", kept.display()))?;
+            }
+        }
+        std::fs::copy(from, path)?;
+        Self::open(path)?;
+        Ok(kept)
+    }
+
+    pub fn integrity(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut out: Vec<String> =
+                c.prepare("PRAGMA quick_check(20)")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            out.retain(|s| s != "ok");
+            let fk: i64 = c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if fk > 0 {
+                out.push(format!("{fk} foreign key violations"));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Export every table as one JSON object.
+    pub fn export(&self) -> Result<Value> {
+        let tables = self
+            .rows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", [])?;
+        let mut out = serde_json::Map::new();
+        out.insert("schema_version".into(), json!(self.schema_version()?));
+        for t in tables {
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            out.insert(name.clone(), Value::Array(self.rows(&format!("SELECT * FROM \"{name}\""), [])?));
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// Delete data older than its retention period. Incidents and their
+    /// timelines are kept.
+    pub fn retention(&self, event_days: u32, session_days: u32, audit_days: u32) -> Result<Value> {
+        let cut = |days: u32| fmt_time(chrono::Utc::now() - chrono::Duration::days(days.into()));
+        let (ev, se, au) = (cut(event_days), cut(session_days), cut(audit_days));
+        self.tx(|c| {
+            let mut out = serde_json::Map::new();
+            let mut del = |name: &str, sql: &str, p: &str| -> Result<()> {
+                let n = c.execute(sql, [p])?;
+                out.insert(name.into(), json!(n));
+                Ok(())
+            };
+            del("events", "DELETE FROM events WHERE created_at<?1 AND handled<>'pending'", &ev)?;
+            del("samples", "DELETE FROM samples WHERE at<?1", &ev)?;
+            del("schedule_runs", "DELETE FROM schedule_runs WHERE started_at<?1 AND finished_at IS NOT NULL", &ev)?;
+            del("notifications", "DELETE FROM notifications WHERE created_at<?1 AND status<>'pending'", &ev)?;
+            del("sessions", "DELETE FROM sessions WHERE updated_at<?1", &se)?;
+            del("tool_executions", "DELETE FROM tool_executions WHERE started_at<?1", &se)?;
+            let anchor: Option<String> = c
+                .query_row("SELECT hash FROM audit WHERE at<?1 ORDER BY seq DESC LIMIT 1", [&au], |r| r.get(0))
+                .optional()?;
+            if let Some(hash) = anchor {
+                c.execute("INSERT INTO kv VALUES('retention_running','1',?1)", [now()])?;
+                c.execute("DELETE FROM audit WHERE seq<=(SELECT seq FROM audit WHERE hash=?1)", [&hash])?;
+                c.execute("DELETE FROM kv WHERE key='retention_running'", [])?;
+                c.execute("INSERT OR REPLACE INTO kv VALUES('audit_anchor',?1,?2)", params![hash, now()])?;
+            }
+            Ok(Value::Object(out))
+        })
+    }
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let r: String = c.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).context("not a valid database")?;
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if r != "ok" || v == 0 {
+        bail!("{} is not a usable backup ({r}, schema {v})", path.display());
+    }
+    Ok(())
+}
+
+fn audit_hash(prev: &str, at: &str, actor: &str, action: &str, target: &str, detail: &str) -> String {
+    sha256_hex(json!([prev, at, actor, action, target, detail]).to_string())
+}
+
+fn row_json(r: &Row) -> rusqlite::Result<Value> {
+    let mut m = serde_json::Map::new();
+    let st: &rusqlite::Statement = r.as_ref();
+    for i in 0..st.column_count() {
+        let v = match r.get_ref(i)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) => json!(n),
+            ValueRef::Real(f) => json!(f),
+            ValueRef::Blob(b) => json!(format!("<{} bytes>", b.len())),
+            ValueRef::Text(t) => {
+                let s = String::from_utf8_lossy(t);
+                if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                    serde_json::from_str(&s).unwrap_or_else(|_| json!(s))
+                } else {
+                    json!(s)
+                }
+            }
+        };
+        m.insert(st.column_name(i)?.to_string(), v);
+    }
+    Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_old_schema_and_keeps_data_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("데이터.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute("INSERT INTO kv VALUES('k','v','t')", []).unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), latest_version());
+        assert_eq!(db.get("k").unwrap().as_deref(), Some("v"));
+        assert!(p.with_extension(format!("pre-v{}.bak", latest_version())).exists());
+        db.exec("PRAGMA user_version=999", []).unwrap();
+        drop(db);
+        assert!(Db::open(&p).is_err(), "must refuse a newer schema");
+    }
+
+    #[test]
+    fn audit_is_append_only_chained_and_redacted() {
+        let db = Db::memory().unwrap();
+        for i in 0..5 {
+            db.audit("agent", "exec", "x", &json!({"i": i, "password": "supersecret"})).unwrap();
+        }
+        assert_eq!(db.verify_audit().unwrap(), Ok(5));
+        assert!(db.exec("DELETE FROM audit", []).is_err());
+        assert!(db.exec("UPDATE audit SET actor='x'", []).is_err());
+        assert!(!db.export().unwrap().to_string().contains("supersecret"));
+        db.exec("DROP TRIGGER audit_no_update", []).unwrap();
+        db.exec("UPDATE audit SET actor='evil' WHERE seq=3", []).unwrap();
+        assert_eq!(db.verify_audit().unwrap(), Err(3));
+    }
+
+    #[test]
+    fn retention_prunes_audit_without_breaking_the_chain() {
+        let db = Db::memory().unwrap();
+        for _ in 0..3 {
+            db.audit("a", "b", "c", &Value::Null).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        db.retention(0, 0, 0).unwrap();
+        assert_eq!(db.count("SELECT count(*) FROM audit", []).unwrap(), 0);
+        db.audit("a", "b", "c", &Value::Null).unwrap();
+        assert_eq!(db.verify_audit().unwrap(), Ok(1));
+        assert!(db.exec("DELETE FROM audit", []).is_err());
+    }
+
+    #[test]
+    fn approvals_are_single_use_and_expire() {
+        let db = Db::memory().unwrap();
+        let ask = |ttl| {
+            db.request_approval("s", None, "shell", &json!({}), "R3", "fp", "", Duration::from_millis(ttl)).unwrap()
+        };
+        let id = ask(60_000);
+        assert!(!db.consume_approval("fp").unwrap());
+        assert!(db.decide_approval(&id, true, "op").unwrap());
+        assert!(!db.decide_approval(&id, false, "op").unwrap());
+        assert!(db.consume_approval("fp").unwrap());
+        assert!(!db.consume_approval("fp").unwrap());
+        let id = ask(0);
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(db.approval_status(&id).unwrap(), "expired");
+        assert!(!db.decide_approval(&id, true, "op").unwrap());
+    }
+
+    #[test]
+    fn locks_exclude_and_expire() {
+        let db = Db::memory().unwrap();
+        let long = Duration::from_secs(60);
+        assert!(db.lock("r", "a", Duration::ZERO).unwrap());
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(db.lock("r", "b", long).unwrap(), "expired lock can be taken");
+        assert!(!db.lock("r", "c", long).unwrap());
+        db.unlock("r", "c").unwrap();
+        assert!(!db.lock("r", "c", long).unwrap(), "only the owner unlocks");
+        db.unlock("r", "b").unwrap();
+        assert!(db.lock("r", "c", long).unwrap());
+    }
+
+    #[test]
+    fn backup_restore_and_reject_garbage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, b) = (dir.path().join("a.db"), dir.path().join("b/backup.db"));
+        let db = Db::open(&p).unwrap();
+        db.set("k", "old").unwrap();
+        db.backup(&b).unwrap();
+        db.set("k", "new").unwrap();
+        drop(db);
+        let kept = Db::restore(&p, &b).unwrap();
+        assert!(kept.exists());
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.get("k").unwrap().as_deref(), Some("old"));
+        assert!(db.integrity().unwrap().is_empty());
+        std::fs::write(&b, "garbage").unwrap();
+        assert!(Db::restore(&p, &b).is_err());
+        assert_eq!(db.get("k").unwrap().as_deref(), Some("old"), "failed restore leaves data in place");
+    }
+}

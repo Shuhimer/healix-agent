@@ -1,0 +1,136 @@
+//! Host facts and resource usage.
+use serde::{Deserialize, Serialize};
+use sysinfo::{Disks, ProcessRefreshKind, ProcessesToUpdate, System};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostInfo {
+    pub os: &'static str,
+    pub os_version: String,
+    pub arch: &'static str,
+    pub hostname: String,
+    pub cpus: usize,
+    pub privileged: bool,
+}
+
+pub fn info() -> HostInfo {
+    HostInfo {
+        os: std::env::consts::OS,
+        os_version: System::long_os_version().unwrap_or_default(),
+        arch: std::env::consts::ARCH,
+        hostname: System::host_name().unwrap_or_default(),
+        cpus: std::thread::available_parallelism().map_or(1, usize::from),
+        privileged: crate::sys::is_privileged(),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub cpu_percent: f64,
+    pub memory_percent: f64,
+    pub disk_percent: f64,
+    /// Mount point of the fullest disk.
+    pub disk: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Proc {
+    pub pid: u32,
+    pub name: String,
+    pub command: String,
+    pub cpu_percent: f32,
+    pub memory_mb: u64,
+}
+
+/// Keeps the previous CPU counters, so repeated calls give a rate.
+pub struct Sampler {
+    sys: System,
+}
+
+impl Sampler {
+    pub fn new() -> anyhow::Result<Self> {
+        let mut sys =
+            System::new_with_specifics(sysinfo::RefreshKind::nothing()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        sys.refresh_cpu_usage();
+        Ok(Self { sys })
+    }
+
+    pub fn usage(&mut self) -> Usage {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        let total = self.sys.total_memory().max(1) as f64;
+        let mut u = Usage {
+            cpu_percent: round(f64::from(self.sys.global_cpu_usage())),
+            memory_percent: round((total - self.sys.available_memory() as f64) / total * 100.0),
+            ..Default::default()
+        };
+        if let Ok(disks) = Disks::new_with_refreshed_list() {
+            for d in disks.iter().filter(|d| d.total_space() > 0 && !d.is_read_only()) {
+                let p = (d.total_space() - d.available_space()) as f64 / d.total_space() as f64 * 100.0;
+                if p >= u.disk_percent {
+                    u.disk_percent = round(p);
+                    u.disk = d.mount_point().display().to_string();
+                }
+            }
+        }
+        u
+    }
+
+    /// Processes whose name or command line contains `filter`, largest first.
+    pub fn processes(&mut self, filter: &str) -> Vec<Proc> {
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .without_tasks(),
+        );
+        let f = filter.to_lowercase();
+        let mut v: Vec<Proc> = self
+            .sys
+            .processes()
+            .values()
+            .map(|p| Proc {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                command: p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                cpu_percent: p.cpu_usage(),
+                memory_mb: p.memory() / 1024 / 1024,
+            })
+            .filter(|p| f.is_empty() || p.name.to_lowercase().contains(&f) || p.command.to_lowercase().contains(&f))
+            .collect();
+        v.sort_by_key(|p| std::cmp::Reverse(p.memory_mb));
+        v
+    }
+
+    /// Resident memory of this process in MiB.
+    pub fn own_rss_mb(&mut self) -> u64 {
+        let pid = sysinfo::Pid::from_u32(std::process::id());
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        self.sys.process(pid).map_or(0, |p| p.memory() / 1024 / 1024)
+    }
+}
+
+fn round(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_are_plausible() {
+        let mut s = Sampler::new().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let u = s.usage();
+        assert!((0.0..=100.0).contains(&u.cpu_percent) && u.memory_percent > 0.0 && u.memory_percent <= 100.0, "{u:?}");
+        assert!(s.own_rss_mb() > 0);
+        assert!(s.processes("").iter().any(|p| p.pid == std::process::id()));
+    }
+}
