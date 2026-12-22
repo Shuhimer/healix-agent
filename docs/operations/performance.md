@@ -47,13 +47,16 @@ the state; drawing is limited to a fixed rate.
 ## Over time
 
 `cargo xtask soak`: background tasks, 21 monitors, a schedule, clients that
-vanish, and `kill -9` of the daemon every few seconds.
+vanish, and `kill -9` of the daemon every few seconds. With `--no-kills` one
+daemon lives through all of it, which shows whether its memory grows.
 
 | Duration | Tasks | Kills | Lost or repeated | Memory, first quarter → later |
 | --- | --- | --- | --- | --- |
 | 120 s (GitHub, Ubuntu) | 1310 | 17 | 0 | 37 → 38 MiB |
+| 15 min (development container) | 7530 | 100 | 0 | 37 → 38 MiB |
+| 15 min, one daemon (development container) | 8315 | none | 0 | 38 → 39 MiB |
 
-Two minutes say nothing about weeks. **Long unattended operation has not been
+A quarter of an hour says little about weeks. **Long unattended operation has not been
 verified.**
 
 ## Not measured

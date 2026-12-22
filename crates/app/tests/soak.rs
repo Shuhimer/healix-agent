@@ -66,7 +66,9 @@ fn soak() {
         lines += 1;
         // A letter per line, because numbers do not distinguish events.
         let mark: String = lines.to_string().chars().map(|c| (b'a' + c as u8 - b'0') as char).collect();
-        std::fs::write(&log, format!("{}event {mark}\n", std::fs::read_to_string(&log).unwrap())).unwrap();
+        // Appended, as programs do: an emptied file is rightly read again from its start.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, format!("event {mark}\n").as_bytes()).unwrap();
         // A watcher that leaves without a word.
         let mut w = e
             .cmd(&["attach", "s1", "--readonly", "--follow"])

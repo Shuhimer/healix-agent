@@ -15,7 +15,8 @@
     ],
     "status": "verified",
     "tests": [
-      "crates/app/tests/ssh.rs::remote_work_over_ssh"
+      "crates/app/tests/ssh.rs::remote_work_over_ssh",
+      "crates/app/tests/ssh_windows.rs::remote_work_on_a_windows_host"
     ],
     "verify": [
       "cargo xtask test-remote"
@@ -24,10 +25,11 @@
       "crates/client/src/transport.rs"
     ],
     "limitations": [
-      "Linux to Linux on loopback. From or to a Windows host over SSH is not verified."
+      "Loopback only. SSH between Linux and Windows was not tried."
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: OpenSSH on loopback"
+      "Local Linux x86_64 container, 2026-12-22: OpenSSH on loopback",
+      "GitHub Actions run 51120436360 (2026-12-22): Linux to Linux and Windows to Windows"
     ]
   },
   {
@@ -45,7 +47,7 @@
       "A selector with several pods is refused",
       "The example role is sufficient"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/app/tests/kubernetes.rs::remote_work_in_a_pod"
     ],
@@ -57,10 +59,11 @@
       "examples/container"
     ],
     "limitations": [
-      "Waits for a CI run with a kind cluster; the development container cannot run one"
+      "One single-node kind cluster; no managed cluster was tried"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: the container ran as non-root with a read-only root file system and kept its data"
+      "Local Linux x86_64 container, 2026-12-22: the container ran as non-root with a read-only root file system and kept its data",
+      "GitHub Actions run 51120436360 (2026-12-22): kind cluster"
     ]
   }
 ]

@@ -12,7 +12,7 @@
       "Each package installs, runs and is removed on its platform",
       "Upgrade keeps data, rollback works"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [],
     "verify": [
       "cargo xtask package",
@@ -24,11 +24,12 @@
       "packaging"
     ],
     "limitations": [
-      "Waits for a CI run of all platforms",
-      "Not signed: no certificate"
+      "Not signed: no certificate",
+      "Windows 10 and 11 were not tried"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: tar.gz installed, upgraded, rolled back, removed; deb with dpkg"
+      "Local Linux x86_64 container, 2026-12-22: tar.gz installed, upgraded, rolled back, removed; deb with dpkg",
+      "GitHub Actions run 51120436360 (2026-12-22): all packages on Linux x86_64, Linux aarch64 and Windows Server 2025"
     ]
   },
   {
@@ -44,7 +45,7 @@
       "Figures are measured and repeatable",
       "The soak test loses and repeats nothing"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/tui/tests/dashboard.rs::scale",
       "crates/app/tests/measure.rs::measure",
@@ -58,11 +59,12 @@
       "docs/operations/performance.md"
     ],
     "limitations": [
-      "The longest run is two minutes. Weeks of operation are not verified."
+      "The longest run is 15 minutes. Weeks of operation are not verified."
     ],
     "evidence": [
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025: 120 s soak on Linux",
-      "Local Linux x86_64 container, 2026-12-22: measure"
+      "Local Linux x86_64 container, 2026-12-22: measure",
+      "Local Linux x86_64 container, 2026-12-22: soak 900 s with 100 kills (7530 tasks), and 900 s with one daemon (8315 tasks, 1663 log lines all accounted for)"
     ]
   },
   {
