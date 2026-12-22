@@ -165,7 +165,6 @@ struct Watch {
     state: Value,
     /// Times of recent distinct events.
     recent: VecDeque<Instant>,
-    suppressed: u64,
 }
 
 impl Ops {
@@ -383,7 +382,7 @@ impl Ops {
             Ok(l) => l,
             Err(e) => return tracing::error!(monitor = spec.name, "{e:#}"),
         };
-        let mut w = Watch { id: text(&row, "id").into(), spec, lines, state, recent: VecDeque::new(), suppressed: 0 };
+        let mut w = Watch { id: text(&row, "id").into(), spec, lines, state, recent: VecDeque::new() };
         w.state["started_at"] = json!(now());
         let r =
             if w.spec.check.continuous() { self.follow(&mut w, &stop).await } else { self.poll(&mut w, &stop).await };
@@ -639,8 +638,9 @@ impl Ops {
                     w.state["message"] = json!(l);
                     self.raise(w, "line", &l, None).await?;
                 }
-                if w.suppressed > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                    let n = std::mem::take(&mut w.suppressed);
+                let n = w.state["summed_up"].as_u64().unwrap_or(0);
+                if n > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                    w.state["summed_up"] = json!(0);
                     w.recent.clear();
                     self.raise(w, "summary", &format!("{n} further events were summed up"), None).await?;
                 }
@@ -675,7 +675,10 @@ impl Ops {
             w.recent.pop_front();
         }
         if kind == "line" && w.recent.len() >= MAX_PER_MINUTE {
-            w.suppressed += 1;
+            // Kept with the monitor: how many is known also after a restart.
+            for k in ["summed_up", "summed_up_total"] {
+                w.state[k] = json!(w.state[k].as_u64().unwrap_or(0) + 1);
+            }
             return Ok(());
         }
         w.recent.push_back(Instant::now());

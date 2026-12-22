@@ -15,6 +15,8 @@ fn pid(e: &Env) -> String {
 #[ignore = "long; run `cargo xtask soak`"]
 fn soak() {
     let secs: u64 = std::env::var("HEALIX_SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    // A daemon that lives a few seconds cannot show a leak.
+    let killing = std::env::var("HEALIX_SOAK_KILLS").as_deref() != Ok("0");
     let e = Env::with("[limits]\nmax_sessions = 100\n");
     e.daemon();
     let log = e.dir.path().join("app.log");
@@ -75,7 +77,7 @@ fn soak() {
         std::thread::sleep(Duration::from_millis(400));
         w.kill().unwrap();
         w.wait().unwrap();
-        if round.is_multiple_of(15) {
+        if killing && round.is_multiple_of(15) {
             let p = pid(&e);
             let kill = if cfg!(windows) { vec!["taskkill", "/F", "/PID", &p] } else { vec!["kill", "-9", &p] };
             assert!(Command::new(kill[0]).args(&kill[1..]).output().unwrap().status.success());
@@ -100,15 +102,23 @@ fn soak() {
     });
     assert_eq!(tasks.len(), sent.len());
     let done = tasks.iter().filter(|t| t["state"] == "completed").count();
-    let events = wait("all lines", || {
-        let n = e.json(&["monitor", "logs", "log", "--limit", "5000"]).as_array().unwrap().len();
-        (n as u32 >= lines.min(5000)).then_some(n)
-    });
+    // Each line is an event of its own, or counted where a flood is summed up.
+    let mut seen = (0, 0);
+    let end = Instant::now() + Duration::from_secs(20);
+    while seen.0 + seen.1 < u64::from(lines) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(300));
+        let l = e.json(&["monitor", "logs", "log", "--limit", "5000"]);
+        let events = l.as_array().unwrap().iter().filter(|e| e["kind"] == "line").count() as u64;
+        seen = (events, e.json(&["monitor", "show", "log"])["state"]["summed_up_total"].as_u64().unwrap_or(0));
+    }
     println!(
-        "measured: {}s, {round} rounds, {} tasks ({done} completed), {kills} kills, {lines} log lines -> {events} events, resident memory {early:.0} MiB in the first quarter, {late:.0} MiB later",
+        "measured: {}s, {round} rounds, {} tasks ({done} completed), {kills} kills, {lines} log lines -> {} events and {} summed up, resident memory {early:.0} MiB in the first quarter, {late:.0} MiB later",
         start.elapsed().as_secs(),
-        tasks.len()
+        tasks.len(),
+        seen.0,
+        seen.1
     );
+    assert_eq!(seen.0 + seen.1, u64::from(lines));
     assert_eq!(done, tasks.len(), "{:?}", tasks.iter().filter(|t| t["state"] != "completed").collect::<Vec<_>>());
     assert!(late < early * 1.5 + 20.0, "memory grew from {early} to {late} MiB");
 }

@@ -80,6 +80,9 @@ enum Cmd {
     Soak {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
+        /// Let one daemon live through all of it, to see whether its memory grows
+        #[arg(long)]
+        no_kills: bool,
     },
     /// Start, attach and input times, memory and processor use of a release build
     Measure,
@@ -247,11 +250,12 @@ fn main() -> Result<()> {
             tests(&["-p", "healix-ops"])?;
             tests(&app("operations"))?;
         }
-        Cmd::Soak { seconds } => {
+        Cmd::Soak { seconds, no_kills } => {
             // The test reads its duration from the environment.
             let s = Command::new("cargo")
                 .args(["test", "--release", "-p", "healix", "--test", "soak", "--", "--ignored", "--nocapture"])
                 .env("HEALIX_SOAK_SECS", seconds.to_string())
+                .env("HEALIX_SOAK_KILLS", if no_kills { "0" } else { "1" })
                 .current_dir(root())
                 .status()?;
             ensure!(s.success(), "the soak test failed");

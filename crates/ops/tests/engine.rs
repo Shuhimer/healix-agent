@@ -237,6 +237,10 @@ async fn log_lines_are_filtered_grouped_and_not_lost_over_a_restart() {
     until("flood", async || (r.count("SELECT count(*) FROM events") >= 20).then_some(())).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(r.count("SELECT count(*) FROM events") <= 21);
+    // Every line is accounted for: two from before, one event each, or counted.
+    let lines = r.count("SELECT count(*) FROM events WHERE kind='line'") as u64;
+    let state = r.call("monitor.get", json!({"name": "log"})).await["state"].clone();
+    assert_eq!(lines - 2 + state["summed_up_total"].as_u64().unwrap(), 200, "{state}");
     r.stop.cancel();
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(r);
@@ -368,6 +372,8 @@ async fn remediation_repairs_within_its_limits() {
     assert_eq!(r.count("SELECT count(*) FROM remediation_runs WHERE state='succeeded'"), 1);
     assert_eq!(r.count("SELECT escalated FROM incidents"), 0);
     assert!(r.host.prompts.lock().unwrap().is_empty(), "repaired, so nothing to investigate");
+    // Written just after the incident is closed.
+    until("the experience", async || (r.count("SELECT count(*) FROM experiences") > 0).then_some(())).await;
     assert_eq!(r.count("SELECT count(*) FROM experiences WHERE outcome='remediated'"), 1);
 
     let run = async |a: &str| r.ops.remediate(a, None, "test").await.unwrap();
