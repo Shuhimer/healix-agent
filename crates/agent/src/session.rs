@@ -35,6 +35,8 @@ pub struct Live {
     pub allowed: HashSet<String>,
     /// Content hash of files as last seen by the model.
     pub seen: HashMap<PathBuf, String>,
+    /// Remarks for the model, added to the conversation at the next step.
+    pub inbox: Vec<String>,
 }
 
 impl Session {

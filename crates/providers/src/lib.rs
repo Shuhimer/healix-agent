@@ -8,7 +8,7 @@ mod sse;
 pub mod types;
 
 pub use gate::Gate;
-pub use router::{ModelRef, ModelRouter};
+pub use router::{ModelRef, ModelRouter, ModelStats, ProviderStats};
 pub use types::*;
 
 use healix_core::config::{ProviderConfig, ProviderKind};

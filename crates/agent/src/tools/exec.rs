@@ -158,7 +158,7 @@ pub fn tools() -> Vec<Tool> {
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")));
             let label = assess_exec(&a, &c).summary;
-            Ok(ToolOutput::json(&c.rt.procs.start(spec, &label, c.rt.config.execution.max_background)?))
+            Ok(ToolOutput::json(&c.rt.procs.start(spec, &label, &c.session.id, c.rt.config.execution.max_background)?))
         }),
         Tool::new("execution", "process_status", "Status of one background process, or of all.", json!({"id?": {"type": "string"}}))
             .core()

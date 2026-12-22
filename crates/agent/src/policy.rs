@@ -96,6 +96,7 @@ pub struct PolicyEngine {
     denied: GlobSet,
     protected: Vec<PathBuf>,
     artifacts: PathBuf,
+    worktrees: PathBuf,
     db: Db,
 }
 
@@ -122,6 +123,7 @@ impl PolicyEngine {
             denied: set.build()?,
             protected,
             artifacts: normalize(&paths.artifacts()),
+            worktrees: normalize(&paths.worktrees()),
             db,
         })
     }
@@ -150,7 +152,7 @@ impl PolicyEngine {
     }
 
     fn is_protected(&self, p: &Path) -> bool {
-        self.protected.iter().any(|d| is_under(p, d))
+        !is_under(p, &self.worktrees) && self.protected.iter().any(|d| is_under(p, d))
     }
 
     pub fn decide(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {

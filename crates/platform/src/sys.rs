@@ -38,6 +38,68 @@ pub fn username() -> String {
     ["USER", "USERNAME", "LOGNAME"].iter().find_map(|v| std::env::var(v).ok()).unwrap_or_else(|| "operator".into())
 }
 
+/// Whether a process was started by the agent, directly or through others.
+/// Such a process must not operate the agent on its own behalf.
+pub fn is_agent_child(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
+        let me = std::process::id();
+        let mut p = pid;
+        for _ in 0..64 {
+            if p <= 1 || p == me {
+                break;
+            }
+            let env = std::fs::read(format!("/proc/{p}/environ")).unwrap_or_default();
+            if env.split(|b| *b == 0).any(|v| v == mark.as_bytes()) {
+                return true;
+            }
+            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
+            let parent = stat.rsplit(')').next().and_then(|r| r.split_whitespace().nth(1)).and_then(|s| s.parse().ok());
+            p = parent.unwrap_or(0);
+        }
+        // A direct descendant of this process that cleared its environment.
+        p == me && pid != me
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Numeric identifier of a local account.
+#[cfg(unix)]
+pub fn uid_of(user: &str) -> Option<u32> {
+    user.parse().ok().or_else(|| Some(nix::unistd::User::from_name(user).ok()??.uid.as_raw()))
+}
+#[cfg(not(unix))]
+pub fn uid_of(_: &str) -> Option<u32> {
+    None
+}
+
+/// Whether an account is the one this process runs as.
+pub fn same_user(uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::geteuid().as_raw() == uid
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = uid;
+        false
+    }
+}
+
+/// Name of a local account.
+pub fn user_name(uid: u32) -> String {
+    #[cfg(unix)]
+    if let Ok(Some(u)) = nix::unistd::User::from_uid(uid.into()) {
+        return u.name;
+    }
+    uid.to_string()
+}
+
 /// Encoding of the Windows ANSI code page; `None` where UTF-8 is the norm.
 pub fn legacy_encoding_label() -> Option<&'static str> {
     #[cfg(windows)]

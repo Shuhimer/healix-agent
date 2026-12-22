@@ -16,6 +16,8 @@ const KEEP_FINISHED: usize = 32;
 pub struct ProcessInfo {
     pub id: String,
     pub command: String,
+    /// Session that started it.
+    pub owner: String,
     pub pid: u32,
     pub running: bool,
     pub exit_code: Option<i32>,
@@ -31,6 +33,7 @@ struct Output {
 
 struct Entry {
     command: String,
+    owner: String,
     pid: u32,
     started: Instant,
     output: Arc<Mutex<Output>>,
@@ -47,7 +50,7 @@ pub struct ProcessManager {
 }
 
 impl ProcessManager {
-    pub fn start(&self, spec: ExecSpec, label: &str, max: usize) -> Result<ProcessInfo> {
+    pub fn start(&self, spec: ExecSpec, label: &str, owner: &str, max: usize) -> Result<ProcessInfo> {
         if self.list().iter().filter(|p| p.running).count() >= max {
             bail!("the limit of {max} background processes is reached; stop one first");
         }
@@ -75,7 +78,16 @@ impl ProcessManager {
             let _ = tx.send(Some(code));
         });
         let id = format!("proc_{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
-        let entry = Entry { command: label.into(), pid, started: Instant::now(), output, done, stop, stdin };
+        let entry = Entry {
+            command: label.into(),
+            owner: owner.into(),
+            pid,
+            started: Instant::now(),
+            output,
+            done,
+            stop,
+            stdin,
+        };
         let info = entry.info(&id);
         let mut map = self.map();
         let finished: Vec<String> =
@@ -172,6 +184,7 @@ impl Entry {
         ProcessInfo {
             id: id.into(),
             command: self.command.clone(),
+            owner: self.owner.clone(),
             pid: self.pid,
             running: done.is_none(),
             exit_code: done.flatten(),
@@ -222,9 +235,9 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_output_and_stop() {
         let pm = ProcessManager::default();
-        let p = pm.start(sh("echo ready; sleep 60", "'ready'; Start-Sleep 60"), "svc", 1).unwrap();
+        let p = pm.start(sh("echo ready; sleep 60", "'ready'; Start-Sleep 60"), "svc", "", 1).unwrap();
         wait_for(&pm, &p.id, "ready").await;
-        assert!(pm.start(sh("true", "1"), "second", 1).is_err(), "limit enforced");
+        assert!(pm.start(sh("true", "1"), "second", "", 1).is_err(), "limit enforced");
         let (_, off) = pm.output(&p.id, 0).unwrap();
         assert_eq!(pm.output(&p.id, off).unwrap().0, "");
         let s = pm.stop(&p.id).await.unwrap();
@@ -236,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn stdin_and_exit_code() {
         let pm = ProcessManager::default();
-        let p = pm.start(sh("read x; echo got $x; exit 4", ""), "r", 4).unwrap();
+        let p = pm.start(sh("read x; echo got $x; exit 4", ""), "r", "", 4).unwrap();
         pm.write_stdin(&p.id, "한글\n").await.unwrap();
         wait_for(&pm, &p.id, "got 한글").await;
         for _ in 0..100 {

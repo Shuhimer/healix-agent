@@ -180,7 +180,7 @@ pub async fn compact(
     let max = window * 3 / 10 * 3;
     let mut record = state_record(rt, s, &info)?;
     // The request being worked on must survive word for word.
-    if let Some(i) = msgs.iter().rposition(|(_, m)| matches!(m, Message::User { .. }))
+    if let Some(i) = msgs.iter().rposition(|(_, m)| m.is_request())
         && i < at
         && msgs[i].1.text() != info.objective
     {

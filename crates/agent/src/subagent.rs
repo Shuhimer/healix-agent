@@ -4,21 +4,37 @@ use crate::session::Session;
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use serde::Serialize;
+use healix_core::now;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_DEPTH: u8 = 2;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub id: String,
+    /// The subagent's own conversation, for looking at what it did.
+    pub session: String,
+    /// Session that started it, which may itself belong to a subagent.
+    pub parent: String,
+    pub depth: u8,
+    pub role: String,
     pub task: String,
     /// `running`, `completed`, `failed` or `cancelled`.
     pub state: String,
+    /// Tool running now.
+    pub tool: String,
     pub result: String,
+    pub model: String,
+    pub tokens: u64,
+    pub started_at: String,
+    pub updated_at: String,
 }
+
+/// Finished subagents remembered for display.
+const KEEP_FINISHED: usize = 200;
 
 struct Child {
     status: AgentStatus,
@@ -34,22 +50,41 @@ pub struct Subagents {
 
 /// Passes approvals to the parent's operator but keeps the child's text out of
 /// the parent's output.
-struct ChildUi(Arc<dyn Ui>, String);
+struct ChildUi {
+    parent: Arc<dyn Ui>,
+    rt: std::sync::Weak<Runtime>,
+    id: String,
+}
 
 #[async_trait]
 impl Ui for ChildUi {
     fn event(&self, e: AgentEvent) {
-        if let AgentEvent::ApprovalPending { .. } | AgentEvent::ToolStarted { .. } = &e {
-            self.0.event(match e {
-                AgentEvent::ToolStarted { summary, .. } => {
-                    AgentEvent::Notice { message: format!("[{}] {summary}", self.1) }
-                }
-                e => e,
-            });
+        let set = |f: &dyn Fn(&mut AgentStatus)| {
+            let Some(rt) = self.rt.upgrade() else { return };
+            let status = {
+                let mut map = rt.subagents.map();
+                let Some(c) = map.get_mut(&self.id) else { return };
+                f(&mut c.status);
+                c.status.updated_at = now();
+                c.status.clone()
+            };
+            self.parent.event(AgentEvent::Agent { status });
+        };
+        match e {
+            AgentEvent::ToolStarted { tool, .. } => set(&|s| s.tool = tool.clone()),
+            AgentEvent::ToolFinished { .. } => set(&|s| s.tool.clear()),
+            AgentEvent::Usage { model, input, output, .. } => set(&|s| {
+                s.model = model.clone();
+                s.tokens = input + output;
+            }),
+            e @ (AgentEvent::ApprovalPending { .. } | AgentEvent::FileChanged { .. } | AgentEvent::Agent { .. }) => {
+                self.parent.event(e)
+            }
+            _ => {}
         }
     }
     async fn approve(&self, r: &ApprovalRequest) -> Approval {
-        self.0.approve(r).await
+        self.parent.approve(r).await
     }
     async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
         None
@@ -67,6 +102,7 @@ impl Subagents {
         rt: &Arc<Runtime>,
         parent: &Session,
         ui: Arc<dyn Ui>,
+        role: &str,
         task: &str,
         parent_cancel: &CancellationToken,
     ) -> Result<AgentStatus> {
@@ -90,10 +126,30 @@ impl Subagents {
         let session = rt.open_with(&info, parent.incident.clone(), parent.depth + 1)?;
         let id = format!("agent_{}", &info.id[info.id.len() - 6..]);
         let cancel = parent_cancel.child_token();
-        let status = AgentStatus { id: id.clone(), task: task.into(), state: "running".into(), result: String::new() };
+        let status = AgentStatus {
+            id: id.clone(),
+            session: info.id.clone(),
+            parent: parent.id.clone(),
+            depth: session.depth,
+            role: role.into(),
+            task: task.into(),
+            state: "running".into(),
+            started_at: now(),
+            updated_at: now(),
+            ..Default::default()
+        };
+        ui.event(AgentEvent::Agent { status: status.clone() });
         let child = Child { status: status.clone(), session: session.clone(), cancel: cancel.clone(), queue: vec![] };
-        self.map().insert(id.clone(), child);
-        self.drive(rt.clone(), id.clone(), session, Arc::new(ChildUi(ui, id)), task.into(), cancel);
+        {
+            let mut map = self.map();
+            let done: Vec<String> =
+                map.iter().filter(|(_, c)| c.status.state != "running").map(|(k, _)| k.clone()).collect();
+            if done.len() >= KEEP_FINISHED {
+                map.remove(&done[0]);
+            }
+            map.insert(id.clone(), child);
+        }
+        self.drive(rt.clone(), id, session, ui, task.into(), cancel);
         Ok(status)
     }
 
@@ -106,6 +162,8 @@ impl Subagents {
         first: String,
         cancel: CancellationToken,
     ) {
+        let parent = ui.clone();
+        let ui = Arc::new(ChildUi { parent: ui, rt: Arc::downgrade(&rt), id: id.clone() });
         tokio::spawn(async move {
             let mut input = first;
             loop {
@@ -121,6 +179,11 @@ impl Subagents {
                 if c.queue.is_empty() || cancel.is_cancelled() {
                     c.status.state = state.into();
                     c.status.result = result;
+                    c.status.tool.clear();
+                    c.status.updated_at = now();
+                    let status = c.status.clone();
+                    drop(map);
+                    parent.event(AgentEvent::Agent { status });
                     return;
                 }
                 input = c.queue.remove(0);
@@ -143,7 +206,7 @@ impl Subagents {
         c.status.result.clear();
         let (session, cancel, status) = (c.session.clone(), c.cancel.clone(), c.status.clone());
         drop(map);
-        self.drive(rt.clone(), id.into(), session, Arc::new(ChildUi(ui, id.into())), text.into(), cancel);
+        self.drive(rt.clone(), id.into(), session, ui, text.into(), cancel);
         Ok(status)
     }
 

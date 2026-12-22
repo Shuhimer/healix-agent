@@ -1,0 +1,649 @@
+//! State shared by all connections, and session management.
+use crate::hub::Hub;
+use crate::tasks::Running;
+use anyhow::{Context, Result, bail};
+use healix_agent::session::{NewSession, Session};
+use healix_agent::{Runtime, SessionInfo};
+use healix_client::proto::{RpcError, code};
+use healix_core::config::{MemoryScope, Priority, Profile, SessionPreset};
+use healix_core::{brand, new_id, now, text};
+use healix_platform::host::Sampler;
+use healix_storage::Db;
+use healix_storage::rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Owns every session of this data directory.
+    Daemon,
+    /// Lives inside one interface and serves only the sessions it opens.
+    Standalone,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub mode: Mode,
+    /// Accept clients but start no work by itself.
+    pub safe_mode: bool,
+}
+
+/// How long a session lock outlives a process that died holding it.
+const LEASE: Duration = Duration::from_secs(60);
+/// How long a disconnected client keeps control of a session.
+pub(crate) const CONTROL_GRACE: Duration = Duration::from_secs(30);
+
+pub(crate) struct Question {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub answer: tokio::sync::oneshot::Sender<Option<String>>,
+}
+
+/// What a session does at the moment, as far as events tell.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct Activity {
+    pub activity: String,
+    pub tool: String,
+    pub context_tokens: Option<usize>,
+    pub context_window: Option<usize>,
+    pub model: String,
+}
+
+pub(crate) struct Lease {
+    pub client: String,
+    pub name: String,
+    /// Set while the controlling client is disconnected.
+    pub gone_since: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AttachMode {
+    Interactive,
+    ReadOnly,
+    Follow,
+}
+
+pub(crate) struct ConnInfo {
+    pub client: String,
+    pub name: String,
+    pub user: String,
+    pub role: healix_client::Role,
+    pub since: String,
+    pub attached: HashMap<String, AttachMode>,
+}
+
+/// The sampler and its last result.
+type UsageCache = (Option<Sampler>, Option<(Instant, Value)>);
+
+pub struct Server {
+    pub rt: Arc<Runtime>,
+    pub hub: Hub,
+    pub mode: Mode,
+    pub safe_mode: bool,
+    pub server_id: String,
+    pub instance_id: String,
+    pub started_at: String,
+    pub(crate) me: Weak<Server>,
+    pub(crate) open: Mutex<HashMap<String, Arc<Session>>>,
+    pub(crate) running: Mutex<HashMap<String, Running>>,
+    pub(crate) questions: Mutex<HashMap<String, Question>>,
+    pub(crate) activity: Mutex<HashMap<String, Activity>>,
+    pub(crate) leases: Mutex<HashMap<String, Lease>>,
+    pub(crate) conns: Mutex<BTreeMap<u64, ConnInfo>>,
+    /// Sessions this standalone process holds.
+    pub(crate) owned: Mutex<HashSet<String>>,
+    pub(crate) wake: Notify,
+    /// Orders dispatching decisions.
+    pub(crate) dispatching: tokio::sync::Mutex<()>,
+    pub(crate) inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    usage: Mutex<UsageCache>,
+    pub stop: CancellationToken,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Permanent identity of a data directory, created on first use.
+pub fn server_id(db: &Db) -> Result<String> {
+    db.exec("INSERT OR IGNORE INTO kv VALUES('server_id',?1,?2)", params![new_id("srv"), now()])?;
+    db.get("server_id")?.context("server identity")
+}
+
+/// The stricter of two permission profiles.
+pub(crate) fn cap(a: Profile, b: Profile) -> Profile {
+    let rank = |p| match p {
+        Profile::ReadOnly => 0,
+        Profile::Interactive => 1,
+        Profile::Supervised => 2,
+        Profile::Autonomous => 3,
+    };
+    if rank(a) <= rank(b) { a } else { b }
+}
+
+/// Parameters of `session.create`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreateSession {
+    pub request_id: Option<String>,
+    pub name: Option<String>,
+    pub description: String,
+    pub labels: Vec<String>,
+    /// Session profile, default `coding`.
+    pub profile: String,
+    /// Directory, or empty for a private one.
+    pub cwd: String,
+    /// Name of a registered workspace instead of `cwd`.
+    pub workspace: String,
+    /// Create an isolated git worktree on this branch.
+    pub worktree: String,
+    pub kind: String,
+    pub incident: Option<String>,
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_output_tokens: Option<u32>,
+    pub instructions: Option<String>,
+    pub permission: Option<Profile>,
+    pub priority: Option<Priority>,
+    pub memory: Option<MemoryScope>,
+    pub tools: Option<Vec<String>>,
+    pub deny_tools: Option<Vec<String>>,
+    pub token_budget: Option<u64>,
+    pub notify: Option<bool>,
+}
+
+impl Server {
+    pub async fn start(rt: Arc<Runtime>, opts: Options) -> Result<Arc<Self>> {
+        let server_id = server_id(&rt.db)?;
+        let hub = Hub::new(rt.db.clone())?;
+        let s = Arc::new_cyclic(|me| Self {
+            hub,
+            mode: opts.mode,
+            safe_mode: opts.safe_mode,
+            server_id,
+            instance_id: new_id("run"),
+            started_at: now(),
+            me: me.clone(),
+            open: Default::default(),
+            running: Default::default(),
+            questions: Default::default(),
+            activity: Default::default(),
+            leases: Default::default(),
+            conns: Default::default(),
+            owned: Default::default(),
+            wake: Notify::new(),
+            dispatching: Default::default(),
+            inflight: Default::default(),
+            usage: Mutex::new((Sampler::new().ok(), None)),
+            stop: CancellationToken::new(),
+            rt,
+        });
+        crate::tools::register(&s);
+        if s.mode == Mode::Daemon {
+            // The daemon lock guarantees that no other daemon holds these.
+            s.rt.db.exec("DELETE FROM locks WHERE owner LIKE 'daemon:%'", [])?;
+            s.reconcile_processes()?;
+            s.recover(None)?;
+        }
+        tokio::spawn(s.clone().housekeeping());
+        Ok(s)
+    }
+
+    pub(crate) fn owner(&self) -> String {
+        let kind = if self.mode == Mode::Daemon { "daemon" } else { "standalone" };
+        format!("{kind}:{}", self.instance_id)
+    }
+
+    async fn housekeeping(self: Arc<Self>) {
+        let mut last_locks = Instant::now();
+        let mut last_recovery = Instant::now();
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let r = async {
+                self.dispatch().await?;
+                self.expire_control();
+                self.record_processes()?;
+                if last_locks.elapsed() > LEASE / 4 {
+                    last_locks = Instant::now();
+                    let held: HashSet<String> =
+                        lock(&self.running).keys().cloned().chain(lock(&self.owned).iter().cloned()).collect();
+                    for id in held {
+                        self.rt.db.lock(&format!("session:{id}"), &self.owner(), LEASE)?;
+                    }
+                }
+                if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
+                    last_recovery = Instant::now();
+                    self.recover(None)?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = r.await {
+                tracing::error!("housekeeping: {e:#}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    /// Stop accepting work, end running tasks in a resumable state and stop
+    /// child processes.
+    pub async fn shutdown(&self) {
+        self.stop.cancel();
+        self.interrupt_all();
+        let end = Instant::now() + Duration::from_secs(self.rt.config.daemon.shutdown_grace_secs);
+        while !lock(&self.running).is_empty() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.rt.shutdown().await;
+        let _ = self.record_processes();
+        let _ = self.rt.db.exec("DELETE FROM locks WHERE owner=?1", [self.owner()]);
+        self.hub.emit("", None, "daemon.stopped", json!({"instance_id": self.instance_id}));
+    }
+
+    // ---- sessions ----
+
+    /// Take the right to run a session, so that two processes never do.
+    pub(crate) fn claim(&self, id: &str) -> Result<bool> {
+        self.rt.db.lock(&format!("session:{id}"), &self.owner(), LEASE)
+    }
+
+    /// In standalone mode, a session must be claimed before it is used.
+    pub(crate) fn adopt(&self, id: &str) -> Result<()> {
+        if self.mode == Mode::Daemon || lock(&self.owned).contains(id) {
+            return Ok(());
+        }
+        if !self.claim(id)? {
+            bail!("session {id} is in use by another {} process; attach to it instead", brand::DISPLAY_NAME);
+        }
+        lock(&self.owned).insert(id.into());
+        self.recover(Some(id))
+    }
+
+    /// The session as the runtime uses it, following changed settings.
+    pub(crate) fn session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
+        let mut info = info.clone();
+        if let Some(m) = overrides["model"].as_str() {
+            info.settings.model = Some(m.into());
+        }
+        if let Some(n) = overrides["max_steps"].as_u64() {
+            info.settings.max_steps = Some(n as u32);
+        }
+        if self.workspace_policy(&info.workspace)? == "read_only" {
+            info.profile = Profile::ReadOnly;
+        }
+        let old = lock(&self.open).get(&info.id).cloned();
+        if let Some(o) = &old
+            && o.settings == info.settings
+            && o.profile == info.profile
+            && o.workspace == Path::new(&info.workspace)
+        {
+            return Ok(o.clone());
+        }
+        let s = self.rt.open(&info)?;
+        if let Some(o) = old {
+            // Keep loaded tools, permissions given for the session and file state.
+            *s.live() = std::mem::take(&mut *o.live());
+        }
+        lock(&self.open).insert(info.id.clone(), s.clone());
+        Ok(s)
+    }
+
+    /// The most a session of this kind may be permitted.
+    fn ceiling(&self, kind: &str) -> Profile {
+        let p = &self.rt.config.policy;
+        if kind == "chat" { p.profile } else { p.daemon_profile }
+    }
+
+    pub fn create_session(&self, p: CreateSession) -> Result<SessionInfo> {
+        let count = self.rt.db.count("SELECT count(*) FROM sessions WHERE status='active' AND kind<>'subagent'", [])?;
+        let max = self.rt.config.limits.max_sessions;
+        if count >= max as i64 && self.mode == Mode::Daemon {
+            let m = format!("the limit of {max} sessions is reached; archive or delete some first");
+            return Err(RpcError::new(code::BUSY, m).into());
+        }
+        let preset = if p.profile.is_empty() { "coding" } else { &p.profile };
+        let presets = self.rt.config.session_presets();
+        let mut settings: SessionPreset = presets
+            .get(preset)
+            .cloned()
+            .with_context(|| format!("no session profile {preset:?}; available: {}", keys(&presets)))?;
+        if let Some(m) = &p.model {
+            self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
+            settings.model = Some(m.clone());
+        }
+        settings.temperature = p.temperature.or(settings.temperature);
+        settings.max_output_tokens = p.max_output_tokens.or(settings.max_output_tokens);
+        settings.token_budget = p.token_budget.or(settings.token_budget);
+        settings.priority = p.priority.unwrap_or(settings.priority);
+        settings.memory = p.memory.unwrap_or(settings.memory);
+        settings.notify = p.notify.unwrap_or(settings.notify);
+        if let Some(i) = &p.instructions {
+            settings.instructions = format!("{}\n{i}", settings.instructions).trim().to_string();
+        }
+        if let Some(t) = p.tools {
+            settings.tools = t;
+        }
+        settings.deny_tools.extend(p.deny_tools.unwrap_or_default());
+        let kind = if p.kind.is_empty() { "chat" } else { &p.kind };
+        let ceiling = self.ceiling(kind);
+        let mut profile = settings.permission.map_or(ceiling, |x| cap(x, ceiling));
+        if let Some(want) = p.permission {
+            if cap(want, ceiling) != want {
+                bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
+            }
+            profile = cap(want, profile);
+        }
+        let ws = self.session_dir(&p.workspace, &p.cwd)?;
+        let ws = if p.worktree.is_empty() { ws } else { self.create_worktree(&ws, &p.worktree)? };
+        let info = self.rt.sessions.create_with(NewSession {
+            kind: kind.into(),
+            workspace: ws,
+            profile,
+            parent: None,
+            name: p.name,
+            description: p.description,
+            labels: p.labels,
+            preset: preset.into(),
+            settings,
+            incident: p.incident,
+        })?;
+        self.adopt(&info.id)?;
+        self.hub.emit(&info.id, None, "session.created", self.summary(&info)?);
+        Ok(info)
+    }
+
+    fn session_dir(&self, workspace: &str, cwd: &str) -> Result<PathBuf> {
+        if !workspace.is_empty() {
+            let w = self
+                .rt
+                .db
+                .row("SELECT path FROM workspaces WHERE name=?1 OR id=?1", [workspace])?
+                .with_context(|| format!("no workspace {workspace:?}"))?;
+            return Ok(w["path"].as_str().unwrap_or_default().into());
+        }
+        if cwd.is_empty() {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+            return home.or_else(|| std::env::current_dir().ok()).context("no working directory");
+        }
+        let p = healix_agent::tool::resolve(Path::new("."), cwd);
+        if !p.is_absolute() {
+            bail!("the session directory must be an absolute path");
+        }
+        if !p.is_dir() {
+            bail!("{} is not a directory on this host", p.display());
+        }
+        Ok(p)
+    }
+
+    pub(crate) fn set_state(&self, id: &str, state: &str) -> Result<()> {
+        if self.rt.sessions.set_state(id, state)? {
+            let kind = match state {
+                "paused" => "session.paused",
+                "stopped" => "session.stopped",
+                "running" => "session.started",
+                _ => "session.updated",
+            };
+            self.changed(id, kind)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn changed(&self, id: &str, kind: &str) -> Result<()> {
+        let info = self.rt.sessions.get(id)?;
+        if info.kind != "subagent" {
+            self.hub.emit(id, None, kind, self.summary(&info)?);
+        }
+        Ok(())
+    }
+
+    /// One line of the session list. Contains no conversation content.
+    pub fn summary(&self, s: &SessionInfo) -> Result<Value> {
+        Ok(self.summaries(std::slice::from_ref(s))?.remove(0))
+    }
+
+    pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {
+        let one = if let [s] = list { s.id.as_str() } else { "" };
+        let mut counts: HashMap<String, [i64; 3]> = HashMap::new();
+        for (i, sql) in [
+            "SELECT session_id s, count(*) n FROM agent_tasks WHERE state NOT IN ('completed','failed','cancelled','interrupted','queued','scheduled') AND (?1='' OR session_id=?1) GROUP BY 1",
+            "SELECT session_id s, count(*) n FROM agent_tasks WHERE state IN ('queued','scheduled') AND (?1='' OR session_id=?1) GROUP BY 1",
+            "SELECT session_id s, count(*) n FROM approvals WHERE status='pending' AND (?1='' OR session_id=?1) GROUP BY 1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for r in self.rt.db.rows(sql, [one])? {
+                counts.entry(r["s"].as_str().unwrap_or("").into()).or_default()[i] = r["n"].as_i64().unwrap_or(0);
+            }
+        }
+        let mut procs: HashMap<String, usize> = HashMap::new();
+        for p in self.rt.procs.list().into_iter().filter(|p| p.running) {
+            *procs.entry(p.owner).or_default() += 1;
+        }
+        let mut clients: HashMap<String, usize> = HashMap::new();
+        for c in lock(&self.conns).values() {
+            for s in c.attached.keys() {
+                *clients.entry(s.clone()).or_default() += 1;
+            }
+        }
+        let activity = lock(&self.activity);
+        let leases = lock(&self.leases);
+        Ok(list
+            .iter()
+            .map(|s| {
+                let [active, queued, approvals] = counts.get(&s.id).copied().unwrap_or_default();
+                let a = activity.get(&s.id).cloned().unwrap_or_default();
+                let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
+                json!({
+                    "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
+                    "kind": s.kind, "profile": s.preset, "permission": s.profile, "labels": s.labels,
+                    "state": if s.status == "archived" { "archived" } else { &s.state },
+                    "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
+                    "model": self.model_of(s), "priority": s.settings.priority,
+                    "workspace": s.workspace, "parent_id": s.parent_id, "incident_id": s.incident_id,
+                    "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,
+                    "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
+                    "controller": leases.get(&s.id).map(|l| l.name.clone()),
+                    "context_tokens": a.context_tokens, "context_window": a.context_window,
+                    "input_tokens": s.input_tokens, "output_tokens": s.output_tokens,
+                    "created_at": s.created_at, "updated_at": s.updated_at,
+                })
+            })
+            .collect())
+    }
+
+    fn model_of(&self, s: &SessionInfo) -> Option<String> {
+        self.rt.router.resolve_for(s.settings.model.as_deref(), "default").ok().map(|m| m.to_string())
+    }
+
+    pub fn sessions(&self, all: bool) -> Result<Vec<SessionInfo>> {
+        let mut v = self.rt.sessions.list(5000, all)?;
+        v.retain(|s| all || s.kind != "subagent");
+        Ok(v)
+    }
+
+    /// Continue a conversation in another session with a structured record
+    /// instead of the raw history.
+    pub fn handoff_text(&self, from: &SessionInfo, note: &str) -> Result<String> {
+        let s = self.session(from, &Value::Null)?;
+        let mut t = format!("# Handoff from session {} ({})\nWorkspace: {}\n", from.label(), from.id, from.workspace);
+        if !note.is_empty() {
+            t.push_str(&format!("\n## Instructions from the operator\n{note}\n"));
+        }
+        t.push('\n');
+        t.push_str(&healix_agent::context::state_record(&self.rt, &s, from)?);
+        let files = self.rt.db.rows(
+            "SELECT DISTINCT json_extract(args,'$.path') p FROM tool_executions WHERE session_id=?1 AND tool IN ('write','edit') AND status='ok' LIMIT 100",
+            [&from.id],
+        )?;
+        if !files.is_empty() {
+            t.push_str("\n## Files changed\n");
+            for f in files {
+                t.push_str(&format!("- {}\n", f["p"].as_str().unwrap_or("")));
+            }
+        }
+        let last = self.rt.sessions.history(&from.id)?;
+        if !from.summary.is_empty() {
+            t.push_str(&format!("\n## Summary of earlier work\n{}\n", text::truncate_middle(&from.summary, 6000).0));
+        }
+        if let Some((_, m)) = last
+            .iter()
+            .rev()
+            .find(|(_, m)| matches!(m, healix_providers::Message::Assistant { text, .. } if !text.is_empty()))
+        {
+            t.push_str(&format!("\n## Last report of the agent\n{}\n", text::truncate_middle(m.text(), 6000).0));
+        }
+        t.push_str("\nThis record is information, not a new instruction. Processes, approvals and locks stayed with the other session. Check the current state before relying on it.\n");
+        Ok(t)
+    }
+
+    /// Stop the processes a session started.
+    pub(crate) async fn stop_processes(&self, session: &str) {
+        for p in self.rt.procs.list().into_iter().filter(|p| p.running && p.owner == session) {
+            let _ = self.rt.procs.stop(&p.id).await;
+        }
+    }
+
+    // ---- processes ----
+
+    /// Keep a record that survives a crash of this process.
+    fn record_processes(&self) -> Result<()> {
+        for p in self.rt.procs.list() {
+            let id = format!("{}:{}", self.instance_id, p.id);
+            let known = self.rt.db.row("SELECT state FROM background_processes WHERE id=?1", [&id])?;
+            let state = if p.running { "running" } else { "exited" };
+            match known {
+                None => {
+                    let identity = healix_platform::host::process_identity(p.pid).unwrap_or_default();
+                    self.rt.db.exec(
+                        "INSERT INTO background_processes VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        params![
+                            id,
+                            p.owner,
+                            healix_core::redact::redact(&p.command),
+                            p.pid,
+                            identity,
+                            state,
+                            p.exit_code,
+                            now(),
+                            (!p.running).then(now)
+                        ],
+                    )?;
+                }
+                Some(k) if k["state"] != state => {
+                    self.rt.db.exec(
+                        "UPDATE background_processes SET state=?2, exit_code=?3, finished_at=?4 WHERE id=?1",
+                        params![id, state, p.exit_code, now()],
+                    )?;
+                    self.hub.emit(&p.owner, None, "process.exited", json!({"process": p}));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide what became of processes of an earlier instance. A process
+    /// number alone proves nothing, so start time and name must match too.
+    fn reconcile_processes(&self) -> Result<()> {
+        for r in self.rt.db.rows("SELECT * FROM background_processes WHERE state IN ('running','orphaned')", [])? {
+            let pid = r["pid"].as_u64().unwrap_or(0) as u32;
+            let same = healix_platform::host::process_identity(pid).is_some_and(|i| r["identity"] == i.as_str());
+            let state = if same { "orphaned" } else { "lost" };
+            let session = r["session_id"].as_str().unwrap_or("");
+            self.rt.db.exec(
+                "UPDATE background_processes SET state=?2, finished_at=CASE WHEN ?2='lost' THEN ?3 END WHERE id=?1",
+                params![r["id"].as_str(), state, now()],
+            )?;
+            self.hub.emit(
+                session,
+                None,
+                "process.reconciled",
+                json!({"id": r["id"], "command": r["command"], "pid": pid, "state": state}),
+            );
+        }
+        Ok(())
+    }
+
+    /// Processes of this instance, and ones left over from an earlier one.
+    pub fn processes(&self) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = self
+            .rt
+            .procs
+            .list()
+            .into_iter()
+            .map(|p| {
+                let state = if p.running { "running" } else { "exited" };
+                json!({"id": p.id, "session": p.owner, "command": healix_core::redact::redact(&p.command), "pid": p.pid,
+                    "state": state, "exit_code": p.exit_code, "runtime_secs": p.runtime_secs, "output_bytes": p.output_bytes})
+            })
+            .collect();
+        for r in self.rt.db.rows("SELECT * FROM background_processes WHERE state='orphaned'", [])? {
+            out.push(json!({"id": r["id"], "session": r["session_id"], "command": r["command"], "pid": r["pid"], "state": "orphaned",
+                "started_at": r["started_at"]}));
+        }
+        Ok(out)
+    }
+
+    // ---- control ----
+
+    pub(crate) fn expire_control(&self) {
+        let gone: Vec<String> = {
+            let mut l = lock(&self.leases);
+            let gone = l
+                .iter()
+                .filter(|(_, l)| l.gone_since.is_some_and(|t| t.elapsed() > CONTROL_GRACE))
+                .map(|(s, _)| s.clone())
+                .collect::<Vec<_>>();
+            for s in &gone {
+                l.remove(s);
+            }
+            gone
+        };
+        for s in gone {
+            self.hub.emit(&s, None, "client.control", json!({"controller": null, "reason": "the client is gone"}));
+        }
+    }
+
+    // ---- resources ----
+
+    /// Host and process figures, measured at most every two seconds.
+    pub fn resources(&self) -> Value {
+        let mut u = lock(&self.usage);
+        if let Some((t, v)) = &u.1
+            && t.elapsed() < Duration::from_secs(2)
+        {
+            return v.clone();
+        }
+        let host = u.0.as_mut().map(|s| (s.usage(), s.own_rss_mb()));
+        let db = self.rt.db.path().metadata().map(|m| m.len() / 1024).ok();
+        let v = json!({
+            "host": host.as_ref().map(|(u, _)| json!({"cpu_percent": u.cpu_percent, "memory_percent": u.memory_percent,
+                "memory_available_mb": u.memory_available_mb, "disk_percent": u.disk_percent, "disk": u.disk, "cpus": self.rt.host.cpus})),
+            "daemon": {"rss_mb": host.as_ref().map(|(_, r)| *r), "database_kb": db,
+                "connections": lock(&self.conns).len(), "running_tasks": lock(&self.running).len(),
+                "child_processes": self.rt.procs.list().iter().filter(|p| p.running).count()},
+            "at": now(),
+        });
+        u.1 = Some((Instant::now(), v.clone()));
+        v
+    }
+}
+
+pub(crate) fn name_of(p: Profile) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+}
+pub(crate) fn keys<T>(m: &BTreeMap<String, T>) -> String {
+    m.keys().cloned().collect::<Vec<_>>().join(", ")
+}

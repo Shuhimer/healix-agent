@@ -7,9 +7,20 @@ pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 pub type Stream = Box<dyn Duplex>;
 
+/// Who is at the other end, as reported by the operating system.
+#[derive(Debug, Clone, Default)]
+pub struct Peer {
+    /// Unix account; `None` on Windows, where the pipe's access list decides.
+    pub uid: Option<u32>,
+    pub pid: Option<u32>,
+}
+
 /// Address unique to one data directory, so separate installations and tests
 /// never meet.
 pub fn address(paths: &Paths) -> String {
+    if let Some(a) = brand::env("SOCKET") {
+        return a;
+    }
     let hash = &sha256_hex(paths.data_dir.to_string_lossy().as_bytes())[..16];
     if cfg!(windows) {
         return format!(r"\\.\pipe\{}-{hash}", brand::BIN_NAME);
@@ -32,13 +43,16 @@ pub fn address(paths: &Paths) -> String {
 pub struct Listener {
     inner: tokio::net::UnixListener,
     path: String,
+    others: Vec<u32>,
 }
 
 #[cfg(unix)]
 impl Listener {
     /// The caller must hold the daemon lock, which makes removing a stale
     /// socket safe.
-    pub fn bind(addr: &str) -> Result<Self> {
+    ///
+    /// `others` are accounts besides this one that may connect.
+    pub fn bind(addr: &str, others: &[u32]) -> Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let path = std::path::Path::new(addr);
         if let Some(d) = path.parent() {
@@ -51,17 +65,24 @@ impl Listener {
         }
         let _ = std::fs::remove_file(path);
         let inner = tokio::net::UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(Self { inner, path: addr.into() })
+        let shared = !others.is_empty();
+        if let Some(d) = path.parent().filter(|_| shared) {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o711))?;
+        }
+        // Every connection is checked against the peer's account below.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(if shared { 0o666 } else { 0o600 }))?;
+        Ok(Self { inner, path: addr.into(), others: others.to_vec() })
     }
 
-    pub async fn accept(&mut self) -> Result<Stream> {
+    pub async fn accept(&mut self) -> Result<(Stream, Peer)> {
         loop {
             let (s, _) = self.inner.accept().await?;
-            let peer = s.peer_cred()?.uid();
+            let cred = s.peer_cred()?;
+            let peer = cred.uid();
             let me = nix::unistd::geteuid().as_raw();
-            if peer == me || peer == 0 {
-                return Ok(Box::new(s));
+            if peer == me || peer == 0 || self.others.contains(&peer) {
+                let pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+                return Ok((Box::new(s), Peer { uid: Some(peer), pid }));
             }
             tracing::warn!(peer, "rejected IPC connection from another user");
         }
@@ -90,17 +111,24 @@ pub struct Listener {
 impl Listener {
     /// The default pipe security descriptor gives write access only to the
     /// creating account, administrators and LocalSystem.
-    pub fn bind(addr: &str) -> Result<Self> {
+    pub fn bind(addr: &str, _others: &[u32]) -> Result<Self> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let next = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(addr)?;
         Ok(Self { next, addr: addr.into() })
     }
 
-    pub async fn accept(&mut self) -> Result<Stream> {
+    pub async fn accept(&mut self) -> Result<(Stream, Peer)> {
         use tokio::net::windows::named_pipe::ServerOptions;
         self.next.connect().await?;
         let fresh = ServerOptions::new().reject_remote_clients(true).create(&self.addr)?;
-        Ok(Box::new(std::mem::replace(&mut self.next, fresh)))
+        let s = std::mem::replace(&mut self.next, fresh);
+        let mut pid = 0;
+        // SAFETY: the handle belongs to `s` and `pid` is a valid out-pointer.
+        let ok = unsafe {
+            use std::os::windows::io::AsRawHandle;
+            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(s.as_raw_handle(), &mut pid)
+        };
+        Ok((Box::new(s), Peer { uid: None, pid: (ok != 0).then_some(pid) }))
     }
 }
 
@@ -130,10 +158,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let addr = address(&Paths::under(d.path()));
         assert!(connect(&addr).await.is_err());
-        let mut l = Listener::bind(&addr).unwrap();
+        let mut l = Listener::bind(&addr, &[]).unwrap();
         let server = tokio::spawn(async move {
             for _ in 0..3 {
-                let mut s = l.accept().await.unwrap();
+                let (mut s, peer) = l.accept().await.unwrap();
+                assert_eq!(peer.pid, Some(std::process::id()));
                 tokio::spawn(async move {
                     let mut b = [0; 4];
                     s.read_exact(&mut b).await.unwrap();

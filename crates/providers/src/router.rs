@@ -24,6 +24,32 @@ impl std::fmt::Display for ModelRef {
     }
 }
 
+/// What this process measured about one model.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelStats {
+    pub model: String,
+    pub requests: u64,
+    pub failures: u64,
+    pub rate_limited: u64,
+    /// Averages over successful requests, weighted towards recent ones.
+    pub latency_ms: Option<f64>,
+    pub first_token_ms: Option<f64>,
+    pub tokens_per_sec: Option<f64>,
+    pub last_error: Option<String>,
+    pub last_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProviderStats {
+    pub provider: String,
+    pub active: usize,
+    pub queued: usize,
+    pub limit: usize,
+    /// `ok`, `paused` after repeated failures, or `unused`.
+    pub state: String,
+    pub models: Vec<ModelStats>,
+}
+
 #[derive(Default)]
 struct Breaker {
     failures: u32,
@@ -38,6 +64,7 @@ pub struct ModelRouter {
     selected: Mutex<Option<ModelRef>>,
     total: Gate,
     gates: HashMap<String, Gate>,
+    stats: Mutex<std::collections::BTreeMap<(String, String), ModelStats>>,
 }
 
 impl ModelRouter {
@@ -49,6 +76,7 @@ impl ModelRouter {
             clients: Default::default(),
             breakers: Default::default(),
             selected: Default::default(),
+            stats: Default::default(),
         }
     }
 
@@ -168,8 +196,16 @@ impl ModelRouter {
                 None => None,
             };
             let slot = self.total.enter(req.priority, &req.owner, cancel).await?;
-            let result = client.chat(req, sink, cancel).await;
+            let (start, first) = (Instant::now(), std::sync::OnceLock::new());
+            let timed = |e: StreamEvent| {
+                if matches!(e, StreamEvent::Text(_)) {
+                    first.get_or_init(|| start.elapsed());
+                }
+                sink(e);
+            };
+            let result = client.chat(req, &timed, cancel).await;
             drop((own, slot));
+            self.measure(m, &result, start.elapsed(), first.get().copied());
             let err = match result {
                 Ok(r) => {
                     self.breakers.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.provider);
@@ -191,6 +227,67 @@ impl ModelRouter {
             }
             n += 1;
         }
+    }
+
+    fn measure(&self, m: &ModelRef, r: &Result<ChatResponse, ProviderError>, took: Duration, first: Option<Duration>) {
+        if matches!(r, Err(ProviderError::Cancelled)) {
+            return;
+        }
+        let mut all = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        let s = all.entry((m.provider.clone(), m.model.clone())).or_default();
+        s.requests += 1;
+        s.last_used = Some(healix_core::now());
+        let mean = |old: &mut Option<f64>, new: f64| *old = Some(old.map_or(new, |o| o * 0.8 + new * 0.2));
+        match r {
+            Ok(r) => {
+                mean(&mut s.latency_ms, took.as_secs_f64() * 1000.0);
+                if let Some(f) = first {
+                    mean(&mut s.first_token_ms, f.as_secs_f64() * 1000.0);
+                    let writing = took.saturating_sub(f).as_secs_f64();
+                    if writing > 0.05 && r.usage.output > 1 {
+                        mean(&mut s.tokens_per_sec, r.usage.output as f64 / writing);
+                    }
+                }
+            }
+            Err(e) => {
+                s.failures += 1;
+                s.rate_limited += u64::from(matches!(e, ProviderError::RateLimited { .. }));
+                s.last_error = Some(healix_core::text::fit(&healix_core::redact::redact(&e.to_string()), 300));
+            }
+        }
+    }
+
+    /// Load and measurements of every configured provider.
+    pub fn stats(&self) -> Vec<ProviderStats> {
+        let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = vec![];
+        for (name, cfg) in &self.config.providers {
+            let (free, queued) = self.gates.get(name).map_or((0, 0), Gate::load);
+            let limit = cfg.max_concurrency.max(1);
+            let models: Vec<ModelStats> = stats
+                .iter()
+                .filter(|((p, _), _)| p == name)
+                .map(|((_, m), s)| ModelStats { model: m.clone(), ..s.clone() })
+                .collect();
+            let open = breakers.get(name).and_then(|b| b.open_until).is_some_and(|t| t > Instant::now());
+            let state = if open {
+                "paused"
+            } else if models.is_empty() {
+                "unused"
+            } else {
+                "ok"
+            };
+            out.push(ProviderStats {
+                provider: name.clone(),
+                active: limit.saturating_sub(free),
+                queued,
+                limit,
+                state: state.into(),
+                models,
+            });
+        }
+        out
     }
 
     fn is_open(&self, provider: &str) -> bool {

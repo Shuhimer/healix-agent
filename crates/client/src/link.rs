@@ -1,0 +1,415 @@
+//! A connection that is kept alive: it reconnects with backoff, insists on
+//! talking to the same daemon and resumes event streams where they stopped.
+use crate::client::{Client, Identity};
+use crate::proto::*;
+use crate::transport::{ConnectError, Connector, ErrorKind};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkState {
+    Connecting,
+    /// The transport is up; the daemon has not accepted us yet.
+    Authenticating,
+    Connected {
+        latency_ms: u64,
+    },
+    /// Connected, but the daemon answers late or not at all.
+    Degraded,
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+        retry_ms: u64,
+    },
+    /// Gave up; only `reconnect` tries again.
+    Failed {
+        kind: ErrorKind,
+        reason: String,
+    },
+    Disconnected,
+}
+impl LinkState {
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Connected { .. } | Self::Degraded)
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Authenticating => "authenticating",
+            Self::Connected { .. } => "connected",
+            Self::Degraded => "degraded",
+            Self::Reconnecting { .. } => "reconnecting",
+            Self::Failed { kind: ErrorKind::Unauthorized, .. } => "unauthorized",
+            Self::Failed { kind: ErrorKind::Incompatible, .. } => "incompatible",
+            Self::Failed { .. } => "unavailable",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkOptions {
+    pub identity: Identity,
+    /// Identity the daemon must have; empty accepts the first one seen.
+    pub server_id: String,
+    pub hello_timeout: Duration,
+    pub ping_every: Duration,
+    /// Failed attempts in a row before giving up; `None` keeps trying.
+    pub max_attempts: Option<u32>,
+    pub max_backoff: Duration,
+}
+impl LinkOptions {
+    pub fn new(identity: Identity) -> Self {
+        Self {
+            identity,
+            server_id: String::new(),
+            hello_timeout: Duration::from_secs(15),
+            ping_every: Duration::from_secs(15),
+            max_attempts: Some(12),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// An item of a resumable event stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Feed {
+    Event(Event),
+    /// The connection is gone; missed events will follow after `Resumed`.
+    Interrupted(String),
+    Resumed,
+    /// The link gave up.
+    Ended(String),
+}
+
+pub struct Link {
+    connector: Arc<dyn Connector>,
+    opts: LinkOptions,
+    current: watch::Sender<Option<Arc<Client>>>,
+    state: watch::Sender<LinkState>,
+    expected: Mutex<String>,
+    hello: Mutex<Hello>,
+    notices: Mutex<Vec<String>>,
+    wake: Notify,
+    stop: CancellationToken,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Link {
+    /// Start connecting in the background.
+    pub fn spawn(connector: Arc<dyn Connector>, opts: LinkOptions) -> Arc<Self> {
+        let link = Arc::new(Self {
+            expected: Mutex::new(opts.server_id.clone()),
+            connector,
+            opts,
+            current: watch::channel(None).0,
+            state: watch::channel(LinkState::Connecting).0,
+            hello: Default::default(),
+            notices: Default::default(),
+            wake: Notify::new(),
+            stop: CancellationToken::new(),
+        });
+        tokio::spawn(link.clone().maintain());
+        link
+    }
+
+    /// Connect now, and fail if that is not possible.
+    pub async fn connect(connector: Arc<dyn Connector>, mut opts: LinkOptions) -> Result<Arc<Self>, ConnectError> {
+        let first = Self::open(&*connector, &opts, &opts.server_id).await?;
+        opts.server_id = first.hello.server_id.clone();
+        let link = Arc::new(Self {
+            expected: Mutex::new(opts.server_id.clone()),
+            hello: Mutex::new(first.hello.clone()),
+            connector,
+            opts,
+            state: watch::channel(LinkState::Connected { latency_ms: 0 }).0,
+            current: watch::channel(Some(first)).0,
+            notices: Default::default(),
+            wake: Notify::new(),
+            stop: CancellationToken::new(),
+        });
+        tokio::spawn(link.clone().maintain());
+        Ok(link)
+    }
+
+    async fn open(c: &dyn Connector, o: &LinkOptions, expected: &str) -> Result<Arc<Client>, ConnectError> {
+        let stream = c.open().await?;
+        Self::greet(stream, o, expected).await
+    }
+    async fn greet(
+        stream: healix_platform::ipc::Stream,
+        o: &LinkOptions,
+        expected: &str,
+    ) -> Result<Arc<Client>, ConnectError> {
+        let client = Client::start(stream, &o.identity, o.hello_timeout).await.map_err(|e| {
+            let kind = match e.code {
+                code::INCOMPATIBLE => ErrorKind::Incompatible,
+                code::DENIED => ErrorKind::Unauthorized,
+                _ => ErrorKind::Unavailable,
+            };
+            ConnectError::new(kind, e.message)
+        })?;
+        if !expected.is_empty() && client.hello.server_id != expected {
+            let m = format!(
+                "this is a different daemon ({}) than expected ({expected}); if that is intended, remove the recorded identity",
+                client.hello.server_id
+            );
+            return Err(ConnectError::new(ErrorKind::Identity, m));
+        }
+        Ok(client)
+    }
+
+    fn set(&self, s: LinkState) {
+        self.state.send_if_modified(|old| {
+            let changed = *old != s;
+            *old = s;
+            changed
+        });
+    }
+
+    async fn maintain(self: Arc<Self>) {
+        let mut attempt = 0;
+        while !self.stop.is_cancelled() {
+            let client = self.current.borrow().clone();
+            let reason = match client {
+                Some(c) if !c.is_closed() => {
+                    attempt = 0;
+                    self.watch(&c).await;
+                    c.close();
+                    self.current.send_replace(None);
+                    if self.stop.is_cancelled() {
+                        break;
+                    }
+                    // Immediately, then with growing delays.
+                    self.set(LinkState::Reconnecting { attempt: 1, reason: "connection lost".into(), retry_ms: 0 });
+                    continue;
+                }
+                _ => {
+                    if attempt == 0 && !matches!(*self.state.borrow(), LinkState::Reconnecting { .. }) {
+                        self.set(LinkState::Connecting);
+                    }
+                    let expected = lock(&self.expected).clone();
+                    let r = tokio::select! {
+                        r = async {
+                            let stream = self.connector.open().await?;
+                            self.set(LinkState::Authenticating);
+                            Self::greet(stream, &self.opts, &expected).await
+                        } => r,
+                        _ = self.stop.cancelled() => break,
+                    };
+                    match r {
+                        Ok(c) => {
+                            if let Some(n) = self.connector.notice() {
+                                self.note(n);
+                            }
+                            *lock(&self.expected) = c.hello.server_id.clone();
+                            *lock(&self.hello) = c.hello.clone();
+                            self.current.send_replace(Some(c));
+                            self.set(LinkState::Connected { latency_ms: 0 });
+                            continue;
+                        }
+                        Err(e) => e,
+                    }
+                }
+            };
+            attempt += 1;
+            let give_up = !reason.transient() || self.opts.max_attempts.is_some_and(|m| attempt >= m);
+            if give_up {
+                self.set(LinkState::Failed { kind: reason.kind, reason: reason.message });
+                attempt = 0;
+                tokio::select! { _ = self.wake.notified() => self.set(LinkState::Connecting), _ = self.stop.cancelled() => break }
+                continue;
+            }
+            let delay = backoff(attempt, self.opts.max_backoff);
+            self.set(LinkState::Reconnecting { attempt, reason: reason.message, retry_ms: delay.as_millis() as u64 });
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = self.wake.notified() => attempt = 0,
+                _ = self.stop.cancelled() => break,
+            }
+        }
+        self.current.send_replace(None);
+        self.set(LinkState::Disconnected);
+    }
+
+    /// Measure latency until the connection ends or stops answering.
+    async fn watch(&self, c: &Arc<Client>) {
+        let mut missed = 0;
+        loop {
+            let t = tokio::time::Instant::now();
+            let ping =
+                tokio::time::timeout(self.opts.ping_every.max(Duration::from_secs(5)), c.call("ping", json!({})));
+            let r = tokio::select! { r = ping => r, _ = self.stop.cancelled() => return, _ = c.closed() => return };
+            match r {
+                Ok(Ok(_)) => {
+                    missed = 0;
+                    self.set(LinkState::Connected { latency_ms: t.elapsed().as_millis() as u64 });
+                }
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    missed += 1;
+                    self.set(LinkState::Degraded);
+                    if missed >= 3 {
+                        return;
+                    }
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.opts.ping_every) => {}
+                _ = c.closed() => return,
+                _ = self.stop.cancelled() => return,
+            }
+        }
+    }
+
+    fn note(&self, n: String) {
+        let mut v = lock(&self.notices);
+        if v.len() < 20 {
+            v.push(n);
+        }
+    }
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.notices))
+    }
+
+    pub fn state(&self) -> LinkState {
+        self.state.borrow().clone()
+    }
+    pub fn watch_state(&self) -> watch::Receiver<LinkState> {
+        self.state.subscribe()
+    }
+    pub fn hello(&self) -> Hello {
+        lock(&self.hello).clone()
+    }
+    pub fn connector(&self) -> &Arc<dyn Connector> {
+        &self.connector
+    }
+    pub fn client_id(&self) -> &str {
+        &self.opts.identity.id
+    }
+    /// The live connection, without waiting for one.
+    pub fn live(&self) -> Option<Arc<Client>> {
+        self.current.borrow().clone().filter(|c| !c.is_closed())
+    }
+    /// Try again now, also after giving up.
+    pub fn reconnect(&self) {
+        if let Some(c) = self.live() {
+            c.close();
+        }
+        self.wake.notify_one();
+    }
+    pub fn close(&self) {
+        self.stop.cancel();
+    }
+
+    async fn client(&self) -> Result<Arc<Client>, RpcError> {
+        let mut cur = self.current.subscribe();
+        let mut st = self.state.subscribe();
+        loop {
+            if let Some(c) = cur.borrow_and_update().clone().filter(|c| !c.is_closed()) {
+                return Ok(c);
+            }
+            if let LinkState::Failed { reason, .. } = &*st.borrow_and_update() {
+                return Err(RpcError::new(code::LOST, reason.clone()));
+            }
+            tokio::select! {
+                _ = cur.changed() => {}
+                _ = st.changed() => {}
+                _ = self.stop.cancelled() => return Err(RpcError::new(code::LOST, "disconnected")),
+            }
+        }
+    }
+
+    /// Read something. Repeated on a new connection if the old one is lost.
+    pub async fn get(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        loop {
+            match self.client().await?.call(method, params.clone()).await {
+                Err(e) if e.code == code::LOST => tokio::task::yield_now().await,
+                r => return r,
+            }
+        }
+    }
+
+    /// Change something exactly once. The request carries an identifier the
+    /// daemon remembers, so asking again after a lost connection returns the
+    /// first result instead of repeating the change.
+    pub async fn act(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
+        params["request_id"] = json!(healix_core::new_id("req"));
+        self.get(method, params).await
+    }
+
+    /// Like [`act`](Self::act), but only on the connection that exists now.
+    /// For actions that must not happen late.
+    pub async fn act_now(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
+        params["request_id"] = json!(healix_core::new_id("req"));
+        let c = self.live().ok_or_else(|| RpcError::new(code::LOST, "not connected"))?;
+        c.call(method, params).await
+    }
+
+    /// Events after `after`, without gaps or repetition over reconnects.
+    pub fn feed(self: &Arc<Self>, filter: Filter, mut after: i64) -> mpsc::Receiver<Feed> {
+        let (tx, rx) = mpsc::channel(1024);
+        let link = self.clone();
+        tokio::spawn(async move {
+            let mut interrupted = false;
+            loop {
+                let c = tokio::select! { c = link.client() => c, _ = tx.closed() => return };
+                let c = match c {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Feed::Ended(e.message)).await;
+                        return;
+                    }
+                };
+                match c.subscribe(&filter, after).await {
+                    Ok(mut sub) => {
+                        if std::mem::take(&mut interrupted) && tx.send(Feed::Resumed).await.is_err() {
+                            return;
+                        }
+                        loop {
+                            let e = tokio::select! { e = sub.next() => e, _ = tx.closed() => None };
+                            let Some(e) = e else { break };
+                            if e.seq <= after {
+                                continue;
+                            }
+                            after = e.seq;
+                            if tx.send(Feed::Event(e)).await.is_err() {
+                                break;
+                            }
+                        }
+                        if tx.is_closed() {
+                            let _ = c.call("event.unsubscribe", json!({"sub": sub.id})).await;
+                            return;
+                        }
+                        if !c.is_closed() {
+                            continue; // Fell behind; read the rest from the server's store.
+                        }
+                    }
+                    Err(e) if e.code == code::LOST => {}
+                    Err(e) => {
+                        let _ = tx.send(Feed::Ended(e.message)).await;
+                        return;
+                    }
+                }
+                interrupted = true;
+                if tx.send(Feed::Interrupted("connection lost".into())).await.is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+}
+
+/// Doubling delay with up to 25 % jitter.
+fn backoff(attempt: u32, max: Duration) -> Duration {
+    let base = Duration::from_millis(500 * (1 << attempt.saturating_sub(1).min(10))).min(max);
+    base.mul_f64(rand::random_range(0.75..1.0))
+}

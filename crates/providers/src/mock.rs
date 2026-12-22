@@ -90,7 +90,7 @@ impl Provider for Mock {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let user_at = req.messages.iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(0);
+        let user_at = req.messages.iter().rposition(Message::is_request).unwrap_or(0);
         let user = req.messages.get(user_at).map_or("", |m| m.text());
         let step = req.messages.iter().skip(user_at + 1).filter(|m| matches!(m, Message::Assistant { .. })).count();
         let last = req.messages.last().map_or("", |m| m.text());

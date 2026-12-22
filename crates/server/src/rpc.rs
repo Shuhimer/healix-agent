@@ -1,0 +1,1100 @@
+//! The protocol: connections, authorization, exactly-once changes, methods.
+use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, cap, lock, name_of};
+use crate::tasks::Submit;
+use anyhow::{Context, Result, bail};
+use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
+use healix_core::config::{Priority, Profile};
+use healix_core::{brand, now, text};
+use healix_platform::ipc::{Peer, Stream};
+use healix_storage::rusqlite::params;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Optional features a client may look for before using them.
+pub const CAPABILITIES: &[&str] = &[
+    "sessions",
+    "tasks",
+    "events.resume",
+    "snapshot",
+    "agents",
+    "approvals",
+    "processes",
+    "workspaces",
+    "worktrees",
+    "handoff",
+    "resources",
+    "providers",
+    "monitors",
+    "schedules",
+    "incidents",
+    "reports",
+    "logs",
+];
+
+/// Requests one connection may have in progress.
+const MAX_INFLIGHT: usize = 64;
+const HELLO_LIMIT: Duration = Duration::from_secs(10);
+/// A connection without any request for this long is considered dead. Clients
+/// send a ping every 15 seconds.
+const IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(PartialEq)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// Every method and what it needs. A method that is not listed does not exist.
+fn access(method: &str) -> Option<Access> {
+    use Access::*;
+    Some(match method {
+        "ping" | "daemon.info" | "daemon.health" | "daemon.snapshot" | "daemon.logs" | "session.list"
+        | "session.get" | "session.history" | "session.export" | "session.attach" | "session.detach"
+        | "session.context" | "session.profiles" | "client.list" | "event.subscribe" | "event.unsubscribe"
+        | "event.query" | "task.list" | "task.get" | "task.wait" | "task.logs" | "agent.list" | "agent.get"
+        | "approval.list" | "approval.get" | "workspace.list" | "workspace.get" | "workspace.status"
+        | "process.list" | "process.output" | "provider.list" | "resource.snapshot" | "tool.list" | "skill.list"
+        | "memory.search" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs" | "schedule.list"
+        | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get" | "notification.list"
+        | "learning.list" | "learning.get" | "audit.list" => Read,
+        "daemon.stop"
+        | "session.create"
+        | "session.update"
+        | "session.pause"
+        | "session.resume"
+        | "session.stop"
+        | "session.restart"
+        | "session.fork"
+        | "session.handoff"
+        | "session.archive"
+        | "session.restore"
+        | "session.delete"
+        | "session.compact"
+        | "session.interrupt"
+        | "session.control"
+        | "session.release"
+        | "task.submit"
+        | "task.cancel"
+        | "task.pause"
+        | "task.resume"
+        | "task.retry"
+        | "task.priority"
+        | "agent.cancel"
+        | "approval.resolve"
+        | "question.answer"
+        | "workspace.add"
+        | "workspace.remove"
+        | "process.stop"
+        | "memory.delete"
+        | "policy.pause"
+        | "policy.resume"
+        | "policy.remediation"
+        | "monitor.create"
+        | "monitor.update"
+        | "monitor.enable"
+        | "monitor.disable"
+        | "monitor.remove"
+        | "monitor.run"
+        | "schedule.create"
+        | "schedule.remove"
+        | "schedule.enable"
+        | "schedule.disable"
+        | "schedule.run"
+        | "incident.create"
+        | "incident.acknowledge"
+        | "incident.resolve"
+        | "incident.note"
+        | "incident.investigate"
+        | "report.generate"
+        | "notification.test"
+        | "learning.decide"
+        | "learning.run" => Write,
+        _ => return None,
+    })
+}
+
+struct Conn {
+    no: u64,
+    client: String,
+    name: String,
+    user: String,
+    role: Role,
+    out: mpsc::Sender<String>,
+    subs: Mutex<HashMap<String, CancellationToken>>,
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn denied(m: impl Into<String>) -> RpcError {
+    RpcError::new(code::DENIED, m)
+}
+
+impl Server {
+    /// Role an account may take. The daemon's own account and root operate it.
+    fn role_of(&self, peer: &Peer) -> Option<Role> {
+        if peer.pid.is_some_and(|p| p != std::process::id() && healix_platform::sys::is_agent_child(p)) {
+            return Some(Role::Observer);
+        }
+        let Some(uid) = peer.uid else { return Some(Role::Operator) };
+        let c = &self.rt.config.daemon;
+        let listed = |l: &[String]| l.iter().any(|u| healix_platform::sys::uid_of(u) == Some(uid));
+        if uid == 0 || healix_platform::sys::same_user(uid) || listed(&c.operators) {
+            Some(Role::Operator)
+        } else if listed(&c.observers) {
+            Some(Role::Observer)
+        } else {
+            None
+        }
+    }
+
+    /// Serve one connection until it ends.
+    pub async fn serve(self: Arc<Self>, stream: Stream, peer: Peer) {
+        let (r, mut w) = tokio::io::split(stream);
+        let mut r = BufReader::new(r);
+        let Ok(Ok(Some(line))) = tokio::time::timeout(HELLO_LIMIT, proto::read_frame(&mut r)).await else { return };
+        let (out, mut rx) = mpsc::channel::<String>(256);
+        let closed = self.stop.child_token();
+        let gone = closed.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(mut line) = rx.recv().await {
+                line.push('\n');
+                let send = async {
+                    w.write_all(line.as_bytes()).await?;
+                    w.flush().await
+                };
+                // A client that reads nothing must not hold on to memory.
+                if !matches!(tokio::time::timeout(Duration::from_secs(60), send).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+            gone.cancel();
+            let _ = w.shutdown().await;
+        });
+        let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        let greeting = self.greet(&req, &peer, out.clone());
+        let answer = greeting.as_ref().map(|(_, h)| json!(h)).map_err(Clone::clone);
+        let _ = out.send(proto::response(&req["id"], answer)).await;
+        let Ok((conn, _)) = greeting else {
+            drop(out);
+            let _ = writer.await;
+            return;
+        };
+        drop(out);
+        let conn = Arc::new(conn);
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
+        loop {
+            let line = tokio::select! {
+                l = tokio::time::timeout(IDLE_LIMIT, proto::read_frame(&mut r)) => match l {
+                    Ok(Ok(Some(l))) => l,
+                    _ => break,
+                },
+                _ = closed.cancelled() => break,
+            };
+            let Ok(slot) = slots.clone().acquire_owned().await else { break };
+            let (me, conn) = (self.clone(), conn.clone());
+            // Independent of the connection: an accepted change is completed.
+            tokio::spawn(async move {
+                let _slot = slot;
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    let e = RpcError::new(code::PARSE, "not valid JSON");
+                    let _ = conn.out.send(proto::response(&Value::Null, Err(e))).await;
+                    return;
+                };
+                let r = me.handle(&conn, req["method"].as_str().unwrap_or(""), &req["params"]).await;
+                let _ = conn.out.send(proto::response(&req["id"], r)).await;
+            });
+        }
+        for t in lock(&conn.subs).values() {
+            t.cancel();
+        }
+        self.leave(&conn);
+        closed.cancel();
+        // Lets a last answer, e.g. to `daemon.stop`, reach the client.
+        drop(conn);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    }
+
+    fn greet(&self, req: &Value, peer: &Peer, out: mpsc::Sender<String>) -> Result<(Conn, Hello), RpcError> {
+        let p = &req["params"];
+        if req["method"] != "hello" {
+            return Err(RpcError::new(code::INVALID, "the first request must be hello"));
+        }
+        let (min, max) = (p["protocol_min"].as_u64().unwrap_or(0) as u32, p["protocol"].as_u64().unwrap_or(0) as u32);
+        if min > proto::PROTOCOL || max < proto::PROTOCOL_MIN {
+            let m = format!(
+                "protocol versions do not match: this side supports {} to {}, the other {min} to {max}; update the older program",
+                proto::PROTOCOL_MIN,
+                proto::PROTOCOL
+            );
+            return Err(RpcError::new(code::INCOMPATIBLE, m));
+        }
+        let allowed = self.role_of(peer).ok_or_else(|| denied("this account may not use this daemon"))?;
+        let wanted: Role = serde_json::from_value(p["role"].clone()).unwrap_or(Role::Observer);
+        let role = if allowed == Role::Observer { allowed } else { wanted };
+        let max_clients = self.rt.config.limits.max_clients;
+        let clean =
+            |v: &Value| text::fit(&text::strip_ansi(v.as_str().unwrap_or("")).replace(char::is_control, " "), 80);
+        let client = clean(&p["client"]["id"]);
+        let user = peer.uid.map_or_else(healix_platform::sys::username, healix_platform::sys::user_name);
+        let conn = Conn {
+            no: NEXT.fetch_add(1, Ordering::Relaxed),
+            client: if client.is_empty() { healix_core::new_id("cli") } else { client },
+            name: clean(&p["client"]["name"]),
+            user: user.clone(),
+            role,
+            out,
+            subs: Default::default(),
+        };
+        let mut conns = lock(&self.conns);
+        if conns.len() >= max_clients {
+            return Err(RpcError::new(code::BUSY, format!("{max_clients} clients are already connected")));
+        }
+        conns.insert(
+            conn.no,
+            ConnInfo {
+                client: conn.client.clone(),
+                name: conn.name.clone(),
+                user: user.clone(),
+                role,
+                since: now(),
+                attached: HashMap::new(),
+            },
+        );
+        for l in lock(&self.leases).values_mut().filter(|l| l.client == conn.client) {
+            l.gone_since = None;
+        }
+        let hello = Hello { role, client_id: conn.client.clone(), ..self.hello() };
+        Ok((conn, hello))
+    }
+
+    fn hello(&self) -> Hello {
+        Hello {
+            protocol: proto::PROTOCOL,
+            server_id: self.server_id.clone(),
+            instance_id: self.instance_id.clone(),
+            version: brand::VERSION.into(),
+            role: Role::Operator,
+            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            hostname: self.rt.host.hostname.clone(),
+            os: self.rt.host.os.into(),
+            arch: self.rt.host.arch.into(),
+            user: healix_platform::sys::username(),
+            pid: std::process::id(),
+            started_at: self.started_at.clone(),
+            client_id: String::new(),
+        }
+    }
+
+    fn leave(&self, conn: &Conn) {
+        let Some(info) = lock(&self.conns).remove(&conn.no) else { return };
+        let still = lock(&self.conns).values().any(|c| c.client == conn.client);
+        if !still {
+            for l in lock(&self.leases).values_mut().filter(|l| l.client == conn.client) {
+                l.gone_since = Some(Instant::now());
+            }
+        }
+        for s in info.attached.keys() {
+            self.hub.emit(s, None, "client.detached", json!({"client": conn.client, "name": conn.name}));
+        }
+    }
+
+    async fn handle(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value, RpcError> {
+        let Some(a) = access(method) else {
+            return Err(RpcError::new(code::NO_METHOD, format!("unknown method {method:?}")));
+        };
+        if a == Access::Read {
+            return self.call(conn, method, p).await.map_err(RpcError::from);
+        }
+        if conn.role != Role::Operator {
+            return Err(denied(format!("an observer may not use {method}")));
+        }
+        let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
+            return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
+        };
+        let gate = lock(&self.inflight).entry(id.into()).or_default().clone();
+        let r = {
+            let _one = gate.lock().await;
+            let known = self.rt.db.row("SELECT method, response r FROM client_requests WHERE request_id=?1", [id])?;
+            match known {
+                Some(k) if k["method"] != method => {
+                    Err(RpcError::new(code::INVALID, "request_id was used for something else"))
+                }
+                Some(k) => match serde_json::from_value::<RpcError>(k["r"]["error"].clone()) {
+                    Ok(e) => Err(e),
+                    Err(_) => Ok(k["r"]["result"].clone()),
+                },
+                None => {
+                    let r = self.call(conn, method, p).await.map_err(RpcError::from);
+                    let stored = match &r {
+                        Ok(v) => json!({"result": v}),
+                        Err(e) => json!({"error": e}),
+                    };
+                    self.rt.db.exec(
+                        "INSERT OR REPLACE INTO client_requests VALUES(?1,?2,?3,?4)",
+                        params![id, method, stored.to_string(), now()],
+                    )?;
+                    let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
+                    let actor = format!("client:{}", conn.user);
+                    self.rt.db.audit(&actor, method, target, &json!({"client": conn.name, "ok": r.is_ok()}))?;
+                    r
+                }
+            }
+        };
+        lock(&self.inflight).remove(id);
+        r
+    }
+
+    /// Refuse input for a session that somebody else controls.
+    fn check_control(&self, conn: &Conn, session: &str) -> Result<()> {
+        let mode = lock(&self.conns).get(&conn.no).and_then(|c| c.attached.get(session).copied());
+        if matches!(mode, Some(AttachMode::ReadOnly | AttachMode::Follow)) {
+            return Err(denied("this client only watches the session; take control first").into());
+        }
+        if let Some(l) = lock(&self.leases).get(session)
+            && l.client != conn.client
+        {
+            let mut e = RpcError::new(code::CONTROLLED, format!("the session is controlled by {}", l.name));
+            e.data = json!({"controller": l.name});
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn take_control(&self, conn: &Conn, session: &str, force: bool) -> Result<bool> {
+        let previous = {
+            let mut l = lock(&self.leases);
+            match l.get(session) {
+                Some(x) if x.client == conn.client => return Ok(true),
+                // A client that vanished cannot refuse, but gets time to return.
+                Some(_) if !force => return Ok(false),
+                _ => {}
+            }
+            let mine = Lease { client: conn.client.clone(), name: conn.name.clone(), gone_since: None };
+            l.insert(session.into(), mine).map(|l| l.name)
+        };
+        let reason = previous.as_ref().map(|p| format!("taken over from {p}"));
+        self.hub.emit(
+            session,
+            None,
+            "client.control",
+            json!({"controller": conn.name, "client": conn.client, "reason": reason}),
+        );
+        Ok(true)
+    }
+
+    fn release(&self, conn: &Conn, session: &str) {
+        let held = {
+            let mut l = lock(&self.leases);
+            let held = l.get(session).is_some_and(|l| l.client == conn.client);
+            if held {
+                l.remove(session);
+            }
+            held
+        };
+        if held {
+            self.hub.emit(session, None, "client.control", json!({"controller": null, "reason": "released"}));
+        }
+    }
+
+    // ---- approvals ----
+
+    pub fn approval(&self, id: &str) -> Result<Value> {
+        let _ = self.rt.db.approval_status(id);
+        let r = self.rt.db.row("SELECT * FROM approvals WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)", [id])?;
+        Ok(self.approval_json(r.with_context(|| format!("no approval {id:?}"))?))
+    }
+    fn approval_json(&self, mut a: Value) -> Value {
+        // A subagent's request belongs to the session that started it.
+        let mut root = a["session_id"].as_str().unwrap_or("").to_string();
+        for _ in 0..8 {
+            match self.rt.sessions.get(&root) {
+                Ok(s) if s.kind == "subagent" => root = s.parent_id.unwrap_or_default(),
+                _ => break,
+            }
+        }
+        let s = self.rt.sessions.get(&root).ok();
+        a["session"] = json!(root);
+        a["session_name"] = json!(s.as_ref().map(|s| s.label()));
+        a["server_id"] = json!(self.server_id);
+        a["hostname"] = json!(self.rt.host.hostname);
+        a
+    }
+    pub fn approvals(&self, pending: bool) -> Result<Vec<Value>> {
+        let _ = self.rt.db.approval_status("");
+        let rows = self.rt.db.rows(
+            "SELECT * FROM approvals WHERE status='pending' OR NOT ?1 ORDER BY status='pending' DESC, requested_at DESC LIMIT 500",
+            [pending],
+        )?;
+        Ok(rows.into_iter().map(|a| self.approval_json(a)).collect())
+    }
+
+    fn resolve_approval(&self, conn: &Conn, p: &Value) -> Result<Value> {
+        let a = self.approval(p["id"].as_str().unwrap_or(""))?;
+        let id = a["id"].as_str().unwrap_or_default();
+        // The decision is about the operation that was shown, not about an id.
+        if p["fingerprint"] != a["fingerprint"] {
+            bail!("the approval does not describe the operation that was reviewed; look at it again");
+        }
+        if a["status"] != "pending" {
+            bail!("this request is already {}", a["status"].as_str().unwrap_or("closed"));
+        }
+        let yes = match p["decision"].as_str() {
+            Some("approve") => true,
+            Some("deny") => false,
+            _ => bail!("decision must be approve or deny"),
+        };
+        let done = if yes && p["remember"] == true {
+            if a["context"]["rememberable"] != true {
+                bail!("this action can only be approved once at a time");
+            }
+            self.rt.db.approve_for_session(id, &conn.user)?
+        } else {
+            self.rt.db.decide_approval(id, yes, &conn.user)?
+        };
+        if !done {
+            bail!("this request is no longer pending");
+        }
+        let a = self.approval(id)?;
+        self.hub.emit(a["session"].as_str().unwrap_or(""), None, "approval.resolved", a.clone());
+        Ok(a)
+    }
+
+    // ---- subscriptions ----
+
+    fn subscribe(self: &Arc<Self>, conn: &Arc<Conn>, p: &Value) -> Result<Value> {
+        let id = p["sub"].as_str().filter(|s| !s.is_empty() && s.len() < 64).context("sub is required")?.to_string();
+        let mut filter: Filter = serde_json::from_value(p["filter"].clone()).context("filter")?;
+        if !filter.session.is_empty() {
+            filter.session = self.rt.sessions.get(&filter.session)?.id;
+        }
+        if filter.kinds.len() + filter.exclude.len() > 50 {
+            bail!("too many event kinds");
+        }
+        let mut after = p["after"].as_i64().unwrap_or(0);
+        let stop = CancellationToken::new();
+        {
+            let mut subs = lock(&conn.subs);
+            if subs.len() >= 100 {
+                bail!("too many subscriptions on this connection");
+            }
+            subs.insert(id.clone(), stop.clone());
+        }
+        let (hub, out, batch) = (self.hub.clone(), conn.out.clone(), self.rt.config.limits.event_batch.clamp(1, 5000));
+        let server_stop = self.stop.clone();
+        tokio::spawn(async move {
+            let mut tip = hub.watch();
+            loop {
+                tip.borrow_and_update();
+                let events = match hub.after(&filter, after, batch) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!("reading events: {e:#}");
+                        vec![]
+                    }
+                };
+                let full = events.len() == batch;
+                for e in events {
+                    after = e.seq;
+                    let line = proto::notification(&id, &e);
+                    let sent = tokio::select! { r = out.send(line) => r.is_ok(), _ = stop.cancelled() => false };
+                    if !sent {
+                        return;
+                    }
+                }
+                if full {
+                    continue;
+                }
+                tokio::select! {
+                    // Another process may write to the same database.
+                    _ = tokio::time::timeout(Duration::from_secs(1), tip.changed()) => {}
+                    _ = stop.cancelled() => return,
+                    _ = server_stop.cancelled() => return,
+                }
+            }
+        });
+        Ok(json!({}))
+    }
+
+    fn attach(&self, conn: &Conn, p: &Value) -> Result<Value> {
+        let info = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        let mode: AttachMode = serde_json::from_value(p["mode"].clone()).unwrap_or(AttachMode::ReadOnly);
+        let mut mode =
+            if conn.role == Role::Observer && mode == AttachMode::Interactive { AttachMode::ReadOnly } else { mode };
+        if mode == AttachMode::Interactive {
+            self.adopt(&info.id)?;
+            if !self.take_control(conn, &info.id, p["takeover"] == true)? {
+                if p["or_readonly"] != true {
+                    self.check_control(conn, &info.id)?;
+                }
+                mode = AttachMode::ReadOnly;
+            }
+        }
+        if let Some(c) = lock(&self.conns).get_mut(&conn.no) {
+            c.attached.insert(info.id.clone(), mode);
+        }
+        self.hub.emit(
+            &info.id,
+            None,
+            "client.attached",
+            json!({"client": conn.client, "name": conn.name, "mode": mode}),
+        );
+        // Everything up to `seq` is in this answer; subscribe after it.
+        let seq = self.hub.tip()?;
+        let n = p["tail"].as_u64().unwrap_or(200).min(5000) as usize;
+        let filter = Filter { session: info.id.clone(), ..Default::default() };
+        let events = if n == 0 && p["since"].is_null() {
+            vec![]
+        } else {
+            self.hub.latest(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
+        };
+        Ok(json!({
+            "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
+            "tasks": self.tasks(&info.id, "active", 50)?,
+            "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
+            "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
+            "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
+            "permission": info.profile, "conversation_length": self.rt.sessions.history(&info.id)?.len(),
+        }))
+    }
+
+    /// Everything a dashboard shows first, in one answer. Later changes come
+    /// as events after `seq`.
+    fn snapshot(&self, p: &Value) -> Result<Value> {
+        let seq = self.hub.tip()?;
+        let sessions = self.summaries(&self.sessions(p["archived"] == true)?)?;
+        let limit = p["tasks"].as_u64().unwrap_or(500).min(10_000) as usize;
+        let mut v = json!({
+            "seq": seq, "at": now(), "info": self.info()?, "sessions": sessions, "tasks": self.tasks("", "", limit)?,
+            "agents": self.rt.subagents.list(), "approvals": self.approvals(true)?,
+            "providers": self.rt.router.stats(), "resources": self.resources(), "usage": self.usage()?,
+        });
+        self.ops_snapshot(&mut v)?;
+        Ok(v)
+    }
+
+    fn info(&self) -> Result<Value> {
+        let mut v = json!(self.hello());
+        v["mode"] = json!(if self.mode == Mode::Daemon { "daemon" } else { "standalone" });
+        v["safe_mode"] = json!(self.safe_mode);
+        v["paused"] = json!(self.rt.policy.paused());
+        v["schema"] = json!(self.rt.db.schema_version()?);
+        v["model"] = json!(self.rt.router.resolve("default").ok().map(|m| m.to_string()));
+        v["clients"] = json!(lock(&self.conns).len());
+        v["running_tasks"] = json!(lock(&self.running).len());
+        v["uptime_secs"] =
+            json!(healix_core::parse_time(&self.started_at).map(|t| (chrono::Utc::now() - t).num_seconds()));
+        Ok(v)
+    }
+
+    /// Tokens per day and model for the last 30 days.
+    fn usage(&self) -> Result<Vec<Value>> {
+        self.rt.db.rows(
+            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output FROM usage_daily
+             GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
+            [],
+        )
+    }
+
+    async fn call(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value> {
+        let s = |k: &str| p[k].as_str().unwrap_or("");
+        let limit = |d: u64, max: u64| p["limit"].as_u64().unwrap_or(d).min(max) as usize;
+        let session = || self.rt.sessions.get(if s("session").is_empty() { s("id") } else { s("session") });
+        Ok(match method {
+            "ping" => json!({"at": now()}),
+            "daemon.info" => self.info()?,
+            "daemon.health" => {
+                let problems = self.rt.db.integrity()?;
+                json!({"ok": problems.is_empty() && !self.safe_mode, "database": problems, "safe_mode": self.safe_mode,
+                    "paused": self.rt.policy.paused(), "resources": self.resources()})
+            }
+            "daemon.snapshot" => self.snapshot(p)?,
+            "daemon.logs" => json!({"lines": self.log_tail(limit(200, 5000))?}),
+            "daemon.stop" => {
+                if self.mode != Mode::Daemon {
+                    bail!("this is not a daemon");
+                }
+                let me = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    me.stop.cancel();
+                });
+                json!({"stopping": true, "pid": std::process::id()})
+            }
+
+            "session.list" => json!(self.summaries(&self.sessions(p["all"] == true)?)?),
+            "session.profiles" => json!(self.rt.config.session_presets()),
+            "session.get" => {
+                let i = session()?;
+                let mut v = self.summary(&i)?;
+                v["settings"] = healix_core::redact::redact_json(&json!(i.settings));
+                v["objective"] = json!(i.objective);
+                v["summary"] = json!(i.summary);
+                v["steps"] = json!(self.rt.db.rows(
+                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 ORDER BY created_at",
+                    [&i.id]
+                )?);
+                v["recent_tasks"] = json!(self.tasks(&i.id, "", 20)?);
+                v["attached"] = json!(self.clients(&i.id));
+                v
+            }
+            "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
+            "session.update" => self.update_session(p)?,
+            "session.history" => {
+                let i = session()?;
+                let before = p["before"].as_i64().unwrap_or(i64::MAX);
+                let h = self.rt.sessions.history(&i.id)?;
+                let n = limit(100, 1000);
+                let mut v: Vec<Value> = h
+                    .into_iter()
+                    .rev()
+                    .filter(|(q, _)| *q < before)
+                    .take(n)
+                    .map(|(q, m)| {
+                        let mut m = json!(m);
+                        // Provider metadata may contain private reasoning.
+                        m.as_object_mut().map(|o| o.remove("meta"));
+                        json!({"seq": q, "message": m})
+                    })
+                    .collect();
+                v.reverse();
+                json!(v)
+            }
+            "session.export" => healix_core::redact::redact_json(&self.rt.sessions.export(&session()?.id)?),
+            "session.context" => {
+                let i = session()?;
+                let a = lock(&self.activity).get(&i.id).cloned().unwrap_or_default();
+                let active = self.rt.sessions.active(&i.id)?;
+                let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active));
+                json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
+                    "last_request_tokens": a.context_tokens, "context_window": a.context_window,
+                    "input_tokens": i.input_tokens, "output_tokens": i.output_tokens})
+            }
+            "session.attach" => self.attach(conn, p)?,
+            "session.detach" => {
+                let i = session()?;
+                let was = lock(&self.conns).get_mut(&conn.no).and_then(|c| c.attached.remove(&i.id));
+                self.release(conn, &i.id);
+                if was.is_some() {
+                    self.hub.emit(&i.id, None, "client.detached", json!({"client": conn.client, "name": conn.name}));
+                }
+                json!({"running": lock(&self.running).get(&i.id).map(|r| r.task.clone())})
+            }
+            "session.control" => {
+                let i = session()?;
+                if !self.take_control(conn, &i.id, p["takeover"] == true)? {
+                    let l = lock(&self.leases).get(&i.id).map(|l| l.name.clone()).unwrap_or_default();
+                    self.hub.emit(&i.id, None, "client.requested", json!({"client": conn.client, "name": conn.name}));
+                    let mut e = RpcError::new(code::CONTROLLED, format!("the session is controlled by {l}"));
+                    e.data = json!({"controller": l});
+                    return Err(e.into());
+                }
+                if let Some(c) = lock(&self.conns).get_mut(&conn.no) {
+                    c.attached.insert(i.id.clone(), AttachMode::Interactive);
+                }
+                json!({"controller": conn.name})
+            }
+            "session.release" => {
+                let i = session()?;
+                self.release(conn, &i.id);
+                if let Some(c) = lock(&self.conns).get_mut(&conn.no).and_then(|c| c.attached.get_mut(&i.id)) {
+                    *c = AttachMode::ReadOnly;
+                }
+                json!({})
+            }
+            "session.interrupt" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                json!({"task": self.interrupt_session(&i.id, &conn.user)})
+            }
+            "session.pause" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.set_state(&i.id, "paused")?;
+                let task = lock(&self.running).get(&i.id).map(|r| r.task.clone());
+                if let Some(t) = task {
+                    self.pause_task(&t)?;
+                }
+                self.summary(&self.rt.sessions.get(&i.id)?)?
+            }
+            "session.resume" | "session.restart" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                if i.status == "archived" {
+                    bail!("the session is archived; restore it first");
+                }
+                if method == "session.restart" {
+                    // Forget loaded tools and permissions given for the session.
+                    lock(&self.open).remove(&i.id);
+                }
+                if matches!(i.state.as_str(), "paused" | "stopped" | "failed") {
+                    self.set_state(&i.id, "idle")?;
+                }
+                for t in self.tasks(&i.id, "paused", 100)? {
+                    self.resume_task(t["id"].as_str().unwrap_or(""))?;
+                }
+                self.wake.notify_one();
+                self.summary(&self.rt.sessions.get(&i.id)?)?
+            }
+            "session.stop" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.set_state(&i.id, "stopped")?;
+                self.interrupt_session(&i.id, &conn.user);
+                self.stop_processes(&i.id).await;
+                self.summary(&self.rt.sessions.get(&i.id)?)?
+            }
+            "session.archive" | "session.restore" => {
+                let i = session()?;
+                let archive = method == "session.archive";
+                if archive {
+                    self.require_quiet(&i.id)?;
+                }
+                self.rt.sessions.archive(&i.id, archive)?;
+                self.changed(&i.id, "session.updated")?;
+                self.summary(&self.rt.sessions.get(&i.id)?)?
+            }
+            "session.delete" => {
+                let i = session()?;
+                if p["confirm"] != i.id.as_str() {
+                    bail!("deleting needs confirm set to the full session id");
+                }
+                self.require_quiet(&i.id)?;
+                self.stop_processes(&i.id).await;
+                lock(&self.open).remove(&i.id);
+                self.rt.sessions.delete(&i.id)?;
+                self.hub.emit("", None, "session.deleted", json!({"id": i.id, "name": i.label()}));
+                json!({"deleted": i.id, "workspace_kept": i.workspace})
+            }
+            "session.fork" => {
+                let i = session()?;
+                let new = self.rt.sessions.branch(&i.id, p["name"].as_str(), p["history"] != false)?;
+                self.adopt(&new.id)?;
+                let v = self.summary(&new)?;
+                self.hub.emit(&new.id, None, "session.created", v.clone());
+                v
+            }
+            "session.handoff" => {
+                let from = session()?;
+                let doc = self.handoff_text(&from, s("note"))?;
+                if p["preview"] == true {
+                    return Ok(json!({"handoff": doc}));
+                }
+                let to = if s("to").is_empty() {
+                    let mut c: CreateSession = CreateSession {
+                        name: p["name"].as_str().map(String::from),
+                        profile: if s("profile").is_empty() { from.preset.clone() } else { s("profile").into() },
+                        cwd: from.workspace.clone(),
+                        permission: Some(from.profile),
+                        ..Default::default()
+                    };
+                    c.model = from.settings.model.clone();
+                    self.create_session(c)?
+                } else {
+                    self.rt.sessions.get(s("to"))?
+                };
+                if to.id == from.id {
+                    bail!("a session cannot hand off to itself");
+                }
+                self.adopt(&to.id)?;
+                let prompt = s("prompt");
+                let task = if prompt.is_empty() {
+                    self.rt
+                        .sessions
+                        .append(&to.id, &healix_providers::Message::user(healix_core::redact::redact(&doc)))?;
+                    self.hub.emit(&to.id, None, "message.user", json!({"text": doc, "origin": "handoff"}));
+                    Value::Null
+                } else {
+                    self.submit(Submit {
+                        session: to.id.clone(),
+                        prompt: format!("{prompt}\n\n{doc}"),
+                        title: text::fit(prompt, 80),
+                        background: true,
+                        origin: "handoff".into(),
+                        request_id: p["request_id"].as_str().map(String::from),
+                        ..Default::default()
+                    })?
+                };
+                json!({"session": self.summary(&self.rt.sessions.get(&to.id)?)?, "task": task, "handoff": doc})
+            }
+            "session.compact" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                self.require_quiet(&i.id)?;
+                let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
+                let open = self.session(&i, &Value::Null)?;
+                let r = healix_agent::context::compact(&self.rt, &open, caps.context_window, true, &self.stop).await?;
+                if let Some((before, after)) = r {
+                    self.hub.emit(&i.id, None, "context.compacted", json!({"before": before, "after": after}));
+                }
+                json!({"compacted": r.is_some(), "before": r.map(|r| r.0), "after": r.map(|r| r.1)})
+            }
+
+            "client.list" => json!(self.clients(&if s("session").is_empty() { String::new() } else { session()?.id })),
+            "event.subscribe" => self.subscribe(conn, p)?,
+            "event.unsubscribe" => {
+                if let Some(t) = lock(&conn.subs).remove(s("sub")) {
+                    t.cancel();
+                }
+                json!({})
+            }
+            "event.query" => {
+                let mut f: Filter = serde_json::from_value(p["filter"].clone()).unwrap_or_default();
+                if !f.session.is_empty() {
+                    f.session = self.rt.sessions.get(&f.session)?.id;
+                }
+                let before = p["before"].as_i64().map_or_else(|| self.hub.tip(), |b| Ok(b - 1))?;
+                json!(self.hub.latest(&f, before, p["since"].as_str(), limit(200, 5000))?)
+            }
+
+            "task.list" => {
+                let sid = if s("session").is_empty() { String::new() } else { session()?.id };
+                json!(self.tasks(&sid, s("state"), limit(200, 10_000))?)
+            }
+            "task.get" => {
+                let mut t = self.task(s("id"))?;
+                let id = t["id"].as_str().unwrap_or_default().to_string();
+                t["children"] =
+                    json!(self.rt.db.rows("SELECT id,title,state FROM agent_tasks WHERE parent_id=?1", [&id])?);
+                t["tools"] = json!(self.rt.db.rows(
+                    "SELECT payload FROM session_events WHERE task_id=?1 AND kind IN ('tool.started','tool.completed','tool.failed') ORDER BY seq DESC LIMIT 30",
+                    [&id],
+                )?.into_iter().rev().map(|r| r["payload"].clone()).collect::<Vec<_>>());
+                t
+            }
+            "task.logs" => {
+                let t = self.task(s("id"))?;
+                let f = Filter {
+                    task: t["id"].as_str().unwrap_or("").into(),
+                    exclude: vec!["message.delta".into(), "usage".into(), "task.progress".into()],
+                    ..Default::default()
+                };
+                let seq = self.hub.tip()?;
+                json!({"task": t, "seq": seq, "events": self.hub.latest(&f, seq, p["since"].as_str(), limit(500, 5000))?})
+            }
+            "task.wait" => {
+                let end = Instant::now() + Duration::from_secs(p["timeout_secs"].as_u64().unwrap_or(30).min(60));
+                let mut tip = self.hub.watch();
+                loop {
+                    let t = self.task(s("id"))?;
+                    let state = t["state"].as_str().unwrap_or("");
+                    if crate::tasks::finished(state)
+                        || state == "paused"
+                        || Instant::now() >= end
+                        || self.stop.is_cancelled()
+                    {
+                        return Ok(t);
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(500), tip.changed()).await;
+                }
+            }
+            "task.submit" => {
+                let mut t: Submit = serde_json::from_value(p.clone())?;
+                t.session = self.rt.sessions.get(&t.session)?.id;
+                // Queued work may come from anybody who operates the daemon;
+                // a conversation belongs to its controller.
+                if !t.background {
+                    self.check_control(conn, &t.session)?;
+                }
+                self.submit(t)?
+            }
+            "task.cancel" => self.cancel_task(s("id"), &conn.user)?,
+            "task.pause" => self.pause_task(s("id"))?,
+            "task.resume" => self.resume_task(s("id"))?,
+            "task.retry" => self.retry_task(s("id"), p["request_id"].as_str().map(String::from))?,
+            "task.priority" => {
+                self.set_priority(s("id"), serde_json::from_value::<Priority>(p["priority"].clone())?)?
+            }
+
+            "agent.list" => json!(self.rt.subagents.list()),
+            "agent.get" => {
+                let a = self.rt.subagents.list().into_iter().find(|a| a.id == s("id")).context("no such subagent")?;
+                let mut v = json!(a);
+                v["tools"] = json!(self.rt.db.rows(
+                    "SELECT tool,summary,status,duration_ms,started_at FROM tool_executions WHERE session_id=?1 ORDER BY started_at DESC LIMIT 50",
+                    [&a.session],
+                )?);
+                v
+            }
+            "agent.cancel" => {
+                self.rt.subagents.cancel(s("id"))?;
+                json!({})
+            }
+
+            "approval.list" => json!(self.approvals(p["all"] != true)?),
+            "approval.get" => self.approval(s("id"))?,
+            "approval.resolve" => self.resolve_approval(conn, p)?,
+            "question.answer" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                self.answer(&i.id, s("question"), p["text"].as_str().map(String::from))?;
+                json!({})
+            }
+
+            "workspace.list" => json!(self.workspaces()?),
+            "workspace.get" => {
+                let mut w = self.workspace(s("name"))?;
+                w["status"] = self.workspace_status(w["path"].as_str().unwrap_or(""));
+                w
+            }
+            "workspace.status" => self.workspace_status(&session()?.workspace),
+            "workspace.add" => self.add_workspace(
+                s("name"),
+                s("path"),
+                if s("policy").is_empty() { "coordinated" } else { s("policy") },
+            )?,
+            "workspace.remove" => {
+                self.remove_workspace(s("name"))?;
+                json!({"files_kept": true})
+            }
+
+            "process.list" => json!(self.processes()?),
+            "process.output" => {
+                let (t, next) = self.rt.procs.output(s("id"), p["since"].as_u64().unwrap_or(0))?;
+                json!({"text": healix_core::redact::redact(&text::strip_ansi(&t)), "next": next})
+            }
+            "process.stop" => json!(self.rt.procs.stop(s("id")).await?),
+            "provider.list" => json!(self.rt.router.stats()),
+            "resource.snapshot" => self.resources(),
+            "tool.list" => json!(self.rt.registry.all().iter().map(|t| t.describe()).collect::<Vec<_>>()),
+            "skill.list" => {
+                let dir = session().map(|s| s.workspace).unwrap_or_default();
+                let (skills, problems) = self.rt.skills.discover(std::path::Path::new(&dir));
+                json!({"skills": skills, "problems": problems})
+            }
+            "memory.search" => {
+                let scopes = match session() {
+                    Ok(i) => healix_agent::memory::scopes(&*self.session(&i, &Value::Null)?).1,
+                    Err(_) => vec![],
+                };
+                json!(healix_agent::memory::search(&self.rt.db, s("query"), limit(20, 200), &scopes)?)
+            }
+            "memory.delete" => json!({"deleted": healix_agent::memory::delete(&self.rt.db, s("id"))?}),
+            "policy.status" => json!({"paused": self.rt.policy.paused(),
+                "remediation_disabled": self.rt.db.get(healix_agent::policy::KV_REMEDIATION_OFF)?.is_some(),
+                "profile": self.rt.config.policy.profile, "daemon_profile": self.rt.config.policy.daemon_profile}),
+            "policy.pause" => {
+                self.rt.db.set(healix_agent::policy::KV_PAUSED, &conn.user)?;
+                self.hub.emit("", None, "policy.changed", json!({"paused": true, "by": conn.user}));
+                json!({"paused": true})
+            }
+            "policy.resume" => {
+                self.rt.db.unset(healix_agent::policy::KV_PAUSED)?;
+                self.hub.emit("", None, "policy.changed", json!({"paused": false, "by": conn.user}));
+                json!({"paused": false})
+            }
+            "policy.remediation" => {
+                let on = p["enabled"].as_bool().context("enabled")?;
+                let k = healix_agent::policy::KV_REMEDIATION_OFF;
+                if on {
+                    self.rt.db.unset(k)?
+                } else {
+                    self.rt.db.set(k, &conn.user)?
+                }
+                json!({"enabled": on})
+            }
+            "audit.list" => {
+                json!(self.rt.db.rows("SELECT * FROM audit ORDER BY seq DESC LIMIT ?1", [limit(100, 5000) as i64])?)
+            }
+            _ => self.ops_call(method, p, &conn.user).await?,
+        })
+    }
+
+    fn require_quiet(&self, session: &str) -> Result<()> {
+        if let Some(t) = self.tasks(session, "active", 1)?.first() {
+            bail!(
+                "task {} is {}; cancel it or wait first",
+                t["id"].as_str().unwrap_or(""),
+                t["state"].as_str().unwrap_or("active")
+            );
+        }
+        Ok(())
+    }
+
+    fn update_session(&self, p: &Value) -> Result<Value> {
+        let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        let db = &self.rt.db;
+        if let Some(n) = p["name"].as_str() {
+            self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
+        }
+        if let Some(d) = p["description"].as_str() {
+            db.exec("UPDATE sessions SET description=?2 WHERE id=?1", [&i.id, d])?;
+        }
+        if p["labels"].is_array() {
+            db.exec("UPDATE sessions SET labels=?2 WHERE id=?1", [&i.id, &p["labels"].to_string()])?;
+        }
+        let mut st = i.settings.clone();
+        if let Some(m) = p["model"].as_str() {
+            if !m.is_empty() {
+                self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            st.model = (!m.is_empty()).then(|| m.to_string());
+        }
+        if !p["priority"].is_null() {
+            st.priority = serde_json::from_value(p["priority"].clone()).context("priority")?;
+        }
+        if let Some(t) = p["instructions"].as_str() {
+            st.instructions = t.into();
+        }
+        if !p["token_budget"].is_null() {
+            st.token_budget = p["token_budget"].as_u64().filter(|n| *n > 0);
+        }
+        if let Some(n) = p["notify"].as_bool() {
+            st.notify = n;
+        }
+        if st != i.settings {
+            self.rt.sessions.update_settings(&i.id, &st)?;
+        }
+        if !p["permission"].is_null() {
+            let want: Profile = serde_json::from_value(p["permission"].clone()).context("permission")?;
+            let c = &self.rt.config.policy;
+            let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
+            if cap(want, ceiling) != want {
+                bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
+            }
+            db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
+        }
+        self.changed(&i.id, "session.updated")?;
+        self.summary(&self.rt.sessions.get(&i.id)?)
+    }
+
+    fn clients(&self, session: &str) -> Vec<Value> {
+        let leases = lock(&self.leases);
+        lock(&self.conns)
+            .values()
+            .filter(|c| session.is_empty() || c.attached.contains_key(session))
+            .map(|c| {
+                let controls: Vec<&String> =
+                    leases.iter().filter(|(_, l)| l.client == c.client).map(|(s, _)| s).collect();
+                json!({"id": c.client, "name": c.name, "user": c.user, "role": c.role, "connected_at": c.since,
+                    "attached": c.attached, "controls": controls})
+            })
+            .collect()
+    }
+
+    fn log_tail(&self, n: usize) -> Result<Vec<String>> {
+        let mut files: Vec<_> = std::fs::read_dir(&self.rt.paths.log_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(brand::BIN_NAME)))
+            .collect();
+        files.sort();
+        let Some(f) = files.last() else { return Ok(vec![]) };
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(f)?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(2 * 1024 * 1024)))?;
+        let mut b = vec![];
+        f.read_to_end(&mut b)?;
+        let t = String::from_utf8_lossy(&b).into_owned();
+        let mut v: Vec<String> = t.lines().rev().take(n).map(healix_core::redact::redact).collect();
+        v.reverse();
+        Ok(v)
+    }
+}

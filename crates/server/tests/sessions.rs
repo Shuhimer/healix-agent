@@ -1,0 +1,316 @@
+//! Sessions, attachment, control and events against a real server.
+mod common;
+use common::*;
+use healix_client::proto::code;
+use healix_client::{Feed, Filter, Role};
+use healix_core::config::Profile;
+use healix_server::Mode;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[tokio::test]
+async fn work_continues_without_clients_and_output_is_replayed() {
+    let h = Host::new(
+        json!([
+            {"when": "빌드", "step": 0, "tool_calls": [call("exec", sleeper(1))]},
+            {"when": "빌드", "step": 1, "text": "빌드 완료"},
+            {"when": "hello", "text": "hi there"}
+        ]),
+        |c| c.policy.commands.push(toml_rule()),
+    );
+    let s = h.start(Mode::Daemon).await;
+    let one = link(&s, "one", Role::Operator).await;
+    let a = id(&act(&one, "session.create", json!({"name": "backend", "cwd": h.a()})).await);
+    let b = id(&act(&one, "session.create", json!({"name": "프론트엔드", "cwd": h.b(), "profile": "analysis"})).await);
+    let snap = get(&one, "session.attach", json!({"session": "backend", "mode": "interactive"})).await;
+    assert_eq!(snap["mode"], "interactive");
+    let t = act(&one, "task.submit", json!({"session": a, "prompt": "빌드 해줘", "background": true})).await;
+    // The other session is independent and answers meanwhile.
+    let q = act(&one, "task.submit", json!({"session": b, "prompt": "hello"})).await;
+    assert_eq!(until(&one, &id(&q), &["completed"]).await["result"], "hi there");
+    one.close();
+    drop(one);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let two = link(&s, "two", Role::Operator).await;
+    let t = until(&two, &id(&t), &["completed"]).await;
+    assert_eq!(t["result"], "빌드 완료");
+    let snap = get(&two, "session.attach", json!({"session": "backend", "mode": "read_only"})).await;
+    let kinds: Vec<&str> = snap["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in
+        ["message.user", "tool.started", "tool.completed", "message.assistant", "task.completed", "client.detached"]
+    {
+        assert!(kinds.contains(&k), "{k} missing in {kinds:?}");
+    }
+    assert!(!kinds.contains(&"message.delta"), "pieces are replaced by the whole message");
+    let list = get(&two, "session.list", json!({})).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let ro = list.as_array().unwrap().iter().find(|s| s["name"] == "프론트엔드").unwrap();
+    assert_eq!((ro["permission"].as_str(), ro["workspace"].as_str()), (Some("read_only"), h.b().to_str()));
+}
+
+fn toml_rule() -> healix_core::config::CommandRule {
+    let program = if cfg!(windows) { "ping" } else { "sleep" };
+    healix_core::config::CommandRule { program: program.into(), args: vec![], any_args: true, risk: "R0".into() }
+}
+
+#[tokio::test]
+async fn one_controller_many_observers() {
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let (a, b, o) =
+        (link(&s, "a", Role::Operator).await, link(&s, "b", Role::Operator).await, link(&s, "o", Role::Observer).await);
+    let sid = id(&act(&a, "session.create", json!({"cwd": h.a()})).await);
+    get(&a, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    // Refused, not silently taken over.
+    let r = b.get("session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    assert_eq!(code_of(r), code::CONTROLLED);
+    let r = get(&b, "session.attach", json!({"session": sid, "mode": "interactive", "or_readonly": true})).await;
+    assert_eq!((r["mode"].as_str(), r["controller"].as_str()), (Some("read_only"), Some("a")));
+    assert_eq!(code_of(b.act("task.submit", json!({"session": sid, "prompt": "x"})).await), code::DENIED);
+    // An observer cannot change anything, whatever it asks for.
+    let r = get(&o, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    assert_eq!(r["mode"], "read_only");
+    for (m, p) in [
+        ("task.submit", json!({"session": sid, "prompt": "x", "background": true})),
+        ("session.control", json!({"session": sid, "takeover": true})),
+        ("session.delete", json!({"session": sid, "confirm": sid})),
+        ("policy.pause", json!({})),
+    ] {
+        assert_eq!(code_of(o.act(m, p).await), code::DENIED, "{m}");
+    }
+    assert_eq!(code_of(o.get("no.such", json!({})).await), code::NO_METHOD);
+    // Explicit takeover, then the former controller is refused.
+    act(&b, "session.control", json!({"session": sid, "takeover": true})).await;
+    assert_eq!(code_of(a.act("task.submit", json!({"session": sid, "prompt": "x"})).await), code::CONTROLLED);
+    assert_eq!(get(&a, "client.list", json!({"session": sid})).await.as_array().unwrap().len(), 3);
+    act(&b, "session.release", json!({"session": sid})).await;
+    act(&a, "task.submit", json!({"session": sid, "prompt": "x"})).await;
+}
+
+#[tokio::test]
+async fn repeated_requests_act_once() {
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let c = l.live().unwrap();
+    let p = json!({"session": sid, "prompt": "once", "request_id": request_id()});
+    let (x, y) = tokio::join!(c.call("task.submit", p.clone()), c.call("task.submit", p.clone()));
+    assert_eq!(x.unwrap()["id"], y.unwrap()["id"]);
+    // Also over a new connection.
+    c.close();
+    let again = l.get("task.submit", p.clone()).await.unwrap();
+    until(&l, &id(&again), &["completed"]).await;
+    assert_eq!(get(&l, "task.list", json!({})).await.as_array().unwrap().len(), 1);
+    let h2 = get(&l, "session.history", json!({"session": sid})).await;
+    assert_eq!(h2.as_array().unwrap().len(), 2);
+    assert_eq!(
+        code_of(l.live().unwrap().call("task.submit", json!({"session": sid, "prompt": "x"})).await),
+        code::INVALID
+    );
+    let mut other = p;
+    other["name"] = json!("n");
+    assert_eq!(code_of(l.get("session.create", other).await), code::INVALID);
+}
+
+#[tokio::test]
+async fn feed_survives_connection_loss_without_gaps() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let mut feed = l.feed(Filter { kinds: vec!["x.".into()], ..Default::default() }, 0);
+    let hub = s.hub.clone();
+    let writer = tokio::spawn(async move {
+        for n in 0..3000 {
+            hub.emit("", None, "x.n", json!({"n": n}));
+            if n % 100 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+    let (mut next, mut lost) = (0, 0);
+    while next < 3000 {
+        match tokio::time::timeout(Duration::from_secs(20), feed.recv()).await.unwrap().unwrap() {
+            Feed::Event(e) => {
+                assert_eq!(e.payload["n"], next);
+                next += 1;
+                if next % 700 == 0 {
+                    l.live().inspect(|c| c.close());
+                }
+            }
+            Feed::Interrupted(_) => lost += 1,
+            Feed::Resumed => {}
+            Feed::Ended(e) => panic!("{e}"),
+        }
+    }
+    writer.await.unwrap();
+    assert!(lost >= 3, "{lost}");
+}
+
+#[tokio::test]
+async fn different_daemon_is_not_accepted_after_reconnect() {
+    let h = Host::new(json!([]), |_| {});
+    let (s, other) = (h.start(Mode::Daemon).await, Host::new(json!([]), |_| {}).start(Mode::Daemon).await);
+    let now = std::sync::Arc::new(std::sync::Mutex::new(connector(&s)));
+    let which = now.clone();
+    let c = healix_client::transport::Memory(Box::new(move || {
+        let c = which.lock().unwrap().clone();
+        (c.0)()
+    }));
+    let o = healix_client::LinkOptions::new(healix_client::client::Identity::new("x", Role::Operator));
+    let l = healix_client::Link::connect(std::sync::Arc::new(c), o).await.unwrap();
+    *now.lock().unwrap() = connector(&other);
+    l.live().unwrap().close();
+    let e = l.get("session.list", json!({})).await.unwrap_err();
+    assert!(e.message.contains("different daemon"), "{e}");
+}
+
+#[tokio::test]
+async fn fork_handoff_and_lifecycle() {
+    let h = Host::new(
+        json!([{"when": "go on", "text": "continuing"}, {"when": "remember", "text": "noted: 결정 A"}]),
+        |_| {},
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"name": "main", "cwd": h.a()})).await);
+    let t = act(&l, "task.submit", json!({"session": "main", "prompt": "remember this"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let f = act(&l, "session.fork", json!({"session": "main", "name": "실험"})).await;
+    assert_eq!((f["parent_id"].as_str(), f["workspace"].as_str()), (Some(sid.as_str()), h.a().to_str()));
+    assert_eq!(get(&l, "session.history", json!({"session": "실험"})).await.as_array().unwrap().len(), 2);
+    assert!(l.act("session.create", json!({"name": "main", "cwd": h.a()})).await.is_err(), "names are unique");
+    let r = act(
+        &l,
+        "session.handoff",
+        json!({"session": "main", "name": "next", "prompt": "go on", "note": "focus on tests"}),
+    )
+    .await;
+    let doc = r["handoff"].as_str().unwrap();
+    assert!(doc.contains("remember this") && doc.contains("noted: 결정 A") && doc.contains("focus on tests"));
+    assert_eq!(until(&l, &id(&r["task"]), &["completed"]).await["result"], "continuing");
+
+    act(&l, "session.pause", json!({"session": "main"})).await;
+    let t = act(&l, "task.submit", json!({"session": "main", "prompt": "remember more", "background": true})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(get(&l, "task.get", json!({"id": id(&t)})).await["state"], "queued", "a paused session starts nothing");
+    act(&l, "session.resume", json!({"session": "main"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+
+    act(&l, "session.stop", json!({"session": "main"})).await;
+    assert!(l.act("task.submit", json!({"session": "main", "prompt": "x"})).await.is_err());
+    act(&l, "session.archive", json!({"session": "main"})).await;
+    let list = get(&l, "session.list", json!({})).await;
+    assert!(list.as_array().unwrap().iter().all(|s| s["id"] != sid.as_str()));
+    assert!(l.act("session.delete", json!({"session": "main", "confirm": "main"})).await.is_err(), "needs the full id");
+    act(&l, "session.delete", json!({"session": "main", "confirm": sid})).await;
+    assert!(l.get("session.get", json!({"session": sid})).await.is_err());
+    assert!(h.a().is_dir());
+}
+
+#[tokio::test]
+async fn permissions_never_exceed_the_policy() {
+    let h = Host::new(json!([]), |c| {
+        c.policy.profile = Profile::Supervised;
+        c.profiles.insert(
+            "bold".into(),
+            healix_core::config::SessionPreset { permission: Some(Profile::Autonomous), ..Default::default() },
+        );
+    });
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let v = act(&l, "session.create", json!({"cwd": h.a(), "profile": "bold"})).await;
+    assert_eq!(v["permission"], "supervised");
+    assert!(l.act("session.create", json!({"cwd": h.a(), "permission": "autonomous"})).await.is_err());
+    assert!(l.act("session.update", json!({"session": id(&v), "permission": "autonomous"})).await.is_err());
+    act(&l, "session.update", json!({"session": id(&v), "permission": "read_only"})).await;
+    assert!(l.act("session.create", json!({"cwd": h.a(), "profile": "nope"})).await.is_err());
+    assert!(l.act("session.create", json!({"cwd": "relative"})).await.is_err());
+}
+
+#[tokio::test]
+async fn worktrees_isolate_and_workspaces_coordinate() {
+    let h = Host::new(
+        json!([{"when": "", "step": 0, "tool_calls": [call("write", json!({"path": "새 파일.txt", "content": "x"}))]}, {"when": "", "text": "done"}]),
+        |c| {
+            c.policy.auto_accept_edits = true;
+        },
+    );
+    let git = |a: &[&str]| {
+        let o = std::process::Command::new("git").args(a).current_dir(h.a()).output().unwrap();
+        assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"]);
+    std::fs::write(h.a().join("uncommitted.txt"), "mine").unwrap();
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    act(&l, "workspace.add", json!({"name": "repo", "path": h.a()})).await;
+    let main = id(&act(&l, "session.create", json!({"name": "main", "workspace": "repo"})).await);
+    let wt = act(&l, "session.create", json!({"name": "feature", "workspace": "repo", "worktree": "feature/x"})).await;
+    let dir = std::path::PathBuf::from(wt["workspace"].as_str().unwrap());
+    assert_ne!(dir, h.a());
+    let t = act(&l, "task.submit", json!({"session": "feature", "prompt": "write"})).await;
+    let t = until(&l, &id(&t), &["completed", "failed", "waiting_for_approval"]).await;
+    assert_eq!(t["state"], "completed", "{t}");
+    assert!(dir.join("새 파일.txt").exists() && !h.a().join("새 파일.txt").exists());
+    assert_eq!(std::fs::read_to_string(h.a().join("uncommitted.txt")).unwrap(), "mine");
+    let st = get(&l, "workspace.status", json!({"session": "feature"})).await;
+    assert_eq!(st["branch"], "feature/x");
+    let w = get(&l, "workspace.get", json!({"name": "repo"})).await;
+    assert_eq!(w["sessions"].as_array().unwrap().len(), 1);
+    // A second session in the same directory is told about changes.
+    act(&l, "session.create", json!({"name": "second", "cwd": h.a()})).await;
+    for n in ["main", "second"] {
+        let t = act(&l, "task.submit", json!({"session": n, "prompt": "write"})).await;
+        until(&l, &id(&t), &["completed", "failed"]).await;
+    }
+    let t = act(&l, "task.submit", json!({"session": "main", "prompt": "and now"})).await;
+    until(&l, &id(&t), &["completed", "failed"]).await;
+    let hist = get(&l, "session.history", json!({"session": main})).await.to_string();
+    let second = get(&l, "session.history", json!({"session": "second"})).await.to_string();
+    assert!(second.contains("was not read in this session"), "{second}");
+    assert!(!hist.contains("password"));
+    act(&l, "workspace.remove", json!({"name": "repo"})).await;
+    assert!(h.a().is_dir());
+}
+
+#[tokio::test]
+async fn two_processes_never_run_one_session() {
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |_| {});
+    let one = h.start(Mode::Standalone).await;
+    let a = link(&one, "a", Role::Operator).await;
+    let sid = id(&act(&a, "session.create", json!({"cwd": h.a()})).await);
+    let two = h.start(Mode::Standalone).await;
+    let b = link(&two, "b", Role::Operator).await;
+    let e = b.get("session.attach", json!({"session": sid, "mode": "interactive"})).await.unwrap_err();
+    assert!(e.message.contains("in use"), "{e}");
+    one.shutdown().await;
+    get(&b, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    let t = act(&b, "task.submit", json!({"session": sid, "prompt": "x"})).await;
+    assert_eq!(until(&b, &id(&t), &["completed"]).await["origin"], "standalone");
+}
+
+#[tokio::test]
+async fn secrets_do_not_leave_through_listings_or_events() {
+    let h = Host::new(json!([{"when": "", "text": "the api_key=abcd1234efgh is set"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "use password=Sup3rSecret! please"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let mut all = String::new();
+    for (m, p) in [
+        ("daemon.snapshot", json!({})),
+        ("event.query", json!({"limit": 1000})),
+        ("session.export", json!({"session": sid})),
+        ("session.history", json!({"session": sid})),
+        ("task.get", json!({"id": id(&t)})),
+    ] {
+        all.push_str(&get(&l, m, p).await.to_string());
+    }
+    assert!(!all.contains("Sup3rSecret") && !all.contains("abcd1234efgh"));
+    let _: Value = json!(null);
+}

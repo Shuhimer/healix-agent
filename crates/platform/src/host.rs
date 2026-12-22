@@ -25,6 +25,8 @@ pub fn info() -> HostInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(default)]
+    pub memory_available_mb: u64,
     pub cpu_percent: f64,
     pub memory_percent: f64,
     pub disk_percent: f64,
@@ -59,6 +61,7 @@ impl Sampler {
         self.sys.refresh_memory();
         let total = self.sys.total_memory().max(1) as f64;
         let mut u = Usage {
+            memory_available_mb: self.sys.available_memory() / 1024 / 1024,
             cpu_percent: round(f64::from(self.sys.global_cpu_usage())),
             memory_percent: round((total - self.sys.available_memory() as f64) / total * 100.0),
             ..Default::default()
@@ -114,6 +117,15 @@ impl Sampler {
         );
         self.sys.process(pid).map_or(0, |p| p.memory() / 1024 / 1024)
     }
+}
+
+/// Distinguishes a process from a later one with the same number. `None` if
+/// there is no such process.
+pub fn process_identity(pid: u32) -> Option<String> {
+    let mut sys = System::new_with_specifics(sysinfo::RefreshKind::nothing()).ok()?;
+    let pid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+    sys.process(pid).map(|p| format!("{}:{}", p.start_time(), p.name().to_string_lossy()))
 }
 
 fn round(v: f64) -> f64 {

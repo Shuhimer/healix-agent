@@ -17,6 +17,9 @@ healix-platform = { path = "crates/platform" }
 healix-providers = { path = "crates/providers" }
 healix-agent = { path = "crates/agent" }
 healix-ops = { path = "crates/ops" }
+healix-client = { path = "crates/client" }
+healix-server = { path = "crates/server" }
+healix-tui = { path = "crates/tui" }
 
 anyhow = "1"
 thiserror = "2"
@@ -37,6 +40,7 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 notify = "9"
 portable-pty = "0.9"
 ratatui = "0.30"
+rand = "0.9"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "http2", "charset", "system-proxy"] }
 rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }

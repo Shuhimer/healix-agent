@@ -132,6 +132,7 @@ pub fn tools() -> Vec<Tool> {
         .output("confirmation and a diff")
         .assess(writes("write"))
         .run(|a, c| async move {
+            let _files = c.rt.files.lock().await;
             let (p, new) = (c.path(s(&a, "path")), s(&a, "content").to_string());
             let old = if p.exists() {
                 let q = p.clone();
@@ -144,6 +145,7 @@ pub fn tools() -> Vec<Tool> {
             let (q, n) = (p.clone(), new.clone());
             with_deadline(FS_LIMIT, &c.cancel, move || store(&q, &n)).await??;
             c.session.live().seen.insert(p.clone(), sha256_hex(&new));
+            c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
             Ok(ToolOutput::text(match old {
                 Some(o) => format!("Replaced {}\n{}", p.display(), unified_diff(&o, &new, "before", "after")),
                 None => format!("Created {} ({} lines)", p.display(), new.lines().count()),
@@ -159,6 +161,7 @@ pub fn tools() -> Vec<Tool> {
         .output("unified diff")
         .assess(writes("edit"))
         .run(|a, c| async move {
+            let _files = c.rt.files.lock().await;
             let p = c.path(s(&a, "path"));
             let q = p.clone();
             let body = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
@@ -179,6 +182,7 @@ pub fn tools() -> Vec<Tool> {
             let (q, n) = (p.clone(), out.clone());
             with_deadline(FS_LIMIT, &c.cancel, move || store(&q, &n)).await??;
             c.session.live().seen.insert(p.clone(), sha256_hex(&out));
+            c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
             Ok(ToolOutput::text(unified_diff(&body, &out, &p.display().to_string(), &p.display().to_string())))
         }),
         Tool::new(

@@ -86,6 +86,10 @@ impl Paths {
     pub fn reports(&self) -> PathBuf {
         self.data_dir.join("reports")
     }
+    /// Isolated git worktrees of sessions. The agent may write there.
+    pub fn worktrees(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
+    }
     pub fn backups(&self) -> PathBuf {
         self.data_dir.join("backups")
     }

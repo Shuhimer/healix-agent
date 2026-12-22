@@ -1,0 +1,258 @@
+//! Task queueing, approvals, questions, limits and crash recovery.
+mod common;
+use common::*;
+use healix_client::Role;
+use healix_core::config::{CommandRule, Profile};
+use healix_server::Mode;
+use serde_json::json;
+use std::time::Duration;
+
+fn sleep_risk(risk: &str) -> CommandRule {
+    let program = if cfg!(windows) { "ping" } else { "sleep" };
+    CommandRule { program: program.into(), args: vec![], any_args: true, risk: risk.into() }
+}
+
+#[tokio::test]
+async fn approvals_are_bound_to_the_reviewed_operation() {
+    let h = Host::new(
+        json!([
+            {"when": "deploy", "step": 0, "tool_calls": [call("write", json!({"path": "f.txt", "content": "v1"}))]},
+            {"when": "deploy", "step": 1, "text": "result: {{last}}"}
+        ]),
+        |_| {},
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a(), "name": "ops"})).await);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "deploy", "background": true})).await;
+    until(&l, &id(&t), &["waiting_for_approval"]).await;
+    let snap = get(&l, "daemon.snapshot", json!({})).await;
+    assert_eq!(snap["sessions"][0]["state"], "waiting_for_approval");
+    let a = &snap["approvals"][0];
+    assert_eq!((a["session_name"].as_str(), a["tool"].as_str()), (Some("ops"), Some("write")));
+    assert_eq!(a["context"]["workspace"], h.a().to_str().unwrap());
+    let o = link(&s, "o", Role::Observer).await;
+    let yes = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"});
+    assert!(o.act("approval.resolve", yes.clone()).await.is_err());
+    let mut wrong = yes.clone();
+    wrong["fingerprint"] = json!("0000");
+    assert!(l.act("approval.resolve", wrong).await.is_err());
+    assert!(!h.a().join("f.txt").exists());
+    let r = act(&l, "approval.resolve", yes.clone()).await;
+    assert_eq!(r["status"], "approved");
+    assert!(l.act("approval.resolve", yes).await.is_err(), "decided once");
+    until(&l, &id(&t), &["completed"]).await;
+    assert_eq!(std::fs::read_to_string(h.a().join("f.txt")).unwrap(), "v1");
+}
+
+#[tokio::test]
+async fn questions_cancel_pause_and_resume() {
+    let h = Host::new(
+        json!([
+            {"when": "ask", "step": 0, "tool_calls": [call("ask_user", json!({"question": "어느 쪽?", "options": ["a", "b"]}))]},
+            {"when": "ask", "step": 1, "text": "{{last}}"},
+            {"when": "long", "step": 0, "tool_calls": [call("exec", sleeper(1))]},
+            {"when": "long", "step": 1, "tool_calls": [call("exec", sleeper(30))]},
+            {"when": "steps", "step": 0, "tool_calls": [call("exec", sleeper(1))]},
+            {"when": "steps", "step": 1, "text": "all steps"}
+        ]),
+        |c| c.policy.commands.push(sleep_risk("R0")),
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "ask"})).await;
+    until(&l, &id(&t), &["waiting_for_input"]).await;
+    let q = get(&l, "session.attach", json!({"session": sid, "mode": "interactive"})).await["question"].clone();
+    assert_eq!(q["question"], "어느 쪽?");
+    act(&l, "question.answer", json!({"session": sid, "question": q["id"], "text": "비"})).await;
+    assert!(until(&l, &id(&t), &["completed"]).await["result"].as_str().unwrap().contains("비"));
+
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "steps"})).await;
+    until(&l, &id(&t), &["running"]).await;
+    act(&l, "task.pause", json!({"id": id(&t)})).await;
+    until(&l, &id(&t), &["paused"]).await;
+    act(&l, "task.resume", json!({"id": id(&t)})).await;
+    assert_eq!(until(&l, &id(&t), &["completed"]).await["result"], "all steps");
+    assert!(l.act("task.resume", json!({"id": id(&t)})).await.is_err());
+
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "long"})).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    act(&l, "session.interrupt", json!({"session": sid})).await;
+    let t = until(&l, &id(&t), &["cancelled"]).await;
+    assert!(t["error"].as_str().unwrap().contains("cancelled by"));
+    let r = act(&l, "task.retry", json!({"id": id(&t)})).await;
+    act(&l, "task.cancel", json!({"id": id(&r)})).await;
+}
+
+#[tokio::test]
+async fn order_dependencies_deadlines_and_slots() {
+    let h = Host::new(
+        json!([{"when": "fail", "error": "auth"}, {"when": "slow", "delay_ms": 400, "text": "slow done"}, {"when": "", "text": "ok"}]),
+        |c| {
+            c.limits.max_running_tasks = 2;
+            c.limits.reserved_tasks = 1;
+        },
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let mut ids = vec![];
+    for i in 0..4 {
+        ids.push(id(&act(&l, "session.create", json!({"cwd": h.a(), "name": format!("s{i}")})).await));
+    }
+    let bg = |s: &str, p: &str| json!({"session": s, "prompt": p, "background": true});
+    let first = act(&l, "task.submit", bg("s0", "slow 1")).await;
+    let second = act(&l, "task.submit", bg("s1", "slow 2")).await;
+    until(&l, &id(&first), &["running"]).await;
+    assert_eq!(get(&l, "task.get", json!({"id": id(&second)})).await["state"], "queued", "one slot is reserved");
+    // Interactive work uses the reserved slot at once.
+    let now = act(&l, "task.submit", json!({"session": "s2", "prompt": "slow 3"})).await;
+    until(&l, &id(&now), &["running"]).await;
+    let mut p = bg("s3", "after");
+    p["depends_on"] = json!([id(&second)]);
+    let after = act(&l, "task.submit", p).await;
+    assert_eq!(after["state"], "waiting_for_dependency");
+    let done = until(&l, &id(&after), &["completed"]).await;
+    let second = get(&l, "task.get", json!({"id": id(&second)})).await;
+    assert!(done["started_at"].as_str() >= second["finished_at"].as_str());
+
+    let bad = act(&l, "task.submit", bg("s0", "fail")).await;
+    let mut p = bg("s1", "never");
+    p["depends_on"] = json!([id(&bad)]);
+    let never = act(&l, "task.submit", p).await;
+    assert!(until(&l, &id(&never), &["failed"]).await["error"].as_str().unwrap().contains("depends"));
+    let mut p = bg("s1", "late");
+    p["deadline"] = json!("2020-01-01T00:00:00Z");
+    let late = act(&l, "task.submit", p).await;
+    until(&l, &id(&late), &["failed"]).await;
+    let mut p = bg("s1", "slow limit");
+    p["timeout_secs"] = json!(0);
+    let limit = act(&l, "task.submit", p).await;
+    assert!(until(&l, &id(&limit), &["failed"]).await["error"].as_str().unwrap().contains("time limit"));
+    let mut p = bg("s1", "tomorrow");
+    p["not_before"] = json!("2999-01-01T09:00:00+09:00");
+    assert_eq!(act(&l, "task.submit", p).await["state"], "scheduled");
+}
+
+#[tokio::test]
+async fn graceful_restart_continues_background_work() {
+    let h = Host::new(
+        json!([
+            {"when": "job", "step": 0, "tool_calls": [call("exec", sleeper(2))]},
+            {"when": "job", "step": 1, "text": "finished after restart"}
+        ]),
+        |c| c.policy.commands.push(sleep_risk("R0")),
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a(), "name": "work"})).await);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "job", "background": true})).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.shutdown().await;
+    drop((l, s));
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "b", Role::Operator).await;
+    let t = until(&l, &id(&t), &["completed"]).await;
+    assert_eq!((t["result"].as_str(), t["attempt"].as_i64()), (Some("finished after restart"), Some(2)));
+    let hist = get(&l, "session.history", json!({"session": "work"})).await.to_string();
+    assert_eq!(hist.matches("\"job\"").count(), 1, "the prompt is not sent twice");
+}
+
+/// Copy of the database as a killed process would leave it.
+async fn crash(h: &Host, s: std::sync::Arc<healix_server::Server>) {
+    let image = h.dir.path().join("image.db");
+    s.rt.db.backup(&image).unwrap();
+    s.shutdown().await;
+    drop(s);
+    let db = h.paths().database();
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+    }
+    std::fs::copy(image, db).unwrap();
+}
+
+#[tokio::test]
+async fn after_a_crash_reads_resume_and_changes_wait_for_a_person() {
+    let script = json!([
+        {"when": "read", "step": 0, "tool_calls": [call("exec", sleeper(3))]},
+        {"when": "read", "step": 1, "text": "read again"},
+        {"when": "change", "step": 0, "tool_calls": [call("exec", sleeper(3))]},
+        {"when": "change", "step": 1, "text": "{{last}}"}
+    ]);
+    for (risk, prompt, state) in [("R0", "read", "completed"), ("R2", "change", "interrupted")] {
+        let h = Host::new(script.clone(), |c| {
+            c.policy.commands.push(sleep_risk(risk));
+            c.policy.profile = Profile::Autonomous;
+        });
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let t = act(&l, "task.submit", json!({"session": sid, "prompt": prompt, "background": true})).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        crash(&h, s).await;
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "b", Role::Operator).await;
+        let t = until(&l, &id(&t), &[state]).await;
+        if state == "interrupted" {
+            assert_eq!(t["recovery"], "requires_verification");
+            // The operator has looked; the model learns that the effect is unknown.
+            act(&l, "task.resume", json!({"id": id(&t)})).await;
+            let t = until(&l, &id(&t), &["completed"]).await;
+            assert!(t["result"].as_str().unwrap().starts_with("INTERRUPTED"), "{t}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sessions_delegate_within_their_permissions() {
+    let h = Host::new(
+        json!([
+            {"when": "delegate", "step": 0, "tool_calls": [call("tool_search", json!({"query": "session_message"}))]},
+            {"when": "delegate", "step": 1, "tool_calls": [call("session_message", json!({"session": "worker", "message": "do part 1"})), call("session_message", json!({"session": "strong", "message": "do part 2"}))]},
+            {"when": "delegate", "step": 2, "text": "{{last}}"},
+            {"when": "do part", "text": "part done"},
+            {"when": "spawn", "step": 0, "tool_calls": [call("tool_search", json!({"query": "agent_spawn"}))]},
+            {"when": "spawn", "step": 1, "tool_calls": [call("agent_spawn", json!({"task": "inspect db", "role": "database", "wait": true}))]},
+            {"when": "spawn", "step": 2, "text": "spawned"},
+            {"when": "inspect db", "step": 0, "delay_ms": 200, "tool_calls": [call("exec", sleeper(1))]},
+            {"when": "inspect db", "step": 1, "text": "db ok"}
+        ]),
+        |c| {
+            c.policy.profile = Profile::Autonomous;
+            c.policy.commands.push(sleep_risk("R0"));
+        },
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let mk = |n: &str, p: &str| json!({"cwd": h.a(), "name": n, "permission": p});
+    for (n, p) in [("lead", "supervised"), ("worker", "read_only"), ("strong", "autonomous")] {
+        act(&l, "session.create", mk(n, p)).await;
+    }
+    let t = act(&l, "task.submit", json!({"session": "lead", "prompt": "delegate"})).await;
+    until(&l, &id(&t), &["waiting_for_approval"]).await;
+    for _ in 0..2 {
+        until(&l, &id(&t), &["waiting_for_approval", "completed"]).await;
+        for a in get(&l, "approval.list", json!({})).await.as_array().unwrap() {
+            act(&l, "approval.resolve", json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"}))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+    let done = until(&l, &id(&t), &["completed"]).await;
+    assert!(done["result"].as_str().unwrap().contains("more permissions"), "{done}");
+    let child = done["children"][0].clone();
+    assert_eq!(until(&l, &id(&child), &["completed"]).await["result"], "part done");
+
+    let t = act(&l, "task.submit", json!({"session": "worker", "prompt": "spawn"})).await;
+    let mut seen = false;
+    for _ in 0..100 {
+        let a = get(&l, "agent.list", json!({})).await;
+        seen |= a[0]["state"] == "running" && a[0]["role"] == "database" && a[0]["tool"] == "exec";
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seen, "the running subagent and its tool are visible");
+    until(&l, &id(&t), &["completed"]).await;
+    let a = get(&l, "agent.list", json!({})).await;
+    assert_eq!((a[0]["state"].as_str(), a[0]["result"].as_str()), (Some("completed"), Some("db ok")));
+    assert_eq!(get(&l, "agent.get", json!({"id": a[0]["id"]})).await["tools"][0]["tool"], "exec");
+}

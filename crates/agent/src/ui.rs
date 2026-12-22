@@ -10,6 +10,10 @@ pub enum AgentEvent {
     Text {
         delta: String,
     },
+    /// The complete text of a model response that was streamed before.
+    Message {
+        text: String,
+    },
     /// Text streamed since the last message boundary is void.
     TextReset,
     ToolStarted {
@@ -49,6 +53,13 @@ pub enum AgentEvent {
     },
     Notice {
         message: String,
+    },
+    FileChanged {
+        path: String,
+    },
+    /// A subagent started, progressed or ended.
+    Agent {
+        status: crate::subagent::AgentStatus,
     },
 }
 

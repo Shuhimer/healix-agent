@@ -23,7 +23,7 @@ CREATE TABLE agent_tasks (
   prompt TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'operator',
   background INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 2, depth INTEGER NOT NULL DEFAULT 0,
   depends_on TEXT NOT NULL DEFAULT '[]', labels TEXT NOT NULL DEFAULT '[]', not_before TEXT, deadline TEXT,
-  timeout_secs INTEGER, attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1,
+  timeout_secs INTEGER, notify INTEGER NOT NULL DEFAULT 0, overrides TEXT NOT NULL DEFAULT '{}', attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 1,
   started INTEGER NOT NULL DEFAULT 0, recovery TEXT, result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
   steps INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL);

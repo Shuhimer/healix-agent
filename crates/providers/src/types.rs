@@ -29,6 +29,16 @@ pub enum Message {
 }
 
 impl Message {
+    /// Text the program adds to the conversation by itself.
+    pub const NOTICE: &str = "[System notice: ";
+    pub fn notice(text: &str) -> Self {
+        Self::user(format!("{}{text}]", Self::NOTICE))
+    }
+    /// Whether this was written by a person.
+    pub fn is_request(&self) -> bool {
+        matches!(self, Self::User { text } if !text.starts_with(Self::NOTICE))
+    }
+
     pub fn user(text: impl Into<String>) -> Self {
         Self::User { text: text.into() }
     }

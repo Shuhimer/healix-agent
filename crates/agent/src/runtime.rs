@@ -37,6 +37,9 @@ pub struct Runtime {
     pub host: HostInfo,
     pub shell: Option<Shell>,
     pub programs: Vec<String>,
+    /// Held while a file is compared and replaced, so that sessions editing
+    /// the same file cannot overwrite each other unseen.
+    pub files: tokio::sync::Mutex<()>,
 }
 
 /// Optional programs worth telling the model about.
@@ -124,6 +127,7 @@ impl Runtime {
             host: healix_platform::host::info(),
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
+            files: Default::default(),
             config,
             paths,
             db,
@@ -275,18 +279,19 @@ impl Runtime {
                 Err(_) if cancel.is_cancelled() => continue,
                 Err(e) => return Err(e),
             }
+            let inbox = std::mem::take(&mut s.live().inbox);
+            for n in inbox {
+                self.sessions.append(&s.id, &Message::notice(&redact(&n)))?;
+            }
             let info = self.sessions.get(&s.id)?;
             let mut messages = context::assemble(&info, &self.sessions.active(&s.id)?);
             if let Some(l) = limit {
-                messages.push(Message::user(format!(
-                    "[System notice: the {l:?} limit of this turn is reached and no more tools can run. State what was done, \
-                     what was verified, what remains and the next step.]"
+                messages.push(Message::notice(&format!(
+                    "the {l:?} limit of this turn is reached and no more tools can run. State what was done, \
+                     what was verified, what remains and the next step."
                 )));
             }
-            let latest = messages
-                .iter()
-                .rev()
-                .find_map(|m| if let Message::User { text } = m { Some(text.as_str()) } else { None });
+            let latest = messages.iter().rev().find(|m| m.is_request()).map(Message::text);
             let system = prompt::system(self, s, latest.unwrap_or(""));
             let context_tokens = context::tokens(&messages) + text::estimate_tokens(&system);
             let req = ChatRequest {
@@ -358,6 +363,7 @@ impl Runtime {
                     },
                 )?;
             }
+            ui.event(AgentEvent::Message { text: redact(&resp.text) });
             out.text = resp.text.clone();
             if let Some(l) = limit {
                 out.stop = l;
@@ -367,7 +373,9 @@ impl Runtime {
                 continued += 1;
                 self.sessions.append(
                     &s.id,
-                    &Message::user("[System notice: your output reached the length limit and was cut off. Continue, in smaller steps.]"),
+                    &Message::notice(
+                        "your output reached the length limit and was cut off. Continue, in smaller steps.",
+                    ),
                 )?;
                 continue;
             }

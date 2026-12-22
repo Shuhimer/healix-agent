@@ -1,0 +1,855 @@
+//! Prompts as durable tasks: queueing, dispatching, running, recovery.
+use crate::server::{Activity, Mode, Question, Server, lock};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use healix_agent::session::Session;
+use healix_agent::{AgentEvent, Approval, ApprovalRequest, StopKind, TurnOutcome, Ui};
+use healix_client::proto::{RpcError, code};
+use healix_core::config::Priority;
+use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
+use healix_providers::Message;
+use healix_storage::rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// States of a task that can still change by itself.
+const WAITING: &str = "'queued','scheduled','waiting_for_dependency','retrying','recovering'";
+const LIVE: &str = "'running','waiting_for_input','waiting_for_approval'";
+/// Resumptions of one task after crashes, before a person has to look.
+const MAX_RECOVERIES: i64 = 3;
+/// Output of one tool call kept as events.
+const MAX_LIVE_OUTPUT: usize = 64 * 1024;
+
+pub(crate) fn finished(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "cancelled" | "interrupted")
+}
+
+/// Why a running task is being stopped.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Stop {
+    Operator(String),
+    Deadline,
+    Timeout,
+    Shutdown,
+}
+
+pub(crate) struct Running {
+    pub task: String,
+    pub cancel: CancellationToken,
+    pub reason: Arc<Mutex<Option<Stop>>>,
+    pub session: Arc<Session>,
+    pub ends: Option<(Instant, Stop)>,
+}
+
+/// Parameters of `task.submit`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Submit {
+    pub request_id: Option<String>,
+    pub session: String,
+    pub prompt: String,
+    pub title: String,
+    /// Runs on after its client leaves, and is announced when it ends.
+    pub background: bool,
+    pub priority: Option<Priority>,
+    pub parent: Option<String>,
+    pub depends_on: Vec<String>,
+    pub labels: Vec<String>,
+    pub not_before: Option<String>,
+    pub deadline: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub max_attempts: Option<u32>,
+    pub notify: Option<bool>,
+    pub model: Option<String>,
+    pub max_steps: Option<u32>,
+    #[serde(skip)]
+    pub origin: String,
+    #[serde(skip)]
+    pub depth: u32,
+}
+
+impl Server {
+    pub fn submit(&self, p: Submit) -> Result<Value> {
+        let info = self.rt.sessions.get(&p.session)?;
+        if p.prompt.trim().is_empty() {
+            bail!("the prompt is empty");
+        }
+        if info.status == "archived" || info.state == "stopped" {
+            bail!(
+                "session {} is {}; restore or restart it first",
+                info.label(),
+                if info.status == "archived" { "archived" } else { "stopped" }
+            );
+        }
+        if self.safe_mode {
+            return Err(RpcError::new(code::BUSY, "the daemon is in safe mode and runs no tasks").into());
+        }
+        let limits = &self.rt.config.limits;
+        if p.depth > limits.max_delegation_depth {
+            bail!("work cannot be delegated deeper than {} levels", limits.max_delegation_depth);
+        }
+        self.adopt(&info.id)?;
+        // Derived from the request, so that a repeated request is one task.
+        let id = match &p.request_id {
+            Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
+            None => new_id("tsk"),
+        };
+        if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
+            return Ok(self.task_json(&t));
+        }
+        let queued = self.rt.db.count(&format!("SELECT count(*) FROM agent_tasks WHERE state IN ({WAITING})"), [])?;
+        if queued >= limits.max_queued_tasks as i64 {
+            return Err(RpcError::new(code::BUSY, format!("{queued} tasks are already waiting")).into());
+        }
+        if let Some(m) = &p.model {
+            self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        for (k, t) in [("not_before", &p.not_before), ("deadline", &p.deadline)] {
+            if t.as_ref().is_some_and(|t| parse_time(t).is_none()) {
+                bail!("{k} must be a time such as 2030-01-31T09:00:00+09:00");
+            }
+        }
+        for d in &p.depends_on {
+            self.task_row(d)?;
+        }
+        let norm = |t: Option<String>| t.and_then(|t| parse_time(&t)).map(fmt_time);
+        let priority = p.priority.unwrap_or(if p.background { info.settings.priority } else { Priority::High });
+        let title =
+            if p.title.is_empty() { text::fit(p.prompt.trim().lines().next().unwrap_or(""), 80) } else { p.title };
+        let state = if p.not_before.is_some() {
+            "scheduled"
+        } else if !p.depends_on.is_empty() {
+            "waiting_for_dependency"
+        } else {
+            "queued"
+        };
+        let overrides = json!({"model": p.model, "max_steps": p.max_steps});
+        let origin = match (self.mode, p.origin.is_empty()) {
+            (Mode::Standalone, _) => "standalone".to_string(),
+            (_, true) => "operator".into(),
+            _ => p.origin,
+        };
+        self.rt.db.exec(
+            "INSERT INTO agent_tasks(id,session_id,parent_id,prompt,title,state,origin,background,priority,depth,depends_on,labels,not_before,deadline,
+             timeout_secs,notify,overrides,max_attempts,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)",
+            params![
+                id, info.id, p.parent, redact(&p.prompt), redact(&title), state, origin, p.background, priority as u8, p.depth,
+                json!(p.depends_on).to_string(), json!(p.labels).to_string(), norm(p.not_before), norm(p.deadline),
+                p.timeout_secs.map(|t| t as i64), p.notify.unwrap_or(p.background && info.settings.notify), overrides.to_string(),
+                p.max_attempts.unwrap_or(1).clamp(1, 20), now()
+            ],
+        )?;
+        let t = self.task(&id)?;
+        self.hub.emit(&info.id, Some(&id), "task.created", t.clone());
+        self.wake.notify_one();
+        Ok(t)
+    }
+
+    fn task_row(&self, id: &str) -> Result<Value> {
+        let mut v = self
+            .rt
+            .db
+            .rows("SELECT * FROM agent_tasks WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
+        match v.len() {
+            1 => Ok(v.remove(0)),
+            0 => bail!("no task {id:?}"),
+            _ => bail!("{id:?} matches several tasks"),
+        }
+    }
+    pub fn task(&self, id: &str) -> Result<Value> {
+        Ok(self.task_json(&self.task_row(id)?))
+    }
+
+    /// Public form of a task row, with long texts shortened.
+    pub(crate) fn task_json(&self, r: &Value) -> Value {
+        let mut t = r.clone();
+        for (k, n) in [("prompt", 2000), ("result", 4000), ("error", 1000)] {
+            t[k] = json!(text::truncate_middle(r[k].as_str().unwrap_or(""), n).0);
+        }
+        t["session"] = r["session_id"].clone();
+        t["session_name"] = json!(self.rt.sessions.get(r["session_id"].as_str().unwrap_or("")).map(|s| s.label()).ok());
+        t["priority"] = json!(Priority::from_level(r["priority"].as_u64().unwrap_or(2) as u8));
+        for k in ["background", "notify", "started"] {
+            t[k] = json!(r[k] != 0);
+        }
+        if let Some(o) = t.as_object_mut() {
+            o.remove("session_id");
+            if !finished(r["state"].as_str().unwrap_or("")) {
+                let a = lock(&self.activity).get(r["session_id"].as_str().unwrap_or("")).cloned().unwrap_or_default();
+                if r["state"] == "running" {
+                    o.insert("operation".into(), json!(if a.tool.is_empty() { a.activity } else { a.tool }));
+                }
+            }
+        }
+        t
+    }
+
+    pub fn tasks(&self, session: &str, state: &str, limit: usize) -> Result<Vec<Value>> {
+        let rows = self.rt.db.rows(
+            &format!(
+                "SELECT * FROM agent_tasks WHERE (?1='' OR session_id=?1) AND (?2='' OR state=?2 OR (?2='active' AND state NOT IN ('completed','failed','cancelled','interrupted')))
+                 ORDER BY state IN ({LIVE}) DESC, created_at DESC LIMIT ?3"
+            ),
+            params![session, state, limit as i64],
+        )?;
+        Ok(rows.iter().map(|r| self.task_json(r)).collect())
+    }
+
+    /// Change a task's state and announce it.
+    pub(crate) fn mark(&self, id: &str, state: &str, error: &str) -> Result<()> {
+        let end = finished(state).then(now);
+        self.rt.db.exec(
+            "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4, finished_at=?5 WHERE id=?1",
+            params![id, state, redact(error), now(), end],
+        )?;
+        let kind = match state {
+            "running" => "task.started",
+            "completed" => "task.completed",
+            "failed" | "interrupted" => "task.failed",
+            _ => "task.progress",
+        };
+        let t = self.task(id)?;
+        let session = t["session"].as_str().unwrap_or("").to_string();
+        self.hub.emit(&session, Some(id), kind, t.clone());
+        if finished(state) {
+            self.wake.notify_one();
+            if t["notify"] == true && self.mode == Mode::Daemon {
+                self.task_ended(&t);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- operator actions ----
+
+    pub fn cancel_task(&self, id: &str, by: &str) -> Result<Value> {
+        let t = self.task_row(id)?;
+        let id = t["id"].as_str().unwrap_or_default();
+        let state = t["state"].as_str().unwrap_or("");
+        if finished(state) {
+            bail!("the task has already ended ({state})");
+        }
+        if !self.interrupt(id, Stop::Operator(by.into())) {
+            self.mark(id, "cancelled", &format!("cancelled by {by}"))?;
+        }
+        self.task(id)
+    }
+
+    /// Ask a running task to stop. Returns false if it is not running here.
+    fn interrupt(&self, task: &str, why: Stop) -> bool {
+        let running = lock(&self.running);
+        let Some(r) = running.values().find(|r| r.task == task) else { return false };
+        lock(&r.reason).get_or_insert(why);
+        r.cancel.cancel();
+        true
+    }
+    pub(crate) fn interrupt_all(&self) {
+        for r in lock(&self.running).values() {
+            lock(&r.reason).get_or_insert(Stop::Shutdown);
+            r.cancel.cancel();
+        }
+    }
+    pub(crate) fn interrupt_session(&self, session: &str, by: &str) -> Option<String> {
+        let task = lock(&self.running).get(session).map(|r| r.task.clone())?;
+        self.interrupt(&task, Stop::Operator(by.into())).then_some(task)
+    }
+
+    /// Stop at the next point between two steps. A program or a model request
+    /// that is running now finishes first.
+    pub fn pause_task(&self, id: &str) -> Result<Value> {
+        let t = self.task_row(id)?;
+        let id = t["id"].as_str().unwrap_or_default();
+        match t["state"].as_str().unwrap_or("") {
+            "running" => {
+                if let Some(r) = lock(&self.running).values().find(|r| r.task == id) {
+                    r.session.pause.store(true, Ordering::Relaxed);
+                }
+            }
+            "queued" | "scheduled" | "waiting_for_dependency" | "retrying" | "recovering" => {
+                self.mark(id, "paused", "")?
+            }
+            s => {
+                let m = format!("a task that is {s} cannot be paused");
+                return Err(RpcError::new(code::FAILED, m).into());
+            }
+        }
+        self.task(id)
+    }
+
+    /// Continue a paused or interrupted task from its last completed step.
+    pub fn resume_task(&self, id: &str) -> Result<Value> {
+        let t = self.task_row(id)?;
+        let id = t["id"].as_str().unwrap_or_default();
+        let state = t["state"].as_str().unwrap_or("");
+        if state == "running"
+            && let Some(r) = lock(&self.running).values().find(|r| r.task == id)
+        {
+            r.session.pause.store(false, Ordering::Relaxed);
+        } else if matches!(state, "paused" | "interrupted") {
+            self.adopt(t["session_id"].as_str().unwrap_or(""))?;
+            self.rt.db.exec("UPDATE agent_tasks SET recovery=NULL, error='', origin='operator' WHERE id=?1", [id])?;
+            self.mark(id, "queued", "")?;
+            self.wake.notify_one();
+        } else {
+            bail!("a task that is {state} cannot be resumed");
+        }
+        self.task(id)
+    }
+
+    /// Run the same prompt again as a new task.
+    pub fn retry_task(&self, id: &str, request_id: Option<String>) -> Result<Value> {
+        let t = self.task_row(id)?;
+        if !finished(t["state"].as_str().unwrap_or("")) || t["state"] == "completed" {
+            bail!("only a failed, cancelled or interrupted task can be retried");
+        }
+        let s = |k: &str| t[k].as_str().unwrap_or_default().to_string();
+        self.submit(Submit {
+            request_id,
+            session: s("session_id"),
+            prompt: s("prompt"),
+            title: s("title"),
+            background: t["background"] != 0,
+            priority: Some(Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8)),
+            parent: t["parent_id"].as_str().map(String::from),
+            labels: serde_json::from_value(t["labels"].clone()).unwrap_or_default(),
+            timeout_secs: t["timeout_secs"].as_u64(),
+            notify: Some(t["notify"] != 0),
+            model: t["overrides"]["model"].as_str().map(String::from),
+            ..Default::default()
+        })
+    }
+
+    pub fn set_priority(&self, id: &str, p: Priority) -> Result<Value> {
+        let t = self.task_row(id)?;
+        let id = t["id"].as_str().unwrap_or_default();
+        self.rt
+            .db
+            .exec("UPDATE agent_tasks SET priority=?2, updated_at=?3 WHERE id=?1", params![id, p as u8, now()])?;
+        let t = self.task(id)?;
+        self.hub.emit(t["session"].as_str().unwrap_or(""), Some(id), "task.progress", t.clone());
+        self.wake.notify_one();
+        Ok(t)
+    }
+
+    // ---- dispatching ----
+
+    pub(crate) async fn dispatch(&self) -> Result<()> {
+        let _one = self.dispatching.lock().await;
+        let at = Instant::now();
+        for r in lock(&self.running).values() {
+            if let Some((end, why)) = &r.ends
+                && at >= *end
+            {
+                lock(&r.reason).get_or_insert(why.clone());
+                r.cancel.cancel();
+            }
+        }
+        if self.stop.is_cancelled() || self.safe_mode {
+            return Ok(());
+        }
+        let rows = self.rt.db.rows(
+            &format!(
+                "SELECT t.*, s.state AS session_state, s.workspace, (SELECT max(x.started_at) FROM agent_tasks x WHERE x.session_id=t.session_id) AS served
+                 FROM agent_tasks t JOIN sessions s ON s.id=t.session_id
+                 WHERE t.state IN ({WAITING}) AND s.status='active' ORDER BY t.priority, served, t.created_at, t.id LIMIT 1000"
+            ),
+            [],
+        )?;
+        let limits = &self.rt.config.limits;
+        for t in rows {
+            let s = |k: &str| t[k].as_str().unwrap_or_default();
+            let (id, session) = (s("id"), s("session_id"));
+            if self.mode == Mode::Standalone && !lock(&self.owned).contains(session) {
+                continue;
+            }
+            if self.mode == Mode::Daemon && t["origin"] == "standalone" {
+                continue; // Belongs to an interface that will run it itself.
+            }
+            let time = now();
+            if t["deadline"].as_str().is_some_and(|d| d <= time.as_str()) {
+                self.mark(id, "failed", "the deadline passed before the task could start")?;
+                continue;
+            }
+            if t["not_before"].as_str().is_some_and(|n| n > time.as_str()) {
+                continue;
+            }
+            match self.dependencies(&t["depends_on"])? {
+                Some(true) => {}
+                Some(false) => {
+                    if s("state") != "waiting_for_dependency" {
+                        self.mark(id, "waiting_for_dependency", "")?;
+                    }
+                    continue;
+                }
+                None => {
+                    self.mark(id, "failed", "a task it depends on did not complete")?;
+                    continue;
+                }
+            }
+            if s("state") == "scheduled" || s("state") == "waiting_for_dependency" {
+                self.mark(id, "queued", "")?;
+            }
+            let priority = Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8);
+            {
+                let running = lock(&self.running);
+                let urgent = priority <= Priority::High;
+                let slots =
+                    if urgent { limits.max_running_tasks } else { limits.max_running_tasks - limits.reserved_tasks };
+                if running.contains_key(session) || running.len() >= slots {
+                    continue;
+                }
+            }
+            if matches!(s("session_state"), "paused" | "stopped") || !self.claim(session)? {
+                continue;
+            }
+            let dir = s("workspace");
+            if self.workspace_policy(dir)? == "exclusive" {
+                let busy = lock(&self.running)
+                    .values()
+                    .any(|r| crate::workspace::overlaps(&r.session.workspace.to_string_lossy(), dir));
+                if busy {
+                    continue;
+                }
+            }
+            if let Err(e) = self.launch(&t) {
+                self.mark(id, "failed", &format!("{e:#}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// All complete, still open, or one of them failed (`None`).
+    fn dependencies(&self, ids: &Value) -> Result<Option<bool>> {
+        let mut ready = true;
+        for d in ids.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            match self.rt.db.row("SELECT state FROM agent_tasks WHERE id LIKE '%'||?1", [d])? {
+                Some(r) if r["state"] == "completed" => {}
+                Some(r) if finished(r["state"].as_str().unwrap_or("")) => return Ok(None),
+                Some(_) => ready = false,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(ready))
+    }
+
+    fn launch(&self, t: &Value) -> Result<()> {
+        let me = self.me.upgrade().context("shutting down")?;
+        let id = t["id"].as_str().unwrap_or_default().to_string();
+        let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
+        let session = self.session(&info, &t["overrides"])?;
+        session.pause.store(false, Ordering::Relaxed);
+        self.rt.sessions.repair(&info.id)?;
+        if t["started"] == 0 {
+            // The prompt joins the conversation exactly once, even if the
+            // process dies right here.
+            let prompt = t["prompt"].as_str().unwrap_or("");
+            self.rt.sessions.set_objective(&info.id, prompt)?;
+            self.rt.db.tx(|c| {
+                c.execute(
+                    "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
+                    params![info.id, serde_json::to_string(&Message::user(prompt))?, now()],
+                )?;
+                c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1", [&id])?;
+                Ok(())
+            })?;
+            self.hub.emit(&info.id, Some(&id), "message.user", json!({"text": prompt, "origin": t["origin"]}));
+        }
+        self.rt.db.exec(
+            "UPDATE agent_tasks SET attempt=attempt+1, started_at=coalesce(started_at,?2) WHERE id=?1",
+            params![id, now()],
+        )?;
+        let at = Instant::now();
+        let deadline = t["deadline"]
+            .as_str()
+            .and_then(parse_time)
+            .map(|d| (at + (d - chrono::Utc::now()).to_std().unwrap_or_default(), Stop::Deadline));
+        let timeout = t["timeout_secs"].as_u64().map(|s| (at + Duration::from_secs(s), Stop::Timeout));
+        let ends = [deadline, timeout].into_iter().flatten().min_by_key(|(t, _)| *t);
+        if let Some((end, _)) = &ends {
+            let (end, me) = (*end, self.me.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep_until(end.into()).await;
+                if let Some(me) = me.upgrade() {
+                    me.wake.notify_one();
+                }
+            });
+        }
+        let cancel = CancellationToken::new();
+        let reason = Arc::new(Mutex::new(None));
+        lock(&self.running).insert(
+            info.id.clone(),
+            Running {
+                task: id.clone(),
+                cancel: cancel.clone(),
+                reason: reason.clone(),
+                session: session.clone(),
+                ends,
+            },
+        );
+        self.mark(&id, "running", "")?;
+        self.set_state(&info.id, "running")?;
+        self.doing(&info.id, "waiting_for_model", "");
+        let kind = match info.preset.as_str() {
+            "investigation" => "investigate",
+            "reporting" => "report",
+            _ => "default",
+        };
+        tokio::spawn(async move {
+            let ui = Arc::new(HubUi::new(&me, &info.id, &id));
+            // A separate task, so that a panic ends this turn and not the server.
+            let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
+            let turn = tokio::spawn(async move { rt.run_turn_for(kind, &s, "", u, &c).await });
+            let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!("the task crashed: {e}")));
+            ui.flush();
+            let reason = lock(&reason).clone();
+            if let Err(e) = me.conclude(&info.id, &id, r, reason) {
+                tracing::error!(task = %id, "recording the outcome failed: {e:#}");
+            }
+            lock(&me.running).remove(&info.id);
+            if me.mode == Mode::Daemon {
+                let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
+            }
+            me.wake.notify_one();
+        });
+        Ok(())
+    }
+
+    fn conclude(&self, session: &str, id: &str, r: Result<TurnOutcome>, stop: Option<Stop>) -> Result<()> {
+        lock(&self.activity).entry(session.into()).and_modify(|a| {
+            a.activity.clear();
+            a.tool.clear();
+        });
+        lock(&self.questions).remove(session);
+        self.hub.drop_deltas(session);
+        let t = self.task_row(id)?;
+        if let Ok(o) = &r {
+            self.rt.db.exec(
+                "UPDATE agent_tasks SET result=?2, steps=steps+?3, input_tokens=input_tokens+?4, output_tokens=output_tokens+?5 WHERE id=?1",
+                params![id, redact(&o.text), o.steps, o.input_tokens as i64, o.output_tokens as i64],
+            )?;
+        }
+        let mut session_state = "idle";
+        let (state, error) = match (r, stop) {
+            (_, Some(Stop::Shutdown)) => {
+                // Continues when a daemon starts again; another interface's
+                // prompt waits for its operator.
+                if self.mode == Mode::Daemon {
+                    ("recovering", String::new())
+                } else {
+                    self.recovery(id, "safe_to_resume")?;
+                    ("interrupted", "the program ended while the task was running".into())
+                }
+            }
+            (Ok(o), None) if o.stop == StopKind::Completed => ("completed", String::new()),
+            (Ok(o), None) if o.stop == StopKind::Paused => {
+                session_state = if self.rt.sessions.get(session)?.state == "paused" { "paused" } else { "idle" };
+                ("paused", String::new())
+            }
+            (_, Some(Stop::Operator(by))) => ("cancelled", format!("cancelled by {by}")),
+            (_, Some(Stop::Deadline)) => ("failed", "the deadline passed".into()),
+            (_, Some(Stop::Timeout)) => ("failed", "the time limit was reached".into()),
+            (Ok(o), None) => ("failed", format!("stopped at a limit: {}", limit_name(o.stop))),
+            (Err(e), None) => {
+                let (n, max) = (t["attempt"].as_i64().unwrap_or(1), t["max_attempts"].as_i64().unwrap_or(1));
+                if n < max {
+                    let wait = Duration::from_secs(5 * (1 << n.clamp(0, 6)));
+                    let at = fmt_time(chrono::Utc::now() + wait);
+                    self.rt.db.exec("UPDATE agent_tasks SET not_before=?2 WHERE id=?1", [id, &at])?;
+                    ("retrying", format!("attempt {n} of {max}: {e:#}"))
+                } else {
+                    session_state = "failed";
+                    ("failed", format!("{e:#}"))
+                }
+            }
+        };
+        if self.rt.sessions.get(session)?.state == "stopped" {
+            session_state = "stopped";
+        }
+        self.mark(id, state, &error)?;
+        self.set_state(session, session_state)?;
+        self.changed(session, "session.updated")
+    }
+
+    fn recovery(&self, id: &str, class: &str) -> Result<()> {
+        self.rt.db.exec("UPDATE agent_tasks SET recovery=?2 WHERE id=?1", [id, class])?;
+        Ok(())
+    }
+
+    /// Deal with tasks that were running when their process died. Whether a
+    /// change in progress took effect is unknown, so such a task waits for a
+    /// person; everything else continues after its last completed step.
+    pub(crate) fn recover(&self, session: Option<&str>) -> Result<()> {
+        let rows = self.rt.db.rows(
+            &format!("SELECT * FROM agent_tasks WHERE (state IN ({LIVE}) OR (state='recovering' AND recovery IS NULL)) AND (?1 IS NULL OR session_id=?1)"),
+            [session],
+        )?;
+        for t in rows {
+            let s = |k: &str| t[k].as_str().unwrap_or_default();
+            let (id, sid) = (s("id"), s("session_id"));
+            if lock(&self.running).get(sid).is_some_and(|r| r.task == id) || !self.claim(sid)? {
+                continue; // Alive here, or in another process.
+            }
+            let open = self.rt.db.count(
+                "SELECT count(*) FROM tool_executions WHERE session_id=?1 AND status='started' AND mutates=1",
+                [sid],
+            )?;
+            let repaired = self.rt.sessions.repair(sid)?;
+            let tries = t["attempt"].as_i64().unwrap_or(0) - t["max_attempts"].as_i64().unwrap_or(1);
+            let (class, state, why) = if open > 0 {
+                (
+                    "requires_verification",
+                    "interrupted",
+                    "the process ended during a change whose effect is unknown; check it, then resume or cancel this task",
+                )
+            } else if tries >= MAX_RECOVERIES {
+                ("requires_manual_intervention", "interrupted", "the process ended repeatedly while running this task")
+            } else if t["origin"] == "standalone" {
+                ("safe_to_resume", "interrupted", "the program ended while the task was running")
+            } else {
+                ("safe_to_resume", "queued", "")
+            };
+            self.recovery(id, class)?;
+            self.mark(id, state, why)?;
+            self.rt.sessions.set_state(sid, if state == "queued" { "recovering" } else { "idle" })?;
+            self.changed(sid, "session.recovered")?;
+            self.rt.db.audit("system", "task.recovered", id, &json!({"class": class, "answered_calls": repaired}))?;
+            if self.mode == Mode::Daemon {
+                self.rt.db.unlock(&format!("session:{sid}"), &self.owner())?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- activity ----
+
+    pub(crate) fn doing(&self, session: &str, activity: &str, tool: &str) {
+        let mut a = lock(&self.activity);
+        let a = a.entry(session.into()).or_default();
+        a.activity = activity.into();
+        a.tool = tool.into();
+    }
+
+    /// Give the answer of an operator, or `None` to decline.
+    pub fn answer(&self, session: &str, question: &str, text: Option<String>) -> Result<()> {
+        let q = {
+            let mut all = lock(&self.questions);
+            match all.get(session) {
+                Some(q) if q.id == question || question.is_empty() => {}
+                _ => bail!("this question is no longer open"),
+            }
+            all.remove(session).context("question")?
+        };
+        self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": text}));
+        let _ = q.answer.send(text);
+        Ok(())
+    }
+}
+
+fn limit_name(s: StopKind) -> &'static str {
+    match s {
+        StopKind::StepBudget => "number of steps",
+        StopKind::TokenBudget => "tokens",
+        StopKind::TimeBudget => "running time",
+        StopKind::Loop => "repeated identical actions",
+        StopKind::Cancelled => "cancelled",
+        StopKind::Completed | StopKind::Paused => "none",
+    }
+}
+
+/// Observable kind of work, derived from the tool and never from the model's
+/// reasoning.
+fn activity_of(tool: &str, summary: &str) -> &'static str {
+    match tool {
+        "read" | "grep" | "glob" | "list_directory" | "file_info" | "diff" => "reading",
+        "write" | "edit" | "move" | "copy" | "delete" | "mkdir" => "editing",
+        "task_create" | "task_update" | "task_list" | "task_get" => "planning",
+        "exec" | "shell" | "terminal" => {
+            let s = summary.to_lowercase();
+            if s.split(|c: char| !c.is_alphanumeric())
+                .any(|w| matches!(w, "test" | "tests" | "pytest" | "jest" | "ctest" | "nextest"))
+            {
+                "testing"
+            } else {
+                "executing"
+            }
+        }
+        "ask_user" => "waiting_for_input",
+        t if t.starts_with("process_") => "executing",
+        t if t.starts_with("monitor_") => "monitoring",
+        t if t.starts_with("incident_") || t == "remediate" => "investigating",
+        t if t.starts_with("report_") => "reporting",
+        t if t.starts_with("agent_") || t.starts_with("session_") => "delegating",
+        _ => "waiting_for_tool",
+    }
+}
+
+/// Turns what the runtime reports into stored events.
+struct HubUi {
+    server: std::sync::Weak<Server>,
+    session: String,
+    task: String,
+    text: Mutex<(String, Instant)>,
+    output: Mutex<HashMap<String, usize>>,
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl HubUi {
+    fn new(s: &Server, session: &str, task: &str) -> Self {
+        Self {
+            server: s.me.clone(),
+            session: session.into(),
+            task: task.into(),
+            text: Mutex::new((String::new(), Instant::now())),
+            output: Default::default(),
+            waiting: Default::default(),
+        }
+    }
+    fn emit(&self, s: &Server, kind: &str, payload: Value) {
+        s.hub.emit(&self.session, Some(&self.task), kind, payload);
+    }
+    fn flush(&self) {
+        let t = {
+            let mut b = lock(&self.text);
+            b.1 = Instant::now();
+            std::mem::take(&mut b.0)
+        };
+        if let (false, Some(s)) = (t.is_empty(), self.server.upgrade()) {
+            self.emit(&s, "message.delta", json!({"text": t}));
+        }
+    }
+    fn wait(&self, s: &Server, state: &str) {
+        self.waiting.store(state != "running", Ordering::Relaxed);
+        let r = s.mark(&self.task, state, "").and_then(|()| s.set_state(&self.session, state));
+        if let Err(e) = r {
+            tracing::error!("state change: {e:#}");
+        }
+    }
+}
+
+#[async_trait]
+impl Ui for HubUi {
+    fn event(&self, e: AgentEvent) {
+        let Some(s) = self.server.upgrade() else { return };
+        if let AgentEvent::Text { delta } = &e {
+            let due = {
+                let mut b = lock(&self.text);
+                b.0.push_str(delta);
+                b.1.elapsed() > Duration::from_millis(80) || b.0.len() > 4000
+            };
+            if due {
+                self.flush();
+            }
+            return;
+        }
+        if !matches!(e, AgentEvent::Agent { .. } | AgentEvent::FileChanged { .. }) {
+            self.flush();
+        }
+        let progress =
+            matches!(e, AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } | AgentEvent::Message { .. });
+        if progress && self.waiting.load(Ordering::Relaxed) {
+            self.wait(&s, "running");
+        }
+        match e {
+            AgentEvent::Text { .. } => {}
+            AgentEvent::Message { text } => {
+                s.hub.drop_deltas(&self.session);
+                if !text.is_empty() {
+                    self.emit(&s, "message.assistant", json!({"text": text}));
+                }
+            }
+            AgentEvent::TextReset => {
+                s.hub.drop_deltas(&self.session);
+                self.emit(&s, "message.reset", json!({}));
+            }
+            AgentEvent::ToolStarted { call_id, tool, summary, risk } => {
+                let activity = activity_of(&tool, &summary);
+                s.doing(&self.session, activity, &tool);
+                self.emit(
+                    &s,
+                    "tool.started",
+                    json!({"call_id": call_id, "tool": tool, "summary": summary, "risk": risk, "activity": activity}),
+                );
+            }
+            AgentEvent::ToolOutput { call_id, chunk } => {
+                let room = {
+                    let mut m = lock(&self.output);
+                    let used = m.entry(call_id.clone()).or_default();
+                    let room = MAX_LIVE_OUTPUT.saturating_sub(*used);
+                    *used += chunk.len();
+                    room
+                };
+                if room > 0 {
+                    let chunk = text::truncate_middle(&chunk, room).0;
+                    self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk}));
+                }
+            }
+            AgentEvent::ToolFinished { call_id, tool, ok, preview, duration_ms } => {
+                lock(&self.output).remove(&call_id);
+                s.doing(&self.session, "waiting_for_model", "");
+                let kind = if ok { "tool.completed" } else { "tool.failed" };
+                self.emit(
+                    &s,
+                    kind,
+                    json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview, "duration_ms": duration_ms}),
+                );
+            }
+            AgentEvent::ApprovalPending { id, .. } => {
+                if let Ok(a) = s.approval(&id) {
+                    self.emit(&s, "approval.requested", a.clone());
+                    s.approval_waiting(&a);
+                }
+                self.wait(&s, "waiting_for_approval");
+            }
+            AgentEvent::Usage { model, input, output, context_tokens, context_window } => {
+                {
+                    let mut a = lock(&s.activity);
+                    let a = a.entry(self.session.clone()).or_default();
+                    *a = Activity {
+                        context_tokens: Some(context_tokens),
+                        context_window: Some(context_window),
+                        model: model.clone(),
+                        ..a.clone()
+                    };
+                }
+                self.emit(&s, "usage", json!({"model": model, "input": input, "output": output, "context_tokens": context_tokens, "context_window": context_window}));
+            }
+            AgentEvent::Compacted { before, after } => {
+                self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
+            }
+            AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),
+            AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
+            AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
+        }
+    }
+
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        // Decided by any authorized client through the database.
+        Approval::Unavailable
+    }
+
+    async fn ask(&self, question: &str, options: &[String]) -> Option<String> {
+        let s = self.server.upgrade()?;
+        let (answer, rx) = tokio::sync::oneshot::channel();
+        let q = Question { id: new_id("qst"), question: question.into(), options: options.to_vec(), answer };
+        let payload = json!({"id": q.id, "question": question, "options": options});
+        lock(&s.questions).insert(self.session.clone(), q);
+        self.flush();
+        self.emit(&s, "input.requested", payload);
+        self.wait(&s, "waiting_for_input");
+        drop(s);
+        rx.await.ok().flatten()
+    }
+}
+
+/// Session, question and options of an open question.
+impl Question {
+    pub(crate) fn json(&self) -> Value {
+        json!({"id": self.id, "question": self.question, "options": self.options})
+    }
+}
