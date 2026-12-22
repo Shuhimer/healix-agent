@@ -371,11 +371,18 @@ impl Server {
             let mut l = lock(&self.leases);
             match l.get(session) {
                 Some(x) if x.client == conn.client => return Ok(true),
-                // A client that vanished cannot refuse, but gets time to return.
+                // A client that vanished gets time to return, except when the
+                // same person continues elsewhere.
+                Some(x) if x.gone_since.is_some() && x.user == conn.user => {}
                 Some(_) if !force => return Ok(false),
                 _ => {}
             }
-            let mine = Lease { client: conn.client.clone(), name: conn.name.clone(), gone_since: None };
+            let mine = Lease {
+                client: conn.client.clone(),
+                name: conn.name.clone(),
+                user: conn.user.clone(),
+                gone_since: None,
+            };
             l.insert(session.into(), mine).map(|l| l.name)
         };
         let reason = previous.as_ref().map(|p| format!("taken over from {p}"));

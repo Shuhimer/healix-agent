@@ -34,8 +34,22 @@ pub fn is_privileged() -> bool {
     }
 }
 
+/// The account of this process, as the OS knows it. Environment variables
+/// can say anything and must not end up in an audit record.
 pub fn username() -> String {
-    ["USER", "USERNAME", "LOGNAME"].iter().find_map(|v| std::env::var(v).ok()).unwrap_or_else(|| "operator".into())
+    #[cfg(unix)]
+    return user_name(nix::unistd::geteuid().as_raw());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
+        let mut b = [0u16; 257];
+        let mut n = b.len() as u32;
+        // SAFETY: `b` holds `n` characters.
+        if unsafe { GetUserNameW(b.as_mut_ptr(), &mut n) } != 0 {
+            return String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]);
+        }
+        "unknown".into()
+    }
 }
 
 /// Whether a process was started by the agent, directly or through others.
@@ -118,6 +132,17 @@ pub fn legacy_encoding_label() -> Option<&'static str> {
     }
     #[cfg(not(windows))]
     None
+}
+
+/// Make the console read and write UTF-8, as every other output does.
+#[cfg(windows)]
+pub fn utf8_console() {
+    use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+    // SAFETY: no preconditions; without a console the calls fail harmlessly.
+    unsafe {
+        SetConsoleCP(65001);
+        SetConsoleOutputCP(65001);
+    }
 }
 
 /// Completes when the OS asks the process to end.

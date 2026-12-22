@@ -1,0 +1,1118 @@
+//! Interactive client of one session.
+mod editor;
+mod screen;
+
+use crate::cli::{NewSession, Op, Slash};
+use crate::connect::{App, Conn, Kind};
+use crate::events::{Markdown, Printer};
+use crate::ops::{self, Out};
+use crate::view::{self, bold, cyan, dim, green, red, yellow};
+use anyhow::Result;
+use clap::Parser;
+use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use editor::{Action, Editor};
+use futures::StreamExt;
+use healix_client::{Feed, Filter, Link, LinkState};
+use healix_core::config::RemoteConfig;
+use healix_core::text;
+use screen::{Live, RawMode, Screen};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// How a session is entered.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
+    pub readonly: bool,
+    pub follow: bool,
+    pub takeover: bool,
+    pub tail: u64,
+    pub since: Option<String>,
+}
+
+/// Why the interface of a session ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Detached,
+    /// The interface should close altogether.
+    Exit,
+    /// `SESSION` on this host or `HOST/SESSION`.
+    Switch(String),
+    Next,
+    Previous,
+    New(Option<String>),
+    Connect(String),
+    Dashboard,
+    /// The session or the connection is gone.
+    Ended(String),
+}
+
+/// Unsent text per session, kept while switching.
+pub type Drafts = HashMap<String, String>;
+
+enum Msg {
+    Print(String),
+    End(Outcome),
+    /// Candidates for the word being completed.
+    Complete(Vec<String>),
+    Refresh(Value),
+}
+
+const HELP: &[(&str, &str)] = &[
+    ("/help", "chat.help.help"),
+    ("/status", "chat.help.status"),
+    ("/sessions", "chat.help.sessions"),
+    ("/session", "chat.help.session"),
+    ("/new [NAME]", "chat.help.new"),
+    ("/switch [HOST/]SESSION", "chat.help.switch"),
+    ("/attach [HOST/]SESSION", "chat.help.switch"),
+    ("/resume", "chat.help.resume"),
+    ("/rename NAME", "chat.help.rename"),
+    ("/fork [NAME]", "chat.help.fork"),
+    ("/handoff [TEXT]", "chat.help.handoff"),
+    ("/background PROMPT", "chat.help.background"),
+    ("/tasks", "chat.help.tasks"),
+    ("/foreground [TASK]", "chat.help.foreground"),
+    ("/cancel", "chat.help.cancel"),
+    ("/pause", "chat.help.pause"),
+    ("/jobs", "chat.help.jobs"),
+    ("/logs TASK", "chat.help.logs"),
+    ("/clients", "chat.help.clients"),
+    ("/control", "chat.help.control"),
+    ("/release-control", "chat.help.release"),
+    ("/workspace", "chat.help.workspace"),
+    ("/model [NAME]", "chat.help.model"),
+    ("/context", "chat.help.context"),
+    ("/compact", "chat.help.compact"),
+    ("/usage", "chat.help.usage"),
+    ("/permissions [LEVEL]", "chat.help.permissions"),
+    ("/approvals", "chat.help.approvals"),
+    ("/monitor …", "chat.help.monitor"),
+    ("/schedule …", "chat.help.schedule"),
+    ("/incidents", "chat.help.incidents"),
+    ("/report KIND", "chat.help.report"),
+    ("/tools", "chat.help.tools"),
+    ("/skills", "chat.help.skills"),
+    ("/memory TEXT", "chat.help.memory"),
+    ("/remotes", "chat.help.remotes"),
+    ("/connect REMOTE", "chat.help.connect"),
+    ("/disconnect", "chat.help.disconnect"),
+    ("/config", "chat.help.config"),
+    ("/doctor", "chat.help.doctor"),
+    ("/dashboard", "chat.help.dashboard"),
+    ("/clear", "chat.help.clear"),
+    ("/detach", "chat.help.detach"),
+    ("/exit", "chat.help.exit"),
+];
+
+struct Chat<'a> {
+    app: &'a App,
+    link: Arc<Link>,
+    kind: Kind,
+    id: String,
+    info: Value,
+    mode: String,
+    follow: bool,
+    /// The running task of this session.
+    running: Option<(String, Instant)>,
+    seen: Printer,
+    /// Text of the current answer that was already shown.
+    streamed: String,
+    /// Incomplete last line of it.
+    partial: String,
+    md: Markdown,
+    approvals: VecDeque<Value>,
+    question: Option<Value>,
+    /// What was being typed when a question or approval interrupted.
+    stash: Option<String>,
+    editor: Editor,
+    chord: bool,
+    asking_switch: bool,
+    last_interrupt: Option<Instant>,
+    link_state: LinkState,
+    tx: mpsc::UnboundedSender<Msg>,
+    finished: Vec<String>,
+}
+
+/// Where a session is, for people: `local/backend`.
+fn place(kind: &Kind) -> String {
+    match kind {
+        Kind::Daemon => "local".into(),
+        Kind::Standalone => "standalone".into(),
+        Kind::Remote(r) => r.clone(),
+    }
+}
+fn environment(app: &App, kind: &Kind) -> Option<String> {
+    let e = match kind {
+        Kind::Remote(r) => app.config.remotes.get(r).map(|r: &RemoteConfig| r.environment.clone()).unwrap_or_default(),
+        _ => app.config.dashboard.local_environment.clone(),
+    };
+    (!e.is_empty() && e != "local").then(|| e.to_uppercase())
+}
+
+/// Attach to a session and interact with it until the person leaves.
+pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &mut Drafts) -> Result<Outcome> {
+    let mode = if entry.follow {
+        "follow"
+    } else if entry.readonly {
+        "read_only"
+    } else {
+        "interactive"
+    };
+    let snap = conn
+        .link
+        .get(
+            "session.attach",
+            json!({"session": session, "mode": mode, "takeover": entry.takeover, "or_readonly": true,
+                "tail": if entry.tail == 0 { 200 } else { entry.tail }, "since": entry.since}),
+        )
+        .await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let history = std::fs::read_to_string(app.paths.history())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
+    let mut c = Chat {
+        app,
+        link: conn.link.clone(),
+        kind: conn.kind.clone(),
+        info: snap["session"].clone(),
+        mode: snap["mode"].as_str().unwrap_or("read_only").into(),
+        follow: entry.follow,
+        running: None,
+        seen: Printer::default(),
+        streamed: String::new(),
+        partial: String::new(),
+        md: Markdown::default(),
+        approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
+        question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
+        stash: None,
+        editor: Editor::with_history(history),
+        chord: false,
+        asking_switch: false,
+        last_interrupt: None,
+        link_state: conn.link.state(),
+        tx,
+        finished: vec![],
+        id: id.clone(),
+    };
+    c.banner(&snap);
+    if let Some(d) = drafts.remove(&id) {
+        c.editor.set(&d);
+    }
+    for e in snap["events"].as_array().into_iter().flatten() {
+        if let Ok(e) = serde_json::from_value(e.clone()) {
+            c.replay(&e);
+        }
+    }
+    if let Some(t) =
+        snap["tasks"].as_array().and_then(|t| t.iter().find(|t| t["finished_at"].is_null() && t["state"] != "queued"))
+    {
+        c.running = Some((t["id"].as_str().unwrap_or("").into(), Instant::now()));
+    }
+    if let Some(a) = c.approvals.front() {
+        let a = a.clone();
+        c.present(&a);
+    }
+    let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
+    let mut state = c.link.watch_state();
+    let _raw = RawMode::enter()?;
+    let mut keys = EventStream::new();
+    let mut screen = Screen::default();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
+    let outcome = loop {
+        let status = c.status();
+        let label = c.label();
+        let partial = c.partial.clone();
+        screen.draw(
+            &std::mem::take(&mut c.finished).join("\n"),
+            Some(&Live { partial: &partial, status: &status, label: &label, input: &c.editor.buf, pos: c.editor.pos }),
+        )?;
+        tokio::select! {
+            k = keys.next() => match k {
+                Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => {
+                    if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                        screen.clear()?;
+                    } else if let Some(o) = c.key(k) {
+                        break o;
+                    }
+                }
+                Some(Ok(Term::Paste(s))) => c.editor.insert(&s),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => break Outcome::Ended(e.to_string()),
+                None => break Outcome::Detached,
+            },
+            f = feed.recv() => {
+                match f {
+                    Some(Feed::Event(e)) => {
+                        c.event(&e);
+                        // Draw a burst once.
+                        while let Ok(Feed::Event(e)) = feed.try_recv() {
+                            c.event(&e);
+                            if c.finished.len() > 200 { break; }
+                        }
+                    }
+                    Some(Feed::Interrupted(_)) | Some(Feed::Resumed) => {}
+                    Some(Feed::Ended(m)) => break Outcome::Ended(m),
+                    None => break Outcome::Ended("the connection was closed".into()),
+                }
+                if c.info["state"] == "deleted" {
+                    break Outcome::Ended("the session was deleted".into());
+                }
+            }
+            m = rx.recv() => match m {
+                Some(Msg::Print(t)) => c.print(t),
+                Some(Msg::End(o)) => break o,
+                Some(Msg::Complete(v)) => c.offer(v),
+                Some(Msg::Refresh(v)) => c.info = v,
+                None => break Outcome::Detached,
+            },
+            _ = state.changed() => {
+                let s = state.borrow_and_update().clone();
+                if s.is_live() != c.link_state.is_live() {
+                    let m = if s.is_live() { green(&app.lang.t("chat.reconnected")) } else { yellow(&app.lang.t("chat.connection_lost")) };
+                    c.print(m);
+                    for n in c.link.take_notices() { c.print(yellow(&n)); }
+                }
+                c.link_state = s;
+            }
+            _ = tick.tick(), if c.running.is_some() || !c.link_state.is_live() => {}
+            // The terminal was closed or the program was asked to end.
+            _ = &mut quit => break Outcome::Exit,
+        }
+    };
+    screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
+    let draft = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
+    if !draft.trim().is_empty() {
+        drafts.insert(id.clone(), draft);
+    }
+    if !matches!(outcome, Outcome::Ended(_)) {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), c.link.get("session.detach", json!({"session": id}))).await;
+    }
+    Ok(outcome)
+}
+
+impl Chat<'_> {
+    fn t(&self, key: &str) -> String {
+        self.app.lang.t(key)
+    }
+    fn print(&mut self, s: String) {
+        self.finished.push(s);
+    }
+
+    fn banner(&mut self, snap: &Value) {
+        let s = snap["session"].clone();
+        let h = self.link.hello();
+        let env =
+            environment(self.app, &self.kind).map(|e| format!("  {}", red(&format!("[{e}]")))).unwrap_or_default();
+        self.print(format!(
+            "{} {}  {}/{}{env}",
+            bold(healix_core::brand::DISPLAY_NAME),
+            dim(&h.version),
+            cyan(&place(&self.kind)),
+            bold(&view::cell(&s["name"])),
+        ));
+        self.print(dim(&format!(
+            "{} · {} · {} · {} · {}@{}",
+            view::cell(&s["workspace"]),
+            view::cell(&s["model"]),
+            view::cell(&s["profile"]),
+            view::cell(&s["permission"]),
+            view::clean(&h.user),
+            view::clean(&h.hostname)
+        )));
+        if self.mode != "interactive" {
+            let who = snap["controller"].as_str().map(|c| format!(" — {}", view::clean(c))).unwrap_or_default();
+            self.print(yellow(&format!(
+                "{}{who}",
+                self.t(if self.follow { "chat.following" } else { "chat.read_only" })
+            )));
+        }
+        self.print(dim(&self.t("chat.hint")));
+        self.print(String::new());
+    }
+
+    fn status(&self) -> String {
+        if self.chord {
+            return yellow(&self.t("chat.chord"));
+        }
+        if !self.link_state.is_live() {
+            let why = match &self.link_state {
+                LinkState::Reconnecting { attempt, reason, .. } => format!("{attempt}: {}", text::fit(reason, 60)),
+                LinkState::Failed { reason, .. } => text::fit(reason, 60),
+                _ => String::new(),
+            };
+            return yellow(&format!("{} {why}", self.t("chat.reconnecting")));
+        }
+        let i = &self.info;
+        let mut parts = vec![];
+        if let Some((_, since)) = &self.running {
+            const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
+            let frame = (since.elapsed().as_millis() / 250 % 4) as usize;
+            let state = i["state"].as_str().unwrap_or("");
+            let doing = match (i["activity"].as_str(), i["tool"].as_str()) {
+                _ if state.starts_with("waiting") => state.to_string(),
+                (Some(a), Some(t)) if !t.is_empty() => format!("{a} · {t}"),
+                (Some(a), _) if !a.is_empty() => a.to_string(),
+                _ => i["state"].as_str().unwrap_or("running").to_string(),
+            };
+            parts.push(cyan(&format!(
+                "{} {} {}",
+                SPIN[frame],
+                view::clean(&doing),
+                view::secs(since.elapsed().as_secs() as i64)
+            )));
+        } else {
+            parts.push(dim(&view::cell(&i["state"])));
+        }
+        if let (Some(u), Some(w)) = (i["context_tokens"].as_f64(), i["context_window"].as_f64().filter(|w| *w > 0.0)) {
+            parts.push(dim(&format!("{} {:.0}%", self.t("chat.context"), u / w * 100.0)));
+        }
+        let n = |k: &str| i[k].as_u64().unwrap_or(0);
+        if n("tasks_queued") > 0 {
+            parts.push(dim(&format!("{} {}", n("tasks_queued"), self.t("chat.queued"))));
+        }
+        if n("processes") > 0 {
+            parts.push(dim(&format!("{} {}", n("processes"), self.t("chat.processes"))));
+        }
+        if n("clients") > 1 {
+            parts.push(dim(&format!("{} {}", n("clients"), self.t("chat.clients"))));
+        }
+        if self.running.is_some() && self.mode == "interactive" {
+            parts.push(dim(&self.t("chat.interrupt_hint")));
+        }
+        parts.join(&dim(" · "))
+    }
+
+    fn label(&self) -> String {
+        if self.asking_switch {
+            return yellow(&self.t("chat.switch_to"));
+        }
+        if self.mode != "interactive" {
+            return dim("(ro) ");
+        }
+        if !self.approvals.is_empty() {
+            return yellow(&self.t("chat.approve_prompt"));
+        }
+        if self.question.is_some() {
+            return yellow(&self.t("chat.answer_prompt"));
+        }
+        match environment(self.app, &self.kind) {
+            Some(e) if e == "PRODUCTION" => format!("{} {} ", red(&place(&self.kind)), cyan("›")),
+            _ => format!("{} ", cyan("›")),
+        }
+    }
+
+    // ---- events ----
+
+    fn replay(&mut self, e: &healix_client::Event) {
+        match e.kind.as_str() {
+            // These are shown again from the current state if still open.
+            "approval.requested" | "usage" | "message.delta" => {}
+            k if k.starts_with("client.") => {}
+            _ => {
+                if let Some(t) = self.seen.event(e) {
+                    self.print(t);
+                }
+            }
+        }
+    }
+
+    fn event(&mut self, e: &healix_client::Event) {
+        let p = &e.payload;
+        let id = p["id"].as_str().unwrap_or("");
+        match e.kind.as_str() {
+            "message.delta" => {
+                let t = view::clean(p["text"].as_str().unwrap_or(""));
+                self.streamed.push_str(&t);
+                self.partial.push_str(&t);
+                while let Some(i) = self.partial.find('\n') {
+                    let l: String = self.partial.drain(..=i).collect();
+                    let l = self.md.line(l.trim_end_matches('\n'));
+                    self.print(l);
+                }
+                return;
+            }
+            "message.assistant" => {
+                let full = view::clean(p["text"].as_str().unwrap_or(""));
+                // Anything lost during a reconnect is completed from the full text.
+                let rest = match full.strip_prefix(self.streamed.as_str()) {
+                    Some(r) => format!("{}{r}", self.partial),
+                    None if self.streamed.starts_with(full.as_str()) => self.partial.clone(),
+                    None => full,
+                };
+                self.partial.clear();
+                for l in rest.lines() {
+                    let l = self.md.line(l);
+                    self.print(l);
+                }
+                self.md = Markdown::default();
+                self.streamed.clear();
+                return;
+            }
+            "message.reset" => {
+                self.partial.clear();
+                self.streamed.clear();
+                self.md = Markdown::default();
+            }
+            "usage" => {
+                self.info["context_tokens"] = p["context_tokens"].clone();
+                self.info["context_window"] = p["context_window"].clone();
+            }
+            "tool.started" => {
+                self.info["activity"] = p["activity"].clone();
+                self.info["tool"] = p["tool"].clone();
+            }
+            "tool.completed" | "tool.failed" => {
+                self.info["activity"] = json!("waiting_for_model");
+                self.info["tool"] = json!("");
+            }
+            "approval.requested" => {
+                if self.approvals.iter().all(|a| a["id"] != p["id"]) {
+                    self.approvals.push_back(p.clone());
+                    if self.approvals.len() == 1 {
+                        self.present(p);
+                    }
+                }
+                return;
+            }
+            "approval.resolved" => {
+                let first = self.approvals.front().is_some_and(|a| a["id"] == p["id"]);
+                self.approvals.retain(|a| a["id"] != p["id"]);
+                if first {
+                    self.unstash();
+                    if let Some(a) = self.approvals.front().cloned() {
+                        self.present(&a);
+                    }
+                }
+            }
+            "input.requested" => {
+                self.question = Some(p.clone());
+                self.stash();
+            }
+            "input.resolved" => {
+                self.question = None;
+                self.unstash();
+            }
+            "client.control" => {
+                let mine = p["client"] == self.link.client_id();
+                if mine {
+                    self.mode = "interactive".into();
+                } else if !p["controller"].is_null() && self.mode == "interactive" {
+                    self.mode = "read_only".into();
+                    let m = self.t("chat.lost_control");
+                    self.print(yellow(&m));
+                }
+            }
+            k if k.starts_with("session.") => {
+                if p["id"] == self.id.as_str() {
+                    let (u, w) = (self.info["context_tokens"].clone(), self.info["context_window"].clone());
+                    self.info = p.clone();
+                    if self.info["context_tokens"].is_null() {
+                        self.info["context_tokens"] = u;
+                        self.info["context_window"] = w;
+                    }
+                }
+            }
+            k if k.starts_with("task.") => {
+                let active =
+                    matches!(p["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"));
+                match (&self.running, active) {
+                    (None, true) => self.running = Some((id.into(), Instant::now())),
+                    (Some((r, _)), false) if r == id => {
+                        self.running = None;
+                        self.question = None;
+                        if !self.partial.is_empty() {
+                            let l = std::mem::take(&mut self.partial);
+                            self.print(l);
+                        }
+                        self.streamed.clear();
+                        self.approvals.clear();
+                        self.unstash();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if let Some(t) = self.seen.event(e) {
+            self.print(t);
+        }
+    }
+
+    fn present(&mut self, a: &Value) {
+        let head = yellow(&self.t("chat.approval_required"));
+        self.print(format!("{head}\n{}", view::approval(a)));
+        if self.mode == "interactive" {
+            self.stash();
+        }
+    }
+    /// Set typed text aside, so that it is never taken for an answer.
+    fn stash(&mut self) {
+        if self.stash.is_none() {
+            self.stash = Some(self.editor.take());
+        }
+    }
+    fn unstash(&mut self) {
+        if let Some(s) = self.stash.take() {
+            self.editor.set(&s);
+        }
+    }
+
+    // ---- input ----
+
+    fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        if self.chord {
+            self.chord = false;
+            return match k.code {
+                KeyCode::Char('d') => self.leave(Outcome::Detached),
+                KeyCode::Char('n') => self.leave(Outcome::Next),
+                KeyCode::Char('p') => self.leave(Outcome::Previous),
+                KeyCode::Char('c') => self.leave(Outcome::New(None)),
+                KeyCode::Char('o') => self.leave(Outcome::Dashboard),
+                KeyCode::Char('s') => {
+                    self.asking_switch = true;
+                    self.stash();
+                    self.op(Slash::try_parse_from(["session", "list"]).ok()?.op);
+                    None
+                }
+                _ => None,
+            };
+        }
+        if k.code == KeyCode::Char('b') && k.modifiers == KeyModifiers::CONTROL {
+            self.chord = true;
+            return None;
+        }
+        if self.asking_switch && k.code == KeyCode::Esc {
+            self.asking_switch = false;
+            self.unstash();
+            return None;
+        }
+        match self.editor.key(k) {
+            Action::None | Action::Clear => None,
+            Action::Complete => {
+                self.complete();
+                None
+            }
+            Action::Eof => self.leave(Outcome::Detached),
+            Action::Interrupt => self.interrupt(),
+            Action::Submit(s) => self.submit(s),
+        }
+    }
+
+    /// Leaving a daemon never stops work. A standalone process takes its work
+    /// with it, so that needs to be said twice.
+    fn leave(&mut self, o: Outcome) -> Option<Outcome> {
+        if self.kind == Kind::Standalone && self.running.is_some() {
+            if self.last_interrupt.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                return Some(o);
+            }
+            self.last_interrupt = Some(Instant::now());
+            let m = self.t("chat.standalone_leave");
+            self.print(yellow(&m));
+            return None;
+        }
+        Some(o)
+    }
+
+    fn interrupt(&mut self) -> Option<Outcome> {
+        if self.asking_switch {
+            self.asking_switch = false;
+            self.unstash();
+            return None;
+        }
+        if !self.editor.buf.is_empty() {
+            self.editor.take();
+            return None;
+        }
+        if self.running.is_some() && self.mode == "interactive" {
+            let m = self.t("chat.cancelling");
+            self.print(yellow(&m));
+            self.call("session.interrupt", json!({"session": self.id}), |_| None);
+            return None;
+        }
+        if self.last_interrupt.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return Some(Outcome::Detached);
+        }
+        self.last_interrupt = Some(Instant::now());
+        let m = self.t("chat.press_again");
+        self.print(dim(&m));
+        None
+    }
+
+    /// Send a change and print the answer or the error when it arrives.
+    fn call(&self, method: &'static str, p: Value, show: impl Fn(Value) -> Option<String> + Send + 'static) {
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            // A change that never left is not repeated behind the person's back.
+            let m = match link.act(method, p).await {
+                Ok(v) => show(v),
+                Err(e) => Some(red(&view::clean(&e.message))),
+            };
+            if let Some(m) = m {
+                let _ = tx.send(Msg::Print(m));
+            }
+        });
+    }
+    fn query(&self, method: &'static str, p: Value, show: impl Fn(Value) -> String + Send + 'static) {
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let m = match link.get(method, p).await {
+                Ok(v) => show(v),
+                Err(e) => red(&view::clean(&e.message)),
+            };
+            let _ = tx.send(Msg::Print(m));
+        });
+    }
+
+    fn op(&self, op: Op) {
+        let (link, tx, local) = (self.link.clone(), self.tx.clone(), !matches!(self.kind, Kind::Remote(_)));
+        tokio::spawn(async move {
+            let write = |s: &str| {
+                let _ = tx.send(Msg::Print(s.into()));
+            };
+            let out = Out { json: false, confirm: None, write: &write };
+            if let Err(e) = ops::exec(&link, op, local, &out).await {
+                write(&red(&view::clean(&format!("{e:#}"))));
+            }
+        });
+    }
+
+    fn submit(&mut self, s: String) -> Option<Outcome> {
+        let s = s.trim().to_string();
+        if self.asking_switch {
+            self.asking_switch = false;
+            self.unstash();
+            return self.leave(Outcome::Switch(s));
+        }
+        if s.starts_with('/') && !s[1..].contains('/') || s.starts_with("/switch ") || s.starts_with("/attach ") {
+            self.save_history(&s);
+            return self.slash(&s[1..]);
+        }
+        if self.mode != "interactive" {
+            let m = self.t("chat.need_control");
+            self.print(yellow(&m));
+            self.editor.set(&s);
+            return None;
+        }
+        if let Some(a) = self.approvals.front().cloned() {
+            let (decision, remember) = match s.to_lowercase().as_str() {
+                "y" | "yes" | "예" | "네" => ("approve", false),
+                "a" | "always" => ("approve", true),
+                "n" | "no" | "아니오" | "아니요" => ("deny", false),
+                _ => {
+                    let m = self.t("chat.approve_help");
+                    self.print(yellow(&m));
+                    return None;
+                }
+            };
+            // Bound to the request that was shown.
+            let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision, "remember": remember});
+            self.call("approval.resolve", p, |_| None);
+            return None;
+        }
+        if let Some(q) = self.question.clone() {
+            let picked =
+                s.parse::<usize>().ok().and_then(|n| q["options"].get(n.checked_sub(1)?)).and_then(Value::as_str);
+            let text = picked.map_or(s.clone(), String::from);
+            self.print(format!("  {} {}", cyan("›"), text));
+            self.call("question.answer", json!({"session": self.id, "question": q["id"], "text": text}), |_| None);
+            return None;
+        }
+        self.save_history(&s);
+        let queued = self.t("chat.was_queued");
+        let busy = self.running.is_some();
+        self.call("task.submit", json!({"session": self.id, "prompt": s}), move |v| {
+            busy.then(|| dim(&format!("{queued} ({})", view::short(&v["id"]))))
+        });
+        None
+    }
+
+    fn save_history(&self, s: &str) {
+        use std::io::Write;
+        // Entered text may hold a secret; the file keeps what is left of it.
+        let line = json!(healix_core::redact::redact(s)).to_string();
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        if let Ok(mut f) = o.open(self.app.paths.history()) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn slash(&mut self, line: &str) -> Option<Outcome> {
+        let (cmd, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, r)| (c, r.trim()));
+        let me = self.id.clone();
+        let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        match cmd {
+            "help" | "?" => {
+                let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
+                let t: Vec<String> =
+                    HELP.iter().map(|(c, k)| format!("{}  {}", cyan(&text::pad(c, w)), self.t(k))).collect();
+                let keys = self.t("chat.keys");
+                self.print(format!("{}\n\n{keys}", t.join("\n")));
+            }
+            "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
+            "detach" => return self.leave(Outcome::Detached),
+            "dashboard" => return self.leave(Outcome::Dashboard),
+            "disconnect" => return self.leave(Outcome::Exit),
+            "connect" if !rest.is_empty() => return self.leave(Outcome::Connect(rest.into())),
+            "switch" | "attach" if !rest.is_empty() => return self.leave(Outcome::Switch(rest.into())),
+            "switch" | "attach" | "sessions" => return self.slash("session list"),
+            "new" => return self.leave(Outcome::New(some(rest))),
+            "clear" => self.finished.push("\x1b[2J\x1b[H".into()),
+            "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v| view::session(&v)),
+            "rename" => self
+                .call("session.update", json!({"session": me, "name": rest}), |v| Some(dim(&view::cell(&v["name"])))),
+            "fork" => {
+                let (link, tx) = (self.link.clone(), self.tx.clone());
+                let p = json!({"session": me, "name": some(rest)});
+                tokio::spawn(async move {
+                    let _ = tx.send(match link.act("session.fork", p).await {
+                        Ok(v) => Msg::End(Outcome::Switch(v["id"].as_str().unwrap_or("").into())),
+                        Err(e) => Msg::Print(red(&view::clean(&e.message))),
+                    });
+                });
+            }
+            "handoff" => self.call("session.handoff", json!({"session": me, "prompt": rest}), |v| {
+                Some(format!("→ {} ({})", view::cell(&v["session"]["name"]), view::short(&v["session"]["id"])))
+            }),
+            "background" | "bg" if !rest.is_empty() => {
+                if self.kind == Kind::Standalone {
+                    let m = self.t("chat.background_needs_daemon");
+                    self.print(yellow(&m));
+                }
+                self.call("task.submit", json!({"session": me, "prompt": rest, "background": true}), |v| {
+                    Some(dim(&format!("{} {}", view::short(&v["id"]), view::cell(&v["state"]))))
+                });
+            }
+            "foreground" | "fg" => {
+                let id = some(rest).or_else(|| self.running.as_ref().map(|r| r.0.clone()));
+                match id {
+                    Some(id) => self.query("task.get", json!({"id": id}), |v| view::task(&v)),
+                    None => self.print(dim("(none)")),
+                }
+            }
+            "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
+            "cancel" => match (rest, self.running.is_some()) {
+                ("", _) => self
+                    .call("session.interrupt", json!({"session": me}), |v| v["task"].is_null().then(|| dim("(none)"))),
+                (id, _) => self.call("task.cancel", json!({"id": id}), |_| None),
+            },
+            "pause" if rest.is_empty() => self.call("session.pause", json!({"session": me}), |_| None),
+            "resume" if rest.is_empty() => {
+                self.call("session.resume", json!({"session": me}), |v| Some(dim(&view::cell(&v["state"]))))
+            }
+            "resume" => return self.leave(Outcome::Switch(rest.into())),
+            "jobs" => return self.slash("process list"),
+            "logs" if !rest.is_empty() => return self.slash(&format!("task logs {rest}")),
+            "clients" => self.op(Op::Clients { session: Some(me) }),
+            "control" => {
+                let take = matches!(rest, "takeover" | "--takeover" | "force");
+                let hint = self.t("chat.takeover_hint");
+                let (link, tx) = (self.link.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = link.act("session.control", json!({"session": me, "takeover": take})).await {
+                        let _ = tx.send(Msg::Print(yellow(&format!("{} {hint}", view::clean(&e.message)))));
+                    }
+                });
+            }
+            "release-control" | "release" => {
+                self.mode = "read_only".into();
+                self.call("session.release", json!({"session": me}), |_| None);
+            }
+            "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),
+            "model" if rest.is_empty() => {
+                let all: Vec<String> = self
+                    .app
+                    .config
+                    .providers
+                    .iter()
+                    .flat_map(|(p, c)| c.models.iter().map(move |m| format!("{p}/{m}")))
+                    .collect();
+                self.print(format!("{}\n{}", bold(&view::cell(&self.info["model"])), dim(&all.join("\n"))));
+            }
+            "model" => self.update(json!({"session": me, "model": rest})),
+            "permissions" | "permission" if rest.is_empty() => {
+                let t = format!("{} — {}", bold(&view::cell(&self.info["permission"])), self.t("chat.permissions"));
+                self.print(t);
+            }
+            "permissions" | "permission" => self.update(json!({"session": me, "permission": rest.replace('-', "_")})),
+            "context" => self.query("session.context", json!({"session": me}), |v| {
+                view::fields(
+                    &v,
+                    &[
+                        ("messages", "Messages"),
+                        ("compacted", "Shortened"),
+                        ("estimated_tokens", "Estimated tokens"),
+                        ("last_request_tokens", "Last request"),
+                        ("context_window", "Window"),
+                        ("input_tokens", "Total in"),
+                        ("output_tokens", "Total out"),
+                    ],
+                )
+            }),
+            "compact" => return self.slash(&format!("session compact {me}")),
+            "approvals" if rest.is_empty() => return self.slash("approval list"),
+            "incidents" if rest.is_empty() => return self.slash("incident list"),
+            "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
+            "schedule" | "schedules" if rest.is_empty() => return self.slash("schedule list"),
+            "report" if rest.is_empty() => return self.slash("report list"),
+            "memory" if !rest.starts_with("delete ") && !rest.starts_with("search ") => {
+                return self.slash(&format!("memory search {rest}"));
+            }
+            "skills" => self.query("skill.list", json!({"session": me}), |v| {
+                view::list(
+                    &v["skills"],
+                    &[
+                        ("name", "NAME"),
+                        ("version", "VERSION"),
+                        ("enabled", "ON"),
+                        ("max_risk", "RISK"),
+                        ("source", "SOURCE"),
+                        ("description", "DESCRIPTION"),
+                    ],
+                )
+            }),
+            "remotes" => {
+                let t = crate::local::remotes(self.app);
+                self.print(t);
+            }
+            "config" => {
+                let t = toml::to_string_pretty(&*self.app.config).unwrap_or_default();
+                self.print(format!("{}\n{t}", dim(&self.app.paths.config_file().display().to_string())));
+            }
+            "doctor" => {
+                let (app, tx) = (self.app.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let r = crate::doctor::check(&app, false).await;
+                    let _ = tx.send(Msg::Print(crate::doctor::text(&r)));
+                });
+            }
+            _ => {
+                let words = healix_agent::command::split_posix(line)
+                    .ok()
+                    .and_then(|(mut v, _)| (v.len() == 1).then(|| v.remove(0)));
+                match Slash::try_parse_from(
+                    words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect()),
+                ) {
+                    Ok(s) => self.op(s.op),
+                    Err(e) => {
+                        let unknown = Slash::try_parse_from([cmd])
+                            .is_err_and(|e| e.kind() == clap::error::ErrorKind::InvalidSubcommand);
+                        let t = if unknown {
+                            self.app.lang.tf("chat.unknown_command", &[("command", cmd)])
+                        } else {
+                            e.to_string()
+                        };
+                        self.print(yellow(t.trim_end()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn update(&self, p: Value) {
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _ = match link.act("session.update", p).await {
+                Ok(v) => {
+                    let _ = tx.send(Msg::Print(dim(&format!(
+                        "{} · {}",
+                        view::cell(&v["model"]),
+                        view::cell(&v["permission"])
+                    ))));
+                    tx.send(Msg::Refresh(v))
+                }
+                Err(e) => tx.send(Msg::Print(red(&view::clean(&e.message)))),
+            };
+        });
+    }
+
+    // ---- completion ----
+
+    fn complete(&mut self) {
+        let word = self.editor.word().to_string();
+        let first = self.editor.buf.split_whitespace().next().unwrap_or("").to_string();
+        if word.starts_with('/') && first == word {
+            let v: Vec<String> = HELP
+                .iter()
+                .map(|(c, _)| c.split(' ').next().unwrap_or(c).to_string())
+                .filter(|c| c.starts_with(&word))
+                .collect();
+            self.offer(v);
+        } else if self.asking_switch || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume") {
+            let (link, tx) = (self.link.clone(), self.tx.clone());
+            tokio::spawn(async move {
+                let v = link.get("session.list", json!({})).await.unwrap_or_default();
+                let v = v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s["name"].as_str().map(String::from))
+                    .filter(|n| n.starts_with(&word))
+                    .collect();
+                let _ = tx.send(Msg::Complete(v));
+            });
+        } else if !matches!(self.kind, Kind::Remote(_)) && !word.is_empty() {
+            let root = std::path::PathBuf::from(self.info["workspace"].as_str().unwrap_or("."));
+            let tx = self.tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (dir, part) = word.rsplit_once('/').map_or(("", word.as_str()), |(d, p)| (d, p));
+                let keep = word[..word.len() - part.len()].to_string();
+                let mut v: Vec<String> = std::fs::read_dir(root.join(if keep == "/" { "/" } else { dir }))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .take(5000)
+                    .filter_map(|e| {
+                        let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
+                        Some(format!("{keep}{n}{}", if e.path().is_dir() { "/" } else { "" }))
+                    })
+                    .collect();
+                v.sort();
+                let _ = tx.send(Msg::Complete(v));
+            });
+        }
+    }
+    fn offer(&mut self, v: Vec<String>) {
+        if !self.editor.complete(&v) && v.len() > 1 {
+            let t: Vec<String> = v.iter().take(40).cloned().collect();
+            self.print(dim(&t.join("  ")));
+        }
+    }
+}
+
+/// Parameters of a new session in the current directory.
+pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Result<String> {
+    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
+    p["name"] = json!(name);
+    let v = conn.link.act("session.create", p).await?;
+    Ok(v["id"].as_str().unwrap_or_default().into())
+}
+
+/// Move between sessions, hosts and the dashboard until the person leaves.
+pub async fn session_loop(
+    app: &App,
+    mut conn: Conn,
+    mut session: String,
+    mut entry: Entry,
+    new: NewSession,
+) -> Result<Conn> {
+    let mut drafts = Drafts::new();
+    loop {
+        let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
+        entry = Entry::default();
+        let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));
+        match outcome {
+            Outcome::Detached | Outcome::Exit => {
+                let v = conn.link.get("session.get", json!({"session": session})).await.unwrap_or_default();
+                let key = match (&conn.kind, v["state"] == "running") {
+                    (Kind::Standalone, _) => "chat.left_standalone",
+                    (_, true) => "chat.left_running",
+                    _ => "chat.left",
+                };
+                let remote = match &conn.kind {
+                    Kind::Remote(r) => format!(" --remote {r}"),
+                    _ => String::new(),
+                };
+                let cmd = format!(
+                    "{} attach{remote} {}",
+                    healix_core::brand::BIN_NAME,
+                    if v["named"] == true { view::cell(&v["name"]) } else { view::short(&v["id"]) }
+                );
+                println!("{}", dim(&app.lang.tf(key, &[("session", &name(&v)), ("command", &cmd)])));
+                return Ok(conn);
+            }
+            Outcome::Ended(m) => {
+                eprintln!("{}", yellow(&view::clean(&m)));
+                return Ok(conn);
+            }
+            Outcome::New(name) => match create(&conn, &new, name).await {
+                Ok(id) => session = id,
+                Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
+            },
+            Outcome::Next | Outcome::Previous => {
+                let v = conn.link.get("session.list", json!({})).await?;
+                let ids: Vec<&str> = v.as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()).collect();
+                let i = ids.iter().position(|i| *i == session).unwrap_or(0);
+                let n = ids.len().max(1);
+                let j = if outcome == Outcome::Next { (i + 1) % n } else { (i + n - 1) % n };
+                if let Some(s) = ids.get(j) {
+                    session = s.to_string();
+                }
+            }
+            Outcome::Switch(to) => {
+                let (host, name) = match to.split_once('/') {
+                    Some((h, s)) if h == "local" || app.config.remotes.contains_key(h) => (Some(h), s),
+                    _ => (None, to.as_str()),
+                };
+                if let Some(h) = host.filter(|h| *h != place(&conn.kind)) {
+                    match open_host(app, h).await {
+                        Ok(c) => std::mem::replace(&mut conn, c).close().await,
+                        Err(e) => {
+                            eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+                            continue;
+                        }
+                    }
+                }
+                match conn.link.get("session.get", json!({"session": name})).await {
+                    Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
+                    Err(e) => eprintln!("{}", red(&view::clean(&e.message))),
+                }
+            }
+            Outcome::Connect(host) => match open_host(app, &host).await {
+                Ok(c) => match pick(app, &c, None).await {
+                    Ok(id) => {
+                        session = id;
+                        std::mem::replace(&mut conn, c).close().await;
+                    }
+                    Err(e) => {
+                        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+                        c.close().await;
+                    }
+                },
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            },
+            Outcome::Dashboard => {
+                crate::dash::open(app, &Default::default()).await?;
+            }
+        }
+    }
+}
+
+async fn open_host(app: &App, host: &str) -> Result<Conn> {
+    if host == "local" {
+        app.open_daemon(app.identity("terminal")).await
+    } else {
+        app.open_remote(host, app.identity("terminal")).await
+    }
+}
+
+/// The session meant by an optional name. Never guesses between several.
+pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> {
+    let default = match &conn.kind {
+        Kind::Remote(r) => app.config.remotes.get(r).map(|r| r.default_session.clone()).filter(|s| !s.is_empty()),
+        _ => None,
+    };
+    if let Some(n) = name.or(default.as_deref()) {
+        let v = conn.link.get("session.get", json!({"session": n})).await?;
+        return Ok(v["id"].as_str().unwrap_or_default().into());
+    }
+    let v = conn.link.get("session.list", json!({})).await?;
+    let all = v.as_array().cloned().unwrap_or_default();
+    match &all[..] {
+        [] => anyhow::bail!("there are no sessions yet"),
+        [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
+        _ => anyhow::bail!("say which session to attach to:\n{}", view::sessions(&v)),
+    }
+}

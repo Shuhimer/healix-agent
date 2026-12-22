@@ -1,0 +1,311 @@
+//! The daemon process, its lifecycle commands and the bridge.
+use crate::cli::{DaemonCmd, ServiceCmd};
+use crate::connect::{App, Exit, exit};
+use anyhow::{Context, Result, bail};
+use healix_client::Connector;
+use healix_client::transport::{BRIDGE_READY, Local};
+use healix_core::{brand, now, parse_time};
+use healix_platform::{ipc, service, sys};
+use healix_server::{Mode, Options, Server};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+const KV_STARTS: &str = "daemon_unclean_starts";
+
+pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
+    match cmd {
+        DaemonCmd::Start => {
+            if app.daemon_running().await {
+                app.say(&json!({"running": true}), "the daemon is already running");
+                return Ok(0);
+            }
+            let pid = start(app, Duration::from_secs(20)).await?;
+            app.say(&json!({"started": true, "pid": pid}), &format!("daemon started (process {pid})"));
+        }
+        DaemonCmd::Stop => {
+            stop(app).await?;
+            app.say(&json!({"stopped": true}), "daemon stopped");
+        }
+        DaemonCmd::Restart => {
+            if app.daemon_running().await {
+                stop(app).await?;
+            }
+            let pid = start(app, Duration::from_secs(20)).await?;
+            app.say(&json!({"started": true, "pid": pid}), &format!("daemon restarted (process {pid})"));
+        }
+        DaemonCmd::Status => {
+            if !app.daemon_running().await {
+                app.say(&json!({"running": false}), "the daemon is not running");
+                return Ok(exit::UNREACHABLE);
+            }
+            let c = app.open_daemon(app.identity("status")).await?;
+            let mut v = c.link.get("daemon.info", json!({})).await?;
+            let h = c.link.get("daemon.health", json!({})).await?;
+            v["running"] = json!(true);
+            v["healthy"] = h["ok"].clone();
+            v["resources"] = h["resources"].clone();
+            app.say(&v, &crate::view::daemon(&v));
+            return Ok(if h["ok"] == true { 0 } else { exit::FAILED });
+        }
+        DaemonCmd::Run { foreground, safe_mode } => {
+            crate::logging(app, foreground || app.global.verbose > 0, true)?;
+            let stop = CancellationToken::new();
+            let on = stop.clone();
+            tokio::spawn(async move {
+                sys::shutdown_signal().await;
+                on.cancel();
+            });
+            return run(app, safe_mode, stop).await;
+        }
+    }
+    Ok(0)
+}
+
+/// Start the daemon in the background and wait until it answers.
+pub async fn start(app: &App, limit: Duration) -> Result<u32> {
+    app.check()?;
+    app.paths.ensure()?;
+    let exe = std::env::current_exe()?;
+    let mut args = vec!["daemon".to_string(), "run".into()];
+    if let Some(h) = &app.global.home {
+        args.extend(["--home".into(), std::path::absolute(h)?.to_string_lossy().into_owned()]);
+    }
+    let log = app.paths.log_dir.join("daemon-start.log");
+    let _ = std::fs::remove_file(&log);
+    let pid = sys::spawn_detached(&exe, &args, &log)?;
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if app.daemon_running().await {
+            return Ok(pid);
+        }
+        // Written only when starting fails.
+        let e = std::fs::read_to_string(&log).unwrap_or_default();
+        if e.contains("error:") {
+            bail!("the daemon did not start: {}", e.trim());
+        }
+    }
+    bail!("the daemon did not answer within {}s; see {}", limit.as_secs(), app.paths.log_dir.display())
+}
+
+pub async fn stop(app: &App) -> Result<()> {
+    if !app.daemon_running().await {
+        bail!(Exit(exit::UNREACHABLE, "the daemon is not running".into()));
+    }
+    let c = app.open_daemon(app.identity("stop")).await?;
+    c.link.act_now("daemon.stop", json!({})).await?;
+    c.link.close();
+    let end = Instant::now() + Duration::from_secs(app.config.daemon.shutdown_grace_secs + 15);
+    // The lock is released last.
+    while Instant::now() < end {
+        if sys::FileLock::acquire(&app.paths.daemon_lock())?.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!("the daemon is still shutting down")
+}
+
+/// Starts within the last ten minutes that did not end cleanly.
+fn unclean_starts(app: &App, db: &healix_storage::Db) -> Result<u32> {
+    let recent = chrono::Utc::now() - chrono::Duration::minutes(10);
+    let mut v: Vec<String> = db.get(KV_STARTS)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    v.retain(|t| parse_time(t).is_some_and(|t| t > recent));
+    let n = v.len() as u32;
+    v.push(now());
+    db.set(KV_STARTS, &json!(v).to_string())?;
+    let _ = app;
+    Ok(n)
+}
+
+/// Serve until asked to stop. Returns the exit status.
+pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<i32> {
+    let _lock = sys::FileLock::acquire(&app.paths.daemon_lock())?
+        .with_context(|| format!("another daemon already uses {}", app.paths.data_dir.display()))?;
+    let rt = app.runtime()?;
+    let d = &app.config.daemon;
+    let bad = unclean_starts(app, &rt.db)?;
+    let safe_mode = if bad >= d.safe_mode_after && d.safe_mode_after > 0 {
+        tracing::error!("{bad} unclean starts within ten minutes: starting in safe mode");
+        true
+    } else {
+        safe_mode
+    };
+    let others: Vec<u32> = d.operators.iter().chain(&d.observers).filter_map(|u| sys::uid_of(u)).collect();
+    // Recovery comes first; clients are accepted when it is complete.
+    let server = Server::start(rt.clone(), Options { mode: Mode::Daemon, safe_mode }).await?;
+    let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
+    tracing::info!(version = brand::VERSION, safe_mode, address = ipc::address(&app.paths), "daemon ready");
+    sys::sd_notify("READY=1");
+    let s = server.clone();
+    let accept = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                r = listener.accept() => match r {
+                    Ok((stream, peer)) => { tokio::spawn(s.clone().serve(stream, peer)); }
+                    Err(e) => {
+                        tracing::warn!("accepting a connection: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                },
+                _ = s.stop.cancelled() => return,
+            }
+        }
+    });
+    let mut sampler = healix_platform::host::Sampler::new()?;
+    let mut code = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let started = Instant::now();
+    let mut settled = false;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = server.stop.cancelled() => break,
+            _ = tick.tick() => {
+                // Only a daemon whose own loop still turns reports itself alive.
+                if server.alive(Duration::from_secs(d.stall_secs)) {
+                    sys::sd_notify("WATCHDOG=1");
+                } else {
+                    tracing::error!("the session server has stalled");
+                    code = exit::FAILED;
+                    break;
+                }
+                let rss = sampler.own_rss_mb();
+                server.under_pressure.store(rss > d.memory_soft_mb, Ordering::Relaxed);
+                if rss > d.memory_hard_mb {
+                    tracing::error!(rss, "memory limit exceeded; exiting for a restart");
+                    code = exit::FAILED;
+                    break;
+                }
+                if !settled && started.elapsed() > Duration::from_secs(120) {
+                    settled = true;
+                    rt.db.unset(KV_STARTS)?;
+                }
+            }
+        }
+    }
+    sys::sd_notify("STOPPING=1");
+    tracing::info!("stopping");
+    server.shutdown().await;
+    let _ = accept.await;
+    if code == 0 {
+        rt.db.unset(KV_STARTS)?;
+    }
+    Ok(code)
+}
+
+static SERVICE_APP: std::sync::OnceLock<App> = std::sync::OnceLock::new();
+
+pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
+    match cmd {
+        ServiceCmd::Install { system, account, no_start, dry_run } => {
+            app.check()?;
+            app.paths.ensure()?;
+            let default = app.global.home.is_none() && brand::env("HOME").is_none();
+            let o = service::InstallOptions {
+                exe: std::env::current_exe()?,
+                // A service account has no user profile of its own to find these in.
+                home: if default && cfg!(unix) { None } else { app.home_dir() },
+                system,
+                account,
+                start: !no_start,
+            };
+            if dry_run {
+                print!("{}", service::systemd_unit(&o));
+                return Ok(0);
+            }
+            let at = service::install(&o)?;
+            app.say(&json!({"installed": at}), &format!("service installed: {at}"));
+        }
+        ServiceCmd::Uninstall { system } => {
+            service::uninstall(system)?;
+            app.say(&json!({"removed": true}), "service removed; configuration and data were kept");
+        }
+        ServiceCmd::Start { system } => {
+            service::start(system)?;
+            app.say(&json!({"started": true}), "service started");
+        }
+        ServiceCmd::Stop { system } => {
+            service::stop(system)?;
+            app.say(&json!({"stopped": true}), "service stopped");
+        }
+        ServiceCmd::Status { system } => {
+            let s = service::status(system)?;
+            let v = json!(s);
+            let state = if s.running {
+                "running"
+            } else if s.installed {
+                "stopped"
+            } else {
+                "not installed"
+            };
+            app.say(&v, &format!("{state} ({}): {}", s.manager, s.detail));
+            return Ok(if s.running { 0 } else { exit::FAILED });
+        }
+        ServiceCmd::Run => {
+            let _ = SERVICE_APP.set(app.clone());
+            service::dispatch(|stop| {
+                let Some(app) = SERVICE_APP.get() else { return 1 };
+                let Ok(rt) = tokio::runtime::Runtime::new() else { return 1 };
+                let _ = crate::logging(app, false, true);
+                rt.block_on(run(app, false, stop)).unwrap_or_else(|e| {
+                    tracing::error!("{e:#}");
+                    1
+                })
+            })?;
+        }
+    }
+    Ok(0)
+}
+
+/// Connect standard streams to the local daemon. Standard output carries only
+/// protocol lines; everything else goes to standard error.
+pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
+    use tokio::io::AsyncWriteExt;
+    let mut out = tokio::io::stdout();
+    let c = Local::new(&app.paths);
+    let mut r = c.open().await;
+    if r.as_ref().is_err_and(|e| e.transient()) && start_daemon {
+        if let Err(e) = start(app, Duration::from_secs(20)).await {
+            eprintln!("{e:#}");
+        }
+        r = c.open().await;
+    }
+    let stream = match r {
+        Ok(s) => s,
+        Err(e) => {
+            let hint = if e.transient() {
+                format!("; start it with `{} daemon start` on that host", brand::BIN_NAME)
+            } else {
+                String::new()
+            };
+            let line: Value =
+                json!({BRIDGE_READY: brand::VERSION, "error": format!("{}{hint}", e.message), "kind": e.kind});
+            out.write_all(format!("{line}\n").as_bytes()).await?;
+            out.flush().await?;
+            return Ok(exit::UNREACHABLE);
+        }
+    };
+    out.write_all(format!("{}\n", json!({BRIDGE_READY: brand::VERSION})).as_bytes()).await?;
+    out.flush().await?;
+    let (mut from, mut to) = tokio::io::split(stream);
+    let up = tokio::spawn(async move {
+        let mut input = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut input, &mut to).await;
+        let _ = to.shutdown().await;
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    let done = AtomicBool::new(false);
+    use tokio::io::AsyncReadExt;
+    while !done.load(Ordering::Relaxed) {
+        // Whatever ends first ends the connection: no reader or no daemon.
+        let n = tokio::select! { n = from.read(&mut buf) => n.unwrap_or(0), _ = async { while !up.is_finished() { tokio::time::sleep(Duration::from_millis(200)).await } } => 0 };
+        if n == 0 || out.write_all(&buf[..n]).await.is_err() || out.flush().await.is_err() {
+            break;
+        }
+    }
+    // The blocking standard input reader would otherwise keep the process.
+    std::process::exit(0)
+}

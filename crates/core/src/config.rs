@@ -33,6 +33,7 @@ pub struct Config {
     /// Session profiles, extending or replacing the built-in ones.
     pub profiles: BTreeMap<String, SessionPreset>,
     pub remotes: BTreeMap<String, RemoteConfig>,
+    pub dashboard: DashboardConfig,
 }
 defaults!(Config {
     version: CONFIG_VERSION,
@@ -51,7 +52,63 @@ defaults!(Config {
     limits: Default::default(),
     profiles: Default::default(),
     remotes: Default::default(),
+    dashboard: Default::default(),
 });
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DashboardConfig {
+    pub enabled: bool,
+    /// `overview`, `hosts`, `sessions`, `tasks`, `monitors`, `incidents`,
+    /// `approvals`, `events`, `resources` or `agents`.
+    pub default_view: String,
+    /// Open the dashboard when the program is started without a command.
+    pub startup_dashboard: bool,
+    pub auto_connect: bool,
+    pub remember_layout: bool,
+    pub remember_selection: bool,
+    pub show_local: bool,
+    pub show_offline_hosts: bool,
+    /// Interval of resource figures and consistency checks. Everything else
+    /// arrives as events.
+    pub refresh_interval_seconds: u64,
+    /// Hosts connecting at the same time.
+    pub max_connecting: usize,
+    /// Use only ASCII symbols and borders.
+    pub ascii: bool,
+    /// Kind of environment the local host is; see `remotes.*.environment`.
+    pub local_environment: String,
+    pub groups: Vec<HostGroup>,
+    /// Action name to keys, e.g. `quit = ["q", "ctrl+q"]`.
+    pub keys: BTreeMap<String, Vec<String>>,
+}
+defaults!(DashboardConfig {
+    enabled: true,
+    default_view: "overview".into(),
+    startup_dashboard: false,
+    auto_connect: true,
+    remember_layout: true,
+    remember_selection: true,
+    show_local: true,
+    show_offline_hosts: true,
+    refresh_interval_seconds: 5,
+    max_connecting: 6,
+    ascii: false,
+    local_environment: "local".into(),
+    groups: vec![],
+    keys: BTreeMap::new(),
+});
+pub const VIEWS: [&str; 10] =
+    ["overview", "hosts", "sessions", "tasks", "monitors", "incidents", "approvals", "events", "resources", "agents"];
+pub const ENVIRONMENTS: [&str; 5] = ["", "local", "development", "staging", "production"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostGroup {
+    pub name: String,
+    /// Names from `[remotes]`, or `local`.
+    pub hosts: Vec<String>,
+}
 
 /// Daemon-wide resource limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +232,11 @@ pub enum RemoteTransport {
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteConfig {
     pub transport: RemoteTransport,
+    pub description: String,
+    /// `development`, `staging` or `production`; shown wherever the host is.
+    pub environment: String,
+    /// Leave the host out of the dashboard without deleting its profile.
+    pub disabled: bool,
     pub default_session: String,
     /// Remote program, if it is not found as the default name on the remote `PATH`.
     pub executable: String,
@@ -821,7 +883,22 @@ impl Config {
                 bad(format!("profiles.{name}.model: unknown provider in {m:?}"));
             }
         }
+        let d = &self.dashboard;
+        if !VIEWS.contains(&d.default_view.as_str()) {
+            bad(format!("dashboard.default_view must be one of {}", VIEWS.join(", ")));
+        }
+        if !ENVIRONMENTS.contains(&d.local_environment.as_str()) {
+            bad("dashboard.local_environment must be local, development, staging or production".into());
+        }
+        for g in &d.groups {
+            for h in g.hosts.iter().filter(|h| *h != "local" && !self.remotes.contains_key(*h)) {
+                bad(format!("dashboard group {:?}: unknown host {h:?}", g.name));
+            }
+        }
         for (name, r) in &self.remotes {
+            if name == "local" || name.is_empty() || name.contains(|c: char| c == '/' || c.is_whitespace()) {
+                bad(format!("remotes.{name}: this name cannot be used"));
+            }
             for m in r.problems() {
                 bad(format!("remotes.{name}: {m}"));
             }
@@ -882,6 +959,9 @@ impl RemoteConfig {
             }
             RemoteTransport::Command if self.command.is_empty() => out.push("command is required".into()),
             _ => {}
+        }
+        if !ENVIRONMENTS.contains(&self.environment.as_str()) {
+            out.push("environment must be development, staging or production".into());
         }
         if !matches!(self.platform.as_str(), "" | "posix" | "windows") {
             out.push("platform must be posix or windows".into());

@@ -1,1 +1,197 @@
-fn main() {}
+mod chat;
+mod cli;
+mod connect;
+mod daemon;
+mod dash;
+mod doctor;
+mod events;
+mod init;
+mod local;
+mod ops;
+mod run;
+mod view;
+
+use anyhow::Result;
+use clap::{CommandFactory, Parser};
+use cli::{Cli, Cmd, Op};
+use connect::{App, Exit, exit};
+use healix_core::brand;
+use std::io::{IsTerminal, Write};
+
+fn main() {
+    #[cfg(windows)]
+    windows_console();
+    let cli = Cli::parse();
+    let color = !cli.global.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
+    view::set_color(color);
+    let json = cli.global.json;
+    // Deep futures of the agent runtime need more than the default stack of debug builds.
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(8 * 1024 * 1024).build();
+    let code = match rt {
+        Ok(rt) => {
+            let r = if let Some(Cmd::Service { cmd }) = cli.cmd {
+                App::load(cli.global).and_then(|app| daemon::service(&app, cmd))
+            } else {
+                rt.block_on(async { tokio::spawn(dispatch(cli)).await.map_err(anyhow::Error::from)? })
+            };
+            // Blocking readers of standard input must not delay the end.
+            rt.shutdown_background();
+            r
+        }
+        Err(e) => Err(e.into()),
+    };
+    let code = code.unwrap_or_else(|e| {
+        let m = view::clean(&healix_core::redact::redact(&format!("{e:#}")));
+        let code = e.downcast_ref::<Exit>().map_or_else(
+            || match e.downcast_ref::<healix_client::RpcError>() {
+                Some(r) if r.code == healix_client::proto::code::LOST => exit::UNREACHABLE,
+                _ => exit::FAILED,
+            },
+            |x| x.0,
+        );
+        if json {
+            println!("{}", serde_json::json!({"error": m, "code": code}));
+        } else {
+            let _ = writeln!(std::io::stderr(), "error: {m}");
+        }
+        code
+    });
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+/// Let older consoles show UTF-8 and colors.
+#[cfg(windows)]
+fn windows_console() {
+    healix_platform::sys::utf8_console();
+    let _ = crossterm::ansi_support::supports_ansi();
+}
+
+/// `file`: daemon logs, rotated daily. Otherwise only standard error, when
+/// asked for.
+pub fn logging(app: &App, stderr: bool, file: bool) -> Result<()> {
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let c = &app.config.storage;
+    let level = match app.global.verbose {
+        0 => c.log_level.as_str(),
+        1 => "debug",
+        _ => "trace",
+    };
+    let filter = || {
+        EnvFilter::new(format!(
+            "warn,healix_agent={level},healix_server={level},healix_ops={level},healix_platform={level},healix_providers={level},healix_client={level},healix={level}"
+        ))
+    };
+    let to_file = if file {
+        app.paths.ensure()?;
+        let a = tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix(brand::BIN_NAME)
+            .filename_suffix("log")
+            .max_log_files(c.log_files.max(1))
+            .build(&app.paths.log_dir)?;
+        Some(tracing_subscriber::fmt::layer().json().with_writer(LogFile(a)).with_filter(filter()))
+    } else {
+        None
+    };
+    let to_err = stderr.then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(std::io::stderr().is_terminal())
+            .with_writer(|| Redacting(std::io::stderr()))
+            .with_filter(filter())
+    });
+    tracing_subscriber::registry().with(to_file).with(to_err).try_init().ok();
+    Ok(())
+}
+struct LogFile(tracing_appender::rolling::RollingFileAppender);
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogFile {
+    type Writer = Redacting<tracing_appender::rolling::RollingWriter<'a>>;
+    fn make_writer(&'a self) -> Self::Writer {
+        Redacting(self.0.make_writer())
+    }
+}
+/// The last line of defence: known secrets never reach a log.
+struct Redacting<W: Write>(W);
+impl<W: Write> Write for Redacting<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(healix_core::redact::redact(&String::from_utf8_lossy(b)).as_bytes())?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<i32> {
+    // Commands that must work without a valid configuration.
+    if let Some(Cmd::Completions { shell }) = &cli.cmd {
+        clap_complete::generate(*shell, &mut Cli::command(), brand::BIN_NAME, &mut std::io::stdout());
+        return Ok(0);
+    }
+    let app = App::load(cli.global)?;
+    if !matches!(cli.cmd, Some(Cmd::Daemon { cmd: cli::DaemonCmd::Run { .. } })) && app.global.verbose > 0 {
+        logging(&app, true, false)?;
+    }
+    match cli.cmd {
+        None => run::interactive(&app, cli.start).await,
+        Some(Cmd::Run(r)) => run::run(&app, r).await,
+        Some(Cmd::Attach(a)) => run::attach(&app, a).await,
+        Some(Cmd::Dashboard(d)) => dash::open(&app, &d).await,
+        Some(Cmd::Daemon { cmd }) => daemon::command(&app, cmd).await,
+        Some(Cmd::Init(i)) => init::run(&app, i),
+        Some(Cmd::Config { cmd }) => local::config(&app, cmd),
+        Some(Cmd::Doctor { online }) => {
+            let r = doctor::check(&app, online).await;
+            app.say(&r, &doctor::text(&r));
+            Ok(if r["ok"] == true { 0 } else { exit::FAILED })
+        }
+        Some(Cmd::Version) => {
+            let v = serde_json::json!({"name": brand::DISPLAY_NAME, "version": brand::VERSION, "commit": option_env!("HEALIX_COMMIT").unwrap_or("unknown"),
+                "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS), "protocol": healix_client::proto::PROTOCOL,
+                "schema": healix_storage::latest_version(), "config": healix_core::config::CONFIG_VERSION});
+            let t = format!(
+                "{} {} ({}, {}; protocol {}, schema {})",
+                brand::DISPLAY_NAME,
+                brand::VERSION,
+                view::cell(&v["commit"]),
+                view::cell(&v["target"]),
+                v["protocol"],
+                v["schema"]
+            );
+            app.say(&v, &t);
+            Ok(0)
+        }
+        Some(Cmd::Provider { cmd }) => local::provider(&app, cmd).await,
+        Some(Cmd::Model { cmd }) => local::model(&app, cmd),
+        Some(Cmd::Skill { cmd }) => local::skill(&app, cmd).await,
+        Some(Cmd::Remote { cmd }) => local::remote(&app, cmd).await,
+        Some(Cmd::Data { cmd }) => local::data(&app, cmd).await,
+        Some(Cmd::Bridge { start_daemon, .. }) => daemon::bridge(&app, start_daemon).await,
+        Some(Cmd::Op(op)) => op_command(&app, op).await,
+        Some(Cmd::Completions { .. } | Cmd::Service { .. }) => Ok(0),
+    }
+}
+
+async fn op_command(app: &App, op: Op) -> Result<i32> {
+    let conn = app.open("command").await?;
+    let ask = |q: &str| {
+        eprint!("{q} [y/N] ");
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s).is_ok()
+            && matches!(s.trim().to_lowercase().as_str(), "y" | "yes" | "예" | "네")
+    };
+    let write = |s: &str| {
+        // A closed pipe, e.g. `| head`, ends the program quietly.
+        if writeln!(std::io::stdout(), "{s}").is_err() {
+            std::process::exit(0);
+        }
+    };
+    let out = ops::Out { json: app.global.json, confirm: App::interactive().then_some(&ask), write: &write };
+    let local = !matches!(conn.kind, connect::Kind::Remote(_));
+    let r = tokio::select! {
+        r = ops::exec(&conn.link, op, local, &out) => r,
+        _ = tokio::signal::ctrl_c() => Ok(exit::INTERRUPTED),
+    };
+    conn.close().await;
+    r
+}

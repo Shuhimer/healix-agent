@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -60,6 +61,7 @@ pub(crate) struct Lease {
     pub client: String,
     pub name: String,
     /// Set while the controlling client is disconnected.
+    pub user: String,
     pub gone_since: Option<Instant>,
 }
 
@@ -106,6 +108,9 @@ pub struct Server {
     pub(crate) inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     usage: Mutex<UsageCache>,
     pub stop: CancellationToken,
+    /// Set by the daemon while it uses too much memory: no new background work.
+    pub under_pressure: AtomicBool,
+    beat: Mutex<Instant>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -184,6 +189,8 @@ impl Server {
             inflight: Default::default(),
             usage: Mutex::new((Sampler::new().ok(), None)),
             stop: CancellationToken::new(),
+            under_pressure: Default::default(),
+            beat: Mutex::new(Instant::now()),
             rt,
         });
         crate::tools::register(&s);
@@ -195,6 +202,11 @@ impl Server {
         }
         tokio::spawn(s.clone().housekeeping());
         Ok(s)
+    }
+
+    /// Whether the main loop has turned recently.
+    pub fn alive(&self, limit: Duration) -> bool {
+        lock(&self.beat).elapsed() < limit
     }
 
     pub(crate) fn owner(&self) -> String {
@@ -211,6 +223,7 @@ impl Server {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
+            *lock(&self.beat) = Instant::now();
             let r = async {
                 self.dispatch().await?;
                 self.expire_control();
@@ -592,6 +605,14 @@ impl Server {
         for r in self.rt.db.rows("SELECT * FROM background_processes WHERE state='orphaned'", [])? {
             out.push(json!({"id": r["id"], "session": r["session_id"], "command": r["command"], "pid": r["pid"], "state": "orphaned",
                 "started_at": r["started_at"]}));
+        }
+        for p in &mut out {
+            let id = p["session"].as_str().unwrap_or_default();
+            p["session_name"] = self
+                .rt
+                .db
+                .row("SELECT name FROM sessions WHERE id=?1", [id])?
+                .map_or(Value::Null, |r| r["name"].clone());
         }
         Ok(out)
     }

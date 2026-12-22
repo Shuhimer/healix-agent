@@ -106,7 +106,8 @@ impl Server {
         let run = |a: &[&str]| git(p, a).ok();
         let changes: Option<Vec<String>> =
             run(&["status", "--porcelain"]).map(|s| s.lines().take(200).map(String::from).collect());
-        json!({"path": dir, "exists": p.is_dir(), "git": changes.is_some(),
+        json!({"path": dir, "exists": p.is_dir(), "git": changes.is_some(), "dirty": changes.as_ref().map(Vec::len),
+            "head": run(&["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string()),
             "branch": run(&["branch", "--show-current"]).map(|s| s.trim().to_string()),
             "root": run(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string()), "changes": changes})
     }

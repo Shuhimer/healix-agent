@@ -1,0 +1,398 @@
+//! Text output: tables, details, relative times. Everything that came from a
+//! server is stripped of terminal control sequences first.
+use healix_core::{parse_time, text};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static COLOR: AtomicBool = AtomicBool::new(false);
+pub fn set_color(on: bool) {
+    COLOR.store(on, Ordering::Relaxed);
+}
+pub fn color() -> bool {
+    COLOR.load(Ordering::Relaxed)
+}
+
+pub fn paint(code: &str, s: &str) -> String {
+    if color() && !s.is_empty() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.into() }
+}
+pub fn dim(s: &str) -> String {
+    paint("2", s)
+}
+pub fn bold(s: &str) -> String {
+    paint("1", s)
+}
+pub fn red(s: &str) -> String {
+    paint("31", s)
+}
+pub fn green(s: &str) -> String {
+    paint("32", s)
+}
+pub fn yellow(s: &str) -> String {
+    paint("33", s)
+}
+pub fn cyan(s: &str) -> String {
+    paint("36", s)
+}
+
+/// Make external text safe to print. Newlines and tabs stay.
+pub fn clean(s: &str) -> String {
+    text::strip_ansi(s).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+/// One value on one line.
+pub fn cell(v: &Value) -> String {
+    let s = match v {
+        Value::Null => return "-".into(),
+        Value::String(s) => clean(s),
+        Value::Bool(b) => (if *b { "yes" } else { "no" }).into(),
+        Value::Array(a) => a.iter().map(cell).collect::<Vec<_>>().join(", "),
+        v => v.to_string(),
+    };
+    let s = s.replace(['\n', '\t'], " ");
+    if s.is_empty() { "-".into() } else { s }
+}
+
+pub fn width() -> usize {
+    crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w)).max(20)
+}
+
+/// Columns padded by display width; the widest text column gives way when the
+/// terminal is too narrow.
+pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
+    if rows.is_empty() {
+        return dim("(none)");
+    }
+    let mut w: Vec<usize> = head.iter().map(|h| h.len()).collect();
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(text::width(&text::strip_ansi(c)));
+        }
+    }
+    while w.iter().sum::<usize>() + 2 * (w.len() - 1) > max {
+        let Some(i) = (0..w.len()).max_by_key(|i| w[*i]).filter(|i| w[*i] > 8) else { break };
+        w[i] -= 1;
+    }
+    let line = |cells: &[String]| {
+        let mut s = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            let plain = text::strip_ansi(c);
+            let c = if text::width(&plain) > w[i] { text::fit(&plain, w[i]) } else { c.clone() };
+            let pad = w[i].saturating_sub(text::width(&text::strip_ansi(&c)));
+            s.push_str(&c);
+            if i + 1 < cells.len() {
+                s.push_str(&" ".repeat(pad + 2));
+            }
+        }
+        s
+    };
+    let mut out = dim(&line(&head.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+    for r in rows {
+        out.push('\n');
+        out.push_str(&line(r));
+    }
+    out
+}
+
+/// `key  value` lines for the given fields that are present.
+pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
+    let w = keys.iter().map(|(_, l)| l.len()).max().unwrap_or(0);
+    keys.iter()
+        .filter(|(k, _)| !v[*k].is_null() && v[*k] != "" && !v[*k].as_array().is_some_and(|a| a.is_empty()))
+        .map(|(k, l)| {
+            let x = if k.ends_with("_at") || *k == "at" {
+                format!("{} ({})", cell(&v[*k]), ago(&v[*k]))
+            } else {
+                cell(&v[*k])
+            };
+            format!("{}  {x}", dim(&format!("{l:w$}")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn secs(n: i64) -> String {
+    match n {
+        ..0 => "0s".into(),
+        0..=59 => format!("{n}s"),
+        60..=3599 => format!("{}m{:02}s", n / 60, n % 60),
+        3600..=86399 => format!("{}h{:02}m", n / 3600, n % 3600 / 60),
+        _ => format!("{}d{:02}h", n / 86400, n % 86400 / 3600),
+    }
+}
+/// Age of a time, or the time until it.
+pub fn ago(v: &Value) -> String {
+    let Some(t) = v.as_str().and_then(parse_time) else { return "-".into() };
+    let s = (chrono::Utc::now() - t).num_seconds();
+    if s < -1 { format!("in {}", secs(-s)) } else { format!("{} ago", secs(s)) }
+}
+pub fn state(s: &str) -> String {
+    match s {
+        "running" | "completed" | "ok" | "resolved" | "approved" | "healthy" | "connected" => green(s),
+        "failed" | "interrupted" | "denied" | "critical" | "unavailable" | "firing" => red(s),
+        "waiting_for_input" | "waiting_for_approval" | "pending" | "paused" | "retrying" | "recovering" | "open" => {
+            yellow(s)
+        }
+        "archived" | "stopped" | "cancelled" | "disabled" => dim(s),
+        _ => s.into(),
+    }
+}
+pub fn severity(s: &str) -> String {
+    match s {
+        "P0" | "P1" => red(s),
+        "P2" => yellow(s),
+        _ => s.into(),
+    }
+}
+pub fn short(id: &Value) -> String {
+    let s = id.as_str().unwrap_or("-");
+    // The last characters of a time-ordered id are the random ones.
+    s.char_indices().rev().nth(7).map_or(s, |(i, _)| &s[i..]).into()
+}
+
+fn rows(v: &Value, f: impl Fn(&Value) -> Vec<String>) -> Vec<Vec<String>> {
+    v.as_array().into_iter().flatten().map(f).collect()
+}
+
+pub fn sessions(v: &Value) -> String {
+    let r = rows(v, |s| {
+        let doing = match (s["activity"].as_str(), s["tool"].as_str()) {
+            (Some(a), Some(t)) if !t.is_empty() => format!("{a} ({t})"),
+            (Some(a), _) if !a.is_empty() => a.into(),
+            _ => "-".into(),
+        };
+        vec![
+            short(&s["id"]),
+            cell(&s["name"]),
+            state(s["state"].as_str().unwrap_or("-")),
+            clean(&doing),
+            cell(&s["model"]),
+            cell(&s["tasks"]),
+            cell(&s["clients"]),
+            ago(&s["updated_at"]),
+            cell(&s["workspace"]),
+        ]
+    });
+    table(&["ID", "NAME", "STATUS", "ACTIVITY", "MODEL", "TASKS", "CLIENTS", "UPDATED", "WORKSPACE"], &r, width())
+}
+
+pub fn tasks(v: &Value) -> String {
+    let r = rows(v, |t| {
+        vec![
+            short(&t["id"]),
+            state(t["state"].as_str().unwrap_or("-")),
+            cell(&t["session_name"]),
+            cell(&t["title"]),
+            cell(&t["priority"]),
+            cell(&t["operation"]),
+            ago(&t["created_at"]),
+        ]
+    });
+    table(&["ID", "STATUS", "SESSION", "TITLE", "PRIORITY", "NOW", "CREATED"], &r, width())
+}
+
+pub fn task(t: &Value) -> String {
+    let mut s = fields(
+        t,
+        &[
+            ("id", "Task"),
+            ("title", "Title"),
+            ("state", "Status"),
+            ("recovery", "Recovery"),
+            ("session_name", "Session"),
+            ("origin", "Origin"),
+            ("priority", "Priority"),
+            ("operation", "Now"),
+            ("attempt", "Attempt"),
+            ("depends_on", "Depends on"),
+            ("labels", "Labels"),
+            ("not_before", "Not before"),
+            ("deadline", "Deadline"),
+            ("created_at", "Created"),
+            ("started_at", "Started"),
+            ("finished_at", "Finished"),
+            ("steps", "Steps"),
+            ("input_tokens", "Tokens in"),
+            ("output_tokens", "Tokens out"),
+        ],
+    );
+    for (k, l) in [("prompt", "Prompt"), ("result", "Result"), ("error", "Error")] {
+        if let Some(x) = t[k].as_str().filter(|x| !x.is_empty()) {
+            s.push_str(&format!("\n\n{}\n{}", bold(l), clean(x)));
+        }
+    }
+    if let Some(c) = t["children"].as_array().filter(|c| !c.is_empty()) {
+        s.push_str(&format!("\n\n{}", bold("Subtasks")));
+        for c in c {
+            s.push_str(&format!(
+                "\n{}  {}  {}",
+                short(&c["id"]),
+                state(c["state"].as_str().unwrap_or("")),
+                cell(&c["title"])
+            ));
+        }
+    }
+    s
+}
+
+pub fn session(s: &Value) -> String {
+    let mut out = fields(
+        s,
+        &[
+            ("name", "Session"),
+            ("id", "Id"),
+            ("description", "Description"),
+            ("state", "Status"),
+            ("activity", "Activity"),
+            ("tool", "Tool"),
+            ("kind", "Kind"),
+            ("profile", "Profile"),
+            ("permission", "Permission"),
+            ("model", "Model"),
+            ("workspace", "Workspace"),
+            ("priority", "Priority"),
+            ("labels", "Labels"),
+            ("parent_id", "Parent"),
+            ("incident_id", "Incident"),
+            ("tasks", "Tasks"),
+            ("approvals", "Approvals"),
+            ("processes", "Processes"),
+            ("clients", "Clients"),
+            ("controller", "Controller"),
+            ("input_tokens", "Tokens in"),
+            ("output_tokens", "Tokens out"),
+            ("created_at", "Created"),
+            ("updated_at", "Updated"),
+            ("objective", "Objective"),
+        ],
+    );
+    if let Some(t) = s["recent_tasks"].as_array().filter(|t| !t.is_empty()) {
+        out.push_str(&format!("\n\n{}\n{}", bold("Recent tasks"), tasks(&Value::Array(t.clone()))));
+    }
+    if let Some(t) = s["steps"].as_array().filter(|t| !t.is_empty()) {
+        out.push_str(&format!("\n\n{}", bold("Plan")));
+        for t in t {
+            out.push_str(&format!("\n{}  {}", state(t["status"].as_str().unwrap_or("")), cell(&t["title"])));
+        }
+    }
+    out
+}
+
+pub fn approvals(v: &Value) -> String {
+    let r = rows(v, |a| {
+        vec![
+            short(&a["id"]),
+            state(a["status"].as_str().unwrap_or("")),
+            cell(&a["risk"]),
+            cell(&a["session_name"]),
+            cell(&a["context"]["summary"]),
+            ago(&a["requested_at"]),
+            ago(&a["expires_at"]),
+        ]
+    });
+    table(&["ID", "STATUS", "RISK", "SESSION", "ACTION", "REQUESTED", "EXPIRES"], &r, width())
+}
+
+/// Everything a person needs to decide.
+pub fn approval(a: &Value) -> String {
+    let c = &a["context"];
+    let mut flat = a.clone();
+    for k in ["summary", "workspace", "user", "reason_detail", "kubernetes_context", "impact"] {
+        if !c[k].is_null() {
+            flat[k] = c[k].clone();
+        }
+    }
+    let mut s = fields(
+        &flat,
+        &[
+            ("id", "Approval"),
+            ("status", "Status"),
+            ("hostname", "Host"),
+            ("server_id", "Daemon"),
+            ("session_name", "Session"),
+            ("workspace", "Directory"),
+            ("user", "Runs as"),
+            ("kubernetes_context", "Kubernetes"),
+            ("tool", "Tool"),
+            ("summary", "Action"),
+            ("risk", "Risk"),
+            ("reason", "Reason"),
+            ("impact", "Impact"),
+            ("requested_at", "Requested"),
+            ("expires_at", "Expires"),
+            ("decided_by", "Decided by"),
+        ],
+    );
+    s.push_str(&format!(
+        "\n{}\n{}",
+        dim("Exact arguments"),
+        clean(&serde_json::to_string_pretty(&a["args"]).unwrap_or_default())
+    ));
+    s
+}
+
+pub fn daemon(v: &Value) -> String {
+    let r = &v["resources"];
+    let mut s = fields(
+        v,
+        &[
+            ("hostname", "Host"),
+            ("server_id", "Daemon"),
+            ("version", "Version"),
+            ("mode", "Mode"),
+            ("pid", "Process"),
+            ("user", "Account"),
+            ("os", "OS"),
+            ("arch", "Arch"),
+            ("model", "Model"),
+            ("started_at", "Started"),
+            ("clients", "Clients"),
+            ("running_tasks", "Running tasks"),
+            ("safe_mode", "Safe mode"),
+            ("paused", "Emergency pause"),
+            ("healthy", "Healthy"),
+        ],
+    );
+    if !r.is_null() {
+        s.push_str(&format!(
+            "\n{}  CPU {}%  memory {}%  disk {}%  own memory {} MB",
+            dim("Resources"),
+            cell(&r["host"]["cpu_percent"]),
+            cell(&r["host"]["memory_percent"]),
+            cell(&r["host"]["disk_percent"]),
+            cell(&r["daemon"]["rss_mb"])
+        ));
+    }
+    s
+}
+
+/// A table of the listed keys, for simple lists.
+pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
+    let r = rows(v, |x| {
+        cols.iter()
+            .map(|(k, _)| match *k {
+                "id" => short(&x[*k]),
+                "state" | "status" => state(x[*k].as_str().unwrap_or("-")),
+                "severity" => severity(x[*k].as_str().unwrap_or("-")),
+                k if k.ends_with("_at") || k == "at" || k == "next_run" || k == "last_run" => ago(&x[k]),
+                k => cell(k.split('.').fold(x, |v, k| &v[k])),
+            })
+            .collect()
+    });
+    table(&cols.iter().map(|(_, l)| *l).collect::<Vec<_>>(), &r, width())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tables_align_wide_text_and_hide_control_sequences() {
+        let v = json!([{"id": "ses_0123456789", "name": "한글 세션", "state": "idle"}, {"id": "ses_1", "name": "a\u{1b}]0;x\u{7}\u{1b}[31mb\u{8}", "state": "idle"}]);
+        let t = list(&v, &[("id", "ID"), ("name", "NAME"), ("state", "S")]);
+        let l: Vec<&str> = t.lines().collect();
+        let col = |s: &str| text::width(&s[..s.rfind(if s.contains("idle") { "idle" } else { "S" }).unwrap()]);
+        assert_eq!(col(l[1]), col(l[2]));
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{8}') && t.contains("ab"));
+        assert!(table(&["A", "B"], &[vec!["x".repeat(100), "y".into()]], 40).lines().all(|l| text::width(l) <= 40));
+    }
+}

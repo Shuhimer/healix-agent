@@ -29,7 +29,7 @@ nix = { version = "0.31", features = ["signal", "process", "user", "fs", "hostna
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_Globalization"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_WindowsProgramming", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_Globalization"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,1234 @@
+//! Command line grammar. [`Op`] commands act on a session server, local or
+//! remote, and are also available as slash commands inside a session.
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(name = healix_core::brand::BIN_NAME, version, about = "Local-first coding and operations agent for the terminal",
+    after_help = "Without a command, an interactive session starts in the current directory.")]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(flatten)]
+    pub start: Start,
+    #[command(subcommand)]
+    pub cmd: Option<Cmd>,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct Global {
+    /// Print JSON instead of text
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Do not use colors
+    #[arg(long, global = true)]
+    pub no_color: bool,
+    /// Data and configuration directory
+    #[arg(long, global = true, value_name = "DIR")]
+    pub home: Option<PathBuf>,
+    /// Act on a configured remote, or on USER@HOST over SSH
+    #[arg(long, short = 'r', global = true, value_name = "REMOTE")]
+    pub remote: Option<String>,
+    /// Run in this process, without a daemon
+    #[arg(long, global = true, conflicts_with = "remote")]
+    pub standalone: bool,
+    /// More log output on standard error (repeat for more)
+    #[arg(long, short, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Options of the session that starts when no command is given.
+#[derive(Debug, Args, Clone, Default)]
+pub struct Start {
+    /// Open the dashboard instead of a session
+    #[arg(long)]
+    pub dashboard: bool,
+    /// Continue the latest session of this directory
+    #[arg(long, short = 'c')]
+    pub r#continue: bool,
+    #[command(flatten)]
+    pub new: NewSession,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct NewSession {
+    /// Session profile: coding, operations, investigation, …
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Model as PROVIDER/MODEL or MODEL
+    #[arg(long, short)]
+    pub model: Option<String>,
+    /// Permission: read_only, interactive, supervised or autonomous (never more than the policy allows)
+    #[arg(long)]
+    pub permission: Option<String>,
+    /// Working directory
+    #[arg(long, short = 'C', value_name = "DIR")]
+    pub cwd: Option<String>,
+    /// Registered workspace instead of a directory
+    #[arg(long, short = 'w', conflicts_with = "cwd")]
+    pub workspace: Option<String>,
+    /// Work on this branch in an isolated git worktree
+    #[arg(long, value_name = "BRANCH")]
+    pub worktree: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Cmd {
+    /// Run one prompt and print the result
+    Run(Run),
+    /// Connect to a session and follow it live
+    Attach(Attach),
+    /// Dashboard of all hosts and sessions
+    #[command(visible_aliases = ["top", "tui"])]
+    Dashboard(Dashboard),
+    /// Manage the background daemon
+    Daemon {
+        #[command(subcommand)]
+        cmd: DaemonCmd,
+    },
+    /// Register the daemon with systemd or the Windows service manager
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// Create a configuration, asking for what is needed
+    Init(Init),
+    /// Show and check the configuration
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Check this installation and its environment
+    Doctor {
+        /// Also contact the configured model providers
+        #[arg(long)]
+        online: bool,
+    },
+    /// Print version details
+    Version,
+    /// Model providers
+    Provider {
+        #[command(subcommand)]
+        cmd: ProviderCmd,
+    },
+    /// Models
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
+    },
+    /// Skills available to the agent
+    Skill {
+        #[command(subcommand)]
+        cmd: SkillCmd,
+    },
+    /// Remote daemons
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+    /// Back up, restore, check and export stored data
+    Data {
+        #[command(subcommand)]
+        cmd: DataCmd,
+    },
+    /// Print a completion script
+    Completions { shell: clap_complete::Shell },
+    /// Carry the session protocol on standard streams (used by remote connections)
+    #[command(hide = true)]
+    Bridge {
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long)]
+        start_daemon: bool,
+    },
+    #[command(flatten)]
+    Op(Op),
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct Run {
+    /// Prompt; `-` or nothing reads standard input
+    pub prompt: Vec<String>,
+    /// Use an existing session
+    #[arg(long, short)]
+    pub session: Option<String>,
+    /// Return at once and let the daemon do the work
+    #[arg(long, short)]
+    pub background: bool,
+    /// Print events as JSON lines
+    #[arg(long, conflicts_with = "background")]
+    pub stream: bool,
+    /// When nobody can answer here, wait for an approval from another client instead of declining
+    #[arg(long)]
+    pub wait_approvals: bool,
+    #[command(flatten)]
+    pub task: TaskOpts,
+    #[command(flatten)]
+    pub new: NewSession,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct TaskOpts {
+    /// critical, high, normal, low or background
+    #[arg(long)]
+    pub priority: Option<String>,
+    /// Stop after this time, e.g. 30m
+    #[arg(long, value_parser = duration)]
+    pub timeout: Option<u64>,
+    /// Do not start before this time (RFC 3339) or delay, e.g. 2h
+    #[arg(long, value_parser = moment)]
+    pub at: Option<String>,
+    /// Fail if not finished by this time (RFC 3339) or delay
+    #[arg(long, value_parser = moment)]
+    pub deadline: Option<String>,
+    /// Wait for these tasks to complete first
+    #[arg(long, value_name = "TASK")]
+    pub after: Vec<String>,
+    /// Attempts if the model or the runtime fails
+    #[arg(long)]
+    pub attempts: Option<u32>,
+    #[arg(long)]
+    pub max_steps: Option<u32>,
+    #[arg(long)]
+    pub label: Vec<String>,
+    /// Send a notification when the task ends
+    #[arg(long)]
+    pub notify: bool,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct Attach {
+    /// Session name or id; the only or latest one if omitted
+    pub session: Option<String>,
+    #[arg(long = "session", short, value_name = "SESSION", conflicts_with = "session")]
+    pub name: Option<String>,
+    /// Watch without being able to type
+    #[arg(long)]
+    pub readonly: bool,
+    /// Print events as they happen, without an interface
+    #[arg(long)]
+    pub follow: bool,
+    /// Take control away from another client
+    #[arg(long)]
+    pub takeover: bool,
+    /// Number of past events to show
+    #[arg(long, default_value_t = 200)]
+    pub tail: u64,
+    /// Show events since a time or age, e.g. 10m
+    #[arg(long, value_parser = past)]
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct Dashboard {
+    /// Only the local daemon
+    #[arg(long)]
+    pub local: bool,
+    /// Only the hosts of a group
+    #[arg(long)]
+    pub group: Option<String>,
+    /// Every configured host, even those marked as disabled
+    #[arg(long)]
+    pub all: bool,
+    /// First view: overview, hosts, sessions, tasks, monitors, incidents, approvals, events, resources, agents
+    #[arg(long)]
+    pub view: Option<String>,
+    /// Ask every daemon for observer rights only
+    #[arg(long)]
+    pub readonly: bool,
+    /// Interval of resource figures, e.g. 5s
+    #[arg(long, value_parser = duration)]
+    pub refresh: Option<u64>,
+    /// Show stored information without connecting anywhere
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCmd {
+    /// Start in the background
+    Start,
+    /// End running tasks in a resumable state and stop
+    Stop,
+    Restart,
+    Status,
+    /// Run in this terminal or container
+    Run {
+        /// Also log to standard error
+        #[arg(long)]
+        foreground: bool,
+        /// Answer clients but run no tasks, monitors or schedules
+        #[arg(long)]
+        safe_mode: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCmd {
+    Install {
+        /// Machine-wide instead of for this user (Linux)
+        #[arg(long)]
+        system: bool,
+        /// Account to run as
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        no_start: bool,
+        /// Print what would be registered and do nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        system: bool,
+    },
+    Start {
+        #[arg(long)]
+        system: bool,
+    },
+    Stop {
+        #[arg(long)]
+        system: bool,
+    },
+    Status {
+        #[arg(long)]
+        system: bool,
+    },
+    #[command(hide = true)]
+    Run,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct Init {
+    /// Do not ask anything
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// openai, deepseek, vllm, anthropic, custom or none
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    /// Secret reference such as env:NAME, file:/path or command:prog args
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// en or ko
+    #[arg(long)]
+    pub language: Option<String>,
+    /// read_only, interactive, supervised or autonomous
+    #[arg(long)]
+    pub policy: Option<String>,
+    /// Replace an existing configuration (a copy is kept)
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Print the effective configuration
+    Show,
+    Validate,
+    Path,
+    /// Change one value, keeping comments: config set policy.profile supervised
+    Set {
+        key: String,
+        value: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderCmd {
+    List,
+    /// Send a small request and report what works
+    Test {
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelCmd {
+    List,
+    /// Make PROVIDER/MODEL the default
+    Select {
+        model: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    List,
+    Show {
+        name: String,
+    },
+    /// Check a skill file
+    Validate {
+        path: PathBuf,
+    },
+    /// Run a skill's evaluation cases with a scripted model
+    Test {
+        name: String,
+    },
+    Install {
+        path: PathBuf,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    /// Return to the previously installed version
+    Rollback {
+        name: String,
+    },
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct RemoteSpec {
+    /// SSH target: [USER@]HOST[:PORT] or an alias from the SSH configuration
+    #[arg(long, group = "target")]
+    pub ssh: Option<String>,
+    /// Kubernetes pod
+    #[arg(long, group = "target")]
+    pub pod: Option<String>,
+    /// Kubernetes label selector matching one pod
+    #[arg(long, group = "target")]
+    pub selector: Option<String>,
+    /// Program that carries the protocol
+    #[arg(long, group = "target", value_name = "PROGRAM [ARG…]")]
+    pub command: Option<String>,
+    #[arg(long)]
+    pub identity_file: Option<String>,
+    #[arg(long)]
+    pub jump_host: Option<String>,
+    /// The remote login shell is cmd or PowerShell
+    #[arg(long)]
+    pub windows: bool,
+    #[arg(long)]
+    pub context: Option<String>,
+    #[arg(long)]
+    pub namespace: Option<String>,
+    #[arg(long)]
+    pub container: Option<String>,
+    #[arg(long)]
+    pub kubeconfig: Option<String>,
+    /// Path of the program on the remote host
+    #[arg(long)]
+    pub executable: Option<String>,
+    #[arg(long)]
+    pub remote_home: Option<String>,
+    #[arg(long)]
+    pub default_session: Option<String>,
+    /// Start the remote daemon when connecting if it is not running
+    #[arg(long)]
+    pub start_daemon: bool,
+    /// development, staging or production
+    #[arg(long)]
+    pub environment: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCmd {
+    List,
+    Show {
+        name: String,
+    },
+    Add {
+        name: String,
+        #[command(flatten)]
+        spec: Box<RemoteSpec>,
+    },
+    /// Change the given settings
+    Edit {
+        name: String,
+        #[command(flatten)]
+        spec: Box<RemoteSpec>,
+    },
+    Remove {
+        name: String,
+    },
+    /// Connect once and report what is found
+    Test {
+        name: String,
+    },
+    /// Sessions of a remote
+    Sessions {
+        name: String,
+    },
+    Status {
+        name: String,
+    },
+    /// Accept a different daemon under this name from now on
+    Trust {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DataCmd {
+    Backup {
+        path: Option<PathBuf>,
+    },
+    /// Replace the database with a backup; the daemon must be stopped
+    Restore {
+        path: PathBuf,
+    },
+    /// Check the database and the audit log
+    Check,
+    /// Write everything as JSON
+    Export {
+        path: PathBuf,
+    },
+    /// Apply the retention settings now
+    Prune,
+}
+
+// ---- commands of a session server ----
+
+#[derive(Debug, Parser)]
+#[command(name = "", no_binary_name = true, disable_help_flag = false, disable_version_flag = true)]
+pub struct Slash {
+    #[command(subcommand)]
+    pub op: Op,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum Op {
+    /// Overview of the daemon
+    Status,
+    /// Manage sessions
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// List tasks
+    Tasks(TaskList),
+    /// Manage tasks
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+    /// Connected clients
+    Clients {
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    /// Requests that need a decision
+    Approval {
+        #[command(subcommand)]
+        cmd: ApprovalCmd,
+    },
+    /// Directories with coordination rules
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Background processes of sessions
+    Process {
+        #[command(subcommand)]
+        cmd: ProcessCmd,
+    },
+    /// Subagents
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+    /// Persistent monitors
+    Monitor {
+        #[command(subcommand)]
+        cmd: MonitorCmd,
+    },
+    /// Scheduled work
+    Schedule {
+        #[command(subcommand)]
+        cmd: ScheduleCmd,
+    },
+    /// Incidents
+    #[command(visible_alias = "incidents")]
+    Incident {
+        #[command(subcommand)]
+        cmd: IncidentCmd,
+    },
+    /// Generate and read reports
+    Report(Report),
+    /// Notification history and channel tests
+    Notification {
+        #[command(subcommand)]
+        cmd: NotificationCmd,
+    },
+    /// Experiences, runbook candidates and improvement proposals
+    Learning {
+        #[command(subcommand)]
+        cmd: LearningCmd,
+    },
+    /// Emergency pause and remediation switch
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCmd,
+    },
+    /// Search or delete stored memories
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+    /// Tools the agent has
+    Tools,
+    /// Model usage and provider measurements
+    Usage,
+    /// Audit log
+    Audit {
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: u64,
+    },
+    /// Daemon log
+    Logs {
+        #[arg(long, short = 'n', default_value_t = 100)]
+        limit: u64,
+    },
+    /// Stored events
+    Events(EventArgs),
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct EventArgs {
+    #[arg(long, short)]
+    pub session: Option<String>,
+    /// Event kind, or a prefix such as task.
+    #[arg(long, short)]
+    pub kind: Vec<String>,
+    #[arg(long, value_parser = past)]
+    pub since: Option<String>,
+    #[arg(long, short)]
+    pub follow: bool,
+    #[arg(long, short = 'n', default_value_t = 50)]
+    pub limit: u64,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum SessionCmd {
+    List {
+        /// Include archived sessions and subagents
+        #[arg(long)]
+        all: bool,
+    },
+    Create {
+        name: Option<String>,
+        #[command(flatten)]
+        new: NewSession,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        label: Vec<String>,
+        #[arg(long)]
+        instructions: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        /// Tool name patterns; only these are available
+        #[arg(long)]
+        tool: Vec<String>,
+        /// Total tokens the session may use
+        #[arg(long)]
+        token_budget: Option<u64>,
+    },
+    Show {
+        session: String,
+    },
+    Rename {
+        session: String,
+        name: String,
+    },
+    /// Change settings of a session
+    Set {
+        session: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        permission: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
+        instructions: Option<String>,
+        #[arg(long)]
+        label: Option<Vec<String>>,
+        /// 0 removes the limit
+        #[arg(long)]
+        token_budget: Option<u64>,
+        #[arg(long)]
+        notify: Option<bool>,
+    },
+    /// Continue a paused or stopped session
+    Resume {
+        session: String,
+    },
+    /// Stop between two steps and start nothing new
+    Pause {
+        session: String,
+    },
+    /// Cancel its work and its processes
+    Stop {
+        session: String,
+    },
+    Restart {
+        session: String,
+    },
+    /// Cancel what the session is doing now
+    Interrupt {
+        session: String,
+    },
+    /// Copy the conversation into a new session
+    Fork {
+        session: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Copy settings only
+        #[arg(long)]
+        empty: bool,
+    },
+    /// Continue in another session with a structured record
+    Handoff {
+        session: String,
+        /// Existing session; a new one is created otherwise
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Start working on this
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Only show the record
+        #[arg(long)]
+        preview: bool,
+    },
+    Export {
+        session: String,
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Readable text instead of JSON
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Shorten the context the model sees
+    Compact {
+        session: String,
+    },
+    History {
+        session: String,
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: u64,
+    },
+    Archive {
+        session: String,
+    },
+    Restore {
+        session: String,
+    },
+    /// Delete the conversation; files stay
+    Delete {
+        session: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct TaskList {
+    #[arg(long, short)]
+    pub session: Option<String>,
+    /// A state, or `active`
+    #[arg(long)]
+    pub state: Option<String>,
+    #[arg(long, short = 'n', default_value_t = 50)]
+    pub limit: u64,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum TaskCmd {
+    List(TaskList),
+    /// Give a session work to do in the background
+    Submit {
+        #[arg(long, short)]
+        session: String,
+        prompt: Vec<String>,
+        #[command(flatten)]
+        opts: TaskOpts,
+    },
+    Show {
+        id: String,
+    },
+    Logs {
+        id: String,
+        #[arg(long, short)]
+        follow: bool,
+        #[arg(long, value_parser = past)]
+        since: Option<String>,
+    },
+    /// Stop between two steps
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    /// Submit a failed or cancelled task again
+    Retry {
+        id: String,
+    },
+    /// Wait until the task ends
+    Wait {
+        id: String,
+        #[arg(long, value_parser = duration)]
+        timeout: Option<u64>,
+    },
+    Priority {
+        id: String,
+        priority: String,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum ApprovalCmd {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        id: String,
+    },
+    Approve {
+        id: String,
+        /// Also similar actions for the rest of the session
+        #[arg(long)]
+        remember: bool,
+        /// Do not show the request and ask again
+        #[arg(long)]
+        yes: bool,
+    },
+    Deny {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum WorkspaceCmd {
+    List,
+    Add {
+        name: String,
+        path: String,
+        /// exclusive, coordinated or read_only
+        #[arg(long, default_value = "coordinated")]
+        policy: String,
+    },
+    Show {
+        name: String,
+    },
+    Status {
+        session: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum ProcessCmd {
+    List,
+    Output { id: String },
+    Stop { id: String },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum AgentCmd {
+    List,
+    Show { id: String },
+    Cancel { id: String },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum OnEvent {
+    Record,
+    Notify,
+    Incident,
+    Investigate,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct MonitorSpecArgs {
+    /// Program with arguments, run at every interval
+    #[arg(long, group = "check", num_args = 1.., allow_hyphen_values = true, value_terminator = ";")]
+    pub command: Option<Vec<String>>,
+    /// Shell script, run at every interval
+    #[arg(long, group = "check")]
+    pub shell: Option<String>,
+    /// Long-running program whose output lines are events
+    #[arg(long, group = "check", num_args = 1.., allow_hyphen_values = true, value_terminator = ";")]
+    pub stream: Option<Vec<String>>,
+    /// Process whose name or command line contains this
+    #[arg(long, group = "check")]
+    pub process: Option<String>,
+    /// File or directory to watch for changes
+    #[arg(long, group = "check")]
+    pub file: Option<String>,
+    /// Log file whose new lines are events
+    #[arg(long, group = "check")]
+    pub log: Option<String>,
+    #[arg(long, group = "check")]
+    pub http: Option<String>,
+    /// HOST:PORT
+    #[arg(long, group = "check")]
+    pub tcp: Option<String>,
+    #[arg(long, group = "check")]
+    pub websocket: Option<String>,
+    /// CPU, memory and disk of this host
+    #[arg(long, group = "check")]
+    pub resources: bool,
+    /// Let the agent look at something at every interval
+    #[arg(long, group = "check")]
+    pub prompt: Option<String>,
+    /// Complete definition as a TOML or JSON file
+    #[arg(long, group = "check")]
+    pub spec: Option<PathBuf>,
+    /// Time between checks, e.g. 30s
+    #[arg(long, value_parser = duration)]
+    pub interval: Option<u64>,
+    #[arg(long, value_parser = duration)]
+    pub timeout: Option<u64>,
+    /// Only lines matching this regular expression count
+    #[arg(long)]
+    pub filter: Option<String>,
+    #[arg(long)]
+    pub exclude: Option<String>,
+    /// Text an HTTP or WebSocket answer must contain
+    #[arg(long)]
+    pub contains: Option<String>,
+    #[arg(long)]
+    pub status: Option<u16>,
+    /// Percent
+    #[arg(long)]
+    pub cpu: Option<f64>,
+    #[arg(long)]
+    pub memory: Option<f64>,
+    #[arg(long)]
+    pub disk: Option<f64>,
+    /// Consecutive failures before an event
+    #[arg(long)]
+    pub failures: Option<u32>,
+    /// P0 to P4
+    #[arg(long)]
+    pub severity: Option<String>,
+    /// Quiet time after an event
+    #[arg(long, value_parser = duration)]
+    pub cooldown: Option<u64>,
+    #[arg(long, value_enum)]
+    pub on_event: Option<OnEvent>,
+    /// Name of a remediation action to run
+    #[arg(long)]
+    pub remediate: Option<String>,
+    #[arg(long)]
+    pub service: Option<String>,
+    #[arg(long)]
+    pub max_runs: Option<u64>,
+    #[arg(long, value_parser = moment)]
+    pub expires: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum MonitorCmd {
+    List,
+    Add {
+        name: String,
+        #[command(flatten)]
+        spec: Box<MonitorSpecArgs>,
+    },
+    Show {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    /// Recorded events
+    Logs {
+        name: String,
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: u64,
+    },
+    /// Check now
+    Run {
+        name: String,
+    },
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct ScheduleSpecArgs {
+    /// Five-field cron expression
+    #[arg(long, group = "when")]
+    pub cron: Option<String>,
+    #[arg(long, group = "when", value_parser = duration)]
+    pub every: Option<u64>,
+    /// Once, at a time (RFC 3339) or after a delay
+    #[arg(long, group = "when", value_parser = moment)]
+    pub at: Option<String>,
+    /// IANA name such as Asia/Seoul
+    #[arg(long)]
+    pub timezone: Option<String>,
+    /// Prompt for the agent
+    #[arg(long, group = "what")]
+    pub prompt: Option<String>,
+    /// Session that receives the prompt; a new one per run otherwise
+    #[arg(long, requires = "prompt")]
+    pub session: Option<String>,
+    /// daily, weekly, monthly, resources, activity or improvement
+    #[arg(long, group = "what")]
+    pub report: Option<String>,
+    /// Remediation action to run
+    #[arg(long, group = "what")]
+    pub action: Option<String>,
+    #[arg(long, short = 'C')]
+    pub cwd: Option<String>,
+    /// After downtime: `skip` missed runs, or `once` to catch up with one
+    #[arg(long)]
+    pub misfire: Option<String>,
+    #[arg(long)]
+    pub retries: Option<u32>,
+    #[arg(long, value_parser = moment)]
+    pub expires: Option<String>,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum ScheduleCmd {
+    List,
+    Add {
+        name: String,
+        #[command(flatten)]
+        spec: Box<ScheduleSpecArgs>,
+    },
+    Remove {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    /// Run now, in addition to the schedule
+    Run {
+        name: String,
+    },
+    /// Past runs
+    History {
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum IncidentCmd {
+    List {
+        /// Include resolved ones
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        severity: Option<String>,
+    },
+    Show {
+        id: String,
+    },
+    Create {
+        title: String,
+        #[arg(long, default_value = "P3")]
+        severity: String,
+        #[arg(long, default_value = "")]
+        service: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    #[command(visible_alias = "ack")]
+    Acknowledge {
+        id: String,
+    },
+    Resolve {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Verified root cause
+        #[arg(long)]
+        cause: Option<String>,
+        #[arg(long)]
+        false_positive: bool,
+    },
+    Note {
+        id: String,
+        text: String,
+    },
+    /// Start an agent session on it
+    Investigate {
+        id: String,
+    },
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct Report {
+    /// daily, weekly, monthly, incident, resources, activity, improvement, custom or list
+    pub kind: String,
+    /// Incident for `incident`, report for `show`
+    pub id: Option<String>,
+    #[arg(long, value_parser = past)]
+    pub from: Option<String>,
+    #[arg(long, value_parser = past)]
+    pub to: Option<String>,
+    /// md, html or json
+    #[arg(long, default_value = "md")]
+    pub format: String,
+    #[arg(long, short)]
+    pub output: Option<PathBuf>,
+    /// en or ko
+    #[arg(long)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum NotificationCmd {
+    List,
+    /// Send a test message through a channel
+    Test {
+        channel: String,
+    },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum LearningCmd {
+    /// Experiences, skill versions and proposals
+    List,
+    Show {
+        id: String,
+    },
+    /// Look for recurring problems and new candidates now
+    Run,
+    /// Evaluate a candidate skill in isolation
+    Validate {
+        name: String,
+    },
+    Approve {
+        name: String,
+    },
+    Activate {
+        name: String,
+    },
+    Reject {
+        name: String,
+    },
+    Deprecate {
+        name: String,
+    },
+    Rollback {
+        name: String,
+    },
+    Metrics,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum PolicyCmd {
+    Status,
+    /// Stop every action of every agent at once
+    Pause,
+    Resume,
+    /// Switch automatic remediation on or off
+    Remediation {
+        state: Switch,
+    },
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum MemoryCmd {
+    Search { query: Vec<String> },
+    Delete { id: String },
+}
+
+/// `90`, `30s`, `5m`, `2h`, `1d`.
+pub fn duration(s: &str) -> Result<u64, String> {
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = n.parse().map_err(|_| format!("{s:?} is not a duration such as 30s, 5m, 2h or 1d"))?;
+    let f = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err(format!("unknown unit in {s:?}; use s, m, h or d")),
+    };
+    n.checked_mul(f).filter(|n| *n < 1 << 40).ok_or_else(|| "too long".into())
+}
+fn time(s: &str, sign: i64) -> Result<String, String> {
+    if let Some(t) = healix_core::parse_time(s) {
+        return Ok(healix_core::fmt_time(t));
+    }
+    let d =
+        duration(s).map_err(|_| format!("{s:?} is neither a time such as 2030-01-31T09:00:00+09:00 nor a duration"))?;
+    Ok(healix_core::fmt_time(chrono::Utc::now() + chrono::Duration::seconds(sign * d as i64)))
+}
+pub fn moment(s: &str) -> Result<String, String> {
+    time(s, 1)
+}
+pub fn past(s: &str) -> Result<String, String> {
+    time(s, -1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn grammar_is_consistent() {
+        Cli::command().debug_assert();
+        Slash::command().debug_assert();
+        let c = Cli::try_parse_from([
+            "healix",
+            "monitor",
+            "add",
+            "web",
+            "--command",
+            "curl",
+            "-f",
+            "x",
+            ";",
+            "--interval",
+            "5m",
+        ]);
+        let Ok(Cli { cmd: Some(Cmd::Op(Op::Monitor { cmd: MonitorCmd::Add { spec, .. } })), .. }) = c else {
+            panic!("{c:?}")
+        };
+        assert_eq!((spec.command.unwrap().len(), spec.interval), (3, Some(300)));
+        assert!(matches!(Slash::try_parse_from(["task", "show", "x"]).unwrap().op, Op::Task { .. }));
+        assert!(duration("5x").is_err() && duration("한").is_err() && past("10m").is_ok());
+    }
+}

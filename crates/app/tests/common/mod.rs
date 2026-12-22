@@ -1,0 +1,198 @@
+#![allow(dead_code)]
+//! Drives the real executable with a scripted model.
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_healix");
+pub const WAIT: Duration = Duration::from_secs(20);
+
+pub const SCRIPT: &str = r###"[
+ {"when":"slow","step":0,"text":"Working on it.\n","delay_ms":2500,"tool_calls":[{"name":"glob","arguments":{"pattern":"*"}}]},
+ {"when":"slow","step":1,"delay_ms":2500,"text":"## Slow work is done"},
+ {"when":"메모","step":0,"tool_calls":[{"name":"write","arguments":{"path":"메모.txt","content":"안녕하세요\n"}}]},
+ {"when":"메모","step":1,"text":"메모.txt 파일을 만들었습니다."},
+ {"when":"ask me","step":0,"tool_calls":[{"name":"ask_user","arguments":{"question":"Which color?","options":["red","blue"]}}]},
+ {"when":"ask me","step":1,"text":"You said: {{last}}"},
+ {"when":"","text":"Hello! I heard you."}
+]"###;
+
+/// An installation of its own, removed at the end together with its daemon.
+pub struct Env {
+    pub dir: tempfile::TempDir,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        Self::with("")
+    }
+    pub fn with(extra: &str) -> Self {
+        let dir = tempfile::Builder::new().prefix("healix 한글 ").tempdir().unwrap();
+        let e = Self { dir };
+        std::fs::create_dir_all(e.home().join("config")).unwrap();
+        std::fs::create_dir_all(e.work()).unwrap();
+        let script = e.dir.path().join("script.json");
+        std::fs::write(&script, SCRIPT).unwrap();
+        let cfg = format!(
+            "version = 1\n[model]\nprovider = 'mock'\nname = 'mock'\n[providers.mock]\nkind = 'mock'\nmodels = ['mock']\nscript = '{}'\n{extra}\n",
+            script.display()
+        );
+        std::fs::write(e.home().join("config/config.toml"), cfg).unwrap();
+        e
+    }
+    pub fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    pub fn work(&self) -> PathBuf {
+        self.dir.path().join("작업 dir")
+    }
+    pub fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.args(args)
+            .current_dir(self.work())
+            .env("HEALIX_HOME", self.home())
+            .env("LANG", "C.UTF-8")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null());
+        c
+    }
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+    /// Standard output of a command that must succeed.
+    pub fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success(), "{args:?}: {:?}\n{out}\n{err}", o.status);
+        out.into_owned()
+    }
+    pub fn json(&self, args: &[&str]) -> Value {
+        let mut a = vec!["--json"];
+        a.extend(args);
+        let s = self.ok(&a);
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("{args:?}: {e}: {s}"))
+    }
+    pub fn daemon(&self) -> &Self {
+        self.ok(&["daemon", "start"]);
+        self
+    }
+    pub fn wait_task(&self, id: &str, state: &str) -> Value {
+        wait(&format!("task {id} {state}"), || Some(self.json(&["task", "show", id])).filter(|t| t["state"] == state))
+    }
+    pub fn tui(&self, args: &[&str]) -> Tui {
+        Tui::spawn(&self.home(), &self.work(), args, 100, 30)
+    }
+}
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.run(&["daemon", "stop"]);
+    }
+}
+
+pub fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(start.elapsed() < WAIT, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// A terminal with the program in it.
+pub struct Tui {
+    parser: Arc<Mutex<vt100::Parser>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Tui {
+    pub fn spawn(home: &Path, cwd: &Path, args: &[&str], cols: u16, rows: u16) -> Self {
+        let pair = native_pty_system().openpty(PtySize { rows, cols, ..Default::default() }).unwrap();
+        let mut c = CommandBuilder::new(BIN);
+        c.args(args);
+        c.cwd(cwd);
+        c.env("HEALIX_HOME", home);
+        c.env("LANG", "C.UTF-8");
+        c.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(c).unwrap();
+        drop(pair.slave);
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (p, w) = (parser.clone(), writer.clone());
+        std::thread::spawn(move || {
+            let mut b = [0; 8192];
+            while let Ok(n) = reader.read(&mut b)
+                && n > 0
+            {
+                p.lock().unwrap().process(&b[..n]);
+                // ConPTY asks where the cursor is before it shows anything.
+                if b[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                    let _ = w.lock().unwrap().write_all(b"\x1b[1;1R");
+                }
+            }
+        });
+        Self { parser, writer, master: pair.master, child }
+    }
+    pub fn screen(&self) -> String {
+        self.parser.lock().unwrap().screen().contents()
+    }
+    pub fn wait(&self, text: &str) -> String {
+        self.wait_until(text, |s| s.contains(text))
+    }
+    pub fn wait_until(&self, what: &str, f: impl Fn(&str) -> bool) -> String {
+        let start = Instant::now();
+        loop {
+            let s = self.screen();
+            if f(&s) {
+                return s;
+            }
+            assert!(start.elapsed() < WAIT, "never saw {what:?} on:\n{s}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pub fn send(&self, s: &str) -> &Self {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+        w.flush().unwrap();
+        self
+    }
+    pub fn line(&self, s: &str) -> &Self {
+        self.send(s);
+        // Fast input may be taken for a paste by some terminals.
+        std::thread::sleep(Duration::from_millis(80));
+        self.send("\r")
+    }
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.master.resize(PtySize { rows, cols, ..Default::default() }).unwrap();
+        self.parser.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+    }
+    pub fn exit_code(&mut self) -> u32 {
+        let start = Instant::now();
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s.exit_code();
+            }
+            assert!(start.elapsed() < WAIT, "still running:\n{}", self.screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pub fn alternate(&self) -> bool {
+        self.parser.lock().unwrap().screen().alternate_screen()
+    }
+}
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+fn nz(n: u16) -> std::num::NonZeroU16 {
+    n.try_into().unwrap()
+}

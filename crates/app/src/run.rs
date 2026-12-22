@@ -1,0 +1,291 @@
+//! Starting work: the interactive session, `run` and `attach`.
+use crate::chat::{self, Entry};
+use crate::cli::{Attach, Run, Start};
+use crate::connect::{App, Conn, Exit, Kind, exit};
+use crate::events::Printer;
+use crate::ops;
+use crate::view;
+use anyhow::{Result, bail};
+use healix_client::{Feed, Filter};
+use healix_core::brand;
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Read, Write};
+
+pub async fn interactive(app: &App, s: Start) -> Result<i32> {
+    if !App::interactive() {
+        // `echo prompt | healix` behaves like `healix run -`.
+        return run(
+            app,
+            Run {
+                prompt: vec![],
+                session: None,
+                background: false,
+                stream: false,
+                wait_approvals: false,
+                task: Default::default(),
+                new: s.new,
+            },
+        )
+        .await;
+    }
+    if s.dashboard
+        || app.config.dashboard.enabled
+            && app.config.dashboard.startup_dashboard
+            && app.global.remote.is_none()
+            && !app.global.standalone
+    {
+        return crate::dash::open(app, &Default::default()).await;
+    }
+    if app.config.providers.is_empty() && app.global.remote.is_none() {
+        eprintln!("{}", view::yellow(&app.lang.tf("run.no_provider", &[("program", brand::BIN_NAME)])));
+    }
+    let conn = app.open("terminal").await?;
+    let cwd = std::env::current_dir()?;
+    let mut session = None;
+    if s.r#continue || app.config.execution.auto_resume_session && s.new.cwd.is_none() && s.new.workspace.is_none() {
+        // Only a session of this very directory, never an unrelated one.
+        let v = conn.link.get("session.list", json!({})).await?;
+        session = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(|w| std::path::Path::new(w) == cwd))
+            .max_by_key(|x| x["updated_at"].as_str().map(String::from))
+            .and_then(|x| x["id"].as_str().map(String::from));
+    }
+    let id = match session {
+        Some(id) => id,
+        None => chat::create(&conn, &s.new, None).await?,
+    };
+    let conn = chat::session_loop(app, conn, id, Entry { tail: 50, ..Default::default() }, s.new).await?;
+    conn.close().await;
+    Ok(0)
+}
+
+pub async fn attach(app: &App, a: Attach) -> Result<i32> {
+    let conn = app.open("terminal").await?;
+    let name = a.session.as_deref().or(a.name.as_deref());
+    // `--session HOST/NAME` as the dashboard shows it.
+    let (conn, name) = match name.and_then(|n| n.split_once('/')) {
+        Some((h, n)) if app.config.remotes.contains_key(h) && app.global.remote.is_none() => {
+            conn.close().await;
+            (app.open_remote(h, app.identity("terminal")).await?, Some(n))
+        }
+        Some(("local", n)) => (conn, Some(n)),
+        _ => (conn, name),
+    };
+    let id = chat::pick(app, &conn, name).await?;
+    let entry =
+        Entry { readonly: a.readonly, follow: a.follow, takeover: a.takeover, tail: a.tail, since: a.since.clone() };
+    if a.follow || !App::interactive() {
+        let code = follow(app, &conn, &id, &a).await;
+        conn.close().await;
+        return code;
+    }
+    let conn = chat::session_loop(app, conn, id, entry, Default::default()).await?;
+    conn.close().await;
+    Ok(0)
+}
+
+/// Plain output of a session's events, for terminals and pipes alike.
+async fn follow(app: &App, conn: &Conn, id: &str, a: &Attach) -> Result<i32> {
+    let snap = conn
+        .link
+        .get("session.attach", json!({"session": id, "mode": "follow", "tail": a.tail, "since": a.since}))
+        .await?;
+    let mut p = Printer::default();
+    let mut show = |e: &healix_client::Event| -> bool {
+        let line = if app.global.json { serde_json::to_string(e).ok() } else { p.event(e) };
+        line.is_none_or(|l| writeln!(std::io::stdout(), "{l}").is_ok())
+    };
+    for e in snap["events"].as_array().into_iter().flatten() {
+        if let Ok(e) = serde_json::from_value(e.clone()) {
+            show(&e);
+        }
+    }
+    if !a.follow {
+        return Ok(0);
+    }
+    let f = Filter { session: id.into(), exclude: vec!["message.delta".into(), "usage".into()], ..Default::default() };
+    let mut feed = conn.link.feed(f, snap["seq"].as_i64().unwrap_or(0));
+    loop {
+        tokio::select! {
+            f = feed.recv() => match f {
+                Some(Feed::Event(e)) => if !show(&e) { return Ok(0) },
+                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
+                Some(Feed::Resumed) => eprintln!("{}", view::dim("reconnected")),
+                Some(Feed::Ended(m)) => bail!(Exit(exit::UNREACHABLE, m)),
+                None => return Ok(0),
+            },
+            // Leaving never stops the session.
+            _ = tokio::signal::ctrl_c() => return Ok(0),
+        }
+    }
+}
+
+pub async fn run(app: &App, r: Run) -> Result<i32> {
+    let mut prompt = r.prompt.join(" ");
+    let piped = !std::io::stdin().is_terminal();
+    if prompt == "-" || prompt.is_empty() {
+        if !piped && prompt.is_empty() {
+            bail!(Exit(exit::USAGE, "no prompt was given".into()));
+        }
+        prompt.clear();
+        std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut prompt)?;
+    }
+    if prompt.trim().is_empty() {
+        bail!(Exit(exit::USAGE, "the prompt is empty".into()));
+    }
+    let conn = app.open("run").await?;
+    if r.background && conn.kind == Kind::Standalone {
+        conn.close().await;
+        bail!(Exit(
+            exit::UNREACHABLE,
+            format!("background work needs the daemon; start it with `{} daemon start`", brand::BIN_NAME)
+        ));
+    }
+    let out = execute(app, &conn, &r, &prompt).await;
+    conn.close().await;
+    out
+}
+
+async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
+    let json_out = app.global.json;
+    let id = match &r.session {
+        Some(s) => conn.link.get("session.get", json!({"session": s})).await?["id"].as_str().unwrap_or("").to_string(),
+        None => chat::create(conn, &r.new, None).await?,
+    };
+    let seq = conn
+        .link
+        .get("daemon.info", json!({}))
+        .await
+        .and(conn.link.get("session.attach", json!({"session": id, "mode": "read_only", "tail": 0})).await)?["seq"]
+        .as_i64()
+        .unwrap_or(0);
+    let _ = conn.link.get("session.detach", json!({"session": id})).await;
+    let mut p = ops::task_params(&r.task);
+    p["session"] = json!(id);
+    p["prompt"] = json!(prompt);
+    p["background"] = json!(r.background);
+    if r.session.is_some() && r.new.model.is_some() {
+        p["model"] = json!(r.new.model);
+    }
+    let t = conn.link.act("task.submit", p).await?;
+    let task = t["id"].as_str().unwrap_or("").to_string();
+    if r.background {
+        app.say(
+            &t,
+            &format!(
+                "task {} runs in session {} ({})",
+                view::short(&t["id"]),
+                view::cell(&t["session_name"]),
+                view::short(&json!(id))
+            ),
+        );
+        return Ok(0);
+    }
+    let mut feed =
+        conn.link.feed(Filter { task: task.clone(), exclude: vec!["message.delta".into()], ..Default::default() }, seq);
+    let mut printer = Printer::default();
+    let tty = App::interactive() && !json_out && !r.stream;
+    let mut declined = false;
+    let mut stopping = false;
+    let mut last = String::new();
+    let end: Value = loop {
+        tokio::select! {
+            f = feed.recv() => match f {
+                Some(Feed::Event(e)) => {
+                    if r.stream {
+                        println!("{}", serde_json::to_string(&e)?);
+                    }
+                    match e.kind.as_str() {
+                        "message.assistant" => {
+                            // Interim remarks go to standard error, the answer to standard output.
+                            if !json_out && !r.stream && !last.is_empty() { eprintln!("{last}"); }
+                            last = printer.event(&e).unwrap_or_default();
+                        }
+                        "approval.requested" => declined |= approve(conn, r, &e.payload, tty).await?,
+                        "input.requested" => answer(conn, &id, &e.payload, tty).await?,
+                        "message.user" => {}
+                        _ if !json_out && !r.stream => if let Some(t) = printer.event(&e) {
+                            if !last.is_empty() { eprintln!("{}", std::mem::take(&mut last)); }
+                            eprintln!("{t}");
+                        },
+                        _ => {}
+                    }
+                    let over = matches!(e.payload["state"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted" | "paused"));
+                    if over && e.kind.starts_with("task.") { break e.payload; }
+                }
+                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
+                Some(Feed::Resumed) => {}
+                Some(Feed::Ended(m)) => bail!(Exit(exit::UNREACHABLE, m)),
+                None => bail!(Exit(exit::UNREACHABLE, "the connection was closed".into())),
+            },
+            _ = healix_platform::sys::shutdown_signal() => {
+                if stopping { return Ok(exit::INTERRUPTED); }
+                stopping = true;
+                eprintln!("{}", view::yellow(&app.lang.t("chat.cancelling")));
+                let _ = conn.link.act("task.cancel", json!({"id": task})).await;
+            }
+        }
+    };
+    let result = view::clean(end["result"].as_str().unwrap_or(""));
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
+            "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]})
+            )?
+        );
+    } else if !r.stream && end["state"] == "completed" {
+        println!("{}", if std::io::stdout().is_terminal() { crate::events::markdown(&result) } else { result });
+    }
+    Ok(match ops::task_exit(&end) {
+        0 if declined => exit::DECLINED,
+        c => c,
+    })
+}
+
+/// Returns whether the action was declined.
+async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool) -> Result<bool> {
+    if !tty && r.wait_approvals {
+        eprintln!("waiting for approval {} from another client", view::short(&a["id"]));
+        return Ok(false);
+    }
+    let mut yes = false;
+    if tty {
+        eprintln!("{}\n", view::approval(a));
+        yes = question("Approve exactly this action? [y/N]")
+            .await
+            .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes" | "예" | "네"));
+    } else {
+        eprintln!(
+            "{}",
+            view::yellow(&format!(
+                "declined, because nobody can approve here: {}",
+                view::cell(&a["context"]["summary"])
+            ))
+        );
+    }
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if yes { "approve" } else { "deny" }});
+    if let Err(e) = conn.link.act("approval.resolve", p).await {
+        eprintln!("{}", view::clean(&e.message));
+    }
+    Ok(!yes)
+}
+
+async fn answer(conn: &Conn, session: &str, q: &Value, tty: bool) -> Result<()> {
+    let text = if tty { question(&format!("{} >", view::cell(&q["question"]))).await } else { None };
+    let _ = conn.link.act("question.answer", json!({"session": session, "question": q["id"], "text": text})).await;
+    Ok(())
+}
+
+async fn question(q: &str) -> Option<String> {
+    eprint!("{q} ");
+    let r = tokio::task::spawn_blocking(|| {
+        let mut s = String::new();
+        std::io::stdin().read_line(&mut s).ok().filter(|n| *n > 0).map(|_| s.trim().to_string())
+    });
+    r.await.ok().flatten().filter(|s| !s.is_empty())
+}

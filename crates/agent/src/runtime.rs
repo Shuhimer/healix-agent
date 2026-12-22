@@ -490,7 +490,16 @@ impl Runtime {
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
     ) -> Result<Prepared> {
-        let fail = |call, m: String| Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) });
+        let fail = |call: ToolCall, m: String| {
+            ui.event(AgentEvent::ToolFinished {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                ok: false,
+                preview: text::fit(m.lines().next().unwrap_or(""), 300),
+                duration_ms: 0,
+            });
+            Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) })
+        };
         if cancel.is_cancelled() {
             return fail(call, "NOT EXECUTED: cancelled by the operator.".into());
         }
@@ -557,13 +566,6 @@ impl Runtime {
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;
-            ui.event(AgentEvent::ToolFinished {
-                call_id: call.id.clone(),
-                tool: tool.name.clone(),
-                ok: false,
-                preview: why.clone(),
-                duration_ms: 0,
-            });
             return fail(call, why);
         }
         // Written before the call runs, so that a crash leaves evidence of it.

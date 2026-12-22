@@ -401,7 +401,8 @@ impl Server {
                 let urgent = priority <= Priority::High;
                 let slots =
                     if urgent { limits.max_running_tasks } else { limits.max_running_tasks - limits.reserved_tasks };
-                if running.contains_key(session) || running.len() >= slots {
+                let pressure = !urgent && self.under_pressure.load(Ordering::Relaxed);
+                if running.contains_key(session) || running.len() >= slots || pressure {
                     continue;
                 }
             }

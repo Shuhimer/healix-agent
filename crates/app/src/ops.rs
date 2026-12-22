@@ -1,0 +1,1017 @@
+//! Executes [`Op`] commands through a link.
+use crate::cli::*;
+use crate::connect::{Exit, exit};
+use crate::events::Printer;
+use crate::view;
+use anyhow::{Context, Result, bail};
+use healix_client::{Feed, Filter, Link};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Where output goes: the terminal, or the scrollback of a session.
+pub struct Out<'a> {
+    pub json: bool,
+    /// Ask for confirmation; `None` when nobody can answer.
+    pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+    pub write: &'a (dyn Fn(&str) + Sync),
+}
+impl Out<'_> {
+    fn put(&self, v: &Value, text: impl FnOnce(&Value) -> String) {
+        if self.json {
+            (self.write)(&serde_json::to_string_pretty(v).unwrap_or_default());
+        } else {
+            (self.write)(&text(v));
+        }
+    }
+    fn done(&self, v: &Value, text: &str) {
+        self.put(v, |_| text.into());
+    }
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+
+/// Directories are resolved here for the local host and sent as they are to a
+/// remote one.
+pub fn new_session(n: &NewSession, local: bool) -> Result<Value> {
+    let cwd = match (&n.cwd, &n.workspace) {
+        (_, Some(_)) => None,
+        (Some(d), _) if local => Some(std::path::absolute(d)?.to_string_lossy().into_owned()),
+        (Some(d), _) => Some(d.clone()),
+        (None, _) if local => Some(std::env::current_dir()?.to_string_lossy().into_owned()),
+        // The remote account's home directory.
+        (None, _) => None,
+    };
+    Ok(obj(&[
+        ("profile", json!(n.profile)),
+        ("model", json!(n.model)),
+        ("permission", json!(n.permission.as_ref().map(|p| p.replace('-', "_")))),
+        ("cwd", json!(cwd)),
+        ("workspace", json!(n.workspace)),
+        ("worktree", json!(n.worktree)),
+    ]))
+}
+
+pub fn task_params(o: &TaskOpts) -> Value {
+    obj(&[
+        ("priority", json!(o.priority)),
+        ("timeout_secs", json!(o.timeout)),
+        ("not_before", json!(o.at)),
+        ("deadline", json!(o.deadline)),
+        ("depends_on", if o.after.is_empty() { Value::Null } else { json!(o.after) }),
+        ("max_attempts", json!(o.attempts)),
+        ("max_steps", json!(o.max_steps)),
+        ("labels", if o.label.is_empty() { Value::Null } else { json!(o.label) }),
+        ("notify", if o.notify { json!(true) } else { Value::Null }),
+    ])
+}
+
+fn merge(mut a: Value, b: Value) -> Value {
+    if let (Some(a), Value::Object(b)) = (a.as_object_mut(), b) {
+        a.extend(b);
+    }
+    a
+}
+
+fn monitor_spec(name: &str, a: &MonitorSpecArgs) -> Result<Value> {
+    if let Some(f) = &a.spec {
+        let t = std::fs::read_to_string(f).with_context(|| f.display().to_string())?;
+        let mut v: Value =
+            if f.extension().is_some_and(|e| e == "json") { serde_json::from_str(&t)? } else { toml::from_str(&t)? };
+        v["name"] = json!(name);
+        return Ok(v);
+    }
+    let check = if let Some(c) = &a.command {
+        json!({"type": "command", "command": c})
+    } else if let Some(s) = &a.shell {
+        json!({"type": "command", "shell": s})
+    } else if let Some(c) = &a.stream {
+        json!({"type": "stream", "command": c})
+    } else if let Some(p) = &a.process {
+        json!({"type": "process", "process": p})
+    } else if let Some(p) = &a.file {
+        json!({"type": "file", "path": p})
+    } else if let Some(p) = &a.log {
+        json!({"type": "log", "path": p})
+    } else if let Some(u) = &a.http {
+        obj(&[("type", json!("http")), ("url", json!(u)), ("status", json!(a.status)), ("contains", json!(a.contains))])
+    } else if let Some(t) = &a.tcp {
+        json!({"type": "tcp", "address": t})
+    } else if let Some(u) = &a.websocket {
+        obj(&[("type", json!("websocket")), ("url", json!(u)), ("contains", json!(a.contains))])
+    } else if a.resources {
+        obj(&[
+            ("type", json!("resources")),
+            ("cpu", json!(a.cpu)),
+            ("memory", json!(a.memory)),
+            ("disk", json!(a.disk)),
+        ])
+    } else if let Some(p) = &a.prompt {
+        json!({"type": "agent", "prompt": p})
+    } else {
+        bail!(Exit(exit::USAGE, "say what to check, e.g. --http URL, --command PROGRAM or --resources".into()));
+    };
+    let on = a.on_event.map(|e| format!("{e:?}").to_lowercase());
+    Ok(obj(&[
+        ("name", json!(name)),
+        ("description", json!(a.description)),
+        ("check", check),
+        ("interval_secs", json!(a.interval)),
+        ("timeout_secs", json!(a.timeout)),
+        ("filter", json!(a.filter)),
+        ("exclude", json!(a.exclude)),
+        ("failures", json!(a.failures)),
+        ("severity", json!(a.severity)),
+        ("cooldown_secs", json!(a.cooldown)),
+        ("on_event", json!(on)),
+        ("remediate", json!(a.remediate)),
+        ("service", json!(a.service)),
+        ("max_runs", json!(a.max_runs)),
+        ("expires_at", json!(a.expires)),
+    ]))
+}
+
+fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
+    let when = if let Some(c) = &a.cron {
+        json!({"cron": c})
+    } else if let Some(n) = a.every {
+        json!({"every_secs": n})
+    } else if let Some(t) = &a.at {
+        json!({"at": t})
+    } else {
+        bail!(Exit(exit::USAGE, "say when: --cron, --every or --at".into()));
+    };
+    let what = if let Some(p) = &a.prompt {
+        obj(&[("type", json!("prompt")), ("prompt", json!(p)), ("session", json!(a.session)), ("cwd", json!(a.cwd))])
+    } else if let Some(k) = &a.report {
+        json!({"type": "report", "kind": k})
+    } else if let Some(n) = &a.action {
+        json!({"type": "remediation", "action": n})
+    } else {
+        bail!(Exit(exit::USAGE, "say what to do: --prompt, --report or --action".into()));
+    };
+    Ok(obj(&[
+        ("name", json!(name)),
+        ("when", when),
+        ("timezone", json!(a.timezone)),
+        ("action", what),
+        ("misfire", json!(a.misfire)),
+        ("retries", json!(a.retries)),
+        ("expires_at", json!(a.expires)),
+    ]))
+}
+
+/// Show an approval, ask, and decide about exactly what was shown.
+pub async fn decide(link: &Link, id: &str, approve: bool, remember: bool, yes: bool, out: &Out<'_>) -> Result<Value> {
+    let a = link.get("approval.get", json!({"id": id})).await?;
+    if approve && !yes {
+        (out.write)(&view::approval(&a));
+        match out.confirm {
+            Some(ask) if ask("Approve exactly this action?") => {}
+            Some(_) => bail!(Exit(exit::DECLINED, "not approved; the request is still open".into())),
+            None => bail!(Exit(exit::USAGE, "nobody can confirm here; add --yes after reviewing the request".into())),
+        }
+    }
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if approve { "approve" } else { "deny" }, "remember": remember});
+    Ok(link.act("approval.resolve", p).await?)
+}
+
+pub async fn wait_task(link: &Link, id: &str, limit: Option<u64>) -> Result<Value> {
+    let end = limit.map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    loop {
+        let t = link.get("task.wait", json!({"id": id, "timeout_secs": 20})).await?;
+        let s = t["state"].as_str().unwrap_or("");
+        if matches!(s, "completed" | "failed" | "cancelled" | "interrupted" | "paused")
+            || end.is_some_and(|e| std::time::Instant::now() > e)
+        {
+            return Ok(t);
+        }
+    }
+}
+
+pub fn task_exit(t: &Value) -> i32 {
+    match t["state"].as_str() {
+        Some("completed") => 0,
+        Some("cancelled") => exit::INTERRUPTED,
+        _ => exit::FAILED,
+    }
+}
+
+async fn follow(link: &Arc<Link>, filter: Filter, after: i64, out: &Out<'_>, until: Option<&str>) -> Result<i32> {
+    let mut feed = link.feed(filter, after);
+    let mut p = Printer::default();
+    while let Some(f) = feed.recv().await {
+        match f {
+            Feed::Event(e) => {
+                if out.json {
+                    (out.write)(&serde_json::to_string(&e)?);
+                } else if let Some(t) = p.event(&e) {
+                    (out.write)(&t);
+                }
+                let ended =
+                    matches!(e.payload["state"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted"));
+                if ended && e.kind.starts_with("task.") && until.is_some_and(|id| e.payload["id"] == id) {
+                    return Ok(task_exit(&e.payload));
+                }
+            }
+            Feed::Interrupted(m) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
+            Feed::Resumed => eprintln!("{}", view::dim("reconnected")),
+            Feed::Ended(m) => bail!(Exit(exit::UNREACHABLE, m)),
+        }
+    }
+    Ok(0)
+}
+
+pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Result<i32> {
+    // Most commands are one request and one way to show the answer.
+    macro_rules! get {
+        ($m:expr, $p:expr, $f:expr) => {{
+            let v = link.get($m, $p).await?;
+            out.put(&v, $f);
+        }};
+    }
+    macro_rules! act {
+        ($m:expr, $p:expr, $t:expr) => {{
+            let v = link.act($m, $p).await?;
+            out.done(&v, $t);
+        }};
+    }
+    match op {
+        Op::Status => get!("daemon.info", json!({}), view::daemon),
+        Op::Session { cmd } => return session(link, cmd, local, out).await,
+        Op::Tasks(l) | Op::Task { cmd: TaskCmd::List(l) } => {
+            get!(
+                "task.list",
+                json!({"session": l.session.unwrap_or_default(), "state": l.state.unwrap_or_default(), "limit": l.limit}),
+                view::tasks
+            )
+        }
+        Op::Task { cmd } => return task(link, cmd, out).await,
+        Op::Clients { session } => get!("client.list", json!({"session": session.unwrap_or_default()}), |v| {
+            view::list(
+                v,
+                &[
+                    ("id", "ID"),
+                    ("name", "NAME"),
+                    ("user", "ACCOUNT"),
+                    ("role", "ROLE"),
+                    ("connected_at", "CONNECTED"),
+                    ("controls", "CONTROLS"),
+                ],
+            )
+        }),
+        Op::Approval { cmd } => match cmd {
+            ApprovalCmd::List { all } => get!("approval.list", json!({"all": all}), view::approvals),
+            ApprovalCmd::Show { id } => get!("approval.get", json!({"id": id}), view::approval),
+            ApprovalCmd::Approve { id, remember, yes } => {
+                let v = decide(link, &id, true, remember, yes, out).await?;
+                out.done(&v, "approved");
+            }
+            ApprovalCmd::Deny { id } => {
+                let v = decide(link, &id, false, false, true, out).await?;
+                out.done(&v, "denied");
+            }
+        },
+        Op::Workspace { cmd } => match cmd {
+            WorkspaceCmd::List => get!("workspace.list", json!({}), |v| view::list(
+                v,
+                &[("name", "NAME"), ("policy", "POLICY"), ("path", "PATH")]
+            )),
+            WorkspaceCmd::Add { name, path, policy } => {
+                let path = if local { std::path::absolute(&path)?.to_string_lossy().into_owned() } else { path };
+                act!("workspace.add", json!({"name": name, "path": path, "policy": policy}), "workspace added")
+            }
+            WorkspaceCmd::Show { name } => get!("workspace.get", json!({"name": name}), |v| {
+                let mut s = view::fields(v, &[("name", "Workspace"), ("path", "Path"), ("policy", "Policy")]);
+                s.push_str(&format!("\n\n{}\n\n{}", view_status(&v["status"]), view::sessions(&v["sessions"])));
+                s
+            }),
+            WorkspaceCmd::Status { session } => get!("workspace.status", json!({"session": session}), view_status),
+            WorkspaceCmd::Remove { name } => {
+                act!("workspace.remove", json!({"name": name}), "workspace removed; its files were kept")
+            }
+        },
+        Op::Process { cmd } => match cmd {
+            ProcessCmd::List => get!("process.list", json!({}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("id", "ID"),
+                        ("state", "STATUS"),
+                        ("pid", "PID"),
+                        ("session_name", "SESSION"),
+                        ("command", "COMMAND"),
+                        ("started_at", "STARTED"),
+                    ],
+                )
+            }),
+            ProcessCmd::Output { id } => {
+                get!("process.output", json!({"id": id}), |v| view::clean(v["text"].as_str().unwrap_or("")))
+            }
+            ProcessCmd::Stop { id } => act!("process.stop", json!({"id": id}), "stopped"),
+        },
+        Op::Agent { cmd } => match cmd {
+            AgentCmd::List => get!("agent.list", json!({}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("id", "ID"),
+                        ("state", "STATUS"),
+                        ("role", "ROLE"),
+                        ("tool", "TOOL"),
+                        ("model", "MODEL"),
+                        ("tokens", "TOKENS"),
+                        ("task", "TASK"),
+                    ],
+                )
+            }),
+            AgentCmd::Show { id } => get!("agent.get", json!({"id": id}), |v| {
+                let mut s = view::fields(
+                    v,
+                    &[
+                        ("id", "Agent"),
+                        ("role", "Role"),
+                        ("state", "Status"),
+                        ("parent", "Parent session"),
+                        ("task", "Task"),
+                        ("tool", "Tool"),
+                        ("model", "Model"),
+                        ("tokens", "Tokens"),
+                        ("started_at", "Started"),
+                        ("updated_at", "Updated"),
+                        ("result", "Result"),
+                    ],
+                );
+                s.push_str(&format!(
+                    "\n\n{}",
+                    view::list(
+                        &v["tools"],
+                        &[("tool", "TOOL"), ("status", "STATUS"), ("summary", "ACTION"), ("started_at", "STARTED")]
+                    )
+                ));
+                s
+            }),
+            AgentCmd::Cancel { id } => act!("agent.cancel", json!({"id": id}), "cancelled"),
+        },
+        Op::Monitor { cmd } => match cmd {
+            MonitorCmd::List => get!("monitor.list", json!({}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("name", "NAME"),
+                        ("health", "HEALTH"),
+                        ("type", "TYPE"),
+                        ("interval_secs", "EVERY"),
+                        ("state.last_check_at", "CHECKED"),
+                        ("state.message", "LAST RESULT"),
+                    ],
+                )
+            }),
+            MonitorCmd::Add { name, spec } => {
+                act!("monitor.create", json!({"spec": monitor_spec(&name, &spec)?}), &format!("monitor {name} added"))
+            }
+            MonitorCmd::Show { name } => get!("monitor.get", json!({"name": name}), pretty),
+            MonitorCmd::Enable { name } => act!("monitor.enable", json!({"name": name}), "enabled"),
+            MonitorCmd::Disable { name } => act!("monitor.disable", json!({"name": name}), "disabled"),
+            MonitorCmd::Remove { name } => {
+                act!("monitor.remove", json!({"name": name}), "removed; its past events were kept")
+            }
+            MonitorCmd::Logs { name, limit } => get!("monitor.logs", json!({"name": name, "limit": limit}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("created_at", "WHEN"),
+                        ("severity", "SEV"),
+                        ("kind", "KIND"),
+                        ("count", "N"),
+                        ("handled", "HANDLED"),
+                        ("message", "MESSAGE"),
+                    ],
+                )
+            }),
+            MonitorCmd::Run { name } => {
+                let v = link.act("monitor.run", json!({"name": name})).await?;
+                out.put(&v, |v| {
+                    view::fields(v, &[("ok", "Healthy"), ("message", "Result"), ("duration_ms", "Took ms")])
+                });
+                return Ok(if v["ok"] == true { 0 } else { exit::FAILED });
+            }
+        },
+        Op::Schedule { cmd } => match cmd {
+            ScheduleCmd::List => get!("schedule.list", json!({}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("name", "NAME"),
+                        ("enabled", "ON"),
+                        ("when", "WHEN"),
+                        ("what", "WHAT"),
+                        ("next_run", "NEXT"),
+                        ("last_run", "LAST"),
+                        ("last_status", "RESULT"),
+                    ],
+                )
+            }),
+            ScheduleCmd::Add { name, spec } => {
+                let v = link.act("schedule.create", json!({"spec": schedule_spec(&name, &spec)?})).await?;
+                out.put(&v, |v| format!("schedule {name} added; next run {}", view::cell(&v["next_run"])));
+            }
+            ScheduleCmd::Remove { name } => act!("schedule.remove", json!({"name": name}), "removed"),
+            ScheduleCmd::Enable { name } => act!("schedule.enable", json!({"name": name}), "enabled"),
+            ScheduleCmd::Disable { name } => act!("schedule.disable", json!({"name": name}), "disabled"),
+            ScheduleCmd::Run { name } => act!("schedule.run", json!({"name": name}), "started"),
+            ScheduleCmd::History { name } => get!("schedule.runs", json!({"name": name}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("due_at", "DUE"),
+                        ("status", "STATUS"),
+                        ("attempt", "ATTEMPT"),
+                        ("started_at", "STARTED"),
+                        ("detail", "DETAIL"),
+                    ],
+                )
+            }),
+        },
+        Op::Incident { cmd } => {
+            match cmd {
+                IncidentCmd::List { all, severity } => {
+                    get!("incident.list", json!({"all": all, "severity": severity}), |v| {
+                        view::list(
+                            v,
+                            &[
+                                ("id", "ID"),
+                                ("severity", "SEV"),
+                                ("status", "STATUS"),
+                                ("service", "SERVICE"),
+                                ("title", "TITLE"),
+                                ("occurrences", "N"),
+                                ("opened_at", "OPENED"),
+                            ],
+                        )
+                    })
+                }
+                IncidentCmd::Show { id } => get!("incident.get", json!({"id": id}), incident),
+                IncidentCmd::Create { title, severity, service, description } => {
+                    let v = link.act("incident.create", json!({"title": title, "severity": severity, "service": service, "description": description})).await?;
+                    out.put(&v, |v| format!("incident {} opened", view::short(&v["id"])));
+                }
+                IncidentCmd::Acknowledge { id } => act!("incident.acknowledge", json!({"id": id}), "acknowledged"),
+                IncidentCmd::Resolve { id, note, cause, false_positive } => {
+                    act!(
+                        "incident.resolve",
+                        json!({"id": id, "note": note.unwrap_or_default(), "cause": cause, "false_positive": false_positive}),
+                        "resolved"
+                    )
+                }
+                IncidentCmd::Note { id, text } => act!("incident.note", json!({"id": id, "text": text}), "noted"),
+                IncidentCmd::Investigate { id } => {
+                    act!("incident.investigate", json!({"id": id}), "investigation started")
+                }
+            }
+        }
+        Op::Report(r) => return report(link, r, out).await,
+        Op::Notification { cmd } => match cmd {
+            NotificationCmd::List => get!("notification.list", json!({}), |v| {
+                view::list(
+                    v,
+                    &[
+                        ("created_at", "WHEN"),
+                        ("channel", "CHANNEL"),
+                        ("severity", "SEV"),
+                        ("status", "STATUS"),
+                        ("attempts", "TRIES"),
+                        ("title", "TITLE"),
+                        ("last_error", "ERROR"),
+                    ],
+                )
+            }),
+            NotificationCmd::Test { channel } => act!("notification.test", json!({"channel": channel}), "delivered"),
+        },
+        Op::Learning { cmd } => {
+            let decide = |name: String, to: &str| json!({"name": name, "decision": to});
+            match cmd {
+                LearningCmd::List => get!("learning.list", json!({}), |v| {
+                    format!(
+                        "{}\n{}\n\n{}\n{}\n\n{}\n{}",
+                        view::bold("Skill versions"),
+                        view::list(
+                            &v["skills"],
+                            &[
+                                ("name", "NAME"),
+                                ("version", "V"),
+                                ("state", "STATE"),
+                                ("origin", "ORIGIN"),
+                                ("uses", "USES"),
+                                ("successes", "OK"),
+                                ("failures", "FAILED")
+                            ]
+                        ),
+                        view::bold("Proposals"),
+                        view::list(
+                            &v["proposals"],
+                            &[("id", "ID"), ("kind", "KIND"), ("status", "STATUS"), ("title", "TITLE")]
+                        ),
+                        view::bold("Experiences"),
+                        view::list(
+                            &v["experiences"],
+                            &[
+                                ("id", "ID"),
+                                ("service", "SERVICE"),
+                                ("title", "TITLE"),
+                                ("outcome", "OUTCOME"),
+                                ("created_at", "WHEN")
+                            ]
+                        )
+                    )
+                }),
+                LearningCmd::Metrics => get!("learning.get", json!({"id": "metrics"}), pretty),
+                LearningCmd::Show { id } => get!("learning.get", json!({"id": id}), pretty),
+                LearningCmd::Run => {
+                    let v = link.act("learning.run", json!({})).await?;
+                    out.put(&v, pretty);
+                }
+                LearningCmd::Validate { name } => {
+                    let v = link.act("learning.decide", decide(name, "validate")).await?;
+                    out.put(&v, pretty);
+                }
+                LearningCmd::Approve { name } => act!("learning.decide", decide(name, "approve"), "approved"),
+                LearningCmd::Activate { name } => act!("learning.decide", decide(name, "activate"), "active"),
+                LearningCmd::Reject { name } => act!("learning.decide", decide(name, "reject"), "rejected"),
+                LearningCmd::Deprecate { name } => act!("learning.decide", decide(name, "deprecate"), "deprecated"),
+                LearningCmd::Rollback { name } => act!("learning.decide", decide(name, "rollback"), "rolled back"),
+            }
+        }
+        Op::Policy { cmd } => match cmd {
+            PolicyCmd::Status => get!("policy.status", json!({}), |v| {
+                view::fields(
+                    v,
+                    &[
+                        ("paused", "Emergency pause"),
+                        ("remediation_disabled", "Remediation off"),
+                        ("profile", "Interactive work"),
+                        ("daemon_profile", "Unattended work"),
+                    ],
+                )
+            }),
+            PolicyCmd::Pause => act!("policy.pause", json!({}), "paused: no agent action runs until `policy resume`"),
+            PolicyCmd::Resume => act!("policy.resume", json!({}), "resumed"),
+            PolicyCmd::Remediation { state } => {
+                let on = matches!(state, Switch::On);
+                act!(
+                    "policy.remediation",
+                    json!({"enabled": on}),
+                    if on { "automatic remediation is on" } else { "automatic remediation is off" }
+                )
+            }
+        },
+        Op::Memory { cmd } => match cmd {
+            MemoryCmd::Search { query } => get!("memory.search", json!({"query": query.join(" ")}), |v| {
+                view::list(
+                    v,
+                    &[("id", "ID"), ("kind", "KIND"), ("scope", "SCOPE"), ("title", "TITLE"), ("content", "CONTENT")],
+                )
+            }),
+            MemoryCmd::Delete { id } => act!("memory.delete", json!({"id": id}), "deleted"),
+        },
+        Op::Tools => get!("tool.list", json!({}), |v| view::list(
+            v,
+            &[("name", "NAME"), ("category", "CATEGORY"), ("risk", "RISK"), ("description", "DESCRIPTION")]
+        )),
+        Op::Usage => {
+            let v = link.get("daemon.snapshot", json!({"tasks": 0})).await?;
+            out.put(&json!({"usage": v["usage"], "providers": v["providers"]}), |v| {
+                let models: Vec<Value> = v["providers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|p| {
+                        p["models"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|m| {
+                                let mut m = m.clone();
+                                m["state"] = p["state"].clone();
+                                m["provider"] = p["provider"].clone();
+                                m
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                format!(
+                    "{}\n\n{}",
+                    view::list(
+                        &v["usage"],
+                        &[
+                            ("day", "DAY"),
+                            ("model", "MODEL"),
+                            ("requests", "REQUESTS"),
+                            ("input", "TOKENS IN"),
+                            ("output", "TOKENS OUT")
+                        ]
+                    ),
+                    view::list(
+                        &json!(models),
+                        &[
+                            ("provider", "PROVIDER"),
+                            ("model", "MODEL"),
+                            ("state", "STATUS"),
+                            ("latency_ms", "LATENCY MS"),
+                            ("tokens_per_sec", "TOKENS/S"),
+                            ("failures", "FAILURES")
+                        ]
+                    )
+                )
+            })
+        }
+        Op::Audit { limit } => get!("audit.list", json!({"limit": limit}), |v| {
+            view::list(
+                v,
+                &[("at", "WHEN"), ("actor", "ACTOR"), ("action", "ACTION"), ("target", "TARGET"), ("detail", "DETAIL")],
+            )
+        }),
+        Op::Logs { limit } => get!("daemon.logs", json!({"limit": limit}), |v| {
+            v["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| view::clean(l.as_str().unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        Op::Events(a) => {
+            let f = Filter {
+                session: a.session.unwrap_or_default(),
+                kinds: a.kind,
+                exclude: vec!["message.delta".into()],
+                ..Default::default()
+            };
+            let v = link.get("event.query", json!({"filter": f, "since": a.since, "limit": a.limit})).await?;
+            let mut p = Printer::new(true);
+            let mut last = 0;
+            for e in v.as_array().into_iter().flatten() {
+                last = e["seq"].as_i64().unwrap_or(0);
+                if out.json {
+                    (out.write)(&e.to_string());
+                } else if let Some(t) = p.event(&serde_json::from_value(e.clone())?) {
+                    (out.write)(&t);
+                }
+            }
+            if a.follow {
+                return follow(link, f, last, out, None).await;
+            }
+        }
+    }
+    Ok(0)
+}
+
+pub fn pretty(v: &Value) -> String {
+    view::clean(&toml::to_string_pretty(&strip_null(v)).unwrap_or_else(|_| v.to_string()))
+}
+fn strip_null(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => o.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), strip_null(v))).collect(),
+        Value::Array(a) => a.iter().filter(|v| !v.is_null()).map(strip_null).collect(),
+        v => v.clone(),
+    }
+}
+
+fn view_status(v: &Value) -> String {
+    view::fields(
+        v,
+        &[
+            ("path", "Directory"),
+            ("exists", "Exists"),
+            ("root", "Repository"),
+            ("branch", "Branch"),
+            ("head", "Commit"),
+            ("dirty", "Uncommitted files"),
+            ("changes", "Changes"),
+        ],
+    )
+}
+
+fn incident(v: &Value) -> String {
+    let mut s = view::fields(
+        v,
+        &[
+            ("id", "Incident"),
+            ("title", "Title"),
+            ("severity", "Severity"),
+            ("status", "Status"),
+            ("service", "Service"),
+            ("owner", "Owner"),
+            ("monitor", "Monitor"),
+            ("occurrences", "Occurrences"),
+            ("opened_at", "Opened"),
+            ("acknowledged_by", "Acknowledged by"),
+            ("resolved_at", "Resolved"),
+            ("description", "Description"),
+            ("root_cause", "Verified cause"),
+            ("plan", "Plan"),
+            ("resolution", "Resolution"),
+            ("related_to", "Related to"),
+            ("session_id", "Session"),
+        ],
+    );
+    if let Some(h) = v["hypotheses"].as_array().filter(|h| !h.is_empty()) {
+        s.push_str(&format!("\n\n{}", view::bold("Hypotheses (not verified)")));
+        for h in h {
+            s.push_str(&format!("\n- {} (confidence {})", view::cell(&h["text"]), view::cell(&h["confidence"])));
+        }
+    }
+    s.push_str(&format!("\n\n{}", view::bold("Timeline")));
+    for t in v["timeline"].as_array().into_iter().flatten() {
+        s.push_str(&format!("\n{}  {}  {}", view::cell(&t["at"]), view::cell(&t["actor"]), view::cell(&t["message"])));
+    }
+    s
+}
+
+async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) -> Result<i32> {
+    let simple = |m: &'static str, s: String, t: &'static str| async move {
+        let v = link.act(m, json!({"session": s})).await?;
+        out.done(&v, t);
+        anyhow::Ok(())
+    };
+    match cmd {
+        SessionCmd::List { all } => {
+            let v = link.get("session.list", json!({"all": all})).await?;
+            out.put(&v, view::sessions);
+        }
+        SessionCmd::Create { name, new, description, label, instructions, priority, tool, token_budget } => {
+            let p = obj(&[
+                ("name", json!(name)),
+                ("description", json!(description)),
+                ("labels", json!(label)),
+                ("instructions", json!(instructions)),
+                ("priority", json!(priority)),
+                ("tools", if tool.is_empty() { Value::Null } else { json!(tool) }),
+                ("token_budget", json!(token_budget)),
+            ]);
+            let v = link.act("session.create", merge(p, new_session(&new, local)?)).await?;
+            out.put(&v, |v| format!("session {} created ({})", view::cell(&v["name"]), view::short(&v["id"])));
+        }
+        SessionCmd::Show { session } => {
+            let v = link.get("session.get", json!({"session": session})).await?;
+            out.put(&v, view::session);
+        }
+        SessionCmd::Rename { session, name } => {
+            let v = link.act("session.update", json!({"session": session, "name": name})).await?;
+            out.done(&v, "renamed");
+        }
+        SessionCmd::Set {
+            session,
+            description,
+            model,
+            permission,
+            priority,
+            instructions,
+            label,
+            token_budget,
+            notify,
+        } => {
+            let p = obj(&[
+                ("session", json!(session)),
+                ("description", json!(description)),
+                ("model", json!(model)),
+                ("permission", json!(permission)),
+                ("priority", json!(priority)),
+                ("instructions", json!(instructions)),
+                ("labels", json!(label)),
+                ("token_budget", json!(token_budget)),
+                ("notify", json!(notify)),
+            ]);
+            let v = link.act("session.update", p).await?;
+            out.done(&v, "updated");
+        }
+        SessionCmd::Resume { session } => simple("session.resume", session, "resumed").await?,
+        SessionCmd::Pause { session } => simple("session.pause", session, "paused after the current step").await?,
+        SessionCmd::Stop { session } => simple("session.stop", session, "stopped").await?,
+        SessionCmd::Restart { session } => simple("session.restart", session, "restarted").await?,
+        SessionCmd::Interrupt { session } => {
+            simple("session.interrupt", session, "cancelling the current task").await?
+        }
+        SessionCmd::Archive { session } => simple("session.archive", session, "archived").await?,
+        SessionCmd::Restore { session } => simple("session.restore", session, "restored").await?,
+        SessionCmd::Compact { session } => {
+            let v = link.act("session.compact", json!({"session": session})).await?;
+            out.put(&v, |v| {
+                if v["compacted"] == true {
+                    format!("context shortened from about {} to {} tokens", v["before"], v["after"])
+                } else {
+                    "nothing to shorten".into()
+                }
+            });
+        }
+        SessionCmd::Fork { session, name, empty } => {
+            let v = link.act("session.fork", json!({"session": session, "name": name, "history": !empty})).await?;
+            out.put(&v, |v| format!("session {} created ({})", view::cell(&v["name"]), view::short(&v["id"])));
+        }
+        SessionCmd::Handoff { session, to, name, profile, prompt, note, preview } => {
+            let p = obj(&[
+                ("session", json!(session)),
+                ("to", json!(to)),
+                ("name", json!(name)),
+                ("profile", json!(profile)),
+                ("prompt", json!(prompt)),
+                ("note", json!(note)),
+                ("preview", json!(preview)),
+            ]);
+            let v = link.act("session.handoff", p).await?;
+            out.put(&v, |v| {
+                if preview {
+                    view::clean(v["handoff"].as_str().unwrap_or(""))
+                } else {
+                    format!(
+                        "handed off to {} ({})",
+                        view::cell(&v["session"]["name"]),
+                        view::short(&v["session"]["id"])
+                    )
+                }
+            });
+        }
+        SessionCmd::Export { session, output, markdown } => {
+            let v = link.get("session.export", json!({"session": session})).await?;
+            let t = if markdown { transcript(&v) } else { serde_json::to_string_pretty(&v)? };
+            match output {
+                Some(f) => {
+                    healix_core::paths::write_private(&f, t.as_bytes()).with_context(|| f.display().to_string())?;
+                    out.done(&json!({"path": f}), &format!("written to {}", f.display()));
+                }
+                None => (out.write)(&t),
+            }
+        }
+        SessionCmd::History { session, limit } => {
+            let v = link.get("session.history", json!({"session": session, "limit": limit})).await?;
+            out.put(&v, |v| transcript(&json!({"messages": v.as_array().into_iter().flatten().map(|m| m["message"].clone()).collect::<Vec<_>>()})));
+        }
+        SessionCmd::Delete { session, yes } => {
+            let v = link.get("session.get", json!({"session": session})).await?;
+            let q = format!(
+                "Delete session {} ({}) and its conversation? Files in {} stay.",
+                view::cell(&v["name"]),
+                view::cell(&v["id"]),
+                view::cell(&v["workspace"])
+            );
+            if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
+                bail!(Exit(exit::USAGE, "not deleted; confirm, or use --yes".into()));
+            }
+            let v = link.act("session.delete", json!({"session": v["id"], "confirm": v["id"]})).await?;
+            out.done(&v, "deleted");
+        }
+    }
+    Ok(0)
+}
+
+pub fn transcript(v: &Value) -> String {
+    let mut s = String::new();
+    for m in v["messages"].as_array().into_iter().flatten() {
+        let m = if m["body"].is_object() {
+            &m["body"]
+        } else if m["message"].is_object() {
+            &m["message"]
+        } else {
+            m
+        };
+        let role = m["role"].as_str().unwrap_or("");
+        let text = view::clean(m["content"].as_str().or(m["text"].as_str()).unwrap_or(""));
+        if role == "tool" {
+            s.push_str(&format!(
+                "### tool result\n\n```\n{}\n```\n\n",
+                healix_core::text::truncate_middle(&text, 2000).0
+            ));
+            continue;
+        }
+        if !text.is_empty() {
+            s.push_str(&format!("## {role}\n\n{text}\n\n"));
+        }
+        for c in m["tool_calls"].as_array().into_iter().flatten() {
+            s.push_str(&format!(
+                "### tool {}\n\n```json\n{}\n```\n\n",
+                view::cell(&c["name"]),
+                view::clean(&serde_json::to_string_pretty(&c["arguments"]).unwrap_or_default())
+            ));
+        }
+    }
+    s.trim_end().into()
+}
+
+async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
+    match cmd {
+        TaskCmd::List(_) => {}
+        TaskCmd::Submit { session, prompt, opts } => {
+            let p = json!({"session": session, "prompt": prompt.join(" "), "background": true});
+            let v = link.act("task.submit", merge(p, task_params(&opts))).await?;
+            out.put(&v, |v| {
+                format!(
+                    "task {} {} in session {}",
+                    view::short(&v["id"]),
+                    view::cell(&v["state"]),
+                    view::cell(&v["session_name"])
+                )
+            });
+        }
+        TaskCmd::Show { id } => {
+            let v = link.get("task.get", json!({"id": id})).await?;
+            out.put(&v, view::task);
+        }
+        TaskCmd::Logs { id, follow: f, since } => {
+            let v = link.get("task.logs", json!({"id": id, "since": since})).await?;
+            let mut p = Printer::default();
+            for e in v["events"].as_array().into_iter().flatten() {
+                if out.json {
+                    (out.write)(&e.to_string());
+                } else if let Some(t) = p.event(&serde_json::from_value(e.clone())?) {
+                    (out.write)(&t);
+                }
+            }
+            let done = !v["task"]["finished_at"].is_null();
+            if f && !done {
+                let id = v["task"]["id"].as_str().unwrap_or("").to_string();
+                let filter = Filter { task: id.clone(), exclude: vec!["message.delta".into()], ..Default::default() };
+                return follow(link, filter, v["seq"].as_i64().unwrap_or(0), out, Some(&id)).await;
+            }
+        }
+        TaskCmd::Pause { id } => {
+            let v = link.act("task.pause", json!({"id": id})).await?;
+            out.done(&v, "pausing after the current step");
+        }
+        TaskCmd::Resume { id } => {
+            let v = link.act("task.resume", json!({"id": id})).await?;
+            out.done(&v, "resumed");
+        }
+        TaskCmd::Cancel { id } => {
+            let v = link.act("task.cancel", json!({"id": id})).await?;
+            out.done(&v, "cancelling");
+        }
+        TaskCmd::Retry { id } => {
+            let v = link.act("task.retry", json!({"id": id})).await?;
+            out.put(&v, |v| format!("submitted again as {}", view::short(&v["id"])));
+        }
+        TaskCmd::Wait { id, timeout } => {
+            let v = wait_task(link, &id, timeout).await?;
+            out.put(&v, |v| {
+                let r = view::clean(v["result"].as_str().unwrap_or(""));
+                if r.is_empty() {
+                    format!("{} {}", view::cell(&v["state"]), view::clean(v["error"].as_str().unwrap_or("")))
+                } else {
+                    r
+                }
+            });
+            return Ok(task_exit(&v));
+        }
+        TaskCmd::Priority { id, priority } => {
+            let v = link.act("task.priority", json!({"id": id, "priority": priority})).await?;
+            out.done(&v, "changed");
+        }
+    }
+    Ok(0)
+}
+
+async fn report(link: &Arc<Link>, r: Report, out: &Out<'_>) -> Result<i32> {
+    if r.kind == "list" {
+        let v = link.get("report.list", json!({})).await?;
+        out.put(&v, |v| {
+            view::list(
+                v,
+                &[
+                    ("id", "ID"),
+                    ("kind", "KIND"),
+                    ("period_start", "FROM"),
+                    ("period_end", "TO"),
+                    ("created_at", "CREATED"),
+                    ("path", "FILE"),
+                ],
+            )
+        });
+        return Ok(0);
+    }
+    let format = if out.json { "json" } else { &r.format };
+    let v = if r.kind == "show" {
+        link.get("report.get", json!({"id": r.id, "format": format, "language": r.language})).await?
+    } else {
+        let p = obj(&[
+            ("kind", json!(r.kind)),
+            ("incident", json!(r.id)),
+            ("from", json!(r.from)),
+            ("to", json!(r.to)),
+            ("format", json!(format)),
+            ("language", json!(r.language)),
+        ]);
+        link.act("report.generate", p).await?
+    };
+    let text = match &v["content"] {
+        Value::String(s) => s.clone(),
+        v => serde_json::to_string_pretty(v)?,
+    };
+    match r.output {
+        Some(f) => {
+            std::fs::write(&f, text).with_context(|| f.display().to_string())?;
+            out.done(&json!({"path": f, "id": v["id"]}), &format!("written to {}", f.display()));
+        }
+        None => (out.write)(&view::clean(&text)),
+    }
+    Ok(0)
+}
