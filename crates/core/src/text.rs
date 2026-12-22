@@ -62,6 +62,11 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
     i.min(s.len())
 }
 
+/// Encoding with this label, e.g. `euc-kr`.
+pub fn encoding(label: &str) -> Option<&'static Encoding> {
+    Encoding::for_label(label.as_bytes())
+}
+
 /// Decode subprocess bytes. `label` is `auto` or an encoding label such as
 /// `euc-kr`; `fallback` is the OS code page encoding used by `auto` when the
 /// bytes are neither UTF-8 nor UTF-16.

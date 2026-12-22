@@ -16,14 +16,19 @@ use std::sync::Arc;
 
 /// HTTP client used across the application, with a single TLS backend.
 pub fn http_client() -> reqwest::ClientBuilder {
+    ensure_tls();
+    reqwest::Client::builder()
+        .user_agent(concat!("healix/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+}
+
+/// Choose the TLS backend for everything that uses rustls.
+pub fn ensure_tls() {
     // Fails only if a provider is already installed, which is what we want.
     // Deprecated upstream in favour of aws-lc-rs, which needs a C toolchain,
     // CMake and NASM on Windows. See docs/adr/0004-tls-backend.md.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .user_agent(concat!("healix/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(15))
 }
 
 /// Create the adapter for one configured provider.

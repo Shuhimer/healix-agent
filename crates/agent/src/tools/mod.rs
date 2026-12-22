@@ -4,6 +4,9 @@ mod exec;
 mod files;
 mod net;
 
+pub use exec::{assess_exec, assess_shell};
+pub use net::checked_client;
+
 use crate::tool::Registry;
 
 pub fn register(r: &Registry) {

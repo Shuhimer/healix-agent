@@ -999,7 +999,7 @@ pub struct ScheduleSpecArgs {
     /// Prompt for the agent
     #[arg(long, group = "what")]
     pub prompt: Option<String>,
-    /// Session that receives the prompt; a new one per run otherwise
+    /// Session that receives the prompt; otherwise the schedule has its own
     #[arg(long, requires = "prompt")]
     pub session: Option<String>,
     /// daily, weekly, monthly, resources, activity or improvement

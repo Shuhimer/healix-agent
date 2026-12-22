@@ -1,0 +1,255 @@
+//! Messages to people. Stored first, then delivered with retries.
+use crate::{Ops, text};
+use anyhow::{Context, Result, bail};
+use healix_core::config::{ChannelConfig, ChannelKind, parse_severity};
+use healix_core::redact::redact;
+use healix_core::secret::resolve;
+use healix_core::{Lang, brand, fmt_time, new_id, now, text as tx};
+use healix_platform::ExecSpec;
+use healix_storage::rusqlite::params;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Default)]
+pub struct Message {
+    pub severity: &'static str,
+    /// Key of the text and its values, translated for each channel.
+    pub title: (&'static str, Vec<(&'static str, String)>),
+    pub body: String,
+    pub incident: Option<String>,
+    /// The same key is sent once within the configured time.
+    pub dedup: String,
+    /// Only these channels; empty means by severity.
+    pub channels: Vec<String>,
+}
+
+impl Ops {
+    fn lang(&self, c: &ChannelConfig) -> Lang {
+        c.language.as_deref().and_then(Lang::parse).unwrap_or_else(|| self.rt.config.language.notification())
+    }
+
+    /// Store a message for every channel it concerns. Failing to do so must
+    /// not stop what caused it.
+    pub fn notify(&self, m: Message) {
+        if let Err(e) = self.enqueue(&m) {
+            tracing::error!("notification {:?}: {e:#}", m.title.0);
+        }
+    }
+
+    fn enqueue(&self, m: &Message) -> Result<()> {
+        let c = &self.rt.config.notifications;
+        let args: Vec<(&str, &str)> = m.title.1.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let level = parse_severity(m.severity).unwrap_or(4);
+        let body = redact(&tx::strip_ansi(&m.body));
+        let l = self.rt.config.language.notification();
+        // Connected clients are told in any case.
+        self.emit(
+            "notification.sent",
+            json!({"severity": m.severity, "title": redact(&l.tf(m.title.0, &args)), "incident_id": m.incident}),
+        );
+        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(c.dedup_secs as i64));
+        for (name, ch) in &c.channels {
+            let wanted = if m.channels.is_empty() {
+                level <= parse_severity(&ch.min_severity).unwrap_or(4)
+            } else {
+                m.channels.contains(name)
+            };
+            if !ch.enabled || !wanted {
+                continue;
+            }
+            if !m.dedup.is_empty()
+                && self.rt.db.count(
+                    "SELECT count(*) FROM notifications WHERE channel=?1 AND dedup_key=?2 AND created_at>?3",
+                    params![name, m.dedup, since],
+                )? > 0
+            {
+                continue;
+            }
+            self.rt.db.exec(
+                "INSERT INTO notifications(id,channel,severity,title,body,dedup_key,incident_id,next_attempt,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                params![new_id("ntf"), name, m.severity, redact(&self.lang(ch).tf(m.title.0, &args)), body, m.dedup, m.incident, now()],
+            )?;
+        }
+        self.outbox.notify_one();
+        Ok(())
+    }
+
+    pub(crate) async fn notification_engine(self: Arc<Self>) -> Result<()> {
+        loop {
+            let due = self.rt.db.rows(
+                "SELECT * FROM notifications WHERE status='pending' AND next_attempt<=?1 ORDER BY severity, created_at LIMIT 20",
+                [now()],
+            )?;
+            // One slow channel must not hold up the others.
+            futures::future::join_all(due.iter().map(|n| self.deliver(n))).await;
+            if due.is_empty() {
+                tokio::select! {
+                    _ = self.stop.cancelled() => return Ok(()),
+                    _ = self.outbox.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn deliver(&self, n: &Value) {
+        let (id, channel) = (text(n, "id"), text(n, "channel"));
+        let tries = n["attempts"].as_u64().unwrap_or(0) + 1;
+        let r = match self.rt.config.notifications.channels.get(channel) {
+            Some(c) => match tokio::time::timeout(Duration::from_secs(30), self.send(c, n)).await {
+                Ok(r) => r,
+                Err(_) => Err(anyhow::anyhow!("no answer within 30s")),
+            },
+            None => Err(anyhow::anyhow!("the channel is no longer configured")),
+        };
+        let r = match r {
+            Ok(()) => self.rt.db.exec(
+                "UPDATE notifications SET status='delivered', attempts=?2, delivered_at=?3, last_error=NULL WHERE id=?1",
+                params![id, tries as i64, now()],
+            ),
+            Err(e) => {
+                let max = u64::from(self.rt.config.notifications.max_retries);
+                let status = if tries > max { "failed" } else { "pending" };
+                let wait = 5i64.saturating_mul(1 << tries.min(8)).min(900);
+                let next = fmt_time(chrono::Utc::now() + chrono::Duration::seconds(wait));
+                tracing::warn!(channel, tries, "notification not delivered: {e:#}");
+                self.rt.db.exec(
+                    "UPDATE notifications SET status=?2, attempts=?3, next_attempt=?4, last_error=?5 WHERE id=?1",
+                    params![id, status, tries as i64, next, redact(&format!("{e:#}"))],
+                )
+            }
+        };
+        if let Err(e) = r {
+            tracing::error!("{e:#}");
+        }
+    }
+
+    pub async fn test_channel(&self, name: &str) -> Result<Value> {
+        let c =
+            self.rt.config.notifications.channels.get(name).with_context(|| format!("there is no channel {name:?}"))?;
+        let l = self.lang(c);
+        let n = json!({"id": new_id("ntf"), "severity": "P4", "title": l.t("notify.test"), "body": l.t("notify.test_body"), "created_at": now()});
+        tokio::time::timeout(Duration::from_secs(30), self.send(c, &n)).await.context("no answer within 30s")??;
+        Ok(json!({"channel": name, "delivered": true}))
+    }
+
+    async fn send(&self, c: &ChannelConfig, n: &Value) -> Result<()> {
+        let host = &self.rt.host.hostname;
+        let (title, body) = (text(n, "title"), text(n, "body"));
+        let head = format!("[{host}] {title}");
+        let plain = if body.is_empty() { head.clone() } else { format!("{head}\n{body}") };
+        match &c.kind {
+            ChannelKind::Console => {
+                tracing::info!(target: "notification", severity = text(n, "severity"), "{}", plain.replace('\n', " | "));
+                Ok(())
+            }
+            ChannelKind::Desktop => desktop(&head, body).await,
+            ChannelKind::Webhook { url, headers } => {
+                let mut h = vec![];
+                for (k, v) in headers {
+                    h.push((k.clone(), resolve(v)?));
+                }
+                let v = json!({"id": n["id"], "source": brand::BIN_NAME, "host": host, "severity": n["severity"], "title": title, "body": body,
+                    "incident_id": n["incident_id"], "created_at": n["created_at"]});
+                post(&resolve(url)?, &h, &v).await.map(|_| ())
+            }
+            ChannelKind::Slack { url } => {
+                post(&resolve(url)?, &[], &json!({"text": tx::truncate_middle(&plain, 35_000).0})).await.map(|_| ())
+            }
+            ChannelKind::Teams { url } => {
+                let card = json!({"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.4", "body": [
+                        {"type": "TextBlock", "text": head, "weight": "Bolder", "wrap": true},
+                        {"type": "TextBlock", "text": tx::truncate_middle(body, 15_000).0, "wrap": true}]}}]});
+                post(&resolve(url)?, &[], &card).await.map(|_| ())
+            }
+            ChannelKind::Telegram { token, chat_id, api_base } => {
+                let base = api_base.as_deref().unwrap_or("https://api.telegram.org").trim_end_matches('/');
+                let short: String = plain.chars().take(4000).collect();
+                let v = post(
+                    &format!("{base}/bot{}/sendMessage", resolve(token)?),
+                    &[],
+                    &json!({"chat_id": chat_id, "text": short}),
+                )
+                .await?;
+                if v["ok"] == false {
+                    bail!("Telegram: {}", text(&v, "description"));
+                }
+                Ok(())
+            }
+            ChannelKind::Email { host: server, port, from, to, username, password, security } => {
+                use lettre::message::header::ContentType;
+                use lettre::transport::smtp::authentication::Credentials;
+                use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+                healix_providers::ensure_tls();
+                let mut m =
+                    lettre::Message::builder().from(from.parse()?).subject(&head).header(ContentType::TEXT_PLAIN);
+                for t in to {
+                    m = m.to(t.parse()?);
+                }
+                let m = m.body(if body.is_empty() { title.to_string() } else { body.to_string() })?;
+                type Smtp = AsyncSmtpTransport<Tokio1Executor>;
+                let mut b = match security.as_deref() {
+                    Some("tls") => Smtp::relay(server)?,
+                    Some("none") => Smtp::builder_dangerous(server),
+                    _ => Smtp::starttls_relay(server)?,
+                };
+                if let Some(p) = port {
+                    b = b.port(*p);
+                }
+                if let (Some(u), Some(p)) = (username, password) {
+                    b = b.credentials(Credentials::new(u.clone(), resolve(p)?));
+                }
+                b.timeout(Some(Duration::from_secs(20))).build().send(m).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// URLs of chat services contain their credentials, so errors never show them.
+async fn post(url: &str, headers: &[(String, String)], v: &Value) -> Result<Value> {
+    let mut r = healix_providers::http_client().build()?.post(url).json(v).timeout(Duration::from_secs(20));
+    for (k, v) in headers {
+        r = r.header(k, v);
+    }
+    let r = r.send().await.map_err(|e| anyhow::Error::from(e.without_url()))?;
+    let s = r.status();
+    let body = r.text().await.unwrap_or_default();
+    if !s.is_success() {
+        bail!("HTTP {s}: {}", tx::fit(&body, 200));
+    }
+    Ok(serde_json::from_str(&body).unwrap_or_default())
+}
+
+async fn desktop(title: &str, body: &str) -> Result<()> {
+    let body: String = body.chars().take(400).collect();
+    let mut spec = if cfg!(windows) {
+        // Values travel in the environment, never as script text.
+        let script = "$ErrorActionPreference='Stop';\
+            [void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];\
+            $x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);\
+            $t=$x.GetElementsByTagName('text');[void]$t.Item(0).AppendChild($x.CreateTextNode($env:HX_TITLE));[void]$t.Item(1).AppendChild($x.CreateTextNode($env:HX_BODY));\
+            $id='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';\
+            [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))";
+        ExecSpec::new("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+    } else if cfg!(target_os = "macos") {
+        ExecSpec::new(
+            "osascript",
+            ["-e", "display notification (system attribute \"HX_BODY\") with title (system attribute \"HX_TITLE\")"],
+        )
+    } else {
+        ExecSpec::new("notify-send", ["--", title, &body])
+    };
+    spec.env = vec![("HX_TITLE".into(), title.into()), ("HX_BODY".into(), body)];
+    spec.timeout = Duration::from_secs(15);
+    let o = spec.run(&Default::default()).await?;
+    if !o.success() {
+        bail!("{}: {}", o.status_line(), tx::fit(o.stderr.trim(), 200));
+    }
+    Ok(())
+}

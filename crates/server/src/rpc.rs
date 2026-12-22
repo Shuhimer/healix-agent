@@ -102,6 +102,7 @@ fn access(method: &str) -> Option<Access> {
         | "monitor.remove"
         | "monitor.run"
         | "schedule.create"
+        | "schedule.update"
         | "schedule.remove"
         | "schedule.enable"
         | "schedule.disable"
@@ -320,14 +321,14 @@ impl Server {
         let gate = lock(&self.inflight).entry(id.into()).or_default().clone();
         let r = {
             let _one = gate.lock().await;
-            let known = self.rt.db.row("SELECT method, response r FROM client_requests WHERE request_id=?1", [id])?;
+            let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
             match known {
                 Some(k) if k["method"] != method => {
                     Err(RpcError::new(code::INVALID, "request_id was used for something else"))
                 }
-                Some(k) => match serde_json::from_value::<RpcError>(k["r"]["error"].clone()) {
+                Some(k) => match serde_json::from_value::<RpcError>(k["response"]["error"].clone()) {
                     Ok(e) => Err(e),
-                    Err(_) => Ok(k["r"]["result"].clone()),
+                    Err(_) => Ok(k["response"]["result"].clone()),
                 },
                 None => {
                     let r = self.call(conn, method, p).await.map_err(RpcError::from);

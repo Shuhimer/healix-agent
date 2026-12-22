@@ -1,0 +1,875 @@
+//! Persistent monitors: when to look, and what a result means.
+use crate::check::{Check, Outcome, websocket};
+use crate::{Ops, Prompt, incident, lock, notify, text};
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
+use healix_platform::ExecSpec;
+use healix_storage::rusqlite::params;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Lines waiting to be judged; more are counted and dropped.
+const QUEUE: usize = 1000;
+const MAX_LINE: usize = 4096;
+/// Different events one monitor may raise per minute before they are summed up.
+const MAX_PER_MINUTE: usize = 20;
+/// Failures of the check itself before somebody is told.
+const BROKEN_LIMIT: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnEvent {
+    Record,
+    #[default]
+    Notify,
+    Incident,
+    /// Open an incident and let the agent look into it.
+    Investigate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub check: Check,
+    #[serde(default)]
+    pub interval_secs: u64,
+    #[serde(default = "n30")]
+    pub timeout_secs: u64,
+    /// Regular expression of lines that count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<String>,
+    /// Failures in a row before it counts as a problem.
+    #[serde(default = "n2")]
+    pub failures: u32,
+    #[serde(default = "p2")]
+    pub severity: String,
+    /// Time during which the same event is only counted.
+    #[serde(default = "n300")]
+    pub cooldown_secs: u64,
+    #[serde(default)]
+    pub on_event: OnEvent,
+    /// Remediation action to run when a problem begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediate: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+    /// Monitors run until removed unless this is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
+}
+fn n2() -> u32 {
+    2
+}
+fn n30() -> u64 {
+    30
+}
+fn n300() -> u64 {
+    300
+}
+fn p2() -> String {
+    "P2".into()
+}
+
+impl Spec {
+    pub fn parse(v: &Value) -> Result<Self> {
+        let mut s: Self = serde_json::from_value(v.clone()).context("monitor definition")?;
+        if s.name.trim().is_empty() || s.name.len() > 100 || s.name.chars().any(char::is_control) {
+            bail!("the monitor needs a short name");
+        }
+        s.check.validate()?;
+        if s.interval_secs == 0 {
+            s.interval_secs = s.check.default_interval();
+        }
+        s.timeout_secs = s.timeout_secs.clamp(1, 3600);
+        s.failures = s.failures.max(1);
+        if healix_core::config::parse_severity(&s.severity).is_none() {
+            bail!("severity must be P0 to P4");
+        }
+        for f in [&s.filter, &s.exclude].into_iter().flatten() {
+            Regex::new(f).with_context(|| format!("invalid regular expression {f:?}"))?;
+        }
+        if s.expires_at.as_ref().is_some_and(|t| parse_time(t).is_none()) {
+            bail!("expires_at must be a time such as 2030-01-31T09:00:00+09:00");
+        }
+        Ok(s)
+    }
+    /// The agent may not send stored secrets to an address of its choice.
+    fn no_secrets(&self) -> Result<()> {
+        if self.restricted() && matches!(&self.check, Check::Http { headers, .. } if !headers.is_empty()) {
+            bail!("only an operator can create a monitor with HTTP headers");
+        }
+        Ok(())
+    }
+    fn restricted(&self) -> bool {
+        self.created_by.starts_with("agent:")
+    }
+}
+
+pub struct Worker {
+    revision: i64,
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+/// Which lines count.
+pub struct Lines {
+    filter: Option<Regex>,
+    exclude: Option<Regex>,
+}
+impl Lines {
+    pub fn new(s: &Spec) -> Result<Self> {
+        let re = |o: &Option<String>| o.as_ref().map(|f| Regex::new(f)).transpose();
+        Ok(Self { filter: re(&s.filter)?, exclude: re(&s.exclude)? })
+    }
+    pub fn takes(&self, l: &str) -> bool {
+        !l.trim().is_empty()
+            && self.filter.as_ref().is_none_or(|f| f.is_match(l))
+            && !self.exclude.as_ref().is_some_and(|f| f.is_match(l))
+    }
+}
+
+/// The same for events that differ only in numbers, times and identifiers.
+pub fn fingerprint(monitor: &str, message: &str) -> String {
+    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f-]{27}\b|\b0x[0-9a-f]+\b|\b[0-9a-f]{12,}\b|\d+").expect("static pattern")
+    });
+    let m = VARIABLE.replace_all(message.trim(), "#");
+    healix_core::sha256_hex(format!("{monitor}\0{m}"))[..16].to_string()
+}
+
+/// Running state of one worker.
+struct Watch {
+    id: String,
+    spec: Spec,
+    lines: Lines,
+    state: Value,
+    /// Times of recent distinct events.
+    recent: VecDeque<Instant>,
+    suppressed: u64,
+}
+
+impl Ops {
+    fn spec_of(row: &Value) -> Result<Spec> {
+        Ok(serde_json::from_value(row["spec"].clone())?)
+    }
+
+    fn summary(&self, row: &Value) -> Value {
+        let state = row["state"].clone();
+        let enabled = row["enabled"] == 1;
+        let spec = match Self::spec_of(row) {
+            Ok(s) => s,
+            Err(e) => {
+                return json!({"id": row["id"], "name": row["name"], "enabled": enabled, "health": "error", "last_error": e.to_string(), "state": state});
+            }
+        };
+        let mut brief = state.clone();
+        for k in ["files", "log", "output"] {
+            brief.as_object_mut().map(|o| o.remove(k));
+        }
+        json!({
+            "id": row["id"], "name": row["name"], "enabled": enabled, "type": spec.check.kind(), "target": tx::fit(&spec.check.target(), 200),
+            "description": spec.description, "health": health(&spec, enabled, &state), "interval_secs": spec.interval_secs, "severity": spec.severity,
+            "service": spec.service, "on_event": spec.on_event, "remediate": spec.remediate, "cooldown_secs": spec.cooldown_secs,
+            "last_run_at": state["last_check_at"], "last_event_at": state["last_event_at"], "last_error": state["last_error"],
+            "summary": state["message"], "restarts": state["restarts"], "failures": state["failing"], "runs": state["runs"],
+            "expires_at": spec.expires_at, "owner_session": spec.owner_session, "state": brief,
+        })
+    }
+
+    pub fn monitors(&self) -> Result<Vec<Value>> {
+        Ok(self.rt.db.rows("SELECT * FROM monitors ORDER BY name", [])?.iter().map(|r| self.summary(r)).collect())
+    }
+    pub fn monitor(&self, key: &str) -> Result<Value> {
+        let row = self.find("monitors", key)?;
+        let mut v = self.summary(&row);
+        v["spec"] = row["spec"].clone();
+        v["created_at"] = row["created_at"].clone();
+        let state = row["state"].clone();
+        v["output"] = state["output"].clone();
+        Ok(v)
+    }
+    pub fn monitor_events(&self, key: &str, limit: usize) -> Result<Vec<Value>> {
+        // Events outlive their monitor.
+        let name = self.find("monitors", key).map_or(key.to_string(), |r| text(&r, "name").into());
+        self.rt.db.rows(
+            "SELECT id,kind,severity,message,count,handled,created_at,updated_at FROM events WHERE monitor=?1 ORDER BY created_at DESC LIMIT ?2",
+            params![name, limit as i64],
+        )
+    }
+
+    pub fn create_monitor(&self, spec: &Value, by: &str, session: Option<&str>) -> Result<Value> {
+        let mut s = Spec::parse(spec)?;
+        s.created_by = by.into();
+        s.owner_session = session.map(String::from);
+        s.no_secrets()?;
+        self.known_action(s.remediate.as_deref())?;
+        let n = self.rt.db.count("SELECT count(*) FROM monitors", [])?;
+        if n >= self.rt.config.limits.max_monitors as i64 {
+            bail!("there are already {n} monitors; the limit is limits.max_monitors");
+        }
+        if self.rt.db.count("SELECT count(*) FROM monitors WHERE name=?1", [&s.name])? > 0 {
+            bail!("there is already a monitor named {:?}", s.name);
+        }
+        let id = new_id("mon");
+        self.rt.db.exec(
+            "INSERT INTO monitors(id,name,spec,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+            params![id, s.name, serde_json::to_string(&s)?, now()],
+        )?;
+        self.monitor_changed(&id, "monitor.created", by, "monitor.create")
+    }
+
+    pub fn update_monitor(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
+        let row = self.find("monitors", key)?;
+        let old = Self::spec_of(&row)?;
+        let mut v = serde_json::to_value(&old)?;
+        for (k, x) in spec.as_object().context("spec")? {
+            if x.is_null() {
+                v.as_object_mut().map(|o| o.remove(k));
+            } else {
+                v[k.as_str()] = x.clone();
+            }
+        }
+        let mut s = Spec::parse(&v)?;
+        // An edit by the agent also puts the monitor under the agent's rules.
+        s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
+        s.owner_session = old.owner_session;
+        s.no_secrets()?;
+        self.known_action(s.remediate.as_deref())?;
+        self.rt.db.exec(
+            "UPDATE monitors SET name=?2, spec=?3, revision=revision+1, updated_at=?4 WHERE id=?1",
+            params![text(&row, "id"), s.name, serde_json::to_string(&s)?, now()],
+        )?;
+        self.monitor_changed(text(&row, "id"), "monitor.updated", by, "monitor.update")
+    }
+
+    pub fn enable_monitor(&self, key: &str, on: bool, by: &str) -> Result<Value> {
+        let row = self.find("monitors", key)?;
+        let id = text(&row, "id");
+        self.rt.db.exec(
+            "UPDATE monitors SET enabled=?2, revision=revision+1, updated_at=?3,
+             state=CASE WHEN ?2 THEN json_remove(state,'$.disabled_because','$.runs','$.firing','$.failing') ELSE state END WHERE id=?1",
+            params![id, on, now()],
+        )?;
+        self.monitor_changed(id, "monitor.updated", by, if on { "monitor.enable" } else { "monitor.disable" })
+    }
+
+    pub fn remove_monitor(&self, key: &str, by: &str) -> Result<Value> {
+        let row = self.find("monitors", key)?;
+        self.rt.db.exec("DELETE FROM monitors WHERE id=?1", [text(&row, "id")])?;
+        self.rt.db.audit(by, "monitor.remove", text(&row, "name"), &Value::Null)?;
+        self.changed.notify_one();
+        let v = json!({"id": row["id"], "name": row["name"]});
+        self.emit("monitor.removed", v.clone());
+        Ok(v)
+    }
+
+    fn monitor_changed(&self, id: &str, event: &str, by: &str, action: &str) -> Result<Value> {
+        let v = self.monitor(id)?;
+        self.rt.db.audit(by, action, text(&v, "name"), &v["spec"])?;
+        self.changed.notify_one();
+        self.emit(event, self.summary(&self.find("monitors", id)?));
+        Ok(v)
+    }
+
+    /// Look once, outside the schedule. Changes nothing.
+    pub async fn check_now(&self, key: &str) -> Result<Value> {
+        let row = self.find("monitors", key)?;
+        let spec = Self::spec_of(&row)?;
+        if spec.check.continuous() || matches!(spec.check, Check::Agent { .. }) {
+            bail!("a {} monitor cannot be checked on demand", spec.check.kind());
+        }
+        let _slot = self.checks.acquire().await?;
+        let mut state = row["state"].clone();
+        let start = Instant::now();
+        let o = spec
+            .check
+            .look(&self.rt, &mut state, Duration::from_secs(spec.timeout_secs), spec.restricted(), &self.stop)
+            .await;
+        let (ok, m) = match judge(&Lines::new(&spec)?, &spec, o, &state) {
+            Outcome::Healthy(m) => (json!(true), m),
+            Outcome::Problem(m) => (json!(false), m),
+            Outcome::Broken(m) => (Value::Null, m),
+            Outcome::Lines(l) => (json!(true), format!("{} new events", l.len())),
+        };
+        Ok(
+            json!({"name": spec.name, "ok": ok, "message": redact(&m), "duration_ms": start.elapsed().as_millis() as u64}),
+        )
+    }
+
+    // ---- engine ----
+
+    /// Keep exactly the enabled monitors running.
+    pub(crate) async fn monitor_engine(self: Arc<Self>) -> Result<()> {
+        self.pending_events().await?;
+        let mut crashes: HashMap<String, (u32, Instant)> = HashMap::new();
+        loop {
+            let rows = self.rt.db.rows("SELECT * FROM monitors WHERE enabled=1", [])?;
+            let wanted: HashSet<&str> = rows.iter().map(|r| text(r, "id")).collect();
+            let mut gone = vec![];
+            {
+                let mut w = lock(&self.workers);
+                let ids: Vec<String> = w.keys().filter(|id| !wanted.contains(id.as_str())).cloned().collect();
+                gone.extend(ids.iter().filter_map(|id| w.remove(id)));
+            }
+            for r in &rows {
+                let (id, revision) = (text(r, "id"), r["revision"].as_i64().unwrap_or(0));
+                let old = {
+                    let mut w = lock(&self.workers);
+                    match w.get(id) {
+                        Some(x) if x.revision == revision && !x.task.is_finished() => continue,
+                        Some(x) if x.revision == revision => {
+                            // Ended by itself, which only a defect does.
+                            let c = crashes.entry(id.into()).or_insert((0, Instant::now()));
+                            let wait = Duration::from_secs(1 << c.0.min(9));
+                            if c.1.elapsed() < wait {
+                                continue;
+                            }
+                            *c = (c.0 + 1, Instant::now());
+                            tracing::error!(monitor = text(r, "name"), "worker ended; starting it again");
+                        }
+                        _ => {}
+                    }
+                    w.remove(id)
+                };
+                gone.extend(old);
+                let stop = self.stop.child_token();
+                let task = tokio::spawn(self.clone().watch(r.clone(), stop.clone()));
+                lock(&self.workers).insert(id.into(), Worker { revision, stop, task });
+            }
+            for w in gone {
+                w.stop.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(10), w.task).await;
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return Ok(()),
+                _ = self.changed.notified() => {}
+                // Changes by other processes and ended workers.
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+        }
+    }
+
+    async fn watch(self: Arc<Self>, row: Value, stop: CancellationToken) {
+        let spec = match Self::spec_of(&row) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(monitor = text(&row, "name"), "{e:#}");
+                stop.cancelled().await;
+                return;
+            }
+        };
+        let state = row["state"].clone();
+        let lines = match Lines::new(&spec) {
+            Ok(l) => l,
+            Err(e) => return tracing::error!(monitor = spec.name, "{e:#}"),
+        };
+        let mut w = Watch { id: text(&row, "id").into(), spec, lines, state, recent: VecDeque::new(), suppressed: 0 };
+        w.state["started_at"] = json!(now());
+        let r =
+            if w.spec.check.continuous() { self.follow(&mut w, &stop).await } else { self.poll(&mut w, &stop).await };
+        if let Err(e) = r {
+            tracing::error!(monitor = w.spec.name, "{e:#}");
+        }
+    }
+
+    /// Whether the monitor may go on, disabling it if its time is over.
+    fn may_run(&self, w: &Watch) -> Result<bool> {
+        let why = if w.spec.expires_at.as_deref().and_then(parse_time).is_some_and(|t| t <= chrono::Utc::now()) {
+            "expired"
+        } else if w.spec.max_runs.is_some_and(|m| w.state["runs"].as_u64().unwrap_or(0) >= m) {
+            "max_runs reached"
+        } else {
+            return Ok(true);
+        };
+        self.rt.db.exec(
+            "UPDATE monitors SET enabled=0, state=json_set(state,'$.disabled_because',?2), updated_at=?3 WHERE id=?1",
+            params![w.id, why, now()],
+        )?;
+        self.rt.db.audit("daemon", "monitor.disable", &w.spec.name, &json!({"reason": why}))?;
+        self.changed.notify_one();
+        self.emit("monitor.updated", self.summary(&self.find("monitors", &w.id)?));
+        Ok(false)
+    }
+
+    async fn poll(&self, w: &mut Watch, stop: &CancellationToken) -> Result<()> {
+        let every = Duration::from_secs(w.spec.interval_secs);
+        // Continue the rhythm from before a restart, and spread out new ones.
+        let last = w.state["last_check_at"].as_str().and_then(parse_time);
+        let spread =
+            Duration::from_millis(u64::from_str_radix(&healix_core::sha256_hex(&w.id)[..4], 16).unwrap_or(0) % 1000);
+        let since = last.and_then(|t| (chrono::Utc::now() - t).to_std().ok()).unwrap_or(every);
+        let mut next = tokio::time::Instant::now() + every.saturating_sub(since).min(every) + spread.min(every / 10);
+        loop {
+            tokio::select! { _ = stop.cancelled() => return Ok(()), _ = tokio::time::sleep_until(next) => {} }
+            if !self.may_run(w)? {
+                return Ok(());
+            }
+            let limit = Duration::from_secs(w.spec.timeout_secs);
+            let o = if let Check::Agent { prompt, cwd } = &w.spec.check {
+                let (p, c) = (prompt.clone(), cwd.clone());
+                tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
+            } else {
+                let _slot = tokio::select! { s = self.checks.acquire() => s?, _ = stop.cancelled() => return Ok(()) };
+                w.spec.check.look(&self.rt, &mut w.state, limit, w.spec.restricted(), stop).await
+            };
+            if stop.is_cancelled() {
+                return Ok(());
+            }
+            let o = judge(&w.lines, &w.spec, o, &w.state);
+            self.record(w, o).await?;
+            next += every;
+            // A slow check delays the next one instead of piling up.
+            next = next.max(tokio::time::Instant::now() + Duration::from_millis(100));
+        }
+    }
+
+    async fn ask_agent(&self, w: &Watch, prompt: &str, cwd: &str) -> Outcome {
+        let r = async {
+            let host = self.host()?;
+            if host.busy() {
+                bail!("the daemon is busy");
+            }
+            let t = host
+                .prompt(Prompt {
+                    key: format!("{}-{}", w.id, chrono::Utc::now().timestamp()),
+                    name: format!("monitor: {}", w.spec.name),
+                    cwd: Some(cwd.to_string()).filter(|c| !c.is_empty()),
+                    text: format!(
+                        "{prompt}\n\nOnly observe; change nothing. End your answer with one line: `HEALTHY` if everything is as it should be, \
+                         or `PROBLEM: <one sentence>` if not."
+                    ),
+                    origin: format!("monitor:{}", w.spec.name),
+                    timeout_secs: Some(w.spec.timeout_secs.max(300)),
+                    ..Default::default()
+                })
+                .await?;
+            let t = host.wait(text(&t, "id")).await?;
+            if t["state"] != "completed" {
+                bail!("the task {}: {}", text(&t, "state"), text(&t, "error"));
+            }
+            Ok(verdict(text(&t, "result")))
+        };
+        r.await.unwrap_or_else(|e| Outcome::Broken(format!("{e:#}")))
+    }
+
+    async fn follow(&self, w: &mut Watch, stop: &CancellationToken) -> Result<()> {
+        let mut wait = Duration::from_secs(1);
+        while self.may_run(w)? {
+            let started = Instant::now();
+            let why = tokio::select! {
+                r = self.stream(w) => match r { Ok(m) => m, Err(e) => format!("{e:#}") },
+                _ = stop.cancelled() => return Ok(()),
+            };
+            w.state["restarts"] = json!(w.state["restarts"].as_u64().unwrap_or(0) + 1);
+            if started.elapsed() > Duration::from_secs(300) {
+                wait = Duration::from_secs(1);
+                w.state["broken"] = json!(0);
+            }
+            self.record(w, Outcome::Broken(why)).await?;
+            tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = stop.cancelled() => return Ok(()) }
+            wait = (wait * 2).min(Duration::from_secs(300));
+        }
+        Ok(())
+    }
+
+    /// Feed lines until the source ends. Returns why it ended.
+    async fn stream(&self, w: &mut Watch) -> Result<String> {
+        let (tx, mut rx) = mpsc::channel::<String>(QUEUE);
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut silent = 0;
+        let source: std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> = match w.spec.check.clone() {
+            Check::Stream { command, silent_secs } => {
+                silent = silent_secs;
+                let spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
+                let mut p = spec.spawn()?;
+                let (out, err) = (p.child.stdout.take(), p.child.stderr.take());
+                for s in [out.map(|s| Box::new(s) as Reader), err.map(|s| Box::new(s) as Reader)].into_iter().flatten()
+                {
+                    tokio::spawn(read_lines(s, tx.clone(), dropped.clone()));
+                }
+                Box::pin(async move {
+                    let s = p.child.wait().await?;
+                    p.terminate().await;
+                    Ok(format!("the program ended ({s})"))
+                })
+            }
+            Check::Websocket { url, send, .. } => {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let mut ws = websocket(&url, send.as_deref()).await?;
+                    while let Some(m) = ws.next().await {
+                        let m = m?;
+                        if m.is_text() {
+                            let _ = tx.send(tx::fit(m.to_text()?, MAX_LINE)).await;
+                        }
+                    }
+                    Ok("the server closed the connection".into())
+                })
+            }
+            _ => bail!("not a stream"),
+        };
+        drop(tx);
+        let mut source = source;
+        let mut ended = None;
+        w.state["connected_at"] = json!(now());
+        w.state["last_check_at"] = json!(now());
+        w.state["message"] = json!("listening");
+        self.store(w, true)?;
+        let quiet = if silent > 0 { Duration::from_secs(silent) } else { Duration::from_secs(60) };
+        let mut buf = vec![];
+        loop {
+            tokio::select! {
+                n = rx.recv_many(&mut buf, 200) => {
+                    if n == 0 {
+                        // All output was read.
+                        return match ended { Some(e) => Ok(e), None => source.await };
+                    }
+                    let lost = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    if lost > 0 {
+                        tracing::warn!(monitor = w.spec.name, lost, "lines dropped");
+                        w.state["dropped"] = json!(w.state["dropped"].as_u64().unwrap_or(0) + lost);
+                    }
+                    let l = buf.drain(..).filter(|l| w.lines.takes(l)).collect();
+                    w.state["broken"] = json!(0);
+                    self.record(w, Outcome::Lines(l)).await?;
+                    // Gather what comes at the same time into one step.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                r = &mut source, if ended.is_none() => ended = Some(r?),
+                _ = tokio::time::sleep(quiet) => {
+                    if silent > 0 {
+                        bail!("no output for {silent}s");
+                    }
+                    // Alive without news.
+                    w.state["last_check_at"] = json!(now());
+                    self.store(w, false)?;
+                }
+            }
+        }
+    }
+
+    // ---- judgement ----
+
+    async fn record(&self, w: &mut Watch, o: Outcome) -> Result<()> {
+        let num = |s: &Value, k: &str| s[k].as_u64().unwrap_or(0);
+        let before = health(&w.spec, true, &w.state);
+        w.state["last_check_at"] = json!(now());
+        w.state["runs"] = json!(num(&w.state, "runs") + 1);
+        let firing = w.state["firing"] == true;
+        match o {
+            Outcome::Healthy(m) => {
+                w.state["broken"] = json!(0);
+                w.state["last_error"] = Value::Null;
+                w.state["message"] = json!(redact(&tx::fit(&m, 500)));
+                w.state["failing"] = json!(0);
+                if firing {
+                    // As sure of the recovery as of the failure.
+                    let n = num(&w.state, "passing") + 1;
+                    w.state["passing"] = json!(n);
+                    if n >= u64::from(w.spec.failures) {
+                        w.state["firing"] = json!(false);
+                        self.store(w, true)?;
+                        self.recovered(w, &m)?;
+                    }
+                }
+            }
+            Outcome::Problem(m) => {
+                let m = redact(&tx::fit(&m, 2000));
+                w.state["broken"] = json!(0);
+                w.state["passing"] = json!(0);
+                w.state["last_error"] = Value::Null;
+                w.state["message"] = json!(m);
+                let n = num(&w.state, "failing") + 1;
+                w.state["failing"] = json!(n);
+                if n == 1 {
+                    w.state["failing_since"] = json!(now());
+                }
+                if n >= u64::from(w.spec.failures) {
+                    w.state["firing"] = json!(true);
+                    // Repeated problems are counted; after the cooldown they are told again.
+                    self.raise(w, "problem", &m, Some(fingerprint(&w.spec.name, "problem"))).await?;
+                }
+            }
+            Outcome::Broken(m) => {
+                let m = redact(&tx::fit(&m, 2000));
+                let n = num(&w.state, "broken") + 1;
+                w.state["broken"] = json!(n);
+                w.state["last_error"] = json!(m);
+                if n == BROKEN_LIMIT {
+                    self.store(w, true)?;
+                    self.rt.db.exec(
+                        "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at)
+                         VALUES(?1,?2,?3,'error','P3',?4,?5,'notified',?6,?6)",
+                        params![new_id("evt"), w.id, w.spec.name, m, fingerprint(&w.spec.name, "error"), now()],
+                    )?;
+                    self.notify(notify::Message {
+                        severity: "P3",
+                        title: ("notify.monitor_broken", vec![("monitor", w.spec.name.clone())]),
+                        body: m,
+                        dedup: format!("broken:{}", w.id),
+                        ..Default::default()
+                    });
+                }
+            }
+            Outcome::Lines(l) => {
+                w.state["broken"] = json!(0);
+                w.state["last_error"] = Value::Null;
+                for l in l {
+                    let l = redact(&tx::fit(&tx::strip_ansi(&l), 2000));
+                    w.state["message"] = json!(l);
+                    self.raise(w, "line", &l, None).await?;
+                }
+                if w.suppressed > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                    let n = std::mem::take(&mut w.suppressed);
+                    w.recent.clear();
+                    self.raise(w, "summary", &format!("{n} further events were summed up"), None).await?;
+                }
+            }
+        }
+        let changed = before != health(&w.spec, true, &w.state);
+        self.store(w, changed)
+    }
+
+    fn store(&self, w: &Watch, announce: bool) -> Result<()> {
+        // Only the current revision owns the state.
+        self.rt.db.exec("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, w.state.to_string()])?;
+        if announce && let Ok(r) = self.find("monitors", &w.id) {
+            self.emit("monitor.updated", self.summary(&r));
+        }
+        Ok(())
+    }
+
+    /// Something happened. Known events within the cooldown are only counted.
+    async fn raise(&self, w: &mut Watch, kind: &str, message: &str, print: Option<String>) -> Result<()> {
+        let print = print.unwrap_or_else(|| fingerprint(&w.spec.name, message));
+        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(w.spec.cooldown_secs as i64));
+        let n = self.rt.db.exec(
+            "UPDATE events SET count=count+1, updated_at=?4, message=?5 WHERE id=(SELECT id FROM events WHERE monitor=?1 AND fingerprint=?2 AND created_at>?3 AND kind<>'recovery' ORDER BY created_at DESC LIMIT 1)",
+            params![w.spec.name, print, since, now(), message],
+        )?;
+        if n > 0 {
+            return Ok(());
+        }
+        // A flood of different events must not bury the first ones.
+        while w.recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            w.recent.pop_front();
+        }
+        if kind == "line" && w.recent.len() >= MAX_PER_MINUTE {
+            w.suppressed += 1;
+            return Ok(());
+        }
+        w.recent.push_back(Instant::now());
+        let id = new_id("evt");
+        w.state["last_event_at"] = json!(now());
+        self.rt.db.exec(
+            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![id, w.id, w.spec.name, kind, w.spec.severity, message, print, now()],
+        )?;
+        self.store(w, false)?;
+        self.emit("monitor.event", json!({"id": id, "monitor": w.spec.name, "monitor_id": w.id, "kind": kind, "severity": w.spec.severity, "message": message}));
+        let since = w.state["failing_since"].as_str().filter(|_| kind == "problem").map(String::from);
+        self.handle(&w.spec, &id, kind, message, &print, since).await
+    }
+
+    /// Act on a recorded event. Runs again after a crash, so every step must
+    /// tolerate a repetition.
+    async fn handle(
+        &self,
+        spec: &Spec,
+        event: &str,
+        kind: &str,
+        message: &str,
+        print: &str,
+        since: Option<String>,
+    ) -> Result<()> {
+        let done = |how: &str| {
+            self.rt.db.exec("UPDATE events SET handled=?2, updated_at=?3 WHERE id=?1", params![event, how, now()])
+        };
+        if spec.on_event == OnEvent::Record && spec.remediate.is_none() {
+            done("recorded")?;
+            return Ok(());
+        }
+        if matches!(spec.on_event, OnEvent::Notify | OnEvent::Record) && spec.remediate.is_none() {
+            self.notify(notify::Message {
+                severity: severity(&spec.severity),
+                title: ("notify.monitor", vec![("monitor", spec.name.clone())]),
+                body: message.into(),
+                dedup: event.into(),
+                ..Default::default()
+            });
+            done("notified")?;
+            return Ok(());
+        }
+        let title = if kind == "problem" { spec.name.clone() } else { tx::fit(message, 120) };
+        let i = self.open_incident(
+            incident::Open {
+                title,
+                severity: spec.severity.clone(),
+                service: if spec.service.is_empty() { spec.name.clone() } else { spec.service.clone() },
+                description: message.into(),
+                fingerprint: print.into(),
+                monitor: Some(spec.name.clone()),
+                started_at: since,
+            },
+            &format!("monitor:{}", spec.name),
+        )?;
+        done("incident")?;
+        let id = text(&i, "id").to_string();
+        // The rest takes long and must not hold up the monitor.
+        if let (Some(me), action, ask) =
+            (self.me.upgrade(), spec.remediate.clone(), spec.on_event == OnEvent::Investigate)
+        {
+            let who = format!("monitor:{}", spec.name);
+            tokio::spawn(async move {
+                let mut fixed = false;
+                if let Some(a) = action {
+                    match me.remediate(&a, Some(&id), &who).await {
+                        Ok(r) => fixed = r["state"] == "succeeded",
+                        Err(e) => {
+                            let _ = me.note(&id, "remediation", &who, &format!("not run: {e:#}"), Value::Null);
+                        }
+                    }
+                }
+                if ask
+                    && !fixed
+                    && let Err(e) = me.investigate(&id, &who, false).await
+                {
+                    let _ = me.note(&id, "investigation", &who, &format!("not started: {e:#}"), Value::Null);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn recovered(&self, w: &Watch, message: &str) -> Result<()> {
+        let id = new_id("evt");
+        let since = w.state["failing_since"].as_str().and_then(parse_time);
+        let secs = since.map(|t| (chrono::Utc::now() - t).num_seconds());
+        self.rt.db.exec(
+            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at)
+             VALUES(?1,?2,?3,'recovery','P4',?4,?5,'recorded',?6,?6)",
+            params![id, w.id, w.spec.name, message, fingerprint(&w.spec.name, "problem"), now()],
+        )?;
+        self.emit("monitor.event", json!({"id": id, "monitor": w.spec.name, "monitor_id": w.id, "kind": "recovery", "severity": "P4", "message": message, "after_secs": secs}));
+        if !self.monitor_recovered(&w.spec.name, message)? && w.spec.on_event != OnEvent::Record {
+            self.notify(notify::Message {
+                severity: severity(&w.spec.severity),
+                title: ("notify.monitor_recovered", vec![("monitor", w.spec.name.clone())]),
+                body: message.into(),
+                dedup: id,
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }
+
+    /// Events recorded just before a crash.
+    async fn pending_events(&self) -> Result<()> {
+        for e in self.rt.db.rows("SELECT * FROM events WHERE handled='pending' ORDER BY created_at LIMIT 1000", [])? {
+            match self.find("monitors", text(&e, "monitor")).and_then(|r| Self::spec_of(&r)) {
+                Ok(s) => {
+                    self.handle(
+                        &s,
+                        text(&e, "id"),
+                        text(&e, "kind"),
+                        text(&e, "message"),
+                        text(&e, "fingerprint"),
+                        None,
+                    )
+                    .await?
+                }
+                Err(_) => {
+                    self.rt.db.exec("UPDATE events SET handled='recorded' WHERE id=?1", [text(&e, "id")])?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Apply the line rules to the result of a program.
+fn judge(lines: &Lines, spec: &Spec, o: Outcome, state: &Value) -> Outcome {
+    match o {
+        Outcome::Lines(l) => Outcome::Lines(l.into_iter().filter(|l| lines.takes(l)).collect()),
+        Outcome::Healthy(m) if spec.filter.is_some() && matches!(spec.check, Check::Command { .. }) => {
+            let hit: Vec<&str> = text(state, "output").lines().filter(|l| lines.takes(l)).take(20).collect();
+            if hit.is_empty() { Outcome::Healthy(m) } else { Outcome::Problem(hit.join("\n")) }
+        }
+        o => o,
+    }
+}
+
+fn verdict(answer: &str) -> Outcome {
+    let last = answer.trim().lines().last().unwrap_or("").trim().trim_matches(['*', '`', '"']).trim();
+    if let Some((_, m)) = last.split_once("PROBLEM:") {
+        Outcome::Problem(m.trim().trim_matches(['*', '`']).into())
+    } else if last.contains("HEALTHY") && !last.contains("UNHEALTHY") {
+        Outcome::Healthy(tx::fit(answer.trim().lines().next().unwrap_or(""), 200))
+    } else {
+        Outcome::Broken(format!("the answer had no verdict: {}", tx::fit(last, 200)))
+    }
+}
+
+fn health(spec: &Spec, enabled: bool, state: &Value) -> &'static str {
+    if !enabled {
+        return "disabled";
+    }
+    let broken = state["broken"].as_u64().unwrap_or(0);
+    // Not looked at for a long time is not healthy.
+    let limit = (spec.interval_secs * 3 + spec.timeout_secs * 2).max(90) as i64;
+    let seen = state["last_check_at"].as_str().and_then(parse_time);
+    match seen {
+        _ if state["firing"] == true => "firing",
+        _ if broken > 0 => "error",
+        None => "no_data",
+        Some(t) if (chrono::Utc::now() - t).num_seconds() > limit => "no_data",
+        Some(_) => "ok",
+    }
+}
+
+pub(crate) fn severity(s: &str) -> &'static str {
+    ["P0", "P1", "P2", "P3"].into_iter().find(|p| s.eq_ignore_ascii_case(p)).unwrap_or("P4")
+}
+
+type Reader = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
+async fn read_lines(r: Reader, tx: mpsc::Sender<String>, dropped: Arc<std::sync::atomic::AtomicU64>) {
+    let mut r = BufReader::new(r);
+    let mut buf = vec![];
+    let enc = healix_platform::sys::legacy_encoding_label().and_then(tx::encoding);
+    loop {
+        buf.clear();
+        // A line without end must not fill the memory.
+        match (&mut r).take(MAX_LINE as u64 * 4).read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let l = tx::decode(&buf, "auto", enc);
+        if tx.try_send(tx::fit(l.trim_end(), MAX_LINE)).is_err() {
+            if tx.is_closed() {
+                return;
+            }
+            dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}

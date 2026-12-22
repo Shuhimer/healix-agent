@@ -1,0 +1,444 @@
+//! Work at given times.
+use crate::{Ops, Prompt, notify, text};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
+use healix_storage::rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum When {
+    /// Five fields: minute, hour, day, month, weekday.
+    Cron(String),
+    EverySecs(u64),
+    At(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Prompt {
+        prompt: String,
+        /// Continue this session; otherwise the schedule has its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Report {
+        kind: String,
+    },
+    Remediation {
+        action: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Misfire {
+    /// Forget runs that were due while the daemon was down.
+    Skip,
+    /// Catch up with a single run.
+    #[default]
+    Once,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub name: String,
+    pub when: When,
+    /// IANA name; UTC if absent.
+    #[serde(default = "utc")]
+    pub timezone: String,
+    pub action: Action,
+    #[serde(default)]
+    pub misfire: Misfire,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
+}
+fn utc() -> String {
+    "UTC".into()
+}
+
+/// Later than this is a misfire rather than a busy moment.
+const LATE: i64 = 90;
+
+impl Spec {
+    pub fn parse(v: &Value) -> Result<Self> {
+        let s: Self = serde_json::from_value(v.clone()).context("schedule definition")?;
+        if s.name.trim().is_empty() || s.name.len() > 100 {
+            bail!("the schedule needs a short name");
+        }
+        s.zone()?;
+        match &s.when {
+            When::Cron(c) => {
+                if c.split_whitespace().count() != 5 && !c.starts_with('@') {
+                    bail!("a cron expression has five fields: minute hour day month weekday");
+                }
+                croner::Cron::from_str(c).map_err(|e| anyhow::anyhow!("invalid cron expression {c:?}: {e}"))?;
+            }
+            When::EverySecs(n) if *n < 1 => bail!("the interval is empty"),
+            When::At(t) if parse_time(t).is_none() => bail!("`at` must be a time such as 2030-01-31T09:00:00+09:00"),
+            _ => {}
+        }
+        match &s.action {
+            Action::Prompt { prompt, .. } if prompt.trim().is_empty() => bail!("the prompt is empty"),
+            Action::Report { kind } if !crate::report::KINDS.contains(&kind.as_str()) || kind == "incident" => {
+                bail!("there is no scheduled report {kind:?}")
+            }
+            _ => {}
+        }
+        if s.expires_at.as_ref().is_some_and(|t| parse_time(t).is_none()) {
+            bail!("expires_at must be a time");
+        }
+        Ok(s)
+    }
+    fn zone(&self) -> Result<chrono_tz::Tz> {
+        self.timezone
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown time zone {:?}; use a name such as Asia/Seoul", self.timezone))
+    }
+
+    /// First time after `t`, or `None` if there is none.
+    pub fn next(&self, t: DateTime<Utc>, anchor: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        let n = match &self.when {
+            When::Cron(c) => {
+                let c = croner::Cron::from_str(c).map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.find_next_occurrence(&t.with_timezone(&self.zone()?), false).ok().map(|n| n.with_timezone(&Utc))
+            }
+            When::EverySecs(n) => {
+                let n = *n as i64;
+                let k = (t - anchor).num_seconds().div_euclid(n) + 1;
+                Some(anchor + chrono::Duration::seconds(k * n))
+            }
+            When::At(a) => parse_time(a).filter(|a| *a > t),
+        };
+        let end = self.expires_at.as_deref().and_then(parse_time);
+        Ok(n.filter(|n| end.is_none_or(|e| *n <= e)))
+    }
+}
+
+impl Ops {
+    fn schedule_row(&self, r: &Value) -> Value {
+        let last = self
+            .rt
+            .db
+            .row(
+                "SELECT status,detail FROM schedule_runs WHERE schedule_id=?1 ORDER BY started_at DESC LIMIT 1",
+                [text(r, "id")],
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let Ok(s) = serde_json::from_value::<Spec>(r["spec"].clone()) else {
+            return json!({"id": r["id"], "name": r["name"], "enabled": false, "last_error": "unreadable definition"});
+        };
+        let when = match &s.when {
+            When::Cron(c) => format!("{c} {}", s.timezone),
+            When::EverySecs(n) => format!("every {n}s"),
+            When::At(t) => format!("at {t}"),
+        };
+        let what = match &s.action {
+            Action::Prompt { prompt, .. } => format!("prompt: {}", tx::fit(prompt.lines().next().unwrap_or(""), 80)),
+            Action::Report { kind } => format!("report: {kind}"),
+            Action::Remediation { action } => format!("action: {action}"),
+        };
+        json!({"id": r["id"], "name": r["name"], "enabled": r["enabled"] == 1, "type": "schedule", "when": when, "what": what, "target": what,
+            "next_run": r["next_run"], "next_run_at": r["next_run"], "last_run": r["last_run"], "last_run_at": r["last_run"],
+            "last_status": last["status"], "last_error": if last["status"] == "failed" { last["detail"].clone() } else { Value::Null }, "spec": s})
+    }
+
+    pub fn schedules(&self) -> Result<Vec<Value>> {
+        Ok(self.rt.db.rows("SELECT * FROM schedules ORDER BY name", [])?.iter().map(|r| self.schedule_row(r)).collect())
+    }
+    pub fn schedule_runs(&self, key: &str, limit: usize) -> Result<Vec<Value>> {
+        let r = self.find("schedules", key)?;
+        self.rt.db.rows(
+            "SELECT * FROM schedule_runs WHERE schedule_id=?1 ORDER BY started_at DESC LIMIT ?2",
+            params![text(&r, "id"), limit as i64],
+        )
+    }
+
+    pub fn create_schedule(&self, spec: &Value, by: &str) -> Result<Value> {
+        let mut s = Spec::parse(spec)?;
+        s.created_by = by.into();
+        if let Action::Remediation { action } = &s.action {
+            self.known_action(Some(action))?;
+        }
+        if self.rt.db.count("SELECT count(*) FROM schedules WHERE name=?1", [&s.name])? > 0 {
+            bail!("there is already a schedule named {:?}", s.name);
+        }
+        let t = Utc::now();
+        let next = s.next(t, t)?.context("this schedule would never run")?;
+        let id = new_id("sch");
+        self.rt.db.exec(
+            "INSERT INTO schedules(id,name,spec,next_run,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
+            params![id, s.name, serde_json::to_string(&s)?, fmt_time(next), fmt_time(t)],
+        )?;
+        self.schedule_changed(&id, "schedule.created", by, "schedule.create")
+    }
+    pub fn update_schedule(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
+        let r = self.find("schedules", key)?;
+        let mut v = r["spec"].clone();
+        for (k, x) in spec.as_object().context("spec")? {
+            v[k.as_str()] = x.clone();
+        }
+        let mut s = Spec::parse(&v)?;
+        s.created_by = by.into();
+        if let Action::Remediation { action } = &s.action {
+            self.known_action(Some(action))?;
+        }
+        let t = Utc::now();
+        let next = s.next(t, t)?.context("this schedule would never run")?;
+        self.rt.db.exec(
+            "UPDATE schedules SET name=?2, spec=?3, next_run=?4, created_at=?5, updated_at=?5 WHERE id=?1",
+            params![text(&r, "id"), s.name, serde_json::to_string(&s)?, fmt_time(next), fmt_time(t)],
+        )?;
+        self.schedule_changed(text(&r, "id"), "schedule.updated", by, "schedule.update")
+    }
+    fn schedule_changed(&self, id: &str, event: &str, by: &str, action: &str) -> Result<Value> {
+        let v = self.schedule_row(&self.find("schedules", id)?);
+        if !action.is_empty() {
+            self.rt.db.audit(by, action, text(&v, "name"), &v["spec"])?;
+        }
+        self.emit(event, v.clone());
+        Ok(v)
+    }
+    pub fn enable_schedule(&self, key: &str, on: bool, by: &str) -> Result<Value> {
+        let r = self.find("schedules", key)?;
+        let s: Spec = serde_json::from_value(r["spec"].clone())?;
+        let anchor = parse_time(text(&r, "created_at")).unwrap_or_else(Utc::now);
+        // Runs missed while it was off are not made up for.
+        let next =
+            if on { Some(s.next(Utc::now(), anchor)?.context("this schedule has no further runs")?) } else { None };
+        self.rt.db.exec(
+            "UPDATE schedules SET enabled=?2, next_run=?3, updated_at=?4 WHERE id=?1",
+            params![text(&r, "id"), on, next.map(fmt_time), now()],
+        )?;
+        self.schedule_changed(
+            text(&r, "id"),
+            "schedule.updated",
+            by,
+            if on { "schedule.enable" } else { "schedule.disable" },
+        )
+    }
+    pub fn remove_schedule(&self, key: &str, by: &str) -> Result<Value> {
+        let r = self.find("schedules", key)?;
+        self.rt.db.exec("DELETE FROM schedules WHERE id=?1", [text(&r, "id")])?;
+        self.rt.db.audit(by, "schedule.remove", text(&r, "name"), &Value::Null)?;
+        let v = json!({"id": r["id"], "name": r["name"]});
+        self.emit("schedule.removed", v.clone());
+        Ok(v)
+    }
+    pub fn run_schedule_now(&self, key: &str, by: &str) -> Result<Value> {
+        let r = self.find("schedules", key)?;
+        self.rt.db.audit(by, "schedule.run", text(&r, "name"), &Value::Null)?;
+        self.start_run(&r, Utc::now())?.context("the previous run has not ended")
+    }
+
+    pub(crate) async fn schedule_engine(self: Arc<Self>) -> Result<()> {
+        self.resume_runs()?;
+        loop {
+            tokio::select! { _ = self.stop.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+            let due = self.rt.db.rows("SELECT * FROM schedules WHERE enabled=1 AND next_run<=?1", [now()])?;
+            for r in due {
+                if let Err(e) = self.due(&r) {
+                    tracing::error!(schedule = text(&r, "name"), "{e:#}");
+                    self.rt.db.exec("UPDATE schedules SET enabled=0 WHERE id=?1", [text(&r, "id")])?;
+                }
+            }
+        }
+    }
+
+    fn due(&self, r: &Value) -> Result<()> {
+        let s: Spec = serde_json::from_value(r["spec"].clone())?;
+        let id = text(r, "id");
+        let due = parse_time(text(r, "next_run")).context("next_run")?;
+        let t = Utc::now();
+        let next = s.next(t, parse_time(text(r, "created_at")).unwrap_or(due))?;
+        // Move on first: whatever happens next, this time comes only once.
+        self.rt.db.exec(
+            "UPDATE schedules SET next_run=?2, last_run=?3, enabled=CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END WHERE id=?1 AND next_run=?4",
+            params![id, next.map(fmt_time), now(), text(r, "next_run")],
+        )?;
+        if (t - due).num_seconds() > LATE && s.misfire == Misfire::Skip {
+            self.finished_run(r, due, "skipped", "missed while the daemon was not running")?;
+        } else if self.start_run(r, due)?.is_none() {
+            self.finished_run(r, due, "skipped", "the previous run had not ended")?;
+        }
+        self.schedule_changed(id, "schedule.updated", "", "")?;
+        Ok(())
+    }
+
+    fn finished_run(&self, r: &Value, due: DateTime<Utc>, status: &str, detail: &str) -> Result<()> {
+        self.rt.db.exec(
+            "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,detail,started_at,finished_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![new_id("run"), text(r, "id"), fmt_time(due), status, detail, now()],
+        )?;
+        Ok(())
+    }
+
+    /// `None` if the previous run is still active.
+    fn start_run(&self, r: &Value, due: DateTime<Utc>) -> Result<Option<Value>> {
+        let (sid, id) = (text(r, "id").to_string(), new_id("run"));
+        let n = self.rt.db.exec(
+            "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,started_at)
+             SELECT ?1,?2,?3,'running',?4 WHERE NOT EXISTS (SELECT 1 FROM schedule_runs WHERE schedule_id=?2 AND status='running')",
+            params![id, sid, fmt_time(due), now()],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let s: Spec = serde_json::from_value(r["spec"].clone())?;
+        let me = self.me.upgrade().context("shutting down")?;
+        let run = id.clone();
+        tokio::spawn(async move { me.execute_run(&s, &sid, &run, 1).await });
+        Ok(Some(json!({"id": id, "schedule": r["name"], "status": "running"})))
+    }
+
+    async fn execute_run(&self, s: &Spec, schedule: &str, run: &str, first: u32) {
+        let mut attempt = first;
+        let r = loop {
+            let _ = self.rt.db.exec("UPDATE schedule_runs SET attempt=?2 WHERE id=?1", params![run, attempt]);
+            let r = self.perform(s, run, attempt).await;
+            if self.stop.is_cancelled() {
+                // Continued by the next daemon.
+                return;
+            }
+            match r {
+                Err(e) if attempt <= s.retries => {
+                    tracing::warn!(schedule = s.name, attempt, "{e:#}");
+                    let wait = Duration::from_secs(5u64.saturating_mul(1 << attempt.min(8)).min(900));
+                    tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = self.stop.cancelled() => return }
+                    attempt += 1;
+                }
+                r => break r,
+            }
+        };
+        let (status, detail) = match &r {
+            Ok(d) => ("completed", d.clone()),
+            Err(e) => ("failed", format!("{e:#}")),
+        };
+        let detail = healix_core::redact::redact(&tx::truncate_middle(&detail, 2000).0);
+        let r = self.rt.db.exec(
+            "UPDATE schedule_runs SET status=?2, detail=?3, finished_at=?4 WHERE id=?1",
+            params![run, status, detail, now()],
+        );
+        if let Err(e) = r {
+            tracing::error!("{e:#}");
+        }
+        if status == "failed" {
+            self.notify(notify::Message {
+                severity: "P3",
+                title: ("notify.schedule_failed", vec![("name", s.name.clone())]),
+                body: detail,
+                dedup: run.into(),
+                ..Default::default()
+            });
+        }
+        let _ = self.schedule_changed(schedule, "schedule.updated", "", "");
+    }
+
+    async fn perform(&self, s: &Spec, run: &str, attempt: u32) -> Result<String> {
+        match &s.action {
+            Action::Prompt { prompt, session, cwd } => {
+                let host = self.host()?;
+                // The key names the attempt, so a restart finds the same task.
+                let t = host
+                    .prompt(Prompt {
+                        key: format!("{run}-{attempt}"),
+                        session: session.clone(),
+                        name: format!("schedule: {}", s.name),
+                        cwd: cwd.clone(),
+                        text: prompt.clone(),
+                        origin: format!("schedule:{}", s.name),
+                        ..Default::default()
+                    })
+                    .await?;
+                let t = host.wait(text(&t, "id")).await?;
+                if t["state"] != "completed" {
+                    bail!("task {} {}: {}", text(&t, "id"), text(&t, "state"), text(&t, "error"));
+                }
+                Ok(text(&t, "result").into())
+            }
+            Action::Report { kind } => {
+                let r = self.generate(&json!({"kind": kind})).await?;
+                self.notify(notify::Message {
+                    severity: "P4",
+                    title: ("notify.report", vec![("title", text(&r, "title").into())]),
+                    body: tx::truncate_middle(text(&r, "content"), 3000).0,
+                    dedup: text(&r, "id").into(),
+                    ..Default::default()
+                });
+                Ok(text(&r, "path").into())
+            }
+            Action::Remediation { action } => {
+                let r = self.remediate(action, None, &format!("schedule:{}", s.name)).await?;
+                if r["state"] != "succeeded" {
+                    bail!("{action}: {} {}", text(&r, "state"), text(&r, "detail"));
+                }
+                Ok(text(&r, "detail").into())
+            }
+        }
+    }
+
+    /// Runs that were active when the daemon ended.
+    fn resume_runs(&self) -> Result<()> {
+        for r in self.rt.db.rows(
+            "SELECT r.*, s.spec FROM schedule_runs r JOIN schedules s ON s.id=r.schedule_id WHERE r.status='running'",
+            [],
+        )? {
+            let s: Spec = serde_json::from_value(r["spec"].clone())?;
+            if matches!(s.action, Action::Remediation { .. }) {
+                // Remediation has its own recovery; never start it again from here.
+                self.rt.db.exec(
+                    "UPDATE schedule_runs SET status='interrupted', detail='the daemon ended during the run', finished_at=?2 WHERE id=?1",
+                    params![text(&r, "id"), now()],
+                )?;
+                continue;
+            }
+            let me = self.me.upgrade().context("shutting down")?;
+            let (sid, run) = (text(&r, "schedule_id").to_string(), text(&r, "id").to_string());
+            let attempt = r["attempt"].as_u64().unwrap_or(1) as u32;
+            tokio::spawn(async move { me.execute_run(&s, &sid, &run, attempt).await });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_time_respects_zone_daylight_saving_and_end() {
+        let t = |s: &str| parse_time(s).unwrap();
+        let s = |when: Value, more: Value| {
+            let mut v = json!({"name": "x", "when": when, "action": {"type": "report", "kind": "daily"}});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Spec::parse(&v).unwrap()
+        };
+        let next = |s: &Spec, a: &str| s.next(t(a), t("2026-01-01T00:00:00Z")).unwrap().map(fmt_time);
+        let seoul = s(json!({"cron": "0 9 * * 1-5"}), json!({"timezone": "Asia/Seoul"}));
+        // Friday evening in Seoul: the next working day is Monday.
+        assert_eq!(next(&seoul, "2026-01-02T10:00:00Z").unwrap()[..16], *"2026-01-05T00:00");
+        let ny = s(json!({"cron": "30 2 * * *"}), json!({"timezone": "America/New_York"}));
+        // 02:30 does not exist on 8 March 2026; it still moves forward.
+        let n = next(&ny, "2026-03-08T00:00:00Z").unwrap();
+        assert!(n[..10] >= *"2026-03-08" && n[..10] <= *"2026-03-09", "{n}");
+        let every = s(json!({"every_secs": 600}), json!({}));
+        assert_eq!(next(&every, "2026-01-01T00:10:00Z").unwrap()[..16], *"2026-01-01T00:20");
+        let end = s(json!({"cron": "0 0 * * *"}), json!({"expires_at": "2026-01-03T00:00:00Z"}));
+        assert!(next(&end, "2026-01-02T12:00:00Z").is_some() && next(&end, "2026-01-03T00:00:00Z").is_none());
+    }
+}

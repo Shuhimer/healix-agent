@@ -25,7 +25,7 @@ fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, words: &[Stri
     a
 }
 
-fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
+pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
     let v = classifier(c).argv(prog, &args);
@@ -55,7 +55,7 @@ fn pick_shell(c: &ToolCtx, a: &Value) -> Result<Shell> {
     }
 }
 
-fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
+pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let script = s(a, "command");
     let v = match pick_shell(c, a) {
         Ok(sh) => classifier(c).script(sh.kind, script),

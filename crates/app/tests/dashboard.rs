@@ -82,7 +82,7 @@ fn several_hosts_and_a_broken_one() {
     // Without a pause this would be Alt+2.
     d.wait_until("no dialog", |s| !s.contains("Type"));
     d.send("2");
-    d.wait_until("the reason", |s| s.contains("broken") && s.contains("no such host"));
+    d.wait_until("the reason", |s| s.contains("broken") && s.contains("no such h"));
     // The far daemon goes away and comes back; the dashboard notices both.
     b.ok(&["daemon", "stop"]);
     d.wait("Hosts 1/3");

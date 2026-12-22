@@ -37,12 +37,12 @@ fn private(ip: IpAddr) -> bool {
 
 /// Check a URL and pin the addresses that were checked, so that a second DNS
 /// answer cannot redirect the connection.
-async fn client_for(c: &ToolCtx, url: &reqwest::Url) -> Result<reqwest::Client> {
+pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) -> Result<reqwest::Client> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!("only http and https URLs are supported");
     }
     let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
-    let p = &c.rt.config.policy;
+    let p = &config.policy;
     if !p.allow_hosts.is_empty()
         && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(&host)))
     {
@@ -83,7 +83,10 @@ async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Optio
     let mut url = reqwest::Url::parse(url)?;
     let method = reqwest::Method::from_bytes(method.as_bytes())?;
     for _ in 0..6 {
-        let mut r = client_for(c, &url).await?.request(method.clone(), url.clone()).timeout(Duration::from_secs(secs));
+        let mut r = checked_client(&c.rt.config, &url)
+            .await?
+            .request(method.clone(), url.clone())
+            .timeout(Duration::from_secs(secs));
         for (k, v) in headers.as_object().into_iter().flatten() {
             r = r.header(k, v.as_str().unwrap_or(""));
         }

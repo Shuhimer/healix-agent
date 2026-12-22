@@ -111,6 +111,7 @@ pub struct Server {
     /// Set by the daemon while it uses too much memory: no new background work.
     pub under_pressure: AtomicBool,
     beat: Mutex<Instant>,
+    pub(crate) ops: std::sync::OnceLock<Arc<healix_ops::Ops>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -191,6 +192,7 @@ impl Server {
             stop: CancellationToken::new(),
             under_pressure: Default::default(),
             beat: Mutex::new(Instant::now()),
+            ops: Default::default(),
             rt,
         });
         crate::tools::register(&s);
@@ -200,6 +202,7 @@ impl Server {
             s.reconcile_processes()?;
             s.recover(None)?;
         }
+        s.start_ops()?;
         tokio::spawn(s.clone().housekeeping());
         Ok(s)
     }

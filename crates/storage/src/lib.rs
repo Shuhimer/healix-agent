@@ -81,8 +81,9 @@ impl Db {
         self.with(|c| c.execute(sql, p))
     }
 
-    /// Run a query and return each row as a JSON object. Text columns holding
-    /// JSON arrays or objects are returned parsed.
+    /// Run a query and return each row as a JSON object. The columns in
+    /// [`JSON_COLUMNS`] are returned parsed; all other text stays text, even
+    /// if somebody's log line or answer happens to be JSON.
     pub fn rows(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Value>> {
         self.with(|c| c.prepare_cached(sql)?.query_map(p, row_json)?.collect())
     }
@@ -382,6 +383,24 @@ fn audit_hash(prev: &str, at: &str, actor: &str, action: &str, target: &str, det
     sha256_hex(json!([prev, at, actor, action, target, detail]).to_string())
 }
 
+/// Columns that hold JSON written by the program itself.
+const JSON_COLUMNS: &[&str] = &[
+    "actions",
+    "args",
+    "context",
+    "data",
+    "depends_on",
+    "evaluation",
+    "hypotheses",
+    "labels",
+    "overrides",
+    "payload",
+    "response",
+    "settings",
+    "spec",
+    "state",
+];
+
 fn row_json(r: &Row) -> rusqlite::Result<Value> {
     let mut m = serde_json::Map::new();
     let st: &rusqlite::Statement = r.as_ref();
@@ -393,7 +412,7 @@ fn row_json(r: &Row) -> rusqlite::Result<Value> {
             ValueRef::Blob(b) => json!(format!("<{} bytes>", b.len())),
             ValueRef::Text(t) => {
                 let s = String::from_utf8_lossy(t);
-                if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                if JSON_COLUMNS.contains(&st.column_name(i)?) && s.starts_with(['{', '[', 'n']) {
                     serde_json::from_str(&s).unwrap_or_else(|_| json!(s))
                 } else {
                     json!(s)
@@ -426,6 +445,16 @@ mod tests {
         db.exec("PRAGMA user_version=999", []).unwrap();
         drop(db);
         assert!(Db::open(&p).is_err(), "must refuse a newer schema");
+    }
+
+    #[test]
+    fn only_json_columns_are_parsed() {
+        let db = Db::memory().unwrap();
+        let sql =
+            "INSERT INTO monitors(id,name,spec,state,created_at,updated_at) VALUES('m','[1]','{\"a\":1}','{','t','t')";
+        db.exec(sql, []).unwrap();
+        let r = db.row("SELECT * FROM monitors", []).unwrap().unwrap();
+        assert_eq!((&r["name"], &r["spec"]["a"], &r["state"]), (&json!("[1]"), &json!(1), &json!("{")));
     }
 
     #[test]
