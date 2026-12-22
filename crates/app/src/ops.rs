@@ -101,11 +101,14 @@ fn monitor_spec(name: &str, a: &MonitorSpecArgs) -> Result<Value> {
     } else if let Some(u) = &a.websocket {
         obj(&[("type", json!("websocket")), ("url", json!(u)), ("contains", json!(a.contains))])
     } else if a.resources {
+        // Without a limit of the operator's own: the usual ones.
+        let usual = a.cpu.is_none() && a.memory.is_none() && a.disk.is_none();
+        let or = |v: Option<f64>, n: f64| v.or(usual.then_some(n));
         obj(&[
             ("type", json!("resources")),
-            ("cpu", json!(a.cpu)),
-            ("memory", json!(a.memory)),
-            ("disk", json!(a.disk)),
+            ("cpu", json!(or(a.cpu, 95.0))),
+            ("memory", json!(or(a.memory, 90.0))),
+            ("disk", json!(or(a.disk, 90.0))),
         ])
     } else if let Some(p) = &a.prompt {
         json!({"type": "agent", "prompt": p})
@@ -363,8 +366,8 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                         ("health", "HEALTH"),
                         ("type", "TYPE"),
                         ("interval_secs", "EVERY"),
-                        ("state.last_check_at", "CHECKED"),
-                        ("state.message", "LAST RESULT"),
+                        ("last_run_at", "CHECKED"),
+                        ("summary", "LAST RESULT"),
                     ],
                 )
             }),

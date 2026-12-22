@@ -896,7 +896,7 @@ pub struct MonitorSpecArgs {
     pub tcp: Option<String>,
     #[arg(long, group = "check")]
     pub websocket: Option<String>,
-    /// CPU, memory and disk of this host
+    /// CPU, memory and disk of this host; limits default to 95, 90 and 90 percent
     #[arg(long, group = "check")]
     pub resources: bool,
     /// Let the agent look at something at every interval

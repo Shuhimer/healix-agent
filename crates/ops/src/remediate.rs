@@ -156,6 +156,9 @@ impl Ops {
         let r: Result<Value> = result(self);
         let r = r?;
         self.rt.db.audit(by, "remediation.result", name, &json!({"run": id, "state": r["state"]}))?;
+        if let Some(i) = i {
+            self.close_if_well(i)?;
+        }
         if let Some(i) = i
             && r["state"] != "succeeded"
         {
@@ -167,6 +170,18 @@ impl Ops {
         Ok(r)
     }
 
+    /// The monitor may have seen the recovery while the action was verified.
+    fn close_if_well(&self, incident: &str) -> Result<()> {
+        let i = self.find("incidents", incident)?;
+        if let Some(m) = i["monitor"].as_str()
+            && let Ok(row) = self.find("monitors", m)
+            && row["state"]["firing"] == false
+        {
+            self.monitor_recovered(m, text(&row["state"], "message"))?;
+        }
+        Ok(())
+    }
+
     async fn run_action(&self, a: &RemediationAction, id: &str, i: Option<&str>) -> Result<()> {
         if !a.precondition.is_empty() {
             let (ok, m) = self.step_command(a, &a.precondition).await?;
@@ -175,7 +190,7 @@ impl Ops {
             }
         }
         if let Some(i) = i {
-            self.agent_update(i, "daemon", &json!({"status": "mitigating"}))?;
+            self.step(i, "mitigating")?;
         }
         // Written before the command starts, so a crash is noticed.
         self.move_to(id, i, "running", &a.command.join(" "))?;
@@ -184,7 +199,7 @@ impl Ops {
         let (well, v) = self.verified(a).await?;
         if well {
             if let Some(i) = i {
-                self.agent_update(i, "daemon", &json!({"status": "monitoring"}))?;
+                self.step(i, "monitoring")?;
             }
             return self.move_to(id, i, "succeeded", &v);
         }

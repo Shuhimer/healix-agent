@@ -640,9 +640,10 @@ pub fn cell(h: &Host, kind: Kind, v: &Value, key: &str) -> (String, Tone) {
         }
         "age" | "updated" | "created" | "opened" | "requested" | "expires" | "last_run" | "last_event" => {
             let field = match key {
-                "age" => {
-                    ["requested_at", "opened_at", "updated_at"].into_iter().find(|k| v[*k].is_string()).unwrap_or("at")
-                }
+                "age" => ["requested_at", "opened_at", "last_event_at", "last_run_at", "updated_at"]
+                    .into_iter()
+                    .find(|k| v[*k].is_string())
+                    .unwrap_or("at"),
                 "updated" => "updated_at",
                 "created" => "created_at",
                 "opened" => "opened_at",

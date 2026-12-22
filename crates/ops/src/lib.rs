@@ -232,7 +232,10 @@ impl Ops {
             "incident.list" => json!(self.incidents(p["all"] == true, p["severity"].as_str())?),
             "incident.get" => self.incident(id()?)?,
             "incident.create" => {
-                let o: incident::Open = serde_json::from_value(p.clone())?;
+                // Without the fields of the protocol, such as the request id.
+                let of = |k: &str| (k.to_string(), p[k].clone());
+                let fields = ["title", "severity", "service", "description"].map(of).into_iter().filter(|f| !f.1.is_null());
+                let o: incident::Open = serde_json::from_value(Value::Object(fields.collect()))?;
                 self.open_incident(o, &who)?
             }
             "incident.acknowledge" => self.acknowledge(id()?, &who)?,

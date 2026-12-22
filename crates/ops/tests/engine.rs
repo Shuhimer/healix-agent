@@ -116,6 +116,12 @@ fn touch(p: &Path) -> Vec<String> {
 fn exists(p: &Path) -> Vec<String> {
     sh(&format!("test -e '{}'", p.display()), &format!("if exist {} (exit 0) else (exit 1)", p.display()))
 }
+fn slow(p: &Path) -> Vec<String> {
+    sh(
+        &format!("sleep 2; test -e '{}'", p.display()),
+        &format!("ping -n 3 127.0.0.1 >nul & if exist {} (exit 0) else (exit 1)", p.display()),
+    )
+}
 fn remove(p: &Path) -> Vec<String> {
     sh(&format!("rm -f '{}'", p.display()), &format!("del /q {}", p.display()))
 }
@@ -337,7 +343,8 @@ async fn remediation_repairs_within_its_limits() {
     let never = d.path().join("never");
     let cfg = [
         "[remediation]\nenabled = true\n".to_string(),
-        action("fix", &touch(&ok), &exists(&ok), "cooldown_secs = 0\nmax_per_hour = 2"),
+        // So slow to verify that the monitor sees the recovery first.
+        action("fix", &touch(&ok), &slow(&ok), "cooldown_secs = 0\nmax_per_hour = 2"),
         action(
             "bad",
             &touch(&back),
@@ -358,6 +365,8 @@ async fn remediation_repairs_within_its_limits() {
     until("resolved", async || (r.count("SELECT count(*) FROM incidents WHERE status='resolved'") == 1).then_some(()))
         .await;
     assert!(ok.exists());
+    assert_eq!(r.count("SELECT count(*) FROM remediation_runs WHERE state='succeeded'"), 1);
+    assert_eq!(r.count("SELECT escalated FROM incidents"), 0);
     assert!(r.host.prompts.lock().unwrap().is_empty(), "repaired, so nothing to investigate");
     assert_eq!(r.count("SELECT count(*) FROM experiences WHERE outcome='remediated'"), 1);
 

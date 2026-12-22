@@ -77,23 +77,13 @@ fn monitoring_survives_a_killed_daemon_and_ends_in_a_report() {
 fn scheduled_prompts_and_investigations_are_ordinary_sessions() {
     let e = Env::new();
     e.daemon();
-    e.ok(&[
-        "schedule",
-        "add",
-        "greet",
-        "--every",
-        "1h",
-        "--prompt",
-        "인사해 줘",
-        "--cwd",
-        e.work().to_str().unwrap(),
-    ]);
+    e.ok(&["schedule", "add", "greet", "--every", "1h", "--prompt", "인사해 줘", "--cwd", e.work().to_str().unwrap()]);
     e.ok(&["schedule", "run", "greet"]);
     let r = wait("run", || list(&e, &["schedule", "history", "greet"]).into_iter().find(|r| r["status"] != "running"));
     assert_eq!(r["status"], "completed", "{r}");
     let s = list(&e, &["session", "list"]);
     assert!(s.iter().any(|s| s["name"] == "schedule-greet" && s["profile"] != "autonomous"), "{s:?}");
-    e.ok(&["incident", "create", "API is slow", "--severity", "P2", "--service", "api"]);
+    e.ok(&["incident", "create", "API errors", "--severity", "P2", "--service", "api"]);
     let id = list(&e, &["incident", "list"])[0]["id"].as_str().unwrap().to_string();
     e.ok(&["incident", "investigate", &id]);
     let i = wait("findings", || {
@@ -101,7 +91,7 @@ fn scheduled_prompts_and_investigations_are_ordinary_sessions() {
     });
     assert_eq!(i["status"], "investigating");
     let session = i["session_id"].as_str().unwrap();
-    assert!(e.ok(&["session", "show", session]).contains("I heard you"));
+    assert!(e.ok(&["session", "export", session]).contains("I heard you"));
 }
 
 #[test]

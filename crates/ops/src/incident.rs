@@ -150,7 +150,7 @@ impl Ops {
         });
     }
 
-    fn step(&self, id: &str, to: &str) -> Result<()> {
+    pub(crate) fn step(&self, id: &str, to: &str) -> Result<()> {
         self.rt.db.exec(
             "UPDATE incidents SET status=?2, updated_at=?3 WHERE id=?1 AND status<>'resolved'",
             params![id, to, now()],
@@ -254,12 +254,20 @@ impl Ops {
     /// The monitor that found a problem sees it no more. True if there was an
     /// incident to close.
     pub(crate) fn monitor_recovered(&self, monitor: &str, message: &str) -> Result<bool> {
-        let open = self.rt.db.rows("SELECT id FROM incidents WHERE monitor=?1 AND status<>'resolved'", [monitor])?;
+        // While an action is still being verified, its result comes first; it
+        // closes the incident itself.
+        let open = self.rt.db.rows(
+            "SELECT id FROM incidents i WHERE monitor=?1 AND status<>'resolved'
+             AND NOT EXISTS (SELECT 1 FROM remediation_runs r WHERE r.incident_id=i.id AND r.finished_at IS NULL)",
+            [monitor],
+        )?;
+        let any =
+            self.rt.db.count("SELECT count(*) FROM incidents WHERE monitor=?1 AND status<>'resolved'", [monitor])?;
         for i in &open {
             let note = format!("the monitor reports recovery: {}", tx::fit(message, 300));
             self.resolve(text(i, "id"), &format!("monitor:{monitor}"), &json!({"note": note}))?;
         }
-        Ok(!open.is_empty())
+        Ok(any > 0)
     }
 
     /// Tell more people about serious incidents nobody has taken.
@@ -280,6 +288,9 @@ impl Ops {
     }
     pub(crate) fn escalate_one(&self, i: &Value, why: &str) -> Result<()> {
         let id = text(i, "id");
+        if self.find("incidents", id)?["status"] == "resolved" {
+            return Ok(());
+        }
         self.rt.db.exec("UPDATE incidents SET escalated=1, updated_at=?2 WHERE id=?1", params![id, now()])?;
         self.timeline(id, "escalated", "daemon", why, Value::Null)?;
         self.notify(notify::Message {

@@ -373,6 +373,7 @@ pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
                 "state" | "status" => state(x[*k].as_str().unwrap_or("-")),
                 "severity" => severity(x[*k].as_str().unwrap_or("-")),
                 k if k.ends_with("_at") || k == "at" || k == "next_run" || k == "last_run" => ago(&x[k]),
+                "interval_secs" => x[*k].as_u64().map_or("-".into(), |n| format!("{n}s")),
                 k => cell(k.split('.').fold(x, |v, k| &v[k])),
             })
             .collect()
