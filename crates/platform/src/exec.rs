@@ -72,16 +72,19 @@ impl ExecSpec {
         if let Some(d) = &self.cwd {
             c.current_dir(d);
         }
-        for (k, _) in std::env::vars_os() {
-            if self.is_scrubbed(&k) {
-                c.env_remove(k);
-            }
+        for k in self.scrubbed_names() {
+            c.env_remove(k);
         }
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         c.env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1");
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
         c
+    }
+
+    /// Inherited variables that will not be passed on.
+    pub fn scrubbed_names(&self) -> Vec<OsString> {
+        std::env::vars_os().map(|(k, _)| k).filter(|k| self.is_scrubbed(k)).collect()
     }
 
     pub(crate) fn is_scrubbed(&self, name: &OsString) -> bool {

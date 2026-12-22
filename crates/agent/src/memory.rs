@@ -1,0 +1,99 @@
+//! Long-term operational memory: short notes that outlive sessions.
+use anyhow::{Result, bail};
+use healix_core::{new_id, now, redact::redact};
+use healix_storage::Db;
+use healix_storage::rusqlite::params;
+use serde_json::Value;
+use std::collections::HashSet;
+
+const MAX_CONTENT: usize = 8000;
+
+/// Overlap of words, and of character pairs for text without word spacing
+/// such as Korean compounds. 0 means unrelated.
+pub fn similarity(query: &str, text: &str) -> f64 {
+    fn features(s: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for w in s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            if w.is_ascii() {
+                if w.len() > 1 {
+                    out.insert(w.to_string());
+                }
+            } else {
+                let c: Vec<char> = w.chars().collect();
+                out.extend(c.windows(2).map(|p| p.iter().collect::<String>()));
+                if c.len() == 1 {
+                    out.insert(w.to_string());
+                }
+            }
+        }
+        out
+    }
+    let (q, t) = (features(query), features(text));
+    if q.is_empty() { 0.0 } else { q.intersection(&t).count() as f64 / q.len() as f64 }
+}
+
+pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source: &str) -> Result<String> {
+    if content.len() > MAX_CONTENT {
+        bail!("a memory is limited to {MAX_CONTENT} bytes; store the essence");
+    }
+    let id = new_id("mem");
+    let t = now();
+    db.exec(
+        "INSERT INTO memories VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
+        params![id, kind, redact(title), redact(content), tags, source, t],
+    )?;
+    Ok(id)
+}
+
+pub fn update(db: &Db, id: &str, content: &str) -> Result<()> {
+    if content.len() > MAX_CONTENT {
+        bail!("a memory is limited to {MAX_CONTENT} bytes; store the essence");
+    }
+    if db.exec("UPDATE memories SET content=?2, updated_at=?3 WHERE id=?1", params![id, redact(content), now()])? == 0 {
+        bail!("no memory {id:?}");
+    }
+    Ok(())
+}
+
+pub fn delete(db: &Db, id: &str) -> Result<bool> {
+    Ok(db.exec("DELETE FROM memories WHERE id=?1", [id])? > 0)
+}
+
+/// Best matches first; everything recent when the query is empty.
+pub fn search(db: &Db, query: &str, limit: usize) -> Result<Vec<Value>> {
+    let rows = db.rows("SELECT * FROM memories ORDER BY updated_at DESC LIMIT 5000", [])?;
+    if query.trim().is_empty() {
+        return Ok(rows.into_iter().take(limit).collect());
+    }
+    let mut scored: Vec<(f64, Value)> = rows
+        .into_iter()
+        .map(|r| {
+            let f = |k: &str| r[k].as_str().unwrap_or("").to_string();
+            let score =
+                2.0 * similarity(query, &format!("{} {}", f("title"), f("tags"))) + similarity(query, &f("content"));
+            (score, r)
+        })
+        .filter(|(s, _)| *s > 0.3)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(scored.into_iter().take(limit).map(|(_, r)| r).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_korean_and_english() {
+        let db = Db::memory().unwrap();
+        save(&db, "fact", "결제서버 재시작 절차", "nginx를 먼저 내린다", "payment", "t").unwrap();
+        let id = save(&db, "fact", "disk cleanup", "logs rotate at 3am, password=hunter2222", "", "t").unwrap();
+        assert_eq!(search(&db, "결제 서버", 5).unwrap().len(), 1);
+        let hit = search(&db, "disk full cleanup", 5).unwrap();
+        assert_eq!(hit[0]["id"], id.as_str());
+        assert!(!hit[0]["content"].as_str().unwrap().contains("hunter2222"));
+        assert!(search(&db, "kubernetes", 5).unwrap().is_empty());
+        update(&db, &id, "new").unwrap();
+        assert!(update(&db, "mem_x", "new").is_err() && delete(&db, &id).unwrap());
+    }
+}

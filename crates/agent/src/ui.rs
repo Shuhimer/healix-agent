@@ -1,0 +1,97 @@
+//! Interface between the runtime and whoever is watching: a terminal, an IPC
+//! client or nobody.
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Text {
+        delta: String,
+    },
+    /// Text streamed since the last message boundary is void.
+    TextReset,
+    ToolStarted {
+        call_id: String,
+        tool: String,
+        summary: String,
+        risk: String,
+    },
+    ToolOutput {
+        call_id: String,
+        chunk: String,
+    },
+    ToolFinished {
+        call_id: String,
+        tool: String,
+        ok: bool,
+        preview: String,
+        duration_ms: u64,
+    },
+    ApprovalPending {
+        id: String,
+        tool: String,
+        summary: String,
+        risk: String,
+        reason: String,
+    },
+    Usage {
+        model: String,
+        input: u64,
+        output: u64,
+        context_tokens: usize,
+        context_window: usize,
+    },
+    Compacted {
+        before: usize,
+        after: usize,
+    },
+    Notice {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    pub risk: String,
+    pub reason: String,
+    pub args: Value,
+    /// Whether "allow for this session" may be offered.
+    pub can_remember: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    Once,
+    Session,
+    Deny,
+    /// Nobody can answer now; the request stays pending in the database.
+    Unavailable,
+}
+
+#[async_trait]
+pub trait Ui: Send + Sync {
+    fn event(&self, event: AgentEvent);
+    async fn approve(&self, request: &ApprovalRequest) -> Approval;
+    /// `None` when no operator is available.
+    async fn ask(&self, question: &str, options: &[String]) -> Option<String>;
+}
+
+/// Records nothing and answers nothing; for unattended work.
+pub struct QuietUi;
+
+#[async_trait]
+impl Ui for QuietUi {
+    fn event(&self, _: AgentEvent) {}
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        Approval::Unavailable
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}

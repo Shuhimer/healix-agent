@@ -1,0 +1,235 @@
+use crate::policy::{Assessment, Risk};
+use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s};
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use globset::Glob;
+use regex::Regex;
+use serde_json::{Value, json};
+use std::net::IpAddr;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// Cloud metadata services live on link-local addresses and hand out
+/// credentials, so those are never reachable.
+fn forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_link_local() || v.is_broadcast() || v.is_multicast() || v.is_unspecified(),
+        IpAddr::V6(v) => {
+            v.to_ipv4_mapped().is_some_and(|v| forbidden(v.into())) || v.is_unicast_link_local() || v.is_multicast() || v.is_unspecified()
+                // Metadata endpoint of EC2 over IPv6.
+                || v.segments()[..2] == [0xfd00, 0x0ec2]
+        }
+    }
+}
+
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_loopback() || v.is_private() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])
+        }
+        IpAddr::V6(v) => {
+            v.is_loopback() || v.is_unique_local() || v.to_ipv4_mapped().is_some_and(|v| private(v.into()))
+        }
+    }
+}
+
+/// Check a URL and pin the addresses that were checked, so that a second DNS
+/// answer cannot redirect the connection.
+async fn client_for(c: &ToolCtx, url: &reqwest::Url) -> Result<reqwest::Client> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("only http and https URLs are supported");
+    }
+    let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
+    let p = &c.rt.config.policy;
+    if !p.allow_hosts.is_empty()
+        && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(&host)))
+    {
+        bail!("{host} is not in policy.allow_hosts");
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let mut b = healix_providers::http_client().redirect(reqwest::redirect::Policy::none());
+    let proxied = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+    match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            for a in &addrs {
+                if forbidden(a.ip()) || (!p.allow_private_hosts && private(a.ip())) {
+                    bail!("{host} resolves to {}, which the policy does not allow", a.ip());
+                }
+            }
+            b = b.resolve_to_addrs(&host, &addrs);
+        }
+        // Behind a proxy, names may only resolve there.
+        Err(_) if proxied => {}
+        Err(e) => bail!("cannot resolve {host}: {e}"),
+    }
+    Ok(b.build()?)
+}
+
+struct Reply {
+    status: u16,
+    url: String,
+    headers: Vec<(String, String)>,
+    ctype: String,
+    body: String,
+    cut: bool,
+}
+
+async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Option<String>, secs: u64) -> Result<Reply> {
+    let mut url = reqwest::Url::parse(url)?;
+    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    for _ in 0..6 {
+        let mut r = client_for(c, &url).await?.request(method.clone(), url.clone()).timeout(Duration::from_secs(secs));
+        for (k, v) in headers.as_object().into_iter().flatten() {
+            r = r.header(k, v.as_str().unwrap_or(""));
+        }
+        if let Some(b) = &body {
+            r = r.body(b.clone());
+        }
+        let resp = tokio::select! {
+            r = r.send() => r.map_err(|e| anyhow::anyhow!("{:#}", anyhow::Error::from(e.without_url())))?,
+            _ = c.cancel.cancelled() => bail!("cancelled"),
+        };
+        // Every redirect target is checked like the original URL.
+        if resp.status().is_redirection()
+            && matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+            && let Some(l) = resp.headers().get("location").and_then(|l| l.to_str().ok())
+        {
+            let next = url.join(l)?;
+            if next.host_str() != url.host_str() && headers.as_object().is_some_and(|h| !h.is_empty()) {
+                bail!("not following a redirect to another host ({next}) with custom headers");
+            }
+            url = next;
+            continue;
+        }
+        let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let ctype = h("content-type");
+        let hs = resp
+            .headers()
+            .iter()
+            .filter(|(k, _)| *k != "set-cookie")
+            .take(40)
+            .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+            .collect();
+        let status = resp.status().as_u16();
+        let (mut buf, mut cut) = (vec![], false);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) =
+            tokio::select! { n = stream.next() => n, _ = c.cancel.cancelled() => bail!("cancelled") }
+        {
+            buf.extend_from_slice(&chunk?);
+            if buf.len() > MAX_BODY {
+                buf.truncate(MAX_BODY);
+                cut = true;
+                break;
+            }
+        }
+        let label = ctype.split("charset=").nth(1).map_or("auto", |c| c.trim_matches(['"', ' ', ';']));
+        let body = healix_core::text::decode(&buf, label, None);
+        return Ok(Reply { status, url: url.to_string(), headers: hs, ctype, body, cut });
+    }
+    bail!("too many redirects")
+}
+
+/// Reduce HTML to readable text.
+fn html_to_text(html: &str) -> String {
+    static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+        [
+            (r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>", " "),
+            (r"(?s)<!--.*?-->", " "),
+            (r"(?i)<h([1-6])[^>]*>", "\n\n# "),
+            (r"(?i)<li[^>]*>", "\n- "),
+            (r#"(?is)<a\s[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>"#, "$2 ($1)"),
+            (r"(?i)<(br|/p|/div|/tr|/h[1-6]|/section|/article|/pre)[^>]*>", "\n"),
+            (r"(?i)</t[dh]>", " | "),
+            (r"(?s)<[^>]+>", ""),
+            (r"[ \t]+", " "),
+            (r"\n\s*\n\s*", "\n\n"),
+        ]
+        .into_iter()
+        .map(|(p, r)| (Regex::new(p).expect("static"), r))
+        .collect()
+    });
+    let mut t = html.to_string();
+    for (re, r) in RULES.iter() {
+        t = re.replace_all(&t, *r).into_owned();
+    }
+    for (e, c) in [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ] {
+        t = t.replace(e, c);
+    }
+    t.trim().to_string()
+}
+
+pub fn tools() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            "network", "http_request", "Send an HTTP request, e.g. to check a health endpoint or call an API.",
+            json!({"url": {"type": "string"}, "method?": {"type": "string", "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]},
+                   "headers?": {"type": "object", "additionalProperties": {"type": "string"}}, "body?": {"type": "string"},
+                   "timeout_secs?": {"type": "integer", "minimum": 1, "maximum": 300}}),
+        )
+        .core()
+        .output("status, headers and body")
+        .timeout(330)
+        .assess(|a, _| {
+            let m = opt(a, "method").unwrap_or("GET");
+            let safe = matches!(m, "GET" | "HEAD" | "OPTIONS") && opt(a, "body").is_none();
+            let (r, why) = if safe { (Risk::R1, "read-only request") } else { (Risk::R3, "sends data to another system") };
+            Assessment::new(r, format!("{m} {}", s(a, "url"))).because(why)
+        })
+        .run(|a, c| async move {
+            let secs = a["timeout_secs"].as_u64().unwrap_or(30);
+            let t = std::time::Instant::now();
+            let r = send(&c, opt(&a, "method").unwrap_or("GET"), s(&a, "url"), &a["headers"], opt(&a, "body").map(String::from), secs).await?;
+            let head: String = r.headers.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+            let note = if r.cut { "\n[body cut at 4 MiB]" } else { "" };
+            let text = format!("HTTP {} in {} ms\n{head}\n{}{note}", r.status, t.elapsed().as_millis(), r.body);
+            Ok(ToolOutput::external(text).error(r.status >= 400))
+        }),
+        Tool::new("network", "web_fetch", "Fetch a web page or document and return readable text.", json!({"url": {"type": "string"}}))
+            .risk(Risk::R1)
+            .output("page text")
+            .run(|a, c| async move {
+                let r = send(&c, "GET", s(&a, "url"), &Value::Null, None, 60).await?;
+                let html = r.ctype.contains("html") || r.body.trim_start().to_lowercase().starts_with("<!doctype html");
+                let body = if html { html_to_text(&r.body) } else { r.body };
+                Ok(ToolOutput::external(format!("{} (HTTP {})\n\n{body}", r.url, r.status)).error(r.status >= 400))
+            }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_addresses_are_forbidden() {
+        for a in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "0.0.0.0", "fd00:ec2::254"] {
+            assert!(forbidden(a.parse().unwrap()), "{a}");
+        }
+        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1"] {
+            assert!(!forbidden(a.parse().unwrap()), "{a}");
+        }
+        assert!(private("192.168.0.1".parse().unwrap()) && !private("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn html_becomes_text() {
+        let t = html_to_text(
+            "<html><head><title>x</title></head><h1>제목</h1><p>a &amp; b</p><script>bad()</script><ul><li>하나<li>둘</ul>",
+        );
+        assert!(t.contains("# 제목") && t.contains("a & b") && t.contains("- 하나") && !t.contains("bad"));
+    }
+}

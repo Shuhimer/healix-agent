@@ -1,0 +1,162 @@
+//! Deterministic scripted provider for offline tests and demonstrations.
+//!
+//! The answer depends only on the request, so a resumed conversation continues
+//! exactly where it stopped. A script is a JSON array of rules:
+//!
+//! ```json
+//! [{"when": "disk", "step": 0, "tool_calls": [{"name": "exec", "arguments": {"program": "df"}}]},
+//!  {"when": "disk", "step": 1, "text": "Result: {{last}}"}]
+//! ```
+//!
+//! `when` lists substrings of the latest user text separated by `|`, `system` those of the
+//! system prompt, and `step` the number of assistant messages since that user
+//! text. `error` simulates a failure, `delay_ms` a slow model.
+use crate::types::*;
+use async_trait::async_trait;
+use healix_core::config::ProviderConfig;
+use serde::Deserialize;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    #[serde(default)]
+    when: String,
+    #[serde(default)]
+    system: String,
+    step: Option<usize>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tool_calls: Vec<Call>,
+    /// `timeout`, `unavailable`, `rate_limit`, `malformed`, `auth` or `context`.
+    error: Option<String>,
+    /// Fail only this many times, then behave normally.
+    error_times: Option<u32>,
+    #[serde(default)]
+    delay_ms: u64,
+    #[serde(skip)]
+    failures: AtomicU32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Call {
+    name: String,
+    arguments: serde_json::Value,
+}
+
+pub struct Mock {
+    rules: Vec<Rule>,
+    cfg: ProviderConfig,
+}
+
+impl Mock {
+    pub fn new(cfg: &ProviderConfig) -> Result<Self, ProviderError> {
+        let rules = match &cfg.script {
+            None => vec![],
+            Some(p) => {
+                let s = std::fs::read_to_string(p)
+                    .map_err(|e| ProviderError::NotConfigured(format!("mock script {}: {e}", p.display())))?;
+                serde_json::from_str(&s).map_err(|e| ProviderError::NotConfigured(format!("mock script: {e}")))?
+            }
+        };
+        Ok(Self { rules, cfg: cfg.clone() })
+    }
+}
+
+fn matches(pattern: &str, text: &str) -> bool {
+    // A tiny matcher keeps the regex crate out of this crate: alternatives
+    // separated by `|`, each a plain substring.
+    pattern.is_empty() || pattern.split('|').any(|p| text.contains(p))
+}
+
+#[async_trait]
+impl Provider for Mock {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            tools: true,
+            structured_output: true,
+            context_window: self.cfg.context_window,
+            max_output_tokens: self.cfg.max_output_tokens,
+        }
+    }
+
+    async fn chat(
+        &self,
+        req: &ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        let user_at = req.messages.iter().rposition(|m| matches!(m, Message::User { .. })).unwrap_or(0);
+        let user = req.messages.get(user_at).map_or("", |m| m.text());
+        let step = req.messages.iter().skip(user_at + 1).filter(|m| matches!(m, Message::Assistant { .. })).count();
+        let last = req.messages.last().map_or("", |m| m.text());
+        let rule = self
+            .rules
+            .iter()
+            .find(|r| matches(&r.when, user) && matches(&r.system, &req.system) && r.step.is_none_or(|s| s == step));
+        if let Some(r) = rule {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(r.delay_ms)) => {}
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            }
+            if let Some(e) = &r.error
+                && r.failures.fetch_add(1, Ordering::Relaxed) < r.error_times.unwrap_or(u32::MAX)
+            {
+                let m = "simulated".to_string();
+                return Err(match e.as_str() {
+                    "timeout" => ProviderError::Timeout(m),
+                    "rate_limit" => {
+                        ProviderError::RateLimited { message: m, retry_after: Some(Duration::from_millis(10)) }
+                    }
+                    "malformed" => ProviderError::Malformed(m),
+                    "auth" => ProviderError::Auth(m),
+                    "context" => ProviderError::ContextTooLong(m),
+                    _ => ProviderError::Unavailable(m),
+                });
+            }
+        }
+        let text = match rule {
+            Some(r) => r.text.replace("{{last}}", last).replace("{{user}}", user),
+            None => format!("mock: {last}"),
+        };
+        for word in text.split_inclusive(' ') {
+            sink(StreamEvent::Text(word.into()));
+        }
+        let tool_calls: Vec<ToolCall> = rule
+            .map(|r| r.tool_calls.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                sink(StreamEvent::ToolCall(c.name.clone()));
+                let id = format!("call_{}_{i}", req.messages.len());
+                match &c.arguments {
+                    // A string stands for literally that (possibly invalid) JSON.
+                    serde_json::Value::String(raw) => ToolCall::parse(id, c.name.clone(), raw),
+                    v => ToolCall { id, name: c.name.clone(), arguments: v.clone(), invalid: None },
+                }
+            })
+            .collect();
+        let input: usize = req.messages.iter().map(Message::estimate_tokens).sum();
+        Ok(ChatResponse {
+            stop: if tool_calls.is_empty() { StopReason::End } else { StopReason::ToolUse },
+            usage: Usage {
+                input: input as u64,
+                output: healix_core::text::estimate_tokens(&text) as u64 + 10,
+                cached: 0,
+            },
+            text,
+            tool_calls,
+            meta: serde_json::Value::Null,
+            model: format!("mock/{}", req.model),
+        })
+    }
+
+    async fn models(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(if self.cfg.models.is_empty() { vec!["mock".into()] } else { self.cfg.models.clone() })
+    }
+}

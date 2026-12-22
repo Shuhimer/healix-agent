@@ -3,7 +3,7 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT 
 CREATE TABLE sessions (
   id TEXT PRIMARY KEY, parent_id TEXT, kind TEXT NOT NULL DEFAULT 'chat', title TEXT NOT NULL DEFAULT '',
   workspace TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'interactive',
-  status TEXT NOT NULL DEFAULT 'active', objective TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active', objective TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
   input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX sessions_updated ON sessions(updated_at);

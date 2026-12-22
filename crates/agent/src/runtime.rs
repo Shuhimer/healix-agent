@@ -1,0 +1,731 @@
+//! The agent loop.
+use crate::context;
+use crate::mcp::Mcp;
+use crate::policy::{Decision, PolicyEngine, Risk};
+use crate::session::{Live, Session, SessionInfo, Sessions};
+use crate::skills::Skills;
+use crate::subagent::Subagents;
+use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
+use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
+use crate::{prompt, tools};
+use anyhow::{Context, Result};
+use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
+use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo};
+use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
+use healix_storage::{Db, rusqlite::params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Everything shared by the sessions of one process.
+pub struct Runtime {
+    pub config: Config,
+    pub paths: Paths,
+    pub db: Db,
+    pub sessions: Sessions,
+    pub router: ModelRouter,
+    pub policy: PolicyEngine,
+    pub registry: Registry,
+    pub procs: ProcessManager,
+    pub skills: Skills,
+    pub mcp: Mcp,
+    pub subagents: Subagents,
+    pub host: HostInfo,
+    pub shell: Option<Shell>,
+    pub programs: Vec<String>,
+}
+
+/// Optional programs worth telling the model about.
+const PROGRAMS: &[&str] = &[
+    "git",
+    "curl",
+    "wget",
+    "python3",
+    "python",
+    "node",
+    "npm",
+    "cargo",
+    "go",
+    "java",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "systemctl",
+    "journalctl",
+    "ss",
+    "netstat",
+    "jq",
+    "rg",
+    "nginx",
+    "psql",
+    "mysql",
+    "redis-cli",
+    "openssl",
+    "ssh",
+    "pwsh",
+    "sc",
+    "wmic",
+    "winget",
+    "schtasks",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    Completed,
+    Cancelled,
+    StepBudget,
+    TokenBudget,
+    TimeBudget,
+    /// The model kept repeating itself.
+    Loop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnOutcome {
+    pub session: String,
+    pub text: String,
+    pub stop: StopKind,
+    pub steps: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub model: String,
+}
+
+struct Prepared {
+    call: ToolCall,
+    outcome: Prep,
+}
+enum Prep {
+    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String },
+    Answer(ToolOutput),
+}
+
+impl Runtime {
+    pub fn new(config: Config, paths: Paths, db: Db) -> Result<Arc<Self>> {
+        let mut scrub = config.execution.scrub_env.clone();
+        scrub.extend(config.secret_env_names());
+        let rt = Self {
+            sessions: Sessions { db: db.clone() },
+            router: ModelRouter::new(config.clone()),
+            policy: PolicyEngine::new(&config, &paths, db.clone())?,
+            registry: Registry::default(),
+            procs: ProcessManager::default(),
+            skills: Skills::new(&paths, db.clone()),
+            mcp: Mcp::new(&config, scrub),
+            subagents: Subagents::default(),
+            host: healix_platform::host::info(),
+            shell: Shell::select(&config.execution.shell).ok(),
+            programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
+            config,
+            paths,
+            db,
+        };
+        tools::register(&rt.registry);
+        if !rt.mcp.is_empty() {
+            for t in crate::mcp::resource_tools() {
+                rt.registry.add(t);
+            }
+        }
+        Ok(Arc::new(rt))
+    }
+
+    /// Apply the operator's execution limits to a command.
+    pub fn limit(&self, mut spec: ExecSpec, cwd: &Path, timeout: Option<u64>) -> ExecSpec {
+        let e = &self.config.execution;
+        spec.cwd = Some(cwd.into());
+        spec.timeout = Duration::from_secs(timeout.unwrap_or(e.timeout_secs).clamp(1, e.max_timeout_secs));
+        spec.max_output = e.max_output_bytes;
+        spec.encoding = e.encoding.clone();
+        spec.scrub = e.scrub_env.clone();
+        spec.scrub.extend(self.config.secret_env_names());
+        spec
+    }
+
+    pub fn create_session(&self, kind: &str, workspace: &Path) -> Result<Arc<Session>> {
+        let profile = if kind == "chat" { self.config.policy.profile } else { self.config.policy.daemon_profile };
+        self.open(&self.sessions.create(kind, workspace, profile, None)?)
+    }
+
+    pub fn open(&self, info: &SessionInfo) -> Result<Arc<Session>> {
+        self.open_with(info, None, 0)
+    }
+
+    /// Prepare a stored session for use, repairing an interrupted turn.
+    pub fn open_with(&self, info: &SessionInfo, incident: Option<String>, depth: u8) -> Result<Arc<Session>> {
+        self.sessions.repair(&info.id)?;
+        let mut live = Live::default();
+        if let Some(c) = self.sessions.load_checkpoint(&info.id)? {
+            live.activated = c["state"]["activated"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+        Ok(Arc::new(Session {
+            id: info.id.clone(),
+            workspace: info.workspace.clone().into(),
+            profile: info.profile,
+            incident,
+            depth,
+            live: Mutex::new(live),
+        }))
+    }
+
+    pub async fn run_turn(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        input: &str,
+        ui: Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        self.run_turn_for("default", s, input, ui, cancel).await
+    }
+
+    /// Process one user message to completion. An empty `input` continues an
+    /// interrupted turn.
+    pub async fn run_turn_for(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        input: &str,
+        ui: Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        // Fail before recording anything if no model can answer.
+        self.router.resolve(task)?;
+        self.sessions.repair(&s.id)?;
+        if !input.is_empty() {
+            self.sessions.set_objective(&s.id, &redact(input))?;
+            self.sessions.append(&s.id, &Message::user(redact(input)))?;
+        }
+        if !self.mcp.is_empty() {
+            self.mcp.connect_all(self).await;
+        }
+        let r = self.run_loop(task, s, ui, cancel).await;
+        self.checkpoint(s, "idle", 0)?;
+        r
+    }
+
+    fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
+        let activated = s.live().activated.clone();
+        self.sessions.checkpoint(&s.id, phase, step, &json!({"activated": activated, "incident": s.incident}))
+    }
+
+    async fn run_loop(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        ui: Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<TurnOutcome> {
+        let started = Instant::now();
+        let cfg = &self.config.agent;
+        let caps = self.router.capabilities(task)?;
+        let window = caps.context_window.saturating_sub(caps.max_output_tokens as usize).max(2048);
+        let mut out = TurnOutcome {
+            session: s.id.clone(),
+            text: String::new(),
+            stop: StopKind::Completed,
+            steps: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            model: String::new(),
+        };
+        let mut repeats: HashMap<String, u32> = HashMap::new();
+        let (mut overflow, mut continued) = (0, 0);
+        loop {
+            if cancel.is_cancelled() {
+                out.stop = StopKind::Cancelled;
+                return Ok(out);
+            }
+            let limit = if out.steps >= cfg.max_steps {
+                Some(StopKind::StepBudget)
+            } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens {
+                Some(StopKind::TokenBudget)
+            } else if started.elapsed() >= Duration::from_secs(cfg.max_turn_secs) {
+                Some(StopKind::TimeBudget)
+            } else if out.stop == StopKind::Loop {
+                Some(StopKind::Loop)
+            } else {
+                None
+            };
+            self.checkpoint(s, "model", out.steps)?;
+            match context::compact(self, s, window, false, cancel).await {
+                Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
+                Ok(None) => {}
+                Err(_) if cancel.is_cancelled() => continue,
+                Err(e) => return Err(e),
+            }
+            let info = self.sessions.get(&s.id)?;
+            let mut messages = context::assemble(&info, &self.sessions.active(&s.id)?);
+            if let Some(l) = limit {
+                messages.push(Message::user(format!(
+                    "[System notice: the {l:?} limit of this turn is reached and no more tools can run. State what was done, \
+                     what was verified, what remains and the next step.]"
+                )));
+            }
+            let latest = messages
+                .iter()
+                .rev()
+                .find_map(|m| if let Message::User { text } = m { Some(text.as_str()) } else { None });
+            let system = prompt::system(self, s, latest.unwrap_or(""));
+            let context_tokens = context::tokens(&messages) + text::estimate_tokens(&system);
+            let req = ChatRequest {
+                system,
+                tools: if limit.is_some() { vec![] } else { self.tool_specs(s) },
+                messages,
+                ..Default::default()
+            };
+            let sink_ui = ui.clone();
+            let sink = move |e: StreamEvent| match e {
+                StreamEvent::Text(delta) => sink_ui.event(AgentEvent::Text { delta }),
+                StreamEvent::ToolCall(_) => {}
+                StreamEvent::Retry { reason, delay } => {
+                    sink_ui.event(AgentEvent::TextReset);
+                    let message = format!("{reason}; retrying in {:.1}s", delay.as_secs_f64());
+                    sink_ui.event(AgentEvent::Notice { message });
+                }
+                StreamEvent::Fallback { from, to } => {
+                    sink_ui.event(AgentEvent::TextReset);
+                    sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
+                }
+            };
+            let resp = match self.router.chat(task, req, &sink, cancel).await {
+                Ok(r) => r,
+                Err(ProviderError::Cancelled) => continue,
+                Err(ProviderError::ContextTooLong(m)) if overflow < 2 => {
+                    overflow += 1;
+                    tracing::warn!("context overflow: {m}");
+                    match context::compact(self, s, window / (1 + overflow), true, cancel).await? {
+                        Some((before, after)) => ui.event(AgentEvent::Compacted { before, after }),
+                        None => return Err(ProviderError::ContextTooLong(m).into()),
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            out.steps += 1;
+            out.input_tokens += resp.usage.input;
+            out.output_tokens += resp.usage.output;
+            out.model = resp.model.clone();
+            self.sessions.add_usage(&s.id, &resp.usage)?;
+            ui.event(AgentEvent::Usage {
+                model: resp.model.clone(),
+                input: out.input_tokens,
+                output: out.output_tokens,
+                context_tokens,
+                context_window: caps.context_window,
+            });
+            let calls = if limit.is_some() { vec![] } else { resp.tool_calls.clone() };
+            // A call cut off by the output limit is incomplete; do not run it.
+            let cut = resp.stop == StopReason::Length;
+            let calls = if cut { vec![] } else { calls };
+            if !(resp.text.is_empty() && calls.is_empty()) {
+                self.sessions.append(
+                    &s.id,
+                    &Message::Assistant {
+                        text: redact(&resp.text),
+                        tool_calls: redact_calls(&calls),
+                        meta: resp.meta.clone(),
+                    },
+                )?;
+            }
+            out.text = resp.text.clone();
+            if let Some(l) = limit {
+                out.stop = l;
+                return Ok(out);
+            }
+            if cut && continued < 3 {
+                continued += 1;
+                self.sessions.append(
+                    &s.id,
+                    &Message::user("[System notice: your output reached the length limit and was cut off. Continue, in smaller steps.]"),
+                )?;
+                continue;
+            }
+            if calls.is_empty() {
+                if resp.stop == StopReason::Refusal && out.text.is_empty() {
+                    out.text = "The model declined to answer.".into();
+                }
+                return Ok(out);
+            }
+            self.checkpoint(s, "tools", out.steps)?;
+            let looping = self.execute(s, calls, &ui, cancel, &mut repeats).await?;
+            if looping {
+                out.stop = StopKind::Loop;
+            }
+        }
+    }
+
+    fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
+        let on = s.live().activated.clone();
+        self.registry
+            .all()
+            .iter()
+            .filter(|t| (t.core || on.contains(&t.name)) && self.policy.tool_available(&t.name))
+            .map(|t| t.spec())
+            .collect()
+    }
+
+    /// Run the calls of one model response and store a result for each, in
+    /// order. Neighbouring read-only calls run in parallel; changes run alone.
+    async fn execute(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        calls: Vec<ToolCall>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+        repeats: &mut HashMap<String, u32>,
+    ) -> Result<bool> {
+        let mut looping = false;
+        let mut batch: Vec<Prepared> = vec![];
+        let max = self.config.agent.max_identical_calls;
+        for call in calls {
+            let key = format!("{} {}", call.name, call.arguments);
+            let n = repeats.entry(key).or_default();
+            *n += 1;
+            looping |= *n > max * 2;
+            let p = if *n > max {
+                let m = format!(
+                    "This exact call was already made {} times in this turn. Its result will not change by repeating it. \
+                     Use a different approach, or finish and report.",
+                    *n - 1
+                );
+                Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) }
+            } else {
+                // Finish pending reads first if this one may prompt or change something.
+                let ctx = self.ctx(s, ui, cancel, &call);
+                let quiet = self
+                    .registry
+                    .get(&call.name)
+                    .is_some_and(|t| call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates);
+                if !quiet {
+                    self.flush(s, &mut batch, ui, cancel).await?;
+                }
+                self.prepare(s, call, ui, cancel).await?
+            };
+            let alone = matches!(p.outcome, Prep::Run { mutates: true, .. });
+            batch.push(p);
+            if alone || batch.len() >= self.config.agent.max_parallel_tools {
+                self.flush(s, &mut batch, ui, cancel).await?;
+            }
+        }
+        self.flush(s, &mut batch, ui, cancel).await?;
+        Ok(looping)
+    }
+
+    fn ctx(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+        call: &ToolCall,
+    ) -> ToolCtx {
+        ToolCtx {
+            rt: self.clone(),
+            session: s.clone(),
+            ui: ui.clone(),
+            cancel: cancel.clone(),
+            call_id: call.id.clone(),
+        }
+    }
+
+    /// Validate and authorize one call, and record that it is about to start.
+    async fn prepare(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        call: ToolCall,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<Prepared> {
+        let fail = |call, m: String| Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) });
+        if cancel.is_cancelled() {
+            return fail(call, "NOT EXECUTED: cancelled by the operator.".into());
+        }
+        let Some(tool) = self.registry.get(&call.name) else {
+            let near: Vec<String> = self.registry.search(&call.name, 3).iter().map(|t| t.name.clone()).collect();
+            let m = format!(
+                "There is no tool named {:?}. Similar: {}. Use tool_search to find tools.",
+                call.name,
+                near.join(", ")
+            );
+            return fail(call, m);
+        };
+        if let Some(raw) = &call.invalid {
+            let m = format!("The arguments are not a valid JSON object: {}", text::fit(raw, 300));
+            return fail(call, m);
+        }
+        if let Err(e) = tool.validate(&call.arguments) {
+            // The model may have guessed the schema of a tool it has not loaded.
+            s.live().activated.insert(tool.name.clone());
+            let m = format!("Invalid arguments: {e}\nExpected schema: {}", tool.schema);
+            return fail(call, m);
+        }
+        let ctx = self.ctx(s, ui, cancel, &call);
+        let a = tool.assessment(&call.arguments, &ctx);
+        let summary = redact(&a.summary);
+        let exec_id = new_id("exe");
+        let record = |status: &str, note: &str| {
+            self.db.exec(
+                "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,summary,started_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    exec_id, s.id, call.id, tool.name, a.risk.to_string(), a.mutates,
+                    text::truncate_middle(&healix_core::redact::redact_json(&call.arguments).to_string(), 8000).0,
+                    status, format!("{summary}{note}"), now()
+                ],
+            )
+        };
+        let audit = |action: &str, extra: Value| {
+            self.db.audit(
+                &ctx.actor(),
+                action,
+                &tool.name,
+                &json!({"summary": summary, "risk": a.risk, "profile": s.profile, "detail": extra}),
+            )
+        };
+        let denied = match self.policy.decide(&tool.name, &a, s.profile, &s.workspace) {
+            Decision::Allow => None,
+            Decision::Deny { reason } => {
+                Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
+            }
+            Decision::Ask { risk, reason } => {
+                let scope = a.scope.clone().filter(|_| risk < Risk::R4);
+                if scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
+                    None
+                } else {
+                    self.ask_operator(&ctx, &tool, &call.arguments, risk, &summary, &reason, scope).await?
+                }
+            }
+        };
+        if let Some(why) = denied {
+            record("denied", "")?;
+            audit("tool.denied", json!(why))?;
+            ui.event(AgentEvent::ToolFinished {
+                call_id: call.id.clone(),
+                tool: tool.name.clone(),
+                ok: false,
+                preview: why.clone(),
+                duration_ms: 0,
+            });
+            return fail(call, why);
+        }
+        // Written before the call runs, so that a crash leaves evidence of it.
+        record("started", "")?;
+        if a.mutates || a.risk > Risk::R0 {
+            audit("tool.start", Value::Null)?;
+        }
+        ui.event(AgentEvent::ToolStarted {
+            call_id: call.id.clone(),
+            tool: tool.name.clone(),
+            summary: summary.clone(),
+            risk: a.risk.to_string(),
+        });
+        Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary } })
+    }
+
+    /// Obtain an operator's decision. `None` means approved.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_operator(
+        &self,
+        ctx: &ToolCtx,
+        tool: &Tool,
+        args: &Value,
+        risk: Risk,
+        summary: &str,
+        reason: &str,
+        scope: Option<String>,
+    ) -> Result<Option<String>> {
+        let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
+        if self.db.consume_approval(&fp)? {
+            return Ok(None);
+        }
+        let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
+        let id = self.db.request_approval(
+            &ctx.session.id,
+            ctx.session.incident.as_deref(),
+            &tool.name,
+            args,
+            &risk.to_string(),
+            &fp,
+            reason,
+            ttl,
+        )?;
+        let req = ApprovalRequest {
+            id: id.clone(),
+            tool: tool.name.clone(),
+            summary: summary.into(),
+            risk: risk.to_string(),
+            reason: reason.into(),
+            args: healix_core::redact::redact_json(args),
+            can_remember: scope.is_some(),
+        };
+        let me = healix_platform::sys::username();
+        let answer = tokio::select! {
+            a = ctx.ui.approve(&req) => a,
+            _ = ctx.cancel.cancelled() => Approval::Deny,
+        };
+        match answer {
+            Approval::Once | Approval::Session => {
+                if answer == Approval::Session
+                    && let Some(sc) = scope
+                {
+                    ctx.session.live().allowed.insert(sc);
+                }
+                self.db.decide_approval(&id, true, &me)?;
+                self.db.consume_approval(&fp)?;
+                return Ok(None);
+            }
+            Approval::Deny => {
+                self.db.decide_approval(&id, false, &me)?;
+                return Ok(Some("DENIED by the operator. Ask what they would prefer instead of retrying.".into()));
+            }
+            Approval::Unavailable => {}
+        }
+        ctx.ui.event(AgentEvent::ApprovalPending {
+            id: id.clone(),
+            tool: tool.name.clone(),
+            summary: summary.into(),
+            risk: risk.to_string(),
+            reason: reason.into(),
+        });
+        // Wait for a decision made elsewhere, e.g. `approval approve`.
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = ctx.cancel.cancelled() => {
+                    self.db.decide_approval(&id, false, "cancelled")?;
+                    return Ok(Some("NOT EXECUTED: cancelled while waiting for approval.".into()));
+                }
+            }
+            match self.db.approval_status(&id)?.as_str() {
+                "pending" => {}
+                "approved" if self.db.consume_approval(&fp)? => return Ok(None),
+                "denied" => return Ok(Some("DENIED by the operator.".into())),
+                _ => {
+                    return Ok(Some(format!(
+                        "NOT APPROVED: nobody decided request {id} in time. Continue with work that needs no approval and report what is waiting."
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn flush(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        batch: &mut Vec<Prepared>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let work = std::mem::take(batch).into_iter().map(|p| async move {
+            let out = match p.outcome {
+                Prep::Answer(o) => o,
+                Prep::Run { tool, exec_id, summary, .. } => {
+                    self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await?
+                }
+            };
+            Ok::<_, anyhow::Error>((p.call, out))
+        });
+        for r in futures::future::join_all(work).await {
+            let (call, out) = r?;
+            self.sessions.append(
+                &s.id,
+                &Message::Tool { call_id: call.id, name: call.name, content: out.text, is_error: out.is_error },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        call: &ToolCall,
+        tool: &Tool,
+        exec_id: &str,
+        summary: &str,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        let t = Instant::now();
+        let ctx = self.ctx(s, ui, &cancel.child_token(), call);
+        let inner = ctx.cancel.clone();
+        // Tools with their own `timeout_secs` argument get a little longer
+        // than they ask for, so that they can report the timeout themselves.
+        let own = call.arguments["timeout_secs"].as_u64().unwrap_or(0).min(self.config.execution.max_timeout_secs);
+        let limit = tool.timeout.max(Duration::from_secs(own + 15));
+        // A separate task contains panics to this one call.
+        let mut job = tokio::spawn(tool.call(call.arguments.clone(), ctx));
+        let r = tokio::select! {
+            r = &mut job => r.unwrap_or_else(|e| Err(anyhow::anyhow!("the tool crashed: {e}"))),
+            _ = tokio::time::sleep(limit) => {
+                inner.cancel();
+                if tokio::time::timeout(Duration::from_secs(10), &mut job).await.is_err() { job.abort(); }
+                Err(anyhow::anyhow!("timed out after {}s", limit.as_secs()))
+            }
+        };
+        let mut out = r.unwrap_or_else(|e| ToolOutput::text(format!("Error: {e:#}")).error(true));
+        out.text = redact(&out.text);
+        let max = self.config.agent.max_result_bytes;
+        if out.text.len() > max {
+            let file = self.paths.artifacts().join(format!("{exec_id}.txt"));
+            std::fs::write(&file, &out.text).with_context(|| format!("saving {}", file.display()))?;
+            let (short, _) = text::truncate_middle(&out.text, max);
+            out.text = format!(
+                "{short}\n[Full output, {} bytes: {}. Use read or grep on that file.]",
+                out.text.len(),
+                file.display()
+            );
+        }
+        let ms = t.elapsed().as_millis() as u64;
+        let first: String = out.text.lines().take(12).collect::<Vec<_>>().join("\n");
+        ui.event(AgentEvent::ToolFinished {
+            call_id: call.id.clone(),
+            tool: tool.name.clone(),
+            ok: !out.is_error,
+            preview: text::truncate_middle(&first, 1500).0,
+            duration_ms: ms,
+        });
+        self.db.exec(
+            "UPDATE tool_executions SET status=?2, duration_ms=?3, finished_at=?4 WHERE id=?1",
+            params![exec_id, if out.is_error { "error" } else { "ok" }, ms as i64, now()],
+        )?;
+        tracing::info!(session = %s.id, tool = %tool.name, ok = !out.is_error, ms, "{summary}");
+        if out.untrusted {
+            out.text = prompt::untrusted(&tool.name, &out.text);
+        }
+        Ok(out)
+    }
+
+    pub async fn shutdown(&self) {
+        self.procs.stop_all().await;
+        self.mcp.shutdown().await;
+    }
+}
+
+fn redact_calls(calls: &[ToolCall]) -> Vec<ToolCall> {
+    calls.iter().map(|c| ToolCall { arguments: healix_core::redact::redact_json(&c.arguments), ..c.clone() }).collect()
+}
+
+/// Identifies one exact action, for single-use approvals.
+pub fn fingerprint(tool: &str, args: &Value, workspace: &Path) -> String {
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => {
+                let mut k: Vec<_> = o.iter().collect();
+                k.sort_by_key(|(k, _)| k.as_str());
+                Value::Array(k.into_iter().map(|(k, v)| json!([k, sorted(v)])).collect())
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            v => v.clone(),
+        }
+    }
+    sha256_hex(json!([tool, sorted(args), workspace.to_string_lossy()]).to_string())
+}

@@ -31,10 +31,8 @@ pub fn run(
         cmd.cwd(d);
     }
     let probe = crate::ExecSpec { scrub: scrub.to_vec(), ..crate::ExecSpec::new("", [""; 0]) };
-    for (k, _) in std::env::vars_os() {
-        if probe.is_scrubbed(&k) {
-            cmd.env_remove(k);
-        }
+    for k in probe.scrubbed_names() {
+        cmd.env_remove(k);
     }
     cmd.env(healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX), "1");
     cmd.env("TERM", "xterm");

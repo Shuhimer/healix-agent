@@ -1,0 +1,271 @@
+//! Chat Completions adapter for OpenAI, DeepSeek, vLLM and compatible servers.
+use crate::{sse, types::*};
+use async_trait::async_trait;
+use healix_core::config::ProviderConfig;
+use serde_json::{Map, Value, json};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+pub struct OpenAi {
+    http: reqwest::Client,
+    base: String,
+    cfg: ProviderConfig,
+    key: Option<String>,
+    name: String,
+}
+
+impl OpenAi {
+    pub fn new(name: &str, cfg: &ProviderConfig, key: Option<String>) -> Result<Self, ProviderError> {
+        Ok(Self {
+            http: crate::http_client()
+                .timeout(Duration::from_secs(cfg.request_timeout_secs))
+                .build()
+                .map_err(ProviderError::from_reqwest)?,
+            base: cfg.base_url.trim_end_matches('/').to_string(),
+            cfg: cfg.clone(),
+            key,
+            name: name.into(),
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut r = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(k) = &self.key {
+            r = r.bearer_auth(k);
+        }
+        for (k, v) in &self.cfg.headers {
+            r = r.header(k, v);
+        }
+        r
+    }
+
+    fn body(&self, req: &ChatRequest) -> Value {
+        let mut messages = vec![];
+        if !req.system.is_empty() {
+            messages.push(json!({"role": "system", "content": req.system}));
+        }
+        for m in &req.messages {
+            messages.push(match m {
+                Message::User { text } => json!({"role": "user", "content": text}),
+                Message::Assistant { text, tool_calls, meta } => {
+                    let mut o = json!({"role": "assistant", "content": text});
+                    if !tool_calls.is_empty() {
+                        o["tool_calls"] = tool_calls
+                            .iter()
+                            .map(|c| {
+                                json!({"id": c.id, "type": "function",
+                                    "function": {"name": c.name, "arguments": c.arguments_json()}})
+                            })
+                            .collect();
+                        // DeepSeek reasoning models reject a tool-call turn
+                        // that is replayed without its reasoning.
+                        if let Some(r) = meta.get("reasoning_content") {
+                            o["reasoning_content"] = r.clone();
+                        }
+                    }
+                    o
+                }
+                Message::Tool { call_id, content, .. } => {
+                    json!({"role": "tool", "tool_call_id": call_id, "content": content})
+                }
+            });
+        }
+        let mut b = json!({"model": req.model, "messages": messages});
+        b[&self.cfg.max_tokens_field] = json!(req.max_output_tokens.unwrap_or(self.cfg.max_output_tokens));
+        if let Some(t) = self.cfg.temperature {
+            b["temperature"] = json!(t);
+        }
+        if self.cfg.supports_tools && !req.tools.is_empty() {
+            b["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"type": "function",
+                    "function": {"name": t.name, "description": t.description, "parameters": t.schema}})
+                })
+                .collect();
+        }
+        if let Some(schema) = &req.json_schema {
+            // JSON mode is the common denominator; the schema goes in the prompt.
+            b["response_format"] = json!({"type": "json_object"});
+            if let Some(m) = b["messages"].as_array_mut() {
+                m.push(json!({"role": "user", "content":
+                    format!("Answer with one JSON object matching this JSON Schema and nothing else:\n{schema}")}));
+            }
+        }
+        if self.cfg.supports_streaming {
+            b["stream"] = json!(true);
+            b["stream_options"] = json!({"include_usage": true});
+        }
+        for (k, v) in &self.cfg.extra_body {
+            b[k] = v.clone();
+        }
+        b
+    }
+}
+
+/// Accumulates a response from streamed deltas or one complete message.
+#[derive(Default)]
+struct Acc {
+    text: String,
+    reasoning: String,
+    calls: Vec<(String, String, String)>,
+    /// Stream index of each entry in `calls`.
+    index: Vec<u64>,
+    usage: Usage,
+    finish: Option<String>,
+}
+
+impl Acc {
+    fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
+            return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg)));
+        }
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            self.usage = Usage {
+                input: n("prompt_tokens"),
+                output: n("completion_tokens"),
+                cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(n("prompt_cache_hit_tokens")),
+            };
+        }
+        let Some(choice) = v["choices"].get(0) else { return Ok(()) };
+        if let Some(f) = choice["finish_reason"].as_str() {
+            self.finish = Some(f.into());
+        }
+        let d = choice.get("delta").or(choice.get("message")).unwrap_or(&Value::Null);
+        if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+            self.text.push_str(t);
+            sink(StreamEvent::Text(t.into()));
+        }
+        if let Some(r) = d["reasoning_content"].as_str() {
+            self.reasoning.push_str(r);
+        }
+        for (pos, c) in d["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let id = c["id"].as_str().filter(|s| !s.is_empty());
+            // Some servers omit the index. A new id then means a new call.
+            let idx = c["index"].as_u64().unwrap_or_else(|| match id {
+                Some(id) => match self.calls.iter().position(|x| x.0 == id) {
+                    Some(p) => self.index[p],
+                    None => self.index.iter().max().map_or(0, |m| m + 1),
+                },
+                None => self.index.last().copied().unwrap_or(pos as u64),
+            });
+            let at = self.index.iter().position(|i| *i == idx).unwrap_or_else(|| {
+                self.index.push(idx);
+                self.calls.push(Default::default());
+                self.calls.len() - 1
+            });
+            let slot = &mut self.calls[at];
+            if let Some(id) = id {
+                slot.0 = id.into();
+            }
+            let f = &c["function"];
+            if let Some(n) = f["name"].as_str().filter(|n| !n.is_empty())
+                && slot.1.is_empty()
+            {
+                slot.1 = n.into();
+                sink(StreamEvent::ToolCall(n.into()));
+            }
+            match &f["arguments"] {
+                Value::String(s) => slot.2.push_str(s),
+                o @ Value::Object(_) => slot.2 = o.to_string(),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, model: String) -> Result<ChatResponse, ProviderError> {
+        if self.finish.is_none() && self.text.is_empty() && self.calls.is_empty() {
+            return Err(ProviderError::Malformed("the response ended without any content".into()));
+        }
+        let length = self.finish.as_deref() == Some("length");
+        let tool_calls: Vec<ToolCall> = self
+            .calls
+            .into_iter()
+            .filter(|c| !c.1.is_empty())
+            .map(|(id, name, args)| {
+                let id = if id.is_empty() { healix_core::new_id("call") } else { id };
+                ToolCall::parse(id, name, &args)
+            })
+            .collect();
+        let stop = match self.finish.as_deref() {
+            _ if !tool_calls.is_empty() && !length => StopReason::ToolUse,
+            Some("stop") => StopReason::End,
+            Some("length") => StopReason::Length,
+            Some("content_filter") => StopReason::Refusal,
+            // The connection closed early: treat a partial answer as failure.
+            None => return Err(ProviderError::Network("the stream ended before the answer was complete".into())),
+            _ => StopReason::Other,
+        };
+        let mut meta = Map::new();
+        if !self.reasoning.is_empty() && !tool_calls.is_empty() {
+            meta.insert("reasoning_content".into(), json!(self.reasoning));
+        }
+        let meta = if meta.is_empty() { Value::Null } else { Value::Object(meta) };
+        Ok(ChatResponse { text: self.text, tool_calls, meta, usage: self.usage, stop, model })
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAi {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: self.cfg.supports_streaming,
+            tools: self.cfg.supports_tools,
+            structured_output: true,
+            context_window: self.cfg.context_window,
+            max_output_tokens: self.cfg.max_output_tokens,
+        }
+    }
+
+    async fn chat(
+        &self,
+        req: &ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        let send = self.request(reqwest::Method::POST, "/chat/completions").json(&self.body(req)).send();
+        let resp = tokio::select! {
+            r = send => r.map_err(ProviderError::from_reqwest)?,
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        };
+        if !resp.status().is_success() {
+            return Err(ProviderError::from_response(resp).await);
+        }
+        let mut acc = Acc::default();
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
+        if is_sse {
+            sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), cancel, |data| {
+                if data.trim() == "[DONE]" {
+                    return Ok(());
+                }
+                acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
+            })
+            .await?;
+        } else {
+            let body = tokio::select! {
+                b = resp.text() => b.map_err(ProviderError::from_reqwest)?,
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            };
+            acc.apply(&serde_json::from_str(&body).map_err(bad)?, sink)?;
+        }
+        acc.finish(format!("{}/{}", self.name, req.model))
+    }
+
+    async fn models(&self) -> Result<Vec<String>, ProviderError> {
+        let r = self.request(reqwest::Method::GET, "/models").send().await.map_err(ProviderError::from_reqwest)?;
+        if !r.status().is_success() {
+            return Err(ProviderError::from_response(r).await);
+        }
+        let v: Value = r.json().await.map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    }
+}

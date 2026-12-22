@@ -1,0 +1,279 @@
+//! Model selection, bounded retries, circuit breaking and fallback.
+use crate::types::*;
+use healix_core::config::Config;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Consecutive failed requests that open a provider's circuit.
+const BREAKER_FAILURES: u32 = 3;
+const BREAKER_OPEN: Duration = Duration::from_secs(60);
+const MAX_DELAY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+impl std::fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.provider, self.model)
+    }
+}
+
+#[derive(Default)]
+struct Breaker {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
+pub struct ModelRouter {
+    config: Config,
+    clients: Mutex<HashMap<String, Arc<dyn Provider>>>,
+    breakers: Mutex<HashMap<String, Breaker>>,
+    /// Replaces the configured default for this process.
+    selected: Mutex<Option<ModelRef>>,
+}
+
+impl ModelRouter {
+    pub fn new(config: Config) -> Self {
+        Self { config, clients: Default::default(), breakers: Default::default(), selected: Default::default() }
+    }
+
+    pub fn configured(&self) -> bool {
+        self.resolve("default").is_ok()
+    }
+
+    /// Parse `provider/model`, or a bare model of the default provider.
+    pub fn parse(&self, s: &str) -> Result<ModelRef, ProviderError> {
+        let (provider, model) = match s.split_once('/') {
+            // vLLM model names contain slashes; only split on a known provider.
+            Some((p, m)) if self.config.providers.contains_key(p) => (p, m),
+            _ => (self.config.model.provider.as_str(), s),
+        };
+        if !self.config.providers.contains_key(provider) || model.is_empty() {
+            return Err(ProviderError::NotConfigured(if provider.is_empty() {
+                "no model provider is configured".into()
+            } else {
+                format!("unknown provider or model in {s:?}")
+            }));
+        }
+        Ok(ModelRef { provider: provider.into(), model: model.into() })
+    }
+
+    pub fn select(&self, s: &str) -> Result<ModelRef, ProviderError> {
+        let m = self.parse(s)?;
+        *self.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+        Ok(m)
+    }
+
+    /// The model for a kind of task, or the default model.
+    pub fn resolve(&self, task: &str) -> Result<ModelRef, ProviderError> {
+        if let Some(m) = self.config.model.tasks.get(task) {
+            return self.parse(m);
+        }
+        if let Some(m) = self.selected.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(m);
+        }
+        self.parse(&self.config.model.name)
+    }
+
+    pub fn client(&self, provider: &str) -> Result<Arc<dyn Provider>, ProviderError> {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = clients.get(provider) {
+            return Ok(c.clone());
+        }
+        let cfg = self
+            .config
+            .providers
+            .get(provider)
+            .ok_or_else(|| ProviderError::NotConfigured(format!("unknown provider {provider:?}")))?;
+        let c = crate::create(provider, cfg)?;
+        clients.insert(provider.into(), c.clone());
+        Ok(c)
+    }
+
+    pub fn capabilities(&self, task: &str) -> Result<Capabilities, ProviderError> {
+        Ok(self.client(&self.resolve(task)?.provider)?.capabilities())
+    }
+
+    /// Send a request for `task`, retrying and falling back as configured.
+    pub async fn chat(
+        &self,
+        task: &str,
+        mut req: ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        let mut chain = vec![self.resolve(task)?];
+        for f in &self.config.model.fallback {
+            let m = self.parse(f)?;
+            if !chain.contains(&m) {
+                chain.push(m);
+            }
+        }
+        let mut last = None;
+        for (i, m) in chain.iter().enumerate() {
+            if i > 0 {
+                sink(StreamEvent::Fallback { from: chain[i - 1].to_string(), to: m.to_string() });
+            }
+            req.model = m.model.clone();
+            match self.attempt(m, &req, sink, cancel).await {
+                Ok(r) => return Ok(r),
+                Err(e) if e.try_fallback() => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or(ProviderError::NotConfigured("no model".into())))
+    }
+
+    async fn attempt(
+        &self,
+        m: &ModelRef,
+        req: &ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        if self.is_open(&m.provider) {
+            return Err(ProviderError::Unavailable(format!("{} is paused after repeated failures", m.provider)));
+        }
+        let client = self.client(&m.provider)?;
+        let max = self.config.providers.get(&m.provider).map_or(0, |p| p.max_retries);
+        let mut n = 0;
+        loop {
+            let err = match client.chat(req, sink, cancel).await {
+                Ok(r) => {
+                    self.breakers.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.provider);
+                    return Ok(r);
+                }
+                Err(e) => e,
+            };
+            if !err.retryable() || n >= max {
+                if err.retryable() {
+                    self.record_failure(&m.provider);
+                }
+                return Err(err);
+            }
+            let delay = backoff(n, &err);
+            sink(StreamEvent::Retry { reason: err.to_string(), delay });
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            }
+            n += 1;
+        }
+    }
+
+    fn is_open(&self, provider: &str) -> bool {
+        let mut b = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = b.get_mut(provider) else { return false };
+        match b.open_until {
+            Some(t) if t > Instant::now() => true,
+            // Half open: the next failure reopens it immediately.
+            Some(_) => {
+                b.open_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_failure(&self, provider: &str) {
+        let mut b = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let b = b.entry(provider.into()).or_default();
+        b.failures += 1;
+        if b.failures >= BREAKER_FAILURES {
+            b.open_until = Some(Instant::now() + BREAKER_OPEN);
+            tracing::warn!(provider, "circuit opened after repeated failures");
+        }
+    }
+}
+
+/// Exponential backoff with jitter; a server-provided delay wins.
+fn backoff(attempt: u32, err: &ProviderError) -> Duration {
+    if let ProviderError::RateLimited { retry_after: Some(d), .. } = err {
+        return (*d).min(MAX_DELAY);
+    }
+    let base = Duration::from_millis(500) * 2u32.pow(attempt.min(7));
+    // The clock's low bits are random enough to spread clients out.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    base.min(MAX_DELAY).mul_f64(0.75 + f64::from(nanos % 1000) / 2000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router(extra: &str, script: &str) -> (ModelRouter, tempfile_dir::Dir) {
+        let dir = tempfile_dir::Dir::new();
+        let f = dir.0.join("s.json");
+        std::fs::write(&f, script).unwrap();
+        let src = format!(
+            "[model]\nprovider='a'\nname='m'\n{extra}\n[providers.a]\nkind='mock'\nmax_retries=2\nscript='{}'\n[providers.b]\nkind='mock'\n",
+            f.display()
+        );
+        (ModelRouter::new(Config::parse(&src, &f).unwrap()), dir)
+    }
+    mod tempfile_dir {
+        pub struct Dir(pub std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let p = std::env::temp_dir().join(healix_core::new_id("t"));
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn ask(s: &str) -> ChatRequest {
+        ChatRequest { messages: vec![Message::user(s)], ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn retries_then_succeeds() {
+        let (r, _d) = router("", r#"[{"when":"x","error":"rate_limit","error_times":2,"text":"ok"}]"#);
+        let retries = Mutex::new(0);
+        let sink = |e| {
+            if let StreamEvent::Retry { .. } = e {
+                *retries.lock().unwrap() += 1;
+            }
+        };
+        let out = r.chat("default", ask("x"), &sink, &CancellationToken::new()).await.unwrap();
+        assert_eq!((out.text.as_str(), *retries.lock().unwrap()), ("ok", 2));
+    }
+
+    #[tokio::test]
+    async fn falls_back_on_outage_but_not_on_bad_requests() {
+        let s = r#"[{"when":"x","error":"rate_limit"},{"when":"y","error":"context"}]"#;
+        let (r, _d) = router("fallback=['b/other']", s);
+        let c = CancellationToken::new();
+        assert_eq!(r.chat("default", ask("x"), &|_| {}, &c).await.unwrap().model, "mock/other");
+        assert!(matches!(r.chat("default", ask("y"), &|_| {}, &c).await, Err(ProviderError::ContextTooLong(_))));
+    }
+
+    #[tokio::test]
+    async fn breaker_opens_after_repeated_failures() {
+        let (r, _d) = router("", r#"[{"when":"x","error":"rate_limit"}]"#);
+        let c = CancellationToken::new();
+        for _ in 0..BREAKER_FAILURES {
+            assert!(matches!(r.chat("default", ask("x"), &|_| {}, &c).await, Err(ProviderError::RateLimited { .. })));
+        }
+        assert!(matches!(r.chat("default", ask("x"), &|_| {}, &c).await, Err(ProviderError::Unavailable(_))));
+    }
+
+    #[test]
+    fn model_references_with_slashes() {
+        let (r, _d) = router("tasks={report='b/big'}", "[]");
+        assert_eq!(r.parse("Qwen/Qwen3").unwrap(), ModelRef { provider: "a".into(), model: "Qwen/Qwen3".into() });
+        assert_eq!(r.resolve("report").unwrap().to_string(), "b/big");
+        assert_eq!(r.resolve("investigate").unwrap().to_string(), "a/m");
+        assert!(matches!(ModelRouter::new(Config::default()).resolve("x"), Err(ProviderError::NotConfigured(_))));
+    }
+}

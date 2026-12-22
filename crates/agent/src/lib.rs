@@ -1,1 +1,21 @@
+//! The coding agent: tool registry, policy, sessions, context management and
+//! the execution loop.
+pub mod command;
+pub mod context;
+pub mod mcp;
+pub mod memory;
+pub mod policy;
+pub mod prompt;
+pub mod runtime;
+pub mod session;
+pub mod skills;
+pub mod subagent;
+pub mod tool;
+pub mod tools;
+pub mod ui;
 
+pub use policy::{Assessment, Decision, PolicyEngine, Risk};
+pub use runtime::{Runtime, StopKind, TurnOutcome};
+pub use session::{SessionInfo, Sessions};
+pub use tool::{Registry, Tool, ToolCtx, ToolOutput};
+pub use ui::{AgentEvent, Approval, ApprovalRequest, QuietUi, Ui};
