@@ -1,0 +1,66 @@
+[
+  {
+    "id": "R-01",
+    "title": "Remote daemons over SSH",
+    "description": "Bridge over the system's ssh with identity check and resumption.",
+    "phase": 4,
+    "priority": "P0",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Unknown and changed host keys are refused",
+      "Work continues while the connection is down and nothing is lost or repeated",
+      "Another daemon under the same address is refused"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/app/tests/ssh.rs::remote_work_over_ssh"
+    ],
+    "verify": [
+      "cargo xtask test-remote"
+    ],
+    "files": [
+      "crates/client/src/transport.rs"
+    ],
+    "limitations": [
+      "Linux to Linux on loopback. From or to a Windows host over SSH is not verified."
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: OpenSSH on loopback"
+    ]
+  },
+  {
+    "id": "R-02",
+    "title": "Remote daemons in Kubernetes",
+    "description": "kubectl exec, container image, manifests.",
+    "phase": 4,
+    "priority": "P0",
+    "dependencies": [
+      "R-01"
+    ],
+    "acceptance": [
+      "The example manifests run without privileges",
+      "A replaced pod is noticed and work continues",
+      "A selector with several pods is refused",
+      "The example role is sufficient"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/kubernetes.rs::remote_work_in_a_pod"
+    ],
+    "verify": [
+      "cargo xtask test-remote --kubernetes"
+    ],
+    "files": [
+      "examples/kubernetes",
+      "examples/container"
+    ],
+    "limitations": [
+      "Waits for a CI run with a kind cluster; the development container cannot run one"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: the container ran as non-root with a read-only root file system and kept its data"
+    ]
+  }
+]

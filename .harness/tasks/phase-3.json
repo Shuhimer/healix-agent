@@ -1,0 +1,35 @@
+[
+  {
+    "id": "O-01",
+    "title": "Monitors, schedules, incidents, remediation, notifications, reports, learning",
+    "description": "The operations engine; works without a model.",
+    "phase": 3,
+    "priority": "P0",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Event storms are counted, not multiplied",
+      "Remediation is limited, verified and never overlaps",
+      "Reports are calculated",
+      "Learned runbooks need an operator"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report",
+      "crates/app/tests/operations.rs::scheduled_prompts_and_investigations_are_ordinary_sessions"
+    ],
+    "verify": [
+      "cargo xtask test-operations"
+    ],
+    "files": [
+      "crates/ops"
+    ],
+    "limitations": [
+      "Slack, Teams, Telegram and mail were tested against local servers, not the services"
+    ],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+    ]
+  }
+]

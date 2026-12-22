@@ -1,0 +1,74 @@
+[
+  {
+    "id": "S-01",
+    "title": "Sessions, tasks and daemon",
+    "description": "Isolated sessions, durable background tasks, attach, detach, replay, control.",
+    "phase": 2,
+    "priority": "P0",
+    "dependencies": [
+      "A-02"
+    ],
+    "acceptance": [
+      "Work goes on without clients",
+      "No gaps and no repetition after a reconnection",
+      "A repeated request acts once",
+      "Rights never exceed the policy"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed",
+      "crates/server/tests/sessions.rs::repeated_requests_act_once",
+      "crates/server/tests/sessions.rs::permissions_never_exceed_the_policy",
+      "crates/server/tests/sessions.rs::two_processes_never_run_one_session",
+      "crates/app/tests/sessions.rs::background_work_survives_detach_and_daemon_restart"
+    ],
+    "verify": [
+      "cargo xtask test-sessions",
+      "cargo xtask test-attach",
+      "cargo xtask test-background"
+    ],
+    "files": [
+      "crates/server",
+      "crates/client"
+    ],
+    "limitations": [],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+    ]
+  },
+  {
+    "id": "S-02",
+    "title": "Recovery and self-healing",
+    "description": "Crash recovery, supervision, safe mode, service managers.",
+    "phase": 2,
+    "priority": "P0",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "After kill -9 reads are repeated and changes wait for a person",
+      "Repeated crashes lead to safe mode",
+      "systemd and the Windows service manager restart the daemon"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/server/tests/tasks.rs::after_a_crash_reads_resume_and_changes_wait_for_a_person",
+      "crates/app/tests/operations.rs::repeated_crashes_lead_to_safe_mode",
+      "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon"
+    ],
+    "verify": [
+      "cargo xtask test-recovery",
+      "cargo xtask test-service"
+    ],
+    "files": [
+      "crates/app/src/daemon.rs",
+      "crates/platform/src/service.rs"
+    ],
+    "limitations": [
+      "systemd's watchdog and the memory limits have no end-to-end test"
+    ],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+    ]
+  }
+]

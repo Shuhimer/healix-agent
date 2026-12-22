@@ -126,16 +126,25 @@ fn sha256(b: &[u8]) -> String {
 
 fn tar_gz(files: &[(String, Vec<u8>, u32)]) -> Result<Vec<u8>> {
     let mut t = tar::Builder::new(GzEncoder::new(vec![], Compression::best()));
-    for (name, data, mode) in files {
+    // dpkg creates no directory that is not listed.
+    let mut dirs = std::collections::BTreeSet::new();
+    for (name, ..) in files {
+        let parents = Path::new(name).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty());
+        dirs.extend(parents.map(|p| format!("{}/", p.display())));
+    }
+    let dirs = dirs.into_iter().map(|d| (d, &[][..], 0o755, tar::EntryType::Directory));
+    let files = files.iter().map(|(n, b, m)| (n.clone(), &b[..], *m, tar::EntryType::Regular));
+    for (name, data, mode, kind) in dirs.chain(files) {
         let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
         h.set_size(data.len() as u64);
-        h.set_mode(*mode);
+        h.set_mode(mode);
         h.set_mtime(epoch());
         h.set_uid(0);
         h.set_gid(0);
         h.set_username("root")?;
         h.set_groupname("root")?;
-        t.append_data(&mut h, name, &data[..])?;
+        t.append_data(&mut h, name, data)?;
     }
     Ok(t.into_inner()?.finish()?)
 }
@@ -212,7 +221,7 @@ fn rpm(files: &[(String, Vec<u8>, u32)], arch: &str, dist: &Path) -> Result<Path
     let top = root().join("target/rpm");
     let _ = std::fs::remove_dir_all(&top);
     let tree = top.join("tree");
-    let mut list = String::new();
+    let mut list = String::from("%dir /usr/share/doc/healix\n");
     for (n, b, m) in system_layout(files) {
         let p = tree.join(&n);
         std::fs::create_dir_all(p.parent().context("parent")?)?;
@@ -351,6 +360,8 @@ fn steps(archive: &Path, tmp: &Path) -> Result<()> {
     let p = prefix.display().to_string();
     let place: Vec<&str> = if cfg!(windows) { vec!["-Prefix", &p, "-NoPath"] } else { vec!["--prefix", &p] };
     let bin = if cfg!(windows) { prefix.join("healix.exe") } else { prefix.join("bin/healix") };
+    // Each step is named, so that one that hangs can be found.
+    let step = |s: &str| println!("- {s}");
     let healix = |args: &[&str]| -> Result<String> {
         let o = Command::new(&bin)
             .args(args)
@@ -365,12 +376,14 @@ fn steps(archive: &Path, tmp: &Path) -> Result<()> {
         );
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     };
+    step("install");
     script("install", &place)?;
     ensure!(healix(&["version"])?.contains(version()), "wrong version");
     healix(&["init", "--yes", "--provider", "none"])?;
     healix(&["config", "validate"])?;
     healix(&["daemon", "start"])?;
     healix(&["session", "create", "유지"])?;
+    step("upgrade with a running daemon");
     // An upgrade with the daemon running keeps configuration and data.
     script("install", &place)?;
     if healix(&["daemon", "status"]).is_err() {
@@ -378,15 +391,18 @@ fn steps(archive: &Path, tmp: &Path) -> Result<()> {
     }
     ensure!(healix(&["session", "list"])?.contains("유지"), "the upgrade lost a session");
     healix(&["daemon", "stop"])?;
+    step("rollback");
     let mut back = place.clone();
     back.push(if cfg!(windows) { "-Rollback" } else { "--rollback" });
     script("install", &back)?;
     ensure!(healix(&["version"])?.contains(version()), "the rollback does not run");
+    step("remove");
     script("uninstall", &place)?;
     if bin.exists() {
         bail!("{} is still there", bin.display());
     }
     ensure!(home.join("config/config.toml").exists(), "removal must keep configuration and data");
+    step("purge");
     let mut purge = place.clone();
     purge.push(if cfg!(windows) { "-Purge" } else { "--purge" });
     script("uninstall", &purge)?;

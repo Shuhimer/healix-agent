@@ -1,0 +1,39 @@
+[
+  {
+    "id": "D-01",
+    "title": "Dashboard over all hosts",
+    "description": "Ten views, attach and return, actions bound to identities, offline cache.",
+    "phase": 5,
+    "priority": "P0",
+    "dependencies": [
+      "R-01"
+    ],
+    "acceptance": [
+      "All views come from daemons, none from fixed data",
+      "Lost hosts are marked and monitors become unknown",
+      "Actions never reach an object of the same name elsewhere",
+      "Read-only is enforced by the daemon"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/app/tests/dashboard.rs::attach_and_return_while_work_continues",
+      "crates/app/tests/dashboard.rs::several_hosts_and_a_broken_one",
+      "crates/app/tests/dashboard.rs::read_only_is_enforced_by_the_daemon",
+      "crates/tui/tests/dashboard.rs::lost_connection_makes_states_old_and_monitors_unknown",
+      "crates/tui/tests/dashboard.rs::another_daemon_under_the_same_name_gets_nothing",
+      "crates/tui/tests/dashboard.rs::destructive_requests_need_a_deliberate_answer",
+      "crates/tui/tests/dashboard.rs::remote_text_cannot_control_the_terminal"
+    ],
+    "verify": [
+      "cargo xtask test-dashboard",
+      "cargo xtask test-dashboard-scale"
+    ],
+    "files": [
+      "crates/tui"
+    ],
+    "limitations": [],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+    ]
+  }
+]

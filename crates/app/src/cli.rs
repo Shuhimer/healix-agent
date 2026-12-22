@@ -370,7 +370,7 @@ pub enum SkillCmd {
     Validate {
         path: PathBuf,
     },
-    /// Run a skill's evaluation cases with a scripted model
+    /// Judge what a skill says: steps, verification, commands within its risk
     Test {
         name: String,
     },

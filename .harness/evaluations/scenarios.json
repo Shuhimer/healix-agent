@@ -1,0 +1,112 @@
+[
+  {
+    "id": "coding",
+    "scenario": "Ordinary coding agent",
+    "tests": [
+      "crates/app/tests/sessions.rs::standalone_and_scripted_use",
+      "crates/agent/tests/loop.rs::file_work_in_korean_paths_with_approval"
+    ],
+    "open": "Scripted model"
+  },
+  {
+    "id": "background",
+    "scenario": "Background coding with detach and attach",
+    "tests": [
+      "crates/app/tests/sessions.rs::background_work_survives_detach_and_daemon_restart"
+    ],
+    "open": ""
+  },
+  {
+    "id": "operations",
+    "scenario": "Persistent operations",
+    "tests": [
+      "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report"
+    ],
+    "open": "Minutes, not days"
+  },
+  {
+    "id": "concurrent",
+    "scenario": "Concurrent sessions",
+    "tests": [
+      "crates/server/tests/sessions.rs::worktrees_isolate_and_workspaces_coordinate",
+      "crates/server/tests/tasks.rs::order_dependencies_deadlines_and_slots"
+    ],
+    "open": ""
+  },
+  {
+    "id": "remote",
+    "scenario": "Remote development over SSH",
+    "tests": [
+      "crates/app/tests/ssh.rs::remote_work_over_ssh"
+    ],
+    "open": "Linux to Linux; Windows to Linux was not tried"
+  },
+  {
+    "id": "kubernetes",
+    "scenario": "Development in Kubernetes",
+    "tests": [
+      "crates/app/tests/kubernetes.rs::remote_work_in_a_pod"
+    ],
+    "open": "See task R-02"
+  },
+  {
+    "id": "self-healing",
+    "scenario": "Self-healing",
+    "tests": [
+      "crates/app/tests/operations.rs::repeated_crashes_lead_to_safe_mode",
+      "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon"
+    ],
+    "open": ""
+  },
+  {
+    "id": "korean",
+    "scenario": "Korean interaction",
+    "tests": [
+      "crates/app/tests/sessions.rs::conversation_with_approval_question_and_korean"
+    ],
+    "open": ""
+  },
+  {
+    "id": "dashboard-local",
+    "scenario": "Local dashboard",
+    "tests": [
+      "crates/app/tests/dashboard.rs::attach_and_return_while_work_continues"
+    ],
+    "open": ""
+  },
+  {
+    "id": "dashboard-hosts",
+    "scenario": "Several hosts, remote background work",
+    "tests": [
+      "crates/app/tests/dashboard.rs::several_hosts_and_a_broken_one"
+    ],
+    "open": "Hosts are daemons on one machine"
+  },
+  {
+    "id": "dashboard-incident",
+    "scenario": "Incident on a production host with approval",
+    "tests": [
+      "crates/tui/tests/dashboard.rs::destructive_requests_need_a_deliberate_answer",
+      "crates/tui/tests/dashboard.rs::an_approval_closed_elsewhere_cannot_be_answered"
+    ],
+    "open": "No single end-to-end test"
+  },
+  {
+    "id": "dashboard-network",
+    "scenario": "Network disruption",
+    "tests": [
+      "crates/app/tests/ssh.rs::remote_work_over_ssh",
+      "crates/tui/tests/dashboard.rs::lost_connection_makes_states_old_and_monitors_unknown"
+    ],
+    "open": ""
+  },
+  {
+    "id": "dashboard-scale",
+    "scenario": "Scale and reliability",
+    "tests": [
+      "crates/tui/tests/dashboard.rs::scale",
+      "crates/app/tests/measure.rs::measure"
+    ],
+    "open": "50 hosts are simulated"
+  }
+]

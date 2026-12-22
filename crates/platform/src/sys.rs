@@ -171,43 +171,115 @@ pub async fn shutdown_signal() {
 
 /// Start a process that outlives this one, with no terminal and its output
 /// appended to `log`.
+#[cfg(unix)]
 pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Result<u32> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe.
-        unsafe {
-            cmd.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
-        }
-        cmd.spawn().map(|c| c.id())
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-        use windows_sys::Win32::System::Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        };
-        const DETACHED_PROCESS: u32 = 0x8;
-        const NEW_GROUP: u32 = 0x200;
-        const BREAKAWAY: u32 = 0x0100_0000;
-        // Otherwise the daemon inherits our pipes, and whoever reads our
-        // output waits until the daemon exits.
-        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: changing a flag on our own standard handles; failure is harmless.
-            unsafe { SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0) };
+    cmd.spawn().map(|c| c.id())
+}
+
+/// Start a process that outlives this one, with no terminal and its output
+/// appended to `log`.
+///
+/// It gets exactly two handles. `std::process::Command` would pass on every
+/// inheritable one, also those that this program got from its own parent
+/// without knowing, and whoever reads such a pipe waits until the daemon exits.
+#[cfg(windows)]
+pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Result<u32> {
+    use std::io::Error;
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        UpdateProcThreadAttribute,
+    };
+    // Quotes cannot occur in paths; backslashes before the closing quote must be doubled.
+    let quote = |a: &str| {
+        let tail = a.len() - a.trim_end_matches('\\').len();
+        format!("\"{a}{}\"", "\\".repeat(tail))
+    };
+    if args.iter().any(|a| a.contains('"')) {
+        return Err(Error::new(std::io::ErrorKind::InvalidInput, "argument contains a quote"));
+    }
+    let line: Vec<String> =
+        std::iter::once(exe.to_string_lossy().into_owned()).chain(args.iter().cloned()).map(|a| quote(&a)).collect();
+    let mut line: Vec<u16> = line.join(" ").encode_utf16().chain([0]).collect();
+    let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let nul = std::fs::File::open("NUL")?;
+    let handles: [HANDLE; 2] = [out.as_raw_handle(), nul.as_raw_handle()];
+    // SAFETY: every pointer refers to a local that outlives the calls, the
+    // attribute list has the size the system asked for, and both returned
+    // handles are closed once.
+    unsafe {
+        for h in handles {
+            if SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(Error::last_os_error());
+            }
         }
-        cmd.creation_flags(DETACHED_PROCESS | NEW_GROUP | BREAKAWAY);
-        cmd.spawn()
-            .or_else(|_| {
-                cmd.creation_flags(DETACHED_PROCESS | NEW_GROUP);
-                cmd.spawn()
-            })
-            .map(|c| c.id())
+        let mut size = 0;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = memory.as_mut_ptr().cast();
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut result = Err(Error::other("not started"));
+        if UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        ) == 0
+        {
+            result = Err(Error::last_os_error());
+        } else {
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = handles[1];
+            si.StartupInfo.hStdOutput = handles[0];
+            si.StartupInfo.hStdError = handles[0];
+            si.lpAttributeList = list;
+            let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+            // Leaving the job of our parent is not always permitted.
+            for flags in [flags | CREATE_BREAKAWAY_FROM_JOB, flags] {
+                let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+                let ok = CreateProcessW(
+                    app.as_ptr(),
+                    line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    flags,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si.StartupInfo,
+                    &mut pi,
+                );
+                if ok != 0 {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    result = Ok(pi.dwProcessId);
+                    break;
+                }
+                result = Err(Error::last_os_error());
+            }
+        }
+        DeleteProcThreadAttributeList(list);
+        result
     }
 }
 

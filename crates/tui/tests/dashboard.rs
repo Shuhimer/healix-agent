@@ -420,7 +420,7 @@ fn scale() {
         let events = t.elapsed();
         assert!(ui.hosts.iter().all(|h| h.count(Kind::Task, |_| true) == tasks && h.events.len() <= 2000));
         println!(
-            "{hosts} hosts, {} sessions, {} tasks, {} monitors: load {load:?}, slowest picture {:?} ({:?}, of which rows {:?}), 10000 events {events:?}",
+            "measured: {hosts} hosts, {} sessions, {} tasks, {} monitors: load {load:?}, slowest picture {:?} ({:?}, of which rows {:?}), 10000 events {events:?}",
             hosts * sessions,
             hosts * tasks,
             hosts * monitors,

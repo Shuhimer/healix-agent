@@ -1,0 +1,62 @@
+# Specification
+
+What HEALIX has to be. How it is built is in [ARCHITECTURE.md](ARCHITECTURE.md);
+what works is in [PROGRESS.md](PROGRESS.md).
+
+## Product
+
+One native executable for Linux and Windows, `healix`, that is first a
+general coding agent for the terminal and, if wanted, an operations agent. It
+is local: no server, container, database or script runtime is required.
+
+## Requirements
+
+**Agent.** Plans, uses tools, checks results, recovers from errors. Tools for
+files, search, programs, shells, terminals, HTTP, subagents, tasks, memory,
+skills and MCP servers. Tools beyond a basic set are loaded when needed. Long
+conversations are compacted without losing the objective, changes, failures
+and open incidents.
+
+**Models.** OpenAI-compatible (OpenAI, DeepSeek, vLLM, custom) and Anthropic.
+Streaming, tool calls, structured output, retry, fallback, a model per kind of
+work, limits, and a scripted provider for tests.
+
+**Sessions.** Many isolated sessions. Work goes on without a client. Attach,
+detach, several watchers, one controller, replay without gaps. Durable tasks
+with priorities, dependencies, times and deadlines. Fork, handoff, workspaces,
+git worktrees.
+
+**Modes.** Standalone, daemon, attached and scripted, over one runtime. No
+session is joined and no daemon started unless asked for or configured.
+
+**Remote.** Daemons over SSH and `kubectl exec`, with identity checks, limited
+reconnection and no repeated actions. No open TCP port.
+
+**Dashboard.** All hosts, sessions, tasks, agents, monitors, incidents,
+approvals, events and resources in one terminal; attach and return; actions
+bound to identities; honest about what is old or unknown.
+
+**Operations.** Monitors (programs, streams, processes, files, logs, HTTP, TCP,
+WebSocket, host resources, agent), schedules, incidents with an unchangeable
+history, limited and verified remediation, notifications with retry and
+escalation, reports from stored data. All of it without a model.
+
+**Safety.** Risk classes R0 to R5 and four permission profiles, decided by the
+program. Approvals bound to the exact operation. Audit log, emergency pause,
+redaction. Text from outside is never an instruction. Learning proposes, people
+activate. See [SECURITY.md](SECURITY.md).
+
+**Reliability.** Supervision, watchdog, memory limits, circuit breakers,
+recovery after a crash, safe mode after repeated ones, backup and restore.
+
+**Languages.** English by default, Korean completely: interface, input, paths,
+wide characters, notifications, reports, legacy encodings.
+
+**Delivery.** Archives and system packages, installers with upgrade and
+rollback, services, checksums, bill of materials, automated tests on both
+systems.
+
+## Not wanted
+
+A web interface, a central server for several users, its own sandbox, changes
+of its own policy or executable.

@@ -1,0 +1,59 @@
+[
+  {
+    "id": "F-01",
+    "title": "Workspace, configuration, languages, storage",
+    "description": "Foundation crates: core, storage, platform.",
+    "phase": 0,
+    "priority": "P0",
+    "dependencies": [],
+    "acceptance": [
+      "Configuration with unknown keys is refused",
+      "English and Korean have the same texts",
+      "Migrations go forward, backups restore, the audit chain detects changes",
+      "Processes are ended with their children on both systems"
+    ],
+    "status": "verified",
+    "tests": [],
+    "verify": [
+      "cargo xtask test",
+      "cargo xtask test-platform"
+    ],
+    "files": [
+      "crates/core",
+      "crates/storage",
+      "crates/platform"
+    ],
+    "limitations": [],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+    ]
+  },
+  {
+    "id": "F-02",
+    "title": "Engineering harness",
+    "description": "Documents, tasks, state and commands that check themselves.",
+    "phase": 0,
+    "priority": "P0",
+    "dependencies": [
+      "F-01"
+    ],
+    "acceptance": [
+      "cargo xtask harness-check fails on broken links, unknown tests and claims without evidence",
+      "No command succeeds without having run something"
+    ],
+    "status": "verified",
+    "tests": [],
+    "verify": [
+      "cargo xtask harness-check"
+    ],
+    "files": [
+      "xtask",
+      "AGENTS.md",
+      ".harness"
+    ],
+    "limitations": [],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22"
+    ]
+  }
+]

@@ -81,6 +81,8 @@ enum Cmd {
         #[arg(long, default_value_t = 60)]
         seconds: u64,
     },
+    /// Start, attach and input times, memory and processor use of a release build
+    Measure,
     /// Consistency of tasks, state and documents
     HarnessCheck,
     /// Format, lint, all tests, documents
@@ -252,6 +254,9 @@ fn main() -> Result<()> {
                 .current_dir(root())
                 .status()?;
             ensure!(s.success(), "the soak test failed");
+        }
+        Cmd::Measure => {
+            tests(&["--release", "-p", "healix", "--test", "measure", "--", "--ignored", "--nocapture"])?;
         }
         Cmd::HarnessCheck => harness::check()?,
         Cmd::Verify => verify()?,

@@ -193,6 +193,9 @@ impl Tui {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    pub fn pid(&self) -> u32 {
+        self.child.process_id().unwrap()
+    }
     #[cfg(unix)]
     pub fn signal(&self, name: &str) {
         let pid = self.child.process_id().unwrap().to_string();

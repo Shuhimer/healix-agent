@@ -174,7 +174,7 @@
 "init.model" = "모델"
 "init.key_help" = "인증 정보는 저장하지 않고 위치만 기록합니다: env:이름, file:/경로 또는 command:프로그램 인자. 필요 없으면 비워 두세요."
 "init.key" = "API 키 참조"
-"init.policy_help" = "read_only: 보기만 · interactive: 변경 전에 확인 · supervised: 일상 작업은 묻지 않음 · autonomous: 범위가 제한된 무인 작업용"
+"init.policy_help" = "read_only: 보기만 · interactive: 변경 전에 확인 · supervised: 누군가 승인할 때까지 변경 보류 · autonomous: 범위가 제한된 무인 작업용"
 "init.policy" = "권한 프로필"
 "init.done" = "설정을 {path} 에 저장했습니다\n다음: `{program} doctor --online` 으로 연결을 확인하고, `{program}` 으로 세션을 시작하세요."
 "init.missing_key" = "인증 정보를 아직 사용할 수 없습니다: {problem}"

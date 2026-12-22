@@ -285,7 +285,7 @@ impl Db {
         }
         let tmp = dest.with_extension("partial");
         let _ = std::fs::remove_file(&tmp);
-        self.with(|c| c.backup("main", &tmp, None))?;
+        self.with(|c| c.backup("main", &tmp, None::<fn(rusqlite::backup::Progress)>))?;
         check_file(&tmp)?;
         std::fs::rename(&tmp, dest)?;
         Ok(())

@@ -1,0 +1,38 @@
+# Decisions
+
+Each file says why something is the way it is. Change a decision by adding a new
+one that replaces it.
+
+| | Decision |
+| --- | --- |
+| 0001 | [One executable, several crates](docs/adr/0001-modular-monolith.md) |
+| 0002 | [SQLite in one file](docs/adr/0002-sqlite-single-file.md) |
+| 0003 | [The program decides what may run](docs/adr/0003-risk-classes-and-policy.md) |
+| 0004 | [rustls with ring](docs/adr/0004-tls-backend.md) |
+| 0005 | [Standalone and daemon are one runtime](docs/adr/0005-standalone-and-daemon.md) |
+| 0006 | [Sessions are isolated by ownership, not by process](docs/adr/0006-session-isolation.md) |
+| 0007 | [States of sessions and tasks are separate](docs/adr/0007-session-lifecycle.md) |
+| 0008 | [Clients come and go, the daemon stays](docs/adr/0008-client-and-daemon-lifecycle.md) |
+| 0009 | [JSON lines over a socket or named pipe](docs/adr/0009-local-ipc.md) |
+| 0010 | [Events are rows, subscribers have cursors](docs/adr/0010-event-replay.md) |
+| 0011 | [Prompts are durable tasks](docs/adr/0011-background-tasks.md) |
+| 0012 | [Use the system's ssh](docs/adr/0012-ssh-transport.md) |
+| 0013 | [Use kubectl exec](docs/adr/0013-kubernetes-transport.md) |
+| 0014 | [Warn in shared directories, isolate with worktrees](docs/adr/0014-workspace-concurrency.md) |
+| 0015 | [Limits for the whole daemon](docs/adr/0015-resource-management.md) |
+| 0016 | [Repeat reads, ask about changes](docs/adr/0016-crash-recovery.md) |
+| 0017 | [Rights only ever shrink](docs/adr/0017-permission-boundaries.md) |
+| 0018 | [File monitors poll](docs/adr/0018-polling-files.md) |
+| 0019 | [Figures never come from a model](docs/adr/0019-reports-without-model.md) |
+| 0020 | [Chat in the terminal's own buffer, dashboard on the full screen](docs/adr/0020-unified-tui.md) |
+| 0021 | [The dashboard combines, daemons own](docs/adr/0021-state-aggregation.md) |
+| 0022 | [daemon identity + object id](docs/adr/0022-global-identity.md) |
+| 0023 | [One connection per host](docs/adr/0023-connection-multiplexing.md) |
+| 0024 | [A snapshot, then events](docs/adr/0024-incremental-sync.md) |
+| 0025 | [Attaching is a visit](docs/adr/0025-attach-lifecycle.md) |
+| 0026 | [Drafts and targets belong to a session](docs/adr/0026-remote-session-switching.md) |
+| 0027 | [Few assumptions about terminals](docs/adr/0027-terminal-behaviour.md) |
+| 0028 | [Bounded buffers at the edge](docs/adr/0028-event-buffers.md) |
+| 0029 | [Remember where, not what](docs/adr/0029-offline-cache.md) |
+| 0030 | [The daemon decides, the dashboard asks](docs/adr/0030-dashboard-authorization.md) |
+| 0031 | [Evidence comes from the platform itself](docs/adr/0031-ci-is-the-evidence.md) |

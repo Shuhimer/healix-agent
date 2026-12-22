@@ -1,0 +1,91 @@
+[
+  {
+    "id": "P-01",
+    "title": "Packages and installation",
+    "description": "Archives, deb, rpm, MSI, installers, checksums, bill of materials.",
+    "phase": 6,
+    "priority": "P0",
+    "dependencies": [
+      "S-02"
+    ],
+    "acceptance": [
+      "Each package installs, runs and is removed on its platform",
+      "Upgrade keeps data, rollback works"
+    ],
+    "status": "implemented",
+    "tests": [],
+    "verify": [
+      "cargo xtask package",
+      "cargo xtask test-install"
+    ],
+    "files": [
+      "xtask/src/package.rs",
+      "scripts",
+      "packaging"
+    ],
+    "limitations": [
+      "Waits for a CI run of all platforms",
+      "Not signed: no certificate"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: tar.gz installed, upgraded, rolled back, removed; deb with dpkg"
+    ]
+  },
+  {
+    "id": "P-02",
+    "title": "Performance and endurance",
+    "description": "Figures of the real program, and a soak test.",
+    "phase": 6,
+    "priority": "P1",
+    "dependencies": [
+      "D-01"
+    ],
+    "acceptance": [
+      "Figures are measured and repeatable",
+      "The soak test loses and repeats nothing"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/tui/tests/dashboard.rs::scale",
+      "crates/app/tests/measure.rs::measure",
+      "crates/app/tests/soak.rs::soak"
+    ],
+    "verify": [
+      "cargo xtask measure",
+      "cargo xtask soak"
+    ],
+    "files": [
+      "docs/operations/performance.md"
+    ],
+    "limitations": [
+      "The longest run is two minutes. Weeks of operation are not verified."
+    ],
+    "evidence": [
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025: 120 s soak on Linux",
+      "Local Linux x86_64 container, 2026-12-22: measure"
+    ]
+  },
+  {
+    "id": "P-03",
+    "title": "Replace chrono",
+    "description": "chrono and chrono-tz were declared unmaintained (RUSTSEC-2026-0543, -0555).",
+    "phase": 6,
+    "priority": "P2",
+    "dependencies": [
+      "F-01"
+    ],
+    "acceptance": [
+      "No unmaintained crate in cargo audit"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [],
+    "files": [
+      "Cargo.toml"
+    ],
+    "limitations": [
+      "No known vulnerability; croner also depends on chrono"
+    ],
+    "evidence": []
+  }
+]

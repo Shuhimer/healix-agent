@@ -1,0 +1,23 @@
+[
+  {
+    "id": "F-00",
+    "title": "",
+    "description": "",
+    "phase": 0,
+    "priority": "P2",
+    "dependencies": [],
+    "acceptance": [
+      "Something that can be observed"
+    ],
+    "status": "pending",
+    "tests": [
+      "crates/app/tests/sessions.rs::name_of_the_test"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [],
+    "limitations": [],
+    "evidence": []
+  }
+]

@@ -1,0 +1,36 @@
+# Dashboard
+
+`healix dashboard` shows the local daemon and all configured remotes. It needs
+40x10 characters or more and no mouse.
+
+| Key | |
+| --- | --- |
+| `1`-`9`, `0` | overview, hosts, sessions, tasks, monitors, incidents, approvals, events, resources, agents |
+| arrows, `j` `k` | move; Tab goes to the next panel |
+| Enter | open; in a session's details, attach |
+| Ctrl+B d | leave a session and return to where you were |
+| Ctrl+S | switch to another session |
+| `/` | filter: words, or `host:build status:running` |
+| `f` `s` `t` | filters, sorting, tree by host |
+| `n` `b` | new session, submit a task in the background |
+| Ctrl+P or `:` | every action, by name |
+| `?` | keys of this view |
+| `q` | quit; nothing else stops |
+
+Actions act on the object that was selected when you started them, on that
+daemon, even if the list moves meanwhile. Destructive ones ask, and for
+production hosts you type the name. Approvals show the complete operation and
+are answered one at a time.
+
+**Lost hosts** stay in the list. Their data is marked as old with its age,
+monitors become unknown, and the connection is retried. `R` retries now.
+
+```sh
+healix dashboard --readonly      # the daemons refuse changes
+healix dashboard --offline       # contacts nobody; shows what was last seen
+healix dashboard --host build --view tasks
+```
+
+`[dashboard]` in the [configuration](configuration.md) sets the first view,
+groups of hosts, keys and ASCII mode. `NO_COLOR` is respected; every state is
+also written as a word.

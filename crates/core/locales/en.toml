@@ -174,7 +174,7 @@
 "init.model" = "Model"
 "init.key_help" = "Credentials are never stored here, only where to find them: env:NAME, file:/path or command:program args. Empty if none is needed."
 "init.key" = "API key reference"
-"init.policy_help" = "read_only: only look · interactive: ask before changes · supervised: routine work without asking · autonomous: for unattended, bounded work"
+"init.policy_help" = "read_only: only look · interactive: ask before changes · supervised: changes wait until someone approves them · autonomous: for unattended, bounded work"
 "init.policy" = "Permission profile"
 "init.done" = "Configuration written to {path}\nNext: `{program} doctor --online` checks the connection, `{program}` starts a session."
 "init.missing_key" = "The credential is not available yet: {problem}"

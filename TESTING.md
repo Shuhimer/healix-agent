@@ -1,0 +1,40 @@
+# Tests
+
+| Layer | Where | What is real |
+| --- | --- | --- |
+| Unit | `crates/*/src` | the function |
+| Wire | `crates/providers/tests` | HTTP against a local server that behaves like the services |
+| Agent | `crates/agent/tests` | loop, tools, files and processes; the model is scripted |
+| Server | `crates/server/tests` | protocol, sessions, tasks, crash and restart of the server object |
+| Operations | `crates/ops/tests` | sockets, files, programs, time |
+| Dashboard | `crates/tui/tests` | state and drawing on a test screen |
+| End to end | `crates/app/tests` | the executable, its daemon, `kill -9`, a pseudo terminal (ConPTY on Windows) |
+| Remote | `crates/app/tests/ssh.rs`, `kubernetes.rs` | OpenSSH, a kind cluster with the example manifests |
+| Service | `crates/app/tests/service.rs` | systemd, the Windows Service Control Manager |
+| Installation | `cargo xtask test-install`, CI | archive, deb, rpm, MSI |
+| Load | `cargo xtask test-dashboard-scale`, `measure`, `soak` | release build |
+
+Tests that need something special are `#[ignore]`d with the reason and have a
+command of their own; that command fails if no test ran. The model is always
+the scripted mock, so **no real language model is part of any test**.
+
+## Commands
+
+`cargo xtask verify` is the gate before a commit. Subjects: see
+`cargo xtask --help`. These change or need something:
+
+```sh
+cargo xtask test-remote                      # needs sshd; uses a private one on loopback
+HEALIX_TEST_KUBECONFIG=... HEALIX_TEST_IMAGE=healix:test \
+  cargo xtask test-remote --kubernetes       # a disposable cluster
+sudo HEALIX_TEST_DISPOSABLE=1 cargo xtask test-service   # installs a service
+cargo xtask soak --seconds 3600
+```
+
+## Writing tests
+
+Wait for a state, never for a time. Use `Env` in `crates/app/tests/common`: it
+has its own home with a Korean name and a space, and cleans up its daemon. A
+test for a security rule asserts the refusal and that nothing changed.
+
+Results per platform are in [PROGRESS.md](PROGRESS.md).
