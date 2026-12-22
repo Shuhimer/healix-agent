@@ -68,7 +68,8 @@ fn conversation_with_approval_question_and_korean() {
     assert_eq!(std::fs::read_to_string(e.work().join("메모.txt")).unwrap(), "안녕하세요\n");
 
     c.line("ask me");
-    c.wait("Which color?");
+    // The call is shown before the question is open.
+    c.wait("Answer ›");
     c.line("2");
     c.wait("You said:");
     assert!(c.screen().contains("blue"));

@@ -424,12 +424,13 @@ mod tests {
 
     #[test]
     fn a_file_of_claude_code_works_as_it_is() {
+        let docs = if cfg!(windows) { "D:\\docs" } else { "/data/docs" };
         let c = read(json!({
             "$schema": "https://json.schemastore.org/claude-code-settings.json",
             "model": "claude-x-1", "language": "korean", "cleanupPeriodDays": 20, "effortLevel": "high",
             "env": {"NODE_ENV": "test", "ANTHROPIC_API_KEY": "sk-raw"},
             "permissions": {"allow": ["Bash(npm run *)"], "ask": ["Bash(git push *)"], "deny": ["Read(./.env)"],
-                "defaultMode": "acceptEdits", "additionalDirectories": ["/data/docs", "../x"], "disableAutoMode": "disable"},
+                "defaultMode": "acceptEdits", "additionalDirectories": [docs, "../x"], "disableAutoMode": "disable"},
             "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh", "timeout": 5}]}],
                 "Notification": [{"hooks": []}]},
             "statusLine": {"type": "command", "command": "y"},

@@ -134,7 +134,12 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 fn tests(args: &[&str]) -> Result<usize> {
     eprintln!("$ cargo test {}", args.join(" "));
     let start = Instant::now();
-    let o = Command::new("cargo").arg("test").args(args).current_dir(root()).stderr(Stdio::inherit()).output()?;
+    let o = Command::new("cargo")
+        .args(["test", "--no-fail-fast"])
+        .args(args)
+        .current_dir(root())
+        .stderr(Stdio::inherit())
+        .output()?;
     let out = String::from_utf8_lossy(&o.stdout);
     let passed: usize = out
         .lines()
