@@ -266,3 +266,132 @@ async fn sessions_delegate_within_their_permissions() {
     assert_eq!((a[0]["state"].as_str(), a[0]["result"].as_str()), (Some("completed"), Some("db ok")));
     assert_eq!(get(&l, "agent.get", json!({"id": a[0]["id"]})).await["tools"][0]["tool"], "exec");
 }
+
+#[tokio::test]
+async fn text_joins_the_running_task_or_becomes_one() {
+    let h = Host::new(
+        json!([
+            {"when": "also check", "text": "both done"},
+            {"when": "long work", "step": 0, "tool_calls": [call("exec", sleeper(2))]},
+            {"when": "long work", "step": 1, "text": "only the first"},
+            {"when": "side question", "text": "side answer"},
+            {"text": "plain"}
+        ]),
+        |c| c.policy.commands.push(sleep_risk("R1")),
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let first = id(&act(&l, "task.submit", json!({"session": sid, "prompt": "long work"})).await);
+    until(&l, &first, &["running"]).await;
+    wait_tool(&l, &sid).await;
+
+    // Somebody who only watches cannot add anything.
+    let o = link(&s, "o", Role::Observer).await;
+    let add = json!({"session": sid, "prompt": "also check the disk", "join": true});
+    assert!(o.act("task.submit", add.clone()).await.is_err());
+    let added = id(&act(&l, "task.submit", add).await);
+    let later = id(&act(&l, "task.submit", json!({"session": sid, "prompt": "afterwards"})).await);
+
+    // A copy made now does not contain the unfinished step.
+    let copy = act(&l, "session.fork", json!({"session": sid})).await;
+    let side = json!({"session": copy["id"], "prompt": "side question", "background": true});
+    let side = until(&l, &id(&act(&l, "task.submit", side).await), &["completed"]).await;
+    assert_eq!(side["result"], "side answer");
+    let v = get(&l, "session.export", json!({"session": copy["id"]})).await.to_string();
+    assert!(v.contains("this conversation is a copy") && !v.contains("NOT EXECUTED"), "{v}");
+    assert_eq!(get(&l, "task.get", json!({"id": first})).await["state"], "running", "nobody waited");
+
+    let t = until(&l, &first, &["completed"]).await;
+    assert_eq!(t["result"], "both done");
+    let t = until(&l, &added, &["completed"]).await;
+    assert_eq!(t["result"], format!("joined task {first}"));
+    assert_eq!(until(&l, &later, &["completed"]).await["result"], "plain");
+    let v = get(&l, "session.export", json!({"session": sid})).await;
+    let users: Vec<&str> = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["text"].as_str())
+        .collect();
+    assert_eq!(users, ["long work", "also check the disk", "afterwards"], "each exactly once, in order");
+
+    // With nothing to join it is ordinary work.
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "alone", "join": true})).await;
+    assert_eq!(until(&l, &id(&t), &["completed"]).await["result"], "plain");
+}
+
+/// Until a tool runs in the session.
+async fn wait_tool(l: &healix_client::Link, session: &str) {
+    for _ in 0..200 {
+        let v = get(l, "event.query", json!({"session": session, "limit": 100})).await;
+        if v.to_string().contains("tool.started") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("no tool was started");
+}
+
+#[tokio::test]
+async fn summaries_have_a_focus_and_can_be_corrected() {
+    let h = Host::new(
+        json!([
+            {"system": "with this in mind. Give it the most room and shorten the rest:\nonly the database", "text": "DATABASE SUMMARY"},
+            {"system": "You compact the history", "text": "GENERAL SUMMARY"},
+            {"text": "ok"}
+        ]),
+        |_| {},
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    for n in 0..5 {
+        let p = json!({"session": sid, "prompt": format!("prompt {n}")});
+        until(&l, &id(&act(&l, "task.submit", p).await), &["completed"]).await;
+    }
+    let of = json!({"session": sid});
+    assert_eq!(get(&l, "session.summary", of.clone()).await["summary"], "");
+    let v = act(&l, "session.compact", json!({"session": sid, "focus": "only the database"})).await;
+    assert_eq!(v["compacted"], true);
+    let v = get(&l, "session.summary", of.clone()).await["summary"].to_string();
+    assert!(v.contains("DATABASE SUMMARY") && v.contains("prompt 0"), "{v}");
+
+    let o = link(&s, "o", Role::Observer).await;
+    let mine = json!({"session": sid, "text": "the port is 5433; password=hunter2hunter2"});
+    assert!(o.act("session.summarize", mine.clone()).await.is_err());
+    act(&l, "session.summarize", mine).await;
+    let v = get(&l, "session.summary", of).await["summary"].to_string();
+    assert!(v.contains("5433") && !v.contains("DATABASE") && !v.contains("hunter2hunter2"), "{v}");
+    assert!(l.act("session.summarize", json!({"session": sid, "text": "word ".repeat(400_000)})).await.is_err());
+
+    let m = act(&l, "memory.save", json!({"session": sid, "content": "the port is 5432"})).await;
+    let short = m["id"].as_str().unwrap();
+    let short = &short[short.len() - 8..];
+    act(&l, "memory.update", json!({"id": short, "content": "the port is 5433"})).await;
+    assert_eq!(get(&l, "memory.get", json!({"id": short})).await["content"], "the port is 5433");
+    assert!(o.act("memory.update", json!({"id": short, "content": "x"})).await.is_err());
+    assert_eq!(act(&l, "memory.delete", json!({"id": short})).await["deleted"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hooks_see_prompts_before_the_model_does() {
+    let hook = r#"grep -q forbidden && { echo no such thing >&2; exit 2; }; exit 0"#;
+    let settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": hook}]}]}});
+    let h = Host::new(json!([{"text": "ok"}]), |c| {
+        c.shared =
+            healix_core::settings::parse(&settings.to_string(), std::path::Path::new("settings.json")).unwrap().shared;
+    });
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "a forbidden thing"})).await;
+    let t = until(&l, &id(&t), &["failed"]).await;
+    assert!(t["error"].as_str().unwrap().contains("no such thing"), "{t}");
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "fine"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let v = get(&l, "session.export", json!({"session": sid})).await["messages"].to_string();
+    assert!(v.contains("fine") && !v.contains("forbidden"), "{v}");
+}

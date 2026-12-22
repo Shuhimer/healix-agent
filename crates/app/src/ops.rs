@@ -32,6 +32,65 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
     Value::Object(pairs.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.to_string(), v.clone())).collect())
 }
 
+/// One word is the name for commands, anything longer a title for people.
+pub fn rename(session: &str, to: &str) -> Value {
+    let key = if to.contains(char::is_whitespace) { "title" } else { "name" };
+    json!({"session": session, key: to})
+}
+
+/// Let a person change a text in their editor. `None` if it stays the same.
+pub fn edit(text: &str) -> Result<Option<String>> {
+    let set = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.trim().is_empty()));
+    let editor = set.unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.into());
+    // A path with spaces and no arguments is common on Windows.
+    let words = if std::path::Path::new(&editor).exists() {
+        vec![editor.clone()]
+    } else {
+        editor.split_whitespace().map(String::from).collect()
+    };
+    let file = std::env::temp_dir().join(format!("{}.md", healix_core::new_id("edit")));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(&file)?, text.as_bytes())?;
+    let r = std::process::Command::new(&words[0]).args(&words[1..]).arg(&file).status();
+    let new = std::fs::read_to_string(&file);
+    let _ = std::fs::remove_file(&file);
+    let r = r.with_context(|| format!("the editor {editor} does not start; set EDITOR"))?;
+    if !r.success() {
+        bail!("the editor ended with an error; nothing was changed");
+    }
+    let new = new?.replace("\r\n", "\n");
+    Ok((new.trim() != text.trim()).then_some(new))
+}
+
+/// Edit what the model remembers of a session's shortened part.
+pub async fn edit_summary(link: &Link, session: &str) -> Result<Value> {
+    let get = || link.get("session.summary", json!({"session": session}));
+    let mut old = get().await?;
+    if old["summary"] == "" {
+        link.act("session.compact", json!({"session": session})).await?;
+        old = get().await?;
+    }
+    match edit(old["summary"].as_str().unwrap_or(""))? {
+        Some(t) => Ok(link.act("session.summarize", json!({"session": session, "text": t})).await?),
+        None => Ok(Value::Null),
+    }
+}
+
+pub async fn edit_memory(link: &Link, id: &str) -> Result<Value> {
+    let old = link.get("memory.get", json!({"id": id})).await?;
+    match edit(old["content"].as_str().unwrap_or(""))? {
+        Some(t) => Ok(link.act("memory.update", json!({"id": old["id"], "content": t})).await?),
+        None => Ok(Value::Null),
+    }
+}
+
+fn changed(v: &Value) -> String {
+    if v.is_null() { "nothing changed" } else { "saved" }.into()
+}
+
 /// Directories are resolved here for the local host and sent as they are to a
 /// remote one.
 pub fn new_session(n: &NewSession, local: bool) -> Result<Value> {
@@ -576,6 +635,22 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                     &[("id", "ID"), ("kind", "KIND"), ("scope", "SCOPE"), ("title", "TITLE"), ("content", "CONTENT")],
                 )
             }),
+            MemoryCmd::Show { id } => get!("memory.get", json!({"id": id}), |v| format!(
+                "{} {}\n{}",
+                view::cell(&v["id"]),
+                view::cell(&v["title"]),
+                view::clean(v["content"].as_str().unwrap_or(""))
+            )),
+            MemoryCmd::Add { text } => {
+                let v = link.act("memory.save", json!({"content": text.join(" ")})).await?;
+                out.put(&v, |v| format!("saved as {}", view::cell(&v["id"])));
+            }
+            MemoryCmd::Edit { id } => {
+                if out.confirm.is_none() {
+                    bail!("an editor needs the terminal; in a conversation use /memory edit");
+                }
+                out.put(&edit_memory(link, &id).await?, changed);
+            }
             MemoryCmd::Delete { id } => act!("memory.delete", json!({"id": id}), "deleted"),
         },
         Op::Tools => get!("tool.list", json!({}), |v| view::list(
@@ -761,7 +836,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             out.put(&v, view::session);
         }
         SessionCmd::Rename { session, name } => {
-            let v = link.act("session.update", json!({"session": session, "name": name})).await?;
+            let v = link.act("session.update", rename(&session, &name.join(" "))).await?;
             out.done(&v, "renamed");
         }
         SessionCmd::Set {
@@ -798,8 +873,30 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         }
         SessionCmd::Archive { session } => simple("session.archive", session, "archived").await?,
         SessionCmd::Restore { session } => simple("session.restore", session, "restored").await?,
-        SessionCmd::Compact { session } => {
-            let v = link.act("session.compact", json!({"session": session})).await?;
+        SessionCmd::Summary { session, edit, set } => {
+            if edit {
+                if out.confirm.is_none() {
+                    bail!("an editor needs the terminal; in a conversation use /compact edit");
+                }
+                out.put(&edit_summary(link, &session).await?, changed);
+            } else if let Some(f) = set {
+                let text = if f.as_os_str() == "-" {
+                    std::io::read_to_string(std::io::stdin())?
+                } else {
+                    std::fs::read_to_string(&f).with_context(|| f.display().to_string())?
+                };
+                let v = link.act("session.summarize", json!({"session": session, "text": text})).await?;
+                out.done(&v, "saved");
+            } else {
+                let v = link.get("session.summary", json!({"session": session})).await?;
+                out.put(&v, |v| match v["summary"].as_str() {
+                    Some("") | None => "(nothing was shortened yet)".into(),
+                    Some(t) => view::clean(t),
+                });
+            }
+        }
+        SessionCmd::Compact { session, focus } => {
+            let v = link.act("session.compact", json!({"session": session, "focus": focus.join(" ")})).await?;
             out.put(&v, |v| {
                 if v["compacted"] == true {
                     format!("context shortened from about {} to {} tokens", v["before"], v["after"])

@@ -70,6 +70,10 @@ pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) ->
     Ok(b.build()?)
 }
 
+fn host(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
+}
+
 struct Reply {
     status: u16,
     url: String,
@@ -83,6 +87,10 @@ async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Optio
     let mut url = reqwest::Url::parse(url)?;
     let method = reqwest::Method::from_bytes(method.as_bytes())?;
     for _ in 0..6 {
+        let host = url.host_str().unwrap_or("");
+        if c.rt.policy.host_denied("web_fetch", host, &c.session.workspace) {
+            bail!("a permission rule forbids {host}");
+        }
         let mut r = checked_client(&c.rt.config, &url)
             .await?
             .request(method.clone(), url.clone())
@@ -190,7 +198,7 @@ pub fn tools() -> Vec<Tool> {
             let m = opt(a, "method").unwrap_or("GET");
             let safe = matches!(m, "GET" | "HEAD" | "OPTIONS") && opt(a, "body").is_none();
             let (r, why) = if safe { (Risk::R1, "read-only request") } else { (Risk::R3, "sends data to another system") };
-            Assessment::new(r, format!("{m} {}", s(a, "url"))).because(why)
+            Assessment::new(r, format!("{m} {}", s(a, "url"))).because(why).target(host(s(a, "url")))
         })
         .run(|a, c| async move {
             let secs = a["timeout_secs"].as_u64().unwrap_or(30);
@@ -204,6 +212,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new("network", "web_fetch", "Fetch a web page or document and return readable text.", json!({"url": {"type": "string"}}))
             .risk(Risk::R1)
             .output("page text")
+            .assess(|a, _| Assessment::new(Risk::R1, s(a, "url")).target(host(s(a, "url"))))
             .run(|a, c| async move {
                 let r = send(&c, "GET", s(&a, "url"), &Value::Null, None, 60).await?;
                 let html = r.ctype.contains("html") || r.body.trim_start().to_lowercase().starts_with("<!doctype html");

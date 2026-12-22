@@ -7,16 +7,20 @@ kind: ConfigMap
 metadata:
   name: healix-config
 data:
-  config.toml: |
-    version = 2
-    # Also possible: kind = "openai" or "anthropic", without base_url.
-    [model]
-    provider = "main"
-    name = "your-model"
-    [providers.main]
-    kind = "openai_compatible"
-    base_url = "https://models.example.com/v1"
-    api_key = "env:MODEL_API_KEY"
+  # Also possible: "kind": "openai" or "anthropic", without base_url.
+  settings.json: |
+    {
+      "model": "main/your-model",
+      "healix": {
+        "providers": {
+          "main": {
+            "kind": "openai_compatible",
+            "base_url": "https://models.example.com/v1",
+            "api_key": "env:MODEL_API_KEY"
+          }
+        }
+      }
+    }
 ---
 apiVersion: apps/v1
 kind: StatefulSet

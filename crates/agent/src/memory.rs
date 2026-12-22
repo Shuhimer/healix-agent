@@ -55,6 +55,16 @@ pub fn update(db: &Db, id: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// One memory by its identifier or the end of it.
+pub fn get(db: &Db, id: &str) -> Result<Value> {
+    let mut v = db.rows("SELECT * FROM memories WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
+    match v.len() {
+        1 => Ok(v.remove(0)),
+        0 => bail!("no memory {id:?}"),
+        _ => bail!("{id:?} matches several memories"),
+    }
+}
+
 pub fn delete(db: &Db, id: &str) -> Result<bool> {
     Ok(db.exec("DELETE FROM memories WHERE id=?1", [id])? > 0)
 }

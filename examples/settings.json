@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "model": "openai-compatible/your-model",
+  "fallbackModel": [],
+  "language": "auto",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": [
+      "Bash(cargo test *)",
+      "Bash(npm run *)"
+    ],
+    "ask": [
+      "Bash(git push *)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./secrets/**)"
+    ],
+    "additionalDirectories": []
+  },
+  "env": {
+    "NO_COLOR": "1"
+  },
+  "hooks": {},
+  "cleanupPeriodDays": 180,
+  "healix": {
+    "version": 2,
+    "language": {
+      "interface": "en",
+      "notification": "auto",
+      "report": "auto"
+    },
+    "providers": {
+      "openai-compatible": {
+        "kind": "openai_compatible",
+        "base_url": "http://localhost:8000/v1",
+        "context_window": 128000,
+        "max_output_tokens": 8192
+      },
+      "openai": {
+        "kind": "openai",
+        "api_key": "env:OPENAI_API_KEY",
+        "context_window": 128000,
+        "max_output_tokens": 32000
+      },
+      "claude": {
+        "kind": "anthropic",
+        "api_key": "env:ANTHROPIC_API_KEY",
+        "context_window": 200000,
+        "max_output_tokens": 64000
+      }
+    },
+    "policy": {
+      "daemon_profile": "supervised",
+      "commands": [
+        { "program": "deploy", "args": ["status"], "risk": "R1" }
+      ]
+    },
+    "updates": {
+      "mode": "auto"
+    },
+    "notifications": {
+      "channels": {
+        "ops": {
+          "type": "slack",
+          "url": "env:SLACK_WEBHOOK_URL",
+          "min_severity": "P2",
+          "language": "ko"
+        }
+      }
+    },
+    "remediation": {
+      "actions": [
+        {
+          "name": "restart-web",
+          "description": "Restart the web service",
+          "command": ["systemctl", "restart", "web"],
+          "resource": "web",
+          "verify": ["curl", "-fsS", "http://127.0.0.1:8080/health"],
+          "max_per_hour": 3,
+          "cooldown_secs": 120
+        }
+      ]
+    },
+    "remotes": {
+      "build": {
+        "transport": "ssh",
+        "host": "build.example.com",
+        "user": "dev",
+        "environment": "development"
+      },
+      "cluster": {
+        "transport": "kubernetes",
+        "context": "staging",
+        "namespace": "tools",
+        "selector": "app=healix",
+        "environment": "staging"
+      }
+    },
+    "dashboard": {
+      "startup_dashboard": false,
+      "groups": [
+        { "name": "work", "hosts": ["local", "build"] }
+      ]
+    }
+  }
+}

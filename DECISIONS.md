@@ -38,3 +38,6 @@ one that replaces it.
 | 0031 | [Evidence comes from the platform itself](docs/adr/0031-ci-is-the-evidence.md) |
 | 0032 | [Three kinds of model provider](docs/adr/0032-three-kinds-of-provider.md) |
 | 0033 | [npm packages carry the program](docs/adr/0033-npm-packages.md) |
+| 0034 | [Settings in the format of Claude Code](docs/adr/0034-settings-of-claude-code.md) |
+| 0035 | [Updates through npm](docs/adr/0035-updates-through-npm.md) |
+| 0036 | [Text that arrives during work](docs/adr/0036-text-during-work.md) |

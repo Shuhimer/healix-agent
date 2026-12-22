@@ -27,6 +27,8 @@ With npm, on Linux, macOS and Windows, x64 and arm64:
 npm install -g healix-agent
 ```
 
+It keeps itself up to date: a new version is installed when you leave.
+
 Nothing has been published yet; until then, build it from source.
 
 Release archives contain an installer that needs neither npm nor a network:
@@ -55,6 +57,7 @@ Upgrades, rollback, services, containers: [installation guide](docs/installation
 healix init                      # asks for provider, model and key reference
 healix doctor --online           # checks everything, including the model
 healix                           # a session in the current directory
+healix resume                    # or go on with an earlier one
 healix run "why does the build fail?"
 ```
 
@@ -65,6 +68,9 @@ healix init --yes --provider openai-compatible --model NAME --base-url http://lo
 healix init --yes --provider openai --model NAME      # key in OPENAI_API_KEY
 healix init --yes --provider claude --model NAME      # key in ANTHROPIC_API_KEY
 ```
+
+Settings are in `settings.json`, in the format of Claude Code; `healix config
+import` takes yours over. See [configuration](docs/user-guide/configuration.md).
 
 Work that continues in the background:
 

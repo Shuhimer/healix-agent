@@ -16,7 +16,7 @@
    and the incident is escalated.
 4. An **investigation** by the agent starts with `--on-event investigate`. It
    can look around by itself; changes wait for approval.
-5. **Notifications** go to the channels of `[notifications]`. They are stored
+5. **Notifications** go to the channels of `healix.notifications`. They are stored
    first and retried. P0 and P1 are repeated to `escalation_channels` until
    somebody acknowledges.
 6. **Reports** are calculated from the stored data.
@@ -51,7 +51,7 @@ healix data export everything.json
 ```
 
 Old events, sessions and audit entries are removed after the days in
-`[storage]`. Artifacts have a size limit, logs a number of files.
+`healix.storage`. Artifacts have a size limit, logs a number of files.
 
 ## Stopping things
 

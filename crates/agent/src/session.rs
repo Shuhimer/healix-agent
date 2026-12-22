@@ -37,6 +37,8 @@ pub struct Live {
     pub seen: HashMap<PathBuf, String>,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
+    /// Whether the hooks for the start have run.
+    pub greeted: bool,
 }
 
 impl Session {
@@ -267,7 +269,11 @@ impl Sessions {
         Ok(())
     }
     pub fn set_title(&self, id: &str, title: &str) -> Result<()> {
-        self.db.exec("UPDATE sessions SET title=?2 WHERE id=?1", params![id, title])?;
+        // An empty title goes back to an automatic one.
+        self.db.exec(
+            "UPDATE sessions SET title=?2, titled=CASE WHEN ?2='' THEN 0 ELSE -1 END WHERE id=?1",
+            params![id, title],
+        )?;
         Ok(())
     }
     pub fn add_usage(&self, id: &str, u: &Usage) -> Result<()> {
@@ -294,7 +300,9 @@ impl Sessions {
 
     /// Copy a session so that both can continue independently. Processes,
     /// approvals, locks and schedules stay with the original.
-    pub fn branch(&self, id: &str, name: Option<&str>, history: bool) -> Result<SessionInfo> {
+    ///
+    /// While the original is `busy`, its unfinished step is left out.
+    pub fn branch(&self, id: &str, name: Option<&str>, history: bool, busy: bool) -> Result<SessionInfo> {
         let s = self.get(id)?;
         let new = self.create_with(NewSession {
             kind: s.kind.clone(),
@@ -311,11 +319,12 @@ impl Sessions {
         if !history {
             return Ok(new);
         }
+        let end = if busy { self.open_step(&s.id)? } else { None }.unwrap_or(i64::MAX);
         self.db.tx(|c| {
             c.execute(
                 "INSERT INTO messages(session_id,role,body,active,created_at)
-                 SELECT ?2,role,body,active,created_at FROM messages WHERE session_id=?1 ORDER BY seq",
-                params![s.id, new.id],
+                 SELECT ?2,role,body,active,created_at FROM messages WHERE session_id=?1 AND seq<?3 ORDER BY seq",
+                params![s.id, new.id, end],
             )?;
             c.execute(
                 "UPDATE sessions SET title=?2, objective=?3, summary=?4 WHERE id=?1",
@@ -324,7 +333,33 @@ impl Sessions {
             Ok(())
         })?;
         self.repair(&new.id)?;
+        if busy {
+            self.append(
+                &new.id,
+                &Message::notice(
+                    "this conversation is a copy. The original session goes on with the work above; do not continue \
+                     it here. Do only what the user asks from now on.",
+                ),
+            )?;
+        }
         self.get(&new.id)
+    }
+
+    /// Where the last step begins if some of its calls have no result yet.
+    fn open_step(&self, id: &str) -> Result<Option<i64>> {
+        let msgs = self.active(id)?;
+        let Some(at) = msgs.iter().rposition(|(_, m)| matches!(m, Message::Assistant { .. })) else { return Ok(None) };
+        let Message::Assistant { tool_calls, .. } = &msgs[at].1 else { return Ok(None) };
+        let done = |c: &ToolCall| {
+            msgs[at + 1..].iter().any(|(_, m)| matches!(m, Message::Tool { call_id, .. } if *call_id == c.id))
+        };
+        Ok((!tool_calls.iter().all(done)).then_some(msgs[at].0))
+    }
+
+    /// Replace the summary of what is no longer in the context word for word.
+    pub fn set_summary(&self, id: &str, text: &str) -> Result<()> {
+        self.db.exec("UPDATE sessions SET summary=?2 WHERE id=?1", params![id, text])?;
+        Ok(())
     }
 
     /// Portable form without provider-internal reasoning.
@@ -422,7 +457,7 @@ mod tests {
         s.append(&a.id, &Message::Assistant { text: "네".into(), tool_calls: vec![], meta }).unwrap();
         assert_eq!(s.get(&a.id[a.id.len() - 8..]).unwrap().id, a.id);
         assert!(s.get("zz").is_err());
-        let b = s.branch(&a.id, Some("가지"), true).unwrap();
+        let b = s.branch(&a.id, Some("가지"), true, false).unwrap();
         s.append(&b.id, &Message::user("only in branch")).unwrap();
         assert_eq!((s.active(&a.id).unwrap().len(), s.active(&b.id).unwrap().len()), (2, 3));
         assert_eq!((b.parent_id.as_deref(), b.profile), (Some(a.id.as_str()), Profile::Supervised));

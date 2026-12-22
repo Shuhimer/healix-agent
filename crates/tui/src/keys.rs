@@ -178,7 +178,7 @@ impl Keys {
         let mut problems = vec![];
         for id in custom.keys() {
             if !Action::ALL.iter().any(|a| a.id() == id) {
-                problems.push(format!("[dashboard.keys] has no action {id:?}"));
+                problems.push(format!("healix.dashboard.keys has no action {id:?}"));
             }
         }
         for own in [false, true] {
@@ -196,7 +196,7 @@ impl Keys {
                         }),
                     };
                     if ok.is_none() {
-                        problems.push(format!("[dashboard.keys] cannot read {s:?}"));
+                        problems.push(format!("healix.dashboard.keys cannot read {s:?}"));
                     }
                 }
                 k.names.insert(a.id(), keys);

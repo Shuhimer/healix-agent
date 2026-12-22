@@ -37,8 +37,10 @@ impl Host {
         let f = dir.path().join("script.json");
         std::fs::write(&f, script.to_string()).unwrap();
         let mut config =
-            Config::parse("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n", &f).unwrap();
+            Config::parse_toml("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n", &f).unwrap();
         config.providers.get_mut("mock").unwrap().script = Some(f);
+        // Its requests would mix with those that the tests count.
+        config.agent.auto_title = false;
         edit(&mut config);
         Self { dir, config }
     }

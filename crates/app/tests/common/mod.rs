@@ -12,6 +12,9 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_healix");
 pub const WAIT: Duration = Duration::from_secs(20);
 
 pub const SCRIPT: &str = r###"[
+ {"system":"You name conversations","text":"A titled talk"},
+ {"system":"You compact the history","text":"MODEL SUMMARY"},
+ {"when":"side note","text":"Both are done."},
  {"when":"slow","step":0,"text":"Working on it.\n","delay_ms":2500,"tool_calls":[{"name":"glob","arguments":{"pattern":"*"}}]},
  {"when":"slow","step":1,"delay_ms":2500,"text":"## Slow work is done"},
  {"when":"메모","step":0,"tool_calls":[{"name":"write","arguments":{"path":"메모.txt","content":"안녕하세요\n"}}]},
@@ -44,7 +47,9 @@ impl Env {
             "version = 1\n[model]\nprovider = 'mock'\nname = 'mock'\n[providers.mock]\nkind = 'mock'\nmodels = ['mock']\nscript = '{}'\n{extra}\n",
             script.display()
         );
-        std::fs::write(e.home().join("config/config.toml"), cfg).unwrap();
+        // Tests write what they need as TOML, which is shorter.
+        let cfg = healix_core::Config::convert_toml(&cfg, &script).unwrap();
+        std::fs::write(e.home().join("config/settings.json"), cfg.to_string()).unwrap();
         e
     }
     pub fn home(&self) -> PathBuf {
@@ -120,6 +125,16 @@ pub struct Tui {
 
 impl Tui {
     pub fn spawn(home: &Path, cwd: &Path, args: &[&str], cols: u16, rows: u16) -> Self {
+        Self::spawn_with(home, cwd, args, cols, rows, |_| {})
+    }
+    pub fn spawn_with(
+        home: &Path,
+        cwd: &Path,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        edit: impl FnOnce(&mut CommandBuilder),
+    ) -> Self {
         let pair = native_pty_system().openpty(PtySize { rows, cols, ..Default::default() }).unwrap();
         let mut c = CommandBuilder::new(BIN);
         c.args(args);
@@ -130,6 +145,7 @@ impl Tui {
         if let Some(p) = PATH.get() {
             c.env("PATH", p);
         }
+        edit(&mut c);
         let child = pair.slave.spawn_command(c).unwrap();
         drop(pair.slave);
         let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));

@@ -13,6 +13,11 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Where cargo puts what it builds.
+fn built() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root().join("target"), |d| root().join(d))
+}
+
 /// Fixed or taken from the environment, so that the same input gives the same bytes.
 fn epoch() -> u64 {
     std::env::var("SOURCE_DATE_EPOCH")
@@ -29,7 +34,7 @@ fn extras(windows: bool) -> Vec<(&'static str, &'static str, u32)> {
         ("README.md", "README.md", 0o644),
         ("CHANGELOG.md", "CHANGELOG.md", 0o644),
         ("docs/installation/README.md", "INSTALL.md", 0o644),
-        ("examples/config.toml", "config.example.toml", 0o644),
+        ("examples/settings.json", "settings.example.json", 0o644),
     ];
     if windows {
         v.extend([("scripts/install.ps1", "install.ps1", 0o644), ("scripts/uninstall.ps1", "uninstall.ps1", 0o644)]);
@@ -49,11 +54,11 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
     if !no_build {
         run("cargo", &["build", "--release", "--locked", "-p", "healix", "--target", target])?;
     }
-    let exe = root().join("target").join(target).join("release").join(if windows { "healix.exe" } else { "healix" });
+    let exe = built().join(target).join("release").join(if windows { "healix.exe" } else { "healix" });
     let exe = if exe.exists() || target != host {
         exe
     } else {
-        root().join("target/release").join(exe.file_name().context("name")?)
+        built().join("release").join(exe.file_name().context("name")?)
     };
     let bytes = std::fs::read(&exe).with_context(|| format!("{} is not built", exe.display()))?;
     let dist = root().join("dist");
@@ -413,11 +418,11 @@ fn steps(archive: &Path, tmp: &Path) -> Result<()> {
     if bin.exists() {
         bail!("{} is still there", bin.display());
     }
-    ensure!(home.join("config/config.toml").exists(), "removal must keep configuration and data");
+    ensure!(home.join("config/settings.json").exists(), "removal must keep configuration and data");
     step("purge");
     let mut purge = place.clone();
     purge.push(if cfg!(windows) { "-Purge" } else { "--purge" });
     script("uninstall", &purge)?;
-    ensure!(!home.join("config/config.toml").exists(), "purge must remove the data");
+    ensure!(!home.join("config/settings.json").exists(), "purge must remove the data");
     Ok(())
 }

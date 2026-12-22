@@ -38,7 +38,8 @@ for d in "$@"; do
     [ -d "$d" ] || continue
     if [ $purge = 1 ]; then
         # Only directories that are recognisably ours.
-        if [ -e "$d/config.toml" ] || [ -e "$d/config/config.toml" ] || [ -e "$d/healix.db" ] || [ -e "$d/data/healix.db" ] || [ "$(basename "$d")" = healix ]; then
+        if grep -qs '"healix"' "$d/settings.json" "$d/config/settings.json" ||
+            [ -e "$d/config.toml" ] || [ -e "$d/config/config.toml" ] || [ -e "$d/healix.db" ] || [ -e "$d/data/healix.db" ] || [ "$(basename "$d")" = healix ]; then
             rm -rf "$d"
             echo "deleted $d"
         else

@@ -67,7 +67,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
 pub async fn start(app: &App, limit: Duration) -> Result<u32> {
     app.check()?;
     app.paths.ensure()?;
-    let exe = std::env::current_exe()?;
+    let exe = sys::current_exe()?;
     let mut args = vec!["daemon".to_string(), "run".into()];
     if let Some(h) = &app.global.home {
         args.extend(["--home".into(), std::path::absolute(h)?.to_string_lossy().into_owned()]);
@@ -205,7 +205,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             app.paths.ensure()?;
             let default = app.global.home.is_none() && brand::env("HOME").is_none();
             let o = service::InstallOptions {
-                exe: std::env::current_exe()?,
+                exe: sys::current_exe()?,
                 // A service account has no user profile of its own to find these in.
                 home: if default && cfg!(unix) { None } else { app.home_dir() },
                 system,

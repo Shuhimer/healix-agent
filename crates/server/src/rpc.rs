@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "tasks",
+    "tasks.join",
+    "summary",
     "events.resume",
     "snapshot",
     "agents",
@@ -56,13 +58,13 @@ fn access(method: &str) -> Option<Access> {
     Some(match method {
         "ping" | "daemon.info" | "daemon.health" | "daemon.snapshot" | "daemon.logs" | "session.list"
         | "session.get" | "session.history" | "session.export" | "session.attach" | "session.detach"
-        | "session.context" | "session.profiles" | "client.list" | "event.subscribe" | "event.unsubscribe"
-        | "event.query" | "task.list" | "task.get" | "task.wait" | "task.logs" | "agent.list" | "agent.get"
-        | "approval.list" | "approval.get" | "workspace.list" | "workspace.get" | "workspace.status"
+        | "session.context" | "session.summary" | "session.profiles" | "client.list" | "event.subscribe"
+        | "event.unsubscribe" | "event.query" | "task.list" | "task.get" | "task.wait" | "task.logs" | "agent.list"
+        | "agent.get" | "approval.list" | "approval.get" | "workspace.list" | "workspace.get" | "workspace.status"
         | "process.list" | "process.output" | "provider.list" | "resource.snapshot" | "tool.list" | "skill.list"
-        | "memory.search" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs" | "schedule.list"
-        | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get" | "notification.list"
-        | "learning.list" | "learning.get" | "audit.list" => Read,
+        | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
+        | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
+        | "notification.list" | "learning.list" | "learning.get" | "audit.list" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -76,6 +78,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.restore"
         | "session.delete"
         | "session.compact"
+        | "session.summarize"
         | "session.interrupt"
         | "session.control"
         | "session.release"
@@ -91,6 +94,8 @@ fn access(method: &str) -> Option<Access> {
         | "workspace.add"
         | "workspace.remove"
         | "process.stop"
+        | "memory.save"
+        | "memory.update"
         | "memory.delete"
         | "policy.pause"
         | "policy.resume"
@@ -781,7 +786,12 @@ impl Server {
             }
             "session.fork" => {
                 let i = session()?;
-                let new = self.rt.sessions.branch(&i.id, p["name"].as_str(), p["history"] != false)?;
+                let new = self.rt.sessions.branch(
+                    &i.id,
+                    p["name"].as_str(),
+                    p["history"] != false,
+                    lock(&self.running).contains_key(&i.id),
+                )?;
                 self.adopt(&new.id)?;
                 let v = self.summary(&new)?;
                 self.hub.emit(&new.id, None, "session.created", v.clone());
@@ -837,11 +847,31 @@ impl Server {
                 self.require_quiet(&i.id)?;
                 let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
                 let open = self.session(&i, &Value::Null)?;
-                let r = healix_agent::context::compact(&self.rt, &open, caps.context_window, true, &self.stop).await?;
+                let r =
+                    healix_agent::context::compact(&self.rt, &open, caps.context_window, Some(s("focus")), &self.stop)
+                        .await?;
                 if let Some((before, after)) = r {
                     self.hub.emit(&i.id, None, "context.compacted", json!({"before": before, "after": after}));
                 }
                 json!({"compacted": r.is_some(), "before": r.map(|r| r.0), "after": r.map(|r| r.1)})
+            }
+
+            "session.summary" => json!({"summary": session()?.summary}),
+            // A person's own version of what the model remembers.
+            "session.summarize" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                self.require_quiet(&i.id)?;
+                let text = healix_core::redact::redact(p["text"].as_str().context("text is missing")?.trim());
+                let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
+                let (size, most) = (healix_core::text::estimate_tokens(&text), caps.context_window / 2);
+                if size > most {
+                    bail!("the summary has about {size} tokens; at most {most} leave room for work");
+                }
+                self.rt.sessions.set_summary(&i.id, &text)?;
+                self.rt.db.audit(&format!("user:{}", conn.user), "session.summary", &i.id, &json!({"tokens": size}))?;
+                json!({"tokens": size})
             }
 
             "client.list" => json!(self.clients(&if s("session").is_empty() { String::new() } else { session()?.id })),
@@ -989,7 +1019,37 @@ impl Server {
                 };
                 json!(healix_agent::memory::search(&self.rt.db, s("query"), limit(20, 200), &scopes)?)
             }
-            "memory.delete" => json!({"deleted": healix_agent::memory::delete(&self.rt.db, s("id"))?}),
+            "memory.get" => healix_agent::memory::get(&self.rt.db, s("id"))?,
+            "memory.save" => {
+                let scope = match session() {
+                    Ok(i) => healix_agent::memory::scopes(&*self.session(&i, &Value::Null)?).0,
+                    Err(_) => "shared".into(),
+                };
+                let content = s("content").trim();
+                if content.is_empty() {
+                    bail!("the memory is empty");
+                }
+                let title = match s("title") {
+                    "" => healix_core::text::fit(content.lines().next().unwrap_or(""), 80),
+                    t => t.into(),
+                };
+                let id =
+                    healix_agent::memory::save(&self.rt.db, "fact", &title, content, s("tags"), "operator", &scope)?;
+                healix_agent::memory::get(&self.rt.db, &id)?
+            }
+            "memory.update" => {
+                let m = healix_agent::memory::get(&self.rt.db, s("id"))?;
+                let content = s("content").trim();
+                if content.is_empty() {
+                    bail!("the memory is empty; delete it instead");
+                }
+                healix_agent::memory::update(&self.rt.db, m["id"].as_str().unwrap_or(""), content)?;
+                healix_agent::memory::get(&self.rt.db, m["id"].as_str().unwrap_or(""))?
+            }
+            "memory.delete" => {
+                let m = healix_agent::memory::get(&self.rt.db, s("id"))?;
+                json!({"deleted": healix_agent::memory::delete(&self.rt.db, m["id"].as_str().unwrap_or(""))?})
+            }
             "policy.status" => json!({"paused": self.rt.policy.paused(),
                 "remediation_disabled": self.rt.db.get(healix_agent::policy::KV_REMEDIATION_OFF)?.is_some(),
                 "profile": self.rt.config.policy.profile, "daemon_profile": self.rt.config.policy.daemon_profile}),
@@ -1036,6 +1096,10 @@ impl Server {
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
             self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
+        }
+        if let Some(t) = p["title"].as_str() {
+            let t = healix_core::redact::redact(&text::strip_ansi(t).replace(char::is_control, " "));
+            self.rt.sessions.set_title(&i.id, &text::fit(t.trim(), 100))?;
         }
         if let Some(d) = p["description"].as_str() {
             db.exec("UPDATE sessions SET description=?2 WHERE id=?1", [&i.id, d])?;

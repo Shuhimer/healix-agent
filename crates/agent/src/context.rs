@@ -130,17 +130,19 @@ fn render(msgs: &[(i64, Message)], limit: usize) -> String {
     truncate_middle(&out, limit).0
 }
 
-/// Compact if needed (or when `force`d). Returns estimated tokens before and
+/// Compact if needed, or in any case when a person asks for it and says what
+/// matters (`Some`, possibly empty). Returns estimated tokens before and
 /// after when something changed.
 pub async fn compact(
     rt: &Runtime,
     s: &Session,
     window: usize,
-    force: bool,
+    focus: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Option<(usize, usize)>> {
     let info = rt.sessions.get(&s.id)?;
     let msgs = rt.sessions.active(&s.id)?;
+    let force = focus.is_some();
     let before = tokens(&assemble(&info, &msgs));
     if !force && (before as f64) < window as f64 * rt.config.agent.compact_at {
         return Ok(None);
@@ -156,8 +158,15 @@ pub async fn compact(
     if !info.summary.is_empty() {
         text = format!("PREVIOUS SUMMARY:\n{}\n\nNEW MESSAGES:\n{text}", truncate_middle(&info.summary, limit / 3).0);
     }
+    let mut system = SUMMARY_PROMPT.to_string();
+    if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+        system.push_str(&format!(
+            "\n\nThe user asks for a summary with this in mind. Give it the most room and shorten the rest:\n{}",
+            truncate_middle(f, 4000).0
+        ));
+    }
     let req = ChatRequest {
-        system: SUMMARY_PROMPT.into(),
+        system,
         messages: vec![Message::user(text)],
         max_output_tokens: Some((window as u32 / 8).clamp(512, 4096)),
         ..Default::default()

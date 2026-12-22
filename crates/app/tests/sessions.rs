@@ -152,9 +152,18 @@ fn configuration_and_diagnosis() {
     let e = Env::new();
     e.ok(&["config", "validate"]);
     e.ok(&["config", "set", "execution.timeout_secs", "77"]);
-    assert_eq!(e.json(&["config", "show"])["execution"]["timeout_secs"], 77);
-    let o = e.run(&["config", "set", "policy.profile", "god"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(e.json(&["config", "show"])["healix"]["execution"]["timeout_secs"], 77);
+    for (k, v) in [("policy.profile", "god"), ("permissions.defaultMode", "god"), ("permissions.deny", "[\"Bash(x\"]")]
+    {
+        assert_eq!(e.run(&["config", "set", k, v]).status.code(), Some(1), "{k}");
+    }
+    e.ok(&["config", "set", "permissions.defaultMode", "plan"]);
+    e.ok(&["config", "set", "permissions.allow", r#"["Bash(npm run *)"]"#]);
+    let v = e.json(&["config", "show"]);
+    assert_eq!(
+        (&v["healix"]["policy"]["profile"], &v["permissions"]["allow"][0]),
+        (&json!("read_only"), &json!("Bash(npm run *)"))
+    );
     e.ok(&["config", "validate"]);
     assert_eq!(e.json(&["doctor", "--online"])["ok"], true);
     assert_eq!(e.json(&["provider", "test"])[0]["ok"], true);
@@ -174,7 +183,7 @@ fn configuration_and_diagnosis() {
             a.extend(["--base-url", "http://localhost:8000/v1"]);
         }
         e.ok(&a);
-        let v = e.json(&["config", "show"]);
+        let v = &e.json(&["config", "show"])["healix"];
         let p = &v["providers"][provider];
         assert_eq!((v["model"]["provider"].as_str(), p["kind"].as_str()), (Some(provider), Some(kind)));
         assert_eq!(p["api_key"].as_str(), key);
@@ -183,4 +192,247 @@ fn configuration_and_diagnosis() {
     e.ok(&["data", "backup", &b.to_string_lossy()]);
     e.ok(&["data", "restore", &b.to_string_lossy()]);
     e.ok(&["data", "check"]);
+}
+
+#[test]
+fn settings_are_taken_over_from_claude_code_and_from_before() {
+    let e = Env::new();
+    let theirs = e.dir.path().join("theirs.json");
+    std::fs::write(
+        &theirs,
+        r#"{"model": "opus", "permissions": {"deny": ["Read(./.env)"]}, "env": {"A": "1", "X_API_KEY": "raw-value"}, "statusLine": {}}"#,
+    )
+    .unwrap();
+    let v = e.json(&["config", "import", &theirs.to_string_lossy()]);
+    assert_eq!(v["left_out"].as_array().unwrap().len(), 3, "{v}");
+    assert!(std::path::Path::new(v["kept"].as_str().unwrap()).exists());
+    let f = e.home().join("config/settings.json");
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("Read(./.env)") && !text.contains("raw-value"), "{text}");
+    e.ok(&["config", "validate"]);
+
+    // Only a file of the old format: its policy is not dropped silently.
+    std::fs::remove_file(&f).unwrap();
+    std::fs::write(f.with_file_name("config.toml"), "version = 2\n[policy]\nprofile = 'read_only'\n").unwrap();
+    let o = e.run(&["config", "show"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("config import"));
+    e.ok(&["config", "import"]);
+    assert_eq!(e.json(&["config", "show"])["healix"]["policy"]["profile"], "read_only");
+}
+
+/// The launcher of the npm package is played by a script.
+#[cfg(unix)]
+#[test]
+fn updates_are_found_and_requested() {
+    let e = Env::new();
+    let launcher = e.dir.path().join("launcher.sh");
+    let version = |v: &str| std::fs::write(&launcher, format!("test \"$HEALIX_NPM_TASK\" = view && echo {v}")).unwrap();
+    let request = e.dir.path().join("request.json");
+    let run = |args: &[&str], more: &[(&str, &str)]| {
+        let mut c = e.cmd(args);
+        c.env("HEALIX_NPM_NODE", "/bin/sh").env("HEALIX_NPM_LAUNCHER", &launcher).env("HEALIX_NPM_REQUEST", &request);
+        c.env("HEALIX_NPM_GLOBAL", "1")
+            .env_remove("CI")
+            .env_remove("DISABLE_AUTOUPDATER")
+            .env_remove("DISABLE_UPDATES")
+            .envs(more.iter().copied());
+        let o = c.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        (o.status.code(), text)
+    };
+    version("99.0.0");
+    let (code, t) = run(&["update", "--check"], &[]);
+    assert!(code == Some(0) && t.contains("99.0.0") && !request.exists(), "{t}");
+    assert!(run(&["doctor"], &[]).1.contains("99.0.0 is available"));
+    assert_eq!(run(&["update"], &[("DISABLE_UPDATES", "1")]).0, Some(1));
+    assert_eq!(run(&["update"], &[("HEALIX_AGENT_CHILD", "1")]).0, Some(1), "not for the agent");
+    assert_eq!(run(&["update"], &[("HEALIX_NPM_GLOBAL", "0")]).0, Some(1));
+    assert!(!request.exists());
+    assert_eq!(run(&["update"], &[]).0, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
+    assert_eq!((&v["version"], &v["wait"]), (&json!("99.0.0"), &json!(true)));
+    std::fs::remove_file(&request).unwrap();
+    for v in ["0.0.1", "--registry=http://x"] {
+        version(v);
+        run(&["update"], &[]);
+        assert!(!request.exists(), "{v}");
+    }
+    assert_eq!(e.run(&["update"]).status.code(), Some(2), "not installed with npm");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_version_is_installed_after_the_work() {
+    let e = Env::new();
+    let launcher = e.dir.path().join("launcher.sh");
+    std::fs::write(&launcher, "echo 99.0.0").unwrap();
+    let request = e.dir.path().join("request.json");
+    let open = || {
+        Tui::spawn_with(&e.home(), &e.work(), &[], 100, 30, |c| {
+            c.env("HEALIX_NPM_NODE", "/bin/sh");
+            c.env("HEALIX_NPM_LAUNCHER", &launcher);
+            c.env("HEALIX_NPM_REQUEST", &request);
+            c.env("HEALIX_NPM_GLOBAL", "1");
+            for v in ["CI", "DISABLE_AUTOUPDATER", "DISABLE_UPDATES"] {
+                c.env_remove(v);
+            }
+        })
+    };
+    let state = e.home().join("data/update.json");
+    let mut t = open();
+    t.wait("›");
+    wait("the version is known", || std::fs::read_to_string(&state).ok().filter(|s| s.contains("99.0.0")));
+    assert!(!request.exists(), "nothing happens during the work");
+    t.line("/exit");
+    t.exit_code();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
+    assert_eq!(v, json!({"version": "99.0.0", "wait": false}));
+    std::fs::remove_file(&request).unwrap();
+
+    // It did not help, and is not tried again at once.
+    let mut t = open();
+    t.wait("installing it did not work");
+    t.wait("›");
+    t.line("/exit");
+    t.exit_code();
+    assert!(!request.exists());
+
+    e.ok(&["config", "set", "env.DISABLE_AUTOUPDATER", "1"]);
+    std::fs::remove_file(&state).unwrap();
+    let mut t = open();
+    t.wait("›");
+    t.line("/exit");
+    t.exit_code();
+    assert!(!state.exists() && !request.exists());
+}
+
+#[test]
+fn text_during_work_goes_where_it_is_sent() {
+    let e = Env::new();
+    e.daemon();
+    let mut c = e.tui(&[]);
+    c.wait("›");
+    c.line("slow work");
+    c.wait("Working on it.");
+    c.line("side note");
+    c.wait("Reaches the agent at its next step");
+    c.line("/queue the queued one");
+    c.wait("Queued behind the current task");
+    c.line("/branch in a copy");
+    c.wait("Runs in session");
+    // One answer for both, then the queued one.
+    c.wait("Both are done.");
+    c.wait("› the queued one");
+    c.wait("Hello! I heard you.");
+    let tasks = e.json(&["task", "list"]);
+    let find = |p: &str| tasks.as_array().unwrap().iter().find(|t| t["prompt"] == p).cloned().unwrap();
+    let first = find("slow work");
+    assert_eq!(find("side note")["result"], format!("joined task {}", first["id"].as_str().unwrap()));
+    assert_eq!(
+        (&first["result"], &find("the queued one")["result"]),
+        (&json!("Both are done."), &json!("Hello! I heard you."))
+    );
+    let v = e.json(&["session", "list"]);
+    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+
+    c.line("slow work again");
+    c.wait_until("the second start", |s| s.matches("Working on it.").count() == 2);
+    c.line("/now what is urgent");
+    c.wait_until("the urgent answer", |s| s.matches("Hello! I heard you.").count() == 2);
+    c.send("\x02d");
+    c.exit_code();
+}
+
+#[test]
+fn earlier_sessions_are_continued_and_tidied() {
+    let e = Env::new();
+    e.daemon();
+    for (name, prompt) in [("first", "hello one"), ("second", "hello two")] {
+        e.ok(&["session", "create", name, "--cwd", &e.work().to_string_lossy()]);
+        e.ok(&["run", "--session", name, prompt]);
+    }
+    wait("the title", || Some(()).filter(|()| e.json(&["session", "show", "first"])["title"] == "A titled talk"));
+    let list = |all: bool| {
+        let v = e.json(if all { &["session", "list", "--all"] } else { &["session", "list"] });
+        v.as_array().unwrap().iter().map(|s| s["title"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let c = e.tui(&["resume"]);
+    c.wait("Enter opens");
+    c.send("first");
+    c.wait_until("only one", |s| s.contains("first — ") && !s.contains("second — "));
+    c.send("\x12");
+    c.wait("New title:");
+    c.send("\x15");
+    c.line("서버 점검 기록");
+    c.wait("first — 서버 점검 기록");
+    c.send("\x02");
+    c.wait("Copied into a new session");
+    assert!(list(false).iter().any(|t| t == "서버 점검 기록 (branch)"), "{:?}", list(false));
+    c.send("\x15second");
+    c.wait_until("the other", |s| s.contains("› second — "));
+    // Anything but yes keeps it.
+    c.send("\x04");
+    c.wait("for good?");
+    c.line("n");
+    c.wait("Enter opens");
+    assert_eq!(list(false).len(), 3);
+    c.send("\x04");
+    c.wait("for good?");
+    c.line("y");
+    c.wait("Deleted");
+    assert_eq!(list(true).len(), 2);
+    c.send("\x15first");
+    c.wait_until("first again", |s| s.contains("› first — "));
+    c.line("");
+    c.wait("hello one");
+    c.wait("local/first");
+    c.line("/history");
+    c.wait("Enter opens");
+    c.send("\x1b");
+    c.wait_until("back", |s| s.matches("local/first").count() == 2);
+
+    let c = e.tui(&["--resume", "first"]);
+    c.wait("hello one");
+    assert_eq!(e.run(&["resume"]).status.code(), Some(1), "needs a terminal");
+    e.ok(&["session", "rename", "first", "two", "words"]);
+    assert_eq!(e.json(&["session", "show", "first"])["title"], "two words");
+    e.ok(&["session", "rename", "first", "one"]);
+    assert_eq!(e.json(&["session", "show", "one"])["title"], "two words");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_memory_is_edited_in_an_editor() {
+    let e = Env::new();
+    e.daemon();
+    e.ok(&["session", "create", "s", "--cwd", &e.work().to_string_lossy()]);
+    for n in 0..5 {
+        e.ok(&["run", "--session", "s", &format!("prompt {n}")]);
+    }
+    let editor = e.dir.path().join("editor.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nsed -i.bak 's/MODEL SUMMARY/MY OWN WORDS/; s/5432/5433/' \"$1\"; rm -f \"$1.bak\"\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("755").arg(&editor).status().unwrap();
+    let c = Tui::spawn_with(&e.home(), &e.work(), &["attach", "s"], 100, 30, |c| c.env("EDITOR", &editor));
+    c.wait("›");
+    c.line("/compact edit");
+    c.wait("Saved.");
+    let v = e.json(&["session", "summary", "s"])["summary"].to_string();
+    assert!(v.contains("MY OWN WORDS") && !v.contains("MODEL SUMMARY"), "{v}");
+    c.wait("›");
+    c.line("/memory add the port is 5432");
+    c.wait("mem_");
+    let m = e.json(&["memory", "search", "port"]);
+    c.line(&format!("/memory edit {}", m[0]["id"].as_str().unwrap()));
+    c.wait_until("saved twice", |s| s.matches("Saved.").count() == 2);
+    assert_eq!(e.json(&["memory", "search", "port"])[0]["content"], "the port is 5433");
+    let mut c = c;
+    c.send("\x02d");
+    c.exit_code();
+    std::fs::write(e.dir.path().join("new.md"), "from a file").unwrap();
+    e.ok(&["session", "summary", "s", "--set", &e.dir.path().join("new.md").to_string_lossy()]);
+    assert_eq!(e.json(&["session", "summary", "s"])["summary"], "from a file");
 }

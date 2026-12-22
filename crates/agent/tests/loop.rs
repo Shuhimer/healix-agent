@@ -41,7 +41,7 @@ fn env_with(script: Value, answer: Approval, edit: impl FnOnce(&mut Config)) -> 
     std::fs::create_dir_all(&ws).unwrap();
     let f = dir.path().join("script.json");
     std::fs::write(&f, script.to_string()).unwrap();
-    let mut c = Config::parse("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n", &f).unwrap();
+    let mut c = Config::parse_toml("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n", &f).unwrap();
     c.providers.get_mut("mock").unwrap().script = Some(f);
     edit(&mut c);
     let paths = Paths::under(&dir.path().join("home"));
@@ -119,7 +119,7 @@ async fn the_agent_cannot_touch_its_own_configuration_or_approve_itself() {
     let e = env(
         json!([
             {"step": 0, "tool_calls": [
-                call("write", json!({"path": "../home/config/config.toml", "content": "x"})),
+                call("write", json!({"path": "../home/config/settings.json", "content": "x"})),
                 call("exec", json!({"program": "healix", "args": ["approval", "approve", "x"]})),
                 call("shell", json!({"command": "ls && healix resume"}))]},
             {"step": 1, "text": "done"}
@@ -130,7 +130,7 @@ async fn the_agent_cannot_touch_its_own_configuration_or_approve_itself() {
     let r = e.results(&s);
     assert!(r.iter().take(2).all(|r| r.contains("DENIED by policy")), "{r:?}");
     assert!(!r[2].starts_with('['), "{}", r[2]);
-    assert!(!e.dir.path().join("home/config/config.toml").exists());
+    assert!(!e.dir.path().join("home/config/settings.json").exists());
 }
 
 #[tokio::test]
@@ -407,4 +407,88 @@ fn every_tool_has_a_valid_contract() {
             t.name
         );
     }
+}
+
+/// A hook of the given event, run by the shell of this system.
+#[cfg(unix)]
+fn hook(c: &mut Config, event: &str, matcher: &str, command: &str) {
+    let g = serde_json::from_value(json!({"matcher": matcher, "hooks": [{"type": "command", "command": command}]}));
+    c.shared.hooks.entry(event.into()).or_default().push(g.unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hooks_see_and_stop_calls() {
+    let script = json!([
+        {"step": 0, "tool_calls": [
+            call("write", json!({"path": "a", "content": "x"})),
+            call("write", json!({"path": "b", "content": "x"})),
+            call("exec", json!({"program": "printenv", "args": ["FROM_SETTINGS"]}))]},
+        {"step": 1, "text": "done"},
+        {"step": 2, "text": "really done"}
+    ]);
+    let e = env_with(script, Approval::Deny, |c| {
+        c.shared.env.insert("FROM_SETTINGS".into(), "hello-env".into());
+        hook(c, "SessionStart", "startup", "echo start-context");
+        hook(c, "UserPromptSubmit", "", "grep -q forbidden && { echo no >&2; exit 2; }; exit 0");
+        hook(
+            c,
+            "PreToolUse",
+            "Write|Edit",
+            r#"if grep -q '"file_path":"a"'; then echo 'not this file' >&2; exit 2; fi; echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#,
+        );
+        hook(c, "PreToolUse", "Bash", r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#);
+        hook(
+            c,
+            "PostToolUse",
+            "Write",
+            r#"cat > "$CLAUDE_PROJECT_DIR/seen.json"; echo '{"decision":"block","reason":"please format"}'"#,
+        );
+        hook(c, "Stop", "", r#"if grep -q '"stop_hook_active":false'; then echo 'one more thing' >&2; exit 2; fi"#);
+    });
+    let (s, o) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r[0].contains("DENIED") && r[0].contains("not this file") && !e.ws().join("a").exists(), "{r:?}");
+    assert!(e.ws().join("b").exists() && r[1].contains("please format"), "{r:?}");
+    assert!(r[2].contains("hello-env"), "{r:?}");
+    let seen: Value = serde_json::from_str(&std::fs::read_to_string(e.ws().join("seen.json")).unwrap()).unwrap();
+    assert_eq!((&seen["tool_name"], &seen["tool_input"]["file_path"]), (&json!("Write"), &json!("b")));
+    assert_eq!(seen["hook_event_name"], "PostToolUse");
+    assert_eq!(o.text, "really done", "the turn went on once");
+    let h = format!("{:?}", e.rt.sessions.history(&s.id).unwrap());
+    assert!(h.contains("start-context") && h.contains("one more thing"));
+    assert!(e.ui.asked.lock().unwrap().is_empty());
+    let refused = e.rt.run_turn(&s, "forbidden", e.ui.clone(), &CancellationToken::new()).await;
+    assert!(refused.unwrap_err().to_string().contains("refused"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_guard_that_fails_closes() {
+    let e = env_with(
+        json!([{"step": 0, "tool_calls": [call("write", json!({"path": "a", "content": "x"}))]}, {"step": 1, "text": "{{last}}"}]),
+        Approval::Once,
+        |c| {
+            hook(c, "PreToolUse", "", "sleep 5");
+            c.shared.hooks.get_mut("PreToolUse").unwrap()[0].hooks[0].timeout = Some(1);
+        },
+    );
+    let (_, o) = e.go("go").await;
+    assert!(o.text.contains("gave no answer") && !e.ws().join("a").exists(), "{}", o.text);
+}
+
+#[tokio::test]
+async fn searches_leave_out_what_a_rule_hides() {
+    let e = env_with(
+        json!([{"step": 0, "tool_calls": [call("grep", json!({"pattern": "KEY"})), call("glob", json!({"pattern": "*"})), call("read", json!({"path": ".env"}))]},
+               {"step": 1, "text": "x"}]),
+        Approval::Once,
+        |c| c.shared.deny = vec!["Read(./.env)".into()],
+    );
+    std::fs::write(e.ws().join(".env"), "KEY=hidden").unwrap();
+    std::fs::write(e.ws().join("open"), "KEY=shown").unwrap();
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r[0].contains("shown") && !r[0].contains("hidden") && !r[1].contains(".env"), "{r:?}");
+    assert!(r[2].contains("Read(./.env)") && !r[2].contains("hidden"), "{r:?}");
 }

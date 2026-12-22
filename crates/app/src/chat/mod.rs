@@ -1,5 +1,6 @@
 //! Interactive client of one session.
 
+pub mod history;
 mod screen;
 
 use crate::cli::{NewSession, Op, Slash};
@@ -12,7 +13,7 @@ use clap::Parser;
 use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use healix_client::{Feed, Filter, Link, LinkState};
-use healix_core::config::RemoteConfig;
+use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
 use healix_tui::editor::{Action, Editor};
 use screen::{Live, RawMode, Screen};
@@ -46,10 +47,21 @@ pub enum Outcome {
     Previous,
     New(Option<String>),
     Connect(String),
+    /// Open an editor, which needs the terminal, and come back.
+    Edit(Edit),
+    /// The list of earlier sessions.
+    History,
     Dashboard,
     Switcher,
     /// The session or the connection is gone.
     Ended(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Edit {
+    /// What the model remembers of the shortened part of this session.
+    Summary,
+    Memory(String),
 }
 
 /// Unsent text per session, kept while switching.
@@ -71,10 +83,14 @@ const HELP: &[(&str, &str)] = &[
     ("/new [NAME]", "chat.help.new"),
     ("/switch [HOST/]SESSION", "chat.help.switch"),
     ("/attach [HOST/]SESSION", "chat.help.switch"),
-    ("/resume", "chat.help.resume"),
-    ("/rename NAME", "chat.help.rename"),
+    ("/resume, /history", "chat.help.resume"),
+    ("/rename NAME or TITLE", "chat.help.rename"),
     ("/fork [NAME]", "chat.help.fork"),
     ("/handoff [TEXT]", "chat.help.handoff"),
+    ("/now PROMPT", "chat.help.now"),
+    ("/queue PROMPT", "chat.help.queue"),
+    ("/branch PROMPT", "chat.help.branch"),
+    ("/side PROMPT", "chat.help.side"),
     ("/background PROMPT", "chat.help.background"),
     ("/tasks", "chat.help.tasks"),
     ("/foreground [TASK]", "chat.help.foreground"),
@@ -88,7 +104,8 @@ const HELP: &[(&str, &str)] = &[
     ("/workspace", "chat.help.workspace"),
     ("/model [NAME]", "chat.help.model"),
     ("/context", "chat.help.context"),
-    ("/compact", "chat.help.compact"),
+    ("/compact [FOCUS]", "chat.help.compact"),
+    ("/compact show|edit", "chat.help.compact_edit"),
     ("/usage", "chat.help.usage"),
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/approvals", "chat.help.approvals"),
@@ -99,6 +116,8 @@ const HELP: &[(&str, &str)] = &[
     ("/tools", "chat.help.tools"),
     ("/skills", "chat.help.skills"),
     ("/memory TEXT", "chat.help.memory"),
+    ("/memory add TEXT", "chat.help.memory_add"),
+    ("/memory edit|delete ID", "chat.help.memory_edit"),
     ("/remotes", "chat.help.remotes"),
     ("/connect REMOTE", "chat.help.connect"),
     ("/disconnect", "chat.help.disconnect"),
@@ -324,6 +343,9 @@ impl Chat<'_> {
             cyan(&place(&self.kind)),
             bold(&view::cell(&s["name"])),
         ));
+        if s["title"].as_str().is_some_and(|t| !t.is_empty() && s["title"] != s["name"]) {
+            self.print(view::cell(&s["title"]));
+        }
         self.print(dim(&format!(
             "{} · {} · {} · {} · {}@{}",
             view::cell(&s["workspace"]),
@@ -333,6 +355,10 @@ impl Chat<'_> {
             view::clean(&h.user),
             view::clean(&h.hostname)
         )));
+        if matches!(self.kind, Kind::Daemon) && h.version != healix_core::brand::VERSION {
+            let n = self.app.lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]);
+            self.print(yellow(&n));
+        }
         if self.mode != "interactive" {
             let who = snap["controller"].as_str().map(|c| format!(" — {}", view::clean(c))).unwrap_or_default();
             self.print(yellow(&format!(
@@ -732,12 +758,44 @@ impl Chat<'_> {
             return None;
         }
         self.save_history(&s);
-        let queued = self.t("chat.was_queued");
-        let busy = self.running.is_some();
-        self.call("task.submit", json!({"session": self.id, "prompt": s}), move |v| {
-            busy.then(|| dim(&format!("{queued} ({})", view::short(&v["id"]))))
-        });
+        let join = self.app.config.execution.while_busy == WhileBusy::Join;
+        self.send(&s, join);
         None
+    }
+
+    /// Give a prompt to this session: to the running task, or after it.
+    fn send(&self, prompt: &str, join: bool) {
+        let mut p = json!({"session": self.id, "prompt": prompt});
+        // An older daemon does not know how to.
+        let join = join && self.running.is_some() && self.can("tasks.join");
+        if join {
+            p["join"] = json!(true);
+        }
+        let note = self.t(if join { "chat.will_join" } else { "chat.was_queued" });
+        let busy = self.running.is_some();
+        self.call("task.submit", p, move |v| busy.then(|| dim(&format!("{note} ({})", view::short(&v["id"])))));
+    }
+    fn can(&self, what: &str) -> bool {
+        self.link.hello().capabilities.iter().any(|c| c == what)
+    }
+
+    /// Run a prompt in another session and stay here: in a copy of this one
+    /// or in an empty one for the same directory.
+    fn elsewhere(&self, prompt: &str, copy: bool) {
+        let (link, tx, hint) = (self.link.clone(), self.tx.clone(), self.t("chat.elsewhere"));
+        let (me, prompt) = (self.id.clone(), prompt.to_string());
+        tokio::spawn(async move {
+            let work = async {
+                let v = link.act("session.fork", json!({"session": me, "history": copy})).await?;
+                let p = json!({"session": v["id"], "prompt": prompt, "background": true});
+                link.act("task.submit", p).await?;
+                Ok::<_, healix_client::RpcError>(v)
+            };
+            let _ = tx.send(Msg::Print(match work.await {
+                Ok(v) => dim(&hint.replace("{session}", &view::short(&v["id"]))),
+                Err(e) => red(&view::clean(&e.message)),
+            }));
+        });
     }
 
     fn save_history(&self, s: &str) {
@@ -775,8 +833,9 @@ impl Chat<'_> {
             "new" => return self.leave(Outcome::New(some(rest))),
             "clear" => self.finished.push("\x1b[2J\x1b[H".into()),
             "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v| view::session(&v)),
-            "rename" => self
-                .call("session.update", json!({"session": me, "name": rest}), |v| Some(dim(&view::cell(&v["name"])))),
+            "rename" => self.call("session.update", ops::rename(&me, rest), |v| {
+                Some(dim(&format!("{} · {}", view::cell(&v["name"]), view::cell(&v["title"]))))
+            }),
             "fork" => {
                 let (link, tx) = (self.link.clone(), self.tx.clone());
                 let p = json!({"session": me, "name": some(rest)});
@@ -787,6 +846,26 @@ impl Chat<'_> {
                     });
                 });
             }
+            "queue" if !rest.is_empty() => self.send(rest, false),
+            "now" if !rest.is_empty() => {
+                // First in line, then the way is cleared.
+                let p = json!({"session": me, "prompt": rest, "priority": "critical"});
+                let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
+                tokio::spawn(async move {
+                    let work = async {
+                        link.act("task.submit", p).await?;
+                        if busy {
+                            link.act("session.interrupt", json!({"session": me})).await?;
+                        }
+                        Ok::<_, healix_client::RpcError>(())
+                    };
+                    if let Err(e) = work.await {
+                        let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                    }
+                });
+            }
+            "branch" if !rest.is_empty() => self.elsewhere(rest, true),
+            "side" if !rest.is_empty() => self.elsewhere(rest, false),
             "handoff" => self.call("session.handoff", json!({"session": me, "prompt": rest}), |v| {
                 Some(format!("→ {} ({})", view::cell(&v["session"]["name"]), view::short(&v["session"]["id"])))
             }),
@@ -813,6 +892,10 @@ impl Chat<'_> {
                 (id, _) => self.call("task.cancel", json!({"id": id}), |_| None),
             },
             "pause" if rest.is_empty() => self.call("session.pause", json!({"session": me}), |_| None),
+            "history" => return self.leave(Outcome::History),
+            "resume" if rest.is_empty() && !matches!(self.info["state"].as_str(), Some("paused" | "stopped")) => {
+                return self.leave(Outcome::History);
+            }
             "resume" if rest.is_empty() => {
                 self.call("session.resume", json!({"session": me}), |v| Some(dim(&view::cell(&v["state"]))))
             }
@@ -865,15 +948,30 @@ impl Chat<'_> {
                     ],
                 )
             }),
-            "compact" => return self.slash(&format!("session compact {me}")),
+            "compact" if rest == "show" => return self.slash(&format!("session summary {me}")),
+            "compact" if rest == "edit" => {
+                if self.running.is_none() {
+                    return Some(Outcome::Edit(Edit::Summary));
+                }
+                let m = self.t("chat.busy");
+                self.print(yellow(&m));
+            }
+            "compact" => self.call("session.compact", json!({"session": me, "focus": rest}), |v| {
+                (v["compacted"] != true).then(|| dim("(nothing to shorten)"))
+            }),
             "approvals" if rest.is_empty() => return self.slash("approval list"),
             "incidents" if rest.is_empty() => return self.slash("incident list"),
             "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
             "schedule" | "schedules" if rest.is_empty() => return self.slash("schedule list"),
             "report" if rest.is_empty() => return self.slash("report list"),
-            "memory" if !rest.starts_with("delete ") && !rest.starts_with("search ") => {
-                return self.slash(&format!("memory search {rest}"));
-            }
+            "memory" => match rest.split_once(char::is_whitespace).map(|(c, r)| (c, r.trim())) {
+                Some(("add", text)) => self.call("memory.save", json!({"session": me, "content": text}), |v| {
+                    Some(dim(&format!("{} {}", view::cell(&v["id"]), view::cell(&v["title"]))))
+                }),
+                Some(("edit", id)) => return Some(Outcome::Edit(Edit::Memory(id.into()))),
+                Some(("delete" | "search" | "show", _)) => self.words(cmd, line),
+                _ => self.words(cmd, &format!("memory search {rest}")),
+            },
             "skills" => self.query("skill.list", json!({"session": me}), |v| {
                 view::list(
                     &v["skills"],
@@ -892,7 +990,7 @@ impl Chat<'_> {
                 self.print(t);
             }
             "config" => {
-                let t = toml::to_string_pretty(&*self.app.config).unwrap_or_default();
+                let t = serde_json::to_string_pretty(&self.app.effective()).unwrap_or_default();
                 self.print(format!("{}\n{t}", dim(&self.app.paths.config_file().display().to_string())));
             }
             "doctor" => {
@@ -902,28 +1000,25 @@ impl Chat<'_> {
                     let _ = tx.send(Msg::Print(crate::doctor::text(&r)));
                 });
             }
-            _ => {
-                let words = healix_agent::command::split_posix(line)
-                    .ok()
-                    .and_then(|(mut v, _)| (v.len() == 1).then(|| v.remove(0)));
-                match Slash::try_parse_from(
-                    words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect()),
-                ) {
-                    Ok(s) => self.op(s.op),
-                    Err(e) => {
-                        let unknown = Slash::try_parse_from([cmd])
-                            .is_err_and(|e| e.kind() == clap::error::ErrorKind::InvalidSubcommand);
-                        let t = if unknown {
-                            self.app.lang.tf("chat.unknown_command", &[("command", cmd)])
-                        } else {
-                            e.to_string()
-                        };
-                        self.print(yellow(t.trim_end()));
-                    }
-                }
-            }
+            _ => self.words(cmd, line),
         }
         None
+    }
+
+    /// A command as on the command line.
+    fn words(&mut self, cmd: &str, line: &str) {
+        let words =
+            healix_agent::command::split_posix(line).ok().and_then(|(mut v, _)| (v.len() == 1).then(|| v.remove(0)));
+        match Slash::try_parse_from(words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect())) {
+            Ok(s) => self.op(s.op),
+            Err(e) => {
+                let unknown =
+                    Slash::try_parse_from([cmd]).is_err_and(|e| e.kind() == clap::error::ErrorKind::InvalidSubcommand);
+                let t =
+                    if unknown { self.app.lang.tf("chat.unknown_command", &[("command", cmd)]) } else { e.to_string() };
+                self.print(yellow(t.trim_end()));
+            }
+        }
     }
 
     fn update(&self, p: Value) {
@@ -1005,6 +1100,18 @@ pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Resu
     Ok(v["id"].as_str().unwrap_or_default().into())
 }
 
+/// Open the editor between two visits of a session.
+pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
+    let r = match what {
+        Edit::Summary => ops::edit_summary(&conn.link, session).await,
+        Edit::Memory(id) => ops::edit_memory(&conn.link, id).await,
+    };
+    match r {
+        Ok(v) => println!("{}", dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
+        Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+    }
+}
+
 /// Move between sessions, hosts and the dashboard until the person leaves.
 pub async fn session_loop(
     app: &App,
@@ -1042,9 +1149,15 @@ pub async fn session_loop(
                 eprintln!("{}", yellow(&view::clean(&m)));
                 return Ok(conn);
             }
+            Outcome::Edit(what) => edit(app, &conn, &session, &what).await,
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
+            },
+            Outcome::History => match history::choose(app, &conn).await {
+                Ok(Some(id)) => session = id,
+                Ok(None) => {}
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             },
             Outcome::Next | Outcome::Previous => {
                 let v = conn.link.get("session.list", json!({})).await?;

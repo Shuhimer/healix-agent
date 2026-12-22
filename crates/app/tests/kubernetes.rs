@@ -54,8 +54,9 @@ impl Drop for Cluster {
 fn remote_work_in_a_pod() {
     let k = Cluster::new();
     let image = std::env::var("HEALIX_TEST_IMAGE").expect("HEALIX_TEST_IMAGE names an image the cluster has");
-    let cfg = "version = 1\n[model]\nprovider = 'mock'\nname = 'mock'\n[providers.mock]\nkind = 'mock'\nmodels = ['mock']\nscript = '/data/config/script.json'\n";
-    let map = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "healix-config"}, "data": {"config.toml": cfg, "script.json": SCRIPT}});
+    let mock = json!({"kind": "mock", "models": ["mock"], "script": "/data/config/script.json"});
+    let cfg = json!({"model": "mock/mock", "healix": {"providers": {"mock": mock}}}).to_string();
+    let map = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "healix-config"}, "data": {"settings.json": cfg, "script.json": SCRIPT}});
     k.ctl(&["apply", "-f", "-"], &map.to_string());
     let all = include_str!("../../../examples/kubernetes/statefulset.yaml");
     let (_, set) = all.split_once("\n---\n").unwrap();

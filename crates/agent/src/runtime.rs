@@ -150,6 +150,9 @@ impl Runtime {
         spec.encoding = e.encoding.clone();
         spec.scrub = e.scrub_env.clone();
         spec.scrub.extend(self.config.secret_env_names());
+        // First, so that a call can replace them.
+        let general = self.config.shared.env.iter().map(|(k, v)| (k.clone(), v.clone()));
+        spec.env.splice(0..0, general);
         spec
     }
 
@@ -210,6 +213,7 @@ impl Runtime {
         let model = s.settings.model.as_deref();
         self.router.resolve_for(model, task)?;
         self.sessions.repair(&s.id)?;
+        self.admit(s, input, &ui, cancel).await?;
         if !input.is_empty() {
             self.sessions.set_objective(&s.id, &redact(input))?;
             self.sessions.append(&s.id, &Message::user(redact(input)))?;
@@ -222,6 +226,47 @@ impl Runtime {
             self.checkpoint(s, "idle", 0)?;
         }
         r
+    }
+
+    /// Let the operator's hooks look at a prompt before it becomes part of the
+    /// conversation. An error means that one of them refused it.
+    pub async fn admit(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        input: &str,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let mut context = vec![];
+        if !std::mem::replace(&mut s.live().greeted, true) {
+            let source = if self.sessions.active(&s.id)?.is_empty() { "startup" } else { "resume" };
+            let o = self.hooks(s, "SessionStart", source, None, json!({"source": source}), ui, cancel).await;
+            context.extend(o.context);
+        }
+        if !input.is_empty() {
+            let o = self.hooks(s, "UserPromptSubmit", "", None, json!({"prompt": input}), ui, cancel).await;
+            if let Some(why) = o.block {
+                anyhow::bail!("a hook refused this prompt: {}", redact(&why));
+            }
+            context.extend(o.context);
+        }
+        for c in context {
+            s.live().inbox.push(prompt::untrusted("hook", &c));
+        }
+        Ok(())
+    }
+
+    /// Take in what people added while the work was going on.
+    async fn join(self: &Arc<Self>, s: &Arc<Session>, ui: &Arc<dyn Ui>, cancel: &CancellationToken) -> bool {
+        let mut any = false;
+        for (id, text) in ui.additions() {
+            let refused = self.admit(s, &text, ui, cancel).await.err().map(|e| e.to_string());
+            if cancel.is_cancelled() {
+                break; // It stays queued and runs on its own.
+            }
+            any |= ui.settle(&id, refused.as_deref()) && refused.is_none();
+        }
+        any
     }
 
     fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
@@ -250,7 +295,7 @@ impl Runtime {
             model: String::new(),
         };
         let mut repeats: HashMap<String, u32> = HashMap::new();
-        let (mut overflow, mut continued) = (0, 0);
+        let (mut overflow, mut continued, mut held) = (0, 0, 0);
         loop {
             if cancel.is_cancelled() {
                 out.stop = StopKind::Cancelled;
@@ -273,7 +318,10 @@ impl Runtime {
                 None
             };
             self.checkpoint(s, "model", out.steps)?;
-            match context::compact(self, s, window, false, cancel).await {
+            if limit.is_none() {
+                self.join(s, &ui, cancel).await;
+            }
+            match context::compact(self, s, window, None, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
@@ -309,9 +357,9 @@ impl Runtime {
             let sink = move |e: StreamEvent| match e {
                 StreamEvent::Text(delta) => sink_ui.event(AgentEvent::Text { delta }),
                 StreamEvent::ToolCall(_) => {}
-                StreamEvent::Retry { reason, delay } => {
+                StreamEvent::Retry { reason, delay, attempt, max } => {
                     sink_ui.event(AgentEvent::TextReset);
-                    let message = format!("{reason}; retrying in {:.1}s", delay.as_secs_f64());
+                    let message = format!("{reason}; retry {attempt} of {max} in {:.1}s", delay.as_secs_f64());
                     sink_ui.event(AgentEvent::Notice { message });
                 }
                 StreamEvent::Fallback { from, to } => {
@@ -325,7 +373,7 @@ impl Runtime {
                 Err(ProviderError::ContextTooLong(m)) if overflow < 2 => {
                     overflow += 1;
                     tracing::warn!("context overflow: {m}");
-                    match context::compact(self, s, window / (1 + overflow), true, cancel).await? {
+                    match context::compact(self, s, window / (1 + overflow), Some(""), cancel).await? {
                         Some((before, after)) => ui.event(AgentEvent::Compacted { before, after }),
                         None => return Err(ProviderError::ContextTooLong(m).into()),
                     }
@@ -380,8 +428,20 @@ impl Runtime {
                 continue;
             }
             if calls.is_empty() {
+                // Somebody added something while the last answer was written.
+                if self.join(s, &ui, cancel).await {
+                    continue;
+                }
                 if resp.stop == StopReason::Refusal && out.text.is_empty() {
                     out.text = "The model declined to answer.".into();
+                } else if held < 3 && s.depth == 0 {
+                    let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text});
+                    if let Some(why) = self.hooks(s, "Stop", "", None, input, &ui, cancel).await.block {
+                        held += 1;
+                        let m = format!("a hook of the operator does not let this turn end yet:\n{why}");
+                        self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
+                        continue;
+                    }
                 }
                 return Ok(out);
             }
@@ -549,13 +609,21 @@ impl Runtime {
         } else {
             Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
         };
+        // Nothing is asked about what the policy forbids in any case.
+        let hook = if matches!(decision, Decision::Deny { .. }) {
+            None
+        } else {
+            let input = crate::hooks::tool_input(&call);
+            self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await.verdict
+        };
+        let decision = self.policy.conclude(decision, hook, a.risk);
         let denied = match decision {
             Decision::Allow => None,
             Decision::Deny { reason } => {
                 Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
             }
-            Decision::Ask { risk, reason } => {
-                let scope = a.scope.clone().filter(|_| risk < Risk::R4);
+            Decision::Ask { risk, reason, always } => {
+                let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
                 if scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                     None
                 } else {
@@ -763,6 +831,17 @@ impl Runtime {
         tracing::info!(session = %s.id, tool = %tool.name, ok = !out.is_error, ms, "{summary}");
         if out.untrusted {
             out.text = prompt::untrusted(&tool.name, &out.text);
+        }
+        let event = if out.is_error { "PostToolUseFailure" } else { "PostToolUse" };
+        if self.config.shared.hooks.contains_key(event) {
+            let a = tool.assessment(&call.arguments, &self.ctx(s, ui, cancel, call));
+            let mut input = crate::hooks::tool_input(call);
+            input[if out.is_error { "error" } else { "tool_response" }] = json!(out.text);
+            let o = self.hooks(s, event, &tool.name, Some(&a), input, ui, cancel).await;
+            for t in o.block.iter().chain(&o.context) {
+                out.text.push('\n');
+                out.text.push_str(&prompt::untrusted("hook", &redact(t)));
+            }
         }
         Ok(out)
     }

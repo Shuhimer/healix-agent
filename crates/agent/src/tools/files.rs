@@ -196,7 +196,7 @@ pub fn tools() -> Vec<Tool> {
             let root = c.path(s(&a, "path"));
             let g = GlobBuilder::new(s(&a, "pattern")).literal_separator(true).build()?.compile_matcher();
             let bare = !s(&a, "pattern").contains(['/', '\\']);
-            let (all, rt, stop) = (a["include_ignored"] == true, c.rt.clone(), c.cancel.clone());
+            let (all, rt, stop, ws) = (a["include_ignored"] == true, c.rt.clone(), c.cancel.clone(), c.session.workspace.clone());
             let found = with_deadline(FS_LIMIT, &c.cancel, move || {
                 let mut v: Vec<(std::time::SystemTime, PathBuf)> = vec![];
                 for e in walk(&root, all).flatten() {
@@ -205,7 +205,7 @@ pub fn tools() -> Vec<Tool> {
                     }
                     let r = e.path().strip_prefix(&root).unwrap_or(e.path());
                     let hit = g.is_match(r) || (bare && e.path().file_name().is_some_and(|n| g.is_match(n)));
-                    if hit && e.file_type().is_some_and(|t| t.is_file()) && !rt.policy.path_denied(e.path()) {
+                    if hit && e.file_type().is_some_and(|t| t.is_file()) && !rt.policy.read_denied(e.path(), &ws) {
                         let t = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
                         v.push((t, r.to_path_buf()));
                     }
@@ -235,7 +235,7 @@ pub fn tools() -> Vec<Tool> {
             let filter = opt(&a, "glob").map(|g| Ok::<_, globset::Error>(GlobBuilder::new(g).build()?.compile_matcher())).transpose()?;
             let ctx_lines = a["context"].as_u64().unwrap_or(0) as usize;
             let max = a["max_results"].as_u64().unwrap_or(200) as usize;
-            let (all, rt, stop) = (a["include_ignored"] == true, c.rt.clone(), c.cancel.clone());
+            let (all, rt, stop, ws) = (a["include_ignored"] == true, c.rt.clone(), c.cancel.clone(), c.session.workspace.clone());
             let out = with_deadline(FS_LIMIT, &c.cancel, move || {
                 let (mut out, mut hits) = (String::new(), 0);
                 for e in walk(&root, all).flatten() {
@@ -244,7 +244,7 @@ pub fn tools() -> Vec<Tool> {
                     }
                     let p = e.path();
                     let named = filter.as_ref().is_none_or(|g| g.is_match(p) || p.file_name().is_some_and(|n| g.is_match(n)));
-                    if !e.file_type().is_some_and(|t| t.is_file()) || !named || rt.policy.path_denied(p) {
+                    if !e.file_type().is_some_and(|t| t.is_file()) || !named || rt.policy.read_denied(p, &ws) {
                         continue;
                     }
                     let Ok(body) = load(p) else { continue };

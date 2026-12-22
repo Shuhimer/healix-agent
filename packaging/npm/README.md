@@ -17,12 +17,11 @@ healix
 
 Models: OpenAI, Claude, and any server with an OpenAI-compatible API.
 
-Before an upgrade or removal, stop the background daemon if you use it:
+Settings are in a `settings.json` in the format of Claude Code;
+`healix config import` takes yours over.
 
-```sh
-healix daemon stop
-npm install -g healix-agent@latest
-```
+New versions are installed when you leave the program. `healix update` does it
+at once, `healix config set updates.mode off` switches it off.
 
 `npm uninstall -g healix-agent` keeps configuration and data.
 

@@ -75,7 +75,7 @@ impl Paths {
     }
 
     pub fn config_file(&self) -> PathBuf {
-        brand::env("CONFIG").map_or_else(|| self.config_dir.join("config.toml"), PathBuf::from)
+        brand::env("CONFIG").map_or_else(|| self.config_dir.join("settings.json"), PathBuf::from)
     }
     pub fn database(&self) -> PathBuf {
         self.data_dir.join(format!("{}.db", brand::BIN_NAME))

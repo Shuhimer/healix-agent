@@ -193,7 +193,7 @@ fn remote_work_over_ssh() {
     // Another installation behind the same address is not taken for the known one.
     let other = Env::new();
     other.daemon();
-    let cfg = here.home().join("config/config.toml");
+    let cfg = here.home().join("config/settings.json");
     let text = std::fs::read_to_string(&cfg).unwrap();
     let swapped = text.replace(&there.home().display().to_string(), &other.home().display().to_string());
     assert_ne!(text, swapped);

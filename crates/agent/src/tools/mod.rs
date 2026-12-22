@@ -4,6 +4,7 @@ mod exec;
 mod files;
 mod net;
 
+pub use exec::quote;
 pub use exec::{assess_exec, assess_shell};
 pub use net::checked_client;
 

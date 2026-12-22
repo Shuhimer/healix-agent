@@ -25,7 +25,8 @@
 
 Commands are classified by an allowlist: what is not known to be harmless is
 R3 or higher. `interactive` may accept edits inside the workspace with
-`policy.auto_accept_edits`. `supervised` is meant for the daemon, where the
+`policy.auto_accept_edits`. Permission rules can allow single actions up to R3 beforehand; R4
+always asks. `supervised` is meant for the daemon, where the
 question waits for somebody to connect. Remediation actions that an operator
 wrote into the configuration run by themselves within their limits.
 
@@ -40,6 +41,15 @@ itself and its service definition; commands that name them, or that would
 approve requests, resume a pause or stop the daemon, are R5. This check of
 command text can be evaded by a determined program that has already been
 approved, which is why the first line of defence is the account.
+
+Settings files of agents in a project (`.claude`, `.healix`) are used only as
+far as they forbid or ask, and changing them always asks. Hooks and what is
+allowed come from the operator's own file alone. Hooks run with the operator's
+rights and see the input of tools unredacted.
+
+Updates come from npm, only for finished versions newer than this one, and are
+installed by the launcher after the program has ended. The agent cannot start
+one, and no install script runs.
 
 `healix policy pause` stops every action of every agent at once.
 `healix policy remediation off` stops only automatic repairs. If the switch

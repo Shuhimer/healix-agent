@@ -31,6 +31,6 @@ healix dashboard --offline       # contacts nobody; shows what was last seen
 healix dashboard --view tasks
 ```
 
-`[dashboard]` in the [configuration](configuration.md) sets the first view,
+`healix.dashboard` in the [configuration](configuration.md) sets the first view,
 groups of hosts, keys and ASCII mode. `NO_COLOR` is respected; every state is
 also written as a word.

@@ -33,7 +33,7 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
     }
     let c = &app.config.dashboard;
     if !c.enabled {
-        anyhow::bail!(Exit(exit::USAGE, "the dashboard is disabled by [dashboard] enabled = false".into()));
+        anyhow::bail!(Exit(exit::USAGE, "the dashboard is disabled by healix.dashboard.enabled".into()));
     }
     let view = match &o.view {
         Some(v) => Some(View::parse(v).ok_or_else(|| {
@@ -44,7 +44,7 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
     if let Some(g) = &o.group
         && !c.groups.iter().any(|x| x.name == *g)
     {
-        anyhow::bail!(Exit(exit::USAGE, format!("there is no group {g:?} in [[dashboard.groups]]")));
+        anyhow::bail!(Exit(exit::USAGE, format!("there is no group {g:?} in healix.dashboard.groups")));
     }
     app.paths.ensure()?;
     let shell = Host { app, choice: o.clone(), me: app.identity("dashboard"), drafts: Default::default() };
@@ -156,10 +156,18 @@ impl Shell for Host<'_> {
             since: None,
         };
         let mut drafts = self.drafts.lock().await;
-        match chat::run(app, &conn, session, &entry, &mut drafts).await {
+        let left = loop {
+            match chat::run(app, &conn, session, &entry, &mut drafts).await {
+                Ok(Outcome::Edit(what)) => chat::edit(app, &conn, session, &what).await,
+                r => break r,
+            }
+        };
+        match left {
             Err(e) => End::Ended(format!("{e:#}")),
             Ok(o) => match o {
                 Outcome::Detached | Outcome::Dashboard => End::Back,
+                // Handled above.
+                Outcome::Edit(_) => End::Back,
                 Outcome::Exit => End::Quit,
                 Outcome::Switch(s) => End::Switch(s),
                 // The host is on the dashboard; its default session is chosen there.
@@ -167,7 +175,7 @@ impl Shell for Host<'_> {
                     let s = app.config.remotes.get(&h).map(|r| r.default_session.clone()).unwrap_or_default();
                     if s.is_empty() { End::Switcher } else { End::Switch(format!("{h}/{s}")) }
                 }
-                Outcome::Switcher => End::Switcher,
+                Outcome::Switcher | Outcome::History => End::Switcher,
                 Outcome::Next => End::Next,
                 Outcome::Previous => End::Previous,
                 Outcome::New(n) => End::New(n),

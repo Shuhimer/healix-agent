@@ -162,6 +162,7 @@ pub fn sessions(v: &Value) -> String {
         vec![
             short(&s["id"]),
             cell(&s["name"]),
+            text::fit(&cell(&s["title"]), 40),
             state(s["state"].as_str().unwrap_or("-")),
             clean(&doing),
             cell(&s["model"]),
@@ -171,7 +172,11 @@ pub fn sessions(v: &Value) -> String {
             cell(&s["workspace"]),
         ]
     });
-    table(&["ID", "NAME", "STATUS", "ACTIVITY", "MODEL", "TASKS", "CLIENTS", "UPDATED", "WORKSPACE"], &r, width())
+    table(
+        &["ID", "NAME", "TITLE", "STATUS", "ACTIVITY", "MODEL", "TASKS", "CLIENTS", "UPDATED", "WORKSPACE"],
+        &r,
+        width(),
+    )
 }
 
 pub fn tasks(v: &Value) -> String {

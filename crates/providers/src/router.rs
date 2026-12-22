@@ -220,7 +220,7 @@ impl ModelRouter {
                 return Err(err);
             }
             let delay = backoff(n, &err);
-            sink(StreamEvent::Retry { reason: err.to_string(), delay });
+            sink(StreamEvent::Retry { reason: err.to_string(), delay, attempt: n + 1, max });
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -338,7 +338,7 @@ mod tests {
             "[model]\nprovider='a'\nname='m'\n{extra}\n[providers.a]\nkind='mock'\nmax_retries=2\nscript='{}'\n[providers.b]\nkind='mock'\n",
             f.display()
         );
-        (ModelRouter::new(Config::parse(&src, &f).unwrap()), dir)
+        (ModelRouter::new(Config::parse_toml(&src, &f).unwrap()), dir)
     }
     mod tempfile_dir {
         pub struct Dir(pub std::path::PathBuf);
@@ -371,6 +371,19 @@ mod tests {
         };
         let out = r.chat("default", ask("x"), &sink, &CancellationToken::new()).await.unwrap();
         assert_eq!((out.text.as_str(), *retries.lock().unwrap()), ("ok", 2));
+    }
+
+    #[test]
+    fn ten_retries_with_growing_pauses() {
+        let max = healix_core::config::ProviderConfig::default().max_retries;
+        assert_eq!(max, 10);
+        let e = ProviderError::Unavailable("x".into());
+        let waits: Vec<f64> = (0..max).map(|n| backoff(n, &e).as_secs_f64()).collect();
+        for (n, w) in waits.iter().enumerate() {
+            let base = (0.5 * 2f64.powi(n as i32)).min(60.0);
+            assert!((base * 0.75..=base * 1.25).contains(w), "{waits:?}");
+        }
+        assert!(waits.iter().sum::<f64>() < 400.0, "{waits:?}");
     }
 
     #[tokio::test]

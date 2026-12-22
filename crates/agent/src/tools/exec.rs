@@ -18,6 +18,9 @@ fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, words: &[Stri
     let mut a = Assessment::new(risk, shown).mutating(risk >= Risk::R2).because(why).scope(scope);
     for w in words {
         let w = w.split_once('=').filter(|_| w.starts_with('-')).map_or(w.as_str(), |(_, v)| v);
+        if !w.is_empty() && !w.starts_with('-') && !w.contains("://") {
+            a.mentions.push(c.path(w));
+        }
         if w.contains(['/', '\\']) && !w.contains("://") {
             a.reads.push(c.path(w));
         }
@@ -29,18 +32,25 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
     let v = classifier(c).argv(prog, &args);
-    assess(c, with_env(a, v), shown, &args, format!("exec:{prog}"))
+    let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
+    let commands = vec![(v.0, command)];
+    let x = assess(c, with_env(a, v), shown, &args, format!("exec:{prog}"));
+    Assessment { commands, analyzed: !has_env(a), ..x }
 }
 
 /// Extra environment variables can change what a harmless program does.
 fn with_env(a: &Value, v: (Risk, String)) -> (Risk, String) {
-    if a["env"].as_object().is_some_and(|e| !e.is_empty()) && v.0 < Risk::R3 {
+    if has_env(a) && v.0 < Risk::R3 {
         return (Risk::R3, "sets environment variables".into());
     }
     v
 }
 
-fn quote(x: &str) -> String {
+fn has_env(a: &Value) -> bool {
+    a["env"].as_object().is_some_and(|e| !e.is_empty())
+}
+
+pub fn quote(x: &str) -> String {
     if x.is_empty() || x.contains(|c: char| c.is_whitespace() || "\"'$|&;<>()*".contains(c)) {
         format!("{x:?}")
     } else {
@@ -57,15 +67,16 @@ fn pick_shell(c: &ToolCtx, a: &Value) -> Result<Shell> {
 
 pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let script = s(a, "command");
-    let v = match pick_shell(c, a) {
-        Ok(sh) => classifier(c).script(sh.kind, script),
-        Err(e) => (Risk::R3, e.to_string()),
+    let (v, (commands, analyzed)) = match pick_shell(c, a) {
+        Ok(sh) => (classifier(c).script(sh.kind, script), classifier(c).parts(sh.kind, script)),
+        Err(e) => ((Risk::R3, e.to_string()), Default::default()),
     };
     let words: Vec<String> =
         script.split(|c: char| c.is_whitespace() || "'\"|;&<>()".contains(c)).map(String::from).collect();
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
-    assess(c, with_env(a, v), script.replace('\n', "; "), &words, scope)
+    let x = assess(c, with_env(a, v), script.replace('\n', "; "), &words, scope);
+    Assessment { commands, analyzed: analyzed && !has_env(a), script: Some(script.into()), ..x }
 }
 
 fn render(o: &ExecOutput) -> ToolOutput {
@@ -206,6 +217,7 @@ pub fn tools() -> Vec<Tool> {
             if opt(a, "input").is_some() && x.risk < Risk::R3 {
                 x.risk = Risk::R3;
                 x.mutates = true;
+                x.analyzed = false;
                 x.reason = "sends input to an interactive program".into();
             }
             x
@@ -215,7 +227,7 @@ pub fn tools() -> Vec<Tool> {
             let spec = prepare(&a, &c, ExecSpec::new("", [""; 0]));
             let (input, cancel) = (s(&a, "input").to_string(), c.cancel.clone());
             let o = tokio::task::spawn_blocking(move || {
-                healix_platform::pty::run(&argv, spec.cwd.as_deref(), &input, &spec.scrub, spec.timeout, spec.max_output, &cancel)
+                healix_platform::pty::run(&argv, &input, &spec, &cancel)
             })
             .await??;
             let status = if o.timed_out { "timed out".into() } else { format!("exit {:?}", o.exit_code) };

@@ -1,15 +1,154 @@
 # Configuration
 
-One TOML file; `healix config path` prints where. Everything has a default, so
-the file holds only what differs. `healix config validate` finds mistakes,
-unknown keys included, and `healix config set KEY VALUE` changes a value and
-keeps comments. A complete example is [examples/config.toml](../../examples/config.toml).
+One file, `settings.json`; `healix config path` prints where. It has the format
+of [Claude Code's settings](https://code.claude.com/docs/en/settings), so what
+you have there can be used here. What only HEALIX knows is under one key,
+`healix`. Everything has a default.
 
-Keys and passwords are never values here but **references**: `env:NAME`,
-`file:/path` or `command:program args`. The daemon reads the file when it
-starts; use `healix daemon restart` after a change. Running work continues.
+```json
+{
+  "model": "claude/your-model",
+  "permissions": {
+    "defaultMode": "default",
+    "allow": ["Bash(npm run *)"],
+    "deny": ["Read(./.env)"]
+  },
+  "healix": {
+    "providers": {
+      "claude": { "kind": "anthropic", "api_key": "env:ANTHROPIC_API_KEY" }
+    }
+  }
+}
+```
 
-Notification channels are tables `[notifications.channels.NAME]` with a `type`:
+A longer example is [examples/settings.json](../../examples/settings.json).
+
+| Command | |
+| --- | --- |
+| `healix config import` | takes over `~/.claude/settings.json`, or another file, and lists what it left out |
+| `healix config validate` | finds mistakes, and names keys that have no effect |
+| `healix config set KEY VALUE` | changes one value; `null` removes it. `policy.profile` is short for `healix.policy.profile` |
+| `healix config show` | prints what is in effect |
+
+The daemon reads the file when it starts; use `healix daemon restart` after a
+change. Running work continues.
+
+## Keys shared with Claude Code
+
+| Key | Meaning here |
+| --- | --- |
+| `model`, `fallbackModel` | `provider/model`, or only the model's name if there is one provider. Short names such as `opus` are not known. |
+| `effortLevel` | sent to `openai` and `anthropic` providers |
+| `apiKeyHelper` | a program that prints the key, for `anthropic` providers without `api_key`; run without a shell |
+| `language` | language of the answers |
+| `env` | variables for the programs that the agent starts. Names that look like credentials are ignored, see below. |
+| `defaultShell` | shell for commands |
+| `cleanupPeriodDays` | days to keep sessions |
+| `permissions` | see below; also `additionalDirectories` with absolute paths |
+| `hooks`, `disableAllHooks` | see below |
+| `minimumVersion`, `autoUpdatesChannel` | see [updates](../installation/README.md#updates) |
+
+Other keys are accepted, have no effect and are named by `config validate` and
+`doctor`. `sandbox.enabled` is an error: there is no sandbox here, and going on
+without one would be less safe than what the file asks for.
+
+### Permission modes
+
+| `defaultMode` | HEALIX profile |
+| --- | --- |
+| `default` | `interactive`: asks before changes |
+| `acceptEdits` | the same, but edits in the workspace do not ask |
+| `plan` | `read_only` |
+| `auto` | `autonomous`: bounded changes in the workspace run, more asks |
+| `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
+| `dontAsk` | what would ask is refused |
+
+### Permission rules
+
+`deny` is looked at first, then `ask`, then `allow`.
+
+| Rule | Covers |
+| --- | --- |
+| `Bash(git log *)` | commands, however they are started. `*` stands for any text. |
+| `Read(./.env)`, `Edit(docs/**)` | files; `Edit` covers all tools that write. Patterns work as in `.gitignore`: `//etc/x` is absolute, `~/x` in the home directory, `/x` next to the settings file, `x` in the workspace. |
+| `WebFetch(domain:example.com)` | web pages, after redirects too |
+| `mcp__server`, `mcp__server__tool` | tools of MCP servers |
+| `Agent(role)`, `Skill(name)` | subagents and skills |
+| `http_request` | any other tool by its own name |
+
+Differences that make it stricter:
+
+- `allow` ends at risk class R3. What destroys data or changes a system (R4)
+  asks every time, and what is forbidden stays forbidden. Classify a command of
+  your own in `healix.policy.commands` if you disagree.
+- Every command of a script has to be allowed or only read. A script that
+  cannot be taken apart, for example one with `$(...)` or a redirection into a
+  file, asks.
+- An `ask` rule asks every time.
+
+`deny` and `ask` also find commands inside others (`sudo`, `env`, `bash -c`),
+and files that a command names. That catches mistakes, not intent: a program
+can open what its account may open. Permissions of the operating system are the
+real limit.
+
+### Files in a project
+
+From `.claude/settings.json`, `.claude/settings.local.json` and the same names
+in `.healix/`, only `deny` and `ask` are used. Anybody who can change a
+repository could write them, so they can make things stricter, never looser.
+New rules apply at once; removed ones after a restart. If such a file is not
+valid JSON, nothing runs until it is repaired. The agent always asks before it
+changes one.
+
+### Hooks
+
+Programs of yours at certain points, called as Claude Code calls them: the
+event as JSON on standard input, exit status 2 or a JSON answer to object.
+
+| Event | Can |
+| --- | --- |
+| `SessionStart` | add context |
+| `UserPromptSubmit` | refuse the prompt, add context |
+| `PreToolUse` | refuse, ask, allow (like an `allow` rule), add context |
+| `PostToolUse`, `PostToolUseFailure` | tell the model what is wrong, add context |
+| `Stop` | make the model go on, at most three times in a turn |
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{ "type": "command", "command": "~/bin/check-edit", "timeout": 10 }]
+      }
+    ]
+  }
+}
+```
+
+`matcher`, `if`, `timeout` and `args` work; tools have Claude Code's names. Only
+hooks of the type `command` in your own file run, never those of a project.
+A `PreToolUse` hook that does not answer in time or cannot be started refuses
+the call. Changing the call (`updatedInput`) is not supported and refuses it.
+
+## Credentials
+
+Keys and passwords are never values but **references**: `env:NAME`,
+`file:/path` or `command:program args`. Values under `env` that look like
+credentials (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`) are ignored.
+
+## Coming from config.toml
+
+Versions before used a TOML file. `healix config import` turns it into
+`settings.json`; the old file stays. Until then HEALIX stops with a message,
+because it would otherwise forget your policy.
+
+## The key `healix`
+
+Names with a dot are nested objects: `policy.profile` is
+`{"healix": {"policy": {"profile": ...}}}`.
+
+Notification channels are `notifications.channels.NAME` with a `type`:
 
 | Type | Keys |
 | --- | --- |
@@ -22,7 +161,10 @@ Notification channels are tables `[notifications.channels.NAME]` with a `type`:
 and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 `url`, `token` and `password` are references.
 
-## [language]
+If the same is set twice, for example the model here and at the top, the key at
+the top wins.
+
+### `language`
 
 `en`, `ko`, or `auto` for the language of the conversation.
 
@@ -34,7 +176,7 @@ and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 | `report` | `"auto"` |  |
 | `fallback` | `"en"` |  |
 
-## [model]
+### `model`
 
 `tasks` keys: `investigate`, `summarize`, `report`, `subagent`; values are `provider/model`.
 
@@ -45,11 +187,11 @@ and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 | `fallback` |  | Tried in order when the selected model is unavailable. |
 | `tasks` |  | Keys: `investigate`, `summarize`, `report`, `subagent`. |
 
-## [providers.NAME]
+### `providers.NAME`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | `"openai_compatible"` | `openai_compatible`: any server with the Chat Completions API. `openai`: OpenAI itself, through its Responses API. `anthropic`: Claude. |
+| `kind` | `"openai_compatible"` |  |
 | `base_url` | `""` | Needed for `openai_compatible`; the others know their address. |
 | `api_key` |  | Secret reference: `env:NAME`, `file:/path` or `command:prog args`. |
 | `models` | `[]` |  |
@@ -63,11 +205,11 @@ and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 | `extra_body` |  | Extra top-level request fields, merged verbatim. |
 | `request_timeout_secs` | `600` |  |
 | `idle_timeout_secs` | `120` | Longest silence tolerated in the middle of a stream. |
-| `max_retries` | `4` |  |
-| `script` |  | Script file for `kind = "mock"`. |
+| `max_retries` | `10` | Times a request is repeated after a temporary failure (no connection, overload, rate limit), with growing pauses of up to a minute. Models in `fallbackModel` are tried after that. |
+| `script` |  | Script file for the kind `mock`. |
 | `max_concurrency` | `4` | Simultaneous requests to this provider; a local inference server often needs a low value. |
 
-## [agent]
+### `agent`
 
 Limits of one turn.
 
@@ -82,9 +224,10 @@ Limits of one turn.
 | `max_parallel_tools` | `6` |  |
 | `max_identical_calls` | `3` | Identical tool calls allowed in one turn before the loop guard acts. |
 | `max_subagents` | `4` |  |
+| `auto_title` | `true` | Let the model write titles of sessions from their latest five prompts and answers. `model.tasks.title` can name a smaller model for it. |
 | `instructions` | `""` | Extra instructions appended to the system prompt. |
 
-## [execution]
+### `execution`
 
 `auto` uses a running daemon and otherwise works in this process. `standalone` never uses the daemon, `daemon` requires it.
 
@@ -93,6 +236,7 @@ Limits of one turn.
 | `default_mode` | `"auto"` | `auto`, `standalone` or `daemon`; see the user guide. |
 | `auto_start_daemon` | `false` |  |
 | `auto_resume_session` | `false` | Continue the latest session of the current directory instead of starting a new one. |
+| `while_busy` | `"join"` | What Enter does while the agent works: `join` gives the text to the running task at its next step, `queue` runs it afterwards. |
 | `shell` | `"auto"` | `auto`, or a shell name reported by `doctor`. |
 | `encoding` | `"auto"` | `auto`, or an encoding label such as `euc-kr`. |
 | `timeout_secs` | `120` |  |
@@ -101,7 +245,7 @@ Limits of one turn.
 | `max_background` | `16` |  |
 | `scrub_env` | `["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"]` | Variables removed from child environments, in addition to those named by secret references. `*` matches any suffix or prefix. |
 
-## [policy]
+### `policy`
 
 See [SECURITY.md](../../SECURITY.md).
 
@@ -120,9 +264,9 @@ See [SECURITY.md](../../SECURITY.md).
 | `allow_private_hosts` | `true` | Allow network tools to reach loopback and private addresses. |
 | `approval_timeout_secs` | `900` |  |
 
-## [policy.commands]
+### `policy.commands`
 
-A list: `[[policy.commands]]`.
+A list of objects.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -131,7 +275,7 @@ A list: `[[policy.commands]]`.
 | `any_args` |  |  |
 | `risk` |  | `R0` to `R5`. |
 
-## [daemon]
+### `daemon`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -145,7 +289,7 @@ A list: `[[policy.commands]]`.
 | `shutdown_grace_secs` | `15` |  |
 | `safe_mode_after` | `4` | Unclean starts within ten minutes that trigger safe mode. |
 
-## [limits]
+### `limits`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -159,7 +303,7 @@ A list: `[[policy.commands]]`.
 | `event_batch` | `200` | Events sent to a client in one batch. |
 | `max_delegation_depth` | `3` | How deep sessions and subagents may delegate work. |
 
-## [storage]
+### `storage`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -170,7 +314,7 @@ A list: `[[policy.commands]]`.
 | `log_files` | `14` |  |
 | `log_level` | `"info"` |  |
 
-## [notifications]
+### `notifications`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -180,7 +324,7 @@ A list: `[[policy.commands]]`.
 | `escalate_after_secs` | `900` | Re-notify `escalation_channels` if a P0/P1 incident is not acknowledged. |
 | `escalation_channels` | `[]` |  |
 
-## [remediation]
+### `remediation`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -188,9 +332,9 @@ A list: `[[policy.commands]]`.
 | `max_total_per_hour` | `10` | Limit across all actions, a brake on cascading restarts. |
 | `actions` | `[]` |  |
 
-## [remediation.actions]
+### `remediation.actions`
 
-A list: `[[remediation.actions]]`. `command` and `verify` are required.
+A list of objects. `command` and `verify` are required.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -208,13 +352,13 @@ A list: `[[remediation.actions]]`. `command` and `verify` are required.
 | `verify_delay_secs` |  |  |
 | `idempotent` |  | Safe to run again after an interruption. |
 
-## [reports]
+### `reports`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `narrative` |  | Add a model-written interpretation when a provider is available. |
 
-## [mcp.NAME]
+### `mcp.NAME`
 
 A server with `command` or `url`.
 
@@ -229,7 +373,7 @@ A server with `command` or `url`.
 | `tool_risk` | `{}` |  |
 | `timeout_secs` | `60` |  |
 
-## [profiles.NAME]
+### `profiles.NAME`
 
 Defaults for new sessions of a kind. Extends a built-in profile of the same name.
 
@@ -241,7 +385,7 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `model` |  | `provider/model`. |
 | `temperature` |  |  |
 | `max_output_tokens` |  |  |
-| `permission` |  | Requested permission profile; never exceeds what `[policy]` permits. |
+| `permission` |  | Requested permission profile; never exceeds what `policy` permits. |
 | `skills` |  | Skills loaded from the start. |
 | `memory` |  |  |
 | `priority` |  |  |
@@ -250,7 +394,7 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `token_budget` |  | Total tokens the session may ever use. |
 | `notify` |  | Notify through the configured channels when a background task ends. |
 
-## [remotes.NAME]
+### `remotes.NAME`
 
 `transport` is `ssh`, `kubernetes` or `command`. `healix remote add` writes these.
 
@@ -281,7 +425,7 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `container` |  |  |
 | `command` |  |  |
 
-## [dashboard]
+### `dashboard`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -298,5 +442,14 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `ascii` | `false` | Use only ASCII symbols and borders. |
 | `local_environment` | `"local"` | Kind of environment the local host is; see `remotes.*.environment`. |
 | `groups` | `[]` |  |
-| `keys` | `{}` | Action name to keys, e.g. `quit = ["q", "ctrl+q"]`. |
+| `keys` | `{}` | Action name to keys, e.g. `"quit": ["q", "ctrl+q"]`. |
+
+### `updates`
+
+See [installation](../installation/README.md#updates).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"auto"` | `auto`: install a new version when the program ends. `notify`: only say that there is one. `off`: do not look. |
+| `minimum_version` | `""` | Never install an older version than this. `minimumVersion` sets it too. |
 

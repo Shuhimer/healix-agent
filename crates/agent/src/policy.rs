@@ -1,11 +1,15 @@
 //! The authority on what may run. The model proposes; this module decides.
+use crate::rules::{self, Rules};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use healix_core::config::{Config, Profile};
 use healix_core::{Paths, brand};
 use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use healix_storage::Db;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Risk class R0 (observation) to R5 (forbidden).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,6 +49,15 @@ pub struct Assessment {
     pub reason: String,
     /// What "allow for this session" would cover, e.g. `exec:cargo`.
     pub scope: Option<String>,
+    /// The single commands of a program or script call, each with its risk.
+    pub commands: Vec<(Risk, Vec<String>)>,
+    pub script: Option<String>,
+    /// Whether `commands` is certainly all that the call does.
+    pub analyzed: bool,
+    /// Files that a command may refer to.
+    pub mentions: Vec<PathBuf>,
+    /// The host, agent or skill that the call is about.
+    pub target: Option<String>,
 }
 
 impl Assessment {
@@ -57,6 +70,11 @@ impl Assessment {
             summary: summary.into(),
             reason: String::new(),
             scope: None,
+            commands: vec![],
+            script: None,
+            analyzed: false,
+            mentions: vec![],
+            target: None,
         }
     }
     pub fn mutating(mut self, yes: bool) -> Self {
@@ -76,6 +94,10 @@ impl Assessment {
         self.reason = why.into();
         self
     }
+    pub fn target(mut self, t: impl Into<String>) -> Self {
+        self.target = Some(t.into());
+        self
+    }
     pub fn scope(mut self, s: impl Into<String>) -> Self {
         self.scope = Some(s.into());
         self
@@ -85,8 +107,32 @@ impl Assessment {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Allow,
-    Ask { risk: Risk, reason: String },
-    Deny { reason: String },
+    /// With `always`, neither an earlier answer nor a hook can stand in for
+    /// the operator.
+    Ask {
+        risk: Risk,
+        reason: String,
+        always: bool,
+    },
+    Deny {
+        reason: String,
+    },
+}
+
+/// What hooks said about a call, the strictest answer first.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookVerdict {
+    Deny(String),
+    Ask(String),
+    Allow,
+}
+
+/// The rules for a workspace, as of a state of its files.
+struct Known {
+    stamp: Vec<Option<(SystemTime, u64)>>,
+    rules: Arc<Result<Rules, String>>,
+    /// What the project's files have restricted so far.
+    restrictions: (Vec<String>, Vec<String>),
 }
 
 pub const KV_PAUSED: &str = "emergency_pause";
@@ -99,10 +145,12 @@ pub struct PolicyEngine {
     artifacts: PathBuf,
     worktrees: PathBuf,
     db: Db,
+    rules: Mutex<HashMap<PathBuf, Known>>,
 }
 
 impl PolicyEngine {
     pub fn new(config: &Config, paths: &Paths, db: Db) -> anyhow::Result<Self> {
+        Rules::new(&config.shared, Path::new("/")).map_err(|e| anyhow::anyhow!("permissions: {e}"))?;
         let mut set = GlobSetBuilder::new();
         for p in &config.policy.deny_paths {
             let p = expand_home(p);
@@ -128,7 +176,75 @@ impl PolicyEngine {
             artifacts: normalize(&paths.artifacts()),
             worktrees: normalize(&paths.worktrees()),
             db,
+            rules: Default::default(),
         })
+    }
+
+    /// The rules for a workspace. A change of a project's files can add rules
+    /// while this process runs but not take any back, because the agent works
+    /// where these files are.
+    fn rules(&self, workspace: &Path) -> Arc<Result<Rules, String>> {
+        let files = rules::project_files(workspace);
+        let stamp: Vec<_> =
+            files.iter().map(|f| f.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect();
+        let mut all = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = all.get(workspace)
+            && k.stamp == stamp
+        {
+            return k.rules.clone();
+        }
+        let earlier = all.remove(workspace).map(|k| k.restrictions).unwrap_or_default();
+        let read = || {
+            let mut r = Rules::new(&self.config.shared, workspace)?;
+            r.add(&earlier.0, &earlier.1, workspace)?;
+            for f in &files {
+                match std::fs::read_to_string(f) {
+                    Ok(s) => r.restrict(&s, workspace).map_err(|e| format!("{}: {e}", f.display()))?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{}: {e}", f.display())),
+                }
+            }
+            Ok(r)
+        };
+        // With a broken file nothing runs until it is repaired.
+        let rules = Arc::new(read());
+        let restrictions = rules.as_ref().as_ref().map_or(earlier.clone(), Rules::restrictions);
+        all.insert(workspace.into(), Known { stamp, rules: rules.clone(), restrictions });
+        rules
+    }
+
+    /// Whether a search must leave out this file.
+    pub fn read_denied(&self, p: &Path, workspace: &Path) -> bool {
+        self.path_denied(p) || self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.read_denied(p))
+    }
+
+    /// Whether a rule forbids to contact this host.
+    pub fn host_denied(&self, tool: &str, host: &str, workspace: &Path) -> bool {
+        let a = Assessment::new(Risk::R1, "").target(host);
+        self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.denies(tool, &a).is_some())
+    }
+
+    /// Combine a decision with what hooks said. Hooks can restrict anything,
+    /// but allow only what an operator could have allowed for a session.
+    pub fn conclude(&self, d: Decision, hook: Option<HookVerdict>, risk: Risk) -> Decision {
+        let d = match (d, hook) {
+            (d @ Decision::Deny { .. }, _) => d,
+            (_, Some(HookVerdict::Deny(reason))) => Decision::Deny { reason },
+            (Decision::Ask { reason, risk, .. }, Some(HookVerdict::Ask(why))) => {
+                Decision::Ask { risk, reason: format!("{reason}; {why}"), always: true }
+            }
+            (Decision::Allow, Some(HookVerdict::Ask(reason))) => Decision::Ask { risk, reason, always: true },
+            (Decision::Ask { risk, always: false, .. }, Some(HookVerdict::Allow)) if risk <= Risk::R3 => {
+                Decision::Allow
+            }
+            (d, _) => d,
+        };
+        match d {
+            Decision::Ask { reason, .. } if self.config.shared.dont_ask => {
+                Decision::Deny { reason: format!("{reason}; it needs approval, and the mode dontAsk is set") }
+            }
+            d => d,
+        }
     }
 
     pub fn tool_available(&self, tool: &str) -> bool {
@@ -198,12 +314,31 @@ impl PolicyEngine {
                 }
             }
         }
-        if risk <= Risk::R1 && a.writes.is_empty() {
+        let rules = self.rules(workspace);
+        let rules = match rules.as_ref() {
+            Ok(r) => r,
+            Err(e) => return deny(format!("the permission rules cannot be read: {e}")),
+        };
+        if let Some(r) = rules.denies(tool, a) {
+            return deny(format!("the rule {r} forbids it"));
+        }
+        let low = risk <= Risk::R1 && a.writes.is_empty();
+        if profile == Profile::ReadOnly && !low {
+            return deny("the read-only profile allows no changes".into());
+        }
+        if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
+            let reason = "changes the settings of an agent".into();
+            return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+        }
+        if let Some(r) = rules.asks(tool, a) {
+            return Decision::Ask { risk, reason: format!("the rule {r} asks for approval"), always: true };
+        }
+        if low || (risk <= Risk::R3 && rules.allows(tool, a)) {
             return Decision::Allow;
         }
-        let ask = || Decision::Ask { risk, reason: reason.clone() };
+        let ask = || Decision::Ask { risk, reason: reason.clone(), always: false };
         match profile {
-            Profile::ReadOnly => deny("the read-only profile allows no changes".into()),
+            Profile::ReadOnly => ask(),
             Profile::Interactive
                 if risk <= Risk::R2 && !a.writes.is_empty() && self.config.policy.auto_accept_edits =>
             {
@@ -216,6 +351,7 @@ impl PolicyEngine {
     }
 }
 
+/// Like [`healix_core::settings::expand_home`], as the text of a pattern.
 fn expand_home(p: &str) -> String {
     match p.strip_prefix("~/") {
         Some(rest) => match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
@@ -328,7 +464,7 @@ mod tests {
         assert!(e.engine.path_denied(&db));
         assert!(e.engine.path_denied(&e.dir.path().join("ws/.ssh/new")));
         assert!(e.engine.path_denied(Path::new("/etc/shadow")) || cfg!(windows));
-        let config = e.dir.path().join("home/CONFIG/new.toml");
+        let config = e.dir.path().join("home/CONFIG/new.json");
         let d = e.engine.decide("t", &Assessment::new(Risk::R2, "w").writes(config), Profile::Autonomous, e.dir.path());
         assert_eq!(denies(&d), CASE_INSENSITIVE_PATHS);
         assert_eq!(e.engine.path_denied(&e.dir.path().join("ws/.SSH/new")), CASE_INSENSITIVE_PATHS);
@@ -365,7 +501,7 @@ mod tests {
     #[test]
     fn own_files_and_escapes_are_blocked() {
         let e = env(|c| c.policy.write_paths = vec![]);
-        for p in ["home/config/config.toml", "home/data/healix.db", "ws/../home/config/config.toml"] {
+        for p in ["home/config/settings.json", "home/data/healix.db", "ws/../home/config/settings.json"] {
             assert!(denies(&e.decide(e.write(p), Profile::Autonomous)), "{p}");
         }
         let db = e.dir.path().join("home/data/healix.db-wal");
@@ -380,8 +516,8 @@ mod tests {
         let e = env(|_| {});
         let link = e.dir.path().join("ws/link");
         std::os::unix::fs::symlink(e.dir.path().join("home/config"), &link).unwrap();
-        assert!(denies(&e.decide(e.write("ws/link/config.toml"), Profile::Autonomous)));
-        std::os::unix::fs::symlink(e.dir.path().join("home/config/new.toml"), e.dir.path().join("ws/dangling"))
+        assert!(denies(&e.decide(e.write("ws/link/settings.json"), Profile::Autonomous)));
+        std::os::unix::fs::symlink(e.dir.path().join("home/config/new.json"), e.dir.path().join("ws/dangling"))
             .unwrap();
         assert!(denies(&e.decide(e.write("ws/dangling"), Profile::Autonomous)));
         assert!(denies(&e.decide(e.write("ws/link/../data/x"), Profile::Autonomous)));
@@ -395,5 +531,68 @@ mod tests {
         assert!(!e.engine.tool_available("net_get") && e.engine.tool_available("read"));
         let e = env(|c| c.policy.allow_tools = vec!["read".into()]);
         assert!(!e.engine.tool_available("exec"));
+    }
+
+    #[test]
+    fn rules_allow_little_and_restrict_everything() {
+        let e = env(|c| {
+            c.shared.allow = vec!["t".into(), "u".into()];
+            c.shared.ask = vec!["Read(asked)".into()];
+            c.shared.deny = vec!["Edit(never/**)".into()];
+        });
+        let at = |r| e.decide(Assessment::new(Risk::new(r), "x"), Profile::Interactive);
+        assert_eq!((at(2), at(3)), (Decision::Allow, Decision::Allow));
+        assert!(asks(&at(4)) && denies(&at(5)));
+        assert!(denies(&e.decide(Assessment::new(Risk::R2, "x"), Profile::ReadOnly)));
+        assert!(denies(&e.decide(e.write("home/config/settings.json"), Profile::Autonomous)));
+        assert!(denies(&e.decide(e.write("ws/.ssh/x"), Profile::Autonomous)));
+        let ws = e.dir.path().join("ws");
+        let never = e.engine.decide("write", &e.write("ws/never/x"), Profile::Autonomous, &ws);
+        assert!(denies(&never), "{never:?}");
+        let read = Assessment::new(Risk::R0, "r").reads(ws.join("asked"));
+        assert!(matches!(e.engine.decide("read", &read, Profile::Autonomous, &ws), Decision::Ask { always: true, .. }));
+        for f in rules::PROJECT_FILES {
+            let d = e.decide(e.write(&format!("ws/{f}")), Profile::Autonomous);
+            assert!(matches!(d, Decision::Ask { always: true, .. }), "{f}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_project_can_only_restrict() {
+        let e = env(|_| {});
+        let f = e.dir.path().join("ws/.claude/settings.json");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let set = |s: &str| std::fs::write(&f, s).unwrap();
+        let ws = e.dir.path().join("ws");
+        let write = |p: &str| e.engine.decide("write", &e.write(p), Profile::Autonomous, &ws);
+        let any = |r| e.decide(Assessment::new(Risk::new(r), "x"), Profile::Interactive);
+
+        set(r#"{"permissions": {"allow": ["t"], "defaultMode": "bypassPermissions", "deny": ["Edit(/a)"]}}"#);
+        assert!(asks(&any(3)) && denies(&write("ws/a")) && write("ws/b") == Decision::Allow);
+        // Taking a rule back needs a restart, adding one does not.
+        set(r#"{"permissions": {"deny": ["Edit(/b)"]}, "a": 1}"#);
+        assert!(denies(&write("ws/a")) && denies(&write("ws/b")) && write("ws/c") == Decision::Allow);
+        set("{ broken");
+        assert!(denies(&write("ws/c")) && denies(&any(0)), "nothing runs without the rules");
+        set("{}");
+        assert!(denies(&write("ws/a")) && write("ws/c") == Decision::Allow);
+        assert!(e.engine.decide("write", &e.write("other"), Profile::Autonomous, &ws) != Decision::Allow);
+    }
+
+    #[test]
+    fn hooks_and_modes() {
+        let e = env(|_| {});
+        let ask = |r, always| Decision::Ask { risk: Risk::new(r), reason: "r".into(), always };
+        let deny = Decision::Deny { reason: "d".into() };
+        let end = |d: &Decision, h| e.engine.conclude(d.clone(), h, Risk::R1);
+        let allow = || Some(HookVerdict::Allow);
+        assert_eq!(end(&ask(3, false), allow()), Decision::Allow);
+        assert!(asks(&end(&ask(4, false), allow())) && asks(&end(&ask(2, true), allow())));
+        assert_eq!(end(&deny, allow()), deny);
+        assert!(denies(&end(&Decision::Allow, Some(HookVerdict::Deny("x".into())))));
+        assert!(asks(&end(&Decision::Allow, Some(HookVerdict::Ask("x".into())))));
+        let e = env(|c| c.shared.dont_ask = true);
+        assert!(denies(&e.engine.conclude(ask(2, false), None, Risk::R2)));
+        assert_eq!(e.engine.conclude(ask(2, false), allow(), Risk::R2), Decision::Allow);
     }
 }

@@ -40,6 +40,8 @@ foreach ($d in $data) {
     if (-not $Purge) { Write-Output "kept $d"; continue }
     # Only directories that are recognisably ours.
     $known = 'config.toml', 'config\config.toml', 'data\healix.db' | Where-Object { Test-Path -LiteralPath (Join-Path $d $_) }
+    $settings = 'settings.json', 'config\settings.json' | ForEach-Object { Join-Path $d $_ } | Where-Object { Test-Path -LiteralPath $_ }
+    if ($settings | Where-Object { Select-String -Quiet -SimpleMatch '"healix"' -LiteralPath $_ }) { $known = $true }
     if ($known -or (Split-Path -Leaf $d) -eq 'healix') {
         Remove-Item -LiteralPath $d -Recurse -Force
         Write-Output "deleted $d"

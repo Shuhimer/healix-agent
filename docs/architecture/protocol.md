@@ -24,12 +24,18 @@ client that expects another `server_id` must stop there. Clients look at
 | Group | Methods |
 | --- | --- |
 | daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
-| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles` |
+| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles` |
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
 | approval, question | `list`, `get`, `resolve`; `question.answer` |
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
+
+`task.submit` with `join` gives the prompt to the task that runs in the session
+(capability `tasks.join`). It is stored as a task of its own first. The running
+task takes it over between two steps, in one transaction with the message; if it
+ends earlier the prompt runs as an ordinary task. So it is neither lost nor used
+twice.
 
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a

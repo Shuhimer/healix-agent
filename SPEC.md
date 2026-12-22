@@ -26,6 +26,14 @@ detach, several watchers, one controller, replay without gaps. Durable tasks
 with priorities, dependencies, times and deadlines. Fork, handoff, workspaces,
 git worktrees.
 
+**Conversation.** Text typed during work joins it, or runs afterwards, instead,
+in a copy or in a new session, as the person chooses. Earlier sessions are
+listed under titles written by the model and can be continued, renamed, copied,
+archived and deleted. Summaries follow a focus, and people can edit them.
+
+**Settings.** `settings.json` in the format of Claude Code, with its permission
+rules and hooks; what is special to HEALIX is under one key.
+
 **Modes.** Standalone, daemon, attached and scripted, over one runtime. No
 session is joined and no daemon started unless asked for or configured.
 
@@ -52,7 +60,8 @@ recovery after a crash, safe mode after repeated ones, backup and restore.
 **Languages.** English by default, Korean completely: interface, input, paths,
 wide characters, notifications, reports, legacy encodings.
 
-**Delivery.** Archives and system packages, installers with upgrade and
+**Delivery.** npm packages for Linux, macOS and Windows that update themselves,
+archives and system packages, installers with upgrade and
 rollback, services, checksums, bill of materials, automated tests on both
 systems.
 

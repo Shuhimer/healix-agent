@@ -1,8 +1,8 @@
 //! Running programs that require a terminal (Unix PTY, Windows ConPTY).
+use crate::exec::ExecSpec;
 use anyhow::Result;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -14,16 +14,10 @@ pub struct PtyOutput {
 }
 
 /// Run `argv` in a terminal, sending `input` first. Blocks the calling thread;
-/// use from `spawn_blocking`.
-pub fn run(
-    argv: &[String],
-    cwd: Option<&Path>,
-    input: &str,
-    scrub: &[String],
-    timeout: Duration,
-    max: usize,
-    cancel: &CancellationToken,
-) -> Result<PtyOutput> {
+/// use from `spawn_blocking`. Of `spec`, the program itself is not used.
+pub fn run(argv: &[String], input: &str, spec: &ExecSpec, cancel: &CancellationToken) -> Result<PtyOutput> {
+    let ExecSpec { cwd, env, scrub, timeout, max_output, .. } = spec;
+    let (timeout, max) = (*timeout, *max_output);
     let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })?;
     let mut cmd = CommandBuilder::new(argv.first().ok_or_else(|| anyhow::anyhow!("empty command"))?);
     cmd.args(&argv[1..]);
@@ -33,6 +27,9 @@ pub fn run(
     let probe = crate::ExecSpec { scrub: scrub.to_vec(), ..crate::ExecSpec::new("", [""; 0]) };
     for k in probe.scrubbed_names() {
         cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
     }
     cmd.env(healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX), "1");
     cmd.env("TERM", "xterm");
@@ -100,11 +97,12 @@ mod tests {
     #[test]
     fn child_sees_a_terminal() {
         let argv = ["sh", "-c", "test -t 1 && echo TTY; read x; echo \"got $x\"; exit 5"].map(String::from);
-        let o = run(&argv, None, "입력\n", &[], Duration::from_secs(10), 100_000, &CancellationToken::new()).unwrap();
+        let spec = |ms| ExecSpec { timeout: Duration::from_millis(ms), ..ExecSpec::new("", [""; 0]) };
+        let o = run(&argv, "입력\n", &spec(10_000), &CancellationToken::new()).unwrap();
         assert!(o.text.contains("TTY") && o.text.contains("got 입력"), "{}", o.text);
         assert_eq!(o.exit_code, Some(5));
         let argv = ["sleep", "30"].map(String::from);
-        let o = run(&argv, None, "", &[], Duration::from_millis(200), 1000, &CancellationToken::new()).unwrap();
+        let o = run(&argv, "", &spec(200), &CancellationToken::new()).unwrap();
         assert!(o.timed_out);
     }
 }

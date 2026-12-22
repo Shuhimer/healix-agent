@@ -9,11 +9,12 @@ mod init;
 mod local;
 mod ops;
 mod run;
+mod update;
 mod view;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Cmd, Op};
+use cli::{Cli, Cmd, ConfigCmd, Op};
 use connect::{App, Exit, exit};
 use healix_core::brand;
 use std::io::{IsTerminal, Write};
@@ -128,15 +129,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         clap_complete::generate(*shell, &mut Cli::command(), brand::BIN_NAME, &mut std::io::stdout());
         return Ok(0);
     }
-    let app = App::load(cli.global)?;
+    let importing = matches!(&cli.cmd, Some(Cmd::Config { cmd: ConfigCmd::Import { .. } }));
+    let app = App::load_for(cli.global, importing)?;
     if !matches!(cli.cmd, Some(Cmd::Daemon { cmd: cli::DaemonCmd::Run { .. } })) && app.global.verbose > 0 {
         logging(&app, true, false)?;
     }
     match cli.cmd {
-        None => run::interactive(&app, cli.start).await,
+        None => update::around(&app, false, run::interactive(&app, cli.start)).await,
         Some(Cmd::Run(r)) => run::run(&app, r).await,
-        Some(Cmd::Attach(a)) => run::attach(&app, a).await,
-        Some(Cmd::Dashboard(d)) => dash::open(&app, &d).await,
+        Some(Cmd::Resume { session }) => {
+            let start = cli::Start { resume: Some(session), ..cli.start };
+            update::around(&app, false, run::interactive(&app, start)).await
+        }
+        Some(Cmd::Attach(a)) => update::around(&app, false, run::attach(&app, a)).await,
+        Some(Cmd::Dashboard(d)) => update::around(&app, d.offline, dash::open(&app, &d)).await,
         Some(Cmd::Daemon { cmd }) => daemon::command(&app, cmd).await,
         Some(Cmd::Init(i)) => init::run(&app, i),
         Some(Cmd::Config { cmd }) => local::config(&app, cmd),
@@ -145,6 +151,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             app.say(&r, &doctor::text(&r));
             Ok(if r["ok"] == true { 0 } else { exit::FAILED })
         }
+        Some(Cmd::Update { check, restart }) => update::command(&app, check, restart).await,
         Some(Cmd::Version) => {
             let v = serde_json::json!({"name": brand::DISPLAY_NAME, "version": brand::VERSION, "commit": option_env!("HEALIX_COMMIT").unwrap_or("unknown"),
                 "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS), "protocol": healix_client::proto::PROTOCOL,

@@ -74,11 +74,19 @@ pub struct Known {
 
 impl App {
     pub fn load(global: Global) -> Result<Self> {
+        Self::load_for(global, false)
+    }
+
+    /// With `old`, a file in the format before this one is no obstacle.
+    pub fn load_for(global: Global, old: bool) -> Result<Self> {
         let paths = match &global.home {
             Some(h) => Paths::under(h),
             None => Paths::discover()?,
         };
-        let config = Config::load(&paths.config_file())?;
+        let config = match Config::load(&paths.config_file()) {
+            Err(healix_core::config::ConfigError::Old(_)) if old => Config::default(),
+            c => c?,
+        };
         let lang = config.language.interface();
         Ok(Self { global, paths, config: Arc::new(config), lang })
     }

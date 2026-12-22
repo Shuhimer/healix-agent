@@ -28,3 +28,5 @@ the workflow, not a stored token.
 The command starts through Node.js, which costs some hundredths of a second.
 The other packages do not need Node.js. A running daemon has to be stopped
 before an upgrade on Windows.
+
+Updates are described in [0035](0035-updates-through-npm.md).

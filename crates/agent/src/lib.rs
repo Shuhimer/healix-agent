@@ -2,14 +2,17 @@
 //! the execution loop.
 pub mod command;
 pub mod context;
+pub mod hooks;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
 pub mod prompt;
+pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod skills;
 pub mod subagent;
+pub mod title;
 pub mod tool;
 pub mod tools;
 pub mod ui;

@@ -2,18 +2,17 @@
 use crate::cli::Init;
 use crate::connect::{App, Exit, exit};
 use anyhow::{Result, bail};
-use healix_core::{Config, Lang, brand, secret};
+use healix_core::{Lang, brand, secret, settings};
 use serde_json::json;
 use std::io::Write;
-use toml_edit::{DocumentMut, Item, Table, value};
 
 struct Preset {
     name: &'static str,
     kind: &'static str,
     url: &'static str,
     key: &'static str,
-    window: i64,
-    output: i64,
+    window: u32,
+    output: u32,
 }
 const PRESETS: &[Preset] = &[
     Preset { name: "openai-compatible", kind: "openai_compatible", url: "", key: "", window: 128_000, output: 8192 },
@@ -88,10 +87,8 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
         bail!(Exit(exit::USAGE, format!("language must be en or ko, not {language:?}")));
     }
     let provider = o.provider.clone().unwrap_or_else(|| "none".into()).to_lowercase();
-    let mut doc: DocumentMut = lang.t("init.header").parse()?;
-    doc["version"] = value(healix_core::config::CONFIG_VERSION);
-    doc["language"] = Item::Table(Table::new());
-    doc["language"]["interface"] = value(lang.code());
+    let mut doc = json!({});
+    let mut own = json!({"version": healix_core::config::CONFIG_VERSION, "language": {"interface": lang.code()}});
     if provider != "none" {
         let Some(p) = PRESETS.iter().find(|p| p.name == provider) else {
             let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
@@ -124,22 +121,15 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
         if !key.is_empty() {
             secret::validate(&key).map_err(|e| Exit(exit::USAGE, e.to_string()))?;
         }
-        let mut t = Table::new();
-        t["kind"] = value(p.kind);
-        t["base_url"] = value(url);
+        let mut t = json!({"kind": p.kind, "base_url": url});
         if !key.is_empty() {
-            t["api_key"] = value(&key);
+            t["api_key"] = json!(key);
         }
-        t["models"] = value(toml_edit::Array::from_iter([model.as_str()]));
-        t["context_window"] = value(p.window);
-        t["max_output_tokens"] = value(p.output);
-        doc["model"] = Item::Table(Table::new());
-        doc["model"]["provider"] = value(p.name);
-        doc["model"]["name"] = value(model);
-        let mut all = Table::new();
-        all.set_implicit(true);
-        all[p.name] = Item::Table(t);
-        doc["providers"] = Item::Table(all);
+        t["models"] = json!([model]);
+        t["context_window"] = json!(p.window);
+        t["max_output_tokens"] = json!(p.output);
+        doc["model"] = json!(format!("{}/{model}", p.name));
+        own["providers"] = json!({ p.name: t });
     }
     let policy = match o.policy {
         Some(p) => p.replace('-', "_"),
@@ -149,18 +139,22 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
         }
         None => "interactive".into(),
     };
-    doc["policy"] = Item::Table(Table::new());
-    doc["policy"]["profile"] = value(policy);
-    let text = doc.to_string();
-    let c = Config::parse(&text, &file).map_err(|e| Exit(exit::USAGE, e.to_string()))?;
+    match policy.as_str() {
+        "interactive" => doc["permissions"] = json!({"defaultMode": "default"}),
+        "read_only" => doc["permissions"] = json!({"defaultMode": "plan"}),
+        "autonomous" => doc["permissions"] = json!({"defaultMode": "auto"}),
+        // Claude Code has nothing like it.
+        p => own["policy"] = json!({"profile": p}),
+    }
+    doc[settings::OWN] = own;
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    let c = settings::parse(&text, &file).map_err(|e| Exit(exit::USAGE, e.to_string()))?;
     if let Some(p) = c.validate().first() {
         bail!(Exit(exit::USAGE, p.clone()));
     }
     app.paths.ensure()?;
     if file.exists() {
-        let kept = file.with_extension(format!("{}.toml", healix_core::now().replace([':', '.'], "-")));
-        std::fs::copy(&file, &kept)?;
-        println!("{}", kept.display());
+        println!("{}", crate::local::keep(&file)?.display());
     }
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;

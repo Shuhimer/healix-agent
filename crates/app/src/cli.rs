@@ -46,6 +46,9 @@ pub struct Start {
     /// Continue the latest session of this directory
     #[arg(long, short = 'c')]
     pub r#continue: bool,
+    /// Continue this session, or choose one from a list
+    #[arg(long, value_name = "SESSION", num_args = 0..=1, conflicts_with = "continue")]
+    pub resume: Option<Option<String>>,
     #[command(flatten)]
     pub new: NewSession,
 }
@@ -76,6 +79,8 @@ pub struct NewSession {
 pub enum Cmd {
     /// Run one prompt and print the result
     Run(Run),
+    /// Continue an earlier session; without a name, choose, rename, copy or delete in a list
+    Resume { session: Option<String> },
     /// Connect to a session and follow it live
     Attach(Attach),
     /// Dashboard of all hosts and sessions
@@ -103,6 +108,15 @@ pub enum Cmd {
         /// Also contact the configured model providers
         #[arg(long)]
         online: bool,
+    },
+    /// Install the newest version, if this one came from npm
+    Update {
+        /// Only say whether there is one
+        #[arg(long)]
+        check: bool,
+        /// Stop a running daemon first and start the new one; its work continues
+        #[arg(long)]
+        restart: bool,
     },
     /// Print version details
     Version,
@@ -335,10 +349,15 @@ pub enum ConfigCmd {
     Show,
     Validate,
     Path,
-    /// Change one value, keeping comments: config set policy.profile supervised
+    /// Change one value: config set permissions.defaultMode plan. `null` removes it
     Set {
         key: String,
         value: String,
+    },
+    /// Take over settings of Claude Code, or an old config.toml
+    Import {
+        /// Default: an old config.toml if there is one, or ~/.claude/settings.json
+        file: Option<std::path::PathBuf>,
     },
 }
 
@@ -647,9 +666,11 @@ pub enum SessionCmd {
     Show {
         session: String,
     },
+    /// A single word becomes the name for commands, several words the title
     Rename {
         session: String,
-        name: String,
+        #[arg(required = true)]
+        name: Vec<String>,
     },
     /// Change settings of a session
     Set {
@@ -730,6 +751,18 @@ pub enum SessionCmd {
     /// Shorten the context the model sees
     Compact {
         session: String,
+        /// What the summary should keep above all
+        focus: Vec<String>,
+    },
+    /// What the model remembers of the shortened part; change it yourself
+    Summary {
+        session: String,
+        /// Open it in $VISUAL or $EDITOR
+        #[arg(long, conflicts_with = "set")]
+        edit: bool,
+        /// Replace it with the contents of a file; `-` is standard input
+        #[arg(long)]
+        set: Option<PathBuf>,
     },
     History {
         session: String,
@@ -1175,8 +1208,24 @@ pub enum Switch {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum MemoryCmd {
-    Search { query: Vec<String> },
-    Delete { id: String },
+    Search {
+        query: Vec<String>,
+    },
+    Show {
+        id: String,
+    },
+    /// Remember something for all sessions
+    Add {
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
+    /// Open a memory in $VISUAL or $EDITOR
+    Edit {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 /// `90`, `30s`, `5m`, `2h`, `1d`.

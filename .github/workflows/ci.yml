@@ -56,6 +56,14 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: cargo xtask test-service
         env: { HEALIX_TEST_DISPOSABLE: "1" }
+      - name: OpenSSH server, which not every Windows image has
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+          }
+          Get-Service sshd
       - name: SSH from Windows to Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: cargo xtask test-remote

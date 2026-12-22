@@ -91,6 +91,15 @@ pub trait Ui: Send + Sync {
     async fn approve(&self, request: &ApprovalRequest) -> Approval;
     /// `None` when no operator is available.
     async fn ask(&self, question: &str, options: &[String]) -> Option<String>;
+    /// What people added to this work since it began: identifier and text.
+    fn additions(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// Put an addition into the conversation, or refuse it with a reason.
+    /// False if it was withdrawn or taken in the meantime.
+    fn settle(&self, _id: &str, _refused: Option<&str>) -> bool {
+        false
+    }
 }
 
 /// Records nothing and answers nothing; for unattended work.

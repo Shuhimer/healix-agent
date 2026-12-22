@@ -27,6 +27,8 @@ pub async fn check(app: &App, online: bool) -> Value {
     r.add("system", "account", if h.privileged { "warn" } else { "ok" }, who);
     r.add("system", "executable", "ok", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
 
+    r.add("system", "updates", "ok", crate::update::status(app));
+
     let tty = std::io::stdout().is_terminal();
     let (w, ht) = crossterm::terminal::size().unwrap_or((0, 0));
     r.add(
@@ -104,6 +106,9 @@ pub async fn check(app: &App, online: bool) -> Value {
         },
         detail,
     );
+    if !app.config.shared.notes.is_empty() {
+        r.add("configuration", "without effect", "warn", app.config.shared.notes.join("; "));
+    }
     #[cfg(unix)]
     if let Ok(m) = f.metadata() {
         use std::os::unix::fs::MetadataExt;

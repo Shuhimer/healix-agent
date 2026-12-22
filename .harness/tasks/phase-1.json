@@ -65,5 +65,41 @@
     "evidence": [
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
+  },
+  {
+    "id": "A-03",
+    "title": "Settings, rules and hooks of Claude Code",
+    "description": "settings.json in the format of Claude Code, with import.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-02"
+    ],
+    "acceptance": [
+      "Rules never allow R4 or what is forbidden",
+      "Files in a project only restrict",
+      "An old config.toml is not ignored silently"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/sessions.rs::settings_are_taken_over_from_claude_code_and_from_before",
+      "crates/app/tests/sessions.rs::configuration_and_diagnosis"
+    ],
+    "verify": [
+      "cargo test -p healix-core settings",
+      "cargo test -p healix-agent"
+    ],
+    "files": [
+      "docs/adr/0034-settings-of-claude-code.md",
+      "crates/core/src/settings.rs",
+      "crates/agent/src/rules.rs",
+      "crates/agent/src/hooks.rs"
+    ],
+    "limitations": [
+      "Hook types other than command, updatedInput and the sandbox are not supported"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+    ]
   }
 ]

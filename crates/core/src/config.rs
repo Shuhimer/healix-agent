@@ -1,4 +1,6 @@
-//! Application configuration: schema, defaults, migration and validation.
+//! What only this program can be told: the part `healix` of `settings.json`,
+//! with defaults, migration and validation.
+use crate::settings::{self, Shared};
 use crate::{Lang, secret};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +36,9 @@ pub struct Config {
     pub profiles: BTreeMap<String, SessionPreset>,
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub dashboard: DashboardConfig,
+    pub updates: UpdateConfig,
+    #[serde(skip)]
+    pub shared: Shared,
 }
 defaults!(Config {
     version: CONFIG_VERSION,
@@ -53,6 +58,8 @@ defaults!(Config {
     profiles: Default::default(),
     remotes: Default::default(),
     dashboard: Default::default(),
+    updates: Default::default(),
+    shared: Default::default(),
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,7 +86,7 @@ pub struct DashboardConfig {
     /// Kind of environment the local host is; see `remotes.*.environment`.
     pub local_environment: String,
     pub groups: Vec<HostGroup>,
-    /// Action name to keys, e.g. `quit = ["q", "ctrl+q"]`.
+    /// Action name to keys, e.g. `"quit": ["q", "ctrl+q"]`.
     pub keys: BTreeMap<String, Vec<String>>,
 }
 defaults!(DashboardConfig {
@@ -106,7 +113,7 @@ pub const ENVIRONMENTS: [&str; 5] = ["", "local", "development", "staging", "pro
 #[serde(deny_unknown_fields)]
 pub struct HostGroup {
     pub name: String,
-    /// Names from `[remotes]`, or `local`.
+    /// Names from `remotes`, or `local`.
     pub hosts: Vec<String>,
 }
 
@@ -170,7 +177,7 @@ pub struct SessionPreset {
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
-    /// Requested permission profile; never exceeds what `[policy]` permits.
+    /// Requested permission profile; never exceeds what `policy` permits.
     pub permission: Option<Profile>,
     /// Skills loaded from the start.
     pub skills: Vec<String>,
@@ -349,8 +356,11 @@ pub struct ProviderConfig {
     pub request_timeout_secs: u64,
     /// Longest silence tolerated in the middle of a stream.
     pub idle_timeout_secs: u64,
+    /// Times a request is repeated after a temporary failure (no connection,
+    /// overload, rate limit), with growing pauses of up to a minute. Models
+    /// in `fallbackModel` are tried after that.
     pub max_retries: u32,
-    /// Script file for `kind = "mock"`.
+    /// Script file for the kind `mock`.
     pub script: Option<PathBuf>,
     /// Simultaneous requests to this provider; a local inference server often
     /// needs a low value.
@@ -371,7 +381,7 @@ defaults!(ProviderConfig {
     extra_body: Default::default(),
     request_timeout_secs: 600,
     idle_timeout_secs: 120,
-    max_retries: 4,
+    max_retries: 10,
     script: None,
     max_concurrency: 4,
 });
@@ -402,6 +412,9 @@ pub struct AgentConfig {
     /// Identical tool calls allowed in one turn before the loop guard acts.
     pub max_identical_calls: u32,
     pub max_subagents: usize,
+    /// Let the model write titles of sessions from their latest five prompts
+    /// and answers. `model.tasks.title` can name a smaller model for it.
+    pub auto_title: bool,
     /// Extra instructions appended to the system prompt.
     pub instructions: String,
 }
@@ -415,6 +428,7 @@ defaults!(AgentConfig {
     max_parallel_tools: 6,
     max_identical_calls: 3,
     max_subagents: 4,
+    auto_title: true,
     instructions: String::new(),
 });
 
@@ -427,6 +441,9 @@ pub struct ExecutionConfig {
     /// Continue the latest session of the current directory instead of
     /// starting a new one.
     pub auto_resume_session: bool,
+    /// What Enter does while the agent works: `join` gives the text to the
+    /// running task at its next step, `queue` runs it afterwards.
+    pub while_busy: WhileBusy,
     /// `auto`, or a shell name reported by `doctor`.
     pub shell: String,
     /// `auto`, or an encoding label such as `euc-kr`.
@@ -444,6 +461,7 @@ defaults!(ExecutionConfig {
     default_mode: "auto".into(),
     auto_start_daemon: false,
     auto_resume_session: false,
+    while_busy: WhileBusy::Join,
     shell: "auto".into(),
     encoding: "auto".into(),
     timeout_secs: 120,
@@ -452,6 +470,14 @@ defaults!(ExecutionConfig {
     max_background: 16,
     scrub_env: ["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"].map(String::from).to_vec(),
 });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileBusy {
+    #[default]
+    Join,
+    Queue,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -747,6 +773,8 @@ pub enum ConfigError {
     Parse(PathBuf, String),
     #[error("configuration version {0} is newer than this program supports ({CONFIG_VERSION})")]
     TooNew(i64),
+    #[error("{0} is in the old format; take it over with `{program} config import {0}`", program = crate::brand::BIN_NAME)]
+    Old(PathBuf),
     #[error("{0}")]
     Edit(String),
 }
@@ -782,19 +810,49 @@ pub fn migrate(doc: &mut toml::Table) -> Result<bool, ConfigError> {
     Ok(false)
 }
 
+/// Updates of an installation with npm.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// `auto`: install a new version when the program ends. `notify`: only say that there is one. `off`: do not look.
+    pub mode: UpdateMode,
+    /// Never install an older version than this. `minimumVersion` sets it too.
+    pub minimum_version: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    #[default]
+    Auto,
+    Notify,
+    Off,
+}
+
 impl Config {
-    /// Load the file, or defaults if it does not exist.
+    /// Load the settings, or defaults if there are none.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            // Windows editors commonly write a byte order mark.
-            Ok(s) => Self::parse(s.trim_start_matches('\u{feff}'), path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(s) => settings::parse(&s, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let old = path.with_file_name("config.toml");
+                if old.exists() {
+                    // Its policy must not be dropped silently.
+                    return Err(ConfigError::Old(old));
+                }
+                let mut c = Self::default();
+                c.shared.base = path.parent().unwrap_or(Path::new("")).to_path_buf();
+                Ok(c)
+            }
             Err(e) => Err(ConfigError::Read(path.into(), e)),
         }
     }
 
-    pub fn parse(src: &str, path: &Path) -> Result<Self, ConfigError> {
+    /// The format before `settings.json`: a TOML file with what is now under
+    /// the key `healix`.
+    pub fn parse_toml(src: &str, path: &Path) -> Result<Self, ConfigError> {
         let err = |e: toml::de::Error| ConfigError::Parse(path.into(), e.to_string());
+        let src = src.trim_start_matches('\u{feff}');
         let mut doc: toml::Table = toml::from_str(src).map_err(err)?;
         if migrate(&mut doc)? {
             doc.try_into().map_err(err)
@@ -804,9 +862,19 @@ impl Config {
         }
     }
 
+    /// A file in the format before `settings.json` as the new one.
+    pub fn convert_toml(src: &str, path: &Path) -> Result<serde_json::Value, ConfigError> {
+        Self::parse_toml(src, path)?;
+        let err = |e: String| ConfigError::Parse(path.into(), e);
+        let mut doc = toml::from_str(src.trim_start_matches('\u{feff}')).map_err(|e| err(e.to_string()))?;
+        migrate(&mut doc)?;
+        let own = serde_json::to_value(doc).map_err(|e| err(e.to_string()))?;
+        Ok(serde_json::json!({ settings::OWN: own }))
+    }
+
     /// Semantic problems that parsing cannot catch.
     pub fn validate(&self) -> Vec<String> {
-        let mut out = vec![];
+        let mut out = self.shared.problems.clone();
         let mut bad = |m: String| out.push(m);
         for (key, v) in [
             ("interface", &self.language.interface),
@@ -821,7 +889,7 @@ impl Config {
             }
         }
         if !self.model.provider.is_empty() && !self.providers.contains_key(&self.model.provider) {
-            bad(format!("model.provider: no [providers.{}] section", self.model.provider));
+            bad(format!("model.provider: there is no healix.providers.{}", self.model.provider));
         }
         for m in self.model.fallback.iter().chain(self.model.tasks.values()) {
             let p = m.split_once('/').map_or(self.model.provider.as_str(), |(p, _)| p);
@@ -995,60 +1063,12 @@ fn level(s: &str, prefix: char, max: u8) -> Option<u8> {
     rest.parse().ok().filter(|n| *n <= max)
 }
 
-/// Change one dotted key in the file, keeping comments and layout. The result
-/// must still parse, otherwise the file is left untouched.
-pub fn set_value(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("version = {CONFIG_VERSION}\n"),
-        Err(e) => return Err(ConfigError::Read(path.into(), e)),
-    };
-    let mut doc: toml_edit::DocumentMut =
-        src.trim_start_matches('\u{feff}').parse().map_err(|e| ConfigError::Parse(path.into(), format!("{e}")))?;
-    let parts: Vec<&str> = key.split('.').collect();
-    let (last, parents) = parts.split_last().ok_or_else(|| ConfigError::Edit("empty key".into()))?;
-    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
-    for p in parents {
-        table = table
-            .entry(p)
-            .or_insert_with(|| {
-                let mut t = toml_edit::Table::new();
-                t.set_implicit(true);
-                toml_edit::Item::Table(t)
-            })
-            .as_table_like_mut()
-            .ok_or_else(|| ConfigError::Edit(format!("{p} is not a table")))?;
-    }
-    // Accept TOML literals; anything else is a string.
-    let v: toml_edit::Value = value.parse().unwrap_or_else(|_| value.into());
-    table.insert(last, toml_edit::value(v));
-    let out = doc.to_string();
-    Config::parse(&out, path)?;
-    write_private(path, &out)
-}
-
-/// Write through a temporary file so a crash never leaves a partial file.
-pub fn write_private(path: &Path, content: &str) -> Result<(), ConfigError> {
-    let err = |e| ConfigError::Write(path.into(), e);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, content).map_err(err)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
-    }
-    std::fs::rename(&tmp, path).map_err(err)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(s: &str) -> Result<Config, ConfigError> {
-        Config::parse(s, Path::new("test.toml"))
+        Config::parse_toml(s, Path::new("test.toml"))
     }
 
     #[test]
@@ -1099,19 +1119,5 @@ mod tests {
         let p = c.validate();
         assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(c.secret_env_names(), ["SLACK_URL"]);
-    }
-
-    #[test]
-    fn set_value_keeps_comments_and_rejects_invalid() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("한글 설정.toml");
-        std::fs::write(&f, "# keep me\n[agent]\nmax_steps = 5 # note\n").unwrap();
-        set_value(&f, "agent.max_steps", "9").unwrap();
-        set_value(&f, "model.name", "my-model").unwrap();
-        let s = std::fs::read_to_string(&f).unwrap();
-        assert!(s.contains("# keep me") && s.contains("max_steps = 9"));
-        assert_eq!(Config::load(&f).unwrap().model.name, "my-model");
-        assert!(set_value(&f, "agent.max_steps", "many").is_err());
-        assert_eq!(Config::load(&f).unwrap().agent.max_steps, 9);
     }
 }

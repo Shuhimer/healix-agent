@@ -89,5 +89,42 @@
       "No known vulnerability; croner also depends on chrono"
     ],
     "evidence": []
+  },
+  {
+    "id": "P-04",
+    "title": "npm packages and updates",
+    "description": "One npm package per system, a launcher, and updates after the program ends.",
+    "phase": 6,
+    "priority": "P1",
+    "dependencies": [
+      "P-01"
+    ],
+    "acceptance": [
+      "npm installs, updates and removes it on each system",
+      "Nothing is replaced while it runs",
+      "The agent cannot start an update",
+      "It can be switched off"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/sessions.rs::updates_are_found_and_requested",
+      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work"
+    ],
+    "verify": [
+      "cargo xtask package",
+      "cargo xtask test-npm"
+    ],
+    "files": [
+      "docs/adr/0033-npm-packages.md",
+      "docs/adr/0035-updates-through-npm.md",
+      "packaging/npm/healix.js",
+      "xtask/src/npm.rs"
+    ],
+    "limitations": [
+      "Nothing was published; the registry in the tests is a local one"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+    ]
   }
 ]

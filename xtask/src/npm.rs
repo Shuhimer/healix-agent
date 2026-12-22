@@ -93,20 +93,44 @@ pub fn packages(target: &str, program: &[u8], dist: &Path) -> Result<Vec<PathBuf
     ])
 }
 
+/// Versions that only the test registry has: the same programs, described as
+/// newer ones.
+const LATER: [&str; 2] = ["98.0.0", "99.0.0"];
+
+/// The package of this build with another version in its description.
+fn relabel(tgz: &[u8], to: &str) -> Result<Vec<u8>> {
+    let mut files = vec![];
+    for e in tar::Archive::new(flate2::read::GzDecoder::new(tgz)).entries()? {
+        let mut e = e?;
+        let (name, mode) = (e.path()?.to_string_lossy().into_owned(), e.header().mode()?);
+        let mut b = vec![];
+        e.read_to_end(&mut b)?;
+        if name.ends_with("package.json") {
+            b = String::from_utf8(b)?.replace(version(), to).into_bytes();
+        }
+        if !name.ends_with('/') {
+            files.push((name, b, mode));
+        }
+    }
+    tar_gz(&files)
+}
+
 /// A registry with the packages in `dist`. Those for other systems are listed,
-/// but asking for their contents is noted and fails.
-fn registry(dist: PathBuf) -> Result<(String, Arc<Mutex<Vec<String>>>)> {
+/// but asking for their contents is noted and fails. The newest version is
+/// what `newest` says.
+fn registry(dist: PathBuf, newest: Arc<Mutex<&'static str>>) -> Result<(String, Arc<Mutex<Vec<String>>>)> {
     let l = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", l.local_addr()?);
     let mut known: HashMap<String, Value> = HashMap::new();
     for m in std::iter::once(manifest(None)).chain(SYSTEMS.iter().map(|s| manifest(Some(*s)))) {
         let name = m["name"].as_str().context("name")?.to_string();
-        let mut v = m.clone();
-        v["dist"] = json!({"tarball": format!("{url}/-/{name}-{}.tgz", version())});
-        known.insert(
-            name.clone(),
-            json!({"name": name, "dist-tags": {"latest": version()}, "versions": {version(): v}}),
-        );
+        let mut all = serde_json::Map::new();
+        for n in [version()].into_iter().chain(LATER) {
+            let mut v: Value = serde_json::from_str(&m.to_string().replace(version(), n))?;
+            v["dist"] = json!({"tarball": format!("{url}/-/{name}-{n}.tgz")});
+            all.insert(n.into(), v);
+        }
+        known.insert(name.clone(), json!({"name": name, "versions": all}));
     }
     let missing = Arc::new(Mutex::new(vec![]));
     let log = missing.clone();
@@ -121,8 +145,17 @@ fn registry(dist: PathBuf) -> Result<(String, Arc<Mutex<Vec<String>>>)> {
             }
             let path = first.split(' ').nth(1).unwrap_or("").trim_start_matches('/').to_string();
             let body = match path.strip_prefix("-/") {
-                Some(f) if f.ends_with(".tgz") && !f.contains('/') => std::fs::read(dist.join(f)).ok(),
-                _ => known.get(&path).map(|v| v.to_string().into_bytes()),
+                Some(f) if f.ends_with(".tgz") && !f.contains('/') => {
+                    let later = LATER.iter().find(|v| f.ends_with(&format!("-{v}.tgz")));
+                    let own = later.map_or(f.to_string(), |v| f.replace(v, version()));
+                    let b = std::fs::read(dist.join(own)).ok();
+                    b.and_then(|b| later.map_or(Some(b.clone()), |v| relabel(&b, v).ok()))
+                }
+                _ => known.get(&path).map(|v| {
+                    let mut v = v.clone();
+                    v["dist-tags"] = json!({"latest": *newest.lock().unwrap()});
+                    v.to_string().into_bytes()
+                }),
             };
             let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
             if body.is_none() && path.ends_with(".tgz") {
@@ -157,7 +190,8 @@ pub fn test() -> Result<()> {
 }
 
 fn steps(tmp: &Path) -> Result<()> {
-    let (url, missing) = registry(root().join("dist"))?;
+    let newest = Arc::new(Mutex::new(version()));
+    let (url, missing) = registry(root().join("dist"), newest.clone())?;
     let (prefix, home) = (tmp.join("prefix"), tmp.join("home"));
     // npm does not create the directory for programs' packages on Windows.
     std::fs::create_dir_all(&prefix)?;
@@ -179,7 +213,16 @@ fn steps(tmp: &Path) -> Result<()> {
     };
     let bin = if cfg!(windows) { prefix.join("healix.cmd") } else { prefix.join("bin/healix") };
     let raw = |args: &[&str]| {
-        Command::new(&bin).args(args).env("HEALIX_HOME", &home).output().with_context(|| bin.display().to_string())
+        Command::new(&bin)
+            .args(args)
+            .env("HEALIX_HOME", &home)
+            .env("npm_config_registry", &url)
+            .env("npm_config_cache", tmp.join("cache"))
+            // Answers about versions are cached otherwise.
+            .env("npm_config_prefer_online", "true")
+            .env("npm_config_noproxy", "127.0.0.1")
+            .output()
+            .with_context(|| bin.display().to_string())
     };
     let healix = |args: &[&str]| -> Result<String> {
         let o = raw(args)?;
@@ -213,15 +256,67 @@ fn steps(tmp: &Path) -> Result<()> {
     npm(&["install", "--force", NAME])?;
     healix(&["daemon", "restart"]).or_else(|_| healix(&["daemon", "start"]))?;
     ensure!(healix(&["session", "list"])?.contains("kept"), "the upgrade lost a session");
+    step("update by itself");
+    let installed = || -> Result<String> {
+        let m = std::fs::read(modules.join(NAME).join("package.json"))?;
+        Ok(serde_json::from_slice::<Value>(&m)?["version"].as_str().unwrap_or("").into())
+    };
+    ensure!(healix(&["update", "--check"])?.contains("newest"), "there is nothing newer yet");
+    *newest.lock().unwrap() = LATER[0];
+    ensure!(healix(&["update", "--check"])?.contains(LATER[0]), "the new version is not seen");
+    ensure!(installed()? == version(), "--check must not install");
+    if cfg!(windows) {
+        ensure!(raw(&["update"])?.status.code() == Some(2), "a running daemon is in the way on Windows");
+    }
+    let t = healix(&["update", "--restart"])?;
+    ensure!(installed()? == LATER[0], "{} is installed: {t}", installed()?);
+    ensure!(healix(&["session", "list"])?.contains("kept"), "the update lost a session");
     healix(&["daemon", "stop"])?;
     if cfg!(unix) {
+        step("update after the end of the work");
+        background(&bin, &modules, &raw, &installed)?;
+        // The program was replaced by a stand-in.
+        npm(&["install", "--force", NAME])?;
         step("signals reach the program");
         signal(&bin, &home)?;
     }
     step("remove");
     npm(&["uninstall", NAME])?;
     ensure!(!bin.exists(), "{} is still there", bin.display());
-    ensure!(home.join("config/config.toml").exists(), "removal must keep configuration and data");
+    ensure!(home.join("config/settings.json").exists(), "removal must keep configuration and data");
+    Ok(())
+}
+
+/// What happens after interactive work, which needs a terminal: a stand-in
+/// for the program asks for the update.
+fn background(
+    bin: &Path,
+    modules: &Path,
+    raw: &dyn Fn(&[&str]) -> Result<Output>,
+    installed: &dyn Fn() -> Result<String>,
+) -> Result<()> {
+    let own = format!("{NAME}-{}/bin/healix", std::env::consts::OS.replace("macos", "darwin"));
+    let cpu = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let own = own.replace("/bin", &format!("-{cpu}/bin"));
+    let program = [modules.join(NAME).join("node_modules").join(&own), modules.join(&own)]
+        .into_iter()
+        .find(|p| p.exists())
+        .context("program")?;
+    let script = format!(
+        "#!/bin/sh\necho '{{\"version\":\"{}\",\"wait\":false}}' > \"$HEALIX_NPM_REQUEST\"\nexit 7\n",
+        LATER[1]
+    );
+    std::fs::remove_file(&program)?;
+    std::fs::write(&program, script)?;
+    Command::new("chmod").arg("755").arg(&program).status()?;
+    ensure!(raw(&[])?.status.code() == Some(7), "the exit code is lost");
+    let start = Instant::now();
+    while !(installed().is_ok_and(|v| v == LATER[1]) && bin.exists()) {
+        ensure!(start.elapsed() < Duration::from_secs(60), "the update did not arrive");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // npm still tidies up for a moment.
+    std::thread::sleep(Duration::from_secs(2));
     Ok(())
 }
 

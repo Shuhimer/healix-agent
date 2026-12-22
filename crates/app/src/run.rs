@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
 
 pub async fn interactive(app: &App, s: Start) -> Result<i32> {
+    if s.resume.is_some() && !App::interactive() {
+        anyhow::bail!("`resume` needs a terminal; use `run --session NAME` in scripts");
+    }
     if !App::interactive() {
         // `echo prompt | healix` behaves like `healix run -`.
         return run(
@@ -29,7 +32,8 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
         .await;
     }
     if s.dashboard
-        || app.config.dashboard.enabled
+        || s.resume.is_none()
+            && app.config.dashboard.enabled
             && app.config.dashboard.startup_dashboard
             && app.global.remote.is_none()
             && !app.global.standalone
@@ -52,6 +56,21 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
             .filter(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(|w| std::path::Path::new(w) == cwd))
             .max_by_key(|x| x["updated_at"].as_str().map(String::from))
             .and_then(|x| x["id"].as_str().map(String::from));
+    }
+    match &s.resume {
+        Some(Some(name)) => {
+            let v = conn.link.get("session.get", json!({"session": name})).await?;
+            chat::history::revive(&conn, &v).await?;
+            session = v["id"].as_str().map(String::from);
+        }
+        Some(None) => match chat::history::choose(app, &conn).await? {
+            Some(id) => session = Some(id),
+            None => {
+                conn.close().await;
+                return Ok(0);
+            }
+        },
+        None => {}
     }
     let id = match session {
         Some(id) => id,

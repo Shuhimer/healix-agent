@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod paths;
 pub mod redact;
 pub mod secret;
+pub mod settings;
 pub mod text;
 
 pub use config::Config;

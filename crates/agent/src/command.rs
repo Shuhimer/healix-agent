@@ -174,7 +174,7 @@ const HIGH_IMPACT: &[&str] = &[
 /// Programs that run their arguments as another command.
 const WRAPPERS: &[&str] = &["nice", "nohup", "time", "stdbuf", "setsid", "ionice", "command"];
 
-fn base_name(program: &str) -> String {
+pub fn base_name(program: &str) -> String {
     let n = program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase();
     n.strip_suffix(".exe").unwrap_or(&n).to_string()
 }
@@ -389,22 +389,32 @@ impl Classifier<'_> {
         worst
     }
 
+    /// The single commands of a script with their risk, and whether these are
+    /// certainly all that it does.
+    pub fn parts(&self, kind: ShellKind, script: &str) -> (Vec<(Risk, Vec<String>)>, bool) {
+        let exact = match kind {
+            ShellKind::Posix => {
+                split_posix(script).ok().filter(|(c, floor)| floor.is_none() && !has_control_flow(c)).map(|(c, _)| c)
+            }
+            ShellKind::PowerShell if script.contains(|c| "(){}[]&<>$`=@\"'".contains(c)) => None,
+            ShellKind::Cmd if script.contains(|c| "^%()<>!\"".contains(c)) => None,
+            _ => Some(rough_split(script)),
+        };
+        let known = exact.is_some();
+        let all = exact.unwrap_or_else(|| {
+            let mut all = split_posix(script).map(|(c, _)| c).unwrap_or_default();
+            all.extend(rough_split(script));
+            all
+        });
+        (all.into_iter().map(|c| (self.argv(&c[0], &c[1..]).0, c)).collect(), known)
+    }
+
     fn posix(&self, script: &str) -> Verdict {
         match split_posix(script) {
             Ok((commands, floor)) => {
                 let floor = floor.map(|w| (Risk::R3, w)).or_else(|| {
-                    commands.iter().filter_map(|c| c.first()).find_map(|w| {
-                        const KEYWORDS: &[&str] = &[
-                            "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
-                            "function", "{", "}", "!", "eval", "exec", "source", ".", "export", "alias", "trap", "set",
-                            "unset", "read",
-                        ];
-                        let assign = w
-                            .split_once('=')
-                            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'));
-                        (KEYWORDS.contains(&w.as_str()) || assign || w.contains('$'))
-                            .then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
-                    })
+                    has_control_flow(&commands)
+                        .then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
                 });
                 self.worst(commands, floor)
             }
@@ -550,6 +560,28 @@ fn curl_is_get(args: &[String]) -> bool {
         }
     }
     urls == 1
+}
+
+fn has_control_flow(commands: &[Vec<String>]) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "{",
+        "}", "!", "eval", "exec", "source", ".", "export", "alias", "trap", "set", "unset", "read",
+    ];
+    commands
+        .iter()
+        .filter_map(|c| c.first())
+        .any(|w| KEYWORDS.contains(&w.as_str()) || is_assignment(w) || w.contains('$'))
+}
+
+pub fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+/// Pieces of a script that may be commands. Finds too many rather than too
+/// few; only for rules that restrict.
+pub fn rough_split(script: &str) -> Vec<Vec<String>> {
+    let words = |p: &str| p.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect::<Vec<_>>();
+    script.split(|c| "|;&\n(){}`<>".contains(c)).map(words).filter(|c| !c.is_empty()).collect()
 }
 
 /// Split a POSIX command line into simple commands. The second value explains

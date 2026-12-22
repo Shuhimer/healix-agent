@@ -15,7 +15,7 @@ Start with `healix doctor --online`, then `healix logs` or `-v`.
 | SSH: `host key verification failed` | Connect once with `ssh` and compare the key. |
 | SSH: works by hand, not here | A passphrase or password is asked for. Use an agent. |
 | Kubernetes: `several pods match` | Name one with `--pod`, or make the selector narrower. |
-| Garbled Korean output of a program | `[execution] encoding = "euc-kr"`; on Windows prefer PowerShell 7. |
-| Boxes look broken | `[dashboard] ascii = true`, or use a UTF-8 locale. |
+| Garbled Korean output of a program | `healix config set execution.encoding euc-kr`; on Windows prefer PowerShell 7. |
+| Boxes look broken | `healix config set dashboard.ascii true`, or use a UTF-8 locale. |
 | Service on Windows cannot read keys | It does not see user variables. Use `file:` or machine variables. |
 | User service stops at logout (Linux) | `loginctl enable-linger`. |

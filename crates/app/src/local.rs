@@ -7,13 +7,12 @@ use anyhow::{Context, Result, bail};
 use healix_agent::skills::{self, Skills};
 use healix_client::Connector;
 use healix_client::transport::{Local, Remote};
-use healix_core::{Config, brand};
+use healix_core::{Config, brand, settings};
 use healix_providers::{ChatRequest, Message, ToolSpec};
 use healix_storage::Db;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
-use toml_edit::{DocumentMut, Item, Table, value};
 
 impl App {
     /// Print a result as JSON or text, depending on `--json`.
@@ -35,17 +34,17 @@ impl App {
         })
     }
 
-    /// Change the configuration file, keeping its comments. The result must
-    /// be valid, or nothing is written.
-    pub fn edit_config(&self, f: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
+    /// Change the settings file, keeping the order of its keys. The result
+    /// must be valid, or nothing is written.
+    pub fn edit_config(&self, f: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
         let path = self.paths.config_file();
         let old = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut doc: DocumentMut =
-            old.trim_start_matches('\u{feff}').parse().with_context(|| path.display().to_string())?;
+        let before = settings::parse(&old, &path)?.validate();
+        let text = old.trim_start_matches('\u{feff}').trim();
+        let mut doc: Value = if text.is_empty() { json!({}) } else { serde_json::from_str(text)? };
         f(&mut doc)?;
-        let new = doc.to_string();
-        let problems = Config::parse(&new, &path)?.validate();
-        let before = Config::parse(&old, &path).map(|c| c.validate()).unwrap_or_default();
+        let new = serde_json::to_string_pretty(&doc)? + "\n";
+        let problems = settings::parse(&new, &path)?.validate();
         if let Some(p) = problems.iter().find(|p| !before.contains(p)) {
             bail!("not changed: {p}");
         }
@@ -54,42 +53,92 @@ impl App {
         }
         healix_core::paths::write_private(&path, new.as_bytes()).with_context(|| path.display().to_string())
     }
+
+    /// The settings in effect, in the form of the file.
+    pub fn effective(&self) -> Value {
+        let s = &self.config.shared;
+        json!({
+            "permissions": {"allow": s.allow, "ask": s.ask, "deny": s.deny,
+                "defaultMode": if s.dont_ask { Some("dontAsk") } else { None }},
+            // Only names: a value may be nobody's business.
+            "env": s.env.keys().collect::<Vec<_>>(),
+            "hooks": s.hooks,
+            settings::OWN: *self.config,
+        })
+    }
+}
+
+/// Copy a file next to itself before it is replaced.
+pub fn keep(file: &Path) -> Result<PathBuf> {
+    let kept = file.with_extension(format!("{}.json", healix_core::now().replace([':', '.'], "-")));
+    std::fs::copy(file, &kept)?;
+    Ok(kept)
+}
+
+fn import(app: &App, from: Option<PathBuf>) -> Result<i32> {
+    let mine = app.paths.config_file();
+    let old = mine.with_file_name("config.toml");
+    let from = from.unwrap_or_else(|| {
+        if old.exists() && !mine.exists() { old } else { settings::expand_home("~/.claude/settings.json") }
+    });
+    let src = std::fs::read_to_string(&from).with_context(|| from.display().to_string())?;
+    let is_old = from.extension().is_some_and(|e| e == "toml");
+    let kept = if mine.exists() { Some(keep(&mine)?) } else { None };
+    let mut left = vec![];
+    app.edit_config(|doc| {
+        if is_old {
+            let new = Config::convert_toml(&src, &from)?;
+            if doc.get(settings::OWN).is_some() {
+                bail!("{} already has settings under {:?}", mine.display(), settings::OWN);
+            }
+            doc[settings::OWN] = new[settings::OWN].clone();
+        } else {
+            let other =
+                serde_json::from_str(src.trim_start_matches('\u{feff}')).with_context(|| from.display().to_string())?;
+            left = settings::import(doc, other);
+        }
+        Ok(())
+    })?;
+    let mut t =
+        app.lang.tf("config.imported", &[("from", &from.display().to_string()), ("to", &mine.display().to_string())]);
+    if let Some(k) = &kept {
+        t.push_str(&format!("\n{}", app.lang.tf("config.kept", &[("path", &k.display().to_string())])));
+    }
+    if !left.is_empty() {
+        t.push_str(&format!("\n{}\n  {}", app.lang.t("config.left_out"), left.join("\n  ")));
+    }
+    app.say(&json!({"from": from, "to": mine, "kept": kept, "left_out": left}), &t);
+    Ok(0)
 }
 
 pub fn config(app: &App, cmd: ConfigCmd) -> Result<i32> {
     match cmd {
         ConfigCmd::Path => println!("{}", app.paths.config_file().display()),
-        ConfigCmd::Show => app.say(&json!(*app.config), &toml::to_string_pretty(&*app.config)?),
+        ConfigCmd::Show => println!("{}", serde_json::to_string_pretty(&app.effective())?),
         ConfigCmd::Validate => {
             let p = app.config.validate();
             let f = app.paths.config_file();
-            let text = match (p.is_empty(), f.exists()) {
+            let mut text = match (p.is_empty(), f.exists()) {
                 (true, true) => format!("{} is valid", f.display()),
                 (true, false) => format!("{} does not exist; defaults apply", f.display()),
                 _ => p.join("\n"),
             };
-            app.say(&json!({"valid": p.is_empty(), "problems": p, "path": f}), &text);
+            let notes = &app.config.shared.notes;
+            for n in notes {
+                text.push_str(&format!("\n{}", view::dim(n)));
+            }
+            app.say(&json!({"valid": p.is_empty(), "problems": p, "notes": notes, "path": f}), &text);
             return Ok(if p.is_empty() { 0 } else { exit::FAILED });
         }
         ConfigCmd::Set { key, value: v } => {
-            app.edit_config(|doc| {
-                let mut keys: Vec<&str> = key.split('.').collect();
-                let last = keys.pop().filter(|k| !k.is_empty()).context("empty key")?;
-                let mut t: &mut Table = doc.as_table_mut();
-                for k in keys {
-                    let i = t.entry(k).or_insert_with(|| {
-                        let mut t = Table::new();
-                        t.set_implicit(true);
-                        Item::Table(t)
-                    });
-                    t = i.as_table_mut().with_context(|| format!("{k} is not a section"))?;
-                }
-                // `true`, `5` and `["a"]` keep their type; the rest is text.
-                t[last] = v.parse::<toml_edit::Value>().map_or_else(|_| value(v.as_str()), Item::Value);
-                Ok(())
-            })?;
-            app.say(&json!({"changed": key}), &format!("{key} changed; a running daemon uses it after a restart"));
+            let full = settings::full_key(&key);
+            // `true`, `5` and `["a"]` keep their type; the rest is text.
+            let v = serde_json::from_str(&v).unwrap_or(Value::String(v));
+            app.edit_config(|doc| Ok(settings::set(doc, &full, v)?))?;
+            let full = full.join(".");
+            app.say(&json!({"changed": full}), &format!("{full} changed; a running daemon uses it after a restart"));
         }
+        ConfigCmd::Import { file } => return import(app, file),
     }
     Ok(0)
 }
@@ -222,9 +271,8 @@ pub fn model(app: &App, cmd: ModelCmd) -> Result<i32> {
                 .parse(&model)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             app.edit_config(|d| {
-                d["model"]["provider"] = value(&m.provider);
-                d["model"]["name"] = value(&m.model);
-                Ok(())
+                // The shorter form wins over the one below our own key.
+                Ok(settings::set(d, &["model".into()], json!(m.to_string()))?)
             })?;
             app.say(&json!({"model": m.to_string()}), &format!("default model is now {m}"));
         }
@@ -341,10 +389,10 @@ pub fn remotes(app: &App) -> String {
     )
 }
 
-fn write_remote(t: &mut Table, s: &RemoteSpec) -> Result<()> {
+fn write_remote(t: &mut Value, s: &RemoteSpec) -> Result<()> {
     let mut set = |k: &str, v: Option<&String>| {
         if let Some(v) = v {
-            t[k] = value(v.as_str());
+            t[k] = json!(v);
         }
     };
     if s.ssh.is_some() || s.pod.is_some() || s.selector.is_some() || s.command.is_some() {
@@ -378,23 +426,23 @@ fn write_remote(t: &mut Table, s: &RemoteSpec) -> Result<()> {
         set("platform", Some(&"windows".to_string()));
     }
     if s.start_daemon {
-        t["start_daemon"] = value(true);
+        t["start_daemon"] = json!(true);
     }
     if let Some(target) = &s.ssh {
         match Remote::parse_ssh(target) {
             Some(r) => {
-                t["host"] = value(r.host);
-                t["user"] = value(r.user);
+                t["host"] = json!(r.host);
+                t["user"] = json!(r.user);
                 if let Some(p) = r.port {
-                    t["port"] = value(i64::from(p));
+                    t["port"] = json!(p);
                 }
             }
             None if target.contains('@') => bail!("{target:?} is not a valid SSH target"),
             None => {
                 let (h, p) = target.rsplit_once(':').filter(|(h, _)| !h.contains(':')).unwrap_or((target, ""));
-                t["host"] = value(h);
+                t["host"] = json!(h);
                 if !p.is_empty() {
-                    t["port"] = value(i64::from(p.parse::<u16>().context("port")?));
+                    t["port"] = json!(p.parse::<u16>().context("port")?);
                 }
             }
         }
@@ -404,24 +452,21 @@ fn write_remote(t: &mut Table, s: &RemoteSpec) -> Result<()> {
         if v.len() != 1 {
             bail!("--command takes one program with its arguments");
         }
-        t["command"] = value(v.remove(0).into_iter().collect::<toml_edit::Array>());
+        t["command"] = json!(v.remove(0));
     }
     Ok(())
 }
 
-fn section<'a>(d: &'a mut DocumentMut, name: &str, create: bool) -> Result<&'a mut Table> {
-    let all = d.entry("remotes").or_insert_with(|| {
-        let mut t = Table::new();
-        t.set_implicit(true);
-        Item::Table(t)
-    });
-    let all = all.as_table_mut().context("[remotes] is not a table")?;
-    match (all.contains_key(name), create) {
+fn section<'a>(d: &'a mut Value, name: &str, create: bool) -> Result<&'a mut Value> {
+    let key = [settings::OWN.to_string(), "remotes".into(), name.into()];
+    let known = d[settings::OWN]["remotes"].get(name).is_some();
+    match (known, create) {
         (true, true) => bail!("remote {name:?} already exists; use `remote edit`"),
         (false, false) => bail!("no remote {name:?}"),
-        _ => {}
+        (false, true) => settings::set(d, &key, json!({}))?,
+        (true, false) => {}
     }
-    all.entry(name).or_insert(Item::Table(Table::new())).as_table_mut().context("not a table")
+    d.pointer_mut(&format!("/{}/remotes/{}", key[0], name.replace('~', "~0").replace('/', "~1"))).context("remotes")
 }
 
 pub fn add_remote(app: &App, name: &str, spec: &RemoteSpec) -> Result<()> {
@@ -434,9 +479,9 @@ pub fn enable_remote(app: &App, name: &str, on: bool) -> Result<()> {
     app.edit_config(|d| {
         let s = section(d, name, false)?;
         if on {
-            s.remove("disabled");
+            s.as_object_mut().context("not an object")?.shift_remove("disabled");
         } else {
-            s["disabled"] = value(true);
+            s["disabled"] = json!(true);
         }
         Ok(())
     })
@@ -444,8 +489,7 @@ pub fn enable_remote(app: &App, name: &str, on: bool) -> Result<()> {
 pub fn remove_remote(app: &App, name: &str) -> Result<()> {
     app.edit_config(|d| {
         section(d, name, false)?;
-        d["remotes"].as_table_mut().context("remotes")?.remove(name);
-        Ok(())
+        Ok(settings::set(d, &[settings::OWN.into(), "remotes".into(), name.into()], Value::Null)?)
     })?;
     app.remember(name, None)
 }
@@ -456,7 +500,7 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
         RemoteCmd::Show { name } => {
             let r = app.remote(&name)?;
             let argv = Remote::new(&name, r.clone(), false).ssh_argv();
-            let text = toml::to_string_pretty(&r)?;
+            let text = serde_json::to_string_pretty(&r)?;
             app.say(
                 &json!(r),
                 &if r.host.is_empty() { text } else { format!("{text}\n{}", view::dim(&argv.join(" "))) },

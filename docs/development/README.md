@@ -4,14 +4,13 @@
 
 The `mock` provider plays a script:
 
-```toml
-[model]
-provider = "mock"
-name = "mock"
-[providers.mock]
-kind = "mock"
-models = ["mock"]
-script = "/path/script.json"
+```json
+{
+  "model": "mock/mock",
+  "healix": {
+    "providers": { "mock": { "kind": "mock", "models": ["mock"], "script": "/path/script.json" } }
+  }
+}
 ```
 
 ```json

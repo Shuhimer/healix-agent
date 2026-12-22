@@ -21,15 +21,37 @@ npm fetches the program for your system as a package of its own. No install
 script runs, so `--ignore-scripts` is fine; `--omit=optional` is not. The
 command starts through Node.js, the program itself does not use it.
 
-To upgrade, stop a running daemon first. Windows cannot replace a program that
-runs; elsewhere the old one would go on.
+## Updates
+
+An installation with npm keeps itself up to date. While you work in the
+terminal, HEALIX asks npm at most every four hours for the newest finished
+version. If there is one it says so, and installs it when you leave. Nothing is
+replaced while it runs.
 
 ```sh
-healix daemon stop
-npm install -g healix-agent@latest
-healix daemon start
+healix update --check            # only look
+healix update                    # install now
+healix update --restart          # also stop the daemon and start the new one
 npm uninstall -g healix-agent    # keeps configuration and data
 ```
+
+A running daemon keeps the old version until it is restarted. On Windows it is
+in the way of the update: nothing is installed by itself while it runs, and
+`healix update` asks for `--restart`. Tasks that run then continue with the new
+daemon as after any restart.
+
+| To | Set |
+| --- | --- |
+| only be told | `healix config set updates.mode notify` |
+| not look at all | `updates.mode` `off`, or the variable `DISABLE_AUTOUPDATER=1` |
+| forbid `healix update` as well | the variable `DISABLE_UPDATES=1` |
+| never get an older version | `minimumVersion` |
+
+It does not look in scripts, in CI, or when the agent itself runs `healix`.
+Where this account may not write to npm's directory, for example after
+`sudo npm install -g`, it only tells you. `npx`, project installations and the
+packages below are not updated; upgrade those the way you installed them.
+`healix doctor` shows which case applies.
 
 A service registered from an npm installation points into the directory of that
 Node.js version. If a version manager such as nvm switches it, run
@@ -76,6 +98,9 @@ healix init --yes --provider openai --model NAME --api-key env:OPENAI_API_KEY --
 
 Keys are given as references: `env:NAME`, `file:/path` or `command:program args`
 (for example a password manager). They are never written to the configuration.
+
+If you use Claude Code, `healix config import` takes over its settings:
+permissions, hooks and more. See [configuration](../user-guide/configuration.md).
 
 ## Where things are
 

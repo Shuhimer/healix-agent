@@ -55,6 +55,9 @@ pub fn tools() -> Vec<Tool> {
         .output("JSON status, including the result if waited for")
         .timeout(3600)
         // The child's own actions are authorized one by one.
+        .assess(|a, _| {
+            Assessment::new(Risk::R0, crate::tool::summarize("agent_spawn", a)).target(opt(a, "role").unwrap_or("general"))
+        })
         .run(|a, c| async move {
             let st = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), opt(&a, "role").unwrap_or("general"), s(&a, "task"), &c.cancel)?;
             if a["wait"] == true {
@@ -155,6 +158,7 @@ pub fn tools() -> Vec<Tool> {
         }),
         Tool::new("skills", "skill_load", "Load the instructions of a skill, with the skills and tools it needs.", json!({"name": string}))
             .core()
+            .assess(|a, _| Assessment::new(Risk::R0, crate::tool::summarize("skill_load", a)).target(s(a, "name")))
             .output("instructions")
             .run(|a, c| async move {
                 let mut out = String::new();

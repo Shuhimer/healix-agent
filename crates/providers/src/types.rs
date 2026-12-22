@@ -145,10 +145,13 @@ pub enum StreamEvent {
     Text(String),
     /// The model started writing a call to this tool.
     ToolCall(String),
-    /// An attempt failed; text streamed so far is void.
+    /// An attempt failed; text streamed so far is void. `attempt` of `max`
+    /// follows after `delay`.
     Retry {
         reason: String,
         delay: Duration,
+        attempt: u32,
+        max: u32,
     },
     Fallback {
         from: String,

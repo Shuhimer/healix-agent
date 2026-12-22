@@ -21,6 +21,18 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Monitors, schedules, incidents, pre-approved remediation, notifications,
   reports and learning from incidents.
 - English and Korean interface.
+- `settings.json` in the format of Claude Code with its permission modes and
+  rules, hooks and variables; `healix config import` takes over an existing one
+  or an old `config.toml`, which is not read any more.
+- An npm installation updates itself after the program ends; `healix update`
+  does it at once.
+- Text typed during work joins the running task; `/queue`, `/now`, `/branch`
+  and `/side` send it elsewhere.
+- `healix resume` and `/history`: continue, rename, copy, archive and delete
+  earlier sessions. The model writes their titles.
+- `/compact` takes what matters most; `/compact edit` and `/memory edit` open
+  what the model remembers in an editor.
+- Requests to models are repeated up to ten times with growing pauses.
 - npm package `healix-agent` for Linux, macOS and Windows, x64 and arm64.
 - Archives for macOS, and for Windows on ARM.
 - Archives for Linux (x86_64, aarch64) and Windows (x86_64), deb, rpm, MSI,

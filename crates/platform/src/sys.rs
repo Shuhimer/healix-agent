@@ -114,6 +114,13 @@ pub fn familiar_path(p: &Path) -> Option<std::path::PathBuf> {
     Some(Path::new("/").join(rest))
 }
 
+/// The program file, also after an update has replaced it while it runs.
+pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
+    let p = std::env::current_exe()?;
+    let new = p.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(std::path::PathBuf::from);
+    Ok(new.filter(|n| cfg!(target_os = "linux") && n.exists()).unwrap_or(p))
+}
+
 /// Numeric identifier of a local account.
 #[cfg(unix)]
 pub fn uid_of(user: &str) -> Option<u32> {

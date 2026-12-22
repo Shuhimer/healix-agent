@@ -314,3 +314,43 @@ async fn secrets_do_not_leave_through_listings_or_events() {
     assert!(!all.contains("Sup3rSecret") && !all.contains("abcd1234efgh"));
     let _: Value = json!(null);
 }
+
+#[tokio::test]
+async fn titles_come_from_the_model_until_a_person_chooses_one() {
+    let h = Host::new(
+        json!([
+            {"system": "You name conversations", "when": "prompt 5", "text": "\"Later title.\"\nmore"},
+            {"system": "You name conversations", "when": "ANSWER", "text": "First title"},
+            {"text": "ANSWER"}
+        ]),
+        |c| c.agent.auto_title = true,
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let ask = async |n: usize| {
+        let p = json!({"session": sid, "prompt": format!("prompt {n}")});
+        until(&l, &id(&act(&l, "task.submit", p).await), &["completed"]).await;
+    };
+    let title = async |want: &str| {
+        for _ in 0..200 {
+            if get(&l, "session.get", json!({"session": sid})).await["title"] == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never {want:?}: {}", get(&l, "session.get", json!({"session": sid})).await["title"]);
+    };
+    ask(0).await;
+    title("First title").await;
+    for n in 1..=5 {
+        ask(n).await;
+    }
+    title("Later title").await;
+    act(&l, "session.update", json!({"session": sid, "title": "my own words"})).await;
+    for n in 6..=11 {
+        ask(n).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    title("my own words").await;
+}

@@ -67,6 +67,9 @@ pub struct Submit {
     pub notify: Option<bool>,
     pub model: Option<String>,
     pub max_steps: Option<u32>,
+    /// Join the task that runs in the session at its next step. If there is
+    /// none, or it ends first, this is an ordinary task.
+    pub join: bool,
     #[serde(skip)]
     pub origin: String,
     #[serde(skip)]
@@ -128,7 +131,10 @@ impl Server {
         } else {
             "queued"
         };
-        let overrides = json!({"model": p.model, "max_steps": p.max_steps});
+        let mut overrides = json!({"model": p.model, "max_steps": p.max_steps});
+        if p.join && state == "queued" && p.model.is_none() {
+            overrides["join"] = json!(true);
+        }
         let origin = match (self.mode, p.origin.is_empty()) {
             (Mode::Standalone, _) => "standalone".to_string(),
             (_, true) => "operator".into(),
@@ -446,21 +452,10 @@ impl Server {
         let session = self.session(&info, &t["overrides"])?;
         session.pause.store(false, Ordering::Relaxed);
         self.rt.sessions.repair(&info.id)?;
-        if t["started"] == 0 {
-            // The prompt joins the conversation exactly once, even if the
-            // process dies right here.
-            let prompt = t["prompt"].as_str().unwrap_or("");
-            self.rt.sessions.set_objective(&info.id, prompt)?;
-            self.rt.db.tx(|c| {
-                c.execute(
-                    "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
-                    params![info.id, serde_json::to_string(&Message::user(prompt))?, now()],
-                )?;
-                c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1", [&id])?;
-                Ok(())
-            })?;
-            self.hub.emit(&info.id, Some(&id), "message.user", json!({"text": prompt, "origin": t["origin"]}));
-        }
+        let first = (t["started"] == 0).then(|| {
+            let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
+            (text("prompt"), text("origin"))
+        });
         self.rt.db.exec(
             "UPDATE agent_tasks SET attempt=attempt+1, started_at=coalesce(started_at,?2) WHERE id=?1",
             params![id, now()],
@@ -505,7 +500,15 @@ impl Server {
             let ui = Arc::new(HubUi::new(&me, &info.id, &id));
             // A separate task, so that a panic ends this turn and not the server.
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
-            let turn = tokio::spawn(async move { rt.run_turn_for(kind, &s, "", u, &c).await });
+            let (server, task) = (me.clone(), id.clone());
+            let turn = tokio::spawn(async move {
+                if let Some((prompt, origin)) = first {
+                    let u: Arc<dyn Ui> = u.clone();
+                    rt.admit(&s, &prompt, &u, &c).await?;
+                    server.enter(&s.id, &task, &prompt, &origin, None)?;
+                }
+                rt.run_turn_for(kind, &s, "", u, &c).await
+            });
             let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!("the task crashed: {e}")));
             ui.flush();
             let reason = lock(&reason).clone();
@@ -517,8 +520,64 @@ impl Server {
                 let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
             }
             me.wake.notify_one();
+            me.entitle(&info.id).await;
         });
         Ok(())
+    }
+
+    /// Give the session a title that fits what it is about by now.
+    async fn entitle(&self, session: &str) {
+        let done = self
+            .rt
+            .db
+            .row("SELECT state FROM agent_tasks WHERE session_id=?1 AND state='completed' LIMIT 1", [session]);
+        if self.stop.is_cancelled() || !matches!(done, Ok(Some(_))) {
+            return;
+        }
+        let cancel = self.stop.child_token();
+        let work = healix_agent::title::refresh(&self.rt, session, &cancel);
+        match tokio::time::timeout(Duration::from_secs(60), work).await {
+            Ok(Ok(true)) => {
+                if let Err(e) = self.changed(session, "session.updated") {
+                    tracing::warn!("{e:#}");
+                }
+            }
+            Ok(Ok(false)) => {}
+            // The first prompt remains the title.
+            Ok(Err(e)) => tracing::info!("no title for {session}: {e:#}"),
+            Err(_) => tracing::info!("no title for {session}: it took too long"),
+        }
+    }
+
+    /// Put the prompt of a task into the conversation exactly once, even if the
+    /// process dies right here. With `joined`, the task ends with that, as
+    /// part of the one named. False if it is not waiting any more.
+    fn enter(&self, session: &str, id: &str, prompt: &str, origin: &str, joined: Option<&str>) -> Result<bool> {
+        let entered = self.rt.db.tx(|c| {
+            let n = match joined {
+                None => c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1 AND started=0", [id])?,
+                Some(to) => c.execute(
+                    "UPDATE agent_tasks SET started=1, state='completed', result=?2, started_at=?3, finished_at=?3, updated_at=?3
+                     WHERE id=?1 AND state='queued' AND started=0",
+                    params![id, format!("joined task {to}"), now()],
+                )?,
+            };
+            if n > 0 {
+                c.execute(
+                    "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
+                    params![session, serde_json::to_string(&Message::user(prompt))?, now()],
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if entered {
+            self.rt.sessions.set_objective(session, prompt)?;
+            self.hub.emit(session, Some(id), "message.user", json!({"text": prompt, "origin": origin}));
+            if joined.is_some() {
+                self.hub.emit(session, Some(id), "task.completed", self.task(id)?);
+            }
+        }
+        Ok(entered)
     }
 
     fn conclude(&self, session: &str, id: &str, r: Result<TurnOutcome>, stop: Option<Stop>) -> Result<()> {
@@ -735,6 +794,37 @@ impl HubUi {
 
 #[async_trait]
 impl Ui for HubUi {
+    fn additions(&self) -> Vec<(String, String)> {
+        let Some(s) = self.server.upgrade() else { return vec![] };
+        let rows = s.rt.db.rows(
+            "SELECT id, prompt FROM agent_tasks WHERE session_id=?1 AND state='queued' AND started=0
+             AND json_extract(overrides,'$.join')=1 ORDER BY created_at, id",
+            [&self.session],
+        );
+        let text = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+        match rows {
+            Ok(v) => v.iter().map(|r| (text(r, "id"), text(r, "prompt"))).collect(),
+            Err(e) => {
+                tracing::error!("reading additions: {e:#}");
+                vec![]
+            }
+        }
+    }
+    fn settle(&self, id: &str, refused: Option<&str>) -> bool {
+        let Some(s) = self.server.upgrade() else { return false };
+        let r = s.task_row(id).and_then(|t| match refused {
+            Some(why) if t["state"] == "queued" => s.mark(id, "failed", why).map(|()| true),
+            Some(_) => Ok(false),
+            None => {
+                let text = |k: &str| t[k].as_str().unwrap_or("");
+                s.enter(&self.session, id, text("prompt"), text("origin"), Some(&self.task))
+            }
+        });
+        r.unwrap_or_else(|e| {
+            tracing::error!("taking in an addition: {e:#}");
+            false
+        })
+    }
     fn event(&self, e: AgentEvent) {
         let Some(s) = self.server.upgrade() else { return };
         if let AgentEvent::Text { delta } = &e {

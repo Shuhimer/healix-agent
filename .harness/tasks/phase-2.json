@@ -70,5 +70,45 @@
     "evidence": [
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
+  },
+  {
+    "id": "S-03",
+    "title": "Text during work, earlier sessions, titles, summaries",
+    "description": "Join, queue, interrupt, copy or start anew while the agent works; list and tidy sessions; titles by the model; summaries with a focus that people can edit.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Text is used exactly once, whether it joins or runs on its own",
+      "A copy does not continue the original's work",
+      "A title that a person chose is never replaced",
+      "What a person saves is what the model remembers"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/tasks.rs::text_joins_the_running_task_or_becomes_one",
+      "crates/server/tests/tasks.rs::summaries_have_a_focus_and_can_be_corrected",
+      "crates/server/tests/tasks.rs::hooks_see_prompts_before_the_model_does",
+      "crates/server/tests/sessions.rs::titles_come_from_the_model_until_a_person_chooses_one",
+      "crates/app/tests/sessions.rs::text_during_work_goes_where_it_is_sent",
+      "crates/app/tests/sessions.rs::earlier_sessions_are_continued_and_tidied",
+      "crates/app/tests/sessions.rs::the_memory_is_edited_in_an_editor"
+    ],
+    "verify": [
+      "cargo xtask test-sessions"
+    ],
+    "files": [
+      "docs/adr/0036-text-during-work.md",
+      "crates/agent/src/title.rs",
+      "crates/app/src/chat/history.rs"
+    ],
+    "limitations": [
+      "Quality of titles and summaries was not judged with a real model"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+    ]
   }
 ]
