@@ -1,5 +1,5 @@
 //! Interactive client of one session.
-mod editor;
+
 mod screen;
 
 use crate::cli::{NewSession, Op, Slash};
@@ -10,11 +10,11 @@ use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
 use clap::Parser;
 use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use editor::{Action, Editor};
 use futures::StreamExt;
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::RemoteConfig;
 use healix_core::text;
+use healix_tui::editor::{Action, Editor};
 use screen::{Live, RawMode, Screen};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +30,8 @@ pub struct Entry {
     pub takeover: bool,
     pub tail: u64,
     pub since: Option<String>,
+    /// Opened from the dashboard, which then does the switching.
+    pub dashboard: bool,
 }
 
 /// Why the interface of a session ended.
@@ -45,6 +47,7 @@ pub enum Outcome {
     New(Option<String>),
     Connect(String),
     Dashboard,
+    Switcher,
     /// The session or the connection is gone.
     Ended(String),
 }
@@ -115,6 +118,7 @@ struct Chat<'a> {
     info: Value,
     mode: String,
     follow: bool,
+    from_dashboard: bool,
     /// The running task of this session.
     running: Option<(String, Instant)>,
     seen: Printer,
@@ -137,7 +141,7 @@ struct Chat<'a> {
 }
 
 /// Where a session is, for people: `local/backend`.
-fn place(kind: &Kind) -> String {
+pub fn place(kind: &Kind) -> String {
     match kind {
         Kind::Daemon => "local".into(),
         Kind::Standalone => "standalone".into(),
@@ -183,6 +187,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         info: snap["session"].clone(),
         mode: snap["mode"].as_str().unwrap_or("read_only").into(),
         follow: entry.follow,
+        from_dashboard: entry.dashboard,
         running: None,
         seen: Printer::default(),
         streamed: String::new(),
@@ -534,7 +539,6 @@ impl Chat<'_> {
                             self.print(l);
                         }
                         self.streamed.clear();
-                        self.approvals.clear();
                         self.unstash();
                     }
                     _ => {}
@@ -577,6 +581,7 @@ impl Chat<'_> {
                 KeyCode::Char('p') => self.leave(Outcome::Previous),
                 KeyCode::Char('c') => self.leave(Outcome::New(None)),
                 KeyCode::Char('o') => self.leave(Outcome::Dashboard),
+                KeyCode::Char('s') if self.from_dashboard => self.leave(Outcome::Switcher),
                 KeyCode::Char('s') => {
                     self.asking_switch = true;
                     self.stash();
@@ -1083,7 +1088,7 @@ pub async fn session_loop(
                 },
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             },
-            Outcome::Dashboard => {
+            Outcome::Dashboard | Outcome::Switcher => {
                 crate::dash::open(app, &Default::default()).await?;
             }
         }

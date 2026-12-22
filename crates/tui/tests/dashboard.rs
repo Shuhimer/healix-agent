@@ -1,0 +1,433 @@
+//! The dashboard without a terminal: state, dialogs and rendering.
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use healix_client::{Event, Hello, LinkState};
+use healix_core::Lang;
+use healix_tui::app::{Effect, Modal, Mode, Purpose, Scope, Ui};
+use healix_tui::keys::Keys;
+use healix_tui::model::{Fresh, Kind, Profile, Ref, Update};
+use healix_tui::prefs::{self, Store};
+use healix_tui::rows::View;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+fn ui(hosts: &[&str]) -> Ui {
+    let mut ui = Ui::new(Lang::En, Keys::new(&Default::default()).0, Store { prefs_file: None, cache_file: None });
+    ui.set_profiles(
+        hosts
+            .iter()
+            .map(|n| Profile {
+                name: n.to_string(),
+                local: *n == "local",
+                transport: "test".into(),
+                environment: if n.starts_with("prod") { "production".into() } else { String::new() },
+                groups: if n.starts_with("prod") { vec!["live".into()] } else { vec![] },
+                enabled: true,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    ui
+}
+fn hello(server: &str) -> Box<Hello> {
+    Box::new(Hello { server_id: server.into(), hostname: server.into(), version: "1".into(), ..Default::default() })
+}
+fn session(id: &str, name: &str, state: &str) -> Value {
+    json!({"id": id, "name": name, "state": state, "workspace": "C:\\작업\\repo", "model": "m", "profile": "coding", "updated_at": healix_core::now()})
+}
+fn live(ui: &mut Ui, host: &str, server: &str, v: Value) {
+    ui.update(host, Update::State(LinkState::Connected { latency_ms: 3 }));
+    ui.update(host, Update::Snapshot(hello(server), v));
+    ui.refresh(true);
+}
+fn event(seq: i64, kind: &str, session: &str, payload: Value) -> Update {
+    Update::Event(Event {
+        seq,
+        at: healix_core::now(),
+        kind: kind.into(),
+        session: session.into(),
+        payload,
+        task: None,
+        v: 1,
+    })
+}
+fn shot(ui: &mut Ui, w: u16, h: u16) -> String {
+    ui.refresh(true);
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| healix_tui::draw::draw(f, ui)).unwrap();
+    let b = t.backend().buffer();
+    let mut out = String::new();
+    for y in 0..h {
+        let mut skip = 0;
+        for x in 0..w {
+            let s = b[(x, y)].symbol();
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            skip = healix_core::text::width(s).saturating_sub(1);
+            out.push_str(s);
+        }
+        out.push('\n');
+    }
+    out
+}
+fn press(ui: &mut Ui, keys: &str) -> Vec<Effect> {
+    let mut out = vec![];
+    for k in keys.split(' ') {
+        let (m, k) = k.strip_prefix("ctrl+").map_or((KeyModifiers::NONE, k), |k| (KeyModifiers::CONTROL, k));
+        let code = match k {
+            "enter" => KeyCode::Enter,
+            "esc" => KeyCode::Esc,
+            "tab" => KeyCode::Tab,
+            "down" => KeyCode::Down,
+            "right" => KeyCode::Right,
+            "left" => KeyCode::Left,
+            k => KeyCode::Char(k.chars().next().unwrap()),
+        };
+        out.extend(ui.key(KeyEvent::new(code, m)));
+        ui.refresh(true);
+    }
+    out
+}
+fn attached(e: &[Effect]) -> Option<(&Ref, Mode)> {
+    e.iter().find_map(|e| if let Effect::Attach { target, mode } = e { Some((target, *mode)) } else { None })
+}
+
+#[test]
+fn same_names_on_several_hosts_stay_apart() {
+    let mut ui = ui(&["local", "prod-1", "prod-2"]);
+    live(&mut ui, "local", "srv_l", json!({"sessions": [session("ses_1", "backend", "idle")]}));
+    live(&mut ui, "prod-1", "srv_1", json!({"sessions": [session("ses_1", "backend", "running")]}));
+    press(&mut ui, "3");
+    // One host is missing: the others still work, and the gap is visible.
+    ui.update(
+        "prod-2",
+        Update::State(LinkState::Failed { kind: healix_client::ErrorKind::Unauthorized, reason: "key refused".into() }),
+    );
+    let s = shot(&mut ui, 140, 35);
+    assert!(s.contains("Hosts 2/3") && s.contains("Sessions (2)"), "{s}");
+    let e = press(&mut ui, "enter");
+    let a = attached(&e).unwrap().0.clone();
+    let other = if ui.index == 0 { "down enter" } else { "k enter" };
+    let e = press(&mut ui, other);
+    let b = attached(&e).unwrap().0.clone();
+    assert_eq!((a.id == b.id, a.host != b.host, a.server != b.server), (true, true, true));
+    ui.scope = Scope::Group("live".into());
+    ui.invalidate();
+    assert!(shot(&mut ui, 140, 35).contains("Sessions — #live (1)"));
+}
+
+#[test]
+fn two_ways_to_one_daemon_are_counted_once() {
+    let mut ui = ui(&["local", "loop"]);
+    for h in ["local", "loop"] {
+        live(&mut ui, h, "srv_same", json!({"sessions": [session("ses_1", "backend", "idle")]}));
+    }
+    assert_eq!((ui.totals().live, ui.totals().sessions), (2, 1));
+    press(&mut ui, "3");
+    assert_eq!(ui.lines.len(), 1);
+}
+
+#[test]
+fn selection_follows_the_session_not_the_row() {
+    let mut ui = ui(&["local"]);
+    let all: Vec<Value> = (0..50).map(|i| session(&format!("ses_{i:02}"), &format!("s{i:02}"), "idle")).collect();
+    live(&mut ui, "local", "srv", json!({"sessions": all}));
+    press(&mut ui, "3 down down down");
+    let r = ui.selection().unwrap();
+    ui.update("local", event(5, "session.created", "ses_new", session("ses_new", "aaa", "running")));
+    ui.update("local", event(6, "session.updated", &r.id.clone(), session(&r.id, "zzz", "running")));
+    ui.refresh(true);
+    assert_eq!(ui.selection().unwrap(), r);
+    assert_eq!(ui.lines.len(), 51);
+}
+
+#[test]
+fn another_daemon_under_the_same_name_gets_nothing() {
+    let mut ui = ui(&["prod-1"]);
+    live(&mut ui, "prod-1", "srv_old", json!({"sessions": [session("ses_1", "db", "running")]}));
+    press(&mut ui, "3 x");
+    assert!(matches!(ui.modal, Some(Modal::Confirm { word: Some(_), .. })), "production needs the name typed");
+    // A pod was replaced while the question was open.
+    live(&mut ui, "prod-1", "srv_new", json!({"sessions": [session("ses_1", "db", "running")]}));
+    assert!(ui.modal.is_none());
+    assert!(press(&mut ui, "enter").iter().all(|e| !matches!(e, Effect::Call(_))));
+}
+
+#[test]
+fn destructive_requests_need_a_deliberate_answer() {
+    let mut ui = ui(&["local"]);
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "db", "running")]}));
+    assert!(press(&mut ui, "3 x enter").is_empty(), "the first choice is to do nothing");
+    let e = press(&mut ui, "x right enter");
+    let Some(Effect::Call(c)) = e.first() else { panic!("{:?}", e.len()) };
+    assert_eq!(
+        (c.method, c.target.server.as_str(), c.params["session"].as_str()),
+        ("session.stop", "srv", Some("ses_1"))
+    );
+}
+
+#[test]
+fn an_approval_closed_elsewhere_cannot_be_answered() {
+    let mut ui = ui(&["local"]);
+    let a = json!({"id": "apr_1", "status": "pending", "risk": "R4", "tool": "shell", "session_id": "ses_1", "session_name": "db",
+        "args": {"command": "rm -rf \u{1b}[2J/data"}, "context": {"summary": "rm -rf /data", "workspace": "/data", "user": "root", "privileged": true},
+        "reason": "deletes files", "requested_at": healix_core::now(), "expires_at": healix_core::now()});
+    live(&mut ui, "local", "srv", json!({"approvals": [a.clone()]}));
+    let e = press(&mut ui, "7 enter");
+    let Some(Effect::Fetch { target, purpose, method, .. }) =
+        e.into_iter().find(|e| matches!(e, Effect::Fetch { purpose: Purpose::Approval, .. }))
+    else {
+        panic!()
+    };
+    assert_eq!(method, "approval.get");
+    ui.fetched(&target, purpose, Ok(a));
+    let s = shot(&mut ui, 120, 35);
+    assert!(
+        s.contains("rm -rf /data") && s.contains("full system access") && s.contains("srv") && s.contains("R4"),
+        "{s}"
+    );
+    assert!(!s.contains('\u{1b}'));
+    let mut closed =
+        event(9, "approval.resolved", "ses_1", json!({"id": "apr_1", "status": "denied", "decided_by": "other"}));
+    ui.update("local", std::mem::replace(&mut closed, Update::Notice(String::new())));
+    assert!(shot(&mut ui, 120, 35).contains("No longer open: denied (other)"));
+    assert!(press(&mut ui, "right enter").iter().all(|e| !matches!(e, Effect::Call(_))));
+}
+
+#[test]
+fn a_controlled_session_is_not_taken_silently() {
+    let mut ui = ui(&["local"]);
+    let mut s = session("ses_1", "db", "running");
+    s["controller"] = json!("mina@laptop");
+    live(&mut ui, "local", "srv", json!({"sessions": [s]}));
+    assert!(attached(&press(&mut ui, "3 enter")).is_none());
+    assert!(shot(&mut ui, 100, 30).contains("mina@laptop controls this session."));
+    assert_eq!(attached(&press(&mut ui, "enter")).unwrap().1, Mode::ReadOnly);
+}
+
+#[test]
+fn read_only_offers_no_changes() {
+    let mut ui = ui(&["local"]);
+    ui.readonly = true;
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "db", "running")]}));
+    for k in ["3 x right enter", "n", "b", "p"] {
+        assert!(press(&mut ui, k).iter().all(|e| !matches!(e, Effect::Call(_))), "{k}");
+        ui.modal = None;
+    }
+    assert_eq!(attached(&press(&mut ui, "enter")).unwrap().1, Mode::ReadOnly);
+}
+
+#[test]
+fn lost_connection_makes_states_old_and_monitors_unknown() {
+    let mut ui = ui(&["local"]);
+    live(
+        &mut ui,
+        "local",
+        "srv",
+        json!({
+        "sessions": [session("ses_1", "db", "running")],
+        "monitors": [{"id": "mon_1", "name": "api", "type": "http", "enabled": true, "health": "ok"}]}),
+    );
+    press(&mut ui, "5");
+    assert!(shot(&mut ui, 120, 30).contains(" ok "));
+    ui.update(
+        "local",
+        Update::State(LinkState::Reconnecting { attempt: 1, reason: "network down".into(), retry_ms: 500 }),
+    );
+    let s = shot(&mut ui, 120, 30);
+    assert!(s.contains("unknown") && !s.contains(" ok "), "{s}");
+    press(&mut ui, "3");
+    assert!(shot(&mut ui, 120, 30).contains("~running"));
+    assert!(attached(&press(&mut ui, "enter")).is_none());
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "db", "idle")]}));
+    assert!(!shot(&mut ui, 120, 30).contains("~running"));
+}
+
+#[test]
+fn the_cache_holds_no_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store { prefs_file: Some(dir.path().join("p.json")), cache_file: Some(dir.path().join("c.json")) };
+    let mut a = ui(&["prod-1"]);
+    let mut s = session("ses_1", "db", "running");
+    s["title"] = json!("password is hunter2");
+    live(
+        &mut a,
+        "prod-1",
+        "srv",
+        json!({"sessions": [s], "tasks": [{"id": "tsk_1", "prompt": "hunter2", "result": "hunter2", "state": "running"}]}),
+    );
+    a.update("prod-1", event(3, "message.assistant", "ses_1", json!({"text": "hunter2"})));
+    store.save_cache(&a.hosts);
+    let text = std::fs::read_to_string(dir.path().join("c.json")).unwrap();
+    assert!(!text.contains("hunter2"), "{text}");
+    let mut b = ui(&["prod-1"]);
+    b.offline = true;
+    prefs::restore(&mut b.hosts[0], &store.cache()["prod-1"]);
+    b.invalidate();
+    assert_eq!(b.hosts[0].fresh, Fresh::Cached);
+    press(&mut b, "3");
+    let s = shot(&mut b, 120, 30);
+    assert!(s.contains("OFFLINE") && s.contains("~running") && s.contains("not current"), "{s}");
+}
+
+#[test]
+fn search_filters_and_reports_mistakes() {
+    let mut ui = ui(&["local", "prod-1"]);
+    live(
+        &mut ui,
+        "local",
+        "srv_l",
+        json!({"sessions": [session("ses_1", "backend", "idle"), session("ses_2", "장애 분석", "running")]}),
+    );
+    live(&mut ui, "prod-1", "srv_1", json!({"sessions": [session("ses_3", "backend", "running")]}));
+    for (q, n) in [
+        ("bcknd", 2),
+        ("host:prod-1", 1),
+        ("status:running", 2),
+        ("status:running env:production", 1),
+        ("장애", 1),
+        ("nothing-like-this", 0),
+    ] {
+        press(&mut ui, "3 /");
+        ui.paste(q);
+        press(&mut ui, "enter");
+        assert_eq!(ui.lines.len(), n, "{q}");
+        press(&mut ui, "esc");
+    }
+    press(&mut ui, "8 /");
+    ui.paste("re:(");
+    press(&mut ui, "enter");
+    assert!(!ui.filter_error.is_empty());
+}
+
+#[test]
+fn remote_text_cannot_control_the_terminal() {
+    let mut ui = ui(&["local"]);
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "x\u{1b}]0;own\u{7}\u{1b}[2Jy\nz", "idle")]}));
+    ui.update(
+        "local",
+        event(2, "message.assistant", "ses_1", json!({"text": "\u{1b}[31mred\u{1b}[0m\r\nnext\u{9b}2J"})),
+    );
+    for v in ["3", "8"] {
+        press(&mut ui, v);
+        let s = shot(&mut ui, 120, 35);
+        assert!(s.chars().all(|c| c == '\n' || !c.is_control()), "{s:?}");
+    }
+}
+
+/// Every view and dialog at every size, down to unusable ones.
+#[test]
+fn every_size_renders() {
+    for lang in [Lang::En, Lang::Ko] {
+        let mut ui = ui(&["local", "prod-1"]);
+        ui.lang = lang;
+        let list: Vec<Value> = (0..30)
+            .map(|i| session(&format!("ses_{i}"), &format!("한글 이름이 아주 긴 세션 👩‍💻 {i}"), "running"))
+            .collect();
+        live(
+            &mut ui,
+            "local",
+            "srv",
+            json!({"sessions": list,
+            "tasks": [{"id": "tsk_1", "title": "긴 작업", "state": "running", "session_id": "ses_1", "created_at": healix_core::now(), "started_at": healix_core::now()}],
+            "agents": [{"id": "agt_1", "state": "running", "parent": "ses_1", "role": "r", "task": "t"}],
+            "incidents": [{"id": "inc_1", "title": "DB 장애", "severity": "P0", "status": "open", "opened_at": healix_core::now()}],
+            "monitors": [{"id": "mon_1", "name": "api", "type": "http", "enabled": true, "health": "firing"}],
+            "schedules": [{"id": "sch_1", "name": "daily", "enabled": true}],
+            "approvals": [{"id": "apr_1", "status": "pending", "risk": "R4", "tool": "shell", "context": {}}],
+            "resources": {"host": {"cpu_percent": 12.0, "memory_percent": 40.0}}}),
+        );
+        for v in View::ALL {
+            ui.go(v);
+            for (w, h) in
+                [(80, 24), (100, 30), (120, 35), (160, 45), (200, 60), (40, 10), (21, 5), (10, 3), (1, 1), (300, 6)]
+            {
+                let s = shot(&mut ui, w, h);
+                assert!(s.lines().all(|l| healix_core::text::width(l) <= usize::from(w)), "{v:?} {w}x{h}\n{s}");
+            }
+        }
+        for keys in ["?", "ctrl+p", "3 n", "3 b", "2 a", "3 x", "f"] {
+            press(&mut ui, keys);
+            for (w, h) in [(120, 35), (80, 24), (40, 10), (21, 5)] {
+                shot(&mut ui, w, h);
+            }
+            ui.modal = None;
+        }
+    }
+    let mut ui = ui(&["local"]);
+    ui.ascii = true;
+    ui.color = false;
+    live(&mut ui, "local", "srv", json!({"sessions": [session("s", "plain", "running")]}));
+    ui.hosts[0].hello.hostname = "vm".into();
+    press(&mut ui, "3");
+    let s = shot(&mut ui, 120, 35).replace("작업", "");
+    assert!(s.is_ascii(), "{s}");
+}
+
+/// Figures for docs/operations/performance.md; the limits only catch disasters.
+#[test]
+fn scale() {
+    for (hosts, sessions, tasks, monitors) in [(10, 10, 50, 100), (50, 10, 100, 200)] {
+        let names: Vec<String> = (0..hosts).map(|i| format!("host-{i:02}")).collect();
+        let mut ui = ui(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let t = Instant::now();
+        for (n, name) in names.iter().enumerate() {
+            let list = |k: &str, c: usize| -> Vec<Value> {
+                (0..c)
+                    .map(|i| {
+                        let mut v = session(
+                            &format!("{k}_{n}_{i}"),
+                            &format!("{k} {i}"),
+                            if i % 7 == 0 { "running" } else { "idle" },
+                        );
+                        v["session_id"] = json!(format!("ses_{n}_{}", i % sessions));
+                        v["health"] = json!(if i % 50 == 0 { "firing" } else { "ok" });
+                        v["enabled"] = json!(true);
+                        v["created_at"] = json!(healix_core::now());
+                        v
+                    })
+                    .collect()
+            };
+            ui.update(name, Update::State(LinkState::Connected { latency_ms: 1 }));
+            ui.update(name, Update::Snapshot(hello(&format!("srv_{n}")), json!({"sessions": list("ses", sessions), "tasks": list("tsk", tasks), "monitors": list("mon", monitors)})));
+        }
+        let load = t.elapsed();
+        let mut term = Terminal::new(TestBackend::new(160, 45)).unwrap();
+        let mut worst = vec![];
+        for v in View::ALL {
+            ui.go(v);
+            ui.invalidate();
+            let t = Instant::now();
+            ui.refresh(true);
+            let build = t.elapsed();
+            let t = Instant::now();
+            term.draw(|f| healix_tui::draw::draw(f, &mut ui)).unwrap();
+            worst.push((build + t.elapsed(), v, build));
+        }
+        worst.sort_by_key(|w| std::cmp::Reverse(w.0));
+        let t = Instant::now();
+        for i in 0..10_000i64 {
+            let n = i as usize % hosts;
+            let id = format!("tsk_{n}_{}", i as usize % tasks);
+            ui.update(
+                &names[n],
+                event(i + 1, "task.progress", "x", json!({"id": id, "state": "running", "activity": "shell"})),
+            );
+        }
+        let events = t.elapsed();
+        assert!(ui.hosts.iter().all(|h| h.count(Kind::Task, |_| true) == tasks && h.events.len() <= 2000));
+        println!(
+            "{hosts} hosts, {} sessions, {} tasks, {} monitors: load {load:?}, slowest picture {:?} ({:?}, of which rows {:?}), 10000 events {events:?}",
+            hosts * sessions,
+            hosts * tasks,
+            hosts * monitors,
+            worst[0].0,
+            worst[0].1,
+            worst[0].2
+        );
+        assert!(worst[0].0.as_millis() < 1500 && events.as_secs() < 10);
+    }
+}

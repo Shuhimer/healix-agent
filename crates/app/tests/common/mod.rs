@@ -184,6 +184,11 @@ impl Tui {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    #[cfg(unix)]
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.process_id().unwrap().to_string();
+        assert!(Command::new("kill").args(["-s", name, &pid]).status().unwrap().success());
+    }
     pub fn alternate(&self) -> bool {
         self.parser.lock().unwrap().screen().alternate_screen()
     }

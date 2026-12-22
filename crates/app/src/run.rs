@@ -75,8 +75,14 @@ pub async fn attach(app: &App, a: Attach) -> Result<i32> {
         _ => (conn, name),
     };
     let id = chat::pick(app, &conn, name).await?;
-    let entry =
-        Entry { readonly: a.readonly, follow: a.follow, takeover: a.takeover, tail: a.tail, since: a.since.clone() };
+    let entry = Entry {
+        readonly: a.readonly,
+        follow: a.follow,
+        takeover: a.takeover,
+        tail: a.tail,
+        since: a.since.clone(),
+        dashboard: false,
+    };
     if a.follow || !App::interactive() {
         let code = follow(app, &conn, &id, &a).await;
         conn.close().await;

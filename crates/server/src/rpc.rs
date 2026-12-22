@@ -902,7 +902,13 @@ impl Server {
                 }
             }
             "task.submit" => {
-                let mut t: Submit = serde_json::from_value(p.clone())?;
+                let mut p = p.clone();
+                // Session and first prompt in one request, so that a repeated
+                // request does not leave a second session behind.
+                if let Some(n) = p.as_object_mut().and_then(|o| o.remove("new_session")) {
+                    p["session"] = json!(self.create_session(serde_json::from_value(n)?)?.id);
+                }
+                let mut t: Submit = serde_json::from_value(p)?;
                 t.session = self.rt.sessions.get(&t.session)?.id;
                 // Queued work may come from anybody who operates the daemon;
                 // a conversation belongs to its controller.

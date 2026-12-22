@@ -52,6 +52,10 @@ pub struct Conn {
     server: Option<Arc<Server>>,
 }
 impl Conn {
+    /// A connection that belongs to somebody else.
+    pub fn borrowed(link: Arc<Link>, kind: Kind) -> Self {
+        Self { link, kind, server: None }
+    }
     pub async fn close(self) {
         self.link.close();
         if let Some(s) = self.server {

@@ -424,6 +424,32 @@ fn section<'a>(d: &'a mut DocumentMut, name: &str, create: bool) -> Result<&'a m
     all.entry(name).or_insert(Item::Table(Table::new())).as_table_mut().context("not a table")
 }
 
+pub fn add_remote(app: &App, name: &str, spec: &RemoteSpec) -> Result<()> {
+    if name.is_empty() || name == "local" || name.contains(['/', '@', ':']) || name.contains(char::is_whitespace) {
+        bail!("{name:?} cannot be used as the name of a remote");
+    }
+    app.edit_config(|d| write_remote(section(d, name, true)?, spec))
+}
+pub fn enable_remote(app: &App, name: &str, on: bool) -> Result<()> {
+    app.edit_config(|d| {
+        let s = section(d, name, false)?;
+        if on {
+            s.remove("disabled");
+        } else {
+            s["disabled"] = value(true);
+        }
+        Ok(())
+    })
+}
+pub fn remove_remote(app: &App, name: &str) -> Result<()> {
+    app.edit_config(|d| {
+        section(d, name, false)?;
+        d["remotes"].as_table_mut().context("remotes")?.remove(name);
+        Ok(())
+    })?;
+    app.remember(name, None)
+}
+
 pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
     match cmd {
         RemoteCmd::List => app.say(&remote_rows(app), &remotes(app)),
@@ -440,7 +466,7 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
             if spec.ssh.is_none() && spec.pod.is_none() && spec.selector.is_none() && spec.command.is_none() {
                 bail!(Exit(exit::USAGE, "say where it is: --ssh, --pod, --selector or --command".into()));
             }
-            app.edit_config(|d| write_remote(section(d, &name, true)?, &spec))?;
+            add_remote(app, &name, &spec)?;
             app.say(
                 &json!({"added": name}),
                 &format!("remote {name} added; check it with `{} remote test {name}`", brand::BIN_NAME),
@@ -451,29 +477,18 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
             app.say(&json!({"changed": name}), "changed");
         }
         RemoteCmd::Remove { name } => {
-            app.edit_config(|d| {
-                section(d, &name, false)?;
-                d["remotes"].as_table_mut().context("remotes")?.remove(&name);
-                Ok(())
-            })?;
-            app.remember(&name, None)?;
+            remove_remote(app, &name)?;
             app.say(&json!({"removed": name}), "removed; nothing on the remote host was changed");
         }
         RemoteCmd::Enable { name } | RemoteCmd::Disable { name } if !app.config.remotes.contains_key(&name) => {
             bail!("no remote {name:?}")
         }
         RemoteCmd::Enable { name } => {
-            app.edit_config(|d| {
-                section(d, &name, false)?.remove("disabled");
-                Ok(())
-            })?;
+            enable_remote(app, &name, true)?;
             app.say(&json!({"enabled": name}), "enabled");
         }
         RemoteCmd::Disable { name } => {
-            app.edit_config(|d| {
-                section(d, &name, false)?["disabled"] = value(true);
-                Ok(())
-            })?;
+            enable_remote(app, &name, false)?;
             app.say(&json!({"disabled": name}), "disabled");
         }
         RemoteCmd::Trust { name } => {
