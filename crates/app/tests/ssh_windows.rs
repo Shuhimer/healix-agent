@@ -72,7 +72,9 @@ fn remote_work_on_a_windows_host() {
         assert!(!o.status.success() && m.to_lowercase().contains(what), "{what}: {m}");
     };
     fails("host key");
-    std::fs::write(&s.known, ps("ssh-keyscan -t ed25519 127.0.0.1 2>$null")).unwrap();
+    let keys = Command::new("ssh-keyscan").args(["-t", "ed25519", "127.0.0.1"]).output().unwrap().stdout;
+    assert!(!keys.is_empty());
+    std::fs::write(&s.known, keys).unwrap();
     // The daemon there is not started by asking for it.
     fails("daemon");
     far.daemon();

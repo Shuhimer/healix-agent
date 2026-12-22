@@ -166,7 +166,17 @@ async fn crash(h: &Host, s: std::sync::Arc<healix_server::Server>) {
     drop(s);
     let db = h.paths().database();
     for ext in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+        // Windows refuses while the old server still has the file open, and a
+        // log left behind would tell the new one what happened after the crash.
+        let f = format!("{}{ext}", db.display());
+        for _ in 0..200 {
+            let _ = std::fs::remove_file(&f);
+            if !std::path::Path::new(&f).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!std::path::Path::new(&f).exists(), "{f} is still in use");
     }
     std::fs::copy(image, db).unwrap();
 }
