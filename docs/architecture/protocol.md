@@ -1,0 +1,75 @@
+# Session protocol
+
+Version 1. JSON-RPC 2.0, one message per line, UTF-8, at most 16 MiB per line,
+over any byte stream: a Unix socket, a named pipe, or the standard streams of
+`healix bridge --stdio` started by `ssh` or `kubectl exec`. Definitions:
+`crates/client/src/proto.rs`.
+
+## Connecting
+
+The first request must be `hello`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":1,"protocol_min":1,"role":"operator","name":"terminal"}}
+```
+
+The answer has the protocol both use, `server_id` (permanent identity of the
+data), `instance_id` (changes at each start), `version`, `role` (never more
+than the account may have), `capabilities`, host facts and `client_id`. A
+client that expects another `server_id` must stop there. Clients look at
+`capabilities`, not at `version`, before they use a newer feature.
+
+## Requests
+
+| Group | Methods |
+| --- | --- |
+| daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
+| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles` |
+| task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
+| event | `subscribe`, `unsubscribe`, `query` |
+| approval, question | `list`, `get`, `resolve`; `question.answer` |
+| agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
+| monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
+
+Requests that change something may carry `request_id`. The server stores its
+answer; the same id returns the same answer and does nothing again. After a
+lost connection a client repeats the request with the same id, so it need not
+guess whether it arrived.
+
+Observers may only read. This is decided in one place for all methods
+(`crates/server/src/rpc.rs`).
+
+| Code | Meaning |
+| --- | --- |
+| -32700, -32600, -32601 | not JSON, not a request, unknown method |
+| -32000 | failed; the message says why |
+| -32001 | not permitted by role or policy |
+| -32002 | another client controls the session |
+| -32003 | incompatible protocol |
+| -32004 | a limit is reached; try later |
+
+## Events
+
+`event.subscribe` takes a filter (`session`, `task`, `kinds`, `exclude`) and
+`after`, the last number seen. Stored events follow first, then new ones,
+without a gap and without repetition:
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"sub":"s1","event":{"seq":418,"at":"2026-01-01T00:00:00Z","kind":"message.assistant","session":"2da2bdb2","payload":{},"v":1}}}
+```
+
+`seq` grows over all sessions of a daemon. Kinds have a prefix (`session.`,
+`task.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `input.`,
+`monitor.`, `schedule.`, `incident.`, `remediation.`, `report.`, `policy.`,
+`client.`, `daemon.`, `workspace.`). Unknown kinds must be ignored. Text pieces
+(`message.delta`) are kept only until the message is complete.
+
+`session.attach` returns a snapshot and the number it corresponds to, so
+subscribing from there shows everything that came later. One client controls a
+session; others watch, and may take control only by asking for it explicitly.
+
+## Compatibility
+
+New fields, methods, kinds and capabilities may appear within a version.
+Anything that changes a meaning raises the version; a server supports the
+previous one for at least one minor release.

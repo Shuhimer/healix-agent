@@ -1,0 +1,21 @@
+<!-- Machine-wide installation. The service is registered separately with
+     `healix service install`, because its account is the operator's choice. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="HEALIX" Manufacturer="HEALIX contributors" Version="$(var.Version)"
+           UpgradeCode="6f1f3c0e-8f0b-4f0e-9a53-52c0a5d6f7b1" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed. Remove it first to go back." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="healix" />
+    </StandardDirectory>
+    <Feature Id="Main">
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(var.Exe)" Name="healix.exe" KeyPath="yes" />
+        <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="yes" />
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="LICENSE" Name="LICENSE.txt" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

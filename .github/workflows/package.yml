@@ -1,0 +1,64 @@
+# Builds the release files on the platforms they are for and installs them
+# there. Used by CI and by the release workflow.
+name: Package
+on:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ matrix.target }}" }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools rpm
+      # Version 5 is the last one under a plain open source license.
+      - if: runner.os == 'Windows'
+        run: dotnet tool install --global wix --version 5.0.2
+      - run: cargo xtask package --target ${{ matrix.target }}
+      - name: Install, upgrade, roll back, remove
+        run: cargo xtask test-install
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          sudo dpkg -i dist/*.deb
+          /usr/bin/healix version && test -f /usr/share/bash-completion/completions/healix
+          sudo dpkg -r healix && test ! -e /usr/bin/healix
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:42 sh -euxc 'rpm -i /dist/*.rpm && healix version && rpm -e healix && test ! -e /usr/bin/healix'
+      - name: MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = (Get-Item dist/*.msi).FullName
+          $exe = "$env:ProgramFiles\healix\healix.exe"
+          foreach ($step in '/i', '/x') {
+            $p = Start-Process msiexec -ArgumentList $step, "`"$msi`"", '/qn', '/l*v', "$env:RUNNER_TEMP\msi.log" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 40; throw "msiexec $step returned $($p.ExitCode)" }
+            if ($step -eq '/i') {
+              & $exe version
+              if ($LASTEXITCODE -ne 0) { throw 'the installed program does not run' }
+              if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -notlike '*\healix*') { throw 'not on PATH' }
+            }
+          }
+          if (Test-Path $exe) { throw 'the program is still there' }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: healix-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error

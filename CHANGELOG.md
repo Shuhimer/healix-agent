@@ -1,0 +1,24 @@
+# Changelog
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - unreleased
+
+### Added
+
+- Coding agent with file, search, shell, process, terminal and web tools,
+  subagents, skills, MCP servers and memory.
+- Providers: OpenAI-compatible (OpenAI, DeepSeek, vLLM) and Anthropic, with
+  retries, fallback and per-task models.
+- Risk classes, permission profiles, approvals bound to the reviewed
+  operation, audit log and emergency pause.
+- Daemon with isolated sessions, durable background tasks, attach and detach,
+  crash recovery and safe mode.
+- Remote daemons over SSH and `kubectl exec`.
+- Dashboard over all hosts.
+- Monitors, schedules, incidents, pre-approved remediation, notifications,
+  reports and learning from incidents.
+- English and Korean interface.
+- Archives for Linux (x86_64, aarch64) and Windows (x86_64), deb, rpm, MSI,
+  container and Kubernetes examples.

@@ -580,7 +580,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         },
         Op::Tools => get!("tool.list", json!({}), |v| view::list(
             v,
-            &[("name", "NAME"), ("category", "CATEGORY"), ("risk", "RISK"), ("description", "DESCRIPTION")]
+            &[("name", "NAME"), ("category", "CATEGORY"), ("risk", "MIN RISK"), ("description", "DESCRIPTION")]
         )),
         Op::Usage => {
             let v = link.get("daemon.snapshot", json!({"tasks": 0})).await?;

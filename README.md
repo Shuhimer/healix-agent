@@ -1,0 +1,97 @@
+# HEALIX
+
+HEALIX is a coding agent for the terminal that can keep working when you leave.
+It is one executable for Linux and Windows. It reads and changes code, runs
+programs, and, if you want, watches your systems: monitors, schedules,
+incidents, pre-approved repairs and reports.
+
+- **Alone or with a daemon.** `healix` works by itself. With `healix daemon
+  start`, sessions and tasks go on after the terminal closes, and several
+  people or terminals can look at the same session.
+- **Many hosts.** Attach to daemons on other machines over SSH or in
+  Kubernetes, and see all of them in one dashboard.
+- **Your rules.** Every action has a risk class that the program determines,
+  not the model. Risky ones wait for a person. Everything is in the audit log.
+- **Local.** Data stays in one SQLite file. Nothing listens on the network.
+  Monitoring and reports work without a language model.
+- **Models.** OpenAI-compatible services (OpenAI, DeepSeek, vLLM, others) and
+  Anthropic.
+- **English and Korean**, including Korean paths and legacy encodings.
+
+What has been tested, and what has not, is in [PROGRESS.md](PROGRESS.md).
+
+## Install
+
+Release archives contain an installer that works offline:
+
+```sh
+tar -xzf healix-v0.1.0-linux-x86_64.tar.gz
+sh healix-v0.1.0-linux-x86_64/install.sh
+```
+
+```powershell
+Expand-Archive healix-v0.1.0-windows-x86_64.zip healix
+powershell -ExecutionPolicy Bypass -File healix\install.ps1
+```
+
+From source, with Rust and a C compiler:
+
+```sh
+cargo install --path crates/app
+```
+
+Upgrades, rollback, services, containers: [installation guide](docs/installation/README.md).
+
+## Start
+
+```sh
+healix init                      # asks for provider, model and key reference
+healix doctor --online           # checks everything, including the model
+healix                           # a session in the current directory
+healix run "why does the build fail?"
+```
+
+Without questions, for DeepSeek and for a local vLLM server:
+
+```sh
+export DEEPSEEK_API_KEY=...
+healix init --yes --provider deepseek
+healix init --yes --provider vllm --model qwen --base-url http://localhost:8000/v1
+```
+
+Work that continues in the background:
+
+```sh
+healix daemon start
+healix session create api --cwd ~/src/api
+healix run --session api --background "add tests for the parser"
+healix attach api                # Ctrl+B d leaves it running
+healix dashboard                 # everything on all hosts
+```
+
+Another machine, where `healix` is installed:
+
+```sh
+healix remote add build --ssh dev@build.example.com
+healix attach -r build api
+```
+
+Operations:
+
+```sh
+healix monitor add site --http https://example.com/health --interval 30s
+healix schedule add morning --cron "0 9 * * 1-5" --prompt "Summarize yesterday's incidents"
+healix incident list
+healix report daily
+```
+
+## Documents
+
+| For | Read |
+| --- | --- |
+| Using it | [User guide](docs/user-guide/README.md), [configuration](docs/user-guide/configuration.md), [dashboard](docs/user-guide/dashboard.md), [한국어 안내](docs/user-guide/ko.md) |
+| Running it | [Operations](docs/operations/README.md), [remote hosts](docs/operations/remote.md), [performance](docs/operations/performance.md), [troubleshooting](docs/troubleshooting/README.md) |
+| Trusting it | [Security](SECURITY.md) |
+| Changing it | [Contributing](CONTRIBUTING.md), [architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [tests](TESTING.md) |
+
+Apache-2.0

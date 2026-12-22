@@ -1,0 +1,78 @@
+# Every section is optional. `healix config show` prints the effective values,
+# `healix config validate` checks a file. Reference: docs/user-guide/configuration.md
+version = 2
+
+[language]
+interface = "en"        # or "ko"
+conversation = "auto"   # answers in the language you write in
+notification = "auto"
+report = "auto"
+
+[model]
+provider = "deepseek"
+name = "deepseek-chat"
+# Tried in order when the first is unavailable.
+fallback = ["local/qwen"]
+
+[model.tasks]
+summarize = "local/qwen"
+
+# Keys are references, never values: env:NAME, file:/path or command:prog args.
+[providers.deepseek]
+kind = "openai"
+base_url = "https://api.deepseek.com/v1"
+api_key = "env:DEEPSEEK_API_KEY"
+models = ["deepseek-chat", "deepseek-reasoner"]
+
+# vLLM or any other server with the Chat Completions API. Start vLLM with
+# --enable-auto-tool-choice and the --tool-call-parser of your model.
+[providers.local]
+kind = "openai"
+base_url = "http://localhost:8000/v1"
+models = ["qwen"]
+context_window = 32768
+max_output_tokens = 4096
+max_concurrency = 2
+
+[policy]
+profile = "interactive"        # read_only, interactive, supervised, autonomous
+daemon_profile = "supervised"  # for work the daemon starts by itself
+
+# Commands you classify yourself; the first match wins.
+[[policy.commands]]
+program = "cargo"
+args = ["test"]
+risk = "R1"
+
+[notifications.channels.ops]
+type = "slack"
+url = "env:SLACK_WEBHOOK_URL"
+min_severity = "P2"
+language = "ko"
+
+# What the daemon may do by itself, and how it knows that it worked.
+[[remediation.actions]]
+name = "restart-web"
+description = "Restart the web service"
+command = ["systemctl", "restart", "web"]
+resource = "web"
+verify = ["curl", "-fsS", "http://127.0.0.1:8080/health"]
+max_per_hour = 3
+cooldown_secs = 120
+
+[remotes.build]
+transport = "ssh"
+host = "build.example.com"
+user = "dev"
+environment = "development"
+
+[remotes.cluster]
+transport = "kubernetes"
+context = "staging"
+namespace = "tools"
+selector = "app=healix"
+environment = "staging"
+
+[dashboard]
+startup_dashboard = false
+groups = [{ name = "work", hosts = ["local", "build"] }]

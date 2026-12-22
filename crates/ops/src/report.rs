@@ -193,7 +193,7 @@ impl Ops {
             };
         }
         let id = new_id("rep");
-        let dir = self.rt.paths.artifacts().join("reports");
+        let dir = self.rt.paths.reports();
         std::fs::create_dir_all(&dir)?;
         let ext = if format == "json" { "md" } else { format };
         let path = dir.join(format!("{id}.{ext}"));

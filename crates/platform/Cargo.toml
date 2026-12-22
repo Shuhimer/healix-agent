@@ -14,11 +14,8 @@ workspace = true
 [dependencies]
 healix-core.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
-async-trait.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

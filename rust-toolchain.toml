@@ -1,0 +1,6 @@
+# One compiler for everybody, so that lints and formatting do not depend on
+# the day. Raise it deliberately.
+[toolchain]
+channel = "1.97.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/shuhimer/healix-agent"
 publish = false
@@ -24,7 +24,6 @@ healix-tui = { path = "crates/tui" }
 anyhow = "1"
 thiserror = "2"
 async-trait = "0.1"
-base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -37,7 +36,6 @@ globset = "0.4"
 ignore = "0.4"
 jsonschema = { version = "0.67", default-features = false }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
-notify = "9"
 portable-pty = "0.9"
 ratatui = "0.30"
 rand = "0.9"

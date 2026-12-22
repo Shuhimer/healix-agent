@@ -112,3 +112,29 @@ fn definitions_from_files_and_wrong_use() {
         assert!(!o.status.success() && !o.stderr.is_empty(), "{bad:?}");
     }
 }
+
+#[test]
+fn repeated_crashes_lead_to_safe_mode() {
+    let e = Env::with("[daemon]\nsafe_mode_after = 2\n");
+    for _ in 0..2 {
+        e.daemon();
+        let pid = e.json(&["daemon", "status"])["pid"].to_string();
+        let k = if cfg!(windows) { vec!["taskkill", "/F", "/PID", &pid] } else { vec!["kill", "-9", &pid] };
+        assert!(std::process::Command::new(k[0]).args(&k[1..]).output().unwrap().status.success());
+        wait("gone", || (e.run(&["daemon", "status"]).status.code() == Some(4)).then_some(()));
+    }
+    e.daemon();
+    // It answers, says what is wrong and starts nothing.
+    let o = e.run(&["--json", "daemon", "status"]);
+    assert_eq!(o.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((&v["safe_mode"], &v["healthy"]), (&true.into(), &false.into()), "{v}");
+    e.ok(&["daemon", "status", "--alive"]);
+    e.ok(&["session", "create", "s"]);
+    let o = e.run(&["run", "--session", "s", "--background", "hello"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("safe mode"));
+    // An orderly restart is the way out.
+    e.ok(&["daemon", "restart"]);
+    let t = e.json(&["run", "--session", "s", "--background", "hello"]);
+    e.wait_task(t["id"].as_str().unwrap(), "completed");
+}

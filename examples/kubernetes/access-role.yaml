@@ -1,0 +1,14 @@
+# Everything a person needs to attach to the daemon in one namespace: find the
+# pod and run the bridge in it. `pods/exec` gives a shell in these pods, so
+# grant it only to people who may act as the daemon.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: healix-attach
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]

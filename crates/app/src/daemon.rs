@@ -35,7 +35,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             let pid = start(app, Duration::from_secs(20)).await?;
             app.say(&json!({"started": true, "pid": pid}), &format!("daemon restarted (process {pid})"));
         }
-        DaemonCmd::Status => {
+        DaemonCmd::Status { alive } => {
             if !app.daemon_running().await {
                 app.say(&json!({"running": false}), "the daemon is not running");
                 return Ok(exit::UNREACHABLE);
@@ -47,7 +47,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
             app.say(&v, &crate::view::daemon(&v));
-            return Ok(if h["ok"] == true { 0 } else { exit::FAILED });
+            return Ok(if alive || h["ok"] == true { 0 } else { exit::FAILED });
         }
         DaemonCmd::Run { foreground, safe_mode } => {
             crate::logging(app, foreground || app.global.verbose > 0, true)?;

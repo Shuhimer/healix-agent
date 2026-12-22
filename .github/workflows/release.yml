@@ -1,0 +1,44 @@
+# A tag vX.Y.Z builds, tests and collects the files in a draft release. A
+# person looks at the draft and publishes it.
+name: Release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tag and version agree
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$v" = "$GITHUB_REF_NAME"
+          grep -q "^## \[$v\]" CHANGELOG.md
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo xtask verify
+  package:
+    needs: check
+    uses: ./.github/workflows/package.yml
+  draft:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with: { path: in }
+      - name: One checksum file
+        run: |
+          mkdir dist && find in -type f ! -name SHA256SUMS -exec mv {} dist/ \;
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # Signed provenance from the workflow's own identity; no key to keep.
+      - uses: actions/attest-build-provenance@v3
+        with: { subject-path: "dist/*" }
+      - run: gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md" dist/*
+        env: { GH_TOKEN: "${{ github.token }}" }

@@ -1,0 +1,49 @@
+# A short-lived development daemon. Everything in it is lost with the pod; use
+# the StatefulSet to keep sessions. Reuses the ConfigMap of statefulset.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: healix-dev
+  labels: { app: healix-dev }
+spec:
+  replicas: 1
+  # Never two daemons at once.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: healix-dev }
+  template:
+    metadata:
+      labels: { app: healix-dev }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: healix
+          image: healix:latest
+          imagePullPolicy: IfNotPresent
+          args: ["daemon", "run", "--foreground"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          readinessProbe:
+            exec: { command: ["healix", "daemon", "status"] }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /data/config, readOnly: true }
+            - { name: workspace, mountPath: /workspace }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - { name: workspace, emptyDir: {} }
+        - name: config
+          configMap: { name: healix-config }

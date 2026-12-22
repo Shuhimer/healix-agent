@@ -16,7 +16,6 @@ healix-core.workspace = true
 healix-platform.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-futures.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

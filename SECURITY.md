@@ -1,0 +1,105 @@
+# Security
+
+## What protects you, in order
+
+1. **The operating system.** The agent can do what its account can do. Give a
+   daemon an account with few rights. Everything below reduces mistakes and
+   abuse; it is not a sandbox.
+2. **The policy engine** (`crates/agent/src/policy.rs`). It judges every tool
+   call before it runs, from what the call would do. The model cannot
+   influence the result, and text it reads is never an authorization.
+3. **Approvals** by a person, bound to the exact operation that was shown. If
+   the operation differs in any way, the approval does not apply. Nobody
+   answering means no.
+
+## Risk classes
+
+| Class | Examples | read_only | interactive | supervised | autonomous |
+| --- | --- | --- | --- | --- | --- |
+| R0 observe | read files, status | runs | runs | runs | runs |
+| R1 harmless | `git log`, a GET request, incident notes | runs | runs | runs | runs |
+| R2 bounded | edit in the workspace, configured remediation | refused | asks | asks | runs |
+| R3 significant | unknown commands, writes elsewhere | refused | asks | asks | asks |
+| R4 dangerous | recursive deletion, service changes | refused | asks | asks | asks |
+| R5 forbidden | bypassing the agent's own controls | refused | refused | refused | refused |
+
+Commands are classified by an allowlist: what is not known to be harmless is
+R3 or higher. `interactive` may accept edits inside the workspace with
+`policy.auto_accept_edits`. `supervised` is meant for the daemon, where the
+question waits for somebody to connect. Remediation actions that an operator
+wrote into the configuration run by themselves within their limits.
+
+A session may ask for less than the policy grants, never for more. Subagents
+and sessions started by sessions have at most the rights of the one that
+started them.
+
+## The agent and its own controls
+
+File tools refuse the configuration, the data and log directories, the program
+itself and its service definition; commands that name them, or that would
+approve requests, resume a pause or stop the daemon, are R5. This check of
+command text can be evaded by a determined program that has already been
+approved, which is why the first line of defence is the account.
+
+`healix policy pause` stops every action of every agent at once.
+`healix policy remediation off` stops only automatic repairs. If the switch
+cannot be read, it counts as pulled.
+
+## Text from outside
+
+Output of commands, logs, web pages, MCP servers and incidents is marked as
+data before a model sees it, and the marker cannot be closed from inside.
+Control sequences are removed before anything is shown in a terminal. This
+makes prompt injection harder, not impossible; the policy does not depend on it.
+
+## Secrets
+
+Keys are references (`env:`, `file:`, `command:`) and are resolved when used.
+Known secret values and common key formats are replaced before anything is
+stored, logged, listed, exported or sent. Variables named by references and by
+`execution.scrub_env` are removed from child processes. The database itself is
+not encrypted: conversations are stored as they were, after redaction, readable
+only by the owner of the files. Use disk encryption if you need it.
+
+## Who can connect
+
+- **Local:** a Unix socket or a named pipe that only the daemon's account can
+  open. `daemon.operators` and `daemon.observers` add accounts on Linux; the
+  kernel says who is connecting. There is no TCP port.
+- **SSH:** the system's `ssh` with its configuration and host key check. HEALIX
+  never turns that check off and forwards the agent only if you ask for it.
+- **Kubernetes:** `kubectl exec` with your own rights. See
+  [access-role.yaml](examples/kubernetes/access-role.yaml).
+
+Restrictions are enforced by the daemon that owns the session. A dashboard
+that hides a button is a convenience. Each daemon has a permanent identity;
+if another one answers under a known name, the connection is refused until
+`healix remote trust`. If a pod is replaced, you are told.
+
+## Audit
+
+Decisions, approvals and changes are in an append-only log in which each entry
+contains the hash of the one before it. `healix data check` verifies it. A
+person with write access to the file could rebuild the whole chain, so export
+it (`healix --json audit`) if you must prove something to others.
+
+## Learning
+
+HEALIX may propose runbooks from incidents. A proposal does nothing until an
+operator has approved and activated it. It cannot change policy, configuration
+or the program.
+
+## Known limits
+
+- No sandbox: an approved command runs with all rights of the account.
+- On Windows, only the daemon's own account, SYSTEM and administrators can be
+  let in; there is no list of operators.
+- Release files have checksums and build provenance, but no Authenticode
+  signature.
+- `policy.allow_private_hosts` is on, because monitoring needs it. Turn it off
+  where the agent must not reach internal services.
+
+## Reporting
+
+Please use GitHub's private vulnerability reporting for this repository and
+not a public issue.

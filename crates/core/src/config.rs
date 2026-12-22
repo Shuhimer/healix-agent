@@ -513,7 +513,6 @@ pub struct DaemonConfig {
     pub operators: Vec<String>,
     /// Local accounts that may only watch (Unix).
     pub observers: Vec<String>,
-    pub event_queue: usize,
     pub max_investigations: usize,
     pub investigation_cooldown_secs: u64,
     /// Resident memory above which new investigations are refused.
@@ -528,7 +527,6 @@ pub struct DaemonConfig {
 defaults!(DaemonConfig {
     operators: vec![],
     observers: vec![],
-    event_queue: 1024,
     max_investigations: 2,
     investigation_cooldown_secs: 300,
     memory_soft_mb: 1024,

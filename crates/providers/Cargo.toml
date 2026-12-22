@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 healix-core.workspace = true
-anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 futures.workspace = true

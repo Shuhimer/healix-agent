@@ -21,6 +21,9 @@ pub const SCRIPT: &str = r###"[
  {"when":"","text":"Hello! I heard you."}
 ]"###;
 
+/// Replaces `PATH` for every program started by the tests of this file.
+pub static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// An installation of its own, removed at the end together with its daemon.
 pub struct Env {
     pub dir: tempfile::TempDir,
@@ -58,6 +61,9 @@ impl Env {
             .env("LANG", "C.UTF-8")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null());
+        if let Some(p) = PATH.get() {
+            c.env("PATH", p);
+        }
         c
     }
     pub fn run(&self, args: &[&str]) -> Output {
@@ -121,6 +127,9 @@ impl Tui {
         c.env("HEALIX_HOME", home);
         c.env("LANG", "C.UTF-8");
         c.env("TERM", "xterm-256color");
+        if let Some(p) = PATH.get() {
+            c.env("PATH", p);
+        }
         let child = pair.slave.spawn_command(c).unwrap();
         drop(pair.slave);
         let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));

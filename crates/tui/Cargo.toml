@@ -26,10 +26,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-toml.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
-unicode-width.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

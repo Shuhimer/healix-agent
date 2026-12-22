@@ -1,0 +1,85 @@
+# One daemon with its own volumes. This is the recommended form: the pod keeps
+# its name, and sessions, tasks and incidents survive its replacement.
+#
+# Never raise `replicas` to share one volume: a database has exactly one daemon.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: healix-config
+data:
+  config.toml: |
+    version = 1
+    [model]
+    provider = "deepseek"
+    name = "deepseek-chat"
+    [providers.deepseek]
+    kind = "deepseek"
+    api_key = "env:DEEPSEEK_API_KEY"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: healix
+  labels: { app: healix }
+spec:
+  serviceName: healix
+  replicas: 1
+  selector:
+    matchLabels: { app: healix }
+  template:
+    metadata:
+      labels: { app: healix }
+    spec:
+      # Clients come in through `kubectl exec`. The daemon itself needs no
+      # access to the cluster and opens no port.
+      automountServiceAccountToken: false
+      # Longer than daemon.shutdown_grace_secs, so that work ends resumably.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: healix
+          image: healix:latest
+          imagePullPolicy: IfNotPresent
+          args: ["daemon", "run", "--foreground"]
+          env:
+            - name: DEEPSEEK_API_KEY
+              valueFrom:
+                secretKeyRef: { name: healix-secrets, key: deepseek-api-key, optional: true }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          readinessProbe:
+            exec: { command: ["healix", "daemon", "status"] }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # Safe mode is a state to be looked at, not a reason to restart.
+          livenessProbe:
+            exec: { command: ["healix", "daemon", "status", "--alive"] }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /data/config, readOnly: true }
+            - { name: workspace, mountPath: /workspace }
+      volumes:
+        - name: config
+          configMap: { name: healix-config }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 2Gi } }
+    - metadata: { name: workspace }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 10Gi } }
