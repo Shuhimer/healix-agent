@@ -310,7 +310,8 @@ fn a_new_version_is_installed_after_the_work() {
 fn text_during_work_goes_where_it_is_sent() {
     let e = Env::new();
     e.daemon();
-    let mut c = e.tui(&[]);
+    // Tall enough that nothing which is counted scrolls away.
+    let mut c = Tui::spawn(&e.home(), &e.work(), &[], 100, 60);
     c.wait("›");
     c.line("slow work");
     c.wait("Working on it.");
@@ -356,7 +357,7 @@ fn earlier_sessions_are_continued_and_tidied() {
         let v = e.json(if all { &["session", "list", "--all"] } else { &["session", "list"] });
         v.as_array().unwrap().iter().map(|s| s["title"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
-    let c = e.tui(&["resume"]);
+    let c = Tui::spawn(&e.home(), &e.work(), &["resume"], 100, 60);
     c.wait("Enter opens");
     c.send("first");
     c.wait_until("only one", |s| s.contains("first — ") && !s.contains("second — "));
@@ -416,7 +417,7 @@ fn the_memory_is_edited_in_an_editor() {
     )
     .unwrap();
     std::process::Command::new("chmod").arg("755").arg(&editor).status().unwrap();
-    let c = Tui::spawn_with(&e.home(), &e.work(), &["attach", "s"], 100, 30, |c| c.env("EDITOR", &editor));
+    let c = Tui::spawn_with(&e.home(), &e.work(), &["attach", "s"], 100, 60, |c| c.env("EDITOR", &editor));
     c.wait("›");
     c.line("/compact edit");
     c.wait("Saved.");
