@@ -1,0 +1,242 @@
+//! Responses API adapter for OpenAI. Its current models call tools only here,
+//! not through Chat Completions.
+use crate::replay::{self, Part};
+use crate::{openai::OpenAi, sse, types::*};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const FORMAT: &str = "openai";
+
+pub struct Responses(pub(crate) OpenAi);
+
+impl Responses {
+    fn body(&self, req: &ChatRequest) -> Value {
+        let cfg = &self.0.cfg;
+        let mut input = vec![];
+        for m in &req.messages {
+            match m {
+                Message::User { text } => input.push(json!({"role": "user", "content": text})),
+                Message::Tool { call_id, content, .. } => {
+                    input.push(json!({"type": "function_call_output", "call_id": call_id, "output": content}));
+                }
+                Message::Assistant { text, tool_calls, meta } => {
+                    // Reasoning is encrypted for the model that wrote it.
+                    let keep = replay::same(meta, FORMAT, &req.model);
+                    for p in replay::parts(text, tool_calls, meta, keep) {
+                        input.push(match p {
+                            Part::Keep(item) => item.clone(),
+                            Part::Text(t, phase) => {
+                                let mut o = json!({"role": "assistant", "content": t});
+                                if keep && !phase.is_null() {
+                                    o["phase"] = phase.clone();
+                                }
+                                o
+                            }
+                            Part::Call(c) => json!({"type": "function_call", "call_id": c.id, "name": c.name,
+                                "arguments": c.arguments_json()}),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(schema) = &req.json_schema {
+            input.push(json!({"role": "user", "content":
+                format!("Answer with one JSON object matching this JSON Schema and nothing else:\n{schema}")}));
+        }
+        let mut b = json!({
+            "model": req.model,
+            "input": input,
+            "max_output_tokens": req.max_output_tokens.unwrap_or(cfg.max_output_tokens),
+            // The conversation is kept here, not by the service.
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+        });
+        if !req.system.is_empty() {
+            b["instructions"] = json!(req.system);
+        }
+        if let Some(t) = req.temperature.or(cfg.temperature) {
+            b["temperature"] = json!(t);
+        }
+        if cfg.supports_tools && !req.tools.is_empty() {
+            b["tools"] = req
+                .tools
+                .iter()
+                .map(|t| {
+                    json!({"type": "function", "name": t.name, "description": t.description,
+                        "parameters": t.schema, "strict": false})
+                })
+                .collect();
+        }
+        if cfg.supports_streaming {
+            b["stream"] = json!(true);
+        }
+        for (k, v) in &cfg.extra_body {
+            b[k] = v.clone();
+        }
+        b
+    }
+}
+
+#[derive(Default)]
+struct Acc {
+    /// Finished output items by their place.
+    items: Vec<(u64, Value)>,
+    /// The closing response object.
+    end: Option<Value>,
+}
+
+fn failure(e: &Value) -> ProviderError {
+    let m = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
+    let m = healix_core::redact::redact(&m);
+    match e["code"].as_str().unwrap_or("") {
+        "context_length_exceeded" => ProviderError::ContextTooLong(m),
+        "rate_limit_exceeded" => ProviderError::RateLimited { message: m, retry_after: None },
+        "invalid_prompt" | "invalid_request_error" => ProviderError::Invalid(m),
+        _ => ProviderError::Unavailable(m),
+    }
+}
+
+impl Acc {
+    fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                sink(StreamEvent::Text(v["delta"].as_str().unwrap_or("").into()));
+            }
+            "response.output_item.added" if v["item"]["type"] == "function_call" => {
+                sink(StreamEvent::ToolCall(v["item"]["name"].as_str().unwrap_or("").into()));
+            }
+            "response.output_item.done" => {
+                self.items.push((v["output_index"].as_u64().unwrap_or(self.items.len() as u64), v["item"].clone()));
+            }
+            "response.completed" | "response.incomplete" => self.end = Some(v["response"].clone()),
+            "response.failed" => return Err(failure(&v["response"]["error"])),
+            "error" => return Err(failure(v.get("error").filter(|e| e.is_object()).unwrap_or(v))),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A complete response that was not streamed.
+    fn whole(&mut self, v: Value, sink: Sink<'_>) -> Result<(), ProviderError> {
+        if v["status"] == "failed" {
+            return Err(failure(&v["error"]));
+        }
+        for item in v["output"].as_array().into_iter().flatten() {
+            if item["type"] == "message" {
+                sink(StreamEvent::Text(text_of(item).0));
+            }
+        }
+        self.end = Some(v);
+        Ok(())
+    }
+
+    fn finish(self, name: &str, model: &str) -> Result<ChatResponse, ProviderError> {
+        let Some(end) = self.end else {
+            return Err(ProviderError::Network("the stream ended before the answer was complete".into()));
+        };
+        let mut items = self.items;
+        items.sort_by_key(|i| i.0);
+        let mut items: Vec<Value> = items.into_iter().map(|i| i.1).collect();
+        if items.is_empty() {
+            items = end["output"].as_array().cloned().unwrap_or_default();
+        }
+        let (mut text, mut tool_calls, mut parts, mut refused) = (String::new(), vec![], vec![], false);
+        for item in items {
+            match item["type"].as_str().unwrap_or("") {
+                "message" => {
+                    let (t, r) = text_of(&item);
+                    refused |= r;
+                    parts.push(json!({"text": t.len(), "phase": item["phase"]}));
+                    text.push_str(&t);
+                }
+                "function_call" => {
+                    let s = |k: &str| item[k].as_str().unwrap_or("").to_string();
+                    parts.push(json!({"call": s("call_id")}));
+                    tool_calls.push(ToolCall::parse(s("call_id"), s("name"), &s("arguments")));
+                }
+                "reasoning" => parts.push(json!({"keep": item})),
+                _ => {}
+            }
+        }
+        let stop = match end["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => StopReason::Length,
+            Some("content_filter") => StopReason::Refusal,
+            Some(_) => StopReason::Other,
+            None if !tool_calls.is_empty() => StopReason::ToolUse,
+            None if refused => StopReason::Refusal,
+            None => StopReason::End,
+        };
+        // Calls of an answer that was cut short may be incomplete.
+        if stop != StopReason::ToolUse {
+            tool_calls.clear();
+        }
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let u = &end["usage"];
+        Ok(ChatResponse {
+            text,
+            tool_calls,
+            meta: replay::record(FORMAT, model, None, parts),
+            usage: Usage {
+                input: n(&u["input_tokens"]),
+                output: n(&u["output_tokens"]),
+                cached: n(&u["input_tokens_details"]["cached_tokens"]),
+            },
+            stop,
+            model: format!("{name}/{model}"),
+        })
+    }
+}
+
+/// Text of a message item, and whether it is a refusal.
+fn text_of(item: &Value) -> (String, bool) {
+    let parts = item["content"].as_array().into_iter().flatten();
+    let refused = parts.clone().any(|c| c["type"] == "refusal");
+    (parts.filter_map(|c| c["text"].as_str().or(c["refusal"].as_str())).collect(), refused)
+}
+
+#[async_trait]
+impl Provider for Responses {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+
+    async fn chat(
+        &self,
+        req: &ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        let send = self.0.request(reqwest::Method::POST, "/responses").json(&self.body(req)).send();
+        let resp = tokio::select! {
+            r = send => r.map_err(ProviderError::from_reqwest)?,
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        };
+        if !resp.status().is_success() {
+            return Err(ProviderError::from_response(resp).await);
+        }
+        let mut acc = Acc::default();
+        let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
+        if self.0.cfg.supports_streaming {
+            sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), cancel, |data| {
+                if data.trim() == "[DONE]" {
+                    return Ok(());
+                }
+                acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
+            })
+            .await?;
+        } else {
+            let body = tokio::select! {
+                b = resp.text() => b.map_err(ProviderError::from_reqwest)?,
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            };
+            acc.whole(serde_json::from_str(&body).map_err(bad)?, sink)?;
+        }
+        acc.finish(&self.0.name, &req.model)
+    }
+
+    async fn models(&self) -> Result<Vec<String>, ProviderError> {
+        self.0.models().await
+    }
+}

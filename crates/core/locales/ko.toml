@@ -168,7 +168,7 @@
 "chat.help.detach" = "나가기(작업은 계속됨)"
 "chat.help.exit" = "프로그램 종료"
 "init.header" = "# HEALIX 설정. 모든 항목과 기본값: docs/user-guide/configuration.md\n"
-"init.providers" = "제공자: deepseek, vllm, openai, anthropic, custom(OpenAI 호환 서버), none"
+"init.providers" = "제공자: openai-compatible(OpenAI 호환 API 서버), openai, claude, none"
 "init.provider" = "제공자"
 "init.url" = "주소"
 "init.model" = "모델"

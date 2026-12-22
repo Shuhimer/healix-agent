@@ -36,3 +36,4 @@ one that replaces it.
 | 0029 | [Remember where, not what](docs/adr/0029-offline-cache.md) |
 | 0030 | [The daemon decides, the dashboard asks](docs/adr/0030-dashboard-authorization.md) |
 | 0031 | [Evidence comes from the platform itself](docs/adr/0031-ci-is-the-evidence.md) |
+| 0032 | [Three kinds of model provider](docs/adr/0032-three-kinds-of-provider.md) |

@@ -44,7 +44,7 @@ preferred over Windows PowerShell if both are present; CMD works too.
 `healix init` asks. For scripts:
 
 ```sh
-healix init --yes --provider deepseek --api-key env:DEEPSEEK_API_KEY --language ko
+healix init --yes --provider openai --model NAME --api-key env:OPENAI_API_KEY --language ko
 ```
 
 Keys are given as references: `env:NAME`, `file:/path` or `command:program args`

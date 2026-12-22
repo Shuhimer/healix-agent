@@ -308,7 +308,7 @@ pub struct Init {
     /// Do not ask anything
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// openai, deepseek, vllm, anthropic, custom or none
+    /// openai-compatible, openai, claude or none
     #[arg(long)]
     pub provider: Option<String>,
     #[arg(long)]

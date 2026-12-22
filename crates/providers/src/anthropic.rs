@@ -1,4 +1,5 @@
 //! Messages API adapter.
+use crate::replay::{self, Part};
 use crate::{sse, types::*};
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -7,6 +8,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const API_VERSION: &str = "2023-06-01";
+const FORMAT: &str = "anthropic";
 
 pub struct Anthropic {
     http: reqwest::Client,
@@ -18,7 +20,7 @@ pub struct Anthropic {
 
 impl Anthropic {
     pub fn new(name: &str, cfg: &ProviderConfig, key: Option<String>) -> Result<Self, ProviderError> {
-        let base = cfg.base_url.trim_end_matches('/');
+        let base = cfg.address().trim_end_matches('/');
         Ok(Self {
             http: crate::http_client()
                 .timeout(Duration::from_secs(cfg.request_timeout_secs))
@@ -42,7 +44,22 @@ impl Anthropic {
         r
     }
 
-    fn body(&self, req: &ChatRequest) -> Value {
+    /// Signed thinking is valid only behind exactly what the model saw before
+    /// it: instructions, tools and messages. Compaction and newly loaded tools
+    /// change that. Returns from which message on it may still be returned;
+    /// the service allows leaving out the oldest, but none in between.
+    fn valid_from(req: &ChatRequest, prefixes: &[String]) -> usize {
+        let stale = req.messages.iter().zip(prefixes).rposition(|(m, p)| match m {
+            Message::Assistant { meta, .. } if !meta.is_null() => {
+                !replay::same(meta, FORMAT, &req.model) || meta["prefix"] != p.as_str()
+            }
+            _ => false,
+        });
+        stale.map_or(0, |i| i + 1)
+    }
+
+    /// Thinking is returned from message `thinking_from` on.
+    fn body(&self, req: &ChatRequest, thinking_from: usize) -> Value {
         let mut messages: Vec<Value> = vec![];
         // Consecutive tool results and user text form one user message.
         let mut push = |role: &str, blocks: Vec<Value>| {
@@ -54,7 +71,7 @@ impl Anthropic {
                 messages.push(json!({"role": role, "content": blocks}));
             }
         };
-        for m in &req.messages {
+        for (i, m) in req.messages.iter().enumerate() {
             match m {
                 Message::User { text } => push("user", vec![json!({"type": "text", "text": text})]),
                 Message::Tool { call_id, content, is_error, .. } => {
@@ -67,15 +84,18 @@ impl Anthropic {
                     );
                 }
                 Message::Assistant { text, tool_calls, meta } => {
-                    // Signed thinking blocks must be returned unmodified and first.
-                    let mut blocks: Vec<Value> = meta["thinking"].as_array().cloned().unwrap_or_default();
-                    if !text.is_empty() {
-                        blocks.push(json!({"type": "text", "text": text}));
-                    }
-                    blocks.extend(tool_calls.iter().map(|c| {
-                        let input = if c.arguments.is_object() { c.arguments.clone() } else { json!({}) };
-                        json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input})
-                    }));
+                    let parts = replay::parts(text, tool_calls, meta, i >= thinking_from);
+                    let blocks: Vec<Value> = parts
+                        .into_iter()
+                        .map(|p| match p {
+                            Part::Keep(b) => b.clone(),
+                            Part::Text(t, _) => json!({"type": "text", "text": t}),
+                            Part::Call(c) => {
+                                let input = if c.arguments.is_object() { c.arguments.clone() } else { json!({}) };
+                                json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input})
+                            }
+                        })
+                        .collect();
                     if !blocks.is_empty() {
                         push("assistant", blocks);
                     }
@@ -205,20 +225,25 @@ impl Acc {
         Ok(())
     }
 
-    fn finish(self, model: String) -> Result<ChatResponse, ProviderError> {
+    fn finish(self, name: &str, model: &str, prefix: &str) -> Result<ChatResponse, ProviderError> {
         if !self.done {
             return Err(ProviderError::Network("the stream ended before the answer was complete".into()));
         }
-        let (mut text, mut tool_calls, mut thinking) = (String::new(), vec![], vec![]);
+        let (mut text, mut tool_calls, mut parts) = (String::new(), vec![], vec![]);
         for (b, partial) in self.blocks {
             match b["type"].as_str().unwrap_or("") {
-                "text" => text.push_str(b["text"].as_str().unwrap_or("")),
+                "text" => {
+                    let t = b["text"].as_str().unwrap_or("");
+                    parts.push(json!({"text": t.len()}));
+                    text.push_str(t);
+                }
                 "tool_use" => {
                     let raw = if partial.is_empty() { b["input"].to_string() } else { partial };
                     let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
+                    parts.push(json!({"call": s("id")}));
                     tool_calls.push(ToolCall::parse(s("id"), s("name"), &raw));
                 }
-                "thinking" | "redacted_thinking" => thinking.push(b),
+                "thinking" | "redacted_thinking" => parts.push(json!({"keep": b})),
                 _ => {}
             }
         }
@@ -232,8 +257,12 @@ impl Acc {
             Some("refusal") => StopReason::Refusal,
             _ => StopReason::Other,
         };
-        let meta = if thinking.is_empty() { Value::Null } else { json!({"thinking": thinking}) };
-        Ok(ChatResponse { text, tool_calls, meta, usage: self.usage, stop, model })
+        // Calls of an answer that ended for another reason may be incomplete.
+        if stop != StopReason::ToolUse {
+            tool_calls.clear();
+        }
+        let meta = replay::record(FORMAT, model, Some(prefix), parts);
+        Ok(ChatResponse { text, tool_calls, meta, usage: self.usage, stop, model: format!("{name}/{model}") })
     }
 }
 
@@ -255,14 +284,28 @@ impl Provider for Anthropic {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let send = self.request(reqwest::Method::POST, "/v1/messages").json(&self.body(req)).send();
-        let resp = tokio::select! {
-            r = send => r.map_err(ProviderError::from_reqwest)?,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        let prefixes = replay::prefixes(req);
+        let mut from = Self::valid_from(req, &prefixes);
+        let resp = loop {
+            let send = self.request(reqwest::Method::POST, "/v1/messages").json(&self.body(req, from)).send();
+            let resp = tokio::select! {
+                r = send => r.map_err(ProviderError::from_reqwest)?,
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            };
+            if resp.status().is_success() {
+                break resp;
+            }
+            match ProviderError::from_response(resp).await {
+                // For example written with a key of another account.
+                ProviderError::Invalid(m)
+                    if from < req.messages.len() && m.contains("signature") && m.contains("thinking") =>
+                {
+                    tracing::warn!("earlier thinking was not accepted and is left out: {m}");
+                    from = req.messages.len();
+                }
+                e => return Err(e),
+            }
         };
-        if !resp.status().is_success() {
-            return Err(ProviderError::from_response(resp).await);
-        }
         let mut acc = Acc::default();
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         if self.cfg.supports_streaming {
@@ -274,7 +317,7 @@ impl Provider for Anthropic {
             let body = resp.text().await.map_err(ProviderError::from_reqwest)?;
             acc.apply(&serde_json::from_str(&body).map_err(bad)?, sink)?;
         }
-        acc.finish(format!("{}/{}", self.name, req.model))
+        acc.finish(&self.name, &req.model, &prefixes[req.messages.len()])
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {

@@ -17,7 +17,7 @@ skills and MCP servers. Tools beyond a basic set are loaded when needed. Long
 conversations are compacted without losing the objective, changes, failures
 and open incidents.
 
-**Models.** OpenAI-compatible (OpenAI, DeepSeek, vLLM, custom) and Anthropic.
+**Models.** OpenAI, Claude, and any server with an OpenAI-compatible API. None is preferred.
 Streaming, tool calls, structured output, retry, fallback, a model per kind of
 work, limits, and a scripted provider for tests.
 

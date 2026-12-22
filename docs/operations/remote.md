@@ -20,7 +20,7 @@ started unless you set `--start-daemon`.
 ## Kubernetes
 
 ```sh
-kubectl create secret generic healix-secrets --from-literal=deepseek-api-key=...
+kubectl create secret generic healix-secrets --from-literal=model-api-key=...
 kubectl apply -f examples/kubernetes/statefulset.yaml
 healix remote add cluster --selector app=healix --namespace tools --context staging
 healix remote test cluster

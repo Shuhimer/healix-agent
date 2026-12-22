@@ -3,6 +3,8 @@ mod anthropic;
 mod gate;
 mod mock;
 mod openai;
+mod replay;
+mod responses;
 mod router;
 mod sse;
 pub mod types;
@@ -38,7 +40,8 @@ pub fn create(name: &str, cfg: &ProviderConfig) -> Result<Arc<dyn Provider>, Pro
         None => None,
     };
     Ok(match cfg.kind {
-        ProviderKind::Openai => Arc::new(openai::OpenAi::new(name, cfg, key)?),
+        ProviderKind::OpenaiCompatible => Arc::new(openai::OpenAi::new(name, cfg, key)?),
+        ProviderKind::Openai => Arc::new(responses::Responses(openai::OpenAi::new(name, cfg, key)?)),
         ProviderKind::Anthropic => Arc::new(anthropic::Anthropic::new(name, cfg, key)?),
         ProviderKind::Mock => Arc::new(mock::Mock::new(cfg)?),
     })

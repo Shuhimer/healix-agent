@@ -23,7 +23,7 @@ From [CI run 51120436360](.harness/evidence/2026-12-22-ci-51120436360.md).
 ## Not verified
 
 - **Real language models.** All tests use scripted answers or a local server
-  that speaks the protocol. OpenAI, Anthropic, DeepSeek and vLLM were never
+  that speaks the protocol. OpenAI, Claude and compatible servers were never
   contacted, so the provider task A-01 stays "implemented".
 - Windows 10 and 11, and other Linux distributions than Ubuntu (the rpm was
   installed in a Fedora container).

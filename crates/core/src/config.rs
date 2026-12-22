@@ -313,9 +313,14 @@ pub struct ModelConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// Chat Completions: OpenAI, DeepSeek, vLLM and compatible servers.
+    /// Any server with OpenAI's Chat Completions API.
     #[default]
+    #[serde(alias = "openai-compatible")]
+    OpenaiCompatible,
+    /// OpenAI itself, through its Responses API.
     Openai,
+    /// Claude, through the Messages API.
+    #[serde(alias = "claude")]
     Anthropic,
     /// Deterministic scripted provider for tests and demonstrations.
     Mock,
@@ -325,6 +330,7 @@ pub enum ProviderKind {
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
+    /// Needed for `openai_compatible`; the others know their address.
     pub base_url: String,
     /// Secret reference: `env:NAME`, `file:/path` or `command:prog args`.
     pub api_key: Option<String>,
@@ -335,8 +341,8 @@ pub struct ProviderConfig {
     pub temperature: Option<f32>,
     pub supports_tools: bool,
     pub supports_streaming: bool,
-    /// Name of the output limit field; newer OpenAI models require
-    /// `max_completion_tokens`.
+    /// Name of the output limit field for `openai_compatible`; some servers
+    /// want `max_completion_tokens`.
     pub max_tokens_field: String,
     /// Extra top-level request fields, merged verbatim.
     pub extra_body: serde_json::Map<String, serde_json::Value>,
@@ -351,7 +357,7 @@ pub struct ProviderConfig {
     pub max_concurrency: usize,
 }
 defaults!(ProviderConfig {
-    kind: ProviderKind::Openai,
+    kind: ProviderKind::OpenaiCompatible,
     base_url: String::new(),
     api_key: None,
     models: vec![],
@@ -369,6 +375,16 @@ defaults!(ProviderConfig {
     script: None,
     max_concurrency: 4,
 });
+impl ProviderConfig {
+    pub fn address(&self) -> &str {
+        match self.kind {
+            _ if !self.base_url.is_empty() => &self.base_url,
+            ProviderKind::Openai => "https://api.openai.com/v1",
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            _ => "",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -814,8 +830,8 @@ impl Config {
             }
         }
         for (name, p) in &self.providers {
-            if p.kind != ProviderKind::Mock && !p.base_url.starts_with("http://") && !p.base_url.starts_with("https://")
-            {
+            let url = p.address();
+            if p.kind != ProviderKind::Mock && !url.starts_with("http://") && !url.starts_with("https://") {
                 bad(format!("providers.{name}.base_url must be an http(s) URL"));
             }
             if let Some(k) = &p.api_key

@@ -8,13 +8,15 @@ metadata:
   name: healix-config
 data:
   config.toml: |
-    version = 1
+    version = 2
+    # Also possible: kind = "openai" or "anthropic", without base_url.
     [model]
-    provider = "deepseek"
-    name = "deepseek-chat"
-    [providers.deepseek]
-    kind = "deepseek"
-    api_key = "env:DEEPSEEK_API_KEY"
+    provider = "main"
+    name = "your-model"
+    [providers.main]
+    kind = "openai_compatible"
+    base_url = "https://models.example.com/v1"
+    api_key = "env:MODEL_API_KEY"
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -47,9 +49,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args: ["daemon", "run", "--foreground"]
           env:
-            - name: DEEPSEEK_API_KEY
+            - name: MODEL_API_KEY
               valueFrom:
-                secretKeyRef: { name: healix-secrets, key: deepseek-api-key, optional: true }
+                secretKeyRef: { name: healix-secrets, key: model-api-key, optional: true }
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: { drop: ["ALL"] }

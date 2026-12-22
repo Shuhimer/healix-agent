@@ -159,14 +159,26 @@ fn configuration_and_diagnosis() {
     assert_eq!(e.json(&["doctor", "--online"])["ok"], true);
     assert_eq!(e.json(&["provider", "test"])[0]["ok"], true);
     assert!(e.ok(&["completions", "powershell"]).contains("healix"));
-    let o = e.run(&["init", "--yes", "--provider", "deepseek"]);
+    let o = e.run(&["init", "--yes", "--provider", "openai", "--model", "m"]);
     assert_eq!(o.status.code(), Some(2), "an existing configuration is kept");
-    e.ok(&["init", "--yes", "--force", "--provider", "deepseek", "--language", "ko"]);
-    let v = e.json(&["config", "show"]);
-    assert_eq!(
-        (v["model"]["provider"].as_str(), v["providers"]["deepseek"]["api_key"].as_str()),
-        (Some("deepseek"), Some("env:DEEPSEEK_API_KEY"))
-    );
+    for (provider, kind, key) in [
+        ("openai-compatible", "openai_compatible", None),
+        ("openai", "openai", Some("env:OPENAI_API_KEY")),
+        ("claude", "anthropic", Some("env:ANTHROPIC_API_KEY")),
+    ] {
+        let mut a = vec!["init", "--yes", "--force", "--provider", provider, "--language", "ko"];
+        assert_eq!(e.run(&a).status.code(), Some(2), "{provider}: no model is guessed");
+        a.extend(["--model", "m"]);
+        if key.is_none() {
+            assert_eq!(e.run(&a).status.code(), Some(2), "nor an address");
+            a.extend(["--base-url", "http://localhost:8000/v1"]);
+        }
+        e.ok(&a);
+        let v = e.json(&["config", "show"]);
+        let p = &v["providers"][provider];
+        assert_eq!((v["model"]["provider"].as_str(), p["kind"].as_str()), (Some(provider), Some(kind)));
+        assert_eq!(p["api_key"].as_str(), key);
+    }
     let b = e.dir.path().join("b.db");
     e.ok(&["data", "backup", &b.to_string_lossy()]);
     e.ok(&["data", "restore", &b.to_string_lossy()]);

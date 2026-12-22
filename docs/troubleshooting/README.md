@@ -6,7 +6,8 @@ Start with `healix doctor --online`, then `healix logs` or `-v`.
 | --- | --- |
 | `the credential is not available` | The variable of `env:NAME` is not set *for the daemon*. Restart it from a shell that has it, or use `file:`. |
 | The model answers but never uses tools | The server does not offer tool calls. For vLLM: `--enable-auto-tool-choice --tool-call-parser ...`. |
-| Requests to a newer OpenAI model fail on `max_tokens` | `max_tokens_field = "max_completion_tokens"` in the provider. |
+| Tool calls fail with an OpenAI model | Use `kind = "openai"`. Its current models call tools only through the Responses API, which `openai_compatible` does not use. |
+| An `openai_compatible` server rejects `max_tokens` | `max_tokens_field = "max_completion_tokens"` in the provider. |
 | `another daemon already uses ...` | One daemon per data directory. `healix daemon status`, or use another `--home`. |
 | A task is `interrupted` | It may have been changing something when the daemon died. `healix task show ID`, look at the result, then resume or cancel. |
 | Nothing starts, `safe mode` | The daemon crashed repeatedly. `healix logs`, then `healix daemon restart`. |

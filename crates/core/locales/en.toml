@@ -168,7 +168,7 @@
 "chat.help.detach" = "leave; work continues"
 "chat.help.exit" = "close this program"
 "init.header" = "# HEALIX configuration. All settings and their defaults: docs/user-guide/configuration.md\n"
-"init.providers" = "Providers: deepseek, vllm, openai, anthropic, custom (any OpenAI-compatible server), none"
+"init.providers" = "Providers: openai-compatible (any server with that API), openai, claude, none"
 "init.provider" = "Provider"
 "init.url" = "Address"
 "init.model" = "Model"

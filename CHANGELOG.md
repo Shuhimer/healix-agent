@@ -9,7 +9,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Coding agent with file, search, shell, process, terminal and web tools,
   subagents, skills, MCP servers and memory.
-- Providers: OpenAI-compatible (OpenAI, DeepSeek, vLLM) and Anthropic, with
+- Providers: OpenAI (Responses API), Claude (Messages API) and any server with
+  the Chat Completions API, none of them preferred, with
   retries, fallback and per-task models.
 - Risk classes, permission profiles, approvals bound to the reviewed
   operation, audit log and emergency pause.

@@ -106,7 +106,7 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
                         None => "not needed".to_string(),
                         Some(r) => healix_core::secret::resolve(r).map_or_else(|e| e.to_string(), |_| "found".into()),
                     };
-                    json!({"name": n, "kind": p.kind, "base_url": p.base_url, "models": p.models, "credential": key, "default": *n == app.config.model.provider})
+                    json!({"name": n, "kind": p.kind, "base_url": p.address(), "models": p.models, "credential": key, "default": *n == app.config.model.provider})
                 })
                 .collect();
             let v = json!(v);

@@ -68,7 +68,7 @@ fn tool_history() -> ChatRequest {
             Message::Assistant {
                 text: "".into(),
                 tool_calls: vec![ToolCall::parse("c1".into(), "exec".into(), r#"{"program":"df"}"#)],
-                meta: json!({"reasoning_content": "hidden", "thinking": [{"type":"thinking","thinking":"t","signature":"s"}]}),
+                meta: json!({"reasoning_content": "hidden"}),
             },
             Message::Tool { call_id: "c1".into(), name: "exec".into(), content: "50%".into(), is_error: false },
         ],
@@ -97,7 +97,7 @@ async fn openai_streams_text_and_parallel_tool_calls() {
     ]);
     body.push_str("data: [DONE]\n\n");
     let (url, seen) = serve(vec![(200, "text/event-stream", body)]).await;
-    let p = create("ds", &cfg(ProviderKind::Openai, &url)).unwrap();
+    let p = create("ds", &cfg(ProviderKind::OpenaiCompatible, &url)).unwrap();
     let text = Mutex::new(String::new());
     let sink = |e| {
         if let StreamEvent::Text(t) = e {
@@ -125,7 +125,7 @@ async fn openai_accepts_plain_json_and_nonstandard_tool_calls() {
         {"function":{"name":"exec","arguments":{"program":"ls"}}},
         {"id":"z","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"stop"}]});
     let (url, _) = serve(vec![(200, "application/json", body.to_string())]).await;
-    let p = create("x", &cfg(ProviderKind::Openai, &url)).unwrap();
+    let p = create("x", &cfg(ProviderKind::OpenaiCompatible, &url)).unwrap();
     let r = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap();
     assert_eq!(r.tool_calls.len(), 2);
     assert_eq!(r.tool_calls[0].arguments["program"], "ls");
@@ -133,7 +133,7 @@ async fn openai_accepts_plain_json_and_nonstandard_tool_calls() {
 }
 
 #[tokio::test]
-async fn anthropic_streams_blocks_and_replays_thinking() {
+async fn claude_streams_blocks() {
     let body = sse(&[
         json!({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":1}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
@@ -153,14 +153,152 @@ async fn anthropic_streams_blocks_and_replays_thinking() {
     let r = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap();
     assert_eq!((r.text.as_str(), r.stop), ("점검", StopReason::ToolUse));
     assert_eq!(r.tool_calls[0].arguments, json!({"program":"df"}));
-    assert_eq!(r.meta["thinking"][0], json!({"type":"thinking","thinking":"hm","signature":"sig"}));
     assert_eq!((r.usage.input, r.usage.output), (15, 33));
-    let req = seen.lock().unwrap()[0].clone();
-    assert!(req["head"].as_str().unwrap().starts_with("POST /v1/messages "));
-    let m = &req["body"]["messages"];
-    assert_eq!(m[1]["content"][0]["type"], "thinking");
-    assert_eq!(m[1]["content"][1]["type"], "tool_use");
-    assert_eq!(m[2]["content"][0]["tool_use_id"], "c1");
+    let head = seen.lock().unwrap()[0]["head"].as_str().unwrap().to_lowercase();
+    assert!(head.starts_with("post /v1/messages "));
+}
+
+fn next(mut req: ChatRequest, r: &ChatResponse) -> ChatRequest {
+    req.messages.push(Message::Assistant {
+        text: r.text.clone(),
+        tool_calls: r.tool_calls.clone(),
+        meta: r.meta.clone(),
+    });
+    for c in &r.tool_calls {
+        let (call_id, name) = (c.id.clone(), c.name.clone());
+        req.messages.push(Message::Tool { call_id, name, content: "50%".into(), is_error: false });
+    }
+    req
+}
+
+/// Types of the content blocks of the message at `i` of request `n`.
+fn blocks(seen: &Mutex<Vec<Value>>, n: usize, i: usize) -> Vec<String> {
+    let b = seen.lock().unwrap()[n]["body"]["messages"][i]["content"].clone();
+    b.as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect()
+}
+
+/// Claude's thinking is bound to what came before it and to its place.
+#[tokio::test]
+async fn claude_thinking_is_returned_in_place_or_not_at_all() {
+    let think = |s: &str| json!({"type": "thinking", "thinking": "", "signature": s});
+    let answer = |content: Value, stop: &str| {
+        let v = json!({"type": "message", "content": content, "stop_reason": stop, "usage": {"input_tokens": 1, "output_tokens": 1}});
+        (200, "application/json", v.to_string())
+    };
+    let tool = |id: &str| json!({"type": "tool_use", "id": id, "name": "exec", "input": {"program": "df"}});
+    let refused = json!({"error": {"message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}});
+    let (url, seen) = serve(vec![
+        answer(json!([think("a"), {"type": "text", "text": "보고"}, think("b"), tool("t1"), tool("t2")]), "tool_use"),
+        answer(json!([think("c"), tool("t3")]), "tool_use"),
+        answer(json!([{"type": "text", "text": "ok"}]), "end_turn"),
+        answer(json!([{"type": "text", "text": "ok"}]), "end_turn"),
+        answer(json!([{"type": "text", "text": "ok"}]), "end_turn"),
+        (400, "application/json", refused.to_string()),
+        answer(json!([{"type": "text", "text": "ok"}]), "end_turn"),
+        answer(json!([think("d"), tool("t4")]), "max_tokens"),
+    ])
+    .await;
+    let mut c = cfg(ProviderKind::Anthropic, &url);
+    c.supports_streaming = false;
+    let p = create("claude", &c).unwrap();
+    let send = async |r: &ChatRequest| p.chat(r, &|_| {}, &CancellationToken::new()).await.unwrap();
+    let first = ChatRequest { messages: vec![Message::user("디스크 확인")], ..tool_history() };
+    let second = next(first.clone(), &send(&first).await);
+    let third = next(second.clone(), &send(&second).await);
+    assert_eq!(blocks(&seen, 1, 1), ["thinking", "text", "thinking", "tool_use", "tool_use"], "in the original order");
+    assert_eq!(seen.lock().unwrap()[1]["body"]["messages"][1]["content"][2]["signature"], "b");
+
+    // Another tool: thinking from before is no longer valid, calls stay.
+    let mut more = third.clone();
+    more.tools.push(ToolSpec { name: "read".into(), description: "d".into(), schema: json!({"type": "object"}) });
+    send(&more).await;
+    assert_eq!(blocks(&seen, 2, 1), ["text", "tool_use", "tool_use"]);
+    assert_eq!(blocks(&seen, 2, 3), ["tool_use"]);
+    // Compaction replaces the beginning.
+    let mut short = third.clone();
+    short.messages.splice(0..3, [Message::user("summary")]);
+    send(&short).await;
+    assert!(!seen.lock().unwrap()[3]["body"].to_string().contains("\"thinking\""));
+    // Another model.
+    send(&ChatRequest { model: "other".into(), ..third.clone() }).await;
+    assert!(!seen.lock().unwrap()[4]["body"].to_string().contains("\"thinking\""));
+    // The service has its own reasons: once more without.
+    assert_eq!(send(&third).await.text, "ok");
+    assert_eq!(blocks(&seen, 5, 3), ["thinking", "tool_use"]);
+    assert_eq!(blocks(&seen, 6, 3), ["tool_use"]);
+    // A call that was cut off never runs.
+    let r = send(&first).await;
+    assert_eq!((r.stop, r.tool_calls.len()), (StopReason::Length, 0));
+}
+
+#[tokio::test]
+async fn openai_calls_tools_through_responses() {
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"});
+    let call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "exec", "arguments": "{\"program\":\"df\"}"});
+    let message = json!({"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "점검"}]});
+    let usage = json!({"input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 64}});
+    let stream = |body: String| (200, "text/event-stream", body);
+    let failed = |code: &str| {
+        stream(sse(&[json!({"type": "response.failed", "response": {"error": {"code": code, "message": "no"}}})]))
+    };
+    let (url, seen) = serve(vec![
+        stream(sse(&[
+            json!({"type": "response.created", "response": {}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "점"}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "검"}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": message}),
+            json!({"type": "response.output_item.added", "output_index": 2, "item": {"type": "function_call", "name": "exec"}}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 2, "delta": "{"}),
+            json!({"type": "response.output_item.done", "output_index": 2, "item": call}),
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": usage}}),
+        ])),
+        stream(sse(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+            json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}),
+        ])),
+        stream(sse(&[json!({"type": "response.output_text.delta", "delta": "half"})])),
+        failed("context_length_exceeded"),
+        failed("server_error"),
+    ])
+    .await;
+    let p = create("openai", &cfg(ProviderKind::Openai, &format!("{url}/v1"))).unwrap();
+    let first = tool_history();
+    let shown = Mutex::new(String::new());
+    let sink = |e: StreamEvent| {
+        if let StreamEvent::Text(t) = e {
+            shown.lock().unwrap().push_str(&t);
+        }
+    };
+    let r = p.chat(&first, &sink, &CancellationToken::new()).await.unwrap();
+    assert_eq!((r.text.as_str(), r.stop, shown.lock().unwrap().as_str()), ("점검", StopReason::ToolUse, "점검"));
+    assert_eq!((r.tool_calls[0].id.as_str(), &r.tool_calls[0].arguments["program"]), ("call_1", &json!("df")));
+    assert_eq!((r.usage.input, r.usage.output, r.usage.cached), (100, 20, 64));
+
+    let second = next(first, &r);
+    let mut again = vec![];
+    for _ in 0..4 {
+        again.push(p.chat(&second, &|_| {}, &CancellationToken::new()).await);
+    }
+    let cut = again[0].as_ref().unwrap();
+    assert_eq!((cut.stop, cut.tool_calls.len()), (StopReason::Length, 0));
+    assert!(matches!(again[1], Err(ProviderError::Network(_))));
+    assert!(matches!(again[2], Err(ProviderError::ContextTooLong(_))));
+    assert!(matches!(again[3], Err(ProviderError::Unavailable(_))));
+
+    let seen = seen.lock().unwrap();
+    assert!(seen[0]["head"].as_str().unwrap().starts_with("POST /v1/responses "));
+    let b = &seen[0]["body"];
+    assert_eq!(
+        (&b["instructions"], &b["store"], &b["tools"][0]["name"]),
+        (&json!("sys"), &json!(false), &json!("exec"))
+    );
+    let i = &seen[1]["body"]["input"];
+    assert_eq!(i[1]["type"], "function_call");
+    assert_eq!(i[2], json!({"type": "function_call_output", "call_id": "c1", "output": "50%"}));
+    assert_eq!(i[3], reasoning, "returned exactly as it came");
+    assert_eq!(i[4], json!({"role": "assistant", "content": "점검", "phase": "commentary"}));
+    assert_eq!((&i[5]["call_id"], &i[6]["type"]), (&json!("call_1"), &json!("function_call_output")));
 }
 
 #[tokio::test]
@@ -177,7 +315,7 @@ async fn errors_are_classified() {
         (200, "text/event-stream", "data: {not json\n\n".into()),
     ])
     .await;
-    let p = create("x", &cfg(ProviderKind::Openai, &url)).unwrap();
+    let p = create("x", &cfg(ProviderKind::OpenaiCompatible, &url)).unwrap();
     let mut got = vec![];
     for _ in 0..7 {
         got.push(p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap_err());
@@ -206,7 +344,7 @@ async fn silent_stream_times_out_and_cancels() {
             held.push(s);
         }
     });
-    let mut c = cfg(ProviderKind::Openai, &url);
+    let mut c = cfg(ProviderKind::OpenaiCompatible, &url);
     c.idle_timeout_secs = 1;
     let p = create("x", &c).unwrap();
     let e = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap_err();

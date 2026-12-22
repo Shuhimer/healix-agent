@@ -49,8 +49,8 @@ and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | `"openai"` |  |
-| `base_url` | `""` |  |
+| `kind` | `"openai_compatible"` | `openai_compatible`: any server with the Chat Completions API. `openai`: OpenAI itself, through its Responses API. `anthropic`: Claude. |
+| `base_url` | `""` | Needed for `openai_compatible`; the others know their address. |
 | `api_key` |  | Secret reference: `env:NAME`, `file:/path` or `command:prog args`. |
 | `models` | `[]` |  |
 | `headers` | `{}` |  |
@@ -59,7 +59,7 @@ and for each of them `min_severity` (`P0` to `P4`), `enabled` and `language`.
 | `temperature` |  |  |
 | `supports_tools` | `true` |  |
 | `supports_streaming` | `true` |  |
-| `max_tokens_field` | `"max_tokens"` | Name of the output limit field; newer OpenAI models require `max_completion_tokens`. |
+| `max_tokens_field` | `"max_tokens"` | Name of the output limit field for `openai_compatible`; some servers want `max_completion_tokens`. |
 | `extra_body` |  | Extra top-level request fields, merged verbatim. |
 | `request_timeout_secs` | `600` |  |
 | `idle_timeout_secs` | `120` | Longest silence tolerated in the middle of a stream. |

@@ -8,31 +8,39 @@ conversation = "auto"   # answers in the language you write in
 notification = "auto"
 report = "auto"
 
+# Which of the providers below to use, and the model's name as that service
+# writes it. `healix provider test` tries them.
 [model]
-provider = "deepseek"
-name = "deepseek-chat"
-# Tried in order when the first is unavailable.
-fallback = ["local/qwen"]
-
-[model.tasks]
-summarize = "local/qwen"
+provider = "openai-compatible"   # or "openai" or "claude"
+name = "your-model"
+# Tried in order when the first is unavailable, as "provider/model".
+fallback = []
 
 # Keys are references, never values: env:NAME, file:/path or command:prog args.
-[providers.deepseek]
-kind = "openai"
-base_url = "https://api.deepseek.com/v1"
-api_key = "env:DEEPSEEK_API_KEY"
-models = ["deepseek-chat", "deepseek-reasoner"]
+# Remove the sections you do not need.
 
-# vLLM or any other server with the Chat Completions API. Start vLLM with
-# --enable-auto-tool-choice and the --tool-call-parser of your model.
-[providers.local]
-kind = "openai"
+# Any server with OpenAI's Chat Completions API, in the cloud or your own.
+# It must support tool calls.
+[providers.openai-compatible]
+kind = "openai_compatible"
 base_url = "http://localhost:8000/v1"
-models = ["qwen"]
-context_window = 32768
-max_output_tokens = 4096
-max_concurrency = 2
+# api_key = "env:MODEL_API_KEY"
+context_window = 128000
+max_output_tokens = 8192
+
+# OpenAI, through its Responses API.
+[providers.openai]
+kind = "openai"
+api_key = "env:OPENAI_API_KEY"
+context_window = 128000
+max_output_tokens = 32000
+
+# Claude, through the Messages API.
+[providers.claude]
+kind = "anthropic"
+api_key = "env:ANTHROPIC_API_KEY"
+context_window = 200000
+max_output_tokens = 64000
 
 [policy]
 profile = "interactive"        # read_only, interactive, supervised, autonomous

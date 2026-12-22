@@ -14,8 +14,7 @@ incidents, pre-approved repairs and reports.
   not the model. Risky ones wait for a person. Everything is in the audit log.
 - **Local.** Data stays in one SQLite file. Nothing listens on the network.
   Monitoring and reports work without a language model.
-- **Models.** OpenAI-compatible services (OpenAI, DeepSeek, vLLM, others) and
-  Anthropic.
+- **Models.** OpenAI, Claude, and any server with an OpenAI-compatible API.
 - **English and Korean**, including Korean paths and legacy encodings.
 
 What has been tested, and what has not, is in [PROGRESS.md](PROGRESS.md).
@@ -51,12 +50,12 @@ healix                           # a session in the current directory
 healix run "why does the build fail?"
 ```
 
-Without questions, for DeepSeek and for a local vLLM server:
+Without questions, one of:
 
 ```sh
-export DEEPSEEK_API_KEY=...
-healix init --yes --provider deepseek
-healix init --yes --provider vllm --model qwen --base-url http://localhost:8000/v1
+healix init --yes --provider openai-compatible --model NAME --base-url http://localhost:8000/v1
+healix init --yes --provider openai --model NAME      # key in OPENAI_API_KEY
+healix init --yes --provider claude --model NAME      # key in ANTHROPIC_API_KEY
 ```
 
 Work that continues in the background:

@@ -1,4 +1,4 @@
-//! Chat Completions adapter for OpenAI, DeepSeek, vLLM and compatible servers.
+//! Chat Completions adapter for servers that are compatible with OpenAI's API.
 use crate::{sse, types::*};
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -9,9 +9,9 @@ use tokio_util::sync::CancellationToken;
 pub struct OpenAi {
     http: reqwest::Client,
     base: String,
-    cfg: ProviderConfig,
+    pub(crate) cfg: ProviderConfig,
     key: Option<String>,
-    name: String,
+    pub(crate) name: String,
 }
 
 impl OpenAi {
@@ -21,14 +21,14 @@ impl OpenAi {
                 .timeout(Duration::from_secs(cfg.request_timeout_secs))
                 .build()
                 .map_err(ProviderError::from_reqwest)?,
-            base: cfg.base_url.trim_end_matches('/').to_string(),
+            base: cfg.address().trim_end_matches('/').to_string(),
             cfg: cfg.clone(),
             key,
             name: name.into(),
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{path}", self.base));
         if let Some(k) = &self.key {
             r = r.bearer_auth(k);
@@ -57,8 +57,8 @@ impl OpenAi {
                                     "function": {"name": c.name, "arguments": c.arguments_json()}})
                             })
                             .collect();
-                        // DeepSeek reasoning models reject a tool-call turn
-                        // that is replayed without its reasoning.
+                        // Some reasoning models reject a tool-call turn that
+                        // is replayed without its reasoning.
                         if let Some(r) = meta.get("reasoning_content") {
                             o["reasoning_content"] = r.clone();
                         }

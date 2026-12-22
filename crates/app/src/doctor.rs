@@ -159,7 +159,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         }
         match p.api_key.as_ref().map(|k| healix_core::secret::resolve(k)) {
             Some(Err(e)) => r.add("model", n, "fail", e.to_string()),
-            _ => r.add("model", n, "ok", format!("{} (not contacted; use --online)", p.base_url)),
+            _ => r.add("model", n, "ok", format!("{} (not contacted; use --online)", p.address())),
         }
     }
 

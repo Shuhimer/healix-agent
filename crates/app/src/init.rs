@@ -12,37 +12,32 @@ struct Preset {
     kind: &'static str,
     url: &'static str,
     key: &'static str,
-    model: &'static str,
     window: i64,
+    output: i64,
 }
 const PRESETS: &[Preset] = &[
-    Preset {
-        name: "deepseek",
-        kind: "openai",
-        url: "https://api.deepseek.com/v1",
-        key: "env:DEEPSEEK_API_KEY",
-        model: "deepseek-chat",
-        window: 128_000,
-    },
-    Preset { name: "vllm", kind: "openai", url: "http://localhost:8000/v1", key: "", model: "", window: 32_768 },
+    Preset { name: "openai-compatible", kind: "openai_compatible", url: "", key: "", window: 128_000, output: 8192 },
     Preset {
         name: "openai",
         kind: "openai",
         url: "https://api.openai.com/v1",
         key: "env:OPENAI_API_KEY",
-        model: "",
         window: 128_000,
+        output: 32_000,
     },
     Preset {
-        name: "anthropic",
+        name: "claude",
         kind: "anthropic",
         url: "https://api.anthropic.com",
         key: "env:ANTHROPIC_API_KEY",
-        model: "",
         window: 200_000,
+        output: 64_000,
     },
-    Preset { name: "custom", kind: "openai", url: "", key: "", model: "", window: 128_000 },
 ];
+
+fn known(name: &str) -> bool {
+    name == "none" || PRESETS.iter().any(|p| p.name == name)
+}
 
 fn ask(q: &str, default: &str) -> Result<String> {
     print!("{q}{} ", if default.is_empty() { ":".into() } else { format!(" [{default}]:") });
@@ -82,7 +77,10 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
         }
         if o.provider.is_none() {
             println!("{}", lang.t("init.providers"));
-            o.provider = Some(ask(&lang.t("init.provider"), "deepseek")?);
+            // No service is preferred over another, so there is no default.
+            while !o.provider.as_deref().is_some_and(known) {
+                o.provider = Some(ask(&lang.t("init.provider"), "")?.to_lowercase());
+            }
         }
     }
     let language = o.language.clone().unwrap_or_else(|| "en".into());
@@ -100,7 +98,7 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
             bail!(Exit(exit::USAGE, format!("unknown provider {provider:?}; use {} or none", names.join(", "))));
         };
         let mut url = o.base_url.clone().unwrap_or_else(|| p.url.into());
-        let mut model = o.model.clone().unwrap_or_else(|| p.model.into());
+        let mut model = o.model.clone().unwrap_or_default();
         let mut key = o.api_key.clone().unwrap_or_else(|| p.key.into());
         if interactive {
             if o.base_url.is_none() {
@@ -113,6 +111,12 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
                 println!("{}", lang.t("init.key_help"));
                 key = ask(&lang.t("init.key"), &key)?;
             }
+        }
+        if url.is_empty() {
+            bail!(Exit(
+                exit::USAGE,
+                format!("say where {provider} is with --base-url, such as http://localhost:8000/v1")
+            ));
         }
         if model.is_empty() {
             bail!(Exit(exit::USAGE, format!("say which model of {provider} to use with --model")));
@@ -128,6 +132,7 @@ pub fn run(app: &App, mut o: Init) -> Result<i32> {
         }
         t["models"] = value(toml_edit::Array::from_iter([model.as_str()]));
         t["context_window"] = value(p.window);
+        t["max_output_tokens"] = value(p.output);
         doc["model"] = Item::Table(Table::new());
         doc["model"]["provider"] = value(p.name);
         doc["model"]["name"] = value(model);

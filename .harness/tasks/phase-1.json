@@ -2,7 +2,7 @@
   {
     "id": "A-01",
     "title": "Model providers",
-    "description": "OpenAI-compatible and Anthropic with streaming, tools, retry, fallback, limits.",
+    "description": "OpenAI, Claude and OpenAI-compatible servers with streaming, tools, retry, fallback, limits.",
     "phase": 1,
     "priority": "P0",
     "dependencies": [
@@ -14,7 +14,9 @@
     ],
     "status": "implemented",
     "tests": [
-      "crates/providers/tests/wire.rs::errors_are_classified"
+      "crates/providers/tests/wire.rs::errors_are_classified",
+      "crates/providers/tests/wire.rs::openai_calls_tools_through_responses",
+      "crates/providers/tests/wire.rs::claude_thinking_is_returned_in_place_or_not_at_all"
     ],
     "verify": [
       "cargo test -p healix-providers"
