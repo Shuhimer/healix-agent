@@ -26,11 +26,11 @@ pub fn address(paths: &Paths) -> String {
         return format!(r"\\.\pipe\{}-{hash}", brand::BIN_NAME);
     }
     let p = paths.runtime_dir.join("daemon.sock");
-    // sun_path is limited to 108 bytes including the terminator.
+    // sun_path is limited to 108 bytes including the terminator, on macOS to 104.
     if p.as_os_str().len() < 100 {
         p.to_string_lossy().into_owned()
     } else {
-        let user = crate::sys::username();
+        let user: String = crate::sys::username().chars().take(8).collect();
         std::env::temp_dir()
             .join(format!("{}-{user}-{hash}", brand::BIN_NAME))
             .join("d.sock")

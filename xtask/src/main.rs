@@ -2,6 +2,7 @@
 //!
 //! Every command that checks something fails if there was nothing to check.
 mod harness;
+mod npm;
 mod package;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -103,6 +104,8 @@ enum Cmd {
         /// Archive; the newest in dist/ by default
         archive: Option<PathBuf>,
     },
+    /// Install the npm packages in dist/ with the real npm, from a local registry
+    TestNpm,
     /// Progress from .harness
     Status,
 }
@@ -267,6 +270,7 @@ fn main() -> Result<()> {
         Cmd::Verify => verify()?,
         Cmd::Package { target, no_build } => package::package(target.as_deref(), no_build)?,
         Cmd::TestInstall { archive } => package::test_install(archive)?,
+        Cmd::TestNpm => npm::test()?,
         Cmd::Status => harness::status()?,
     }
     Ok(())
@@ -313,6 +317,7 @@ fn doctor() -> Result<()> {
         ("x86_64-w64-mingw32-gcc", &["--version"], false, "checking Windows code on Linux"),
         ("musl-gcc", &["-v"], false, "static Linux executables"),
         ("rpmbuild", &["--version"], false, "RPM package"),
+        ("npm", &["--version"], false, "test-npm"),
         ("wix", &["--version"], false, "MSI package (Windows)"),
     ] {
         let o = Command::new(program).args(args).stdin(Stdio::null()).output().ok().filter(|o| o.status.success());

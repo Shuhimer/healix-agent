@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -37,8 +37,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask doctor
       - run: cargo test --workspace --locked --no-run
-      - name: Lint for Windows
-        if: runner.os == 'Windows'
+      - name: Lint for this system
+        if: runner.os != 'Linux'
         run: cargo xtask lint
       # Separate steps, so that one failure does not hide the others.
       - name: Unit tests

@@ -75,11 +75,43 @@ pub fn is_agent_child(pid: u32) -> bool {
         // A direct descendant of this process that cleared its environment.
         p == me && pid != me
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+        let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
+        let me = std::process::id();
+        let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else { return true };
+        let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
+        let mut p = pid;
+        for _ in 0..64 {
+            if p <= 1 || p == me {
+                break;
+            }
+            let id = Pid::from_u32(p);
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
+            let Some(proc) = sys.process(id) else { break };
+            if proc.environ().iter().any(|v| *v == *mark) {
+                return true;
+            }
+            p = proc.parent().map_or(0, Pid::as_u32);
+        }
+        p == me && pid != me
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         false
     }
+}
+
+/// Whether names that differ only in case are usually the same file.
+pub const CASE_INSENSITIVE_PATHS: bool = cfg!(any(windows, target_os = "macos"));
+
+/// macOS keeps `/etc`, `/var` and `/tmp` in `/private`. The name that people
+/// use for such a path, if there is one.
+pub fn familiar_path(p: &Path) -> Option<std::path::PathBuf> {
+    let rest = p.strip_prefix("/private").ok().filter(|_| cfg!(target_os = "macos"))?;
+    Some(Path::new("/").join(rest))
 }
 
 /// Numeric identifier of a local account.

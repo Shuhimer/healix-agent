@@ -5,7 +5,7 @@ what works is in [PROGRESS.md](PROGRESS.md).
 
 ## Product
 
-One native executable for Linux and Windows, `healix`, that is first a
+One native executable for Linux, macOS and Windows, `healix`, that is first a
 general coding agent for the terminal and, if wanted, an operations agent. It
 is local: no server, container, database or script runtime is required.
 

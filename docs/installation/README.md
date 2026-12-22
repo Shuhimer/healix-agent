@@ -2,11 +2,38 @@
 
 | System | Files | Needs |
 | --- | --- | --- |
+| All below | npm package `healix-agent` | Node.js 18 or later |
 | Linux x86_64, aarch64 | `.tar.gz`, `.deb`, `.rpm` | nothing; the program is static |
-| Windows 10 1809 or later, Server 2019 or later, x86_64 | `.zip`, `.msi` | nothing |
+| macOS, Apple silicon and Intel | `.tar.gz` | nothing |
+| Windows 10 1809 or later, Server 2019 or later, x86_64, aarch64 | `.zip`, `.msi` | nothing |
 
 `git` is needed for worktrees, `ssh` for SSH remotes, `kubectl` for Kubernetes.
 `healix doctor` lists what it finds.
+
+## npm
+
+```sh
+npm install -g healix-agent
+npx healix-agent version         # or without installing
+```
+
+npm fetches the program for your system as a package of its own. No install
+script runs, so `--ignore-scripts` is fine; `--omit=optional` is not. The
+command starts through Node.js, the program itself does not use it.
+
+To upgrade, stop a running daemon first. Windows cannot replace a program that
+runs; elsewhere the old one would go on.
+
+```sh
+healix daemon stop
+npm install -g healix-agent@latest
+healix daemon start
+npm uninstall -g healix-agent    # keeps configuration and data
+```
+
+A service registered from an npm installation points into the directory of that
+Node.js version. If a version manager such as nvm switches it, run
+`healix service install` again.
 
 ## Check the download
 
@@ -17,13 +44,13 @@ sha256sum --check --ignore-missing SHA256SUMS
 `*.cdx.json` is the list of contained libraries (CycloneDX). Executables are
 not signed with a certificate; Windows may therefore show a SmartScreen warning.
 
-## Linux
+## Linux and macOS
 
 ```sh
 tar -xzf healix-v0.1.0-linux-x86_64.tar.gz && cd healix-v0.1.0-linux-x86_64
 sh install.sh                    # for you, in ~/.local
 sudo sh install.sh --system      # for everybody, in /usr/local
-sudo dpkg -i healix_0.1.0_amd64.deb
+sudo dpkg -i healix_0.1.0_amd64.deb                          # Linux only
 sudo rpm -i healix-0.1.0-1.x86_64.rpm
 ```
 
@@ -52,7 +79,7 @@ Keys are given as references: `env:NAME`, `file:/path` or `command:program args`
 
 ## Where things are
 
-| | Linux | Windows |
+| | Linux, macOS | Windows |
 | --- | --- | --- |
 | Configuration | `~/.config/healix` | `%APPDATA%\healix` |
 | Data | `~/.local/share/healix` | `%LOCALAPPDATA%\healix\data` |
@@ -70,6 +97,8 @@ healix service install                      # systemd, your account
 sudo healix service install --system --account healix
 healix service status
 ```
+
+There is no service for macOS (launchd) yet; use `healix daemon start` there.
 
 A user service stops at logout unless `loginctl enable-linger` is set.
 With `--home DIR`, `DIR/config/environment` may hold `NAME=value` lines for

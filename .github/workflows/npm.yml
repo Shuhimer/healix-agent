@@ -1,0 +1,54 @@
+# Publishes the npm packages of a release once a person has published it. They
+# are the files that were built, tested and attested there; nothing is built
+# here. Versions that npm already has are skipped, so it can run again.
+#
+# npm trusts this workflow by name (trusted publishing). Only the first
+# publication of each package needs the secret NPM_TOKEN; see
+# docs/operations/release.md.
+name: npm
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag: { description: "Published release, such as v0.1.0", required: true }
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Files of the release
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
+          gh release download "$TAG" --pattern '*.tgz' --pattern SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          test "$(ls healix-agent-*.tgz | wc -l)" = 7
+          for f in *.tgz; do gh attestation verify "$f" --repo "$GH_REPO"; done
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, registry-url: "https://registry.npmjs.org" }
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          v=${TAG#v}
+          case $v in *-*) tag=next ;; *) tag=latest ;; esac
+          # The one that people install comes last, when all it needs is there.
+          for f in healix-agent-*-*-"$v".tgz "healix-agent-$v.tgz"; do
+            name=${f%-"$v".tgz}
+            if [ "$(npm view "$name@$v" version 2>/dev/null)" = "$v" ]; then
+              echo "$name $v is already there"
+            else
+              npm publish "./$f" --access public --provenance --tag "$tag"
+            fi
+          done

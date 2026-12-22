@@ -1,7 +1,8 @@
 //! The authority on what may run. The model proposes; this module decides.
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use healix_core::config::{Config, Profile};
 use healix_core::{Paths, brand};
+use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use healix_storage::Db;
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
@@ -104,7 +105,9 @@ impl PolicyEngine {
     pub fn new(config: &Config, paths: &Paths, db: Db) -> anyhow::Result<Self> {
         let mut set = GlobSetBuilder::new();
         for p in &config.policy.deny_paths {
-            set.add(Glob::new(&expand_home(p))?);
+            let p = expand_home(p);
+            let mut g = GlobBuilder::new(&p);
+            set.add(g.case_insensitive(CASE_INSENSITIVE_PATHS).build()?);
         }
         let mut protected = vec![
             normalize(&paths.config_dir),
@@ -142,13 +145,16 @@ impl PolicyEngine {
     pub fn path_denied(&self, p: &Path) -> bool {
         let p = normalize(p);
         let slashed = p.to_string_lossy().replace('\\', "/");
-        self.denied.is_match(&p) || self.denied.is_match(&slashed) || self.is_secret_store(&p)
+        self.denied.is_match(&p)
+            || self.denied.is_match(&slashed)
+            || familiar_path(&p).is_some_and(|p| self.denied.is_match(p))
+            || self.is_secret_store(&p)
     }
 
     /// Configuration and state directories. Artifacts and logs may be read.
     fn is_secret_store(&self, p: &Path) -> bool {
         let db = self.db.path();
-        !db.as_os_str().is_empty() && p.to_string_lossy().starts_with(&*normalize(db).to_string_lossy())
+        !db.as_os_str().is_empty() && fold(p).starts_with(&fold(&normalize(db)))
     }
 
     fn is_protected(&self, p: &Path) -> bool {
@@ -269,11 +275,16 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 }
 
 fn is_under(p: &Path, dir: &Path) -> bool {
-    if cfg!(windows) {
-        let l = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        return l(p).starts_with(l(dir));
+    if CASE_INSENSITIVE_PATHS {
+        return Path::new(&fold(p)).starts_with(fold(dir));
     }
     p.starts_with(dir)
+}
+
+/// For comparing names as the file system does.
+fn fold(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if CASE_INSENSITIVE_PATHS { s.to_lowercase() } else { s.into_owned() }
 }
 
 #[cfg(test)]
@@ -308,6 +319,21 @@ mod tests {
     }
     fn denies(d: &Decision) -> bool {
         matches!(d, Decision::Deny { .. })
+    }
+
+    #[test]
+    fn another_spelling_of_a_name_opens_nothing() {
+        let e = env(|_| {});
+        let db = e.db.path().to_path_buf();
+        assert!(e.engine.path_denied(&db));
+        assert!(e.engine.path_denied(&e.dir.path().join("ws/.ssh/new")));
+        assert!(e.engine.path_denied(Path::new("/etc/shadow")) || cfg!(windows));
+        let config = e.dir.path().join("home/CONFIG/new.toml");
+        let d = e.engine.decide("t", &Assessment::new(Risk::R2, "w").writes(config), Profile::Autonomous, e.dir.path());
+        assert_eq!(denies(&d), CASE_INSENSITIVE_PATHS);
+        assert_eq!(e.engine.path_denied(&e.dir.path().join("ws/.SSH/new")), CASE_INSENSITIVE_PATHS);
+        let upper = db.with_file_name(db.file_name().unwrap().to_string_lossy().to_uppercase() + "-new");
+        assert_eq!(e.engine.path_denied(&upper), CASE_INSENSITIVE_PATHS);
     }
 
     #[test]

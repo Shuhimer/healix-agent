@@ -1,7 +1,7 @@
 # HEALIX
 
 HEALIX is a coding agent for the terminal that can keep working when you leave.
-It is one executable for Linux and Windows. It reads and changes code, runs
+It is one executable for Linux, macOS and Windows. It reads and changes code, runs
 programs, and, if you want, watches your systems: monitors, schedules,
 incidents, pre-approved repairs and reports.
 
@@ -21,7 +21,15 @@ What has been tested, and what has not, is in [PROGRESS.md](PROGRESS.md).
 
 ## Install
 
-Release archives contain an installer that works offline:
+With npm, on Linux, macOS and Windows, x64 and arm64:
+
+```sh
+npm install -g healix-agent
+```
+
+Nothing has been published yet; until then, build it from source.
+
+Release archives contain an installer that needs neither npm nor a network:
 
 ```sh
 tar -xzf healix-v0.1.0-linux-x86_64.tar.gz

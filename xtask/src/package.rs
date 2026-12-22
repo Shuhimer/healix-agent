@@ -59,7 +59,13 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
     let dist = root().join("dist");
     std::fs::create_dir_all(&dist)?;
 
-    let os = if windows { "windows" } else { "linux" };
+    let os = if windows {
+        "windows"
+    } else if target.contains("darwin") {
+        "macos"
+    } else {
+        "linux"
+    };
     let base = format!("{NAME}-v{}-{os}-{arch}", version());
     let mut files: Vec<(String, Vec<u8>, u32)> =
         vec![(format!("{NAME}{}", if windows { ".exe" } else { "" }), bytes.clone(), 0o755)];
@@ -82,7 +88,7 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
         zip(&p, &files)?;
         made.push(p);
         if output("wix", &["--version"]).is_some() {
-            made.push(msi(&exe, &dist, &base)?);
+            made.push(msi(&exe, arch, &dist, &base)?);
         } else {
             println!("no MSI: the WiX tool is not installed");
         }
@@ -91,13 +97,18 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
         let inside: Vec<_> = files.iter().map(|(n, b, m)| (format!("{base}/{n}"), b.clone(), *m)).collect();
         std::fs::write(&p, tar_gz(&inside)?)?;
         made.push(p);
-        made.push(deb(&files, arch, &dist)?);
-        if output("rpmbuild", &["--version"]).is_some() {
+        if os == "linux" {
+            made.push(deb(&files, arch, &dist)?);
+        }
+        if os != "linux" {
+            // The archive and npm are the ways to install here.
+        } else if output("rpmbuild", &["--version"]).is_some() {
             made.push(rpm(&files, arch, &dist)?);
         } else {
             println!("no RPM: rpmbuild is not installed");
         }
     }
+    made.extend(crate::npm::packages(target, &bytes, &dist)?);
     let sbom = dist.join(format!("{base}.cdx.json"));
     std::fs::write(&sbom, serde_json::to_string_pretty(&bill_of_materials(target)?)?)?;
     made.push(sbom);
@@ -124,7 +135,7 @@ fn sha256(b: &[u8]) -> String {
     sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn tar_gz(files: &[(String, Vec<u8>, u32)]) -> Result<Vec<u8>> {
+pub fn tar_gz(files: &[(String, Vec<u8>, u32)]) -> Result<Vec<u8>> {
     let mut t = tar::Builder::new(GzEncoder::new(vec![], Compression::best()));
     // dpkg creates no directory that is not listed.
     let mut dirs = std::collections::BTreeSet::new();
@@ -248,12 +259,13 @@ fn rpm(files: &[(String, Vec<u8>, u32)], arch: &str, dist: &Path) -> Result<Path
     Ok(to)
 }
 
-fn msi(exe: &Path, dist: &Path, base: &str) -> Result<PathBuf> {
+fn msi(exe: &Path, arch: &str, dist: &Path, base: &str) -> Result<PathBuf> {
     let p = dist.join(format!("{base}.msi"));
     let (v, e) = (format!("Version={}", version()), format!("Exe={}", exe.display()));
+    let arch = if arch == "aarch64" { "arm64" } else { "x64" };
     run(
         "wix",
-        &["build", "packaging/windows/healix.wxs", "-arch", "x64", "-d", &v, "-d", &e, "-o", &p.display().to_string()],
+        &["build", "packaging/windows/healix.wxs", "-arch", arch, "-d", &v, "-d", &e, "-o", &p.display().to_string()],
     )?;
     Ok(p)
 }

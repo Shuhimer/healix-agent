@@ -21,5 +21,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Monitors, schedules, incidents, pre-approved remediation, notifications,
   reports and learning from incidents.
 - English and Korean interface.
+- npm package `healix-agent` for Linux, macOS and Windows, x64 and arm64.
+- Archives for macOS, and for Windows on ARM.
 - Archives for Linux (x86_64, aarch64) and Windows (x86_64), deb, rpm, MSI,
   container and Kubernetes examples.

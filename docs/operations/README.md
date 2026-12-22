@@ -1,6 +1,7 @@
 # Operations
 
 [Remote hosts](remote.md) · [Performance](performance.md) ·
+[Releasing](release.md) ·
 [Troubleshooting](../troubleshooting/README.md)
 
 ## From a check to a report
