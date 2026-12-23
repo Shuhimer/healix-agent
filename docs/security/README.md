@@ -6,7 +6,8 @@ The model, risk classes, limits and how to report problems are in
 ## A careful daemon
 
 - Its own account, not root or an administrator:
-  `healix service install --system --account healix`.
+  `healix service install --system --account healix`, with a program that only
+  root can replace ([installation](../installation/README.md#as-a-service)).
 - `"daemon_profile": "supervised"` in `healix.policy`, or `read_only` if it only watches.
 - `"restrict_reads": true` and `allow_hosts` for the services it needs.
 - Remediation through small programs with `sudo` rules for exactly those,

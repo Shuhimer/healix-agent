@@ -132,12 +132,24 @@ impl Paths {
     }
 }
 
+/// A file with variables for a service, which a person may write before
+/// anything else is there.
+pub const ENVIRONMENT: &str = "environment";
+
+/// Whether a directory is in use, and not only prepared with `ENVIRONMENT`.
+fn used(root: &Path) -> bool {
+    match std::fs::read_dir(root) {
+        Ok(d) => d.into_iter().any(|e| e.map_or(true, |e| e.file_name() != ENVIRONMENT)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Move what an earlier version left to `root`, once. Nothing is copied or
 /// deleted. If it cannot be moved now, the old places stay in use.
 fn adopt(old: Paths, root: &Path) -> Paths {
     let new = Paths::under(root);
     let there = |p: &Path| p.join("settings.json").exists() || p.join("config.toml").exists();
-    if root.exists() || !(there(&old.config_dir) || old.database().exists()) {
+    if used(root) || !(there(&old.config_dir) || old.database().exists()) {
         return new;
     }
     // Git and stored sessions know worktrees by their full path.
@@ -149,11 +161,18 @@ fn adopt(old: Paths, root: &Path) -> Paths {
     if lock.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
         return old;
     }
+    // Two files with variables: only a person can tell which one is right.
+    if root.join(ENVIRONMENT).exists() && old.config_dir.join(ENVIRONMENT).exists() {
+        return old;
+    }
     let stage = root.with_extension(format!("{}.tmp", std::process::id()));
+    let aside = root.with_extension(format!("{}.old", std::process::id()));
     let moves = [
         (old.config_dir.clone(), stage.clone()),
         (old.data_dir.clone(), stage.join("data")),
         (old.log_dir.clone(), stage.join("logs")),
+        (root.to_path_buf(), aside.clone()),
+        (aside.join(ENVIRONMENT), stage.join(ENVIRONMENT)),
         (stage.clone(), root.to_path_buf()),
     ];
     let mut done: Vec<&(PathBuf, PathBuf)> = vec![];
@@ -169,10 +188,11 @@ fn adopt(old: Paths, root: &Path) -> Paths {
             // Only if it is empty.
             let _ = std::fs::remove_dir(&stage);
             // Perhaps another process was faster.
-            return if root.exists() { Paths::under(root) } else { old };
+            return if used(root) { Paths::under(root) } else { old };
         }
         done.push(m);
     }
+    let _ = std::fs::remove_dir(&aside);
     private(root);
     Paths::under(root)
 }
@@ -240,8 +260,21 @@ mod tests {
         assert!(old.config_file().exists() && old.database().exists() && !root.exists());
         std::fs::remove_dir_all(old.config_dir.join("data")).unwrap();
 
+        // A file with variables is not an installation, and comes along.
+        put(root.join(ENVIRONMENT));
+        put(old.config_dir.join(ENVIRONMENT));
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        std::fs::remove_file(old.config_dir.join(ENVIRONMENT)).unwrap();
+        std::fs::create_dir_all(old.config_dir.join("logs/in-the-way")).unwrap();
+        put(old.log_dir.join("x"));
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        assert!(root.join(ENVIRONMENT).exists() && old.database().exists());
+        std::fs::remove_dir_all(old.config_dir.join("logs")).unwrap();
+
         let new = adopt(old.clone(), &root);
         assert_eq!(new.config_file(), root.join("settings.json"));
+        assert!(root.join(ENVIRONMENT).exists());
+        assert_eq!(std::fs::read_dir(d.path().join("home")).unwrap().count(), 1, "nothing is left beside it");
         assert!(new.config_file().exists() && new.database().exists() && new.user_skills().join("a").exists());
         assert!(!old.config_dir.exists() && !old.data_dir.exists());
         // What appears in the old place later is left alone.

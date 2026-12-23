@@ -263,6 +263,14 @@ fn updates_are_found_and_requested() {
         run(&["update"], &[]);
         assert!(!request.exists(), "{v}");
     }
+    // A daemon without a service is started again without one.
+    version("99.0.0");
+    e.daemon();
+    let (code, t) = run(&["update", "--restart"], &[]);
+    assert_eq!(code, Some(0), "{t}");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
+    assert_eq!(v["then"], json!(["daemon", "start"]));
+    assert!(!e.run(&["daemon", "status"]).status.success());
     assert_eq!(e.run(&["update"]).status.code(), Some(2), "not installed with npm");
 }
 

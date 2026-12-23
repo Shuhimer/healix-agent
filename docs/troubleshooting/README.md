@@ -20,4 +20,6 @@ Start with `healix doctor --online`, then `healix logs` or `-v`.
 | Service on Windows cannot read keys | It does not see user variables. Use `file:` or machine variables. |
 | User service stops at logout (Linux) | `loginctl enable-linger`. |
 | Service on macOS finds no programs of Homebrew, or no keys | Put them in `~/.healix/environment`, see [installation](../installation/README.md#as-a-service). |
-| `the service does not stay up` (macOS) | The message ends with what the daemon said last. Often another one runs already: `healix daemon stop`, then `healix service start`. |
+| `the service does not stay up` (macOS) | The message ends with what the daemon said last. Correct that, then `healix service start`. |
+| `cannot be a machine-wide service` | The program or a directory above it can be changed by others than root. Install it with `sudo sh install.sh --system`, see [installation](../installation/README.md#as-a-service). |
+| `a daemon that this service did not start already uses ...` | `healix daemon stop`, then the command again. |

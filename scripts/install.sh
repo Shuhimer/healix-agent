@@ -36,24 +36,47 @@ bin=$prefix/bin
 old=$bin/healix
 kept=$prefix/lib/healix/healix.previous
 
-running() { [ -x "$old" ] && "$old" daemon status >/dev/null 2>&1; }
-# Work under way ends in a resumable state and goes on with the new version.
-restart=0
 scope=''
 if [ $system = 1 ]; then scope=--system; fi
+# Knows more than an old version does. Both are the same after a rollback.
+asked=$here/healix
+if [ $rollback = 1 ] || [ ! -x "$asked" ]; then asked=$old; fi
+
+running() { [ -x "$old" ] && "$old" daemon status >/dev/null 2>&1; }
+# Work under way ends in a resumable state and goes on with the new version.
+# What ran before: service, daemon or nothing.
+ran=''
 stop() {
+    [ -x "$old" ] || return 0
+    if [ $system = 1 ]; then
+        # Never the daemon itself: sudo may keep HOME, and it would be the one
+        # of whoever called this.
+        "$old" service status --system >/dev/null 2>&1 || return 0
+        ran=service
+        "$old" service stop --system >/dev/null
+        return 0
+    fi
     running || return 0
-    # One that the service manager started goes back to it.
-    if "$old" service status $scope >/dev/null 2>&1; then restart=service; else restart=daemon; fi
+    # That of the machine has a program of its own.
+    if "$asked" service status --system --daemon >/dev/null 2>&1; then return 0; fi
+    if "$asked" service status --daemon >/dev/null 2>&1; then ran=service; else ran=daemon; fi
     "$old" daemon stop >/dev/null
 }
 start() {
-    # Registering the service starts it, and there can only be one daemon.
-    if [ $restart = 0 ] || [ $service = 1 ] || running; then return 0; fi
+    how=$ran
+    ran=''
+    case $how in
+        '') return 0 ;;
+        service) if "$old" service start $scope; then return 0; fi ;;
+    esac
+    if [ $system = 1 ]; then return 1; fi
     # A version from before may not know this kind of service.
-    if [ $restart = service ] && "$old" service start $scope; then return 0; fi
-    "$old" daemon start
+    running || "$old" daemon start
 }
+# However this ends, what ran before runs again.
+trap 'code=$?; trap - EXIT; start || code=1; exit $code' EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
 
 if [ $rollback = 1 ]; then
     service=0
@@ -81,11 +104,13 @@ if [ -d "$c" ]; then
     cp "$c/_healix" "$prefix/share/zsh/site-functions/_healix"
     cp "$c/healix.fish" "$prefix/share/fish/vendor_completions.d/healix.fish"
 fi
-start
 echo "installed $("$old" version | head -n 1) in $bin"
 if [ $service = 1 ]; then
+    # Starts it as well.
     "$old" service install $scope
+    ran=''
 fi
+start
 case ":$PATH:" in
     *":$bin:"*) ;;
     *) echo "add $bin to PATH: export PATH=\"$bin:\$PATH\"" ;;

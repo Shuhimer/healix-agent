@@ -4,6 +4,8 @@
 mod harness;
 mod npm;
 mod package;
+#[cfg(all(test, unix))]
+mod scripts;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};

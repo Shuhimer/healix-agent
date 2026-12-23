@@ -4,12 +4,68 @@
 //! fine. On macOS it tests the service of the user without root.
 mod common;
 use common::*;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 fn kill(pid: &str) {
     let k = if cfg!(windows) { vec!["taskkill", "/F", "/PID", pid] } else { vec!["kill", "-9", pid] };
     let o = Command::new(k[0]).args(&k[1..]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// The program that is registered, with its service.
+struct Service<'a> {
+    e: &'a Env,
+    exe: PathBuf,
+    /// A copy that belongs to root, as a service of the machine must.
+    own: Option<PathBuf>,
+    system: bool,
+}
+impl<'a> Service<'a> {
+    fn new(e: &'a Env) -> Self {
+        let system = !cfg!(target_os = "macos") || healix_platform::sys::is_privileged();
+        println!("measured: {} service", if system { "a machine-wide" } else { "a user's" });
+        if !system || cfg!(windows) {
+            return Self { e, exe: BIN.into(), own: None, system };
+        }
+        let dir = if cfg!(target_os = "macos") { "/Library" } else { "/var/lib" };
+        let dir = Path::new(dir).join(format!("healix-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = dir.join("bin/healix");
+        std::fs::copy(BIN, &exe).unwrap();
+        #[cfg(unix)]
+        for p in [&dir, &dir.join("bin"), &exe] {
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        Self { e, exe, own: Some(dir), system }
+    }
+    fn run_as(&self, exe: &Path, args: &[&str]) -> Output {
+        let mut c = Command::new(exe);
+        c.args(args).current_dir(self.e.work()).env("HEALIX_HOME", self.e.home()).env("NO_COLOR", "1");
+        if self.system {
+            c.arg("--system");
+        }
+        c.stdin(std::process::Stdio::null()).output().unwrap()
+    }
+    fn run(&self, verb: &str) -> Output {
+        self.run_as(&self.exe, &["--json", "service", verb])
+    }
+    fn ok(&self, verb: &str) {
+        let o = self.run(verb);
+        assert!(o.status.success(), "service {verb}: {o:?}");
+    }
+    fn status(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.run("status").stdout).unwrap()
+    }
+}
+// Uninstalled even if the test fails.
+impl Drop for Service<'_> {
+    fn drop(&mut self) {
+        let _ = self.run("uninstall");
+        if let Some(d) = &self.own {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }
 
 #[test]
@@ -21,27 +77,37 @@ fn the_service_manager_supervises_the_daemon() {
         "set HEALIX_TEST_DISPOSABLE=1 on a disposable machine"
     );
     let e = Env::new();
-    let system = !cfg!(target_os = "macos") || healix_platform::sys::is_privileged();
-    println!("measured: {} service", if system { "a machine-wide" } else { "a user's" });
-    let service = |verb| if system { vec!["service", verb, "--system"] } else { vec!["service", verb] };
-    // Uninstalled even if the test fails.
-    struct Clean<'a>(&'a Env, Vec<&'a str>);
-    impl Drop for Clean<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.run(&self.1);
-        }
+    let service = Service::new(&e);
+    let answers = || e.run(&["daemon", "status"]).status.success().then_some(());
+    let pid = || e.json(&["daemon", "status"])["pid"].clone();
+    if service.own.is_some() {
+        // Root must not be made to run what others can replace.
+        let loose = e.dir.path().join("healix");
+        std::fs::copy(BIN, &loose).unwrap();
+        let o = service.run_as(&loose, &["service", "install"]);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("others than root"), "{o:?}");
+        assert_eq!(service.status()["installed"], false);
     }
-    let clean = Clean(&e, service("uninstall"));
-    e.ok(&service("install"));
-    wait("the service answers", || e.run(&["daemon", "status"]).status.success().then_some(()));
-    let s = e.json(&service("status"));
+    // One directory, one daemon.
+    e.ok(&["daemon", "start"]);
+    let o = service.run("install");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("daemon stop"), "{o:?}");
+    assert_eq!(service.status()["installed"], false);
+    assert!(!service.run_as(&service.exe, &["service", "status", "--daemon"]).status.success());
+    e.ok(&["daemon", "stop"]);
+
+    service.ok("install");
+    wait("the service answers", answers);
+    let s = service.status();
     assert_eq!((&s["installed"], &s["running"]), (&true.into(), &true.into()), "{s}");
+    assert_eq!(s["pid"], pid());
+    assert!(service.run_as(&service.exe, &["service", "status", "--daemon"]).status.success());
     e.ok(&["session", "create", "kept", "--cwd", e.work().to_str().unwrap()]);
     let t = e.json(&["run", "--session", "kept", "--background", "hello"]);
     e.wait_task(t["id"].as_str().unwrap(), "completed");
 
     // Killed: the manager starts it again, and nothing is lost.
-    let old = e.json(&["daemon", "status"])["pid"].to_string();
+    let old = pid().to_string();
     kill(&old);
     let new = wait("the manager restarts it", || {
         let o = e.run(&["--json", "daemon", "status"]);
@@ -52,66 +118,86 @@ fn the_service_manager_supervises_the_daemon() {
     println!("measured: process {old} was replaced by {new}");
     assert!(e.ok(&["session", "list"]).contains("kept"));
 
-    e.ok(&service("stop"));
-    wait("stopped", || (!e.run(&["daemon", "status"]).status.success()).then_some(()));
-    e.ok(&service("start"));
-    wait("started", || e.run(&["daemon", "status"]).status.success().then_some(()));
+    service.ok("stop");
+    wait("stopped", || answers().is_none().then_some(()));
+    service.ok("start");
+    wait("started", answers);
     // Installing again is an upgrade, not an error.
-    e.ok(&service("install"));
+    service.ok("install");
+    wait("installed again", answers);
     #[cfg(target_os = "macos")]
-    on_macos(&e, system, &service);
-    drop(clean);
-    let s: serde_json::Value =
-        serde_json::from_slice(&e.run(&[vec!["--json"], service("status")].concat()).stdout).unwrap();
+    on_macos(&service);
+    #[cfg(not(target_os = "macos"))]
+    {
+        service.ok("uninstall");
+        assert!(e.home().join("data/healix.db").exists(), "removal keeps the data");
+    }
+    let s = service.status();
     assert_eq!(s["installed"], false, "{s}");
-    // On macOS the purge above has deleted it.
-    assert!(cfg!(target_os = "macos") || e.home().join("data/healix.db").exists(), "removal keeps the data");
 }
 
-/// What only launchd has: its files, repeated steps, a program that is replaced
-/// while it runs, and removal with everything.
+/// What only launchd has: its files, repeated steps, stopping during work, a
+/// program that is replaced while it runs, and removal with everything.
 #[cfg(target_os = "macos")]
-fn on_macos(e: &Env, system: bool, service: &dyn Fn(&'static str) -> Vec<&'static str>) {
+fn on_macos(service: &Service) {
     use std::os::unix::fs::MetadataExt;
+    let e = service.e;
     let pid = || e.json(&["daemon", "status"])["pid"].to_string();
+    let answers = || e.run(&["daemon", "status"]).status.success().then_some(());
     for verb in ["start", "stop", "stop", "start", "uninstall", "uninstall"] {
-        e.ok(&service(verb));
+        service.ok(verb);
     }
-    assert!(!e.run(&["daemon", "status"]).status.success(), "uninstalling ends the daemon");
+    assert!(answers().is_none(), "uninstalling ends the daemon");
     assert!(e.home().join("data/healix.db").exists(), "removal keeps the data");
+    service.ok("install");
+    wait("installed anew", answers);
 
-    // Installed from a copy, which an upgrade then replaces.
-    let prefix = e.dir.path().join("내 programs");
-    let exe = prefix.join("bin/healix");
-    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    std::fs::copy(BIN, &exe).unwrap();
+    // It has time to bring its work to an end, and goes on with it afterwards.
+    let t = e.json(&["run", "--session", "kept", "--background", "slow"]);
+    let id = t["id"].as_str().unwrap();
+    e.wait_task(id, "running");
+    service.ok("stop");
+    assert!(answers().is_none());
+    service.ok("start");
+    wait("started after the interruption", answers);
+    e.wait_task(id, "completed");
+
+    // Installed from a prefix, where an upgrade then replaces the program.
     let ok = |c: &mut Command| {
         let o = c.env("HEALIX_HOME", e.home()).output().unwrap();
         assert!(o.status.success(), "{c:?}: {o:?}");
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
-    ok(Command::new(&exe).args(service("install")));
-    wait("the copy answers", || e.run(&["daemon", "status"]).status.success().then_some(()));
-    let old = pid();
-    let new = exe.with_extension("new");
-    std::fs::copy(BIN, &new).unwrap();
-    std::fs::rename(&new, &exe).unwrap();
-    ok(Command::new(&exe).args(service("install")));
-    wait("the new one answers", || e.run(&["daemon", "status"]).status.success().then_some(()));
-    assert_ne!(pid(), old);
+    let prefix = service.own.clone().unwrap_or_else(|| e.dir.path().join("내 programs"));
+    let exe = prefix.join("bin/healix");
+    let copy = || {
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let new = exe.with_extension("new");
+        std::fs::copy(BIN, &new).unwrap();
+        std::fs::rename(&new, &exe).unwrap();
+        let o = service.run_as(&exe, &["service", "install"]);
+        assert!(o.status.success(), "{o:?}");
+        wait("the copy answers", answers);
+        pid()
+    };
+    let first = copy();
+    assert_ne!(first, copy());
     assert!(e.ok(&["session", "list"]).contains("kept"));
 
-    let home = std::path::PathBuf::from(if system { "/".into() } else { std::env::var("HOME").unwrap() });
-    let kind = if system { "LaunchDaemons" } else { "LaunchAgents" };
+    let home = PathBuf::from(if service.system { "/".into() } else { std::env::var("HOME").unwrap() });
+    let kind = if service.system { "LaunchDaemons" } else { "LaunchAgents" };
     let plist = home.join("Library").join(kind).join(format!("{}.plist", healix_core::brand::SERVICE_LABEL));
     ok(Command::new("/usr/bin/plutil").arg("-lint").arg(&plist));
     let m = plist.metadata().unwrap();
     assert_eq!(m.mode() & 0o777, 0o644);
-    assert_eq!(m.uid() == 0, system);
+    assert_eq!(m.uid() == 0, service.system);
 
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/uninstall.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/uninstall.sh");
     let mut c = Command::new("/bin/sh");
     c.arg(script).arg("--purge").arg("--prefix").arg(&prefix);
-    println!("{}", ok(if system { c.arg("--system") } else { &mut c }));
+    println!("{}", ok(if service.system { c.arg("--system") } else { &mut c }));
     assert!(!plist.exists() && !exe.exists() && !e.home().exists());
+    // For the last questions of this test and for cleaning up.
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &exe).unwrap();
 }

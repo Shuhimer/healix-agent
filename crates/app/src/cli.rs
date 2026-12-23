@@ -411,7 +411,7 @@ pub enum ServiceCmd {
         /// Machine-wide instead of for this user (Linux, macOS)
         #[arg(long)]
         system: bool,
-        /// Account to run as
+        /// Account to run as. Kept from the last installation if not given
         #[arg(long)]
         account: Option<String>,
         #[arg(long)]
@@ -435,6 +435,10 @@ pub enum ServiceCmd {
     Status {
         #[arg(long)]
         system: bool,
+        /// Succeed only if this service runs the daemon that commands here talk
+        /// to. For the installer
+        #[arg(long, hide = true)]
+        daemon: bool,
     },
     #[command(hide = true)]
     Run,

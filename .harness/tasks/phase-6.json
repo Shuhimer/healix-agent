@@ -148,13 +148,20 @@
       "Each step can be repeated; installing again uses the new program",
       "It works at the desktop and over SSH",
       "No secret is in the property list",
+      "A service of the machine runs only what root alone can change",
+      "An upgrade gives a daemon back to what ran it, also if a step fails",
       "Removal leaves nothing of the service"
     ],
     "status": "implemented",
     "tests": [
       "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon",
       "crates/platform/src/launchd.rs::every_step_can_be_repeated",
-      "crates/platform/src/launchd.rs::property_list_escapes_and_names_everything"
+      "crates/platform/src/launchd.rs::a_daemon_that_needs_time_to_end_gets_it",
+      "crates/platform/src/launchd.rs::property_list_escapes_and_names_everything",
+      "crates/platform/src/sys.rs::a_program_that_others_can_change_is_recognized",
+      "xtask/src/scripts.rs::an_upgrade_leaves_running_what_ran",
+      "xtask/src/scripts.rs::registering_a_service_never_ends_without_a_daemon",
+      "xtask/src/scripts.rs::for_the_machine_only_its_service_is_touched"
     ],
     "verify": [
       "cargo xtask test-service"
@@ -162,7 +169,9 @@
     "files": [
       "crates/platform/src/launchd.rs",
       "crates/platform/src/service.rs",
-      "docs/adr/0048-a-service-with-launchd.md"
+      "docs/adr/0048-a-service-with-launchd.md",
+      "scripts/install.sh",
+      "xtask/src/scripts.rs"
     ],
     "limitations": [
       "Not yet run on macOS; written on Linux with a stand-in for launchctl",

@@ -23,7 +23,71 @@ pub struct ServiceStatus {
     pub manager: String,
     pub installed: bool,
     pub running: bool,
+    /// Its process, if one runs.
+    pub pid: Option<u32>,
     pub detail: String,
+}
+
+/// What an installation was told to use, for keeping it in the next one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registered {
+    pub home: Option<PathBuf>,
+    pub account: Option<String>,
+}
+
+/// Read a unit that `systemd_unit` wrote.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn registered_unit(text: &str) -> Registered {
+    let home = format!("Environment=\"{}=", brand::env_name("HOME"));
+    let mut r = Registered::default();
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix(&home).and_then(|h| h.strip_suffix('"')) {
+            r.home = Some(h.replace("%%", "%").into());
+        } else if let Some(u) = l.strip_prefix("User=") {
+            r.account = Some(u.into());
+        }
+    }
+    r
+}
+
+/// The directory in the command line that the Windows service was given.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registered_command(line: &str) -> Option<PathBuf> {
+    let rest =
+        line.split_once(" service run --home ").or_else(|| line.split_once(" service run \"--home\" "))?.1.trim();
+    let home = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(rest);
+    (!home.is_empty()).then(|| home.into())
+}
+
+/// Home directory and number of the account that a machine-wide service runs
+/// as, by default root.
+#[cfg(unix)]
+pub fn account(name: Option<&str>) -> Result<(PathBuf, u32)> {
+    let name = name.unwrap_or("root");
+    let u = nix::unistd::User::from_name(name)?.with_context(|| format!("there is no account {name}"))?;
+    Ok((u.dir, u.uid.as_raw()))
+}
+#[cfg(not(unix))]
+pub fn account(_: Option<&str>) -> Result<(PathBuf, u32)> {
+    bail!("accounts have no fixed directory here")
+}
+
+/// A machine-wide service runs as root, or decides what an account does. So
+/// nobody else may be able to replace its program.
+#[cfg(unix)]
+fn own_program(o: &InstallOptions) -> Result<InstallOptions> {
+    let mut o = o.clone();
+    if o.system {
+        o.exe = crate::sys::only_root_can_change(&o.exe).with_context(|| {
+            format!(
+                "{} cannot be a machine-wide service; install it for everybody with `sudo sh install.sh --system` \
+                 and register that one. If others can write to /usr/local, add `--prefix /opt/{}`",
+                o.exe.display(),
+                brand::BIN_NAME
+            )
+        })?;
+    }
+    Ok(o)
 }
 
 /// Generated unit file; separate from installation so it can be inspected.
@@ -139,6 +203,7 @@ mod imp {
         if o.system && !crate::sys::is_privileged() {
             bail!("a machine-wide service needs root; run with sudo, or omit --system");
         }
+        let o = &own_program(o)?;
         let path = unit_path(o.system)?;
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
@@ -175,11 +240,24 @@ mod imp {
         let manager = match available() {
             Ok(m) => m,
             Err(e) => {
-                return Ok(ServiceStatus { manager: "none".into(), installed, running: false, detail: e.to_string() });
+                return Ok(ServiceStatus {
+                    manager: "none".into(),
+                    installed,
+                    running: false,
+                    pid: None,
+                    detail: e.to_string(),
+                });
             }
         };
         let detail = systemctl(system, &["is-active", &unit_name()]).unwrap_or_else(|e| e.to_string());
-        Ok(ServiceStatus { manager, installed, running: detail == "active", detail })
+        let pid = systemctl(system, &["show", "--property", "MainPID", "--value", &unit_name()]);
+        let pid = pid.ok().and_then(|p| p.parse().ok()).filter(|p| *p != 0);
+        Ok(ServiceStatus { manager, installed, running: detail == "active", pid, detail })
+    }
+
+    pub fn registered(system: bool) -> Registered {
+        let text = unit_path(system).ok().and_then(|p| std::fs::read_to_string(p).ok());
+        registered_unit(&text.unwrap_or_default())
     }
 
     pub fn dispatch(_: fn(CancellationToken) -> i32) -> Result<()> {
@@ -191,7 +269,7 @@ mod imp {
 mod imp {
     use super::*;
     use crate::launchd::{self, Launchd};
-    use nix::unistd::{User, geteuid};
+    use nix::unistd::geteuid;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::time::Duration;
@@ -236,9 +314,8 @@ mod imp {
             }
             return Ok((home()?, None));
         }
-        let name = o.account.as_deref().unwrap_or("root");
-        let u = User::from_name(name)?.with_context(|| format!("there is no account {name}"))?;
-        Ok((u.dir, Some(u.uid.as_raw())))
+        let (home, uid) = super::account(o.account.as_deref())?;
+        Ok((home, Some(uid)))
     }
 
     pub fn available() -> Result<String> {
@@ -255,6 +332,7 @@ mod imp {
 
     pub fn install(o: &InstallOptions) -> Result<String> {
         let l = mine(o.system)?;
+        let o = &own_program(o)?;
         l.install(&definition(o)?, account(o)?.1, o.start)?;
         Ok(l.plist.display().to_string())
     }
@@ -271,11 +349,16 @@ mod imp {
     pub fn status(system: bool) -> Result<ServiceStatus> {
         let manager = available()?;
         let l = place(system)?;
-        let (running, detail) = match l.loaded()? {
-            Some((domain, j)) => (j.pid.is_some(), format!("{domain}: {}", j.describe())),
-            None => (false, "not loaded".into()),
+        let (pid, detail) = match l.loaded()? {
+            Some((domain, j)) => (j.pid, format!("{domain}: {}", j.describe())),
+            None => (None, "not loaded".into()),
         };
-        Ok(ServiceStatus { manager, installed: l.installed(), running, detail })
+        Ok(ServiceStatus { manager, installed: l.installed(), running: pid.is_some(), pid, detail })
+    }
+
+    pub fn registered(system: bool) -> Registered {
+        let text = place(system).ok().and_then(|l| std::fs::read_to_string(l.plist).ok());
+        launchd::registered(&text.unwrap_or_default())
     }
 
     /// Become the daemon. launchd knows no files with variables, so they are
@@ -285,7 +368,7 @@ mod imp {
             Some(h) => PathBuf::from(h),
             None => home()?.join(format!(".{}", brand::BIN_NAME)),
         };
-        Err(launchd::daemon(&crate::sys::current_exe()?, &root).exec()).context("starting the daemon")
+        Err(launchd::daemon(&crate::sys::current_exe()?, &root)?.exec()).context("starting the daemon")
     }
 }
 
@@ -367,6 +450,13 @@ mod imp {
         Ok(brand::BIN_NAME.into())
     }
 
+    /// The account needs no attention: Windows keeps it if none is given.
+    pub fn registered(_system: bool) -> Registered {
+        let line = open(ServiceAccess::QUERY_CONFIG).ok().and_then(|s| s.query_config().ok());
+        let home = line.and_then(|c| registered_command(&c.executable_path.to_string_lossy()));
+        Registered { home, account: None }
+    }
+
     pub fn uninstall(_system: bool) -> Result<()> {
         let s = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE)?;
         stop_and_wait(&s)?;
@@ -399,15 +489,17 @@ mod imp {
         let manager = available()?;
         Ok(match open(ServiceAccess::QUERY_STATUS) {
             Ok(s) => {
-                let st = s.query_status()?.current_state;
+                let q = s.query_status()?;
+                let st = q.current_state;
                 ServiceStatus {
                     manager,
                     installed: true,
                     running: st == ServiceState::Running,
+                    pid: q.process_id.filter(|p| *p != 0),
                     detail: format!("{st:?}"),
                 }
             }
-            Err(e) => ServiceStatus { manager, installed: false, running: false, detail: format!("{e:#}") },
+            Err(e) => ServiceStatus { manager, installed: false, running: false, pid: None, detail: format!("{e:#}") },
         })
     }
 
@@ -459,11 +551,32 @@ mod imp {
     use windows_service::service::ServiceStatus as ServiceStatus_;
 }
 
-pub use imp::{available, definition, dispatch, install, start, status, stop, uninstall};
+pub use imp::{available, definition, dispatch, install, registered, start, status, stop, uninstall};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_registered_is_found_again() {
+        let mut o = InstallOptions {
+            exe: "/opt/healix".into(),
+            system: true,
+            home: Some("/srv/내 100% healix".into()),
+            account: Some("ops".into()),
+            start: false,
+        };
+        let r = registered_unit(&systemd_unit(&o));
+        assert_eq!((r.home, r.account), (o.home.take(), o.account.take()));
+        assert_eq!(registered_unit(&systemd_unit(&o)), Registered::default());
+        for (line, home) in [
+            (r#""C:\Program Files\healix\healix.exe" service run --home "D:\내 data""#, Some(r"D:\내 data")),
+            (r"C:\healix.exe service run --home C:\ProgramData\healix", Some(r"C:\ProgramData\healix")),
+            (r"C:\healix.exe service run", None),
+        ] {
+            assert_eq!(registered_command(line), home.map(PathBuf::from), "{line}");
+        }
+    }
 
     #[test]
     fn unit_file_quotes_paths() {

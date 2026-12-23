@@ -341,6 +341,18 @@ fn end(app: &App) {
     }
 }
 
+/// How to start the daemon again, which belongs back to a service that ran it:
+/// `Some(true)` is the one of the machine. None if this account may not.
+fn start_again(supervised: Option<bool>, privileged: bool) -> Option<&'static [&'static str]> {
+    match supervised {
+        None => Some(&["daemon", "start"]),
+        Some(false) => Some(&["service", "start"]),
+        Some(true) if !privileged => None,
+        // Windows has only one kind and ignores this.
+        Some(true) => Some(&["service", "start", "--system"]),
+    }
+}
+
 /// `healix update`
 pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     if by_agent() {
@@ -378,9 +390,12 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     }
     let mut request = json!({"version": v, "wait": true});
     if running && restart {
-        crate::daemon::stop(app).await?;
+        // Asked first: without a right to start it again it would stay off.
+        let how = start_again(crate::daemon::supervised(app).await, healix_platform::sys::is_privileged());
+        let how = how.with_context(|| app.lang.tf("update.service_of_machine", &args))?;
         let mut then = home(app)?;
-        then.extend(["daemon".into(), "start".into()]);
+        then.extend(how.iter().map(ToString::to_string));
+        crate::daemon::stop(app).await?;
         request["then"] = json!(then);
     }
     npm.request(&request)?;
@@ -394,6 +409,14 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_goes_back_to_its_service() {
+        assert_eq!(start_again(None, false).unwrap(), ["daemon", "start"]);
+        assert_eq!(start_again(Some(false), false).unwrap(), ["service", "start"]);
+        assert_eq!(start_again(Some(true), true).unwrap(), ["service", "start", "--system"]);
+        assert!(start_again(Some(true), false).is_none());
+    }
 
     #[test]
     fn versions_are_compared_as_numbers() {

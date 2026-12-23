@@ -121,6 +121,22 @@ pub fn current_exe() -> std::io::Result<std::path::PathBuf> {
     Ok(new.filter(|n| cfg!(target_os = "linux") && n.exists()).unwrap_or(p))
 }
 
+/// The file itself, if nobody but root can replace or change it. What root is
+/// to run for good must be like that.
+#[cfg(unix)]
+pub fn only_root_can_change(program: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = program.canonicalize()?;
+    for p in real.ancestors() {
+        let m = p.metadata()?;
+        // Also with the sticky bit: files can be added, which is enough.
+        if m.uid() != 0 || m.mode() & 0o022 != 0 {
+            anyhow::bail!("{} can be changed by others than root", p.display());
+        }
+    }
+    Ok(real)
+}
+
 /// Numeric identifier of a local account.
 #[cfg(unix)]
 pub fn uid_of(user: &str) -> Option<u32> {
@@ -340,6 +356,13 @@ impl FileLock {
     }
 }
 
+impl FileLock {
+    /// Whether another process holds it. Creates nothing.
+    pub fn held(path: &Path) -> bool {
+        std::fs::File::open(path).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+}
+
 /// Tell systemd about readiness or liveness. Does nothing elsewhere.
 pub fn sd_notify(state: &str) {
     #[cfg(target_os = "linux")]
@@ -387,8 +410,27 @@ mod tests {
         let a = FileLock::acquire(&p).unwrap();
         assert!(a.is_some());
         assert!(FileLock::acquire(&p).unwrap().is_none());
+        assert!(FileLock::held(&p));
         drop(a);
+        assert!(!FileLock::held(&p) && !FileLock::held(&d.path().join("none")));
         assert!(FileLock::acquire(&p).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_others_can_change_is_recognized() {
+        use std::os::unix::fs::symlink;
+        assert!(only_root_can_change(Path::new("/bin/sh")).is_ok());
+        // Under a directory where everybody can write, or no longer there.
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("healix");
+        assert!(only_root_can_change(&p).is_err());
+        std::fs::write(&p, "").unwrap();
+        assert!(only_root_can_change(&p).is_err());
+        // A link is as good as what it leads to, which is what counts then.
+        let l = d.path().join("link");
+        symlink("/bin/sh", &l).unwrap();
+        assert_eq!(only_root_can_change(&l).unwrap(), Path::new("/bin/sh").canonicalize().unwrap());
     }
 
     #[tokio::test]

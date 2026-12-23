@@ -1,6 +1,6 @@
 //! The service on macOS, through launchctl. Only the caller in `service.rs` is
 //! bound to macOS, so that all of this can be tested elsewhere.
-use crate::service::InstallOptions;
+use crate::service::{InstallOptions, Registered};
 use anyhow::{Result, bail};
 use healix_core::brand;
 use std::path::Path;
@@ -78,6 +78,16 @@ pub fn plist(o: &InstallOptions, home: &Path, log: &Path) -> Result<String> {
         exe = path(&o.exe)?,
         log = path(log)?,
     ))
+}
+
+/// Read a definition that `plist` wrote.
+pub fn registered(plist: &str) -> Registered {
+    let value = |key: &str| {
+        let v = plist.split_once(&format!("<key>{key}</key>"))?.1.trim_start();
+        let v = v.strip_prefix("<string>")?.split_once("</string>")?.0;
+        Some(v.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+    };
+    Registered { home: value(&brand::env_name("HOME")).map(Into::into), account: value("UserName") }
 }
 
 /// The same definition for a session with or without a desktop.
@@ -169,6 +179,7 @@ pub use control::{Launchd, daemon};
 mod control {
     use super::*;
     use anyhow::Context;
+    use healix_core::paths::ENVIRONMENT;
     use std::ffi::OsString;
     use std::io::ErrorKind;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
@@ -178,10 +189,9 @@ mod control {
 
     /// Exit statuses of launchctl: no such process or service, no such domain.
     const ABSENT: &[i32] = &[3, 112, 113, 125];
-    const IN_PROGRESS: i32 = 36;
-    /// Input/output error, and already in progress: also seen for a moment
-    /// after a job of the same name has gone.
-    const MAYBE_LATER: &[i32] = &[5, IN_PROGRESS, 37];
+    /// Input/output error, now in progress, already in progress: seen while a
+    /// job ends, and for a moment after it.
+    const MAYBE_LATER: &[i32] = &[5, 36, 37];
 
     /// One place where the service can be registered.
     pub struct Launchd {
@@ -197,14 +207,19 @@ mod control {
     }
 
     /// The daemon, with the variables from the files that a person may have
-    /// written. They can be secret and so are never in the property list.
-    pub fn daemon(exe: &Path, root: &Path) -> Command {
+    /// written. They can be secret and so are never in the property list, nor
+    /// in a message.
+    pub fn daemon(exe: &Path, root: &Path) -> Result<Command> {
         let mut c = Command::new(exe);
         c.args(["daemon", "run"]);
-        for f in [root.join("environment"), root.join("config").join("environment")] {
-            c.envs(environment(&std::fs::read_to_string(f).unwrap_or_default()));
+        for f in [root.join(ENVIRONMENT), root.join("config").join(ENVIRONMENT)] {
+            match std::fs::read_to_string(&f) {
+                Ok(t) => c.envs(environment(&t)),
+                Err(e) if e.kind() == ErrorKind::NotFound => &mut c,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", f.display())),
+            };
         }
-        c
+        Ok(c)
     }
 
     impl Launchd {
@@ -257,18 +272,25 @@ mod control {
         }
 
         /// Take the job from launchd, which ends the process, and wait for it.
+        /// The daemon may need a while to bring its work to an end. A second
+        /// `bootout` would only fail, so there is one for each domain.
         fn unload(&self) -> Result<()> {
             let end = Instant::now() + self.limit;
-            while let Some((d, _)) = self.loaded()? {
+            for d in self.domains() {
+                if self.job(&d)?.is_none() {
+                    continue;
+                }
                 let target = format!("{d}/{}", brand::SERVICE_LABEL);
                 let (code, text) = self.ctl(&["bootout", &target])?;
-                if code != 0 && code != IN_PROGRESS && self.job(&d)?.is_some() {
-                    bail!("launchctl bootout {target}: status {code}: {text}");
+                while self.job(&d)?.is_some() {
+                    if code != 0 && !ABSENT.contains(&code) && !MAYBE_LATER.contains(&code) {
+                        bail!("launchctl bootout {target}: status {code}: {text}");
+                    }
+                    if Instant::now() > end {
+                        bail!("the service did not stop within {}s: {text}", self.limit.as_secs());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                if Instant::now() > end {
-                    bail!("the service did not stop within {}s", self.limit.as_secs());
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
             Ok(())
         }
@@ -300,7 +322,10 @@ mod control {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            self.wait_running(&domain, &target)
+            // Otherwise launchd would try it again and again.
+            self.wait_running(&domain, &target).inspect_err(|_| {
+                let _ = self.unload();
+            })
         }
 
         fn wait_running(&self, domain: &str, target: &str) -> Result<()> {
@@ -451,6 +476,15 @@ mod tests {
     }
 
     #[test]
+    fn what_was_registered_is_found_again() {
+        let o = options(true);
+        assert_eq!(registered(&text(true)), Registered { home: o.home, account: o.account });
+        let o = InstallOptions { home: None, ..options(false) };
+        let t = plist(&o, Path::new("/Users/x"), Path::new("/l")).unwrap();
+        assert_eq!(registered(&t), Registered::default());
+    }
+
+    #[test]
     fn a_session_without_a_desktop_is_marked_once() {
         let t = text(false);
         let b = for_session(&t, true);
@@ -524,6 +558,10 @@ print)
     case $2 in
     gui/501) [ -e "$d/desktop" ] || { echo "Domain does not support specified action" >&2; exit 125; } ;;
     *) f=$d/job.$(echo "$2" | tr / .)
+       if [ -e "$f.ending" ]; then
+           n=$(cat "$f.ending")
+           if [ "$n" = 0 ]; then rm "$f" "$f.ending"; else echo $((n - 1)) > "$f.ending"; fi
+       fi
        [ -e "$f" ] || { echo "Could not find service" >&2; exit 113; }
        if [ -e "$d/broken" ]; then echo "x = {"; echo "state = spawn scheduled"; echo "last exit code = 1"; echo "}"
        elif [ -e "$d/lazy" ]; then echo "x = {"; echo "state = not running"; echo "}"
@@ -540,7 +578,12 @@ bootstrap)
 bootout)
     f=$d/job.$(echo "$2" | tr / .)
     [ -e "$f" ] || exit 3
-    if [ -e "$d/slow" ]; then rm "$d/slow"; echo "Operation now in progress" >&2; exit 36; fi
+    [ -e "$d/deny" ] && { echo "Operation not permitted" >&2; exit 1; }
+    [ -e "$f.ending" ] && { echo "Operation already in progress" >&2; exit 37; }
+    if [ -e "$d/slow" ]; then
+        code=$(cat "$d/slow"); rm "$d/slow"; echo 5 > "$f.ending"
+        echo "Not yet" >&2; exit "$code"
+    fi
     rm "$f" ;;
 kickstart) rm -f "$d/lazy" ;;
 enable) ;;
@@ -593,10 +636,10 @@ esac
             let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&f.l.plist), mode(&f.l.log)), (0o644, 0o600));
             // An upgrade ends the old process and waits for that.
-            f.flag("slow");
+            std::fs::write(f.dir.path().join("slow"), "36").unwrap();
             f.flag("busy");
             f.l.install(&text(false), None, true).unwrap();
-            assert_eq!((f.calls("bootout"), f.calls("bootstrap")), (2, 3));
+            assert_eq!((f.calls("bootout"), f.calls("bootstrap")), (1, 3));
             f.l.start().unwrap();
             assert_eq!(f.calls("bootstrap"), 3, "it runs already");
             f.l.stop().unwrap();
@@ -608,6 +651,23 @@ esac
             f.l.uninstall().unwrap();
             f.l.uninstall().unwrap();
             assert!(!f.has(GUI) && !f.l.installed() && !f.l.log.exists());
+        }
+
+        #[test]
+        fn a_daemon_that_needs_time_to_end_gets_it() {
+            for code in ["0", "5", "36", "37"] {
+                let f = Fake::new(false);
+                f.flag("desktop");
+                f.l.install(&text(false), None, true).unwrap();
+                std::fs::write(f.dir.path().join("slow"), code).unwrap();
+                f.l.stop().unwrap();
+                assert!(!f.has(GUI) && f.calls("bootout") == 1, "{code}");
+            }
+            let f = Fake::new(false);
+            f.l.install(&text(false), None, true).unwrap();
+            f.flag("deny");
+            let e = f.l.stop().unwrap_err().to_string();
+            assert!(e.contains("not permitted") && f.has(USER), "{e}");
         }
 
         #[test]
@@ -636,6 +696,7 @@ esac
             std::fs::write(&f.l.log, "error: another daemon already uses it\n\n").unwrap();
             let e = f.l.start().unwrap_err().to_string();
             assert!(e.contains("last exit: 1") && e.contains("another daemon already uses it"), "{e}");
+            assert!(!f.has(USER) && f.l.installed(), "launchd does not go on trying");
         }
 
         #[test]
@@ -644,9 +705,13 @@ esac
             std::fs::create_dir(d.path().join("config")).unwrap();
             std::fs::write(d.path().join("environment"), "A=1\nB=1\n").unwrap();
             std::fs::write(d.path().join("config/environment"), "B=2\n").unwrap();
-            let c = daemon(Path::new("/x/healix"), d.path());
+            let c = daemon(Path::new("/x/healix"), d.path()).unwrap();
             let v: Vec<_> = c.get_envs().map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
             assert_eq!(v, [("A", "1"), ("B", "2")]);
+            // Broken is not the same as missing, and the content is not told.
+            std::fs::write(d.path().join("environment"), b"KEY=secret\xff").unwrap();
+            let e = format!("{:#}", daemon(Path::new("/x/healix"), d.path()).unwrap_err());
+            assert!(e.contains("/environment") && !e.contains("secret"), "{e}");
         }
     }
 }

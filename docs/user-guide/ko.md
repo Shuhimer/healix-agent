@@ -223,8 +223,18 @@ healix service stop
 healix service uninstall         # 설정과 데이터는 남습니다
 ```
 
-macOS에서 컴퓨터를 켤 때부터 동작해야 하면 `sudo healix service install --system`을
-쓰세요. launchd의 `PATH`에는 Homebrew가 없습니다. 필요한 변수는
+로그인하지 않아도 컴퓨터를 켤 때부터 동작해야 하면 시스템 전체 서비스로 등록하세요.
+이때는 root만 바꿀 수 있는 프로그램이어야 하므로 npm이나 `~/.local`에 설치한 것은 쓸
+수 없습니다. 압축을 푼 배포 파일에서 먼저 모두를 위해 설치하세요.
+
+```sh
+sudo sh install.sh --system
+sudo /usr/local/bin/healix service install --system
+```
+
+다시 등록할 때 `--home`과 `--account`를 주지 않으면 지난번 값을 그대로 씁니다.
+
+macOS에서는 launchd의 `PATH`에는 Homebrew가 없습니다. 필요한 변수는
 `~/.healix/environment`에 `이름=값` 형식으로 한 줄씩 적으세요. API 키를 넣는다면 파일
 권한을 600으로 하세요. 자세한 내용은 [설치 안내](../installation/README.md#as-a-service)에
 있습니다.

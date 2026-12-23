@@ -37,7 +37,7 @@ Nothing is replaced while it runs.
 ```sh
 healix update --check            # only look
 healix update                    # install now
-healix update --restart          # also stop the daemon and start the new one
+healix update --restart          # also restart the daemon, or the service that runs it
 npm uninstall -g @shuhimer/healix-agent    # keeps configuration and data
 ```
 
@@ -59,9 +59,6 @@ Where this account may not write to npm's directory, for example after
 `sudo npm install -g`, it only tells you. `npx`, project installations and the
 packages below are not updated; upgrade those the way you installed them.
 `healix doctor` shows which case applies.
-
-With a service on Linux or macOS, `healix update` and then
-`healix service install` start it with the new version.
 
 A service registered from an npm installation points into the directory of that
 Node.js version. If a version manager such as nvm switches it, run
@@ -138,12 +135,26 @@ it with the machine and restarts it after a crash.
 
 ```sh
 healix service install                      # systemd or launchd, your account
-sudo healix service install --system --account healix
 healix service status
 ```
 
+For the machine instead of your account, install the program for everybody first.
+A service of the machine runs only a program that nobody but root can replace,
+so not one from npm, `~/.local` or a build directory:
+
+```sh
+sudo sh install.sh --system                 # from the unpacked archive
+sudo /usr/local/bin/healix service install --system --account healix
+```
+
+The packages for Linux (`/usr/bin/healix`) are fine as well. Where others may
+write to `/usr/local`, as with Homebrew on Intel Macs, add
+`--prefix /opt/healix` to `install.sh` and use `/opt/healix/bin/healix`.
+
 Stop a daemon that you started by hand first (`healix daemon stop`): one
-directory has one daemon.
+directory has one daemon. Installing again keeps `--home` and `--account` of the
+last time, and says so, unless you give others; for the defaults, uninstall
+first.
 
 On Linux a user service stops at logout unless `loginctl enable-linger` is set.
 With `--home DIR`, `DIR/environment` may hold `NAME=value` lines for
@@ -158,7 +169,8 @@ On macOS:
   server use `--system`, a LaunchDaemon that starts with the machine. Its
   settings are in `.healix` in the home directory of its account.
 - After `healix service stop` it stays off until `healix service start`, the
-  next login or the next start of the machine.
+  next login or the next start of the machine. If the daemon does not stay up
+  when it is started, launchd does not go on trying either.
 - launchd passes on few variables, and `PATH` has no Homebrew. Lines in
   `~/.healix/environment` (or `DIR/environment`) are read there too, for example
   `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
@@ -178,7 +190,9 @@ what its account can do.
 ## Upgrade, rollback, removal
 
 Run the installer of the new version. A running daemon is stopped in an orderly
-way and started again; its work continues. The old program is kept:
+way and started again, by its service if one ran it; its work continues. With
+`--system` that is only the service of the machine, not a daemon that somebody
+started. The old program is kept:
 
 ```sh
 sh install.sh --rollback         # install.ps1 -Rollback

@@ -34,15 +34,20 @@ if (-not $NoPath) {
 }
 Write-Output "removed healix from $Prefix"
 
-$data = if ($env:HEALIX_HOME) { @($env:HEALIX_HOME) } else { @((Join-Path $env:APPDATA 'healix'), (Join-Path $env:LOCALAPPDATA 'healix')) }
+$data = if ($env:HEALIX_HOME) { @($env:HEALIX_HOME) } else { @((Join-Path $env:USERPROFILE '.healix'), (Join-Path $env:APPDATA 'healix'), (Join-Path $env:LOCALAPPDATA 'healix')) }
 foreach ($d in $data) {
     if (-not (Test-Path -LiteralPath $d)) { continue }
+    $at = (Resolve-Path -LiteralPath $d).ProviderPath.TrimEnd('\')
+    if ($at -match '^([A-Za-z]:)?$' -or $at -eq $env:USERPROFILE.TrimEnd('\')) {
+        Write-Warning "not deleted, because it is no directory of its own: $d"
+        continue
+    }
     if (-not $Purge) { Write-Output "kept $d"; continue }
     # Only directories that are recognisably ours.
     $known = 'config.toml', 'config\config.toml', 'data\healix.db' | Where-Object { Test-Path -LiteralPath (Join-Path $d $_) }
     $settings = 'settings.json', 'config\settings.json' | ForEach-Object { Join-Path $d $_ } | Where-Object { Test-Path -LiteralPath $_ }
     if ($settings | Where-Object { Select-String -Quiet -SimpleMatch '"healix"' -LiteralPath $_ }) { $known = $true }
-    if ($known -or (Split-Path -Leaf $d) -eq 'healix') {
+    if ($known -or (Split-Path -Leaf $d) -eq 'healix' -or $d -eq (Join-Path $env:USERPROFILE '.healix')) {
         Remove-Item -LiteralPath $d -Recurse -Force
         Write-Output "deleted $d"
     } else {

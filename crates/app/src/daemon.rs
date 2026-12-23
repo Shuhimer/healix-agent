@@ -198,9 +198,74 @@ pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<
 
 static SERVICE_APP: std::sync::OnceLock<App> = std::sync::OnceLock::new();
 
+/// The process of the daemon that commands here talk to.
+async fn daemon_pid(app: &App) -> Option<u32> {
+    if !app.daemon_running().await {
+        return None;
+    }
+    let c = app.open_daemon(app.identity("service")).await.ok()?;
+    let v = c.link.get("daemon.info", json!({})).await.ok()?;
+    c.link.close();
+    v["pid"].as_u64()?.try_into().ok()
+}
+
+/// Whether a service runs the daemon that commands here talk to, and if so,
+/// whether that is the one of the machine.
+pub async fn supervised(app: &App) -> Option<bool> {
+    let pid = daemon_pid(app).await?;
+    let is = |system| service::status(system).is_ok_and(|s| s.pid == Some(pid));
+    if is(false) {
+        // Windows has only one kind.
+        Some(cfg!(windows))
+    } else {
+        is(true).then_some(true)
+    }
+}
+
+/// A service cannot start while a daemon that it does not run uses the same
+/// directory.
+fn no_other_daemon(app: &App, system: bool, default: bool, account: Option<&str>) -> Result<()> {
+    let mut app = app.clone();
+    if system && default && cfg!(unix) {
+        let home = service::account(account)?.0;
+        app.paths = healix_core::Paths::under(&home.join(format!(".{}", brand::BIN_NAME)));
+    }
+    if !sys::FileLock::held(&app.paths.daemon_lock()) {
+        return Ok(());
+    }
+    let own = service::status(system)?.pid;
+    let pid = tokio::runtime::Runtime::new()?.block_on(daemon_pid(&app));
+    if own.is_some() && (pid.is_none() || pid == own) {
+        return Ok(());
+    }
+    bail!(
+        "a daemon that this service did not start already uses {}; end it with `{} daemon stop` and try again",
+        app.paths.data_dir.display(),
+        brand::BIN_NAME
+    )
+}
+
 pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
     match cmd {
         ServiceCmd::Install { system, account, no_start, dry_run } => {
+            // What an earlier installation was told stays, unless told anew.
+            let kept = service::registered(system);
+            let mut notes = String::new();
+            let given = app.global.home.is_some() || brand::env("HOME").is_some();
+            let with_home;
+            let app = match kept.home.filter(|_| !given) {
+                Some(h) => {
+                    notes += &format!("; still with {}", h.display());
+                    with_home = App::load(crate::cli::Global { home: Some(h), ..app.global.clone() })?;
+                    &with_home
+                }
+                None => app,
+            };
+            let account = account.or_else(|| {
+                let a = kept.account?;
+                notes += &format!("; still as {a}");
+                Some(a)
+            });
             app.check()?;
             let default = app.global.home.is_none() && brand::env("HOME").is_none();
             // sudo on macOS keeps HOME, and these would then be root's in there.
@@ -219,14 +284,28 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
                 print!("{}", service::definition(&o)?);
                 return Ok(0);
             }
+            if o.start {
+                no_other_daemon(app, system, o.home.is_none(), o.account.as_deref())?;
+            }
             let at = service::install(&o)?;
-            app.say(&json!({"installed": at}), &format!("service installed: {at}"));
+            let v = json!({"installed": at, "home": o.home, "account": o.account});
+            app.say(&v, &format!("service installed: {at}{notes}"));
         }
         ServiceCmd::Uninstall { system } => {
             service::uninstall(system)?;
             app.say(&json!({"removed": true}), "service removed; configuration and data were kept");
         }
         ServiceCmd::Start { system } => {
+            let r = service::registered(system);
+            let given;
+            let app = match &r.home {
+                Some(h) => {
+                    given = App::load(crate::cli::Global { home: Some(h.clone()), ..app.global.clone() })?;
+                    &given
+                }
+                None => app,
+            };
+            no_other_daemon(app, system, r.home.is_none(), r.account.as_deref())?;
             service::start(system)?;
             app.say(&json!({"started": true}), "service started");
         }
@@ -234,8 +313,12 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             service::stop(system)?;
             app.say(&json!({"stopped": true}), "service stopped");
         }
-        ServiceCmd::Status { system } => {
+        ServiceCmd::Status { system, daemon } => {
             let s = service::status(system)?;
+            if daemon {
+                let ours = tokio::runtime::Runtime::new()?.block_on(daemon_pid(app));
+                return Ok(if ours.is_some() && ours == s.pid { 0 } else { exit::FAILED });
+            }
             let v = json!(s);
             let state = if s.running {
                 "running"
