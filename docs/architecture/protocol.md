@@ -24,7 +24,7 @@ client that expects another `server_id` must stop there. Clients look at
 | Group | Methods |
 | --- | --- |
 | daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
-| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `shell` |
+| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `points`, `rewind`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
 | model | `list`, with `online` also what the services offer |
@@ -45,6 +45,12 @@ fails if the file has changed. `session.shell` is a command that a person typed:
 it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
+
+`session.points` lists the prompts to which a conversation can go back, newest
+first, and the newest message (`last`). `session.rewind` takes the `point` of one,
+that `last`, and `conversation`, `files` or both. It is refused if there is a
+newer message by then; it leads to just before that prompt and is announced as
+`context.rewound` (capability `rewind`).
 
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a

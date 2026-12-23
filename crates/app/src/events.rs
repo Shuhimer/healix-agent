@@ -156,6 +156,12 @@ impl Printer {
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
             "task.progress" if p["state"] == "paused" => yellow("‖ paused"),
             "context.compacted" => dim(&format!("(context shortened: {} → {} tokens)", p["before"], p["after"])),
+            "context.rewound" => {
+                let n = p["files"].as_array().map_or(0, Vec::len);
+                let what =
+                    if p["conversation"] == true { "went back to before" } else { "took back file changes since" };
+                yellow(&format!("({what} \"{}\"; {n} files put back)", one_line(&p["prompt"])))
+            }
             "file.attached" => {
                 let (code, detail) = (s("code"), s("detail"));
                 let key = format!("image.{code}");

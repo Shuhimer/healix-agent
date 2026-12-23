@@ -32,7 +32,7 @@ pub fn tools() -> Vec<Tool> {
         .core()
         .run(|a, c| async move {
             let n = c.rt.db.exec(
-                "UPDATE tasks SET status=coalesce(?3,status), result=coalesce(?4,result), updated_at=?5 WHERE id=?1 AND session_id=?2",
+                "UPDATE tasks SET status=coalesce(?3,status), result=coalesce(?4,result), updated_at=?5 WHERE id=?1 AND session_id=?2 AND rewound IS NULL",
                 params![s(&a, "id"), c.session.id, opt(&a, "status"), opt(&a, "result"), now()],
             )?;
             if n == 0 {
@@ -41,11 +41,15 @@ pub fn tools() -> Vec<Tool> {
             Ok(ToolOutput::text("Updated."))
         }),
         Tool::new("tasks", "task_get", "Show one task.", id.clone()).output("JSON").run(|a, c| async move {
-            let t = c.rt.db.row("SELECT * FROM tasks WHERE id=?1 AND session_id=?2", params![s(&a, "id"), c.session.id])?;
+            let t = c.rt.db.row(
+                "SELECT id,session_id,title,description,status,result,created_at,updated_at FROM tasks
+                 WHERE id=?1 AND session_id=?2 AND rewound IS NULL",
+                params![s(&a, "id"), c.session.id],
+            )?;
             Ok(ToolOutput::json(&t.context("no such task")?))
         }),
         Tool::new("tasks", "task_list", "List the tasks of this session.", json!({})).core().output("JSON array").run(|_, c| async move {
-            Ok(ToolOutput::json(&c.rt.db.rows("SELECT id,title,status,result FROM tasks WHERE session_id=?1 ORDER BY created_at", [&c.session.id])?))
+            Ok(ToolOutput::json(&c.rt.db.rows("SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at", [&c.session.id])?))
         }),
         Tool::new(
             "agents", "agent_spawn",

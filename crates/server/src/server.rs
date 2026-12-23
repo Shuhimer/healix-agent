@@ -96,6 +96,9 @@ pub struct Server {
     pub(crate) me: Weak<Server>,
     pub(crate) open: Mutex<HashMap<String, Arc<Session>>>,
     pub(crate) running: Mutex<HashMap<String, Running>>,
+    /// Sessions that nothing may start in, because their files or conversation
+    /// go back or a task is about to run. Only changed while `running` is held.
+    pub(crate) reserved: Mutex<HashSet<String>>,
     pub(crate) questions: Mutex<HashMap<String, Question>>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
@@ -182,6 +185,7 @@ impl Server {
             me: me.clone(),
             open: Default::default(),
             running: Default::default(),
+            reserved: Default::default(),
             questions: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
@@ -204,6 +208,9 @@ impl Server {
             s.rt.db.exec("DELETE FROM locks WHERE owner LIKE 'daemon:%'", [])?;
             s.reconcile_processes()?;
             s.recover(None)?;
+            if let Err(e) = s.settle_all().await {
+                tracing::error!("taking back changes stays unfinished: {e:#}");
+            }
         }
         s.start_ops()?;
         tokio::spawn(s.clone().housekeeping());
@@ -236,8 +243,9 @@ impl Server {
                 self.record_processes()?;
                 if last_locks.elapsed() > LEASE / 4 {
                     last_locks = Instant::now();
-                    let held: HashSet<String> =
-                        lock(&self.running).keys().cloned().chain(lock(&self.owned).iter().cloned()).collect();
+                    let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
+                    held.extend(lock(&self.owned).iter().cloned());
+                    held.extend(lock(&self.reserved).iter().cloned());
                     for id in held {
                         self.rt.db.lock(&format!("session:{id}"), &self.owner(), LEASE)?;
                     }
@@ -245,6 +253,7 @@ impl Server {
                 if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
                     last_recovery = Instant::now();
                     self.recover(None)?;
+                    self.settle_all().await?;
                 }
                 anyhow::Ok(())
             };
@@ -513,7 +522,7 @@ impl Server {
         t.push('\n');
         t.push_str(&healix_agent::context::state_record(&self.rt, &s, from)?);
         let files = self.rt.db.rows(
-            "SELECT DISTINCT json_extract(args,'$.path') p FROM tool_executions WHERE session_id=?1 AND tool IN ('write','edit') AND status='ok' LIMIT 100",
+            "SELECT DISTINCT json_extract(args,'$.path') p FROM tool_executions WHERE session_id=?1 AND tool IN ('write','edit') AND status='ok' AND rewound IS NULL LIMIT 100",
             [&from.id],
         )?;
         if !files.is_empty() {

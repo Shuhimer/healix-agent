@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod memory;
 pub mod policy;
 pub mod prompt;
+pub mod rewind;
 pub mod rules;
 pub mod runtime;
 pub mod session;

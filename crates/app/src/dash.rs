@@ -167,7 +167,7 @@ impl Shell for Host<'_> {
             Ok(o) => match o {
                 Outcome::Detached | Outcome::Dashboard => End::Back,
                 // Handled above.
-                Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past => End::Back,
+                Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past | Outcome::Rewind => End::Back,
                 Outcome::Exit => End::Quit,
                 Outcome::Update => match crate::update::from_chat(app, &conn.kind, session).await {
                     Ok(true) => End::Quit,

@@ -2,6 +2,7 @@
 use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, cap, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
+use healix_agent::undo::{Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
 use healix_core::{brand, now, text};
@@ -45,6 +46,7 @@ pub const CAPABILITIES: &[&str] = &[
     "files",
     "accept_edits",
     "providers.reload",
+    "rewind",
 ];
 
 /// Requests one connection may have in progress.
@@ -73,7 +75,7 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -132,6 +134,7 @@ fn access(method: &str) -> Option<Access> {
         | "learning.run"
         | "session.undo"
         | "session.redo"
+        | "session.rewind"
         | "session.shell"
         | "mcp.decide"
         | "mcp.test"
@@ -672,7 +675,7 @@ impl Server {
                 v["objective"] = json!(i.objective);
                 v["summary"] = json!(i.summary);
                 v["steps"] = json!(self.rt.db.rows(
-                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 ORDER BY created_at",
+                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at",
                     [&i.id]
                 )?);
                 v["recent_tasks"] = json!(self.tasks(&i.id, "", 20)?);
@@ -713,7 +716,13 @@ impl Server {
                     "last_request_tokens": a.context_tokens, "context_window": a.context_window,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
-            "session.attach" => self.attach(conn, p)?,
+            "session.attach" => {
+                let v = self.attach(conn, p)?;
+                if v["mode"] == "interactive" {
+                    self.settle_idle(&session()?.id).await?;
+                }
+                v
+            }
             "session.detach" => {
                 let i = session()?;
                 let was = lock(&self.conns).get_mut(&conn.no).and_then(|c| c.attached.remove(&i.id));
@@ -1094,20 +1103,39 @@ impl Server {
             }
 
             "session.changes" => json!(healix_agent::undo::changes(&self.rt, &session()?.id)?),
-            "session.undo" | "session.redo" => {
+            "session.undo" | "session.redo" | "session.rewind" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 self.require_quiet(&i.id)?;
-                if self.workspace_policy(&i.workspace)? == "read_only" {
+                let mut files = true;
+                let mut last = None;
+                let mut order = Order { what: What::Undo, conversation: false, by: conn.user.clone() };
+                match method {
+                    "session.redo" => order.what = What::Redo,
+                    "session.rewind" => {
+                        order.what = What::Since(p["point"].as_i64().context("point is missing")?);
+                        last = Some(p["last"].as_i64().context("last is missing: the newest message that was known")?);
+                        (order.conversation, files) = (p["conversation"] == true, p["files"] == true);
+                        if !order.conversation && !files {
+                            bail!("say what goes back: conversation, files or both");
+                        }
+                    }
+                    _ => {}
+                }
+                if files && self.workspace_policy(&i.workspace)? == "read_only" {
                     return Err(denied("this workspace is read-only").into());
                 }
-                let again = method == "session.redo";
-                let v = healix_agent::undo::undo(&self.rt, &i.id, again).await?;
-                self.rt.db.audit(&format!("user:{}", conn.user), method, &i.id, &v)?;
-                let what = if again { "has put back changes that were undone" } else { "has undone changes of yours" };
-                self.tell(&i, &format!("the operator {what}. Files: {}", v["files"]))?;
-                v
+                let _reserved = self.reserve(&i.id).await?;
+                // Something may have been sent before that.
+                self.require_quiet(&i.id)?;
+                self.go_back(&i, &order, files, last, false).await?
+            }
+            "session.points" => {
+                let id = session()?.id;
+                // First: what comes in between makes the list outdated.
+                let last = self.rt.db.tx(|c| healix_agent::rewind::newest(c, &id))?;
+                json!({"points": healix_agent::rewind::points(&self.rt, &id)?, "last": last})
             }
             "session.shell" => {
                 let i = session()?;

@@ -845,3 +845,72 @@ fn a_prompt_is_written_in_an_editor() {
     t.send("\x07");
     t.wait("› a start and more");
 }
+
+#[test]
+fn escape_twice_goes_back_to_an_earlier_prompt() {
+    let e = Env::new();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 60);
+    t.wait("Ask for something");
+    t.line("/rewind");
+    t.wait("There is no earlier prompt");
+    t.wait("Ask for something");
+    t.line("hello there");
+    t.wait("I heard you.");
+    t.line("메모 one");
+    t.wait("Approve?");
+    t.answer("y");
+    t.wait("메모.txt 파일을 만들었습니다.");
+    let file = e.work().join("메모.txt");
+    assert!(file.exists());
+    t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    // With text in the input Escape twice still only clears it.
+    t.send("half");
+    t.wait("› half");
+    t.send("\x1b");
+    t.wait("Esc again clears");
+    t.send("\x1b");
+    t.wait("Ask for something");
+    t.send("\x1b");
+    t.wait("Esc again goes back");
+    t.send("\x1b");
+    let s = t.wait("Go back to just before which prompt?");
+    assert!(s.contains("› 메모 one") && s.contains("files changed since: 1") && s.contains("  hello there"), "{s}");
+    t.send("\r");
+    let s = t.wait("› Conversation and files");
+    assert!(s.contains("What commands did") && s.contains("Conversation only") && s.contains("Files only"), "{s}");
+    assert!(file.exists(), "nothing happens before the choice");
+    // Escape leads back to the list, and out of it.
+    t.send("\x1b");
+    t.wait_until("the list", |s| s.contains("Go back to just before") && !s.contains("Conversation only"));
+    t.send("\r");
+    t.wait("› Conversation and files");
+    t.send("\r");
+    t.wait("Back to before: 메모 one");
+    t.wait_until("the prompt in the input", |s| s.contains("? keys") || s.contains("(Shift+Tab)"));
+    assert!(!file.exists());
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let all = e.json(&["session", "export", &id])["messages"].to_string();
+    assert!(all.contains("hello there") && !all.contains("메모 one"), "{all}");
+    // The text can be changed and sent.
+    t.send(" and two");
+    t.wait("› 메모 one and two");
+    t.line("");
+    t.wait("Approve?");
+    t.answer("y");
+    wait("the file", || file.exists().then_some(()));
+
+    // The command does the same. Only a conversation is offered where no file changed.
+    t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    t.line("thanks");
+    t.wait_until("the answer", |s| s.matches("I heard you.").count() == 2);
+    t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    t.line("/rewind");
+    t.wait("› thanks");
+    t.send("\r");
+    let s = t.wait("› Conversation only");
+    assert!(!s.contains("Files only") && !s.contains("Conversation and files"), "{s}");
+    t.send("\r");
+    t.wait("Back to before: thanks");
+    assert!(file.exists());
+}

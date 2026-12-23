@@ -411,19 +411,24 @@ impl Server {
                 self.mark(id, "queued", "")?;
             }
             let priority = Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8);
-            {
+            let mut reserved = {
                 let running = lock(&self.running);
                 let urgent = priority <= Priority::High;
                 let slots =
                     if urgent { limits.max_running_tasks } else { limits.max_running_tasks - limits.reserved_tasks };
                 let pressure = !urgent && self.under_pressure.load(Ordering::Relaxed);
-                if running.contains_key(session) || running.len() >= slots || pressure {
+                if running.len() >= slots || pressure || matches!(s("session_state"), "paused" | "stopped") {
                     continue;
                 }
-            }
-            if matches!(s("session_state"), "paused" | "stopped") || !self.claim(session)? {
+                drop(running);
+                // Until the task counts as running.
+                let Some(r) = self.try_reserve(session) else { continue };
+                r
+            };
+            if !reserved.claim()? {
                 continue;
             }
+            self.settle(session).await;
             let dir = s("workspace");
             if self.workspace_policy(dir)? == "exclusive" {
                 let busy = lock(&self.running)

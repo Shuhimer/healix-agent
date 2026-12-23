@@ -47,7 +47,7 @@ pub async fn refresh(rt: &Runtime, id: &str, cancel: &CancellationToken) -> Resu
     }
     let last = rt.db.count("SELECT titled FROM sessions WHERE id=?1", [id])?;
     let info = rt.sessions.get(id)?;
-    let msgs: Vec<Message> = rt.sessions.history(id)?.into_iter().map(|(_, m)| m).collect();
+    let (seqs, msgs): (Vec<i64>, Vec<Message>) = rt.sessions.history(id)?.into_iter().unzip();
     let prompts = msgs.iter().filter(|m| m.is_request()).count() as i64;
     if last < 0 || info.kind != "chat" || prompts == 0 || last > 0 && prompts < last + EXCHANGES as i64 {
         return Ok(false);
@@ -72,10 +72,11 @@ pub async fn refresh(rt: &Runtime, id: &str, cancel: &CancellationToken) -> Resu
     if title.is_empty() {
         return Ok(false);
     }
-    // Unless a person was faster.
+    // Unless a person was faster, or went back over what it is made from.
     let n = rt.db.exec(
-        "UPDATE sessions SET title=?2, titled=?3 WHERE id=?1 AND titled=?4",
-        healix_storage::rusqlite::params![id, title, prompts, last],
+        "UPDATE sessions SET title=?2, titled=?3 WHERE id=?1 AND titled=?4
+         AND EXISTS(SELECT 1 FROM messages WHERE seq=?5 AND rewound IS NULL)",
+        healix_storage::rusqlite::params![id, title, prompts, last, seqs.last()],
     )?;
     Ok(n > 0 && title != info.title)
 }

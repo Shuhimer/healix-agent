@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_file_changes.sql"),
     include_str!("migrations/006_prompt_cache.sql"),
     include_str!("migrations/007_images.sql"),
+    include_str!("migrations/008_rewind.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
@@ -449,6 +450,43 @@ mod tests {
         db.exec("PRAGMA user_version=999", []).unwrap();
         drop(db);
         assert!(Db::open(&p).is_err(), "must refuse a newer schema");
+    }
+
+    #[test]
+    fn older_sessions_say_how_far_they_can_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            MIGRATIONS[..7].iter().for_each(|m| c.execute_batch(m).unwrap());
+            c.pragma_update(None, "user_version", 7).unwrap();
+            c.execute_batch(
+                "INSERT INTO sessions(id,summary,created_at,updated_at) VALUES('s','a summary','t','t'),('n','','t','t'),('e','','t','t');
+                 INSERT INTO messages(session_id,role,body,active,created_at) VALUES
+                   ('s','user','',0,'1'),('s','user','',0,'2'),('s','user','',1,'5'),('n','user','',1,'5'),('e','user','',0,'5'),('e','user','',1,'6');
+                 INSERT INTO tool_executions(id,session_id,call_id,tool,risk,args,status,started_at,finished_at) VALUES
+                   ('a','s','c','write','R2','{}','ok','2','3'),('b','s','c','write','R2','{}','ok','5','7');
+                 INSERT INTO file_changes(session_id,turn,prompt,path,existed,kept,hash,at) VALUES('s','t','','f',0,1,'h','6');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        let n = |sql: &str| db.count(sql, []).unwrap();
+        assert_eq!(n("SELECT after_seq FROM file_changes"), 3);
+        // The write before the first change that is kept.
+        assert_eq!(n("SELECT changes_lost FROM sessions WHERE id='s'"), 2);
+        assert_eq!(n("SELECT changes_lost FROM sessions WHERE id='n'"), 0);
+        assert_eq!(
+            (
+                n("SELECT seq FROM compactions WHERE session_id='s'"),
+                n("SELECT cut FROM compactions WHERE session_id='s'")
+            ),
+            (3, 2)
+        );
+        assert_eq!(n("SELECT count(*) FROM compactions WHERE summary IS NULL AND session_id='s'"), 1);
+        // Shortened, although nothing was written about it.
+        assert_eq!(n("SELECT cut FROM compactions WHERE session_id='e' AND summary IS NULL"), 5);
+        assert_eq!(n("SELECT count(*) FROM compactions"), 2);
     }
 
     #[test]

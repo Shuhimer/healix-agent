@@ -282,6 +282,14 @@ impl Sessions {
         self.db.with(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
+    /// The subagents of a session, and theirs.
+    pub fn below(&self, id: &str) -> Result<Vec<String>> {
+        let sql =
+            "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN below b ON s.parent_id=b.id
+                     WHERE s.kind='subagent') SELECT id FROM below WHERE id<>?1";
+        self.db.with(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
+    }
+
     /// Most recent conversation started by a person.
     pub fn latest_chat(&self) -> Result<Option<SessionInfo>> {
         Ok(self.list(200, false)?.into_iter().find(|s| s.kind == "chat"))
@@ -309,15 +317,18 @@ impl Sessions {
     pub fn active(&self, id: &str) -> Result<Vec<(i64, Message)>> {
         self.load(id, "AND active=1")
     }
-    /// The complete conversation, including compacted parts.
+    /// The complete conversation, including compacted parts, but not what a
+    /// person has gone back over.
     pub fn history(&self, id: &str) -> Result<Vec<(i64, Message)>> {
         self.load(id, "")
     }
     fn load(&self, id: &str, filter: &str) -> Result<Vec<(i64, Message)>> {
         let rows: Vec<(i64, String)> = self.db.with(|c| {
-            c.prepare(&format!("SELECT seq,body FROM messages WHERE session_id=?1 {filter} ORDER BY seq"))?
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
+            c.prepare(&format!(
+                "SELECT seq,body FROM messages WHERE session_id=?1 AND rewound IS NULL {filter} ORDER BY seq"
+            ))?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
         })?;
         rows.into_iter().map(|(s, b)| Ok((s, serde_json::from_str(&b)?))).collect()
     }
@@ -370,9 +381,24 @@ impl Sessions {
         Ok(())
     }
 
-    /// Move everything up to `last_seq` out of the active context.
-    pub fn compact(&self, id: &str, last_seq: i64, summary: &str) -> Result<()> {
+    /// Move everything up to `last_seq` out of the active context. `seen` is
+    /// the latest message that the summary was made from.
+    pub fn compact(&self, id: &str, last_seq: i64, seen: i64, summary: &str) -> Result<()> {
         self.db.tx(|c| {
+            let there: bool = c.query_row(
+                "SELECT count(*)>0 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1 AND rewound IS NULL",
+                params![id, seen],
+                |r| r.get(0),
+            )?;
+            if !there {
+                bail!("the conversation has changed meanwhile");
+            }
+            // For going back to a point before this.
+            c.execute(
+                "INSERT INTO compactions(session_id,seq,cut,summary,frame)
+                 SELECT id,?2,?3,summary,frame FROM sessions WHERE id=?1 ON CONFLICT DO UPDATE SET cut=excluded.cut",
+                params![id, seen, last_seq],
+            )?;
             c.execute("UPDATE messages SET active=0 WHERE session_id=?1 AND seq<=?2", params![id, last_seq])?;
             // The beginning is new anyway, so what changed since can go in.
             c.execute("UPDATE sessions SET summary=?2, frame='' WHERE id=?1", params![id, summary])?;
@@ -402,20 +428,33 @@ impl Sessions {
             return Ok(new);
         }
         let end = if busy { self.open_step(&s.id)? } else { None }.unwrap_or(i64::MAX);
+        let frame = match self.frame(&s.id)? {
+            Some(f) => serde_json::to_string(&f.copied())?,
+            None => String::new(),
+        };
         self.db.tx(|c| {
             c.execute(
                 "INSERT INTO messages(session_id,role,body,active,created_at)
-                 SELECT ?2,role,body,active,created_at FROM messages WHERE session_id=?1 AND seq<?3 ORDER BY seq",
+                 SELECT ?2,role,body,active,created_at FROM messages
+                 WHERE session_id=?1 AND seq<?3 AND rewound IS NULL ORDER BY seq",
                 params![s.id, new.id, end],
             )?;
             c.execute(
-                "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1",
-                params![s.id, new.id],
+                "UPDATE sessions SET title=?2, objective=?3, summary=?4, frame=?5 WHERE id=?1",
+                params![new.id, format!("{} (branch)", s.title), s.objective, s.summary, frame],
+            )?;
+            // What was before the summary stays with the original.
+            c.execute(
+                "INSERT INTO compactions(session_id,seq,cut)
+                 SELECT ?1,max(seq),coalesce(max(CASE WHEN active=0 THEN seq END),0) FROM messages
+                 WHERE session_id=?1 HAVING ?2<>'' OR min(active)=0",
+                params![new.id, s.summary],
             )?;
             c.execute(
-                "UPDATE sessions SET title=?2, objective=?3, summary=?4,
-                 frame=(SELECT frame FROM sessions WHERE id=?5) WHERE id=?1",
-                params![new.id, format!("{} (branch)", s.title), s.objective, s.summary, s.id],
+                "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1 AND hash IN (
+                   SELECT json_extract(i.value,'$.hash') FROM messages m, json_each(m.body,'$.images') i
+                   WHERE m.session_id=?2)",
+                params![s.id, new.id],
             )?;
             // With the same tools the copy begins like the original, so the
             // service can go on from what it has in its cache.
@@ -471,7 +510,7 @@ impl Sessions {
             })
             .collect::<Result<_>>()?;
         let tools = self.db.rows(
-            "SELECT tool,risk,status,args,summary,duration_ms,started_at FROM tool_executions WHERE session_id=?1 ORDER BY started_at",
+            "SELECT tool,risk,status,args,summary,duration_ms,started_at FROM tool_executions WHERE session_id=?1 AND rewound IS NULL ORDER BY started_at",
             [&s.id],
         )?;
         Ok(json!({"format": 1, "session": s, "messages": messages, "tool_executions": tools}))

@@ -1,6 +1,7 @@
 //! The session server. Every interface (terminal, dashboard, one-shot
 //! command, remote client) is a client of it, whether it runs inside the
 //! same process or in a daemon.
+mod back;
 mod hub;
 mod ops;
 mod rpc;
