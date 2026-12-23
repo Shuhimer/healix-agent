@@ -3,6 +3,7 @@
 pub mod app;
 pub mod draw;
 pub mod editor;
+pub mod input;
 pub mod keys;
 pub mod model;
 pub mod prefs;
@@ -12,10 +13,9 @@ pub mod sync;
 use anyhow::Result;
 use app::{Effect, Mode, Purpose, Ui};
 use async_trait::async_trait;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as Term, EventStream, KeyEventKind};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event as Term, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use crossterm::{cursor, execute};
-use futures::StreamExt;
 use healix_client::client::Identity;
 use healix_client::{Connector, Hello, Link, LinkOptions};
 use healix_core::Lang;
@@ -166,7 +166,7 @@ pub async fn run(shell: &dyn Shell, opts: Options) -> Result<()> {
 
     let mut screen = Screen::enter()?;
     let mut term: Tty = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut input = EventStream::new();
+    let mut input = input::Input::default();
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -232,7 +232,7 @@ pub async fn run(shell: &dyn Shell, opts: Options) -> Result<()> {
                     drop(screen);
                     let done = l.attach(target, mode, &mut news).await;
                     screen = Screen::enter()?;
-                    input = EventStream::new();
+                    input = input::Input::default();
                     // Clearing would ask the terminal where the cursor is, and the
                     // answer would go to the new input stream.
                     term = Terminal::new(CrosstermBackend::new(stdout()))?;
