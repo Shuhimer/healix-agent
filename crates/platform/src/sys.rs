@@ -109,18 +109,22 @@ struct Processes(());
 impl Processes {
     fn at(&mut self, p: u32, mark: &str) -> Option<Origin> {
         use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        // First, because a process that is about to end has lost it before it
+        // is gone. What is read next tells whether that was so.
+        let env = std::fs::read(format!("/proc/{p}/environ")).unwrap_or_default();
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
             // Those of other accounts may be hidden.
             let gone = i32::try_from(p).is_ok_and(|p| kill(Pid::from_raw(p), None) == Err(Errno::ESRCH));
             return (!gone).then_some(Origin { marked: false, parent: 0, started: 0 });
         };
-        let mut f = stat.rsplit(')').next().unwrap_or("").split_whitespace();
-        // Ended, and only its parent has not looked yet.
-        if matches!(f.next(), Some("Z" | "X" | "x")) {
+        // From the state on, without the name, which can hold anything.
+        let f: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+        let (state, parent, memory) = (f.first(), f.get(1), f.get(20));
+        // Ending has begun, or only its parent has not looked yet.
+        if matches!(state, Some(&("Z" | "X" | "x"))) || memory == Some(&"0") {
             return None;
         }
-        let parent = f.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let env = std::fs::read(format!("/proc/{p}/environ")).unwrap_or_default();
+        let parent = parent.and_then(|s| s.parse().ok()).unwrap_or(0);
         Some(Origin { marked: env.split(|b| *b == 0).any(|v| v == mark.as_bytes()), parent, started: 0 })
     }
 }
@@ -139,6 +143,11 @@ impl Processes {
         let id = Pid::from_u32(p);
         let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
+        if sys.process(id)?.environ().is_empty() {
+            // Not ours to read, or it is about to end and will be gone.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
+        }
         let proc = sys.process(id)?;
         Some(Origin {
             marked: proc.environ().iter().any(|v| *v == *mark),
@@ -516,6 +525,23 @@ mod tests {
         // Unless these tests are run by the agent.
         assert_eq!(elsewhere, [true, started_by_agent()]);
         assert!(is_agent_child(ended), "nobody can say who holds its connection now");
+    }
+
+    /// The moment between being there and being gone must not be a way out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_is_ending_keeps_its_mark() {
+        let mark = healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX);
+        for _ in 0..200 {
+            let mut c = std::process::Command::new("sleep").arg("30").env(&mark, "1").spawn().unwrap();
+            // Until it is `sleep` and not a copy of this program.
+            wait_for(|| comes_from_agent(c.id(), None));
+            c.kill().unwrap();
+            for _ in 0..20 {
+                assert!(comes_from_agent(c.id(), None));
+            }
+            c.wait().unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
