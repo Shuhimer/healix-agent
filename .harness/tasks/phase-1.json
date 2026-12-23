@@ -383,7 +383,7 @@
       "Neither a long conversation in an older database nor a disk that does not answer holds up the start of the daemon",
       "Only the client that controls the session can do it, only while no task or subagent works in it, and only if the conversation has not gone on since the list was made"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/agent/tests/cache.rs::going_back_keeps_the_beginning_and_tells_again_what_was_told_after_it",
       "crates/agent/tests/cache.rs::going_back_over_a_compaction_brings_back_what_it_replaced",
@@ -440,7 +440,8 @@
       "For each fault that the review found, its test failed with the fix taken out",
       "cargo xtask lint --target x86_64-pc-windows-gnu passed on Linux, which is no evidence that it works on Windows",
       "After the second review, local Linux x86_64 container, 2026-12-23: cargo xtask verify passed; the tests of the server for this 5 times with the temporary directory behind a symbolic link",
-      "3000 messages, 300 changes and 1000 writing calls: opening the older database took 0.03 s in a debug build; its test failed with the earlier statement for lost changes"
+      "3000 messages, 300 changes and 1000 writing calls: opening the older database took 0.03 s in a debug build; its test failed with the earlier statement for lost changes",
+      ".harness/evidence/2026-12-23-ci-51368646723.md: the listed tests on Linux, macOS and Windows"
     ]
   },
   {
@@ -499,7 +500,8 @@
       "Dropping files was not tried in real terminals; the test sends what they are expected to paste"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-23: the listed tests, against local mock servers"
+      "Local Linux x86_64 container, 2026-12-23: the listed tests, against local mock servers",
+      ".harness/evidence/2026-12-23-ci-51368646723.md: the listed tests on Linux, macOS and Windows"
     ]
   }
 ]

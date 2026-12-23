@@ -9,7 +9,7 @@
   "platforms": {
     "Linux x86_64": "All tests, SSH, Kubernetes (kind), systemd, all packages, npm, soak",
     "Linux aarch64": "All tests, systemd, all packages, npm",
-    "macOS 15 aarch64": "All tests, archive, npm; no launchd service",
+    "macOS 15 aarch64": "All tests, launchd service for the user and the machine, archive, npm",
     "macOS x86_64": "Archive and npm package only",
     "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP, MSI, npm",
     "Windows 11 aarch64": "The same",
@@ -20,5 +20,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "Check CI of main, on Windows above all. Then a person runs the release workflow for 0.1.3 and publishes the draft; then check npm and the update from 0.1.2. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01)."
+  "next_action": "A person runs the release workflow for 0.1.3 on main and publishes the draft; then check npm and the update from 0.1.2, with the move of old settings to ~/.healix. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01). Then P-03."
 }

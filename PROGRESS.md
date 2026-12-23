@@ -8,14 +8,14 @@ but not released; what is new in it is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-From [CI run 51202135064](.harness/evidence/2026-12-23-ci-51202135064.md).
+From [CI run 51368646723](.harness/evidence/2026-12-23-ci-51368646723.md).
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
 | --- | --- | --- | --- | --- | --- |
 | Test suites | yes | yes | yes | yes | yes |
 | Interactive terminal and dashboard | yes | yes | yes | yes (ConPTY) | yes (ConPTY) |
-| Service, restart after a kill | yes (systemd) | yes (systemd) | no service yet | yes | yes |
+| Service, restart after a kill | yes (systemd) | yes (systemd) | yes (launchd) | yes | yes |
 | Archive: install, upgrade, rollback, removal | yes | yes | yes | yes | yes |
 | npm: install, update, removal (local registry) | yes | yes | yes | yes | yes |
 | System package | deb, rpm | deb, rpm | none | MSI | MSI |
@@ -39,6 +39,8 @@ the test suites did not run there.
   x86_64. There both were tested with a registry on the same machine.
 - Windows 10, Windows 11 on x86_64, and other Linux distributions than Ubuntu
   (the rpm was installed in a Fedora container, the npm package on Alpine).
+- The service on macOS with `--account`, after a restart of the Mac, and set up over
+  SSH without a desktop.
 - SSH between a Linux and a Windows machine, and over a real network.
 - Clusters other than a single-node kind cluster.
 - Operation over days or weeks. See [performance](docs/operations/performance.md).

@@ -179,11 +179,12 @@
       "xtask/src/scripts_windows.rs"
     ],
     "limitations": [
-      "Not yet run on macOS; written on Linux with a stand-in for launchctl",
       "A session without a desktop, a restart of the Mac and --account have no test on macOS",
       "No counterpart of systemd's watchdog",
-      "The PowerShell scripts and their tests were written without PowerShell"
+      "The PowerShell scripts and their tests were written without PowerShell; they passed on Windows in CI"
     ],
-    "evidence": []
+    "evidence": [
+      ".harness/evidence/2026-12-23-ci-51368646723.md: test-service on macOS 15 aarch64 with the real launchd, for the user and for the machine; scripts tested on every system"
+    ]
   }
 ]
