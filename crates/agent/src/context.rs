@@ -58,7 +58,7 @@ pub fn state_record(rt: &Runtime, s: &Session, info: &SessionInfo) -> Result<Str
     section(
         "Tasks",
         rt.db.rows(
-            "SELECT id,title,status,result FROM tasks WHERE session_id=?1 ORDER BY created_at LIMIT 50",
+            "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at LIMIT 50",
             [&s.id],
         )?,
         &|r| format!("[{}] {} ({}) {}", t(r, "status"), t(r, "title"), t(r, "id"), t(r, "result")),
@@ -72,7 +72,7 @@ pub fn state_record(rt: &Runtime, s: &Session, info: &SessionInfo) -> Result<Str
         "Changes made (most recent last)",
         rt.db.rows(
             "SELECT * FROM (SELECT tool,status,summary,started_at FROM tool_executions WHERE session_id=?1 AND mutates=1
-             AND status IN ('ok','interrupted') ORDER BY started_at DESC LIMIT 40) ORDER BY started_at",
+             AND rewound IS NULL AND status IN ('ok','interrupted') ORDER BY started_at DESC LIMIT 40) ORDER BY started_at",
             [&s.id],
         )?,
         &|r| format!("{}{}", t(r, "summary"), if r["status"] == "interrupted" { " (INTERRUPTED, effect unknown)" } else { "" }),
@@ -80,7 +80,7 @@ pub fn state_record(rt: &Runtime, s: &Session, info: &SessionInfo) -> Result<Str
     section(
         "Operations that failed or were denied",
         rt.db.rows(
-            "SELECT * FROM (SELECT status,summary,started_at FROM tool_executions WHERE session_id=?1 AND status IN ('error','denied')
+            "SELECT * FROM (SELECT status,summary,started_at FROM tool_executions WHERE session_id=?1 AND status IN ('error','denied') AND rewound IS NULL
              ORDER BY started_at DESC LIMIT 15) ORDER BY started_at",
             [&s.id],
         )?,
@@ -277,7 +277,8 @@ pub async fn compact(
         record.push_str(&format!("\n## Current request\n{}\n", truncate_middle(msgs[i].1.text(), 6000).0));
     }
     let summary = format!("{record}\n## Summary\n{}", truncate_middle(&narrative, max).0);
-    rt.sessions.compact(&s.id, last, &healix_core::redact::redact(&summary))?;
+    let seen = msgs[msgs.len() - 1].0;
+    rt.sessions.compact(&s.id, last, seen, &healix_core::redact::redact(&summary))?;
     s.live().frame = None;
     let after = estimate_tokens(&summary) + msgs[at..].iter().map(|m| m.1.estimate_tokens()).sum::<usize>();
     rt.db.audit(

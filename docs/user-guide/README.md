@@ -61,7 +61,7 @@ conversation, `/model` switches between models.
 
 | Key | What it does |
 | --- | --- |
-| Esc | interrupts the work; twice clears the input (↑ brings it back) |
+| Esc | interrupts the work; twice clears the input (↑ brings it back), or in an empty input goes back to an earlier prompt |
 | Shift+Tab | what happens without a question |
 | Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
 | Ctrl+R | search earlier prompts |
@@ -211,6 +211,7 @@ starts an agent session on the incident. More in [operations](../operations/READ
 | `/diff` | what the agent changed in files, compared with before |
 | `/undo` | takes back the file changes of the latest prompt that made any; again for the one before |
 | `/redo` | does again what was undone |
+| `/rewind` | goes back to an earlier prompt; the same as Esc twice in an empty input |
 | `!git status` | runs a command yourself. The agent sees its output. |
 | `/export talk.md` | writes the conversation to a new file |
 
@@ -219,6 +220,19 @@ that it started is not covered; use git for that. If somebody changed one of the
 files afterwards, nothing is undone. From outside: `healix session changes`,
 `undo` and `redo`. A command after `!` is not asked about, because you typed it,
 but what the policy forbids stays forbidden.
+
+### Going back to an earlier prompt
+
+Press Esc twice in an empty input while nothing runs, or type `/rewind`. Choose a
+prompt, then what goes back to just before it: the conversation, the files, or
+both. The text of the prompt stands in the input again, to change and send.
+
+The model no longer sees what came after. It is told which
+files are still changed and which commands ran. Files go back as with `/undo`:
+only what the agent did with its file tools, and nothing at all if somebody
+changed one of them since. **What commands did is not taken back.** `/redo` brings
+the files back, one prompt at a time; the conversation cannot go forward again.
+Files are only offered if some have changed and all changes since are kept.
 
 ## Your own commands
 

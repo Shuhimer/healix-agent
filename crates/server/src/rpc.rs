@@ -45,6 +45,7 @@ pub const CAPABILITIES: &[&str] = &[
     "files",
     "accept_edits",
     "providers.reload",
+    "rewind",
 ];
 
 /// Requests one connection may have in progress.
@@ -73,7 +74,7 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -132,6 +133,7 @@ fn access(method: &str) -> Option<Access> {
         | "learning.run"
         | "session.undo"
         | "session.redo"
+        | "session.rewind"
         | "session.shell"
         | "mcp.decide"
         | "mcp.test"
@@ -672,7 +674,7 @@ impl Server {
                 v["objective"] = json!(i.objective);
                 v["summary"] = json!(i.summary);
                 v["steps"] = json!(self.rt.db.rows(
-                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 ORDER BY created_at",
+                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at",
                     [&i.id]
                 )?);
                 v["recent_tasks"] = json!(self.tasks(&i.id, "", 20)?);
@@ -1107,6 +1109,52 @@ impl Server {
                 self.tell(&i, &format!("the operator {what}. Files: {}", v["files"]))?;
                 v
             }
+            "session.points" => json!({"points": healix_agent::rewind::points(&self.rt, &session()?.id)?}),
+            "session.rewind" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                self.require_quiet(&i.id)?;
+                let at = p["point"].as_i64().context("point is missing")?;
+                let (talk, files) = (p["conversation"] == true, p["files"] == true);
+                if !talk && !files {
+                    bail!("say what goes back: conversation, files or both");
+                }
+                if files && self.workspace_policy(&i.workspace)? == "read_only" {
+                    return Err(denied("this workspace is read-only").into());
+                }
+                let open = self.session(&i, &Value::Null)?;
+                let prompt = healix_agent::rewind::prompt(&self.rt, &i.id, at)?;
+                // Before any file goes back, so that nothing is done by half.
+                if talk {
+                    healix_agent::rewind::check(&self.rt, &i.id, at)?;
+                }
+                // A task is marked as ended a moment before it lets go.
+                for _ in 0..100 {
+                    if !lock(&self.running).contains_key(&i.id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let restored = if files { healix_agent::undo::undo_since(&self.rt, &i.id, at).await? } else { vec![] };
+                if talk {
+                    self.go_back(&open, at, &restored).with_context(|| match restored.len() {
+                        0 => "the conversation stays as it is".to_string(),
+                        n => format!("{n} files were put back, but the conversation stays as it is"),
+                    })?;
+                } else {
+                    let f = json!(restored);
+                    self.tell(&i, &format!("the operator has undone changes of yours. Files: {f}"))?;
+                }
+                let v = json!({"point": at, "conversation": talk, "files": restored});
+                self.rt.db.audit(&format!("user:{}", conn.user), method, &i.id, &v)?;
+                let mut e = v.clone();
+                e["prompt"] = json!(text::fit(&prompt.replace(char::is_control, " "), 80));
+                e["by"] = json!(conn.user);
+                self.hub.emit(&i.id, None, "context.rewound", e);
+                self.changed(&i.id, "session.updated")?;
+                v
+            }
             "session.shell" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
@@ -1212,6 +1260,27 @@ impl Server {
             );
         }
         Ok(())
+    }
+
+    /// Take the conversation back, if still nothing runs in it.
+    fn go_back(&self, s: &healix_agent::session::Session, at: i64, restored: &[String]) -> Result<()> {
+        // Going on with these would need what is about to go.
+        let stopped = self.rt.db.rows(
+            "SELECT id FROM agent_tasks WHERE session_id=?1 AND state='interrupted'
+             AND finished_at>=(SELECT created_at FROM messages WHERE seq=?2)",
+            params![s.id, at],
+        )?;
+        for t in stopped {
+            let why = "the conversation went back to a point before its end";
+            self.mark(t["id"].as_str().unwrap_or(""), "cancelled", why)?;
+        }
+        // Held so that no turn starts in between.
+        let running = lock(&self.running);
+        if running.contains_key(&s.id) {
+            bail!("a task has just started");
+        }
+        self.require_quiet(&s.id)?;
+        healix_agent::rewind::conversation(&self.rt, s, at, restored)
     }
 
     /// Let the model know what a person did, with its next request.

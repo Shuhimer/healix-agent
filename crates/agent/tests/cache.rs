@@ -218,3 +218,144 @@ async fn a_limit_ends_the_turn_and_keeps_the_beginning() {
     assert_eq!(v[2]["messages"], v[3]["messages"], "asked once more, without tools");
     assert_eq!(v[2]["messages"].to_string().matches("limit of this turn").count(), 1);
 }
+
+/// The prompt to answer; none after a result.
+fn asked(b: &Value) -> &str {
+    let all = b["messages"].as_array().unwrap();
+    let new = all.iter().rev().take_while(|m| m["role"] == "user").filter_map(|m| m["content"].as_str());
+    new.filter(|t| !t.starts_with("[System notice")).last().unwrap_or("")
+}
+
+/// The point of the prompt with this text.
+fn point(rt: &Runtime, id: &str, prompt: &str) -> i64 {
+    let all = rewind::points(rt, id).unwrap();
+    all.iter().find(|p| p["prompt"] == prompt).unwrap_or_else(|| panic!("no {prompt}: {all:?}"))["point"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn going_back_keeps_the_beginning_and_tells_again_what_was_told_after_it() {
+    let (url, seen) = serve(|b| match asked(b) {
+        t if t.starts_with("look") => call("list_directory", json!({})),
+        "find" => call("conversation_search", json!({"query": "zebra"})),
+        "zebra" => json!({"content": "a zebra it is"}),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let ws = dir.path().join("ws");
+    let rules = |t: &str| std::fs::write(ws.join("AGENTS.md"), t).unwrap();
+    rules("Use tabs.");
+    let s = rt.create_session("chat", &ws).unwrap();
+    turn(&rt, &s, "look one").await;
+    s.live().permission = Some(Profile::ReadOnly);
+    turn(&rt, &s, "look two").await;
+    let before = seen.lock().unwrap().last().unwrap().clone();
+    rules("Use spaces.");
+    turn(&rt, &s, "zebra").await;
+    turn(&rt, &s, "look four").await;
+    assert_eq!(rewind::points(&rt, &s.id).unwrap().len(), 4);
+    let cancel = CancellationToken::new();
+    title::refresh(&rt, &s.id, &cancel).await.unwrap();
+    assert!(seen.lock().unwrap().last().unwrap().to_string().contains("USER: zebra"));
+
+    let go = |p: &str| rewind::conversation(&rt, &s, point(&rt, &s.id, p), &[]).unwrap();
+    go("zebra");
+    turn(&rt, &s, "find").await;
+    let v = seen.lock().unwrap().clone();
+    let (first, second) = (&v[v.len() - 2], &v[v.len() - 1]);
+    goes_on(&before, first, "after going back");
+    let text = first["messages"].to_string();
+    assert_eq!(text.matches("Use spaces.").count(), 1, "told again: {text}");
+    assert_eq!(text.matches("read-only: every change").count(), 1, "still there from before: {text}");
+    assert!(text.contains("took this conversation back") && !text.contains("zebra"), "{text}");
+    assert!(last(second)["content"].as_str().unwrap().contains("Nothing found."), "{second}");
+    assert!(!rt.sessions.export(&s.id).unwrap().to_string().contains("a zebra it is"));
+    // A title that was made from it is written anew.
+    title::refresh(&rt, &s.id, &cancel).await.unwrap();
+    let asked = seen.lock().unwrap().last().unwrap().to_string();
+    assert!(asked.contains("USER: find") && !asked.contains("zebra"), "{asked}");
+    // It is stored all the same.
+    let kept = "SELECT count(*) FROM messages WHERE rewound IS NOT NULL AND body LIKE '%a zebra it is%'";
+    assert_eq!(rt.db.count(kept, []).unwrap(), 1);
+
+    // The rules are again as at the beginning, so there is nothing to tell.
+    go("find");
+    rules("Use tabs.");
+    turn(&rt, &s, "again").await;
+    let text = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(!text.contains("Use spaces.") && text.matches("Use tabs.").count() == 1, "{text}");
+
+    // Before everything: the next prompt is the first.
+    go("look one");
+    assert_eq!(rt.sessions.get(&s.id).unwrap().objective, "");
+    turn(&rt, &s, "anew").await;
+    let v = seen.lock().unwrap().last().unwrap()["messages"].clone();
+    assert_eq!(v[0], before["messages"][0]);
+    assert!(!v.to_string().contains("look one") && rt.sessions.get(&s.id).unwrap().objective == "anew", "{v}");
+    assert!(rewind::prompt(&rt, &s.id, i64::MAX).is_err());
+}
+
+#[tokio::test]
+async fn going_back_over_a_compaction_brings_back_what_it_replaced() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        json!({"content": if t.starts_with("Compact this") { "THE SUMMARY" } else { "ok" }})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let ws = dir.path().join("ws");
+    std::fs::write(ws.join("AGENTS.md"), "Use tabs.").unwrap();
+    let s = rt.create_session("chat", &ws).unwrap();
+    let window = rt.router.capabilities(None, "default").unwrap().context_window;
+    let compact = async || {
+        context::compact(&rt, &s, "default", window, Some(""), &CancellationToken::new()).await.unwrap().unwrap()
+    };
+    let sent = || seen.lock().unwrap().last().unwrap().clone();
+    turn(&rt, &s, "a1").await;
+    std::fs::write(ws.join("AGENTS.md"), "Use spaces.").unwrap();
+    for p in ["a2", "a3", "a4"] {
+        turn(&rt, &s, p).await;
+    }
+    let before_a4 = sent();
+    compact().await;
+    for p in ["b1", "b2", "b3"] {
+        turn(&rt, &s, p).await;
+    }
+    let before_b3 = sent();
+    compact().await;
+    turn(&rt, &s, "c1").await;
+    let after = sent();
+    assert!(after["messages"].to_string().contains("THE SUMMARY") && !after["messages"].to_string().contains("\"b1\""));
+
+    // Between the two: the first summary and all messages since.
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "b3"), &[]).unwrap();
+    turn(&rt, &s, "b3").await;
+    assert_eq!(sent()["messages"], before_b3["messages"]);
+    // Before both: every message, with the instructions of that time.
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "a4"), &[]).unwrap();
+    assert_eq!(rt.sessions.get(&s.id).unwrap().summary, "");
+    turn(&rt, &s, "a4").await;
+    assert_eq!(sent()["messages"], before_a4["messages"]);
+    assert_eq!(rt.db.count("SELECT count(*) FROM compactions", []).unwrap(), 0);
+
+    // A copy has the summary, but not what was before it.
+    compact().await;
+    turn(&rt, &s, "d1").await;
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    let p = rewind::points(&rt, &copy.id).unwrap();
+    assert!(p.iter().all(|p| p["conversation"] == false), "{p:?}");
+    let old = point(&rt, &copy.id, "a2");
+    let copy = rt.open(&copy).unwrap();
+    let e = rewind::conversation(&rt, &copy, old, &[]).unwrap_err().to_string();
+    assert!(e.contains("choose a later prompt"), "{e}");
+    turn(&rt, &copy, "e1").await;
+    turn(&rt, &copy, "e2").await;
+    let now = sent();
+    rewind::conversation(&rt, &copy, point(&rt, &copy.id, "e2"), &[]).unwrap();
+    turn(&rt, &copy, "e2").await;
+    assert_eq!(sent()["messages"], now["messages"]);
+}

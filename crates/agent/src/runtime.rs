@@ -349,7 +349,8 @@ impl Runtime {
             // cache. What changed is therefore told, not rewritten.
             let mut active = self.sessions.active(&s.id)?;
             let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
-            let (system, changes) = prompt::prepare(self, s, latest, out.steps == 0)?;
+            let at = active.last().map_or(0, |(seq, _)| *seq);
+            let (system, changes) = prompt::prepare(self, s, latest, at, out.steps == 0)?;
             for c in changes {
                 let m = Message::notice(&redact(&c));
                 active.push((self.sessions.append(&s.id, &m)?, m));

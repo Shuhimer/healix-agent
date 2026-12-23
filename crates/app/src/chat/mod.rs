@@ -4,6 +4,7 @@ mod choice;
 pub mod history;
 mod menu;
 pub mod models;
+mod rewind;
 pub(crate) mod screen;
 
 use crate::cli::{NewSession, Op, Slash};
@@ -59,6 +60,8 @@ pub enum Outcome {
     Clear,
     /// Choose one of the earlier prompts.
     Past,
+    /// Go back to one of the prompts of this conversation.
+    Rewind,
     /// The list of earlier sessions.
     History,
     /// The list of models.
@@ -130,6 +133,7 @@ const HELP: &[(&str, &str)] = &[
     ("/diff", "chat.help.diff"),
     ("/undo", "chat.help.undo"),
     ("/redo", "chat.help.redo"),
+    ("/rewind", "chat.help.rewind"),
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/login", "chat.help.login"),
     ("/init", "chat.help.init"),
@@ -224,6 +228,8 @@ struct Chat<'a> {
     last_interrupt: Option<Instant>,
     last_esc: Option<Instant>,
     last_clear: Option<Instant>,
+    /// Escape in an empty input, which the next one makes going back.
+    last_back: Option<Instant>,
     /// The approval that this terminal has decided about.
     decided: Option<String>,
     link_state: LinkState,
@@ -313,6 +319,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         last_interrupt: None,
         last_esc: None,
         last_clear: None,
+        last_back: None,
         decided: None,
         link_state: conn.link.state(),
         tx,
@@ -506,7 +513,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
 impl Outcome {
     /// Whether it is dealt with quickly and the same conversation goes on.
     fn is_aside(&self) -> bool {
-        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past)
+        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past | Self::Rewind)
     }
 }
 
@@ -532,6 +539,13 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
                 Ok(Some(t)) => d.text = t,
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            }
+        }
+        Outcome::Rewind => {
+            if let Some(t) = rewind::back(app, conn, session).await
+                && let Some(d) = drafts.values_mut().find(|d| d.back.is_some())
+            {
+                d.text = t;
             }
         }
         _ => return false,
@@ -769,7 +783,16 @@ impl Chat<'_> {
             }));
             return out;
         }
-        if self.clearing() { dim(&self.t("chat.esc_clears")) } else { String::new() }
+        if self.clearing() {
+            dim(&self.t("chat.esc_clears"))
+        } else if self.going_back() {
+            dim(&self.t("chat.esc_rewinds"))
+        } else {
+            String::new()
+        }
+    }
+    fn going_back(&self) -> bool {
+        self.last_back.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
     }
     /// Escape was pressed once and would clear the input.
     fn clearing(&self) -> bool {
@@ -862,7 +885,7 @@ impl Chat<'_> {
             _ if e.seq <= shown => {
                 self.seen.event(e);
             }
-            "message.assistant" => self.event(e),
+            "message.assistant" | "context.rewound" => self.event(e),
             _ => self.show(e),
         }
     }
@@ -914,6 +937,16 @@ impl Chat<'_> {
                 self.partial.clear();
                 self.streamed.clear();
                 self.md = Markdown::new(self.seen.width);
+            }
+            "context.rewound" => {
+                let t = rewind::told(self.app, p);
+                self.gap();
+                self.print(t);
+                if p["conversation"] == true {
+                    // Not known before the next request.
+                    self.info["context_tokens"] = Value::Null;
+                }
+                return;
             }
             "usage" => {
                 self.info["context_tokens"] = p["context_tokens"].clone();
@@ -1043,6 +1076,8 @@ impl Chat<'_> {
     // ---- input ----
 
     fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        let back = self.going_back();
+        self.last_back = None;
         if self.chord {
             self.chord = false;
             return match k.code {
@@ -1105,6 +1140,11 @@ impl Chat<'_> {
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
                 }
+            } else if self.may_rewind() && self.last_esc.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                if back {
+                    return Some(Outcome::Rewind);
+                }
+                self.last_back = Some(Instant::now());
             }
             return None;
         }
@@ -1168,6 +1208,12 @@ impl Chat<'_> {
             Action::Interrupt => self.interrupt(),
             Action::Submit(s) => self.submit(s),
         }
+    }
+
+    /// Nothing runs or waits for an answer, and this terminal has control.
+    fn may_rewind(&self) -> bool {
+        let open = self.asking_switch || self.question.is_some() || !self.approvals.is_empty();
+        self.mode == "interactive" && !self.busy() && !open && self.can("rewind")
     }
 
     /// Leaving a daemon never stops work. A standalone process takes its work
@@ -1716,6 +1762,15 @@ impl Chat<'_> {
                     }
                 }
             }
+            "rewind" if rest.is_empty() => {
+                if self.may_rewind() {
+                    return Some(Outcome::Rewind);
+                }
+                if self.need("rewind") {
+                    let m = self.t(if self.mode == "interactive" { "chat.busy" } else { "chat.need_control" });
+                    self.print(yellow(&m));
+                }
+            }
             "export" => self.export(rest),
             "update" => return self.leave(Outcome::Update),
             "a2a" if rest.is_empty() => {
@@ -2065,7 +2120,7 @@ pub async fn session_loop(
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             },
             // Done above.
-            Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past => {}
+            Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past | Outcome::Rewind => {}
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}

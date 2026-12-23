@@ -513,7 +513,7 @@ impl Server {
         t.push('\n');
         t.push_str(&healix_agent::context::state_record(&self.rt, &s, from)?);
         let files = self.rt.db.rows(
-            "SELECT DISTINCT json_extract(args,'$.path') p FROM tool_executions WHERE session_id=?1 AND tool IN ('write','edit') AND status='ok' LIMIT 100",
+            "SELECT DISTINCT json_extract(args,'$.path') p FROM tool_executions WHERE session_id=?1 AND tool IN ('write','edit') AND status='ok' AND rewound IS NULL LIMIT 100",
             [&from.id],
         )?;
         if !files.is_empty() {

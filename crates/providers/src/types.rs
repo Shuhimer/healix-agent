@@ -39,6 +39,10 @@ impl Message {
         matches!(self, Self::User { text } if !text.starts_with(Self::NOTICE))
     }
 
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Self::User { text } if text.starts_with(Self::NOTICE))
+    }
+
     pub fn user(text: impl Into<String>) -> Self {
         Self::User { text: text.into() }
     }
