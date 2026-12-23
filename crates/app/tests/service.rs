@@ -92,6 +92,9 @@ fn the_service_manager_supervises_the_daemon() {
         // Root must not be made to run what others can replace.
         let loose = e.dir.path().join("healix");
         copy_program(&loose);
+        // On macOS the temporary directory of root is closed to others.
+        #[cfg(unix)]
+        std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
         let o = service.run_as(&loose, &["service", "install"]);
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("others than root"), "{o:?}");
         assert_eq!(service.status()["installed"], false);
