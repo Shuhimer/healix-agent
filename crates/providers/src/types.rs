@@ -109,6 +109,9 @@ pub struct ChatRequest {
     pub priority: healix_core::config::Priority,
     /// Whose request this is; the queue alternates between owners.
     pub owner: String,
+    /// Part of a conversation whose next request begins with this one, so it
+    /// is worth keeping in the service's cache.
+    pub ongoing: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

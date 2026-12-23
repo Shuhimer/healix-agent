@@ -263,6 +263,7 @@ async fn an_interrupted_turn_continues_without_repeating_the_action() {
 async fn compaction_keeps_objective_changes_failures_and_incidents() {
     let e = env_with(
         json!([
+            {"when": "Compact this conversation", "text": "MODEL SUMMARY"},
             {"system": "You compact the history", "text": "MODEL SUMMARY"},
             {"when": "start", "step": 0, "tool_calls": [call("write", json!({"path": "made.txt", "content": "x"})), call("read", json!({"path": "nope"}))]},
             {"text": "ok"}
@@ -289,7 +290,7 @@ async fn compaction_keeps_objective_changes_failures_and_incidents() {
         assert!(sum.contains(want), "missing {want}: {sum}");
     }
     assert_eq!(
-        e.rt.sessions.history(&s.id).unwrap().iter().filter(|m| matches!(m.1, Message::User { .. })).count(),
+        e.rt.sessions.history(&s.id).unwrap().iter().filter(|m| m.1.is_request()).count(),
         13,
         "history is complete"
     );
@@ -298,7 +299,11 @@ async fn compaction_keeps_objective_changes_failures_and_incidents() {
 #[tokio::test]
 async fn compaction_works_without_a_model() {
     let e = env_with(
-        json!([{"system": "You compact the history", "error": "auth"}, {"text": "ok"}]),
+        json!([
+            {"when": "Compact this conversation", "error": "auth"},
+            {"system": "You compact the history", "error": "auth"},
+            {"text": "ok"}
+        ]),
         Approval::Once,
         |c| {
             let p = c.providers.get_mut("mock").unwrap();

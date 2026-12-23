@@ -316,7 +316,9 @@ pub struct ModelConfig {
     pub name: String,
     /// Tried in order when the selected model is unavailable.
     pub fallback: Vec<String>,
-    /// Keys: `investigate`, `summarize`, `report`, `subagent`.
+    /// Keys: `investigate`, `summarize`, `report`, `subagent`. Without
+    /// `summarize` the model of the conversation shortens it, which can reuse
+    /// the cache of its service.
     pub tasks: BTreeMap<String, String>,
 }
 

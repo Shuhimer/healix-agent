@@ -227,7 +227,7 @@ the top wins.
 | `provider` |  |  |
 | `name` |  |  |
 | `fallback` |  | Tried in order when the selected model is unavailable. |
-| `tasks` |  | Keys: `investigate`, `summarize`, `report`, `subagent`. |
+| `tasks` |  | Keys: `investigate`, `summarize`, `report`, `subagent`. Without `summarize` the model of the conversation shortens it, which can reuse the cache of its service. |
 
 ### `providers.NAME`
 

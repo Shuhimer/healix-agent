@@ -263,6 +263,7 @@ pub fn session(s: &Value) -> String {
             ("clients", "Clients"),
             ("controller", "Controller"),
             ("input_tokens", "Tokens in"),
+            ("cached_tokens", "From cache"),
             ("output_tokens", "Tokens out"),
             ("created_at", "Created"),
             ("updated_at", "Updated"),

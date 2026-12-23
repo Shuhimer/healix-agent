@@ -116,6 +116,20 @@ pub fn tools() -> Vec<Tool> {
             Ok(ToolOutput::text(out))
         }),
         Tool::new(
+            "memory", crate::context::RECALL,
+            "Find or read the original text of this conversation, also of parts that were compacted. With `query`, passages \
+             that contain all of its words, newest first. With `from`, complete messages from that number on.",
+            json!({"query?": {"type": "string", "minLength": 1}, "from?": {"type": "integer", "minimum": 0},
+                   "count?": {"type": "integer", "minimum": 1, "maximum": 20}}),
+        )
+        .core()
+        .output("messages with their numbers")
+        .run(|a, c| async move {
+            let count = a["count"].as_u64().map(|n| n as usize);
+            let all = c.rt.sessions.history(&c.session.id)?;
+            Ok(ToolOutput::external(crate::context::recall(&all, opt(&a, "query"), a["from"].as_i64(), count)?))
+        }),
+        Tool::new(
             "interaction", "ask_user", "Ask the operator a question when their decision is required to continue.",
             json!({"question": {"type": "string", "minLength": 1}, "options?": {"type": "array", "items": string}}),
         )

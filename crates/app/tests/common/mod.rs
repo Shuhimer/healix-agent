@@ -13,7 +13,7 @@ pub const WAIT: Duration = Duration::from_secs(20);
 
 pub const SCRIPT: &str = r###"[
  {"system":"You name conversations","text":"A titled talk"},
- {"system":"You compact the history","text":"MODEL SUMMARY"},
+ {"when":"Compact this conversation","text":"MODEL SUMMARY"},
  {"when":"side note","text":"Both are done."},
  {"when":"slow","step":0,"text":"Working on it.\n","delay_ms":2500,"tool_calls":[{"name":"glob","arguments":{"pattern":"*"}}]},
  {"when":"slow","step":1,"delay_ms":2500,"text":"## Slow work is done"},

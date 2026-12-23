@@ -67,7 +67,7 @@ pub async fn refresh(rt: &Runtime, id: &str, cancel: &CancellationToken) -> Resu
         ..Default::default()
     };
     let r = rt.router.chat("title", req, &|_| {}, cancel).await?;
-    rt.sessions.add_usage(id, &r.usage)?;
+    rt.sessions.add_usage(id, &r.model, &r.usage)?;
     let title = tidy(&r.text);
     if title.is_empty() {
         return Ok(false);

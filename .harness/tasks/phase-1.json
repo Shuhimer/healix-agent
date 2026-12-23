@@ -321,5 +321,46 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-09",
+    "title": "Requests that a cache can reuse, and compacting that keeps more",
+    "description": "A conversation only grows at its end, compacting continues it, and nothing said is out of reach",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-08"
+    ],
+    "acceptance": [
+      "Each request of a conversation begins byte for byte like the one before, also after a restart and in a branch",
+      "A change of mode, language, date or instructions is told once",
+      "A summary is asked for as a continuation of the conversation",
+      "What the user wrote survives compacting word for word as far as there is room, and the original text of the rest can be found",
+      "Tokens from the cache are shown as the service reports them"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/agent/tests/cache.rs::every_request_begins_like_the_one_before",
+      "crates/agent/tests/cache.rs::compacting_goes_on_from_the_conversation_and_loses_no_request",
+      "crates/agent/tests/cache.rs::a_model_chosen_for_summaries_gets_a_request_of_its_own",
+      "crates/agent/tests/cache.rs::a_limit_ends_the_turn_and_keeps_the_beginning",
+      "crates/providers/tests/wire.rs::a_conversation_is_kept_in_the_cache_and_a_single_question_is_not"
+    ],
+    "verify": [
+      "cargo xtask test",
+      "cargo xtask test-integration"
+    ],
+    "files": [
+      "docs/adr/0045-requests-that-a-cache-can-reuse.md",
+      "crates/agent/src/prompt.rs",
+      "crates/agent/src/context.rs"
+    ],
+    "limitations": [
+      "Cache hits of real services were not measured; the tests compare what is sent (A-01)",
+      "Loading a tool costs one full reading"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

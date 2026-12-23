@@ -102,6 +102,15 @@ impl Anthropic {
                 }
             }
         }
+        // The service reuses what stands before a mark. One covers tools and
+        // instructions, the other the conversation so far; the next request
+        // finds the place of this one by itself.
+        if req.ongoing
+            && let Some(last) = messages.last_mut().and_then(|m| m["content"].as_array_mut()?.last_mut())
+            && last["text"] != ""
+        {
+            last["cache_control"] = json!({"type": "ephemeral"});
+        }
         let mut b = json!({
             "model": req.model,
             "max_tokens": req.max_output_tokens.unwrap_or(self.cfg.max_output_tokens),

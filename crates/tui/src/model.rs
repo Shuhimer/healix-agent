@@ -331,8 +331,9 @@ impl Host {
             }
             ("usage", _) => {
                 if let Some(s) = self.session(&sid) {
-                    for (total, part) in [("input_tokens", "input"), ("output_tokens", "output")] {
-                        s[total] = json!(s[total].as_u64().unwrap_or(0) + p[part].as_u64().unwrap_or(0));
+                    let parts = [("input_tokens", "input"), ("output_tokens", "output"), ("cached_tokens", "cached")];
+                    for (total, part) in parts {
+                        s[total] = json!(s[total].as_u64().unwrap_or(0) + p["step"][part].as_u64().unwrap_or(0));
                     }
                     s["context_tokens"] = p["context_tokens"].clone();
                     s["context_window"] = p["context_window"].clone();

@@ -479,7 +479,7 @@ impl Server {
                     "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
                     "controller": leases.get(&s.id).map(|l| l.name.clone()),
                     "context_tokens": a.context_tokens, "context_window": a.context_window,
-                    "input_tokens": s.input_tokens, "output_tokens": s.output_tokens,
+                    "input_tokens": s.input_tokens, "output_tokens": s.output_tokens, "cached_tokens": s.cached_tokens,
                     "created_at": s.created_at, "updated_at": s.updated_at,
                 })
             })

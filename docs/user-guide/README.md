@@ -123,6 +123,16 @@ summary. You can do that yourself:
 `healix session compact`, `session summary --edit` and `--set FILE` do the same
 from outside. The full conversation stays stored: `healix session export`.
 
+Your own messages are kept word for word as far as there is room, with the tasks
+and changes. The agent can look up the original text of everything else, so you
+can refer to it.
+
+Model services reuse what they have read before if a request begins the same
+way. HEALIX keeps the beginning unchanged; `/context` and `healix usage` show how
+much came from that cache. Shortening, another model and loading tools start it
+anew. A server of your own has to report the number: vLLM does with
+`--enable-prompt-tokens-details`.
+
 ### When the model does not answer
 
 After a lost connection, an overload or a rate limit the request is repeated up

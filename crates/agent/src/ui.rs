@@ -47,8 +47,11 @@ pub enum AgentEvent {
     },
     Usage {
         model: String,
+        /// Of the whole turn so far.
         input: u64,
         output: u64,
+        /// Of the last request alone.
+        step: healix_providers::Usage,
         context_tokens: usize,
         context_window: usize,
     },

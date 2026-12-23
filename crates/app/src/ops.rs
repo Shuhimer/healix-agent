@@ -799,6 +799,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                             ("model", "MODEL"),
                             ("requests", "REQUESTS"),
                             ("input", "TOKENS IN"),
+                            ("cached", "FROM CACHE"),
                             ("output", "TOKENS OUT")
                         ]
                     ),

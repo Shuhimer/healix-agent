@@ -338,8 +338,8 @@ async fn wait_tool(l: &healix_client::Link, session: &str) {
 async fn summaries_have_a_focus_and_can_be_corrected() {
     let h = Host::new(
         json!([
-            {"system": "with this in mind. Give it the most room and shorten the rest:\nonly the database", "text": "DATABASE SUMMARY"},
-            {"system": "You compact the history", "text": "GENERAL SUMMARY"},
+            {"when": "with this in mind. Give it the most room and shorten the rest:\nonly the database", "text": "DATABASE SUMMARY"},
+            {"when": "Compact this conversation", "text": "GENERAL SUMMARY"},
             {"text": "ok"}
         ]),
         |_| {},

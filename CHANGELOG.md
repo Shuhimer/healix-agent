@@ -52,6 +52,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Commands of your own: Markdown files in `commands/` next to the settings, in
   `.healix/commands` and `.claude/commands`. Skills are commands too, and
   `/init` and `/review` are built in.
+- `conversation_search`: the agent finds the original text of parts that were
+  compacted.
+- `/context`, `healix usage` and the dashboard show how many tokens came from the
+  cache of the service, where it reports that.
 - `/export` writes the conversation to a Markdown file.
 - Tab in the list of sessions switches between this directory and everywhere.
 - Skills in `.claude/skills`, also with front matter over several lines or
@@ -59,6 +63,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Requests begin byte for byte like the one before, so that services can reuse
+  what they have read. Changes of date, mode, language, skills and `AGENTS.md`
+  are told in the conversation instead of rewriting its instructions.
+- Compacting continues the conversation instead of sending an extract, and what
+  you wrote is kept word for word as far as there is room.
 - Everything is in `~/.healix` instead of four places. The files of an earlier
   version are moved there at the first start.
 - `api_key` of a provider may be the key itself. It is hidden wherever settings
@@ -69,6 +78,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.
 - 0.1.1 and 0.1.2 did not say that they had found a new version until the next

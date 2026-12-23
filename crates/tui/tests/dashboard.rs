@@ -120,6 +120,20 @@ fn same_names_on_several_hosts_stay_apart() {
 }
 
 #[test]
+fn tokens_of_a_turn_are_counted_once() {
+    let mut ui = ui(&["local"]);
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "backend", "running")]}));
+    // `input` is the sum of the turn, `step` the request that just ended.
+    for (n, input) in [(5, 100), (6, 300)] {
+        let step = json!({"input": input - (n - 5) * 100, "output": 10, "cached": (n - 5) * 90});
+        ui.update("local", event(n, "usage", "ses_1", json!({"input": input, "output": 10 * (n - 4), "step": step})));
+    }
+    press(&mut ui, "3");
+    let s = shot(&mut ui, 160, 45);
+    assert!(s.contains("300 in (90 from cache), 20 out"), "{s}");
+}
+
+#[test]
 fn two_ways_to_one_daemon_are_counted_once() {
     let mut ui = ui(&["local", "loop"]);
     for h in ["local", "loop"] {

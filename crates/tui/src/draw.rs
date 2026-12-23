@@ -679,8 +679,12 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             add(
                 "tokens",
                 format!(
-                    "{} in, {} out",
+                    "{} in{}, {} out",
                     amount(v["input_tokens"].as_f64().unwrap_or(0.0)),
+                    match v["cached_tokens"].as_f64() {
+                        Some(n) if n > 0.0 => format!(" ({} from cache)", amount(n)),
+                        _ => String::new(),
+                    },
                     amount(v["output_tokens"].as_f64().unwrap_or(0.0))
                 ),
                 Tone::Plain,

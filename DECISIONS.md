@@ -49,3 +49,4 @@ one that replaces it.
 | 0042 | [One directory, and keys in the settings](docs/adr/0042-one-directory-and-keys-in-the-settings.md) |
 | 0043 | [Keys of a conversation](docs/adr/0043-keys-of-a-conversation.md) |
 | 0044 | [Looks of a conversation](docs/adr/0044-looks-of-a-conversation.md) |
+| 0045 | [Requests that a cache can reuse](docs/adr/0045-requests-that-a-cache-can-reuse.md) |

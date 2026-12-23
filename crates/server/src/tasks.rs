@@ -906,7 +906,7 @@ impl Ui for HubUi {
                 }
                 self.wait(&s, "waiting_for_approval");
             }
-            AgentEvent::Usage { model, input, output, context_tokens, context_window } => {
+            AgentEvent::Usage { model, input, output, step, context_tokens, context_window } => {
                 {
                     let mut a = lock(&s.activity);
                     let a = a.entry(self.session.clone()).or_default();
@@ -917,7 +917,7 @@ impl Ui for HubUi {
                         ..a.clone()
                     };
                 }
-                self.emit(&s, "usage", json!({"model": model, "input": input, "output": output, "context_tokens": context_tokens, "context_window": context_window}));
+                self.emit(&s, "usage", json!({"model": model, "input": input, "output": output, "step": step, "context_tokens": context_tokens, "context_window": context_window}));
             }
             AgentEvent::Compacted { before, after } => {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))

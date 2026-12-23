@@ -623,7 +623,7 @@ impl Server {
     /// Tokens per day and model for the last 30 days.
     fn usage(&self) -> Result<Vec<Value>> {
         self.rt.db.rows(
-            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output FROM usage_daily
+            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached FROM usage_daily
              GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
             [],
         )
@@ -709,7 +709,7 @@ impl Server {
                 let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active));
                 json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
                     "last_request_tokens": a.context_tokens, "context_window": a.context_window,
-                    "input_tokens": i.input_tokens, "output_tokens": i.output_tokens})
+                    "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
             "session.attach" => self.attach(conn, p)?,
             "session.detach" => {
@@ -875,9 +875,15 @@ impl Server {
                 self.require_quiet(&i.id)?;
                 let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
                 let open = self.session(&i, &Value::Null)?;
-                let r =
-                    healix_agent::context::compact(&self.rt, &open, caps.context_window, Some(s("focus")), &self.stop)
-                        .await?;
+                let r = healix_agent::context::compact(
+                    &self.rt,
+                    &open,
+                    "default",
+                    caps.context_window,
+                    Some(s("focus")),
+                    &self.stop,
+                )
+                .await?;
                 if let Some((before, after)) = r {
                     self.hub.emit(&i.id, None, "context.compacted", json!({"before": before, "after": after}));
                 }

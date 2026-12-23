@@ -102,6 +102,8 @@ pub struct TurnOutcome {
     pub steps: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Part of the input that the service read from its cache, as it reports.
+    pub cached_tokens: u64,
     pub model: String,
 }
 
@@ -167,12 +169,8 @@ impl Runtime {
         self.sessions.repair(&info.id)?;
         let mut live = Live::default();
         if let Some(c) = self.sessions.load_checkpoint(&info.id)? {
-            live.activated = c["state"]["activated"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
+            let names = c["state"]["activated"].as_array().into_iter().flatten();
+            live.activated.extend(names.filter_map(|v| v.as_str().map(String::from)));
         }
         Ok(Arc::new(Session {
             id: info.id.clone(),
@@ -274,7 +272,7 @@ impl Runtime {
 
     fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
         let activated = s.live().activated.clone();
-        self.sessions.checkpoint(&s.id, phase, step, &json!({"activated": activated, "incident": s.incident}))
+        self.sessions.checkpoint(&s.id, phase, step, &json!({"activated": activated.names(), "incident": s.incident}))
     }
 
     async fn run_loop(
@@ -295,10 +293,12 @@ impl Runtime {
             steps: 0,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
             model: String::new(),
         };
         let mut repeats: HashMap<String, u32> = HashMap::new();
         let (mut overflow, mut continued, mut held) = (0, 0, 0);
+        let (mut told, mut bare) = (false, false);
         loop {
             if cancel.is_cancelled() {
                 out.stop = StopKind::Cancelled;
@@ -324,7 +324,7 @@ impl Runtime {
             if limit.is_none() {
                 self.join(s, &ui, cancel).await;
             }
-            match context::compact(self, s, window, None, cancel).await {
+            match context::compact(self, s, task, window, None, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
@@ -334,21 +334,34 @@ impl Runtime {
             for n in inbox {
                 self.sessions.append(&s.id, &Message::notice(&redact(&n)))?;
             }
-            let info = self.sessions.get(&s.id)?;
-            let mut messages = context::assemble(&info, &self.sessions.active(&s.id)?);
-            if let Some(l) = limit {
-                messages.push(Message::notice(&format!(
+            if let Some(l) = limit
+                && !told
+            {
+                told = true;
+                let m = format!(
                     "the {l:?} limit of this turn is reached and no more tools can run. State what was done, \
                      what was verified, what remains and the next step."
-                )));
+                );
+                self.sessions.append(&s.id, &Message::notice(&m))?;
             }
-            let latest = messages.iter().rev().find(|m| m.is_request()).map(Message::text);
-            let system = prompt::system(self, s, latest.unwrap_or(""));
+            // Requests only ever grow at their end. Whatever stands before is
+            // sent again byte for byte, so that the service finds it in its
+            // cache. What changed is therefore told, not rewritten.
+            let mut active = self.sessions.active(&s.id)?;
+            let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
+            let (system, changes) = prompt::prepare(self, s, latest, out.steps == 0)?;
+            for c in changes {
+                let m = Message::notice(&redact(&c));
+                active.push((self.sessions.append(&s.id, &m)?, m));
+            }
+            let messages = context::assemble(&self.sessions.get(&s.id)?, &active);
             let context_tokens = context::tokens(&messages) + text::estimate_tokens(&system);
             let req = ChatRequest {
                 system,
-                tools: if limit.is_some() { vec![] } else { self.tool_specs(s) },
+                // At a limit the list stays, for the same reason.
+                tools: if bare { vec![] } else { self.tool_specs(s) },
                 messages,
+                ongoing: true,
                 max_output_tokens: s.settings.max_output_tokens,
                 temperature: s.settings.temperature,
                 model_override: s.settings.model.clone(),
@@ -376,7 +389,7 @@ impl Runtime {
                 Err(ProviderError::ContextTooLong(m)) if overflow < 2 => {
                     overflow += 1;
                     tracing::warn!("context overflow: {m}");
-                    match context::compact(self, s, window / (1 + overflow), Some(""), cancel).await? {
+                    match context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await? {
                         Some((before, after)) => ui.event(AgentEvent::Compacted { before, after }),
                         None => return Err(ProviderError::ContextTooLong(m).into()),
                     }
@@ -388,18 +401,23 @@ impl Runtime {
             out.input_tokens += resp.usage.input;
             out.output_tokens += resp.usage.output;
             out.model = resp.model.clone();
-            self.sessions.add_usage(&s.id, &resp.usage)?;
-            self.db.exec(
-                "INSERT INTO usage_daily VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5",
-                params![&now()[..10], resp.model, s.id, resp.usage.input as i64, resp.usage.output as i64],
-            )?;
+            out.cached_tokens += resp.usage.cached;
+            self.sessions.add_usage(&s.id, &resp.model, &resp.usage)?;
             ui.event(AgentEvent::Usage {
                 model: resp.model.clone(),
                 input: out.input_tokens,
                 output: out.output_tokens,
+                step: resp.usage,
                 context_tokens,
                 context_window: caps.context_window,
             });
+            if limit.is_some() && !bare && resp.text.trim().is_empty() && !resp.tool_calls.is_empty() {
+                // It wants to go on. Without tools it has to answer; this is
+                // the same step once more.
+                bare = true;
+                out.steps -= 1;
+                continue;
+            }
             let calls = if limit.is_some() { vec![] } else { resp.tool_calls.clone() };
             // A call cut off by the output limit is incomplete; do not run it.
             let cut = resp.stop == StopReason::Length;
@@ -472,12 +490,15 @@ impl Runtime {
             && !hit(&s.settings.deny_tools)
     }
 
-    fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
+    /// Those that are always there, then the loaded ones in their order.
+    pub(crate) fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
         let on = s.live().activated.clone();
-        self.registry
-            .all(&s.workspace)
-            .iter()
-            .filter(|t| (t.core || on.contains(&t.name)) && self.tool_allowed(s, &t.name))
+        let all = self.registry.all(&s.workspace);
+        let loaded = on.names().iter().filter_map(|n| all.iter().find(|t| !t.core && t.name == *n));
+        all.iter()
+            .filter(|t| t.core)
+            .chain(loaded)
+            .filter(|t| self.tool_allowed(s, &t.name))
             .map(|t| t.spec())
             .collect()
     }

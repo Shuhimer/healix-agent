@@ -53,6 +53,10 @@ impl Responses {
             "store": false,
             "include": ["reasoning.encrypted_content"],
         });
+        if req.ongoing && !req.owner.is_empty() {
+            // Leads requests of one conversation to the same cache.
+            b["prompt_cache_key"] = json!(req.owner);
+        }
         if !req.system.is_empty() {
             b["instructions"] = json!(req.system);
         }

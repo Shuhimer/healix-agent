@@ -1675,6 +1675,7 @@ impl Chat<'_> {
                         ("last_request_tokens", "Last request"),
                         ("context_window", "Window"),
                         ("input_tokens", "Total in"),
+                        ("cached_tokens", "From cache"),
                         ("output_tokens", "Total out"),
                     ],
                 )

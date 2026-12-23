@@ -205,6 +205,9 @@ async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
     assert_eq!((kinds.first(), kinds.last()), (Some(&"opened"), Some(&"resolved")), "{kinds:?}");
     // Detection began with the first failed check, not with the incident.
     assert!(i["started_at"].as_str() <= i["opened_at"].as_str());
+    // Written right after the incident has been closed.
+    let learnt = async || (r.count("SELECT count(*) FROM experiences") > 0).then_some(());
+    until("experience", learnt).await;
     assert_eq!(r.count("SELECT count(*) FROM experiences WHERE outcome='self_recovered'"), 1);
     assert!(r.host.prompts.lock().unwrap().is_empty(), "no model was needed");
     assert!(r.ops.rt.db.exec("UPDATE incident_timeline SET message='x'", []).is_err(), "history cannot be rewritten");

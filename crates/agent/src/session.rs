@@ -1,4 +1,5 @@
 //! Durable conversations.
+use crate::prompt::Frame;
 use anyhow::{Result, bail};
 use healix_core::config::{Profile, SessionPreset};
 use healix_core::{new_id, now};
@@ -7,7 +8,7 @@ use healix_storage::Db;
 use healix_storage::rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -26,12 +27,37 @@ pub struct Session {
     pub live: Arc<Mutex<Live>>,
 }
 
+/// Tools the model has loaded, in that order. A new one stands last, so that
+/// the list before it stays as it was.
+#[derive(Debug, Clone, Default)]
+pub struct Loaded(Vec<String>);
+impl Loaded {
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|n| n == name)
+    }
+    pub fn insert(&mut self, name: String) {
+        if !self.contains(&name) {
+            self.0.push(name);
+        }
+    }
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+}
+impl Extend<String> for Loaded {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, names: I) {
+        names.into_iter().for_each(|n| self.insert(n));
+    }
+}
+
 /// State that matters only while the session is open, except `activated`,
-/// which is part of the checkpoint.
+/// which is part of the checkpoint, and `frame`, which is stored.
 #[derive(Default)]
 pub struct Live {
     /// On-demand tools the model has loaded.
-    pub activated: BTreeSet<String>,
+    pub activated: Loaded,
+    /// The instructions this conversation began with.
+    pub frame: Option<Arc<Frame>>,
     /// Scopes the operator allowed for this session.
     pub allowed: HashSet<String>,
     /// Content hash of files as last seen by the model.
@@ -87,6 +113,8 @@ pub struct SessionInfo {
     pub summary: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Part of the input that the service read from its cache, as it reports.
+    pub cached_tokens: u64,
     pub created_at: String,
     pub updated_at: String,
     pub name: Option<String>,
@@ -196,7 +224,7 @@ impl Sessions {
         Ok(())
     }
 
-    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id";
+    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens";
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
@@ -221,6 +249,7 @@ impl Sessions {
             state: r.get(17)?,
             settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
             incident_id: r.get(19)?,
+            cached_tokens: r.get::<_, i64>(20)? as u64,
         })
     }
 
@@ -303,11 +332,31 @@ impl Sessions {
         )?;
         Ok(())
     }
-    pub fn add_usage(&self, id: &str, u: &Usage) -> Result<()> {
-        self.db.exec(
-            "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3 WHERE id=?1",
-            params![id, u.input as i64, u.output as i64],
-        )?;
+    /// Count one answer of a model for the session and the day.
+    pub fn add_usage(&self, id: &str, model: &str, u: &Usage) -> Result<()> {
+        let (input, output, cached) = (u.input as i64, u.output as i64, u.cached as i64);
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3,
+                 cached_tokens=cached_tokens+?4 WHERE id=?1",
+                params![id, input, output, cached],
+            )?;
+            c.execute(
+                "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached) VALUES(?1,?2,?3,1,?4,?5,?6)
+                 ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6",
+                params![&now()[..10], model, id, input, output, cached],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The instructions the conversation began with, if it has begun.
+    pub fn frame(&self, id: &str) -> Result<Option<Frame>> {
+        let row = self.db.row("SELECT frame FROM sessions WHERE id=?1", [id])?;
+        Ok(row.and_then(|r| serde_json::from_str(r["frame"].as_str()?).ok()))
+    }
+    pub fn set_frame(&self, id: &str, f: &Frame) -> Result<()> {
+        self.db.exec("UPDATE sessions SET frame=?2 WHERE id=?1", params![id, serde_json::to_string(f)?])?;
         Ok(())
     }
     pub fn archive(&self, id: &str, archived: bool) -> Result<()> {
@@ -320,7 +369,8 @@ impl Sessions {
     pub fn compact(&self, id: &str, last_seq: i64, summary: &str) -> Result<()> {
         self.db.tx(|c| {
             c.execute("UPDATE messages SET active=0 WHERE session_id=?1 AND seq<=?2", params![id, last_seq])?;
-            c.execute("UPDATE sessions SET summary=?2 WHERE id=?1", params![id, summary])?;
+            // The beginning is new anyway, so what changed since can go in.
+            c.execute("UPDATE sessions SET summary=?2, frame='' WHERE id=?1", params![id, summary])?;
             Ok(())
         })
     }
@@ -354,8 +404,16 @@ impl Sessions {
                 params![s.id, new.id, end],
             )?;
             c.execute(
-                "UPDATE sessions SET title=?2, objective=?3, summary=?4 WHERE id=?1",
-                params![new.id, format!("{} (branch)", s.title), s.objective, s.summary],
+                "UPDATE sessions SET title=?2, objective=?3, summary=?4,
+                 frame=(SELECT frame FROM sessions WHERE id=?5) WHERE id=?1",
+                params![new.id, format!("{} (branch)", s.title), s.objective, s.summary, s.id],
+            )?;
+            // With the same tools the copy begins like the original, so the
+            // service can go on from what it has in its cache.
+            c.execute(
+                "INSERT INTO checkpoints SELECT ?2,'idle',0,json_object('activated',json_extract(state,'$.activated')),updated_at
+                 FROM checkpoints WHERE session_id=?1",
+                params![s.id, new.id],
             )?;
             Ok(())
         })?;
