@@ -10,15 +10,16 @@
 
 ## Once, before the first npm release
 
-The names `healix-agent` and `healix-agent-{linux,darwin,win32}-{x64,arm64}`
-have to belong to your npm account.
+The packages are `@shuhimer/healix-agent` and one for each system. Only the npm
+account or organization `shuhimer` can publish in that scope.
 
 1. In the GitHub repository, create the environment `npm`, if wanted with
    people who must approve.
 2. On npmjs.com, create a granular access token that may publish and bypasses
-   two-factor authentication, with a short life. Save it as the secret
-   `NPM_TOKEN` of that environment. Running the workflow "npm" without a tag
-   checks that npm accepts it and publishes nothing.
+   two-factor authentication, for all packages (those that do not exist yet
+   cannot be chosen), with a short life. Save it as the secret `NPM_TOKEN` of
+   that environment. Running the workflow "npm" without a tag shows whether the
+   token has these properties and publishes nothing.
 3. Publish the first release as above.
 4. For each of the seven packages on npmjs.com, add a trusted publisher: this
    repository, workflow `npm.yml`, environment `npm`. Then delete the secret

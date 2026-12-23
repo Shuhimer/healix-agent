@@ -185,7 +185,7 @@
 "update.at_end" = "새 버전 {version}이 있습니다. 종료할 때 설치합니다."
 "update.failed" = "새 버전 {version}이 있지만 설치하지 못했습니다. `{program} update`를 실행해 보세요."
 "update.available" = "새 버전 {version}이 있습니다. `{program} update`로 설치하세요."
-"update.by_hand" = "이 계정으로는 설치 위치를 바꿀 수 없습니다. 다음 명령으로 설치하세요: npm install -g healix-agent@{version}"
+"update.by_hand" = "이 계정으로는 설치 위치를 바꿀 수 없습니다. 다음 명령으로 설치하세요: npm install -g @shuhimer/healix-agent@{version}"
 "update.not_npm" = "현재 버전은 {version}입니다. npm으로 설치한 것이 아니므로 처음 설치한 방법으로 업그레이드하세요."
 "update.current" = "{version}이 최신 버전입니다."
 "update.installing" = "버전 {version} 설치 중 ..."

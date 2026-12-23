@@ -11,8 +11,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// `healix` belongs to somebody else in the npm registry.
-const NAME: &str = "healix-agent";
+/// `healix` belongs to somebody else in the npm registry, and names outside of
+/// a scope can be refused as spam.
+const SCOPE: &str = "@shuhimer";
+const NAME: &str = "@shuhimer/healix-agent";
 /// npm's names for the systems there are builds for.
 const SYSTEMS: &[(&str, &str)] = &[
     ("linux", "x64"),
@@ -28,6 +30,11 @@ fn system(target: &str) -> Result<(&'static str, &'static str)> {
     let os = if os == "windows" { "win32" } else { os };
     let cpu = if target.starts_with("aarch64") { "arm64" } else { "x64" };
     SYSTEMS.iter().find(|s| **s == (os, cpu)).copied().context("no npm package for this system")
+}
+
+/// Files are named without the scope.
+fn file_name(package: &str, version: &str) -> String {
+    format!("{}-{version}.tgz", package.rsplit('/').next().unwrap_or(package))
 }
 
 fn manifest(system: Option<(&str, &str)>) -> Value {
@@ -65,7 +72,7 @@ fn write(manifest: &Value, files: Vec<(&str, Vec<u8>, u32)>, dist: &Path) -> Res
     ];
     all.extend(files.into_iter().map(|(n, b, m)| (format!("package/{n}"), b, m)));
     let name = manifest["name"].as_str().context("name")?;
-    let p = dist.join(format!("{name}-{}.tgz", version()));
+    let p = dist.join(file_name(name, version()));
     std::fs::write(&p, tar_gz(&all)?)?;
     Ok(p)
 }
@@ -127,7 +134,7 @@ fn registry(dist: PathBuf, newest: Arc<Mutex<&'static str>>) -> Result<(String, 
         let mut all = serde_json::Map::new();
         for n in [version()].into_iter().chain(LATER) {
             let mut v: Value = serde_json::from_str(&m.to_string().replace(version(), n))?;
-            v["dist"] = json!({"tarball": format!("{url}/-/{name}-{n}.tgz")});
+            v["dist"] = json!({"tarball": format!("{url}/-/{}", file_name(&name, n))});
             all.insert(n.into(), v);
         }
         known.insert(name.clone(), json!({"name": name, "versions": all}));
@@ -144,6 +151,7 @@ fn registry(dist: PathBuf, newest: Arc<Mutex<&'static str>>) -> Result<(String, 
                 line.clear();
             }
             let path = first.split(' ').nth(1).unwrap_or("").trim_start_matches('/').to_string();
+            let path = path.replace("%2f", "/").replace("%2F", "/");
             let body = match path.strip_prefix("-/") {
                 Some(f) if f.ends_with(".tgz") && !f.contains('/') => {
                     let later = LATER.iter().find(|v| f.ends_with(&format!("-{v}.tgz")));
@@ -234,14 +242,15 @@ fn steps(tmp: &Path) -> Result<()> {
     ensure!(missing.lock().unwrap().is_empty(), "asked for other systems: {missing:?}");
     let modules = prefix.join(if cfg!(windows) { "node_modules" } else { "lib/node_modules" });
     let mut found = vec![];
-    for d in [modules.clone(), modules.join(NAME).join("node_modules")] {
+    for d in [modules.join(SCOPE), modules.join(NAME).join("node_modules").join(SCOPE)] {
         let names = std::fs::read_dir(d).into_iter().flatten().flatten();
         found.extend(
             names.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("healix-agent-")),
         );
     }
     ensure!(found.len() == 1, "exactly one program belongs on this machine: {found:?}");
-    ensure!(healix(&["version"])?.contains(version()), "wrong version");
+    let v = healix(&["version"])?;
+    ensure!(v.contains(version()) && !v.contains("unknown"), "wrong version or no commit: {v}");
     let o = raw(&["no-such-command"])?;
     ensure!(o.status.code() == Some(2), "the exit code is lost: {:?}", o.status);
     step("use, with a daemon that outlives the command");

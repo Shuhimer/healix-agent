@@ -185,7 +185,7 @@
 "update.at_end" = "Version {version} is available and will be installed when you leave."
 "update.failed" = "Version {version} is available, but installing it did not work. Try `{program} update`."
 "update.available" = "Version {version} is available. Install it with `{program} update`."
-"update.by_hand" = "This account may not change the installation. Install it with: npm install -g healix-agent@{version}"
+"update.by_hand" = "This account may not change the installation. Install it with: npm install -g @shuhimer/healix-agent@{version}"
 "update.not_npm" = "This is version {version}. It was not installed with npm, so upgrade it the way it was installed."
 "update.current" = "{version} is the newest version."
 "update.installing" = "Installing version {version} ..."

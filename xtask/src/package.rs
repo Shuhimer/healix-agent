@@ -52,7 +52,12 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
     let windows = target.contains("windows");
     let arch = target.split('-').next().unwrap_or("x86_64");
     if !no_build {
-        run("cargo", &["build", "--release", "--locked", "-p", "healix", "--target", target])?;
+        let mut c = Command::new("cargo");
+        c.args(["build", "--release", "--locked", "-p", "healix", "--target", target]).current_dir(root());
+        if let Some(commit) = output("git", &["describe", "--always", "--dirty", "--abbrev=12", "--exclude=*"]) {
+            c.env("HEALIX_COMMIT", commit);
+        }
+        ensure!(c.status().context("cannot run cargo")?.success(), "cargo build failed");
     }
     let exe = built().join(target).join("release").join(if windows { "healix.exe" } else { "healix" });
     let exe = if exe.exists() || target != host {

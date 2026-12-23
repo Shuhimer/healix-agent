@@ -11,13 +11,14 @@ const fs = require("node:fs");
 const { constants, tmpdir } = require("node:os");
 const path = require("node:path");
 
+const PACKAGE = "@shuhimer/healix-agent";
 const windows = process.platform === "win32";
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
 // Where npm's global installation is, if this is one that we may change.
 function globalPrefix() {
-  const modules = path.resolve(__dirname, "..", "..");
-  if (path.basename(modules) !== "node_modules" || path.basename(path.dirname(__dirname)) !== "healix-agent") return;
+  const modules = path.resolve(__dirname, "..", "..", "..");
+  if (path.basename(modules) !== "node_modules" || path.dirname(__dirname) !== path.join(modules, PACKAGE)) return;
   const parent = path.dirname(modules);
   const prefix = windows ? parent : path.dirname(parent);
   const there = windows ? fs.existsSync(path.join(prefix, "healix.cmd")) : path.basename(parent) === "lib";
@@ -45,7 +46,7 @@ const quiet = ["--no-audit", "--no-fund", "--no-update-notifier"];
 
 // The program asks for the newest version through a second, short run.
 if (process.env.HEALIX_NPM_TASK === "view") {
-  const [p, a, o] = npm(["view", "healix-agent@latest", "version", ...quiet]);
+  const [p, a, o] = npm(["view", `${PACKAGE}@latest`, "version", ...quiet]);
   const r = spawnSync(p, a, { ...o, encoding: "utf8", timeout: 60000, windowsHide: true });
   const v = (r.stdout || "").trim();
   if (!VERSION.test(v)) {
@@ -57,14 +58,14 @@ if (process.env.HEALIX_NPM_TASK === "view") {
 }
 
 function find() {
-  const name = `healix-agent-${process.platform}-${process.arch}`;
+  const name = `${PACKAGE}-${process.platform}-${process.arch}`;
   try {
     return require.resolve(`${name}/bin/healix${windows ? ".exe" : ""}`);
   } catch {
     const { optionalDependencies } = require("../package.json");
     console.error(
       name in optionalDependencies
-        ? `healix: the package ${name} is missing. Install again without --omit=optional:\n  npm install -g healix-agent`
+        ? `healix: the package ${name} is missing. Install again without --omit=optional:\n  npm install -g ${PACKAGE}`
         : `healix: there is no build for ${process.platform} on ${process.arch}. To build it from source, see\n  https://github.com/Shuhimer/healix-agent#install`,
     );
     process.exit(1);
@@ -104,7 +105,7 @@ function update(code) {
       return 1;
     }
   }
-  const args = ["install", "--global", "--prefix", prefix, "--ignore-scripts", ...quiet, `healix-agent@${wanted.version}`];
+  const args = ["install", "--global", "--prefix", prefix, "--ignore-scripts", ...quiet, `${PACKAGE}@${wanted.version}`];
   const [p, a, o] = npm(args);
   if (!wanted.wait) {
     spawn(p, a, { ...o, detached: true, stdio: "ignore", windowsHide: true, cwd: prefix })

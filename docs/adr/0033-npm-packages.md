@@ -9,7 +9,7 @@ the program is native.
 
 ## Decision
 
-`healix-agent` is a small launcher. Its optional dependencies are one package
+`@shuhimer/healix-agent` is a small launcher. Its optional dependencies are one package
 per system and processor with the finished executable, and npm installs the one
 that fits. There is no install script and no download from elsewhere: scripts
 are often forbidden, and npm's checksums then cover all of it. The name
@@ -22,6 +22,10 @@ would pass the path rules.
 
 The packages come from the release, after a person has published it. npm trusts
 the workflow, not a stored token.
+
+The names are in the scope `@shuhimer`. The first release used names without
+one: npm's spam detection refused `healix-agent-win32-x64`, and anybody could
+have taken a name that was still missing. In a scope only its owner publishes.
 
 ## Consequences
 

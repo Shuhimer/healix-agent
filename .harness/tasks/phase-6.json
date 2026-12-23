@@ -121,7 +121,7 @@
       "xtask/src/npm.rs"
     ],
     "limitations": [
-      "Nothing was published; the registry in the tests is a local one"
+      "@shuhimer/healix-agent is not on npm yet; the registry in the tests is a local one"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-22: the listed tests",

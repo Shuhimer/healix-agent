@@ -11,7 +11,7 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
-      tag: { description: "Published release, such as v0.1.0; empty only checks the token", required: false }
+      tag: { description: "Published release, such as v0.1.1; empty only checks the token", required: false }
 permissions:
   contents: read
 
@@ -74,7 +74,19 @@ jobs:
           case $v in *-*) tag=next ;; *) tag=latest ;; esac
           # The one that people install comes last, when all it needs is there.
           for f in healix-agent-*-*-"$v".tgz "healix-agent-$v.tgz"; do
-            name=${f%-"$v".tgz}
+            name=@shuhimer/${f%-"$v".tgz}
+            if [ "$name" = @shuhimer/healix-agent ]; then
+              # npm takes minutes before a new version can be downloaded.
+              for g in healix-agent-*-*-"$v".tgz; do
+                url=https://registry.npmjs.org/@shuhimer/${g%-"$v".tgz}/-/$g
+                n=0
+                until curl -fsI "$url" > /dev/null; do
+                  n=$((n + 1))
+                  [ $n -lt 60 ] || { echo "::error::$g cannot be downloaded yet; run this again later"; exit 1; }
+                  sleep 15
+                done
+              done
+            fi
             if [ "$(npm view "$name@$v" version 2>/dev/null)" = "$v" ]; then
               echo "$name $v is already there"
             else
