@@ -40,7 +40,7 @@ jobs:
             const all = JSON.parse(require("fs").readFileSync("tokens.json", "utf8"));
             for (const t of all) {
               const used = shown(t).length > 4 && own.startsWith(shown(t)) ? "this one" : "";
-              console.log(JSON.stringify({ used, created: t.created, expires: t.expires ?? t.expiry, bypass_2fa: t.bypass_2fa ?? "not reported", fields: Object.keys(t).join(" ") }));
+              console.log(JSON.stringify({ used, created: t.created, expires: t.expires ?? t.expiry, bypass_2fa: t.bypass_2fa ?? "not reported", permissions: t.permissions, scopes: (t.scopes || []).map((x) => ({ ...x, name: ["", "*", undefined, null].includes(x.name) ? x.name : "(named)" })) }));
             }
           '
   publish:
