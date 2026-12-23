@@ -764,7 +764,10 @@ fn the_input_behaves_as_elsewhere() {
     assert!(!s.contains("pasted 7"), "{s}");
     t.send("\x7f");
     t.wait("Ask for something");
-    t.send(&format!("look: \x1b[200~{long}\x1b[201~"));
+    // Windows passes no marks on, so what is typed has to be there before.
+    t.send("look: ");
+    t.wait("› look:");
+    t.send(&format!("\x1b[200~{long}\x1b[201~"));
     t.wait("› look: [Pasted text #2 +40 lines]");
     t.line("");
     t.wait("I heard you.");
