@@ -14,11 +14,11 @@
     "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP, MSI, npm",
     "Windows 11 aarch64": "The same",
     "Windows 10": "Not tried",
-    "npm registry": "0.1.0: five of seven packages; healix-agent-win32-x64 refused as spam. From 0.1.1 on @shuhimer/healix-agent, not published yet",
+    "npm registry": "0.1.1 published; installed from there on Linux x86_64",
     "Real language models": "Not tried"
   },
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "Release 0.1.1 (docs/operations/release.md) and install it from npm; set up trusted publishing and delete the token. Then try a real provider with a person's key and record it in A-01. Then P-03."
+  "next_action": "Set up trusted publishing for the seven packages and delete the npm token (docs/operations/release.md). Try a real provider with a person's key and record it in A-01. Then P-03."
 }
