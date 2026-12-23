@@ -55,7 +55,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Agents elsewhere through the Agent2Agent protocol (A2A 1.0 and 0.3 over
   JSON-RPC): `healix a2a`, `/a2a`, and tools for the agent.
 - `/undo`, `/redo` and `/diff` for what the agent did to files with its file
-  tools, also as `healix session undo`, `redo` and `changes`.
+  tools, also as `healix session undo`, `redo` and `changes`. All files of a prompt
+  change or none, also after an error or a crash. Files that a command or a person
+  changed as well are named first, and that is only discarded if you agree
+  (`--force` outside a conversation); `/redo` brings it back.
 - `!command` in a conversation runs a command yourself; the agent sees the output.
 - Commands of your own: Markdown files in `commands/` next to the settings, in
   `.healix/commands` and `.claude/commands`. Skills are commands too, and
@@ -103,9 +106,6 @@ versions follow [Semantic Versioning](https://semver.org/).
   that could not start.
 - A key pressed at the moment a list opened, such as that of `/model`, or the
   question about a new version appeared, could be lost.
-- `/undo` no longer overwrites what you changed between two edits of the same prompt.
-  It and `/redo` change all files of a prompt or none, also after an error or a
-  crash, and are refused while a subagent works.
 - The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.
