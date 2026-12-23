@@ -29,7 +29,7 @@ npm install -g healix-agent
 
 It keeps itself up to date: a new version is installed when you leave.
 
-Nothing has been published yet; until then, build it from source.
+Until the first release is on npm, build it from source.
 
 Release archives contain an installer that needs neither npm nor a network:
 

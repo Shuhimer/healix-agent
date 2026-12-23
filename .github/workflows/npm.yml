@@ -11,12 +11,28 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
-      tag: { description: "Published release, such as v0.1.0", required: true }
+      tag: { description: "Published release, such as v0.1.0; empty only checks the token", required: false }
 permissions:
   contents: read
 
 jobs:
+  # Publishes nothing. npm has no way to ask whether a token may publish.
+  token:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    runs-on: ubuntu-24.04
+    environment: npm
+    steps:
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, registry-url: "https://registry.npmjs.org" }
+      - name: The secret exists and npm accepts it
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN" || { echo "::error::the environment npm has no secret NPM_TOKEN"; exit 1; }
+          npm whoami > /dev/null
+          echo "npm accepts the token"
   publish:
+    if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-24.04
     environment: npm
     permissions:

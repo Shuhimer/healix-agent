@@ -16,7 +16,8 @@ have to belong to your npm account.
    people who must approve.
 2. On npmjs.com, create a granular access token that may publish and bypasses
    two-factor authentication, with a short life. Save it as the secret
-   `NPM_TOKEN` of that environment.
+   `NPM_TOKEN` of that environment. Running the workflow "npm" without a tag
+   checks that npm accepts it and publishes nothing.
 3. Publish the first release as above.
 4. For each of the seven packages on npmjs.com, add a trusted publisher: this
    repository, workflow `npm.yml`, environment `npm`. Then delete the secret
