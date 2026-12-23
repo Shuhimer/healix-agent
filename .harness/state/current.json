@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "phase": 6,
   "task": "A-01",
   "known_issues": [
@@ -7,14 +7,18 @@
   ],
   "failed_tests": [],
   "platforms": {
-    "Linux x86_64": "All tests, SSH, Kubernetes (kind), systemd, all packages, soak",
-    "Linux aarch64": "All tests, systemd, all packages",
-    "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP and MSI",
-    "Windows 10 and 11": "Not tried",
+    "Linux x86_64": "All tests, SSH, Kubernetes (kind), systemd, all packages, npm, soak",
+    "Linux aarch64": "All tests, systemd, all packages, npm",
+    "macOS 15 aarch64": "All tests, archive, npm; no launchd service",
+    "macOS x86_64": "Archive and npm package only",
+    "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP, MSI, npm",
+    "Windows 11 aarch64": "The same",
+    "Windows 10": "Not tried",
+    "npm registry": "Nothing published",
     "Real language models": "Not tried"
   },
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "Try a real provider with a person's key: `healix init`, then `healix run`; record it in A-01. Then P-03."
+  "next_action": "Publish to npm with the owner's account (packaging/npm, docs/development); try a real provider with a person's key and record it in A-01. Then P-03."
 }

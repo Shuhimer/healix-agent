@@ -86,7 +86,7 @@
       "A title that a person chose is never replaced",
       "What a person saves is what the model remembers"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/server/tests/tasks.rs::text_joins_the_running_task_or_becomes_one",
       "crates/server/tests/tasks.rs::summaries_have_a_focus_and_can_be_corrected",
@@ -108,7 +108,8 @@
       "Quality of titles and summaries was not judged with a real model"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+      "Local Linux x86_64 container, 2026-12-22: the listed tests",
+      ".harness/evidence/2026-12-23-ci-51202135064.md"
     ]
   }
 ]

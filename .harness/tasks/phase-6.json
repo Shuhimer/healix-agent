@@ -105,7 +105,7 @@
       "The agent cannot start an update",
       "It can be switched off"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/app/tests/sessions.rs::updates_are_found_and_requested",
       "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work"
@@ -124,7 +124,8 @@
       "Nothing was published; the registry in the tests is a local one"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+      "Local Linux x86_64 container, 2026-12-22: the listed tests",
+      ".harness/evidence/2026-12-23-ci-51202135064.md"
     ]
   }
 ]

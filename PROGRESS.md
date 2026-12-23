@@ -1,32 +1,38 @@
 # Progress
 
-As of 2026-12-22. Details: `cargo xtask status`, `.harness/tasks`.
+As of 2026-12-23. Details: `cargo xtask status`, `.harness/tasks`.
 
 All parts of version 0.1 are written. Nothing has been released.
 
 ## Verified, and where
 
-From [CI run 51120436360](.harness/evidence/2026-12-22-ci-51120436360.md).
+From [CI run 51202135064](.harness/evidence/2026-12-23-ci-51202135064.md).
 "Yes" means that it ran there and passed.
 
-| | Linux x86_64 | Linux aarch64 | Windows Server 2025 x86_64 |
-| --- | --- | --- | --- |
-| Test suites | yes | yes | yes |
-| Interactive terminal and dashboard | yes | yes | yes (ConPTY) |
-| Service, restart after a kill | yes (systemd) | yes (systemd) | yes (service manager) |
-| Archive: install, upgrade, rollback, removal | yes | yes | yes |
-| System package | deb, rpm | deb, rpm | MSI |
-| Remote over SSH, loopback | yes | not run | yes, to Windows |
-| Remote in Kubernetes (kind) | yes | not run | not run |
-| Soak test | yes | not run | not run |
+| | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
+| --- | --- | --- | --- | --- | --- |
+| Test suites | yes | yes | yes | yes | yes |
+| Interactive terminal and dashboard | yes | yes | yes | yes (ConPTY) | yes (ConPTY) |
+| Service, restart after a kill | yes (systemd) | yes (systemd) | no service yet | yes | yes |
+| Archive: install, upgrade, rollback, removal | yes | yes | yes | yes | yes |
+| npm: install, update, removal (local registry) | yes | yes | yes | yes | yes |
+| System package | deb, rpm | deb, rpm | none | MSI | MSI |
+| Remote over SSH, loopback | yes | not run | not run | yes, to Windows | yes, to Windows |
+| Remote in Kubernetes (kind) | yes | not run | not run | not run | not run |
+| Soak test | yes | not run | not run | not run | not run |
+
+The archive and npm package for macOS x86_64 were also installed and used in CI;
+the test suites did not run there.
 
 ## Not verified
 
 - **Real language models.** All tests use scripted answers or a local server
   that speaks the protocol. OpenAI, Claude and compatible servers were never
   contacted, so the provider task A-01 stays "implemented".
-- Windows 10 and 11, and other Linux distributions than Ubuntu (the rpm was
-  installed in a Fedora container).
+- **The npm registry.** Nothing is published. Installing and updating were tested
+  with a registry on the same machine.
+- Windows 10, Windows 11 on x86_64, and other Linux distributions than Ubuntu
+  (the rpm was installed in a Fedora container, the npm package on Alpine).
 - SSH between a Linux and a Windows machine, and over a real network.
 - Clusters other than a single-node kind cluster.
 - Operation over days or weeks. See [performance](docs/operations/performance.md).

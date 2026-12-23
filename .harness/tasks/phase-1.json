@@ -80,7 +80,7 @@
       "Files in a project only restrict",
       "An old config.toml is not ignored silently"
     ],
-    "status": "implemented",
+    "status": "verified",
     "tests": [
       "crates/app/tests/sessions.rs::settings_are_taken_over_from_claude_code_and_from_before",
       "crates/app/tests/sessions.rs::configuration_and_diagnosis"
@@ -99,7 +99,8 @@
       "Hook types other than command, updatedInput and the sandbox are not supported"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-22: the listed tests"
+      "Local Linux x86_64 container, 2026-12-22: the listed tests",
+      ".harness/evidence/2026-12-23-ci-51202135064.md"
     ]
   }
 ]
