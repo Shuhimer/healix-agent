@@ -408,7 +408,7 @@
       "docs/adr/0047-images-in-a-conversation.md",
       "crates/agent/src/image.rs",
       "crates/agent/src/attach.rs",
-      "crates/storage/src/migrations/008_images.sql"
+      "crates/storage/src/migrations/007_images.sql"
     ],
     "limitations": [
       "No real service has seen an image from this program; the tests compare what is sent with the documentation (A-01)",
