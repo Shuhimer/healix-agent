@@ -27,6 +27,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `?` lists the keys, Ctrl+R searches earlier prompts, Ctrl+G opens your editor,
   Esc twice clears the input. A long pasted text stands as one word.
   On Windows, pasted lines are no longer sent one by one.
+- Images as input: `@shot.png` shows the model a PNG, JPEG, GIF or WebP image, and
+  so does dropping one on the terminal. The agent can look at images with `read`.
+  Set `supports_images` for an `openai_compatible` server whose model takes them.
+  An image that a service refuses is left out, and the conversation goes on.
 - `/clear` starts an empty conversation instead of only clearing the screen; the
   one before stays in `/resume`. Ctrl+L draws the screen again.
 - Choosing a model, `/login` and editing no longer print the conversation again.
