@@ -2,9 +2,9 @@
 
 As of 2026-12-23. Details: `cargo xtask status`, `.harness/tasks`.
 
-All parts of version 0.1 are written. 0.1.2 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.2.md)). 0.1.3 is ready
-but not released; what is new in it is in the [changelog](CHANGELOG.md).
+All parts of version 0.1 are written. 0.1.3 is released on
+GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.3.md)); what is new in it
+is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
