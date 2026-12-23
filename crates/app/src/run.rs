@@ -118,7 +118,7 @@ async fn follow(app: &App, conn: &Conn, id: &str, a: &Attach) -> Result<i32> {
         .link
         .get("session.attach", json!({"session": id, "mode": "follow", "tail": a.tail, "since": a.since}))
         .await?;
-    let mut p = Printer::default();
+    let mut p = Printer::default().speaking(app.lang);
     let mut show = |e: &healix_client::Event| -> bool {
         let line = if app.global.json { serde_json::to_string(e).ok() } else { p.event(e) };
         line.is_none_or(|l| writeln!(std::io::stdout(), "{l}").is_ok())
@@ -211,7 +211,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     }
     let mut feed =
         conn.link.feed(Filter { task: task.clone(), exclude: vec!["message.delta".into()], ..Default::default() }, seq);
-    let mut printer = Printer::default();
+    let mut printer = Printer::default().speaking(app.lang);
     let tty = App::interactive() && !json_out && !r.stream;
     let mut declined = false;
     let mut stopping = false;

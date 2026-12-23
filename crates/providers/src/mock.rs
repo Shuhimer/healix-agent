@@ -10,7 +10,7 @@
 //!
 //! `when` lists substrings of the latest user text separated by `|`, `system` those of the
 //! system prompt, and `step` the number of assistant messages since that user
-//! text. `error` simulates a failure, `delay_ms` a slow model.
+//! text. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model.
 use crate::types::*;
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -79,6 +79,7 @@ impl Provider for Mock {
             streaming: true,
             tools: true,
             structured_output: true,
+            images: self.cfg.images(),
             context_window: self.cfg.context_window,
             max_output_tokens: self.cfg.max_output_tokens,
         }
@@ -120,7 +121,14 @@ impl Provider for Mock {
             }
         }
         let text = match rule {
-            Some(r) => r.text.replace("{{last}}", last).replace("{{user}}", user),
+            Some(r) => {
+                let shown = req.messages.iter().map(|m| match m {
+                    Message::User { images, .. } => images.iter().filter(|i| req.shows(i)).count(),
+                    _ => 0,
+                });
+                let shown = shown.sum::<usize>().to_string();
+                r.text.replace("{{images}}", &shown).replace("{{last}}", last).replace("{{user}}", user)
+            }
             None => format!("mock: {last}"),
         };
         for word in text.split_inclusive(' ') {

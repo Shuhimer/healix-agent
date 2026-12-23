@@ -73,7 +73,13 @@ impl Anthropic {
         };
         for (i, m) in req.messages.iter().enumerate() {
             match m {
-                Message::User { text } => push("user", vec![json!({"type": "text", "text": text})]),
+                Message::User { text, images } => {
+                    let (shown, text) = req.user(text, images);
+                    let image = |(mime, data): (&str, &str)| json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}});
+                    let mut blocks: Vec<Value> = shown.into_iter().map(image).collect();
+                    blocks.push(json!({"type": "text", "text": text}));
+                    push("user", blocks);
+                }
                 Message::Tool { call_id, content, is_error, .. } => {
                     let content = if content.is_empty() { "(no output)" } else { content };
                     push(
@@ -282,6 +288,7 @@ impl Provider for Anthropic {
             streaming: self.cfg.supports_streaming,
             tools: self.cfg.supports_tools,
             structured_output: true,
+            images: self.cfg.images(),
             context_window: self.cfg.context_window,
             max_output_tokens: self.cfg.max_output_tokens,
         }

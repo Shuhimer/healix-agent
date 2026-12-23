@@ -50,4 +50,5 @@ one that replaces it.
 | 0043 | [Keys of a conversation](docs/adr/0043-keys-of-a-conversation.md) |
 | 0044 | [Looks of a conversation](docs/adr/0044-looks-of-a-conversation.md) |
 | 0045 | [Requests that a cache can reuse](docs/adr/0045-requests-that-a-cache-can-reuse.md) |
+| 0047 | [Images in a conversation](docs/adr/0047-images-in-a-conversation.md) |
 | 0048 | [A service with launchd](docs/adr/0048-a-service-with-launchd.md) |

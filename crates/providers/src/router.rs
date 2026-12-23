@@ -208,12 +208,30 @@ impl ModelRouter {
             }
         }
         let mut last = None;
+        let images = std::mem::take(&mut req.images);
         for (i, m) in chain.iter().enumerate() {
             if i > 0 {
                 sink(StreamEvent::Fallback { from: chain[i - 1].to_string(), to: m.to_string() });
             }
             req.model = m.model.clone();
-            match self.attempt(m, &req, sink, cancel).await {
+            let sees = self.client(&m.provider).is_ok_and(|c| c.capabilities().images);
+            req.images = if sees { images.clone() } else { Default::default() };
+            let mut r = self.attempt(m, &req, sink, cancel).await;
+            // What a fallback refuses does not count against the pictures: the
+            // first model may accept them. It goes without, this once.
+            if i > 0
+                && !req.images.is_empty()
+                && let Err(e) = &r
+                && e.may_be_images()
+            {
+                sink(StreamEvent::Retry { reason: e.to_string(), delay: Duration::ZERO, attempt: 1, max: 1 });
+                req.images = Default::default();
+                let bare = self.attempt(m, &req, sink, cancel).await;
+                if bare.as_ref().map_or_else(|e| e.try_fallback() || matches!(e, ProviderError::Cancelled), |_| true) {
+                    r = bare;
+                }
+            }
+            match r {
                 Ok(r) => return Ok(r),
                 Err(e) if e.try_fallback() => last = Some(e),
                 Err(e) => return Err(e),

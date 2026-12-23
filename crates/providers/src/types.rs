@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -9,6 +12,9 @@ use tokio_util::sync::CancellationToken;
 pub enum Message {
     User {
         text: String,
+        /// Shown to the model before the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Assistant {
         text: String,
@@ -28,6 +34,33 @@ pub enum Message {
     },
 }
 
+/// A picture in a conversation. Its bytes are kept apart, by their hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    /// How the person or the model named the file.
+    pub name: String,
+    /// Media type, such as `image/png`.
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    /// SHA-256 of the file.
+    pub hash: String,
+    /// The service did not accept it, so it is no longer sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+}
+
+impl Image {
+    /// Claude counts squares of 28 pixels after making a large picture
+    /// smaller, up to 4784. OpenAI counts squares of 32 pixels, up to 2500 for
+    /// most models at the detail asked for, times up to about 1.2. So this is
+    /// close for the one and rather too much for the other.
+    pub fn estimate_tokens(&self) -> usize {
+        (self.width.div_ceil(28) as usize).saturating_mul(self.height.div_ceil(28) as usize).min(4784)
+    }
+}
+
 impl Message {
     /// Text the program adds to the conversation by itself.
     pub const NOTICE: &str = "[System notice: ";
@@ -36,19 +69,28 @@ impl Message {
     }
     /// Whether this was written by a person.
     pub fn is_request(&self) -> bool {
-        matches!(self, Self::User { text } if !text.starts_with(Self::NOTICE))
+        matches!(self, Self::User { text, .. } if !text.starts_with(Self::NOTICE))
     }
 
     pub fn user(text: impl Into<String>) -> Self {
-        Self::User { text: text.into() }
+        Self::User { text: text.into(), images: vec![] }
     }
     pub fn assistant(text: impl Into<String>) -> Self {
         Self::Assistant { text: text.into(), tool_calls: vec![], meta: Value::Null }
     }
     pub fn text(&self) -> &str {
         match self {
-            Self::User { text } | Self::Assistant { text, .. } => text,
+            Self::User { text, .. } | Self::Assistant { text, .. } => text,
             Self::Tool { content, .. } => content,
+        }
+    }
+    pub fn images(&self) -> &[Image] {
+        if let Self::User { images, .. } = self { images } else { &[] }
+    }
+    /// Its pictures are not sent any more.
+    pub fn refuse_images(&mut self) {
+        if let Self::User { images, .. } = self {
+            images.iter_mut().for_each(|i| i.refused = true);
         }
     }
     pub fn estimate_tokens(&self) -> usize {
@@ -57,7 +99,8 @@ impl Message {
                 tool_calls.iter().map(|c| 12 + healix_core::text::estimate_tokens(&c.arguments_json())).sum::<usize>()
                     + if meta.is_null() { 0 } else { healix_core::text::estimate_tokens(&meta.to_string()) }
             }
-            _ => 0,
+            Self::User { images, .. } => images.iter().filter(|i| !i.refused).map(Image::estimate_tokens).sum(),
+            Self::Tool { .. } => 0,
         };
         4 + calls + healix_core::text::estimate_tokens(self.text())
     }
@@ -112,6 +155,28 @@ pub struct ChatRequest {
     /// Part of a conversation whose next request begins with this one, so it
     /// is worth keeping in the service's cache.
     pub ongoing: bool,
+    /// Pictures of the messages in Base64, by hash.
+    pub images: Images,
+}
+
+pub type Images = Arc<BTreeMap<String, String>>;
+
+impl ChatRequest {
+    /// Whether the model gets to see this picture.
+    pub(crate) fn shows(&self, i: &Image) -> bool {
+        !i.refused && self.images.contains_key(&i.hash)
+    }
+    /// Media type and data of the pictures that are sent, and the text. The
+    /// text says what is not sent, in the same words every time.
+    pub(crate) fn user<'a>(&'a self, text: &'a str, images: &'a [Image]) -> (Vec<(&'a str, &'a str)>, Cow<'a, str>) {
+        let (shown, left): (Vec<&Image>, Vec<&Image>) = images.iter().partition(|i| self.shows(i));
+        let shown = shown.into_iter().map(|i| (i.mime.as_str(), self.images[&i.hash].as_str())).collect();
+        if left.is_empty() {
+            return (shown, text.into());
+        }
+        let n = left.len();
+        (shown, format!("[{n} image(s) left out here: this model or its service does not take them]\n{text}").into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -170,6 +235,8 @@ pub struct Capabilities {
     pub streaming: bool,
     pub tools: bool,
     pub structured_output: bool,
+    /// Whether pictures may be sent.
+    pub images: bool,
     pub context_window: usize,
     pub max_output_tokens: u32,
 }
@@ -211,6 +278,24 @@ impl ProviderError {
         self.retryable() || matches!(self, Self::Auth(_) | Self::NotConfigured(_))
     }
 
+    /// Whether the pictures of the request can be the reason. Not every service
+    /// says so.
+    pub fn may_be_images(&self) -> bool {
+        match self {
+            Self::ContextTooLong(_) => true,
+            Self::Invalid(m) => match m.strip_prefix("HTTP ").and_then(|m| m.get(..3)) {
+                Some("400" | "413" | "415" | "422") => true,
+                // Others, such as 404 and 409, are about something else.
+                Some(status) => status.starts_with('5') && self.speaks_of_images(),
+                None => self.speaks_of_images(),
+            },
+            _ => false,
+        }
+    }
+    pub fn speaks_of_images(&self) -> bool {
+        self.to_string().to_lowercase().contains("image")
+    }
+
     pub(crate) fn from_reqwest(e: reqwest::Error) -> Self {
         let mut msg = e.to_string();
         let mut src = std::error::Error::source(&e);
@@ -248,6 +333,9 @@ impl ProviderError {
             402 => Self::Auth(message),
             429 => Self::RateLimited { message, retry_after },
             408 | 504 => Self::Timeout(message),
+            // Some local servers answer so when their model takes no images.
+            // Asking again does not help.
+            500.. if lower.contains("image") && lower.contains("not support") => Self::Invalid(message),
             500.. => Self::Unavailable(message),
             413 => Self::ContextTooLong(message),
             400 | 422

@@ -1,4 +1,5 @@
-//! Files that a person names with `@` in a prompt go to the model with it.
+//! Files that a person names with `@` in a prompt go to the model with it,
+//! pictures as such.
 use crate::policy::{Assessment, Decision, Risk};
 use crate::prompt::untrusted;
 use crate::runtime::Runtime;
@@ -46,6 +47,18 @@ fn existing(workspace: &Path, name: &str) -> Option<PathBuf> {
     [name, short].iter().filter(|n| !n.is_empty()).map(|n| crate::tool::resolve(workspace, n)).find(|p| p.exists())
 }
 
+enum Found {
+    Text(String, String, Option<String>),
+    Image(crate::image::Picture),
+}
+
+fn look(p: &Path, max: usize) -> Result<Found> {
+    if let Some(i) = crate::image::load(p)? {
+        return Ok(Found::Image(i));
+    }
+    content(p, max).map(|(text, note, hash)| Found::Text(text, note, hash))
+}
+
 /// Text for the model, a remark for the person, and the hash of a whole file.
 fn content(p: &Path, max: usize) -> Result<(String, String, Option<String>)> {
     if p.is_dir() {
@@ -81,15 +94,17 @@ fn content(p: &Path, max: usize) -> Result<(String, String, Option<String>)> {
 
 impl Runtime {
     /// Add the files named in a person's prompt. The same rules apply as if
-    /// the model read them, except that nobody is asked.
+    /// the model read them, except that nobody is asked. `task` is what the
+    /// conversation runs as.
     pub async fn attach(
         self: &Arc<Self>,
+        task: &str,
         s: &Arc<Session>,
         prompt: &str,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
     ) {
-        let window = self.router.capabilities(s.settings.model.as_deref(), "default").map_or(0, |c| c.context_window);
+        let window = self.router.capabilities(s.settings.model.as_deref(), task).map_or(0, |c| c.context_window);
         // About a quarter of what the model can take in.
         let mut left = if window == 0 { MAX_ALL } else { MAX_ALL.min(window) };
         for name in mentions(prompt).into_iter().take(MAX_FILES) {
@@ -105,12 +120,17 @@ impl Runtime {
             let r = match allowed {
                 Decision::Allow => {
                     let (q, max) = (p.clone(), left.min(MAX_ONE));
-                    with_deadline(LIMIT, cancel, move || content(&q, max)).await.and_then(|r| r)
+                    with_deadline(LIMIT, cancel, move || look(&q, max)).await.and_then(|r| r)
                 }
                 Decision::Deny { reason } | Decision::Ask { reason, .. } => Err(anyhow::anyhow!(reason)),
             };
-            let note = match r {
-                Ok((body, note, hash)) => {
+            let (mut code, mut detail) = (String::new(), String::new());
+            let r = r.and_then(|found| match found {
+                Found::Image(i) => {
+                    let i = self.show(task, s, &name, "the person attached", &i)?;
+                    Ok(format!("{}, {}x{}", i.mime, i.width, i.height))
+                }
+                Found::Text(body, note, hash) => {
                     left = left.saturating_sub(body.len());
                     let mut live = s.live();
                     if let Some(h) = hash {
@@ -118,11 +138,16 @@ impl Runtime {
                     }
                     let source = format!("file {}", p.display()).replace(['"', '\n'], " ");
                     live.inbox.push(format!("the person attached {name}:\n{}", untrusted(&source, &body)));
-                    note
+                    Ok(note)
                 }
-                Err(e) => format!("not attached: {e:#}"),
-            };
-            ui.event(AgentEvent::Attached { path: name, note });
+            });
+            let note = r.unwrap_or_else(|e| {
+                if let Some(p) = e.downcast_ref::<crate::image::Problem>() {
+                    (code, detail) = (p.code().into(), p.detail().into());
+                }
+                format!("not attached: {e:#}")
+            });
+            ui.event(AgentEvent::Attached { path: name, note, code, detail });
         }
     }
 }

@@ -383,6 +383,14 @@ pub fn sd_notify(state: &str) {
     let _ = state;
 }
 
+/// Whether opening this path can contact another computer because the path
+/// names one: `\\host\share`, with either separator. Goes by the text alone.
+pub fn names_host(path: &str) -> bool {
+    let sep = |c| matches!(c, Some('\\' | '/'));
+    let mut c = path.chars();
+    sep(c.next()) && sep(c.next())
+}
+
 /// Run a possibly blocking filesystem operation with a deadline, so that a
 /// dead network mount stalls one worker thread instead of the runtime.
 pub async fn with_deadline<T: Send + 'static>(
@@ -402,6 +410,16 @@ pub async fn with_deadline<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_that_name_a_host() {
+        for p in [r"\\host\share", "//host/share", r"/\host\share", r"\\?\UNC\host\share"] {
+            assert!(names_host(p), "{p}");
+        }
+        for p in [r"C:\a", "C:/a", "/a//b", r"\a", "", "/"] {
+            assert!(!names_host(p), "{p}");
+        }
+    }
 
     #[test]
     fn file_lock_is_exclusive() {

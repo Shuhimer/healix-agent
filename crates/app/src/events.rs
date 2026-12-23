@@ -21,6 +21,7 @@ pub struct Printer {
     pub live: bool,
     /// Columns, or 0 to leave lines as they are.
     pub width: usize,
+    lang: healix_core::i18n::Lang,
     /// Calls that run.
     pub calls: Vec<Call>,
     /// The latest results that were shortened, as a whole.
@@ -45,6 +46,9 @@ impl Printer {
     }
     pub fn new(all: bool) -> Self {
         Self { all, ..Default::default() }
+    }
+    pub fn speaking(self, lang: healix_core::i18n::Lang) -> Self {
+        Self { lang, ..self }
     }
     pub fn live(width: usize) -> Self {
         Self { live: true, width, ..Default::default() }
@@ -152,7 +156,14 @@ impl Printer {
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
             "task.progress" if p["state"] == "paused" => yellow("‖ paused"),
             "context.compacted" => dim(&format!("(context shortened: {} → {} tokens)", p["before"], p["after"])),
-            "file.attached" => dim(&format!("  @{} · {}", s("path"), s("note"))),
+            "file.attached" => {
+                let (code, detail) = (s("code"), s("detail"));
+                let key = format!("image.{code}");
+                let text = self.lang.tf(&key, &[("detail", &detail)]);
+                // Another version of the daemon may know more codes.
+                let note = if code.is_empty() || text == key { s("note") } else { text };
+                dim(&format!("  @{} · {note}", s("path")))
+            }
             "notice" => yellow(&s("message")),
             "shell.completed" => {
                 let t = s("text");

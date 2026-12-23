@@ -386,3 +386,101 @@ async fn a_conversation_is_kept_in_the_cache_and_a_single_question_is_not() {
     let v = seen.lock().unwrap().clone();
     assert_eq!((&v[0]["body"]["prompt_cache_key"], &v[1]["body"]["prompt_cache_key"]), (&json!("ses_1"), &Value::Null));
 }
+
+/// Each service has its own form. What is not sent is said instead.
+#[tokio::test]
+async fn images_in_the_form_of_each_service() {
+    let image = |hash: &str, refused| Image {
+        name: "shot.png".into(),
+        mime: "image/png".into(),
+        width: 800,
+        height: 600,
+        bytes: 3,
+        hash: hash.into(),
+        refused,
+    };
+    let user = |images| Message::User { text: "what is this?".into(), images };
+    let mut req = tool_history();
+    req.messages.push(user(vec![image("a", false)]));
+    req.messages.push(user(vec![image("b", true)]));
+    req.images = Arc::new([("a", "QUJD"), ("b", "Qg==")].map(|(k, v)| (k.to_string(), v.to_string())).into());
+    assert_eq!(req.messages[3].estimate_tokens() - req.messages[4].estimate_tokens(), 29 * 22);
+    let left = "[1 image(s) left out here: this model or its service does not take them]\nwhat is this?";
+    let sent = async |kind, req: &ChatRequest| {
+        let (url, seen) = serve(vec![(400, "application/json", "{}".into())]).await;
+        let _ = create("x", &cfg(kind, &url)).unwrap().chat(req, &|_| {}, &CancellationToken::new()).await;
+        seen.lock().unwrap()[0]["body"].clone()
+    };
+
+    let b = sent(ProviderKind::Anthropic, &req).await;
+    // After the result of the tool, in the same message of the user.
+    let c = &b["messages"][2]["content"];
+    assert_eq!(c[0]["type"], "tool_result");
+    assert_eq!(c[1], json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}));
+    assert_eq!((&c[2]["text"], &c[3]["text"]), (&json!("what is this?"), &json!(left)));
+
+    let b = sent(ProviderKind::Openai, &req).await;
+    assert_eq!(
+        b["input"][3],
+        json!({"role": "user", "content": [
+            {"type": "input_image", "detail": "high", "image_url": "data:image/png;base64,QUJD"},
+            {"type": "input_text", "text": "what is this?"}]})
+    );
+    assert_eq!(b["input"][4], json!({"role": "user", "content": left}));
+
+    let b = sent(ProviderKind::OpenaiCompatible, &req).await;
+    assert_eq!(
+        b["messages"][4],
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+            {"type": "text", "text": "what is this?"}]})
+    );
+    assert_eq!(b["messages"][5], json!({"role": "user", "content": left}));
+
+    // A provider that takes none gets text, in the form that every server knows.
+    let (url, seen) = serve(vec![(400, "application/json", "{}".into()), (400, "application/json", "{}".into())]).await;
+    let mut c = cfg(ProviderKind::OpenaiCompatible, &url);
+    assert!(!c.images() && cfg(ProviderKind::Openai, "").images() && cfg(ProviderKind::Anthropic, "").images());
+    for yes in [false, true] {
+        c.supports_images = yes.then_some(true);
+        let mut all = healix_core::Config::default();
+        all.providers.insert("p".into(), c.clone());
+        (all.model.provider, all.model.name) = ("p".into(), "m".into());
+        let _ = ModelRouter::new(all).chat("default", req.clone(), &|_| {}, &CancellationToken::new()).await;
+        let body = seen.lock().unwrap().last().unwrap()["body"].to_string();
+        assert_eq!(body.contains("QUJD"), yes, "{body}");
+    }
+}
+
+/// Thinking is valid only if the model saw the same pictures before it.
+#[tokio::test]
+async fn claude_thinking_goes_with_an_image_that_goes() {
+    let v = json!({"type": "message", "content": [{"type": "thinking", "thinking": "", "signature": "a"},
+        {"type": "text", "text": "a cat"}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}});
+    let one = || (200, "application/json", v.to_string());
+    let (url, seen) = serve(vec![one(), one(), one()]).await;
+    let mut c = cfg(ProviderKind::Anthropic, &url);
+    c.supports_streaming = false;
+    let p = create("claude", &c).unwrap();
+    let send = async |r: &ChatRequest| p.chat(r, &|_| {}, &CancellationToken::new()).await.unwrap();
+    let cat = Image {
+        name: "cat".into(),
+        mime: "image/png".into(),
+        width: 1,
+        height: 1,
+        bytes: 3,
+        hash: "a".into(),
+        refused: false,
+    };
+    let first = ChatRequest {
+        messages: vec![Message::User { text: "what?".into(), images: vec![cat] }],
+        images: Arc::new([("a".to_string(), "QUJD".to_string())].into()),
+        ..tool_history()
+    };
+    let mut second = next(first.clone(), &send(&first).await);
+    second.messages.push(Message::user("sure?"));
+    send(&second).await;
+    assert_eq!(blocks(&seen, 1, 1), ["thinking", "text"]);
+    send(&ChatRequest { images: Default::default(), ..second }).await;
+    assert_eq!(blocks(&seen, 2, 1), ["text"]);
+}
