@@ -3,11 +3,10 @@
   "phase": 6,
   "task": "A-01",
   "known_issues": [
-    "chrono and chrono-tz are unmaintained (task P-03)"
+    "chrono and chrono-tz are unmaintained (task P-03)",
+    "Until CI run 51256978084 (0f5d617), which passed, test-e2e left out crates/app/tests/person.rs: update question, own commands, MCP approval, import and model list of the app had run on Linux x86_64 only. The next run covers them."
   ],
-  "failed_tests": [
-    "CI run 51251539690 (bf7753d) on both Windows runners: the program overflowed the 1 MiB stack of the first thread, and a test expected one line from PowerShell's echo. Both changed since; the next run on Windows is the evidence."
-  ],
+  "failed_tests": [],
   "platforms": {
     "Linux x86_64": "All tests, SSH, Kubernetes (kind), systemd, all packages, npm, soak",
     "Linux aarch64": "All tests, systemd, all packages, npm",

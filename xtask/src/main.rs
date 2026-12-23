@@ -178,7 +178,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::TestE2e => {
-            for t in ["sessions", "dashboard", "operations"] {
+            for t in ["sessions", "person", "dashboard", "operations"] {
                 tests(&app(t))?;
             }
         }
