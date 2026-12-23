@@ -93,6 +93,9 @@ jobs:
   remote:
     name: Real SSH and Kubernetes
     needs: package
+    # Also when a package for another system was not built, such as when there
+    # was no free macOS machine. It needs only the one for Linux.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

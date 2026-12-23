@@ -46,3 +46,8 @@ Copy `crates/core/locales/en.toml`, register it in `crates/core/src/i18n.rs`.
 
 `cargo xtask lint --target x86_64-pc-windows-gnu` finds most mistakes. Running
 it needs Windows; the CI workflow does that for every push.
+
+GitHub sometimes has no free macOS machine and cancels those jobs after about 15
+minutes. Run them again once (`rerun-failed-jobs`). If there is still none, that
+CI counts without macOS, and what is recorded says that macOS was not tested.
+A job that ran on macOS and failed is a failure like any other.

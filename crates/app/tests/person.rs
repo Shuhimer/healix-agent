@@ -884,7 +884,8 @@ fn going_back_asks_before_it_discards_what_others_did() {
 
     // The same for going back to a prompt.
     t.line("/rewind");
-    t.wait("› 메모 one");
+    // The prompt itself stands in the conversation as well.
+    t.wait("Go back to just before which prompt?");
     t.send("\r");
     t.wait("› Conversation and files");
     t.send("\r");
@@ -896,7 +897,7 @@ fn going_back_asks_before_it_discards_what_others_did() {
     assert_eq!(there(), None);
 
     // The prompt stands in the input again.
-    t.wait("› 메모 one");
+    t.wait_until("the prompt in the input", |s| s.contains("? keys") || s.contains("(Shift+Tab)"));
     t.send("\x15");
     t.wait("Ask for something");
     t.line("/exit");
@@ -975,7 +976,7 @@ fn escape_twice_goes_back_to_an_earlier_prompt() {
     t.wait_until("the answer", |s| s.matches("I heard you.").count() == 2);
     t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
     t.line("/rewind");
-    t.wait("› thanks");
+    t.wait("Go back to just before which prompt?");
     t.send("\r");
     let s = t.wait("› Conversation only");
     assert!(!s.contains("Files only") && !s.contains("Conversation and files"), "{s}");
