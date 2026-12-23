@@ -15,8 +15,7 @@ use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
 use choice::{Choice, Reply};
 use clap::Parser;
-use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
@@ -359,7 +358,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
     let _raw = RawMode::enter()?;
-    let mut keys = EventStream::new();
+    let mut keys = healix_tui::input::Input::default();
     let mut screen = Screen::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
