@@ -52,6 +52,14 @@ that `last`, and `conversation`, `files` or both. It is refused if there is a
 newer message by then; it leads to just before that prompt and is announced as
 `context.rewound` (capability `rewind`).
 
+`session.undo` and `session.rewind` fail with `data.reason` = `outside` if files
+were changed outside the file tools of the agent; `data.files` names them. After a
+person agreed, the request is sent again with `discard`: these names, or `true` for
+any. `session.redo` brings back what was discarded. With `data.reason` =
+`unsettled` an earlier going back was interrupted and the files cannot be put back
+yet (`data.why`); no task starts in the session until then. `session.leave_files`
+ends that and leaves the files as they are.
+
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a
 lost connection a client repeats the request with the same id, so it need not

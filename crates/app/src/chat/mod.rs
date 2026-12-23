@@ -61,6 +61,8 @@ pub enum Outcome {
     Past,
     /// Go back to one of the prompts of this conversation.
     Rewind,
+    /// A request was refused with a question to the person.
+    Sure(&'static str, healix_client::proto::RpcError),
     /// The list of earlier sessions.
     History,
     /// The list of models.
@@ -514,7 +516,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
 impl Outcome {
     /// Whether it is dealt with quickly and the same conversation goes on.
     fn is_aside(&self) -> bool {
-        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past | Self::Rewind)
+        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past | Self::Rewind | Self::Sure(..))
     }
 }
 
@@ -542,6 +544,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             }
         }
+        Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
         Outcome::Rewind => {
             if let Some(t) = rewind::back(app, conn, session).await
                 && let Some(d) = drafts.values_mut().find(|d| d.back.is_some())
@@ -1389,6 +1392,10 @@ impl Chat<'_> {
             // A change that never left is not repeated behind the person's back.
             let m = match link.act(method, p).await {
                 Ok(v) => show(v),
+                Err(e) if rewind::asks(&e) => {
+                    let _ = tx.send(Msg::End(Outcome::Sure(method, e)));
+                    None
+                }
                 Err(e) => Some(red(&view::clean(&e.message))),
             };
             if let Some(m) = m {
@@ -2157,7 +2164,12 @@ pub async fn session_loop(
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             },
             // Done above.
-            Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past | Outcome::Rewind => {}
+            Outcome::Edit(_)
+            | Outcome::Model
+            | Outcome::Login
+            | Outcome::Past
+            | Outcome::Rewind
+            | Outcome::Sure(..) => {}
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}

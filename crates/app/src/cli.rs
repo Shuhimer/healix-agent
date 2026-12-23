@@ -911,6 +911,12 @@ pub enum SessionCmd {
     /// Take back the file changes of the latest prompt that made any
     Undo {
         session: String,
+        /// Also if that discards changes made outside the agent's file tools; redo brings them back
+        #[arg(long)]
+        force: bool,
+        /// Only end a going back that was interrupted, and leave the files as they are
+        #[arg(long, conflicts_with = "force")]
+        leave_files: bool,
     },
     /// Do again what was undone
     Redo {

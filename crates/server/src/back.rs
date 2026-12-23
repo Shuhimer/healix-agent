@@ -4,9 +4,11 @@ use anyhow::{Result, bail};
 use healix_agent::SessionInfo;
 use healix_agent::rewind::{self, Back};
 use healix_agent::undo::{self, Order, What};
+use healix_client::proto::{RpcError, code};
 use healix_core::{now, text};
 use healix_storage::rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +19,15 @@ pub(crate) struct Reserved {
     claimed: bool,
     /// A task may have been kept waiting.
     wake: bool,
+}
+
+fn unsettled(session: &str, why: &str) -> String {
+    format!(
+        "Taking back changes was interrupted by the end of the program, and the files cannot be put back now: {why}. \
+         Until then no task starts in this session. It is tried again by itself. `{} session undo {session} \
+         --leave-files` leaves them as they are.",
+        healix_core::brand::BIN_NAME
+    )
 }
 
 impl Reserved {
@@ -58,14 +69,13 @@ impl Server {
 
     /// The same for something that a person asked for. A task is marked as
     /// ended a moment before it lets go of its session.
-    pub(crate) async fn reserve(&self, session: &str) -> Result<Reserved> {
+    pub(crate) async fn hold(&self, session: &str) -> Result<Reserved> {
         for _ in 0..150 {
             if let Some(mut r) = self.try_reserve(session) {
                 r.wake = true;
                 if !r.claim()? {
                     bail!("the session is in use by another process");
                 }
-                self.settle(session).await;
                 return Ok(r);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -73,38 +83,91 @@ impl Server {
         bail!("something else is still going on in this session; nothing was changed, try again in a moment")
     }
 
-    /// Finish what the end of a process has interrupted, in all sessions that
-    /// no other process uses.
-    pub(crate) async fn settle_all(&self) -> Result<()> {
+    /// And only if no files are in the middle of going back.
+    pub(crate) async fn reserve(&self, session: &str) -> Result<Reserved> {
+        let r = self.hold(session).await?;
+        if let Err(e) = self.settle(session).await {
+            let why = format!("{e:#}");
+            let mut e = RpcError::new(code::FAILED, format!("nothing was changed. {}", unsettled(session, &why)));
+            e.data = json!({"reason": "unsettled", "why": why});
+            return Err(e.into());
+        }
+        Ok(r)
+    }
+
+    /// Put back what the end of a process has left in the middle, in all
+    /// sessions that no other process uses. Waits for none of them.
+    pub(crate) fn settle_all(&self) -> Result<()> {
         for r in self.rt.db.rows("SELECT session_id FROM undoing", [])? {
-            self.settle_idle(r["session_id"].as_str().unwrap_or("")).await?;
+            self.settle_later(r["session_id"].as_str().unwrap_or(""));
         }
         Ok(())
     }
 
-    pub(crate) async fn settle_idle(&self, session: &str) -> Result<()> {
-        if undo::unfinished(&self.rt, session)?.is_some()
-            && let Some(mut r) = self.try_reserve(session)
-            && r.claim()?
-        {
-            r.wake = true;
-            self.settle(session).await;
-        }
-        Ok(())
+    pub(crate) fn settle_later(&self, session: &str) -> tokio::task::JoinHandle<()> {
+        let (me, session) = (self.me.upgrade(), session.to_string());
+        tokio::spawn(async move {
+            let Some(s) = me else { return };
+            let r = async {
+                if undo::unfinished(&s.rt.db, &session)?.is_some()
+                    && let Some(mut r) = s.try_reserve(&session)
+                    && r.claim()?
+                {
+                    // Tasks wait for this.
+                    r.wake = s.settle(&session).await.is_ok();
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = r.await {
+                tracing::error!("{session}: {e:#}");
+            }
+        })
     }
 
-    /// The same for one that the caller has reserved. Says how it ended.
-    pub(crate) async fn settle(&self, session: &str) {
+    /// The same for one that the caller has reserved. An error says why files
+    /// may still be in the middle; nothing may begin in the session then.
+    async fn settle(&self, session: &str) -> Result<()> {
+        let Some(told) = undo::unfinished(&self.rt.db, session)? else { return Ok(()) };
+        let i = self.rt.sessions.get(session)?;
         let r = async {
-            let Some(order) = undo::unfinished(&self.rt, session)? else { return Ok(()) };
-            let i = self.rt.sessions.get(session)?;
-            self.go_back(&i, &order, true, None, true).await.map(|_| ())
+            if self.workspace_policy(&i.workspace)? == "read_only" {
+                bail!("the workspace {} is read-only", i.workspace);
+            }
+            undo::restore(&self.rt, Path::new(&i.workspace), session).await
         };
-        if let Err(e) = r.await {
-            let m = format!("taking back changes was interrupted by the end of the program, and then: {e:#}");
-            tracing::warn!("{session}: {m}");
-            self.hub.emit(session, None, "notice", json!({"message": m}));
+        match r.await {
+            Ok(r) => {
+                let mut m = String::from(
+                    "Taking back changes was interrupted by the end of the program. The files are again as before it.",
+                );
+                if !r.left.is_empty() {
+                    m.push_str(&format!(" These were changed since and stay as they are: {}", r.left.join(", ")));
+                }
+                self.rt.db.audit("system", "session.restored", session, &json!({"files": r.files, "left": r.left}))?;
+                self.hub.emit(session, None, "notice", json!({"message": m, "code": "restored", "left": r.left}));
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                tracing::warn!("{session}: files stay in the middle of going back: {why}");
+                // It is tried again and again, and said once.
+                if told.is_empty() {
+                    undo::told(&self.rt.db, session, &why)?;
+                    let v = json!({"message": unsettled(session, &why), "code": "unsettled", "why": why});
+                    self.hub.emit(session, None, "notice", v);
+                }
+                Err(e)
+            }
         }
+    }
+
+    /// Leave files in the middle of going back, because a person says so.
+    pub(crate) async fn leave_files(&self, session: &str, by: &str) -> Result<Value> {
+        let _reserved = self.hold(session).await?;
+        let v = json!({"files": undo::give_up(&self.rt, session)?});
+        self.rt.db.audit(&format!("user:{by}"), "session.leave_files", session, &v)?;
+        self.changed(session, "session.updated")?;
+        Ok(v)
     }
 
     /// Take back what was ordered, all of it or nothing. The caller has
@@ -115,7 +178,6 @@ impl Server {
         order: &Order,
         files: bool,
         last: Option<i64>,
-        resumed: bool,
     ) -> Result<Value> {
         let open = self.session(i, &Value::Null)?;
         let (method, seq) = match order.what {
@@ -168,9 +230,7 @@ impl Server {
             )?;
             b.apply(c, done)
         };
-        let (done, empty) = if resumed {
-            undo::resume(&self.rt, &i.id, order, also).await?
-        } else if files {
+        let (done, empty) = if files {
             // Before the first file, and not only at the end.
             self.rt.db.tx(|c| match last {
                 Some(l) if rewind::newest(c, &i.id)? != l => {
@@ -178,7 +238,12 @@ impl Server {
                 }
                 _ => Ok(()),
             })?;
-            undo::take_back(&self.rt, &i.id, order, also).await?
+            undo::take_back(&self.rt, Path::new(&i.workspace), &i.id, order, also).await.map_err(|e| {
+                let Some(o) = e.downcast_ref::<undo::Outside>() else { return e };
+                let mut r = RpcError::new(code::FAILED, o.to_string());
+                r.data = json!({"reason": "outside", "files": o.files});
+                r.into()
+            })?
         } else {
             (undo::Done { prompt: String::new(), files: vec![] }, self.rt.db.tx(|c| also(c, &[]))?)
         };
@@ -198,12 +263,6 @@ impl Server {
             e["prompt"] = json!(text::fit(&prompt.replace(char::is_control, " "), 80));
             e["by"] = json!(order.by);
             self.hub.emit(&i.id, None, "context.rewound", e);
-        } else if resumed {
-            let m = format!(
-                "a change of files that the end of the program had interrupted was finished: {}",
-                json!(done.files)
-            );
-            self.hub.emit(&i.id, None, "notice", json!({"message": m}));
         }
         self.changed(&i.id, "session.updated")?;
         Ok(v)

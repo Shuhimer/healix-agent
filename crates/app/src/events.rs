@@ -170,7 +170,15 @@ impl Printer {
                 let note = if code.is_empty() || text == key { s("note") } else { text };
                 dim(&format!("  @{} · {note}", s("path")))
             }
-            "notice" => yellow(&s("message")),
+            "notice" => {
+                let left: Vec<String> = p["left"].as_array().into_iter().flatten().map(crate::view::cell).collect();
+                yellow(&match s("code").as_str() {
+                    "unsettled" => self.lang.tf("undo.unsettled", &[("why", &s("why"))]),
+                    "restored" if left.is_empty() => self.lang.t("undo.restored"),
+                    "restored" => self.lang.tf("undo.restored_left", &[("files", &left.join(", "))]),
+                    _ => s("message"),
+                })
+            }
             "shell.completed" => {
                 let t = s("text");
                 let (head, body) = t.split_once('\n').unwrap_or((&t, ""));

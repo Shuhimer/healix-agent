@@ -428,7 +428,12 @@ impl Server {
             if !reserved.claim()? {
                 continue;
             }
-            self.settle(session).await;
+            if healix_agent::undo::unfinished(&self.rt.db, session)?.is_some() {
+                // The task waits until the files are what they were.
+                drop(reserved);
+                self.settle_later(session);
+                continue;
+            }
             let dir = s("workspace");
             if self.workspace_policy(dir)? == "exclusive" {
                 let busy = lock(&self.running)

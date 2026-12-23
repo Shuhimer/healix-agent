@@ -1060,8 +1060,26 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             let v = link.get("session.changes", json!({"session": session})).await?;
             out.put(&v, |v| changes(v, usize::MAX));
         }
-        SessionCmd::Undo { session } => {
-            let v = link.act("session.undo", json!({"session": session})).await?;
+        SessionCmd::Undo { session, leave_files: true, .. } => {
+            let v = link.act("session.leave_files", json!({"session": session})).await?;
+            out.put(&v, |v| format!("left as they are:\n{}", undone(v)));
+        }
+        SessionCmd::Undo { session, force, .. } => {
+            let mut p = json!({"session": session, "discard": force});
+            let v = loop {
+                let e = match link.act("session.undo", p.clone()).await {
+                    Ok(v) => break v,
+                    Err(e) => e,
+                };
+                if e.data["reason"] != "outside" {
+                    return Err(e.into());
+                }
+                let q = format!("{}\nGo back anyway? `session redo` brings this back.", view::clean(&e.message));
+                if !out.confirm.is_some_and(|ask| ask(&q)) {
+                    bail!(Exit(exit::USAGE, format!("{}\nconfirm, or use --force", e.message)));
+                }
+                p["discard"] = e.data["files"].clone();
+            };
             out.put(&v, undone);
         }
         SessionCmd::Redo { session } => {

@@ -1,18 +1,25 @@
 //! Taking back what the agent did to files with its file tools.
 //!
-//! Only a person does that. If somebody else changed one of the files, in
-//! between or afterwards, nothing is taken back. The intention is stored before
-//! the first file, so that a crash leaves nothing done by half.
+//! Only a person does that. If one of the files was changed in another way, in
+//! between or afterwards, nothing is taken back unless the person agrees. What
+//! was there is stored before the first file, so that a crash leaves nothing
+//! done by half.
 use crate::runtime::Runtime;
 use crate::tool::ToolCtx;
-use crate::tools::files::{decode, store, unified_diff};
+use crate::tools::files::{FS_LIMIT, decode, store, unified_diff};
 use anyhow::{Context, Result, bail};
 use healix_core::{now, sha256_hex};
+use healix_platform::sys::with_deadline;
 use healix_providers::Message;
-use healix_storage::rusqlite::{Connection, Row, params};
+use healix_storage::Db;
+use healix_storage::rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Larger files are changed but not kept.
 const MAX_FILE: usize = 2 * 1024 * 1024;
@@ -29,7 +36,7 @@ pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &str) -> Result<i64> {
         prompt: String::new(),
     });
     // A link stays; the file behind it changes.
-    let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let real = real(p);
     let before = read(&real)?;
     let (existed, kept) = (before.is_some(), before.as_ref().is_none_or(|b| b.len() <= MAX_FILE));
     let was = before.as_ref().map(sha256_hex);
@@ -54,6 +61,23 @@ pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &str) -> Result<i64> {
     })
 }
 
+/// The one name of a file, whether it exists or not: links and short names are
+/// resolved in the part that exists.
+pub(crate) fn real(p: &Path) -> PathBuf {
+    for dir in p.ancestors() {
+        let Ok(mut out) = dir.canonicalize() else { continue };
+        for c in p.strip_prefix(dir).unwrap_or(Path::new("")).components() {
+            match c {
+                Component::ParentDir => drop(out.pop()),
+                Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        return crate::policy::strip_verbatim(out);
+    }
+    p.to_path_buf()
+}
+
 /// The change did not happen after all.
 pub(crate) fn forget(c: &ToolCtx, id: i64) {
     let _ = c.rt.db.exec("DELETE FROM file_changes WHERE id=?1", [id]);
@@ -67,17 +91,25 @@ fn read(p: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Real names of paths, each looked up once.
+#[derive(Default)]
+pub(crate) struct Names(HashMap<String, String>);
+impl Names {
+    pub fn of(&mut self, p: &str) -> String {
+        self.0.entry(p.into()).or_insert_with(|| real(Path::new(p)).to_string_lossy().into_owned()).clone()
+    }
+}
+
 /// All changes of one file in one prompt.
 struct File {
     path: String,
-    first: i64,
-    last: i64,
+    rows: Vec<i64>,
     /// What was there first, and last by the agent.
     before: Option<Vec<u8>>,
     kept: bool,
     hash: String,
     after: Option<Vec<u8>>,
-    /// Somebody else changed it between two changes of the agent.
+    /// Something else changed it between two changes of the agent.
     mixed: bool,
 }
 
@@ -85,8 +117,7 @@ struct File {
 fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params) -> Result<Vec<File>> {
     let map = |r: &Row| {
         let f = File {
-            first: r.get(0)?,
-            last: r.get(0)?,
+            rows: vec![r.get(0)?],
             path: r.get(1)?,
             before: r.get(2)?,
             kept: r.get(3)?,
@@ -101,7 +132,10 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
     );
     let rows: Vec<(File, Option<String>)> = rt.db.with(|c| c.prepare(&sql)?.query_map(args, map)?.collect())?;
     let mut out: BTreeMap<String, File> = BTreeMap::new();
-    for (f, was) in rows {
+    let mut names = Names::default();
+    for (mut f, was) in rows {
+        // Earlier versions named a file that they created in another way.
+        f.path = names.of(&f.path);
         match out.get_mut(&f.path) {
             Some(o) => {
                 let was = was.or_else(|| f.before.as_ref().map(sha256_hex));
@@ -109,7 +143,8 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
                     // Not known is no reason to believe that it was the agent.
                     o.mixed = true;
                 }
-                (o.last, o.hash, o.after) = (f.last, f.hash, f.after);
+                o.rows.extend(f.rows);
+                (o.hash, o.after) = (f.hash, f.after);
             }
             None => {
                 out.insert(f.path.clone(), f);
@@ -159,10 +194,20 @@ pub enum What {
     Since(i64),
 }
 
-/// What was asked for, as it is stored until it is done.
+/// Whether changes that the file tools did not make may be lost. Only a person
+/// says so, and `/redo` brings them back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Discard {
+    No,
+    /// In these files, which the person was shown.
+    Only(Vec<String>),
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Order {
     pub what: What,
+    pub discard: Discard,
     /// Whether the conversation goes back with the files.
     pub conversation: bool,
     pub by: String,
@@ -175,7 +220,33 @@ pub struct Done {
     pub files: Vec<String>,
 }
 
+/// Files that were changed in another way than with the file tools.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outside {
+    pub files: Vec<String>,
+    text: String,
+}
+impl std::fmt::Display for Outside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+impl std::error::Error for Outside {}
+
+/// The file system did not answer, so what became of the file is not known.
+#[derive(Debug)]
+struct Stalled;
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the file system did not answer within {}s", LIMIT.as_secs())
+    }
+}
+impl std::error::Error for Stalled {}
+/// For each file, as the file tools have it.
+const LIMIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { FS_LIMIT };
+
 /// One file as it is and as it has to become.
+#[derive(Clone)]
 struct Change {
     path: String,
     from: Option<Vec<u8>>,
@@ -190,53 +261,140 @@ struct Plan {
     changes: Vec<Change>,
 }
 
-/// Take changes of files back, all or none of them. `also` is done together
-/// with the record of it: if it fails, the files stay as they were.
-pub async fn take_back<T>(
-    rt: &Runtime,
-    session: &str,
-    order: &Order,
-    also: impl FnOnce(&Connection, &[String]) -> Result<T>,
-) -> Result<(Done, T)> {
-    let _files = rt.files.lock().await;
-    let plan = plan(rt, session, order.what, false)?;
-    begin(rt, session, order, &plan)?;
-    carry_out(rt, session, plan, false, also)
-}
-
-/// What a crash has interrupted.
-pub fn unfinished(rt: &Runtime, session: &str) -> Result<Option<Order>> {
-    let sql = "SELECT what,point,conversation,by FROM undoing WHERE session_id=?1";
-    Ok(rt.db.row(sql, [session])?.map(|r| Order {
-        what: match r["what"].as_str() {
-            Some("undo") => What::Undo,
-            Some("redo") => What::Redo,
-            _ => What::Since(r["point"].as_i64().unwrap_or(i64::MAX)),
-        },
-        conversation: r["conversation"] == 1,
-        by: r["by"].as_str().unwrap_or("").into(),
-    }))
-}
-
-/// Finish that, or put back what had been done of it if somebody has changed
-/// one of the files since.
-pub async fn resume<T>(
-    rt: &Runtime,
-    session: &str,
-    order: &Order,
-    also: impl FnOnce(&Connection, &[String]) -> Result<T>,
-) -> Result<(Done, T)> {
-    let _files = rt.files.lock().await;
-    match plan(rt, session, order.what, true) {
-        Ok(p) => carry_out(rt, session, p, true, also),
-        Err(e) => {
-            rt.db.exec("DELETE FROM undoing WHERE session_id=?1", [session])?;
-            Err(e)
-        }
+/// Blocking work on files, apart from the runtime and not for ever.
+async fn on_disk<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    match with_deadline(LIMIT, &CancellationToken::new(), f).await {
+        Ok(r) => r,
+        Err(_) => Err(Stalled.into()),
     }
 }
 
-fn plan(rt: &Runtime, session: &str, what: What, resumed: bool) -> Result<Plan> {
+/// Why a file cannot be looked at now: without its disk a file seems to be
+/// deleted, and writing would create it in the wrong place.
+fn missing(workspace: &Path, c: Option<&Change>) -> Option<String> {
+    if !workspace.is_dir() {
+        return Some(format!("the workspace {} is not there", workspace.display()));
+    }
+    let c = c?;
+    let dir = Path::new(&c.path).parent()?;
+    let known_empty = c.from.is_none() && Path::new(&c.path).starts_with(real(workspace));
+    (!dir.is_dir() && !known_empty).then(|| format!("the directory {} is not there", dir.display()))
+}
+
+/// Take changes of files back, all or none of them. `also` is done together
+/// with the record of it: if it fails, the files stay as they were.
+pub async fn take_back<T>(
+    rt: &Arc<Runtime>,
+    workspace: &Path,
+    session: &str,
+    order: &Order,
+    also: impl FnOnce(&Connection, &[String]) -> Result<T>,
+) -> Result<(Done, T)> {
+    let _files = rt.files.lock().await;
+    let (rt2, ws, id, o) = (rt.clone(), workspace.to_path_buf(), session.to_string(), order.clone());
+    let plan = on_disk(move || {
+        if let Some(why) = missing(&ws, None) {
+            bail!("nothing was changed: {why}");
+        }
+        plan(&rt2, &id, o.what, &o.discard)
+    })
+    .await?;
+    rt.db.tx(|c| {
+        c.execute("INSERT INTO undoing(session_id,by,at) VALUES(?1,?2,?3)", params![session, order.by, now()])?;
+        for f in plan.changes.iter().filter(|f| f.from != f.to) {
+            c.execute("INSERT INTO undoing_files VALUES(?1,?2,?3,?4)", params![session, f.path, f.from, f.to])?;
+        }
+        Ok(())
+    })?;
+    carry_out(rt, session, plan, also).await
+}
+
+/// Whether going back was interrupted and files may be in the middle of it.
+/// With the reason why that lasts, if the person was told.
+pub fn unfinished(db: &Db, session: &str) -> Result<Option<String>> {
+    db.with(|c| c.query_row("SELECT told FROM undoing WHERE session_id=?1", [session], |r| r.get(0)).optional())
+}
+
+pub fn told(db: &Db, session: &str, why: &str) -> Result<()> {
+    db.exec("UPDATE undoing SET told=?2 WHERE session_id=?1", [session, why])?;
+    Ok(())
+}
+
+/// The files of that.
+fn begun(rt: &Runtime, session: &str) -> Result<Vec<Change>> {
+    let sql = "SELECT path,old,new FROM undoing_files WHERE session_id=?1 ORDER BY path";
+    let map = |r: &Row| Ok(Change { path: r.get(0)?, from: r.get(1)?, to: r.get(2)? });
+    rt.db.with(|c| c.prepare(sql)?.query_map([session], map)?.collect())
+}
+
+/// Files after an interruption.
+#[derive(Debug, Default)]
+pub struct Restored {
+    pub files: Vec<String>,
+    /// Changed by somebody since, and left alone.
+    pub left: Vec<String>,
+}
+
+/// Put back what an interruption left in the middle. Never goes on with it: the
+/// person may have been told that nothing happened. If it fails, nothing is
+/// forgotten and it can be tried again.
+pub async fn restore(rt: &Arc<Runtime>, workspace: &Path, session: &str) -> Result<Restored> {
+    let mut out = Restored::default();
+    let mut open = vec![];
+    for c in begun(rt, session)? {
+        let ws = workspace.to_path_buf();
+        let (c, now) = on_disk(move || {
+            if let Some(why) = missing(&ws, Some(&c)) {
+                bail!("{why}");
+            }
+            let now = read(Path::new(&c.path))?;
+            // Perhaps an empty directory where a disk belongs.
+            if now.is_none() && c.from.is_some() && std::fs::read_dir(&ws)?.next().is_none() {
+                bail!(
+                    "the workspace {} is empty, as if its disk were not there (if that is right, put any file into it)",
+                    ws.display()
+                );
+            }
+            Ok((c, now))
+        })
+        .await?;
+        if now == c.to {
+            open.push(c);
+        } else if now != c.from {
+            out.left.push(c.path);
+        }
+    }
+    // Only now, so that nobody else waits for a disk that does not answer.
+    let _files = rt.files.lock().await;
+    for c in open {
+        put(&c, true).await?;
+        out.files.push(c.path);
+    }
+    rt.db.exec("DELETE FROM undoing WHERE session_id=?1", [session])?;
+    Ok(out)
+}
+
+/// Leave the files as an interruption left them, because the person says so.
+pub fn give_up(rt: &Runtime, session: &str) -> Result<Vec<String>> {
+    let files: Vec<String> = begun(rt, session)?.into_iter().map(|c| c.path).collect();
+    let list: String = files.iter().map(|f| format!("\n- {f}")).collect();
+    rt.db.tx(|c| {
+        if c.execute("DELETE FROM undoing WHERE session_id=?1", [session])? == 0 {
+            bail!("nothing is unfinished in this session");
+        }
+        note(
+            c,
+            session,
+            &format!(
+                "the operator began to take back changes of yours, and that was interrupted. Each of these files may \
+                 be as before or as after your changes; read them again before you rely on them:{list}"
+            ),
+        )
+    })?;
+    Ok(files)
+}
+
+fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Plan> {
     let again = what == What::Redo;
     let latest = |sql: &str, none: &str| {
         let Some(t) = rt.db.row(sql, [session])? else { bail!("{none}") };
@@ -273,11 +431,25 @@ fn plan(rt: &Runtime, session: &str, what: What, resumed: bool) -> Result<Plan> 
             (prompt, all.collect::<Result<_>>()?)
         }
     };
-    // Prompt by prompt, so that a file that somebody changed between two of
-    // them is noticed too.
+    // Prompt by prompt, so that a file that was changed between two of them is
+    // noticed too.
     let mut then = HashMap::new();
-    for f in turns.iter_mut().filter(|_| !resumed) {
-        check(f, again, &mut then)?;
+    let mut outside = BTreeMap::new();
+    for f in &mut turns {
+        check(f, again, &mut then, &mut outside)?;
+    }
+    let agreed = match discard {
+        Discard::No => false,
+        Discard::All => true,
+        Discard::Only(f) => outside.keys().all(|p| f.contains(p)),
+    };
+    if !outside.is_empty() && !agreed {
+        let list: String = outside.iter().map(|(p, why)| format!("\n  {p}: {why}")).collect();
+        let text = format!(
+            "nothing was changed: these files were changed outside the file tools of the agent, by a command or a \
+             person, and going back would discard that:{list}"
+        );
+        return Err(Outside { files: outside.into_keys().collect(), text }.into());
     }
     let mut changes: BTreeMap<&str, Change> = BTreeMap::new();
     for f in turns.iter().flatten() {
@@ -289,22 +461,37 @@ fn plan(rt: &Runtime, session: &str, what: What, resumed: bool) -> Result<Plan> 
     Ok(Plan { prompt, turns, again, changes })
 }
 
-/// Whether every file is as the agent left it. `then` has files as they will
-/// be after what was checked before. Keeps what is there now for doing it again.
-fn check(all: &mut [File], again: bool, then: &mut HashMap<String, Option<Vec<u8>>>) -> Result<()> {
+/// Whether every file is as the agent left it; `outside` gets those that are
+/// not. `then` has files as they will be after what was checked before. Keeps
+/// what is there now for doing it again.
+fn check(
+    all: &mut [File],
+    again: bool,
+    then: &mut HashMap<String, Option<Vec<u8>>>,
+    outside: &mut BTreeMap<String, &str>,
+) -> Result<()> {
     let mut wrong = vec![];
     for f in all {
-        let current = match then.remove(&f.path) {
-            Some(b) => b,
-            None => read(Path::new(&f.path))?,
+        let (current, later) = match then.remove(&f.path) {
+            Some(b) => (b, true),
+            None => (read(Path::new(&f.path))?, false),
         };
         let expected = if again { f.before.as_ref().map(sha256_hex) } else { Some(f.hash.clone()) };
+        let differs = current.as_ref().map(sha256_hex) != expected;
         if !f.kept {
             wrong.push(format!("{}: it was too large to keep", f.path));
-        } else if f.mixed && !again {
-            wrong.push(format!("{}: somebody else changed it between two changes of the agent", f.path));
-        } else if current.as_ref().map(sha256_hex) != expected {
+        } else if again && differs {
             wrong.push(format!("{}: it was changed since", f.path));
+        } else if !again && (f.mixed || differs) {
+            if current.as_ref().is_some_and(|b| b.len() > MAX_FILE) {
+                wrong.push(format!("{}: it was changed outside the file tools and is too large to keep", f.path));
+            }
+            let why = if f.mixed || later {
+                "changed between two changes of the agent"
+            } else {
+                "changed since the last change of the agent"
+            };
+            outside.entry(f.path.clone()).or_insert(why);
         }
         if !again {
             f.after = current;
@@ -317,114 +504,109 @@ fn check(all: &mut [File], again: bool, then: &mut HashMap<String, Option<Vec<u8
     Ok(())
 }
 
-/// Store the intention and all that is needed to finish it.
-fn begin(rt: &Runtime, session: &str, order: &Order, p: &Plan) -> Result<()> {
-    let (what, point) = match order.what {
-        What::Undo => ("undo", 0),
-        What::Redo => ("redo", 0),
-        What::Since(seq) => ("rewind", seq),
-    };
-    rt.db.tx(|c| {
-        if !p.again {
-            for f in p.turns.iter().flatten() {
-                c.execute("UPDATE file_changes SET after=?2 WHERE id=?1", params![f.last, f.after])?;
-            }
-        }
-        c.execute(
-            "INSERT INTO undoing(session_id,what,point,conversation,by,at) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![session, what, point, order.conversation, order.by, now()],
-        )?;
-        Ok(())
-    })
-}
-
-/// Record which files were taken back or done again.
+/// Record which files were taken back, with what was there, or done again.
 fn record(c: &Connection, session: &str, p: &Plan, only: Option<&[String]>) -> Result<()> {
     let undone = (!p.again).then(now);
     for f in p.turns.iter().flatten().filter(|f| only.is_none_or(|o| o.contains(&f.path))) {
-        c.execute(
-            "UPDATE file_changes SET undone=?5 WHERE session_id=?1 AND path=?2 AND id BETWEEN ?3 AND ?4
-             AND (undone IS NULL)=(?5 IS NOT NULL)",
-            params![session, f.path, f.first, f.last, undone],
-        )?;
+        for id in &f.rows {
+            c.execute("UPDATE file_changes SET undone=?2 WHERE id=?1", params![id, undone])?;
+        }
+        if !p.again {
+            c.execute("UPDATE file_changes SET after=?2 WHERE id=?1", params![f.rows.last(), f.after])?;
+        }
     }
     c.execute("DELETE FROM undoing WHERE session_id=?1", [session])?;
     Ok(())
 }
 
-/// Replace one file, if it is still as expected.
-fn put(path: &str, from: &Option<Vec<u8>>, to: &Option<Vec<u8>>) -> Result<()> {
-    let p = Path::new(path);
-    if from == to {
-        return Ok(());
-    }
-    if read(p)? != *from {
-        bail!("{path}: it was changed since");
-    }
-    match to {
-        Some(b) => store(p, b),
-        None => std::fs::remove_file(p).with_context(|| path.to_string()),
-    }
+/// Replace one file, if it is still as expected. Returns the permissions, which
+/// a file that is removed takes with it.
+async fn put(c: &Change, back: bool) -> Result<Option<std::fs::Permissions>> {
+    let c = c.clone();
+    let late = Arc::new(AtomicBool::new(false));
+    let stop = late.clone();
+    let r = on_disk(move || {
+        let (from, to) = if back { (&c.to, &c.from) } else { (&c.from, &c.to) };
+        let p = Path::new(&c.path);
+        if from == to {
+            return Ok(None);
+        }
+        let mode = std::fs::metadata(p).ok().map(|m| m.permissions());
+        if read(p)? != *from {
+            bail!("{}: it was changed since", c.path);
+        }
+        // Nobody waits for this any more.
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match to {
+            Some(b) => store(p, b)?,
+            None => std::fs::remove_file(p).with_context(|| c.path.clone())?,
+        }
+        Ok(mode)
+    })
+    .await;
+    late.store(true, Ordering::Relaxed);
+    r
 }
 
-fn carry_out<T>(
+async fn carry_out<T>(
     rt: &Runtime,
     session: &str,
     p: Plan,
-    resumed: bool,
     also: impl FnOnce(&Connection, &[String]) -> Result<T>,
 ) -> Result<(Done, T)> {
-    // With the permissions, which a file that is removed takes with it.
     let mut done: Vec<(&Change, Option<std::fs::Permissions>)> = vec![];
-    let mut open: Vec<&Change> = p.changes.iter().collect();
-    let work = || {
-        if resumed {
-            let mut wrong = None;
-            let mut rest = vec![];
-            for c in open.drain(..) {
-                match read(Path::new(&c.path)) {
-                    Ok(b) if b == c.to => done.push((c, None)),
-                    Ok(b) if b == c.from => rest.push(c),
-                    Ok(_) => wrong = Some(anyhow::anyhow!("{}: it was changed since", c.path)),
-                    Err(e) => wrong = Some(e),
-                }
+    let mut failed = None;
+    for c in &p.changes {
+        match put(c, false).await {
+            Ok(mode) => done.push((c, mode)),
+            Err(e) => {
+                failed = Some(e.context(c.path.clone()));
+                break;
             }
-            if let Some(e) = wrong {
-                return Err(e);
+        }
+    }
+    let files: Vec<String> = p.changes.iter().map(|c| c.path.clone()).collect();
+    let e = match failed {
+        Some(e) => e,
+        None => {
+            let r = rt.db.tx(|c| {
+                record(c, session, &p, None)?;
+                also(c, &files)
+            });
+            match r {
+                Ok(out) => return Ok((Done { prompt: p.prompt, files }, out)),
+                Err(e) => e,
             }
-            open = rest;
         }
-        for c in &open {
-            let mode = std::fs::metadata(&c.path).ok().map(|m| m.permissions());
-            put(&c.path, &c.from, &c.to)?;
-            done.push((c, mode));
-        }
-        let files: Vec<String> = p.changes.iter().map(|c| c.path.clone()).collect();
-        let out = rt.db.tx(|c| {
-            record(c, session, &p, None)?;
-            also(c, &files)
-        })?;
-        Ok((files, out))
     };
-    let e = match work() {
-        Ok((files, out)) => return Ok((Done { prompt: p.prompt, files }, out)),
-        Err(e) => e,
-    };
+    let later = "the files will be put back as soon as that is possible";
+    if e.is::<Stalled>() {
+        return Err(e.context(format!("it was given up; {later}")));
+    }
     // Not by half: what was done goes back.
     let mut stuck: Vec<String> = vec![];
     let mut why = vec![];
     for (c, mode) in done.iter().rev() {
-        if let Err(e) = put(&c.path, &c.to, &c.from) {
-            stuck.push(c.path.clone());
-            why.push(format!("{e:#}"));
-        } else if let Some(m) = mode {
-            let _ = std::fs::set_permissions(&c.path, m.clone());
+        match put(c, true).await {
+            Ok(_) => {
+                if let Some(m) = mode {
+                    let _ = std::fs::set_permissions(&c.path, m.clone());
+                }
+            }
+            Err(b) if b.is::<Stalled>() => return Err(e.context(format!("it was given up; {later}"))),
+            Err(b) => {
+                stuck.push(c.path.clone());
+                why.push(format!("{b:#}"));
+            }
         }
     }
     if stuck.is_empty() {
-        rt.db
-            .exec("DELETE FROM undoing WHERE session_id=?1", [session])
-            .with_context(|| format!("this will be tried again at the next start, because it failed ({e:#})"))?;
+        // If this fails too, the next look finds every file as it was.
+        if let Err(d) = rt.db.exec("DELETE FROM undoing WHERE session_id=?1", [session]) {
+            tracing::warn!("{session}: {d:#}");
+        }
         bail!("nothing was changed: {e:#}");
     }
     let what = if p.again { "did changes again" } else { "took back changes" };
@@ -454,4 +636,33 @@ pub fn note(c: &Connection, session: &str, text: &str) -> Result<()> {
         params![session, m, now()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_disk_that_does_not_answer_is_not_waited_for() {
+        let begin = std::time::Instant::now();
+        let slow = on_disk(|| {
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(())
+        });
+        assert!(slow.await.unwrap_err().is::<Stalled>());
+        assert!(begin.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_file_has_one_name_before_and_after_it_exists() {
+        let d = tempfile::tempdir().unwrap();
+        for p in ["new.txt", "a/b/한글.txt"] {
+            let p = d.path().join(p);
+            let before = real(&p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            assert_eq!(before, real(&p));
+            assert!(!before.to_string_lossy().starts_with(r"\\?\"), "{before:?}");
+        }
+    }
 }

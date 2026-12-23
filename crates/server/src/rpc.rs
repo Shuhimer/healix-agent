@@ -2,7 +2,7 @@
 use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, cap, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
-use healix_agent::undo::{Order, What};
+use healix_agent::undo::{Discard, Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
 use healix_core::{brand, now, text};
@@ -133,6 +133,7 @@ fn access(method: &str) -> Option<Access> {
         | "learning.decide"
         | "learning.run"
         | "session.undo"
+        | "session.leave_files"
         | "session.redo"
         | "session.rewind"
         | "session.shell"
@@ -719,7 +720,8 @@ impl Server {
             "session.attach" => {
                 let v = self.attach(conn, p)?;
                 if v["mode"] == "interactive" {
-                    self.settle_idle(&session()?.id).await?;
+                    // It goes on by itself if a disk does not answer soon.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), self.settle_later(&session()?.id)).await;
                 }
                 v
             }
@@ -1107,10 +1109,20 @@ impl Server {
                 let i = session()?;
                 self.adopt(&i.id)?;
                 self.check_control(conn, &i.id)?;
-                self.require_quiet(&i.id)?;
+                // A task that waits for the files must not hide why it waits.
+                if healix_agent::undo::unfinished(&self.rt.db, &i.id)?.is_none() {
+                    self.require_quiet(&i.id)?;
+                }
                 let mut files = true;
                 let mut last = None;
-                let mut order = Order { what: What::Undo, conversation: false, by: conn.user.clone() };
+                let discard = match &p["discard"] {
+                    Value::Null | Value::Bool(false) => Discard::No,
+                    Value::Bool(true) => Discard::All,
+                    v => {
+                        Discard::Only(serde_json::from_value(v.clone()).context("discard is a list of files, or true")?)
+                    }
+                };
+                let mut order = Order { what: What::Undo, discard, conversation: false, by: conn.user.clone() };
                 match method {
                     "session.redo" => order.what = What::Redo,
                     "session.rewind" => {
@@ -1129,7 +1141,13 @@ impl Server {
                 let _reserved = self.reserve(&i.id).await?;
                 // Something may have been sent before that.
                 self.require_quiet(&i.id)?;
-                self.go_back(&i, &order, files, last, false).await?
+                self.go_back(&i, &order, files, last).await?
+            }
+            "session.leave_files" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                self.leave_files(&i.id, &conn.user).await?
             }
             "session.points" => {
                 let id = session()?.id;

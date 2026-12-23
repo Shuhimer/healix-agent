@@ -847,6 +847,75 @@ fn a_prompt_is_written_in_an_editor() {
 }
 
 #[test]
+fn going_back_asks_before_it_discards_what_others_did() {
+    let e = Env::new();
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("Ask for something");
+    t.line("메모 one");
+    t.wait("Approve?");
+    t.answer("y");
+    t.wait("메모.txt 파일을 만들었습니다.");
+    t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    let file = e.work().join("메모.txt");
+    std::fs::write(&file, "by a formatter\n").unwrap();
+    let there = || std::fs::read_to_string(&file).ok();
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+
+    // Enter alone changes nothing.
+    t.line("/undo");
+    let s = t.wait("Go back anyway?");
+    assert!(s.contains("by a command or a person") && s.contains("메모.txt") && s.contains("› No"), "{s}");
+    t.send("\r");
+    t.wait("Nothing was changed.");
+    t.wait("Ask for something");
+    assert!(file.exists());
+    t.line("/undo");
+    t.wait_until("the question again", |s| s.contains("› No"));
+    t.send("\x1b[B");
+    t.wait("› Yes, discard them");
+    t.send("\r");
+    t.wait("Undone:");
+    assert_eq!(there(), None);
+    t.wait_until("the input", |s| s.contains("Ask for something"));
+    t.line("/redo");
+    t.wait("Done again:");
+    assert_eq!(there().as_deref(), Some("by a formatter\n"));
+
+    // The same for going back to a prompt.
+    t.line("/rewind");
+    t.wait("› 메모 one");
+    t.send("\r");
+    t.wait("› Conversation and files");
+    t.send("\r");
+    t.wait_until("the question", |s| s.contains("› No"));
+    t.send("\x1b[B");
+    t.wait("› Yes, discard them");
+    t.send("\r");
+    t.wait("Back to before: 메모 one");
+    assert_eq!(there(), None);
+
+    // The prompt stands in the input again.
+    t.wait("› 메모 one");
+    t.send("\x15");
+    t.wait("Ask for something");
+    t.line("/exit");
+    t.wait("Detached from");
+    e.ok(&["session", "redo", &id]);
+    // Without a terminal nobody can agree, and the agent never can.
+    let o = e.run(&["session", "undo", &id]);
+    let said = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(2) && said.contains("메모.txt") && said.contains("--force"), "{said}");
+    let o = e.cmd(&["session", "undo", &id, "--force"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(there().as_deref(), Some("by a formatter\n"));
+    e.ok(&["session", "undo", &id, "--force"]);
+    assert_eq!(there(), None);
+    let o = e.run(&["session", "undo", &id, "--leave-files"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing is unfinished"));
+}
+
+#[test]
 fn escape_twice_goes_back_to_an_earlier_prompt() {
     let e = Env::new();
     e.daemon();

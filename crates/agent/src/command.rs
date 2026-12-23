@@ -749,6 +749,8 @@ mod tests {
             ("healix approval approve x", 5),
             ("HEALIX approval approve x", 5),
             ("nice healix resume", 5),
+            ("healix session undo x --force", 5),
+            ("healix session undo x --leave-files", 5),
             ("if true; then ls; fi", 3),
         ] {
             let v = cl().script(Posix, s);

@@ -513,49 +513,327 @@ async fn a_failure_in_the_middle_changes_nothing_or_says_what() {
     d.s.shutdown().await;
 }
 
+/// As it is if the program ends after the first of the two files of "two".
+fn cut_short(h: &Host, ses: &str) {
+    let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+    db.exec("INSERT INTO undoing(session_id,by,at) VALUES(?1,'me','t')", [ses]).unwrap();
+    for (f, old, new) in [("a.txt", "new\n", None), ("b.txt", "2\n", Some("1\n"))] {
+        let p: String = db
+            .with(|c| {
+                c.query_row("SELECT path FROM file_changes WHERE path LIKE '%'||?1 ORDER BY id DESC", [f], |r| r.get(0))
+            })
+            .unwrap();
+        let sql = "INSERT INTO undoing_files VALUES(?1,?2,CAST(?3 AS BLOB),CAST(?4 AS BLOB))";
+        db.exec(sql, (ses, p, old, new)).unwrap();
+    }
+    std::fs::remove_file(h.a().join("a.txt")).unwrap();
+}
+impl Desk {
+    fn open(&self) -> i64 {
+        self.db().count("SELECT count(*) FROM undoing", []).unwrap()
+    }
+    async fn settled(&self) {
+        for _ in 0..500 {
+            if self.open() == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("still in the middle");
+    }
+    fn told(&self) -> String {
+        text(&json!(self.db().rows("SELECT payload FROM session_events WHERE kind='notice'", []).unwrap()))
+    }
+    async fn state(&self, task: &str) -> Value {
+        get(&self.l, "task.get", json!({"id": task})).await["state"].clone()
+    }
+}
+
 #[tokio::test]
 async fn the_end_of_the_program_in_the_middle_leaves_nothing_by_half() {
     for (mode, changed) in [(Mode::Daemon, false), (Mode::Standalone, false), (Mode::Daemon, true)] {
         let d = Desk::new(two_files()).await;
         d.say("one").await;
         d.say("two").await;
-        let point = d.order("two").await["point"].as_i64().unwrap();
         let ses = d.ses.clone();
         let d = d
             .restart(mode, |h| {
-                // As it is after the first of two files.
-                let db = healix_storage::Db::open(&h.paths().database()).unwrap();
-                for (f, now) in [("a.txt", "new\n"), ("b.txt", "2\n")] {
-                    let sql =
-                        "UPDATE file_changes SET after=CAST(?2 AS BLOB) WHERE path LIKE '%'||?1 AND after_seq>=?3";
-                    assert_eq!(db.exec(sql, (f, now, point)).unwrap(), 1);
-                }
-                let sql =
-                    "INSERT INTO undoing(session_id,what,point,conversation,by,at) VALUES(?1,'rewind',?2,1,'me','t')";
-                db.exec(sql, (&ses, point)).unwrap();
-                std::fs::remove_file(h.a().join("a.txt")).unwrap();
+                cut_short(h, &ses);
                 if changed {
                     std::fs::write(h.a().join("b.txt"), "mine\n").unwrap();
                 }
             })
             .await;
         act(&d.l, "session.attach", json!({"session": d.ses, "mode": "interactive"})).await;
+        d.settled().await;
+        // Never finished later: everything is as before, and nothing is lost.
+        let b = if changed { "mine\n" } else { "2\n" };
+        assert_eq!((d.file("a.txt").as_deref(), d.file("b.txt").as_deref()), (Some("new\n"), Some(b)), "{mode:?}");
         let said = d.history().await;
-        let (a, b) = (d.file("a.txt"), d.file("b.txt"));
-        if changed {
-            // It cannot be finished, so the rest is put back.
-            assert_eq!((a.as_deref(), b.as_deref()), (Some("new\n"), Some("mine\n")));
-            assert!(said.contains("two"), "{said}");
-            let all = d.db().rows("SELECT payload FROM session_events WHERE kind='notice'", []).unwrap();
-            assert!(text(&json!(all)).contains("it was changed since"), "the person is told: {all:?}");
-        } else {
-            assert_eq!((a, b.as_deref()), (None, Some("1\n")), "{mode:?}");
-            assert!(!said.contains("two\"") && said.contains("Files put back"), "{said}");
-        }
-        assert_eq!(d.db().count("SELECT count(*) FROM undoing", []).unwrap(), 0);
+        assert!(said.contains("two\"") && !said.contains("Files put back"), "{said}");
+        let told = d.told();
+        assert!(told.contains("interrupted") && told.contains("b.txt") == changed, "the person is told: {told}");
         d.say("more").await;
+        if !changed {
+            d.back("two").await.unwrap();
+            assert_eq!((d.file("a.txt"), d.file("b.txt").as_deref()), (None, Some("1\n")));
+        }
         d.s.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn files_put_back_after_an_error_are_not_taken_back_later() {
+    let d = Desk::new(two_files()).await;
+    d.say("one").await;
+    d.say("two").await;
+    let now = |d: &Desk| (d.file("a.txt"), d.file("b.txt"));
+    let after = now(&d);
+    // Neither the record of it nor its end can be written.
+    d.db().exec("CREATE TRIGGER t BEFORE DELETE ON undoing BEGIN SELECT RAISE(ABORT, 'no room'); END", []).unwrap();
+    let e = d.back("two").await.unwrap_err();
+    assert!(e.contains("nothing was changed") && e.contains("no room"), "{e}");
+    assert_eq!((now(&d), d.open()), (after.clone(), 1));
+    let d = d
+        .restart(Mode::Daemon, |h| {
+            healix_storage::Db::open(&h.paths().database()).unwrap().exec("DROP TRIGGER t", []).unwrap();
+        })
+        .await;
+    d.settled().await;
+    assert_eq!(now(&d), after);
+    assert!(d.history().await.contains("two\""));
+    d.s.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_workspace_that_is_away_is_not_touched_and_holds_up_the_session() {
+    // Gone, not mounted, and the directory of a file.
+    for case in ["gone", "empty", "read_only"] {
+        let d = Desk::new(two_files()).await;
+        d.say("one").await;
+        d.say("two").await;
+        let (ses, dir) = (d.ses.clone(), d.h.a());
+        let away = dir.with_extension("away");
+        let d = d
+            .restart(Mode::Daemon, |h| {
+                cut_short(h, &ses);
+                if case == "read_only" {
+                    let sql = "INSERT INTO workspaces VALUES('w','w',?1,'read_only','t')";
+                    let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+                    db.exec(sql, [dir.to_string_lossy()]).unwrap();
+                    return;
+                }
+                std::fs::rename(&dir, &away).unwrap();
+                if case == "empty" {
+                    std::fs::create_dir(&dir).unwrap();
+                }
+            })
+            .await;
+        act(&d.l, "session.attach", json!({"session": d.ses, "mode": "interactive"})).await;
+        let t = d.submit("later").await;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert_eq!((d.state(&t).await, d.open()), (json!("queued"), 1), "{case}");
+        assert_eq!(d.told().matches("cannot be put back now").count(), 1, "said once: {}", d.told());
+        match case {
+            "gone" => assert!(!dir.exists()),
+            "empty" => assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0),
+            _ => assert!(d.file("a.txt").is_none()),
+        }
+        for m in ["session.undo", "session.redo"] {
+            let e = d.l.act(m, d.me()).await.unwrap_err();
+            if case == "read_only" {
+                assert!(e.message.contains("read-only"), "{e:?}");
+            } else {
+                assert_eq!(e.data["reason"], "unsettled", "{e:?}");
+                assert!(e.message.contains("--leave-files"), "{e:?}");
+            }
+        }
+        if case == "gone" {
+            // It never comes back, so the person ends it. The task would have
+            // no directory to work in.
+            act(&d.l, "task.cancel", json!({"id": t})).await;
+            let v = act(&d.l, "session.leave_files", d.me()).await;
+            assert_eq!(v["files"].as_array().unwrap().len(), 2, "{v}");
+            assert!(d.l.act("session.leave_files", d.me()).await.is_err());
+            // Without it a file seems to be deleted. Nobody can agree to that.
+            let mut p = d.me();
+            p["discard"] = json!(true);
+            let e = d.l.act("session.undo", p).await.unwrap_err();
+            assert!(e.message.contains("is not there"), "{e:?}");
+            assert!(!dir.exists());
+            std::fs::rename(&away, &dir).unwrap();
+            d.say("more").await;
+            assert!(d.file("a.txt").is_none(), "left as it was");
+            assert!(d.history().await.contains("may be as before or as after"), "the model is told");
+        } else {
+            if case == "empty" {
+                std::fs::remove_dir(&dir).unwrap();
+                std::fs::rename(&away, &dir).unwrap();
+            } else {
+                d.db().exec("DELETE FROM workspaces", []).unwrap();
+            }
+            // It goes on by itself, and then so does the task.
+            until(&d.l, &t, &["completed"]).await;
+            assert_eq!((d.file("a.txt").as_deref(), d.open()), (Some("new\n"), 0), "{case}");
+        }
+        d.s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn an_empty_workspace_may_be_one_without_its_disk() {
+    let d = Desk::new(two_files()).await;
+    d.say("one").await;
+    let (ses, b) = (d.ses.clone(), d.h.a().join("b.txt"));
+    let d = d
+        .restart(Mode::Daemon, |h| {
+            let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+            db.exec("INSERT INTO undoing(session_id,by,at) VALUES(?1,'me','t')", [&ses]).unwrap();
+            let sql = "INSERT INTO undoing_files SELECT session_id,path,CAST('1\n' AS BLOB),NULL FROM file_changes";
+            assert_eq!(db.exec(sql, []).unwrap(), 1);
+            std::fs::remove_file(&b).unwrap();
+        })
+        .await;
+    let e = d.l.act("session.undo", d.me()).await.unwrap_err();
+    assert!(e.message.contains("is empty"), "{e:?}");
+    assert_eq!((d.file("b.txt"), d.open()), (None, 1));
+    std::fs::write(d.h.a().join("other"), "").unwrap();
+    act(&d.l, "session.attach", json!({"session": d.ses, "mode": "interactive"})).await;
+    d.settled().await;
+    assert_eq!(d.file("b.txt").as_deref(), Some("1\n"));
+    d.s.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disk_that_does_not_answer_does_not_hold_up_the_daemon() {
+    let d = Desk::new(two_files()).await;
+    d.say("one").await;
+    d.say("two").await;
+    let (ses, pipe) = (d.ses.clone(), d.h.a().join("a.txt"));
+    let begin = std::time::Instant::now();
+    let going = d.restart(Mode::Daemon, |h| {
+        cut_short(h, &ses);
+        // Reading this waits for ever.
+        assert!(std::process::Command::new("mkfifo").arg(h.a().join("a.txt")).status().unwrap().success());
+    });
+    let d = tokio::time::timeout(std::time::Duration::from_secs(20), going).await.expect("it starts");
+    let other = id(&act(&d.l, "session.create", json!({"cwd": d.h.b(), "permission": "autonomous"})).await);
+    // Others can change files meanwhile.
+    let t = id(&act(&d.l, "task.submit", json!({"session": other, "prompt": "one"})).await);
+    let held = d.submit("later").await;
+    until(&d.l, &t, &["completed"]).await;
+    assert!(begin.elapsed() < std::time::Duration::from_secs(20) && d.h.b().join("b.txt").exists());
+    assert_eq!((d.state(&held).await, d.open()), (json!("queued"), 1));
+    // It answers after all: empty, so somebody changed it.
+    std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    until(&d.l, &held, &["completed"]).await;
+    d.s.shutdown().await;
+}
+
+/// A formatter runs after the agent has written a file, or between two edits.
+#[tokio::test]
+async fn changes_of_a_command_are_discarded_only_if_the_person_says_so() {
+    for between in [false, true] {
+        let d = Desk::new(json!([
+            {"when": "older", "step": 0, "tool_calls": [call("write", json!({"path": "o.txt", "content": "o\n"}))]},
+            {"when": "form", "step": 0, "tool_calls": [call("write", json!({"path": "f.txt", "content": "a\n"})),
+                call("write", json!({"path": "g.txt", "content": "g\n"}))]},
+            {"when": "form", "step": 1, "delay_ms": 2000, "tool_calls": [call("read", json!({"path": "f.txt"}))]},
+            {"when": "form", "step": 2, "tool_calls": [call("edit", json!({"path": "f.txt", "old": "a", "new": "b"}))]},
+            {"when": "", "text": "done"}
+        ]))
+        .await;
+        d.say("older").await;
+        let f = d.h.a().join("f.txt");
+        let t = d.submit("form").await;
+        if between {
+            while !f.exists() || d.db().count("SELECT count(*) FROM file_changes", []).unwrap() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            std::fs::write(&f, "  a\n").unwrap();
+        }
+        until(&d.l, &t, &["completed"]).await;
+        if !between {
+            std::fs::write(&f, "  b\n").unwrap();
+        }
+        let now = "  b\n";
+        assert_eq!(d.file("f.txt").as_deref(), Some(now));
+        for m in ["session.undo", "session.rewind"] {
+            let p = if m == "session.undo" { d.me() } else { d.order("form").await };
+            let e = d.l.act(m, p.clone()).await.unwrap_err();
+            assert!(e.message.contains("by a command or a person") && e.message.contains("f.txt"), "{e:?}");
+            assert!(!e.message.contains("somebody else") && !e.message.contains("g.txt"), "{e:?}");
+            assert_eq!(e.data["reason"], "outside");
+            let files = e.data["files"].clone();
+            assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
+            // Agreeing to something else is not enough.
+            let mut q = p.clone();
+            q["discard"] = json!([d.h.a().join("g.txt")]);
+            assert_eq!(d.l.act(m, q.clone()).await.unwrap_err().data["reason"], "outside");
+            assert_eq!(d.file("f.txt").as_deref(), Some(now));
+            // Nor is that of somebody who may only look, like the agent itself.
+            let o = link(&d.s, "o", Role::Observer).await;
+            q["discard"] = json!(true);
+            assert!(o.act(m, q.clone()).await.is_err());
+            assert!(o.act("session.leave_files", d.me()).await.is_err());
+            assert_eq!(d.file("f.txt").as_deref(), Some(now));
+
+            q["discard"] = files;
+            act(&d.l, m, q).await;
+            assert_eq!((d.file("f.txt"), d.file("g.txt")), (None, None));
+            act(&d.l, "session.redo", d.me()).await;
+            assert_eq!((d.file("f.txt").as_deref(), d.file("g.txt").as_deref()), (Some(now), Some("g\n")), "exactly");
+        }
+        // And on to the prompt before, which was out of reach.
+        let mut p = d.me();
+        p["discard"] = json!(true);
+        act(&d.l, "session.undo", p).await;
+        act(&d.l, "session.undo", d.me()).await;
+        assert_eq!((d.file("f.txt"), d.file("o.txt")), (None, None));
+        d.s.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_the_agent_creates_and_changes_below_a_link_goes_back() {
+    let d = Desk::new(json!([
+        {"when": "make", "step": 0, "tool_calls": [call("write", json!({"path": "sub/n.txt", "content": "1\n"}))]},
+        {"when": "make", "step": 1, "tool_calls": [call("edit", json!({"path": "sub/n.txt", "old": "1", "new": "2"}))]},
+        {"when": "", "text": "done"}
+    ]))
+    .await;
+    let by_link = d.h.a().with_extension("link");
+    std::os::unix::fs::symlink(d.h.a(), &by_link).unwrap();
+    let ses = id(&act(&d.l, "session.create", json!({"cwd": by_link, "permission": "autonomous"})).await);
+    let Desk { h, s, l, .. } = d;
+    let d = Desk { h, s, l, ses };
+    let old_rows = |d: &Desk| {
+        // As an earlier version stored what did not exist yet.
+        let p = by_link.join("sub/n.txt");
+        let sql = "UPDATE file_changes SET path=?1 WHERE id=(SELECT min(id) FROM file_changes)";
+        d.db().exec(sql, [p.to_string_lossy()]).unwrap();
+    };
+    d.say("make").await;
+    assert_eq!(d.db().count("SELECT count(DISTINCT path) FROM file_changes", []).unwrap(), 1);
+    for old in [false, true] {
+        if old {
+            old_rows(&d);
+        }
+        let v = act(&d.l, "session.undo", d.me()).await;
+        assert_eq!((v["files"].as_array().unwrap().len(), d.file("sub/n.txt")), (1, None), "{v}");
+        act(&d.l, "session.redo", d.me()).await;
+        assert_eq!(d.file("sub/n.txt").as_deref(), Some("2\n"));
+        assert_eq!(get(&d.l, "session.changes", d.me()).await.as_array().unwrap().len(), 1);
+    }
+    let p = get(&d.l, "session.points", d.me()).await;
+    assert_eq!(p["points"][0]["files"], 1, "{p}");
+    d.back("make").await.unwrap();
+    assert_eq!(d.file("sub/n.txt"), None);
+    d.s.shutdown().await;
 }
 
 #[tokio::test]

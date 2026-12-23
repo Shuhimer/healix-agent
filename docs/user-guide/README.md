@@ -235,9 +235,11 @@ starts an agent session on the incident. More in [operations](../operations/READ
 | `/export talk.md` | writes the conversation to a new file |
 
 `/undo` knows what the agent did with its file tools. What programs did to files
-that it started is not covered; use git for that. If somebody changed one of the
-files afterwards, nothing is undone. From outside: `healix session changes`,
-`undo` and `redo`. A command after `!` is not asked about, because you typed it,
+that it started is not covered; use git for that. If one of the files was also
+changed in another way, by a command such as a formatter or by a person, nothing
+is undone at first: you see which files, and can say that these changes go too.
+`/redo` brings them back. From outside: `healix session changes`, `undo` (with
+`--force` to agree beforehand) and `redo`. A command after `!` is not asked about, because you typed it,
 but what the policy forbids stays forbidden.
 
 ### Going back to an earlier prompt
@@ -248,10 +250,15 @@ both. The text of the prompt stands in the input again, to change and send.
 
 The model no longer sees what came after. It is told which files are still changed
 and which commands ran. Files go back as with `/undo`: only what the agent did
-with its file tools, and nothing at all if somebody changed one of them since, or
-while a subagent still works. **What commands did is not taken back.** `/redo`
+with its file tools, after a question if one of them was changed in another way
+since, and nothing at all while a subagent still works. **What commands did is not taken back.** `/redo`
 brings the files back, one prompt at a time; the conversation cannot go forward
 again. Files are only offered if some have changed and all changes since are kept.
+
+If the program ends in the middle, the files are put back to what they were. Where
+that is not possible, for example because a disk is not connected, the session
+starts no work until it is. `/undo`, or `healix session undo NAME --leave-files`,
+then lets you leave the files as they are.
 
 ## Your own commands
 

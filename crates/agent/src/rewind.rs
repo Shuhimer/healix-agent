@@ -43,10 +43,11 @@ pub fn points(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
     })?;
     let mut later = changes.into_iter().rev().peekable();
     let mut files = BTreeSet::new();
+    let mut names = crate::undo::Names::default();
     let mut out = vec![];
     for (seq, m) in rt.sessions.history(session)?.into_iter().rev().filter(|(_, m)| m.is_request()) {
         while let Some((_, p)) = later.next_if(|(after, _)| *after >= seq) {
-            files.insert(p);
+            files.insert(names.of(&p));
         }
         out.push(json!({"point": seq, "prompt": m.text(), "at": at.get(&seq), "files": if seq > lost { files.len() } else { 0 },
             "conversation": seq > unknown}));

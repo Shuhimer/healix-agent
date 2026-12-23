@@ -15,6 +15,9 @@ prompt that started them. Undoing goes back one prompt; it is refused as a whole
 if any of its files is not as the agent left it, because then it would destroy
 the work of somebody. Only a person can undo, and the model is told.
 
+[ADR 46](0046-going-back-in-a-conversation.md) lets that person say that such
+changes go too; they are kept for `/redo`.
+
 ## Consequences
 
 Changes made by programs are not known and stay. Files over 2 MiB are not kept,

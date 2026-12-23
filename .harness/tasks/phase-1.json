@@ -377,10 +377,13 @@
       "What came after the point stays stored but is in no request, search, export or title",
       "A request after going back begins byte for byte like the one before that point, and changes of the instructions told after it are told again",
       "A point before a compaction brings back what the model saw then, or is refused",
-      "Files go back only as a whole and never over the work of somebody else, also after an error or a crash in the middle; the interface says that effects of commands stay",
+      "Files go back only as a whole, also after an error or a crash in the middle; the interface says that effects of commands stay",
+      "Changes made outside the file tools are never lost without the consent of a person who saw the files; the default is no, the agent cannot consent, and redo brings back exactly what was there",
+      "After a crash files are only put back; while that is not possible nothing is touched, no work starts in the session, the person is told once and can leave the files as they are",
+      "Neither a long conversation in an older database nor a disk that does not answer holds up the start of the daemon",
       "Only the client that controls the session can do it, only while no task or subagent works in it, and only if the conversation has not gone on since the list was made"
     ],
-    "status": "verified",
+    "status": "implemented",
     "tests": [
       "crates/agent/tests/cache.rs::going_back_keeps_the_beginning_and_tells_again_what_was_told_after_it",
       "crates/agent/tests/cache.rs::going_back_over_a_compaction_brings_back_what_it_replaced",
@@ -399,7 +402,18 @@
       "crates/server/tests/person.rs::a_failure_in_the_middle_changes_nothing_or_says_what",
       "crates/server/tests/person.rs::the_end_of_the_program_in_the_middle_leaves_nothing_by_half",
       "crates/server/tests/person.rs::no_task_starts_while_files_go_back",
-      "crates/server/tests/person.rs::a_list_that_is_out_of_date_is_refused"
+      "crates/server/tests/person.rs::a_list_that_is_out_of_date_is_refused",
+      "crates/storage/src/lib.rs::older_changes_belong_to_the_same_messages_as_by_the_plain_query",
+      "crates/storage/src/lib.rs::a_long_conversation_does_not_hold_up_the_start",
+      "crates/agent/src/undo.rs::a_file_has_one_name_before_and_after_it_exists",
+      "crates/agent/src/undo.rs::a_disk_that_does_not_answer_is_not_waited_for",
+      "crates/server/tests/person.rs::a_file_that_the_agent_creates_and_changes_below_a_link_goes_back",
+      "crates/server/tests/person.rs::changes_of_a_command_are_discarded_only_if_the_person_says_so",
+      "crates/server/tests/person.rs::files_put_back_after_an_error_are_not_taken_back_later",
+      "crates/server/tests/person.rs::a_workspace_that_is_away_is_not_touched_and_holds_up_the_session",
+      "crates/server/tests/person.rs::an_empty_workspace_may_be_one_without_its_disk",
+      "crates/server/tests/person.rs::a_disk_that_does_not_answer_does_not_hold_up_the_daemon",
+      "crates/app/tests/person.rs::going_back_asks_before_it_discards_what_others_did"
     ],
     "verify": [
       "cargo xtask verify"
@@ -417,12 +431,16 @@
       "Effects of commands are not taken back; the model is told which ran",
       "Steps of the plan from before the point keep the state they were given later",
       "Points before a compaction by an earlier version, and in a branch before its summary, are refused",
-      "Not tried with a real model service, nor in terminals on macOS and Windows"
+      "Not tried with a real model service, nor in terminals on macOS and Windows",
+      "A power loss in the middle is not covered",
+      "Not run on macOS or Windows yet; verified only when CI has run there"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: cargo xtask verify passed after merging images; the tests of the server for this 12 times, 6 at once",
       "For each fault that the review found, its test failed with the fix taken out",
-      "cargo xtask lint --target x86_64-pc-windows-gnu passed on Linux, which is no evidence that it works on Windows"
+      "cargo xtask lint --target x86_64-pc-windows-gnu passed on Linux, which is no evidence that it works on Windows",
+      "After the second review, local Linux x86_64 container, 2026-12-23: cargo xtask verify passed; the tests of the server for this 5 times with the temporary directory behind a symbolic link",
+      "3000 messages, 300 changes and 1000 writing calls: opening the older database took 0.03 s in a debug build; its test failed with the earlier statement for lost changes"
     ]
   },
   {

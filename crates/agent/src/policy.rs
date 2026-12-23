@@ -409,7 +409,7 @@ pub fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Drop the `\\?\` prefix that Windows adds to canonical paths.
-fn strip_verbatim(p: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
     match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         Some(s) if !s.starts_with("UNC") => PathBuf::from(s),
         _ => p,

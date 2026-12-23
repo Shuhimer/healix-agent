@@ -208,9 +208,6 @@ impl Server {
             s.rt.db.exec("DELETE FROM locks WHERE owner LIKE 'daemon:%'", [])?;
             s.reconcile_processes()?;
             s.recover(None)?;
-            if let Err(e) = s.settle_all().await {
-                tracing::error!("taking back changes stays unfinished: {e:#}");
-            }
         }
         s.start_ops()?;
         tokio::spawn(s.clone().housekeeping());
@@ -230,6 +227,12 @@ impl Server {
     async fn housekeeping(self: Arc<Self>) {
         let mut last_locks = Instant::now();
         let mut last_recovery = Instant::now();
+        // Not before clients are answered: a disk may keep it waiting.
+        if self.mode == Mode::Daemon
+            && let Err(e) = self.settle_all()
+        {
+            tracing::error!("files stay in the middle of going back: {e:#}");
+        }
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => return,
@@ -253,7 +256,7 @@ impl Server {
                 if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
                     last_recovery = Instant::now();
                     self.recover(None)?;
-                    self.settle_all().await?;
+                    self.settle_all()?;
                 }
                 anyhow::Ok(())
             };

@@ -9,7 +9,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const FS_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const FS_LIMIT: Duration = Duration::from_secs(60);
 const MAX_READ: u64 = 32 * 1024 * 1024;
 
 fn reads(name: &'static str) -> impl Fn(&Value, &ToolCtx) -> Assessment + Send + Sync {

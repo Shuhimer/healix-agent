@@ -1,8 +1,9 @@
 //! Going back to an earlier prompt of a conversation.
 use crate::connect::{App, Conn};
 use crate::pick::{Item, Picked, choose, wait};
-use crate::view::{self, dim, red, yellow};
+use crate::view::{self, dim, green, red, yellow};
 use anyhow::Result;
+use healix_client::proto::RpcError;
 use serde_json::{Value, json};
 
 /// Let the person choose a prompt and what goes back. Returns its text.
@@ -69,8 +70,71 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
         let (talk, files) = flags[i[0]];
         let p2 =
             json!({"session": session, "point": p["point"], "last": v["last"], "conversation": talk, "files": files});
-        conn.link.act("session.rewind", p2).await?;
+        if sure(app, conn, "session.rewind", p2, None).await?.is_none() {
+            return Ok(None);
+        }
         return Ok(Some(view::clean(p["prompt"].as_str().unwrap_or(""))));
+    }
+}
+
+/// Whether an error is a question to the person.
+pub fn asks(e: &RpcError) -> bool {
+    matches!(e.data["reason"].as_str(), Some("outside" | "unsettled"))
+}
+
+/// Do it, and ask first where that would lose something. `refused` is an answer
+/// that came already. Nothing if the person does not want it.
+async fn sure(
+    app: &App,
+    conn: &Conn,
+    method: &str,
+    mut p: Value,
+    mut refused: Option<RpcError>,
+) -> Result<Option<Value>> {
+    let t = |k: &str| app.lang.t(k);
+    loop {
+        let e = match refused.take() {
+            Some(e) => e,
+            None => match conn.link.act(method, p.clone()).await {
+                Ok(v) => return Ok(Some(v)),
+                Err(e) if asks(&e) => e,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        let outside = e.data["reason"] == "outside";
+        let (title, yes) = if outside {
+            println!("{}", yellow(&t("undo.outside")));
+            for f in e.data["files"].as_array().into_iter().flatten() {
+                println!("  {}", view::cell(f));
+            }
+            ("undo.discard", "undo.discard_yes")
+        } else {
+            println!("{}", yellow(&app.lang.tf("undo.unsettled", &[("why", &view::cell(&e.data["why"]))])));
+            ("undo.leave", "undo.leave_yes")
+        };
+        let mut items = vec![Item::new(t("undo.no"), ""), Item::new(t(yes), "")];
+        if wait(|| choose(&t(title), &t("init.keys"), &mut items))? != Picked::These(vec![1]) {
+            println!("{}", dim(&t("undo.kept")));
+            return Ok(None);
+        }
+        if !outside {
+            conn.link.act("session.leave_files", json!({"session": p["session"]})).await?;
+            println!("{}", yellow(&t("undo.left")));
+            return Ok(None);
+        }
+        p["discard"] = e.data["files"].clone();
+    }
+}
+
+/// `/undo` and `/redo` that were refused with a question.
+pub async fn again(app: &App, conn: &Conn, session: &str, method: &str, e: &RpcError) {
+    match sure(app, conn, method, json!({"session": session}), Some(e.clone())).await {
+        Ok(Some(v)) => {
+            let head = app.lang.t(if method == "session.redo" { "chat.redone" } else { "chat.undone" });
+            println!("{}\n{}", green(&head), crate::ops::undone(&v));
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
     }
 }
 

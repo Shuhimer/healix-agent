@@ -489,6 +489,92 @@ mod tests {
         assert_eq!(n("SELECT count(*) FROM compactions"), 2);
     }
 
+    /// A database of the version before, with sessions of the given sizes:
+    /// messages, changes of files and calls that wrote. Times repeat, and some
+    /// are out of order.
+    fn before_rewind(p: &Path, seed: u64, sessions: &[(u64, u64, u64)]) {
+        let mut c = Connection::open(p).unwrap();
+        MIGRATIONS[..7].iter().for_each(|m| c.execute_batch(m).unwrap());
+        c.pragma_update(None, "user_version", 7).unwrap();
+        let mut x = seed;
+        let mut roll = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n.max(1)
+        };
+        let t = c.transaction().unwrap();
+        for (s, &(messages, changes, calls)) in sessions.iter().enumerate() {
+            let s = format!("s{s}");
+            t.execute("INSERT INTO sessions(id,created_at,updated_at) VALUES(?1,'t','t')", [&s]).unwrap();
+            let span = messages + 4;
+            for i in 0..messages {
+                let at = if roll(10) == 0 { roll(span) } else { i };
+                let sql = "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user','',?2)";
+                t.execute(sql, (&s, format!("{at:06}"))).unwrap();
+            }
+            let first = roll(span);
+            for _ in 0..changes {
+                let sql = "INSERT INTO file_changes(session_id,turn,prompt,path,existed,kept,hash,at) VALUES(?1,'t','','f',0,1,'h',?2)";
+                t.execute(sql, (&s, format!("{:06}", first + roll(span - first)))).unwrap();
+            }
+            for i in 0..calls {
+                let sql =
+                    "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,args,status,started_at,finished_at)
+                           VALUES(?1,?2,'c',?3,'R2','{}',?4,'0',?5)";
+                let tool = ["write", "edit", "shell"][roll(3) as usize];
+                let status = ["ok", "ok", "error"][roll(3) as usize];
+                let end = (roll(8) > 0).then(|| format!("{:06}", roll(span)));
+                t.execute(sql, (format!("{s}-{i}"), &s, tool, status, end)).unwrap();
+            }
+        }
+        t.commit().unwrap();
+    }
+
+    #[test]
+    fn older_changes_belong_to_the_same_messages_as_by_the_plain_query() {
+        let plain = "UPDATE file_changes SET after_seq = coalesce((SELECT max(m.seq) FROM messages m
+              WHERE m.session_id = file_changes.session_id AND m.created_at <= file_changes.at), 0);
+            UPDATE sessions SET changes_lost = coalesce((SELECT max(m.seq) FROM messages m
+              WHERE m.session_id = sessions.id AND m.created_at <= (SELECT max(t.finished_at) FROM tool_executions t
+                WHERE t.session_id = sessions.id AND t.tool IN ('write','edit') AND t.status='ok' AND t.finished_at < coalesce((
+                  SELECT min(c.at) FROM file_changes c WHERE c.session_id = sessions.id), '9'))), 0);";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut after, mut lost) = (0, 0);
+        for seed in 0..40 {
+            let p = dir.path().join(format!("{seed}.db"));
+            let n = seed % 9;
+            before_rewind(&p, seed, &[(n * 5, n, 12), (0, 3, 3), (30, 0, n), (25, 12, 0), (40, 6, 30)]);
+            let db = Db::open(&p).unwrap();
+            let read = || {
+                let n = |sql: &str| -> Vec<i64> {
+                    db.with(|c| c.prepare(sql)?.query_map([], |r| r.get(0))?.collect()).unwrap()
+                };
+                (
+                    n("SELECT after_seq FROM file_changes ORDER BY id"),
+                    n("SELECT changes_lost FROM sessions ORDER BY id"),
+                )
+            };
+            let new = read();
+            db.exec("UPDATE file_changes SET after_seq=-1", []).unwrap();
+            db.exec("UPDATE sessions SET changes_lost=-1", []).unwrap();
+            db.tx(|c| Ok(c.execute_batch(plain)?)).unwrap();
+            assert_eq!(new, read(), "seed {seed}");
+            after += new.0.iter().filter(|n| **n > 0).count();
+            lost += new.1.iter().filter(|n| **n > 0).count();
+        }
+        assert!(after > 100 && lost > 50, "it was not all empty: {after}, {lost}");
+    }
+
+    #[test]
+    fn a_long_conversation_does_not_hold_up_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("long.db");
+        before_rewind(&p, 1, &[(3000, 300, 1000), (10, 1, 1)]);
+        let begin = std::time::Instant::now();
+        Db::open(&p).unwrap();
+        // The start of the daemon is given up after 20 s.
+        assert!(begin.elapsed() < Duration::from_secs(8), "{:?}", begin.elapsed());
+    }
+
     #[test]
     fn only_json_columns_are_parsed() {
         let db = Db::memory().unwrap();
