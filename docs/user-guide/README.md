@@ -242,12 +242,12 @@ Press Esc twice in an empty input while nothing runs, or type `/rewind`. Choose 
 prompt, then what goes back to just before it: the conversation, the files, or
 both. The text of the prompt stands in the input again, to change and send.
 
-The model no longer sees what came after. It is told which
-files are still changed and which commands ran. Files go back as with `/undo`:
-only what the agent did with its file tools, and nothing at all if somebody
-changed one of them since. **What commands did is not taken back.** `/redo` brings
-the files back, one prompt at a time; the conversation cannot go forward again.
-Files are only offered if some have changed and all changes since are kept.
+The model no longer sees what came after. It is told which files are still changed
+and which commands ran. Files go back as with `/undo`: only what the agent did
+with its file tools, and nothing at all if somebody changed one of them since, or
+while a subagent still works. **What commands did is not taken back.** `/redo`
+brings the files back, one prompt at a time; the conversation cannot go forward
+again. Files are only offered if some have changed and all changes since are kept.
 
 ## Your own commands
 

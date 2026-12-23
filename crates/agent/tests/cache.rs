@@ -671,7 +671,7 @@ async fn going_back_keeps_the_beginning_and_tells_again_what_was_told_after_it()
     title::refresh(&rt, &s.id, &cancel).await.unwrap();
     assert!(seen.lock().unwrap().last().unwrap().to_string().contains("USER: zebra"));
 
-    let go = |p: &str| rewind::conversation(&rt, &s, point(&rt, &s.id, p), &[]).unwrap();
+    let go = |p: &str| rewind::conversation(&rt, &s, point(&rt, &s.id, p)).unwrap();
     go("zebra");
     turn(&rt, &s, "find").await;
     let v = seen.lock().unwrap().clone();
@@ -742,11 +742,11 @@ async fn going_back_over_a_compaction_brings_back_what_it_replaced() {
     assert!(after["messages"].to_string().contains("THE SUMMARY") && !after["messages"].to_string().contains("\"b1\""));
 
     // Between the two: the first summary and all messages since.
-    rewind::conversation(&rt, &s, point(&rt, &s.id, "b3"), &[]).unwrap();
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "b3")).unwrap();
     turn(&rt, &s, "b3").await;
     assert_eq!(sent()["messages"], before_b3["messages"]);
     // Before both: every message, with the instructions of that time.
-    rewind::conversation(&rt, &s, point(&rt, &s.id, "a4"), &[]).unwrap();
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "a4")).unwrap();
     assert_eq!(rt.sessions.get(&s.id).unwrap().summary, "");
     turn(&rt, &s, "a4").await;
     assert_eq!(sent()["messages"], before_a4["messages"]);
@@ -760,12 +760,110 @@ async fn going_back_over_a_compaction_brings_back_what_it_replaced() {
     assert!(p.iter().all(|p| p["conversation"] == false), "{p:?}");
     let old = point(&rt, &copy.id, "a2");
     let copy = rt.open(&copy).unwrap();
-    let e = rewind::conversation(&rt, &copy, old, &[]).unwrap_err().to_string();
+    let e = rewind::conversation(&rt, &copy, old).unwrap_err().to_string();
     assert!(e.contains("choose a later prompt"), "{e}");
     turn(&rt, &copy, "e1").await;
     turn(&rt, &copy, "e2").await;
     let now = sent();
-    rewind::conversation(&rt, &copy, point(&rt, &copy.id, "e2"), &[]).unwrap();
+    rewind::conversation(&rt, &copy, point(&rt, &copy.id, "e2")).unwrap();
     turn(&rt, &copy, "e2").await;
     assert_eq!(sent()["messages"], now["messages"]);
+}
+
+type Open = (Arc<Runtime>, Arc<session::Session>);
+
+#[tokio::test]
+async fn a_title_from_what_was_taken_back_is_not_stored() {
+    static WHILE: std::sync::OnceLock<Open> = std::sync::OnceLock::new();
+    let (url, _) = serve(|b| {
+        if !last(b)["content"].as_str().unwrap_or("").starts_with("USER: ") {
+            return json!({"content": "ok"});
+        }
+        // The person goes back while the title is being written.
+        if let Some((rt, s)) = WHILE.get() {
+            rewind::conversation(rt, s, point(rt, &s.id, "secret")).unwrap();
+        }
+        json!({"content": "About the secret"})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &dir.path().join("ws")).unwrap();
+    turn(&rt, &s, "first").await;
+    turn(&rt, &s, "secret").await;
+    assert!(WHILE.set((rt.clone(), s.clone())).is_ok());
+    assert!(!title::refresh(&rt, &s.id, &CancellationToken::new()).await.unwrap());
+    assert_eq!(rt.sessions.get(&s.id).unwrap().title, "first");
+}
+
+#[tokio::test]
+async fn going_back_with_pictures() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        json!({"content": if t.starts_with("Compact this") { "THE SUMMARY" } else { "ok" }})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "supports_images=true");
+    let ws = dir.path().join("ws");
+    let s = rt.create_session("chat", &ws).unwrap();
+    for (n, f) in ["a.png", "b.png", "c.png"].iter().enumerate() {
+        std::fs::write(ws.join(f), png(n as u32 + 1, 0)).unwrap();
+    }
+    let sent = || seen.lock().unwrap().last().unwrap().clone();
+    let stored = |id: &str| rt.db.count("SELECT count(*) FROM images WHERE session_id=?1", [id]).unwrap();
+    let go = |p: &str| rewind::conversation(&rt, &s, point(&rt, &s.id, p)).unwrap();
+    person(&rt, &s, "one @a.png").await;
+    let one = sent();
+    person(&rt, &s, "two @b.png").await;
+
+    // Over a prompt with a picture, and one that waits to be shown.
+    let ui: Arc<dyn Ui> = Arc::new(Quiet);
+    rt.attach("default", &s, "@c.png", &ui, &CancellationToken::new()).await;
+    assert_eq!(s.live().images.len(), 1);
+    go("two @b.png");
+    turn(&rt, &s, "three").await;
+    goes_on(&one, &sent(), "after going back over a picture");
+    assert_eq!(pictures(&sent()), 1);
+
+    // A branch has what its messages name, and no more.
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    assert_eq!((stored(&s.id), stored(&copy.id)), (3, 1));
+    let copy = rt.open(&copy).unwrap();
+    turn(&rt, &copy, "in the branch").await;
+    assert_eq!(pictures(&sent()), 1);
+
+    // Over a compaction: the pictures are there again.
+    person(&rt, &s, "four @b.png").await;
+    for p in ["five", "six", "seven"] {
+        turn(&rt, &s, p).await;
+    }
+    let seven = sent();
+    let window = rt.router.capabilities(None, "default").unwrap().context_window;
+    let cancel = CancellationToken::new();
+    context::compact(&rt, &s, "default", window, Some(""), &cancel).await.unwrap().unwrap();
+    turn(&rt, &s, "eight").await;
+    assert_eq!(pictures(&sent()), 0);
+    go("seven");
+    turn(&rt, &s, "seven").await;
+    assert_eq!((pictures(&sent()), &sent()["messages"]), (2, &seven["messages"]));
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    assert_eq!(stored(&copy.id), 2);
+}
+
+#[tokio::test]
+async fn a_branch_of_what_was_shortened_without_a_summary_knows_its_limit() {
+    let (url, _) = serve(|_| json!({"content": "ok"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &dir.path().join("ws")).unwrap();
+    for p in ["one", "two", "three"] {
+        turn(&rt, &s, p).await;
+    }
+    let cut = point(&rt, &s.id, "two");
+    rt.db.exec("UPDATE messages SET active=0 WHERE session_id=?1 AND seq<?2", (&s.id, cut)).unwrap();
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    let copy = rt.open(&copy).unwrap();
+    let e = rewind::conversation(&rt, &copy, point(&rt, &copy.id, "two")).unwrap_err().to_string();
+    assert!(e.contains("choose a later prompt"), "{e}");
 }

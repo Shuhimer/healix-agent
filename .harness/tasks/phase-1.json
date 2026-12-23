@@ -377,8 +377,8 @@
       "What came after the point stays stored but is in no request, search, export or title",
       "A request after going back begins byte for byte like the one before that point, and changes of the instructions told after it are told again",
       "A point before a compaction brings back what the model saw then, or is refused",
-      "Files go back only as a whole and never over the work of somebody else; the interface says that effects of commands stay",
-      "Only the client that controls the session can do it, and only while nothing runs in it"
+      "Files go back only as a whole and never over the work of somebody else, also after an error or a crash in the middle; the interface says that effects of commands stay",
+      "Only the client that controls the session can do it, only while no task or subagent works in it, and only if the conversation has not gone on since the list was made"
     ],
     "status": "verified",
     "tests": [
@@ -389,16 +389,25 @@
       "crates/server/tests/person.rs::a_person_goes_back_to_an_earlier_prompt",
       "crates/server/tests/person.rs::a_prompt_that_joined_running_work_is_a_point_of_its_own",
       "crates/server/tests/person.rs::work_that_was_interrupted_does_not_go_on_after_going_back",
-      "crates/app/tests/person.rs::escape_twice_goes_back_to_an_earlier_prompt"
+      "crates/app/tests/person.rs::escape_twice_goes_back_to_an_earlier_prompt",
+      "crates/agent/tests/cache.rs::a_title_from_what_was_taken_back_is_not_stored",
+      "crates/agent/tests/cache.rs::going_back_with_pictures",
+      "crates/agent/tests/cache.rs::a_branch_of_what_was_shortened_without_a_summary_knows_its_limit",
+      "crates/server/tests/person.rs::work_of_a_person_between_two_edits_is_not_lost",
+      "crates/server/tests/person.rs::nothing_goes_back_while_a_subagent_works",
+      "crates/server/tests/person.rs::the_model_is_told_what_subagents_ran",
+      "crates/server/tests/person.rs::a_failure_in_the_middle_changes_nothing_or_says_what",
+      "crates/server/tests/person.rs::the_end_of_the_program_in_the_middle_leaves_nothing_by_half",
+      "crates/server/tests/person.rs::no_task_starts_while_files_go_back",
+      "crates/server/tests/person.rs::a_list_that_is_out_of_date_is_refused"
     ],
     "verify": [
-      "cargo xtask test",
-      "cargo xtask test-integration",
-      "cargo xtask test-sessions"
+      "cargo xtask verify"
     ],
     "files": [
       "docs/adr/0046-going-back-in-a-conversation.md",
       "crates/agent/src/rewind.rs",
+      "crates/server/src/back.rs",
       "crates/agent/src/undo.rs",
       "crates/agent/src/prompt.rs",
       "crates/storage/src/migrations/008_rewind.sql",
@@ -411,7 +420,9 @@
       "Not tried with a real model service, nor in terminals on macOS and Windows"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-23: cargo xtask lint, test, test-integration and test-sessions passed"
+      "Local Linux x86_64 container, 2026-12-23: cargo xtask verify passed after merging images; the tests of the server for this 12 times, 6 at once",
+      "For each fault that the review found, its test failed with the fix taken out",
+      "cargo xtask lint --target x86_64-pc-windows-gnu passed on Linux, which is no evidence that it works on Windows"
     ]
   },
   {

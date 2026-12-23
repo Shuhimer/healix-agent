@@ -219,6 +219,13 @@ impl Subagents {
         Ok(status)
     }
 
+    /// One of these sessions in which a subagent works now.
+    pub fn working(&self, sessions: &[String]) -> Option<AgentStatus> {
+        let map = self.map();
+        let mut all = map.values().map(|c| &c.status);
+        all.find(|s| s.state == "running" && sessions.contains(&s.session)).cloned()
+    }
+
     pub fn list(&self) -> Vec<AgentStatus> {
         self.map().values().map(|c| c.status.clone()).collect()
     }

@@ -47,9 +47,10 @@ comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
 
 `session.points` lists the prompts to which a conversation can go back, newest
-first. `session.rewind` takes the `point` of one and `conversation`, `files` or
-both; it leads to just before that prompt and is announced as `context.rewound`
-(capability `rewind`).
+first, and the newest message (`last`). `session.rewind` takes the `point` of one,
+that `last`, and `conversation`, `files` or both. It is refused if there is a
+newer message by then; it leads to just before that prompt and is announced as
+`context.rewound` (capability `rewind`).
 
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a

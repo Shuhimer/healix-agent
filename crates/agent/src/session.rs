@@ -282,6 +282,14 @@ impl Sessions {
         self.db.with(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
+    /// The subagents of a session, and theirs.
+    pub fn below(&self, id: &str) -> Result<Vec<String>> {
+        let sql =
+            "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN below b ON s.parent_id=b.id
+                     WHERE s.kind='subagent') SELECT id FROM below WHERE id<>?1";
+        self.db.with(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
+    }
+
     /// Most recent conversation started by a person.
     pub fn latest_chat(&self) -> Result<Option<SessionInfo>> {
         Ok(self.list(200, false)?.into_iter().find(|s| s.kind == "chat"))

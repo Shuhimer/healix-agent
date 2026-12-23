@@ -67,7 +67,8 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
         }
         let Picked::These(i) = wait(|| choose(&title, &t("init.keys"), &mut what))? else { continue };
         let (talk, files) = flags[i[0]];
-        let p2 = json!({"session": session, "point": p["point"], "conversation": talk, "files": files});
+        let p2 =
+            json!({"session": session, "point": p["point"], "last": v["last"], "conversation": talk, "files": files});
         conn.link.act("session.rewind", p2).await?;
         return Ok(Some(view::clean(p["prompt"].as_str().unwrap_or(""))));
     }
