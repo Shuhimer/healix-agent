@@ -32,12 +32,12 @@ It keeps itself up to date: a new version is installed when you leave.
 Release archives contain an installer that needs neither npm nor a network:
 
 ```sh
-tar -xzf healix-v0.1.1-linux-x86_64.tar.gz
-sh healix-v0.1.1-linux-x86_64/install.sh
+tar -xzf healix-v0.1.2-linux-x86_64.tar.gz
+sh healix-v0.1.2-linux-x86_64/install.sh
 ```
 
 ```powershell
-Expand-Archive healix-v0.1.1-windows-x86_64.zip healix
+Expand-Archive healix-v0.1.2-windows-x86_64.zip healix
 powershell -ExecutionPolicy Bypass -File healix\install.ps1
 ```
 

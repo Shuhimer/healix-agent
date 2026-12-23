@@ -3,6 +3,15 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-23
+
+The program is the same as in 0.1.1.
+
+### Changed
+
+- npm packages are published without a stored token: npm trusts the release
+  workflow, which checks this for all packages before it publishes one.
+
 ## [0.1.1] - 2026-12-23
 
 The first version that npm can install.

@@ -69,20 +69,20 @@ not signed with a certificate; Windows may therefore show a SmartScreen warning.
 ## Linux and macOS
 
 ```sh
-tar -xzf healix-v0.1.1-linux-x86_64.tar.gz && cd healix-v0.1.1-linux-x86_64
+tar -xzf healix-v0.1.2-linux-x86_64.tar.gz && cd healix-v0.1.2-linux-x86_64
 sh install.sh                    # for you, in ~/.local
 sudo sh install.sh --system      # for everybody, in /usr/local
-sudo dpkg -i healix_0.1.1_amd64.deb                          # Linux only
-sudo rpm -i healix-0.1.1-1.x86_64.rpm
+sudo dpkg -i healix_0.1.2_amd64.deb                          # Linux only
+sudo rpm -i healix-0.1.2-1.x86_64.rpm
 ```
 
 ## Windows
 
 ```powershell
-Expand-Archive healix-v0.1.1-windows-x86_64.zip healix; cd healix
+Expand-Archive healix-v0.1.2-windows-x86_64.zip healix; cd healix
 powershell -ExecutionPolicy Bypass -File install.ps1            # for you
 powershell -ExecutionPolicy Bypass -File install.ps1 -System    # elevated
-msiexec /i healix-v0.1.1-windows-x86_64.msi                     # machine-wide
+msiexec /i healix-v0.1.2-windows-x86_64.msi                     # machine-wide
 ```
 
 Use Windows Terminal or another terminal with VT support. PowerShell 7 is
