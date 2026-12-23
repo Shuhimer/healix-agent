@@ -142,8 +142,11 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     (rows, cur as u16, col as u16)
 }
 fn text_row(s: &str, width: usize) -> String {
-    let plain = text::strip_ansi(s);
-    if text::width(&plain) > width { text::fit(&plain, width) } else { s.into() }
+    if text::width(&text::strip_ansi(s)) <= width {
+        return s.into();
+    }
+    let first = wrap(s, width.saturating_sub(1)).swap_remove(0);
+    format!("{first}…{}", if first.contains('\u{1b}') { "\u{1b}[0m" } else { "" })
 }
 
 impl Screen {

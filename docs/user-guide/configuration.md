@@ -52,6 +52,7 @@ change. Running work continues.
 | `cleanupPeriodDays` | days to keep sessions |
 | `permissions` | see below; also `additionalDirectories` with absolute paths |
 | `hooks`, `disableAllHooks` | see below |
+| `statusLine` | see [status line](#status-line) |
 | `minimumVersion`, `autoUpdatesChannel` | see [updates](../installation/README.md#updates) |
 
 Other keys are accepted, have no effect and are named by `config validate` and
@@ -136,6 +137,42 @@ event as JSON on standard input, exit status 2 or a JSON answer to object.
 hooks of the type `command` in your own file run, never those of a project.
 A `PreToolUse` hook that does not answer in time or cannot be started refuses
 the call. Changing the call (`updatedInput`) is not supported and refuses it.
+
+### Status line
+
+`/statusline` chooses what stands under the input, see
+[`status_line`](#status_line). A program of yours can write more lines above it,
+in the format of Claude Code:
+
+```json
+{
+  "statusLine": { "type": "command", "command": "~/bin/status-line", "padding": 0, "refreshInterval": 60 }
+}
+```
+
+It runs on the computer of the terminal, when something changed and every
+`refreshInterval` seconds, and gets JSON on standard input. `COLUMNS` and `LINES`
+have the size of the terminal. For example, with `jq`:
+
+```sh
+jq -r '"\(.model.display_name) in \(.workspace.current_dir) \(.context_window.used_percentage // 0)%"'
+```
+
+| Field | |
+| --- | --- |
+| `session_id`, `session_name`, `cwd`, `version`, `permission_mode` | |
+| `model` | `id`, `display_name` |
+| `workspace` | `current_dir`, `project_dir`, `added_dirs` |
+| `context_window` | `used_percentage` and `remaining_percentage` (`null` before the first answer), `context_window_size`, `total_input_tokens`, `total_output_tokens` |
+| `cost` | only `total_duration_ms` |
+| `remote` | `name`, if the session is on another computer |
+| `healix` | `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens` |
+
+Other fields of Claude Code are missing or `null`, above all `cost.total_cost_usd`:
+prices are not known here. Colors are kept, everything else that controls a
+terminal is removed, links too. Up to five lines are shown. The program has five
+seconds. If it fails, its lines disappear and the reason is said once. Only your
+own file can name it, not one of a project, and `disableAllHooks` switches it off.
 
 ## Credentials
 
@@ -505,6 +542,16 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `local_environment` | `"local"` | Kind of environment the local host is; see `remotes.*.environment`. |
 | `groups` | `[]` |  |
 | `keys` | `{}` | Action name to keys, e.g. `"quit": ["q", "ctrl+q"]`. |
+
+### `status_line`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `items` | `["mode", "state", "model", "branch", "context", "work", "hints"]` | What the line under the input shows, in this order. Also `directory`, `tokens`, `cache`, `session`, `host` and `version`. |
+
+In a narrow terminal the less important items are left out. The mode is shown in
+any case while the agent asks less than usual. `context` is yellow from 70% and
+red from 90%.
 
 ### `updates`
 

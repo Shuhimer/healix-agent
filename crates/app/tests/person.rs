@@ -1005,3 +1005,64 @@ fn escape_twice_goes_back_to_an_earlier_prompt() {
     t.wait("Back to before: thanks");
     assert!(file.exists());
 }
+
+#[test]
+fn a_person_chooses_what_stands_under_the_input() {
+    let e = Env::new();
+    std::fs::create_dir(e.work().join(".git")).unwrap();
+    std::fs::write(e.work().join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+    let f = e.home().join("config/settings.json");
+    let items = || -> Value {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["healix"]["status_line"]["items"].clone()
+    };
+    let t = e.tui(&[]);
+    t.wait("⎇ feature/x");
+    t.line("/statusline");
+    t.wait("What stands under the input");
+    // The first is the mode.
+    t.send(" \r");
+    t.wait("What stands under the input state, model");
+    t.wait("⎇ feature/x");
+    assert_eq!(items(), json!(["state", "model", "branch", "context", "work", "hints"]));
+    let last = |s: String| s.trim_end().lines().last().unwrap_or("").to_string();
+    assert!(!last(t.screen()).contains("(Shift+Tab)"), "{}", t.screen());
+    // Less is asked now, which no choice hides.
+    t.send("\x1b[Z");
+    t.wait_until("the mode in the last line", |s| last(s.into()).contains("(Shift+Tab)"));
+    t.line("/statusline nonsense");
+    t.wait("/statusline command PROGRAM");
+    t.line("/statusline default");
+    t.wait("as it was at first");
+    assert_eq!(items(), Value::Null);
+    let o = e.run(&["config", "set", "status_line.items", r#"["cost"]"#]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("there is no \"cost\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_can_write_the_status_line() {
+    let e = Env::new();
+    let told = e.dir.path().join("told.json");
+    let script = e.dir.path().join("line.sh");
+    let write = |s: String| std::fs::write(&script, s).unwrap();
+    write(format!("cat > '{}'\nprintf '\\033[31mfirst\\033[0m\\033[2J $COLUMNS\\nsecond\\n'", told.display()));
+    let t = e.tui(&[]);
+    t.wait("/help lists commands");
+    t.line(&format!("/statusline command sh '{}'", script.display()));
+    let s = t.wait("second");
+    assert!(s.contains("first") && s.contains("/help lists commands"), "the screen is not cleared: {s}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&told).unwrap()).unwrap();
+    assert_eq!(v["cwd"], v["workspace"]["project_dir"]);
+    assert!(v["session_id"].as_str().unwrap().starts_with("ses_") && v["model"]["id"].is_string(), "{v}");
+    assert_eq!((&v["permission_mode"], &v["context_window"]["used_percentage"]), (&json!("default"), &Value::Null));
+    // It runs again when something changed.
+    write("grep -o '\"permission_mode\":\"[a-zA-Z]*\"'".into());
+    t.send("\x1b[Z");
+    t.wait("\"permission_mode\":\"acceptEdits\"");
+    write("echo broken >&2; exit 3".into());
+    t.send("\x1b[Z");
+    t.wait("The program of the status line does not work");
+    t.line("/statusline off");
+    t.wait("No program is asked");
+}

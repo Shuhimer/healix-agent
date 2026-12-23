@@ -88,6 +88,9 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
                 t.push_str(&line("import.hook", &format!("{e} · {}", h["command"].as_str().unwrap_or("-"))));
             }
         }
+        if let Some(c) = f.shared.get("statusLine").and_then(|s| s["command"].as_str()) {
+            t.push_str(&line("import.status_line", c));
+        }
         if let Some(h) = f.shared.get("apiKeyHelper").and_then(Value::as_str) {
             t.push_str(&line("import.helper", h));
         }
@@ -97,7 +100,11 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
                 t.push_str(&line("import.rule", &format!("{k} {r}")));
             }
         }
-        for (k, v) in f.shared.iter().filter(|(k, _)| !["hooks", "permissions", "apiKeyHelper"].contains(&k.as_str())) {
+        for (k, v) in f
+            .shared
+            .iter()
+            .filter(|(k, _)| !["hooks", "statusLine", "permissions", "apiKeyHelper"].contains(&k.as_str()))
+        {
             t.push_str(&line("import.setting", &format!("{k} {v}")));
         }
         for (k, names) in [

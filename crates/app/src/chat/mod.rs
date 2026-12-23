@@ -6,6 +6,7 @@ mod menu;
 pub mod models;
 mod rewind;
 pub(crate) mod screen;
+pub mod statusline;
 
 use crate::cli::{NewSession, Op, Slash};
 use crate::connect::{App, Conn, Kind};
@@ -24,6 +25,7 @@ use healix_tui::editor::{Action, Editor};
 use menu::{Item, Menu};
 use screen::{Live, RawMode, Screen};
 use serde_json::{Value, json};
+use statusline::StatusLine;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +71,8 @@ pub enum Outcome {
     Model,
     /// Set up another service.
     Login,
+    /// Choose what stands under the input.
+    StatusLine(String),
     Dashboard,
     Switcher,
     /// Install the new version and come back to this session.
@@ -124,6 +128,8 @@ enum Msg {
     Unsent,
     /// A command started with `!` has ended.
     Ran,
+    /// The program of the status line has ended.
+    Bar(Result<String, String>),
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -139,6 +145,7 @@ const HELP: &[(&str, &str)] = &[
     ("/rewind", "chat.help.rewind"),
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/login", "chat.help.login"),
+    ("/statusline", "chat.help.statusline"),
     ("/init", "chat.help.init"),
     ("/review [WHAT]", "chat.help.review"),
     ("/export [FILE]", "chat.help.export"),
@@ -250,6 +257,7 @@ struct Chat<'a> {
     shells: usize,
     /// Servers of the project as they were shown, by name.
     proposed: Proposed,
+    bar: StatusLine,
 }
 
 /// Name and fingerprint. An answer counts for what the person has seen.
@@ -334,6 +342,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         quiet: false,
         shells: 0,
         proposed: Default::default(),
+        bar: StatusLine::new(app),
         id: id.clone(),
     };
     let mut shown = -1;
@@ -377,6 +386,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
     let outcome = loop {
         c.offer_choice();
+        c.notice();
         let status = c.status();
         let label = c.label();
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
@@ -394,7 +404,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             }
             (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
             _ if c.keys_shown => Some(c.keys_text(width)),
-            _ => Some(c.footer()),
+            _ => Some(c.footer(width)),
         };
         let below = below.unwrap_or_default();
         screen.draw(
@@ -470,6 +480,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
+                Some(Msg::Bar(r)) => c.program_ended(r),
                 Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
             },
@@ -487,6 +498,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 if let Some(v) = crate::update::news() {
                     c.print(yellow(&app.lang.tf("update.in_chat", &[("version", &v)])));
                 }
+            }
+            () = tokio::time::sleep_until(c.bar.due().unwrap_or_else(Instant::now).into()), if c.bar.due().is_some() => {
+                c.run_program();
             }
             _ = tick.tick(), if c.running.is_some() || !c.link_state.is_live() => {}
             // The terminal was closed or the program was asked to end.
@@ -516,7 +530,16 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
 impl Outcome {
     /// Whether it is dealt with quickly and the same conversation goes on.
     fn is_aside(&self) -> bool {
-        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past | Self::Rewind | Self::Sure(..))
+        matches!(
+            self,
+            Self::Edit(_)
+                | Self::Model
+                | Self::Login
+                | Self::StatusLine(_)
+                | Self::Past
+                | Self::Rewind
+                | Self::Sure(..)
+        )
     }
 }
 
@@ -526,6 +549,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
     match what {
         Outcome::Model => models::choose(app, conn, session).await,
         Outcome::Login => models::login(app, conn, session).await,
+        Outcome::StatusLine(what) => statusline::change(app, what),
         Outcome::Edit(Edit::Prompt) => {
             // Under the whole id, which `session` need not be.
             let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
@@ -810,48 +834,6 @@ impl Chat<'_> {
     /// Escape was pressed once and would clear the input.
     fn clearing(&self) -> bool {
         !self.editor.buf.is_empty() && self.last_clear.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-    }
-
-    /// What is good to know all the time.
-    fn footer(&self) -> String {
-        let i = &self.info;
-        let mut parts = vec![];
-        if self.mode == "interactive" {
-            let (key, warn) = match (i["permission"].as_str(), i["accept_edits"] == true) {
-                (Some("read_only"), _) => ("chat.mode.read_only", false),
-                (Some("autonomous"), _) => ("chat.mode.autonomous", true),
-                (_, true) => ("chat.mode.accept_edits", true),
-                _ => ("chat.mode.ask", false),
-            };
-            let t = self.t(key);
-            let key = self.t("chat.mode_key");
-            parts.push(format!("{}{}", if warn { yellow(&t) } else { dim(&t) }, dim(&format!(" ({key})"))));
-        }
-        // What is usual needs no word.
-        if self.running.is_none() && !matches!(i["state"].as_str(), None | Some("idle" | "running" | "completed")) {
-            parts.push(yellow(&view::cell(&i["state"])));
-        }
-        parts.push(dim(&view::cell(&i["model"])));
-        if let (Some(u), Some(w)) = (i["context_tokens"].as_f64(), i["context_window"].as_f64().filter(|w| *w > 0.0)) {
-            parts.push(dim(&format!("{} {:.0}%", self.t("chat.context"), u / w * 100.0)));
-        }
-        if self.shells > 0 {
-            parts.push(cyan("!"));
-        }
-        let n = |k: &str| i[k].as_u64().unwrap_or(0);
-        if n("tasks_queued") > 0 {
-            parts.push(dim(&format!("{} {}", n("tasks_queued"), self.t("chat.queued"))));
-        }
-        if n("processes") > 0 {
-            parts.push(dim(&format!("{} {}", n("processes"), self.t("chat.processes"))));
-        }
-        if n("clients") > 1 {
-            parts.push(dim(&format!("{} {}", n("clients"), self.t("chat.clients"))));
-        }
-        if self.editor.buf.is_empty() {
-            parts.push(dim(&self.t("chat.hints")));
-        }
-        format!("  {}", parts.join(&dim(" · ")))
     }
 
     fn label(&self) -> String {
@@ -1788,6 +1770,7 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
             }
+            "statusline" | "footer" => return Some(Outcome::StatusLine(rest.into())),
             "export" => self.export(rest),
             "update" => return self.leave(Outcome::Update),
             "a2a" if rest.is_empty() => {
@@ -2167,6 +2150,7 @@ pub async fn session_loop(
             Outcome::Edit(_)
             | Outcome::Model
             | Outcome::Login
+            | Outcome::StatusLine(_)
             | Outcome::Past
             | Outcome::Rewind
             | Outcome::Sure(..) => {}

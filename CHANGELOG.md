@@ -3,6 +3,14 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The line under the input can be chosen with `/statusline`, and shows the git
+  branch. The program of Claude Code's `statusLine` works here too and is taken
+  over with the other settings. The context turns yellow at 70% and red at 90%.
+
 ## [0.1.3] - 2026-12-23
 
 ### Added

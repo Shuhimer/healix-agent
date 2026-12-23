@@ -38,6 +38,7 @@ pub struct Config {
     pub profiles: BTreeMap<String, SessionPreset>,
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub dashboard: DashboardConfig,
+    pub status_line: StatusLineConfig,
     pub updates: UpdateConfig,
     #[serde(skip)]
     pub shared: Shared,
@@ -61,9 +62,37 @@ defaults!(Config {
     profiles: Default::default(),
     remotes: Default::default(),
     dashboard: Default::default(),
+    status_line: Default::default(),
     updates: Default::default(),
     shared: Default::default(),
 });
+
+/// The line under the input of a conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatusLineConfig {
+    /// What it shows, in this order. `state`, `work`, `branch` and `context`
+    /// appear when there is something to say.
+    pub items: Vec<String>,
+}
+defaults!(StatusLineConfig {
+    items: ["mode", "state", "model", "branch", "context", "work", "hints"].map(String::from).to_vec(),
+});
+pub const STATUS_ITEMS: [&str; 13] = [
+    "mode",
+    "state",
+    "model",
+    "directory",
+    "branch",
+    "context",
+    "tokens",
+    "cache",
+    "session",
+    "host",
+    "version",
+    "work",
+    "hints",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -972,6 +1001,9 @@ impl Config {
             {
                 bad(format!("providers.{name}.api_key: {e}"));
             }
+        }
+        for i in self.status_line.items.iter().filter(|i| !STATUS_ITEMS.contains(&i.as_str())) {
+            bad(format!("status_line.items: there is no {i:?}; use {}", STATUS_ITEMS.join(", ")));
         }
         if !(0.1..=0.95).contains(&self.agent.compact_at) {
             bad("agent.compact_at must be between 0.1 and 0.95".into());

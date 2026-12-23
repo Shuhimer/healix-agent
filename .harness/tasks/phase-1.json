@@ -503,5 +503,45 @@
       "Local Linux x86_64 container, 2026-12-23: the listed tests, against local mock servers",
       ".harness/evidence/2026-12-23-ci-51368646723.md: the listed tests on Linux, macOS and Windows"
     ]
+  },
+  {
+    "id": "A-12",
+    "title": "Status line",
+    "description": "What stands under the input can be chosen, and a program can write it as with Claude Code.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "The items and their order are chosen in the conversation and kept",
+      "statusLine of Claude Code works: format, fields that are known, padding, refreshInterval",
+      "Nothing is invented: costs and other unknown facts are missing",
+      "A program can neither move the cursor nor block the conversation, and its failure is said once",
+      "A permission mode that asks less than usual is always shown",
+      "No project can name the program; it does not get credentials"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/person.rs::a_person_chooses_what_stands_under_the_input",
+      "crates/app/tests/person.rs::a_program_can_write_the_status_line",
+      "crates/app/src/chat/statusline.rs::only_colors_of_a_program_reach_the_terminal",
+      "crates/app/src/chat/statusline.rs::the_branch_is_read_without_git",
+      "crates/core/src/settings.rs::a_file_of_claude_code_works_as_it_is"
+    ],
+    "verify": [
+      "cargo test -p healix --test person"
+    ],
+    "files": [
+      "crates/app/src/chat/statusline.rs",
+      "docs/adr/0049-status-line.md"
+    ],
+    "limitations": [
+      "The branch is not shown for sessions on another computer",
+      "The program was only tried on Linux"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

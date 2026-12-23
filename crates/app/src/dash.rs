@@ -170,6 +170,7 @@ impl Shell for Host<'_> {
                 Outcome::Edit(_)
                 | Outcome::Model
                 | Outcome::Login
+                | Outcome::StatusLine(_)
                 | Outcome::Past
                 | Outcome::Rewind
                 | Outcome::Sure(..) => End::Back,

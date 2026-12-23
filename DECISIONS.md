@@ -53,3 +53,4 @@ one that replaces it.
 | 0046 | [Going back in a conversation](docs/adr/0046-going-back-in-a-conversation.md) |
 | 0047 | [Images in a conversation](docs/adr/0047-images-in-a-conversation.md) |
 | 0048 | [A service with launchd](docs/adr/0048-a-service-with-launchd.md) |
+| 0049 | [Status line](docs/adr/0049-status-line.md) |

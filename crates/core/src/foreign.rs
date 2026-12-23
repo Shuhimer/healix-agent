@@ -520,6 +520,16 @@ fn claude(at: &Places) -> Found {
                     f.shared.insert(k.clone(), json!(kept));
                 }
             }
+            "statusLine" => {
+                let text = v.to_string();
+                if v["type"] != "command" || v["command"].as_str().is_none_or(|c| c.trim().is_empty()) {
+                    f.leave(k, "unused");
+                } else if crate::redact::redact(&text) != text {
+                    f.leave(k, "secret_inside");
+                } else {
+                    f.shared.insert(k.clone(), v.clone());
+                }
+            }
             // It asks a program for the key, which takes the place of one.
             "apiKeyHelper" => {
                 f.shared.insert(k.clone(), v.clone());

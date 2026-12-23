@@ -71,6 +71,7 @@ impl App {
             // Only names: a value may be nobody's business.
             "env": s.env.keys().collect::<Vec<_>>(),
             "hooks": s.hooks,
+            "statusLine": s.status_line,
             settings::OWN: own,
         })
     }

@@ -22,6 +22,9 @@ pub struct Shared {
     #[serde(skip)]
     pub env: BTreeMap<String, String>,
     pub hooks: BTreeMap<String, Vec<HookGroup>>,
+    /// A program whose output is shown under the input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<StatusCommand>,
     /// Directory that rules beginning with one slash refer to.
     #[serde(skip)]
     pub base: PathBuf,
@@ -55,6 +58,20 @@ pub struct Hook {
     /// A permission rule; the hook only runs for calls that it matches.
     #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
     pub only_if: Option<String>,
+}
+
+/// `statusLine`: gets facts about the conversation as JSON and prints lines.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StatusCommand {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub command: String,
+    /// Columns to indent it by.
+    pub padding: u8,
+    /// Seconds after which it runs again although nothing happened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_interval: Option<u64>,
 }
 
 pub const HOOK_EVENTS: [&str; 6] =
@@ -94,6 +111,7 @@ struct File {
     env: BTreeMap<String, String>,
     permissions: Permissions,
     hooks: BTreeMap<String, Vec<HookGroup>>,
+    status_line: Option<StatusCommand>,
     disable_all_hooks: bool,
     cleanup_period_days: Option<u32>,
     default_shell: Option<String>,
@@ -114,6 +132,7 @@ pub(crate) const USED: &[&str] = &[
     "env",
     "permissions",
     "hooks",
+    "statusLine",
     "disableAllHooks",
     "cleanupPeriodDays",
     "defaultShell",
@@ -269,6 +288,14 @@ fn apply(f: File) -> Config {
             notes.push(format!("permissions.additionalDirectories: {} is ignored; use an absolute path", d.display()));
         }
     }
+    let status_line = f.status_line.filter(|s| {
+        let ok = s.kind == "command" && !s.command.trim().is_empty();
+        if !ok {
+            notes.push("statusLine has no effect here without the type command and a command".into());
+        }
+        // They are programs to run at certain moments, just like hooks.
+        ok && !f.disable_all_hooks
+    });
     let mut hooks = if f.disable_all_hooks { BTreeMap::new() } else { f.hooks };
     hooks.retain(|e, groups| {
         if !HOOK_EVENTS.contains(&e.as_str()) {
@@ -295,6 +322,7 @@ fn apply(f: File) -> Config {
         dont_ask,
         env,
         hooks,
+        status_line,
         notes,
         problems,
         ..Default::default()
@@ -446,7 +474,12 @@ mod tests {
         assert_eq!(c.providers["claude"].extra_body["output_config"]["effort"], "high");
         assert_eq!(c.shared.env.keys().collect::<Vec<_>>(), ["NODE_ENV"]);
         assert_eq!(c.shared.hooks.len(), 1);
-        for what in ["ANTHROPIC_API_KEY", "../x", "hooks.Notification", "statusLine", "permissions.disableAutoMode"] {
+        assert_eq!(c.shared.status_line.as_ref().unwrap().command, "y");
+        let v = json!({"disableAllHooks": true, "statusLine": {"type": "command", "command": "y"}});
+        assert!(read(v).shared.status_line.is_none(), "it is a program like a hook");
+        let odd = read(json!({"statusLine": {"type": "http"}}));
+        assert!(odd.shared.status_line.is_none() && odd.shared.notes[0].contains("statusLine"));
+        for what in ["ANTHROPIC_API_KEY", "../x", "hooks.Notification", "permissions.disableAutoMode"] {
             assert!(c.shared.notes.iter().any(|n| n.contains(what)), "{what}: {:?}", c.shared.notes);
         }
         assert!(!format!("{:?}", c.shared).contains("sk-raw"));

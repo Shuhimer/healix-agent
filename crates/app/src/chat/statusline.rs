@@ -1,0 +1,521 @@
+//! What stands under the input: chosen items, and above them the output of a
+//! program that the person configured (`statusLine`).
+use super::{Chat, Msg, place};
+use crate::connect::{App, Kind};
+use crate::pick::{Item, Picked, pick, wait};
+use crate::view::{self, cyan, dim, red, yellow};
+use anyhow::Result;
+use healix_core::config::{Config, STATUS_ITEMS, StatusLineConfig};
+use healix_core::settings::{self, StatusCommand};
+use healix_core::text;
+use healix_platform::ExecSpec;
+use healix_platform::shell::Shell;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+/// Changes that come together start the program once.
+const SETTLE: Duration = Duration::from_millis(300);
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// More would push the conversation away.
+const LINES: usize = 5;
+/// What goes first when the terminal is narrow. The mode never does.
+const LEAST: [&str; 12] = [
+    "hints",
+    "version",
+    "host",
+    "session",
+    "cache",
+    "tokens",
+    "directory",
+    "branch",
+    "model",
+    "work",
+    "context",
+    "state",
+];
+
+pub struct StatusLine {
+    pub items: Vec<String>,
+    program: Option<Program>,
+    branch: Branch,
+}
+
+struct Program {
+    setting: StatusCommand,
+    spec: Result<ExecSpec, String>,
+    /// What it printed last.
+    lines: Vec<String>,
+    /// What it was told last.
+    told: Value,
+    /// When it is to run next.
+    due: Option<Instant>,
+    running: bool,
+    /// The person was told that it does not work.
+    complained: bool,
+    stop: CancellationToken,
+    _guard: DropGuard,
+}
+
+impl StatusLine {
+    /// From the file as it is now, which may have changed since the start.
+    pub fn new(app: &App) -> Self {
+        let new = Config::load(&app.paths.config_file()).ok().filter(|c| c.validate().is_empty());
+        let c = new.as_ref().unwrap_or(&app.config);
+        let program = c.shared.status_line.clone().map(|setting| {
+            let stop = CancellationToken::new();
+            Program {
+                spec: spec(c, &setting.command).map_err(|e| format!("{e:#}")),
+                setting,
+                lines: vec![],
+                told: Value::Null,
+                due: None,
+                running: false,
+                complained: false,
+                _guard: stop.clone().drop_guard(),
+                stop,
+            }
+        });
+        Self { items: c.status_line.items.clone(), program, branch: Branch::default() }
+    }
+    pub fn due(&self) -> Option<Instant> {
+        self.program.as_ref().filter(|p| !p.running).and_then(|p| p.due)
+    }
+}
+
+fn spec(c: &Config, command: &str) -> Result<ExecSpec> {
+    let mut s = Shell::select(&c.execution.shell)?.command(command);
+    s.scrub = c.execution.scrub_env.clone();
+    s.scrub.extend(c.secret_env_names());
+    s.env = c.shared.env.clone().into_iter().collect();
+    s.encoding = c.execution.encoding.clone();
+    s.timeout = TIMEOUT;
+    s.max_output = 64 * 1024;
+    Ok(s)
+}
+
+/// The branch that is checked out, read from its file now and then.
+#[derive(Default)]
+struct Branch {
+    name: Option<String>,
+    read: Option<Instant>,
+}
+
+fn branch(dir: &Path) -> Option<String> {
+    let small = |p: &Path| {
+        let m = p.metadata().ok()?;
+        (m.is_file() && m.len() < 4096).then(|| std::fs::read_to_string(p).ok())?
+    };
+    let git = dir.ancestors().map(|d| d.join(".git")).find(|g| g.exists())?;
+    let git: PathBuf = if git.is_dir() {
+        git
+    } else {
+        // A worktree or submodule says where its directory is.
+        let to = small(&git)?;
+        git.parent()?.join(to.strip_prefix("gitdir:")?.trim())
+    };
+    let head = small(&git.join("HEAD"))?;
+    let head = head.trim();
+    let name = match head.strip_prefix("ref:") {
+        Some(r) => r.trim().trim_start_matches("refs/heads/").to_string(),
+        None => head.chars().take(7).collect(),
+    };
+    Some(view::clean(&name)).filter(|n| !n.is_empty())
+}
+
+/// Text of a program with its colors, and nothing else that could move the
+/// cursor or change the terminal.
+fn colors_only(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('\u{1b}') {
+        out.push_str(&view::clean(&rest[..i]));
+        let end = rest[i + 1..]
+            .strip_prefix('[')
+            .map(|t| t.find(|c: char| !matches!(c, '0'..='9' | ';' | ':')).unwrap_or(t.len()) + i + 2);
+        if let Some(e) = end
+            && rest[e..].starts_with('m')
+        {
+            out.push_str(&rest[i..=e]);
+            rest = &rest[e + 1..];
+            continue;
+        }
+        // Another sequence ends where stripping it from the rest says.
+        let next = rest[i + 1..].find('\u{1b}').map_or(rest.len(), |n| n + i + 1);
+        // The end of a link is a sequence of its own: `ESC ] 8 ; ; URL ESC \`.
+        let next = if rest[i + 1..].starts_with(']') && rest[next..].starts_with("\u{1b}\\") { next + 2 } else { next };
+        out.push_str(&view::clean(&rest[i..next]));
+        rest = &rest[next..];
+    }
+    out.push_str(&view::clean(rest));
+    out.replace('\t', " ")
+}
+
+fn lines_of(out: &str, padding: u8) -> Vec<String> {
+    let mut l: Vec<String> = out
+        .lines()
+        .map(|l| colors_only(l.trim_end()))
+        .map(|l| if view::color() { l } else { text::strip_ansi(&l) })
+        .map(|l| {
+            let end = if l.contains('\u{1b}') { "\u{1b}[0m" } else { "" };
+            format!("{}{l}{end}", " ".repeat(2 + usize::from(padding)))
+        })
+        .take(LINES)
+        .collect();
+    while l.last().is_some_and(|l| text::strip_ansi(l).trim().is_empty()) {
+        l.pop();
+    }
+    l
+}
+
+/// `1234` as `1.2k`.
+fn short(n: f64) -> String {
+    match n {
+        n if n >= 999_500.0 => format!("{:.1}M", n / 1e6),
+        n if n >= 9_950.0 => format!("{:.0}k", n / 1e3),
+        n if n >= 1_000.0 => format!("{:.1}k", n / 1e3),
+        n => format!("{n:.0}"),
+    }
+}
+
+impl Chat<'_> {
+    /// Look what changed since the program ran, before each drawing.
+    pub(super) fn notice(&mut self) {
+        if !matches!(self.kind, Kind::Remote(_))
+            && self.bar.branch.read.is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+        {
+            let dir = self.info["workspace"].as_str().map(PathBuf::from);
+            self.bar.branch = Branch { name: dir.and_then(|d| branch(&d)), read: Some(Instant::now()) };
+        }
+        if self.bar.program.is_none() {
+            return;
+        }
+        let now = self.facts();
+        if let Some(p) = &mut self.bar.program
+            && p.told != now
+        {
+            let soon = Instant::now() + SETTLE;
+            p.due = Some(p.due.map_or(soon, |d| d.min(soon)));
+        }
+    }
+
+    /// Start the program. Its answer comes as a message.
+    pub(super) fn run_program(&mut self) {
+        let mut told = self.facts();
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let Some(p) = &mut self.bar.program else { return };
+        p.told = told.clone();
+        p.due = None;
+        p.running = true;
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(self.info["created_at"].as_str().unwrap_or("")) {
+            told["cost"]["total_duration_ms"] =
+                json!((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_milliseconds().max(0));
+        }
+        let spec = p.spec.clone().map(|mut s| {
+            s.cwd = told["cwd"].as_str().map(PathBuf::from).filter(|d| told["remote"].is_null() && d.is_dir());
+            s.stdin = Some(told.to_string());
+            s.env.extend([("COLUMNS".into(), w.to_string()), ("LINES".into(), h.to_string())]);
+            s
+        });
+        let (tx, stop) = (self.tx.clone(), p.stop.clone());
+        tokio::spawn(async move {
+            let r = match spec {
+                Err(e) => Err(e),
+                Ok(s) => match s.run(&stop).await {
+                    Err(e) => Err(e.to_string()),
+                    Ok(o) if o.success() => Ok(o.stdout),
+                    Ok(o) => Err(format!("{} {}", o.status_line(), text::fit(o.stderr.trim(), 200))),
+                },
+            };
+            let _ = tx.send(Msg::Bar(r));
+        });
+    }
+
+    pub(super) fn program_ended(&mut self, r: Result<String, String>) {
+        let Some(p) = &mut self.bar.program else { return };
+        p.running = false;
+        p.due = p.setting.refresh_interval.map(|s| Instant::now() + Duration::from_secs(s.max(1)));
+        match r {
+            Ok(out) => {
+                p.lines = lines_of(&out, p.setting.padding);
+                p.complained = false;
+            }
+            Err(why) => {
+                // Old facts would look like new ones.
+                p.lines.clear();
+                if !std::mem::replace(&mut p.complained, true) {
+                    let why = healix_core::redact::redact(&view::clean(why.trim()));
+                    self.print(yellow(&self.app.lang.tf("status.failed", &[("why", &why)])));
+                }
+            }
+        }
+    }
+
+    /// What the program is told, in the form that Claude Code uses. What is
+    /// not known here is left out instead of invented, such as costs.
+    fn facts(&self) -> Value {
+        let i = &self.info;
+        let n = |k: &str| i[k].as_u64();
+        let model = i["model"].as_str().unwrap_or("");
+        let dir = &i["workspace"];
+        let mut v = json!({
+            "hook_event_name": "Status",
+            "session_id": i["id"],
+            "cwd": dir,
+            "model": {"id": model, "display_name": model.rsplit('/').next()},
+            "workspace": {"current_dir": dir, "project_dir": dir, "added_dirs": []},
+            "version": healix_core::brand::VERSION,
+            "output_style": {"name": "default"},
+            "cost": {},
+            "context_window": {
+                "total_input_tokens": n("input_tokens").unwrap_or(0),
+                "total_output_tokens": n("output_tokens").unwrap_or(0),
+                "context_window_size": n("context_window"),
+                "used_percentage": null,
+                "remaining_percentage": null,
+                "current_usage": null,
+            },
+            "permission_mode": match (i["permission"].as_str(), i["accept_edits"] == true) {
+                (Some("read_only"), _) => "plan",
+                (Some("autonomous"), _) => "auto",
+                (_, true) => "acceptEdits",
+                _ => "default",
+            },
+            "healix": {
+                "state": i["state"], "host": place(&self.kind), "queued": n("tasks_queued").unwrap_or(0),
+                "processes": n("processes").unwrap_or(0), "clients": n("clients").unwrap_or(0),
+                "cached_tokens": n("cached_tokens").unwrap_or(0), "context_tokens": n("context_tokens"),
+            },
+        });
+        if i["named"] == true {
+            v["session_name"] = i["name"].clone();
+        }
+        if let Some(b) = &self.bar.branch.name {
+            v["healix"]["branch"] = json!(b);
+        }
+        if let Kind::Remote(r) = &self.kind {
+            v["remote"] = json!({ "name": r });
+        }
+        if let Some(p) = self.context_used() {
+            let p = p.round().clamp(0.0, 100.0) as u64;
+            v["context_window"]["used_percentage"] = json!(p);
+            v["context_window"]["remaining_percentage"] = json!(100 - p);
+        }
+        v
+    }
+
+    fn context_used(&self) -> Option<f64> {
+        let used = self.info["context_tokens"].as_f64()?;
+        let all = self.info["context_window"].as_f64().filter(|w| *w > 0.0)?;
+        Some(used / all * 100.0)
+    }
+
+    fn item(&self, name: &str) -> Option<String> {
+        let i = &self.info;
+        let n = |k: &str| i[k].as_u64().unwrap_or(0);
+        Some(match name {
+            "mode" => {
+                if self.mode != "interactive" {
+                    return None;
+                }
+                let (key, warn) = self.permission();
+                let t = self.t(key);
+                let key = dim(&format!(" ({})", self.t("chat.mode_key")));
+                format!("{}{key}", if warn { yellow(&t) } else { dim(&t) })
+            }
+            // What is usual needs no word.
+            "state" if self.running.is_none() => match i["state"].as_str()? {
+                "idle" | "running" | "completed" => return None,
+                s => {
+                    let key = format!("chat.doing.{s}");
+                    let t = self.t(&key);
+                    yellow(&if t == key { view::clean(s) } else { t })
+                }
+            },
+            "model" => dim(&view::cell(&i["model"])),
+            "directory" => dim(&self.workspace()),
+            "branch" => dim(&format!("⎇ {}", self.bar.branch.name.as_ref()?)),
+            "context" => {
+                let p = self.context_used()?;
+                let t = format!("{} {p:.0}%", self.t("chat.context"));
+                match p {
+                    p if p >= 90.0 => red(&t),
+                    p if p >= 70.0 => yellow(&t),
+                    _ => dim(&t),
+                }
+            }
+            "tokens" if n("input_tokens") + n("output_tokens") > 0 => {
+                dim(&format!("↑{} ↓{}", short(n("input_tokens") as f64), short(n("output_tokens") as f64)))
+            }
+            "cache" if n("input_tokens") > 0 => {
+                let p = n("cached_tokens") as f64 / n("input_tokens") as f64 * 100.0;
+                dim(&format!("{} {p:.0}%", self.t("status.cache")))
+            }
+            "session" => dim(&view::cell(if i["title"].as_str().is_some_and(|t| !t.is_empty()) {
+                &i["title"]
+            } else {
+                &i["name"]
+            })),
+            "host" => dim(&place(&self.kind)),
+            "version" => dim(&format!("v{}", healix_core::brand::VERSION)),
+            "work" => {
+                let mut parts = vec![];
+                if self.shells > 0 {
+                    parts.push(cyan("!"));
+                }
+                for (k, t, least) in [
+                    ("tasks_queued", "chat.queued", 1),
+                    ("processes", "chat.processes", 1),
+                    ("clients", "chat.clients", 2),
+                ] {
+                    if n(k) >= least {
+                        parts.push(dim(&format!("{} {}", n(k), self.t(t))));
+                    }
+                }
+                if parts.is_empty() {
+                    return None;
+                }
+                parts.join(&dim(" · "))
+            }
+            "hints" if self.editor.buf.is_empty() => dim(&self.t("chat.hints")),
+            _ => return None,
+        })
+    }
+
+    /// Name of the permission mode, and whether it asks less than usual.
+    fn permission(&self) -> (&'static str, bool) {
+        match (self.info["permission"].as_str(), self.info["accept_edits"] == true) {
+            (Some("read_only"), _) => ("chat.mode.read_only", false),
+            (Some("autonomous"), _) => ("chat.mode.autonomous", true),
+            (_, true) => ("chat.mode.accept_edits", true),
+            _ => ("chat.mode.ask", false),
+        }
+    }
+
+    pub(super) fn footer(&self, width: usize) -> String {
+        let mut items: Vec<&str> = self.bar.items.iter().map(String::as_str).collect();
+        // That less is asked must not be hidden by a choice of looks.
+        if !items.contains(&"mode") && self.permission().1 {
+            items.insert(0, "mode");
+        }
+        let mut parts: Vec<(&str, String)> = items.into_iter().filter_map(|i| Some((i, self.item(i)?))).collect();
+        let line = |parts: &[(&str, String)]| {
+            format!("  {}", parts.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(&dim(" · ")))
+        };
+        for least in LEAST {
+            if text::width(&text::strip_ansi(&line(&parts))) <= width || parts.len() < 2 {
+                break;
+            }
+            parts.retain(|p| p.0 != least);
+        }
+        let mut out = self.bar.program.as_ref().map(|p| p.lines.clone()).unwrap_or_default();
+        if !parts.is_empty() {
+            out.push(line(&parts));
+        }
+        out.join("\n")
+    }
+}
+
+/// `/statusline`: choose the items, or set the program.
+pub fn change(app: &App, what: &str) {
+    if let Err(e) = wait(|| set(app, what)) {
+        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+    }
+}
+
+fn set(app: &App, what: &str) -> Result<()> {
+    let t = |k: &str| app.lang.t(k);
+    let done = |k: &str| println!("{}", dim(&t(k)));
+    let program = |v: Value| app.edit_config(|doc| Ok(settings::set(doc, &["statusLine".into()], v)?));
+    let items = |v: Value| app.edit_config(|doc| Ok(settings::set(doc, &settings::full_key("status_line.items"), v)?));
+    match what {
+        "" => {}
+        "default" => {
+            items(Value::Null)?;
+            program(Value::Null)?;
+            done("status.default");
+            return Ok(());
+        }
+        "off" | "clear" | "delete" | "remove" => {
+            program(Value::Null)?;
+            done("status.off");
+            return Ok(());
+        }
+        what => {
+            let Some(command) = what.strip_prefix("command ").map(str::trim).filter(|c| !c.is_empty()) else {
+                println!("{}", yellow(&t("status.usage")));
+                return Ok(());
+            };
+            program(json!({"type": "command", "command": command}))?;
+            println!("{}", dim(&app.lang.tf("status.program", &[("command", &view::clean(command))])));
+            return Ok(());
+        }
+    }
+    let now = StatusLine::new(app);
+    if let Some(p) = &now.program {
+        let command = view::clean(&p.setting.command);
+        println!("{}", dim(&app.lang.tf("status.program", &[("command", &command)])));
+    }
+    // Chosen ones first, in their order.
+    let mut names: Vec<&str> =
+        now.items.iter().filter_map(|i| STATUS_ITEMS.iter().find(|s| *s == i).copied()).collect();
+    let chosen = names.len();
+    names.extend(STATUS_ITEMS.iter().filter(|s| !now.items.iter().any(|i| i == *s)));
+    let mut list: Vec<Item> = names
+        .iter()
+        .enumerate()
+        .map(|(n, name)| Item { on: n < chosen, ..Item::new(*name, t(&format!("status.item.{name}"))) })
+        .collect();
+    let Picked::These(i) = pick(&t("status.title"), &t("status.keys"), &mut list, 0, true)? else { return Ok(()) };
+    let new: Vec<&str> = i.iter().map(|i| names[*i]).collect();
+    let usual = StatusLineConfig::default().items;
+    items(if new == usual { Value::Null } else { json!(new) })?;
+    if new.is_empty() {
+        done("status.none");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_colors_of_a_program_reach_the_terminal() {
+        assert_eq!(colors_only("a\u{1b}[1;32mb\u{1b}[0mc"), "a\u{1b}[1;32mb\u{1b}[0mc");
+        assert_eq!(colors_only("\u{1b}[2J\u{1b}[Hx\u{1b}[5Ay\u{7}\r"), "xy");
+        assert_eq!(colors_only("\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\!"), "link!");
+        assert_eq!(colors_only("\u{1b}]0;title\u{7}한글\u{1b}"), "한글");
+        for bad in ["\u{1b}[", "\u{1b}[3", "\u{1b}", "\u{1b}]", "\u{1b}한\u{1b}[글"] {
+            assert!(!colors_only(bad).contains('\u{1b}'), "{bad:?}");
+        }
+        assert_eq!(lines_of("a\n\n", 1), ["   a"]);
+        assert_eq!(lines_of(&"x\n".repeat(50), 0).len(), LINES);
+        assert!(lines_of("  \n", 0).is_empty());
+    }
+
+    #[test]
+    fn the_branch_is_read_without_git() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, tree) = (d.path().join("repo"), d.path().join("tree"));
+        std::fs::create_dir_all(repo.join(".git/worktrees/tree")).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/한글\n").unwrap();
+        assert_eq!(branch(&repo.join("src/deep")).as_deref(), Some("feature/한글"));
+        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(branch(&repo).as_deref(), Some("0123456"));
+        std::fs::write(tree.join(".git"), "gitdir: ../repo/.git/worktrees/tree\n").unwrap();
+        std::fs::write(repo.join(".git/worktrees/tree/HEAD"), "ref: refs/heads/\u{1b}[31mx\n").unwrap();
+        assert_eq!(branch(&tree).as_deref(), Some("x"));
+        std::fs::write(tree.join(".git"), "nonsense").unwrap();
+        assert_eq!(branch(&tree), None);
+    }
+
+    #[test]
+    fn numbers_are_short() {
+        let all = [0.0, 999.0, 1234.0, 12_345.0, 999_499.0, 1_234_567.0].map(short);
+        assert_eq!(all, ["0", "999", "1.2k", "12k", "999k", "1.2M"]);
+    }
+}

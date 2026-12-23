@@ -206,7 +206,7 @@ fn settings_are_taken_over_from_claude_code_and_from_before() {
     let theirs = e.dir.path().join("theirs.json");
     std::fs::write(
         &theirs,
-        r#"{"model": "opus", "permissions": {"deny": ["Read(./.env)"]}, "env": {"A": "1", "X_API_KEY": "raw-value"}, "statusLine": {}}"#,
+        r#"{"model": "opus", "permissions": {"deny": ["Read(./.env)"]}, "env": {"A": "1", "X_API_KEY": "raw-value"}, "theme": "x"}"#,
     )
     .unwrap();
     let v = e.json(&["config", "import", &theirs.to_string_lossy()]);
