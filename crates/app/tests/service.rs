@@ -13,6 +13,14 @@ fn kill(pid: &str) {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// A copy that belongs to whoever runs this. On macOS `std::fs::copy` as root
+/// keeps the owner.
+fn copy_program(to: &Path) {
+    std::fs::write(to, std::fs::read(BIN).unwrap()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
 /// The program that is registered, with its service.
 struct Service<'a> {
     e: &'a Env,
@@ -32,7 +40,7 @@ impl<'a> Service<'a> {
         let dir = Path::new(dir).join(format!("healix-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let exe = dir.join("bin/healix");
-        std::fs::copy(BIN, &exe).unwrap();
+        copy_program(&exe);
         #[cfg(unix)]
         for p in [&dir, &dir.join("bin"), &exe] {
             std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -83,7 +91,7 @@ fn the_service_manager_supervises_the_daemon() {
     if service.own.is_some() {
         // Root must not be made to run what others can replace.
         let loose = e.dir.path().join("healix");
-        std::fs::copy(BIN, &loose).unwrap();
+        copy_program(&loose);
         let o = service.run_as(&loose, &["service", "install"]);
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("others than root"), "{o:?}");
         assert_eq!(service.status()["installed"], false);
@@ -228,7 +236,7 @@ fn on_macos(service: &Service) {
     let copy = || {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let new = exe.with_extension("new");
-        std::fs::copy(BIN, &new).unwrap();
+        copy_program(&new);
         std::fs::rename(&new, &exe).unwrap();
         let o = service.run_as(&exe, &["service", "install"]);
         assert!(o.status.success(), "{o:?}");
@@ -254,5 +262,5 @@ fn on_macos(service: &Service) {
     assert!(!plist.exists() && !exe.exists() && !e.home().exists());
     // For the last questions of this test and for cleaning up.
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    std::fs::copy(BIN, &exe).unwrap();
+    copy_program(&exe);
 }
