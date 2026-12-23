@@ -15,23 +15,33 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      made: ${{ steps.version.outputs.made }}
     steps:
       - uses: actions/checkout@v6
       - name: Tag and version agree
         id: version
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             test "v$v" = "$GITHUB_REF_NAME"
+            # Publishing a draft makes its tag; that release is finished.
+            if [ "$(gh release view "v$v" --json isDraft --jq .isDraft 2> /dev/null)" = false ]; then
+              echo "made=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           elif git ls-remote --exit-code --tags origin "refs/tags/v$v"; then
             echo "::error::v$v exists already"; exit 1
           fi
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
           grep -q "^## \[$v\]" CHANGELOG.md
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask verify
+      - if: steps.version.outputs.made != 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.version.outputs.made != 'true'
+        run: cargo xtask verify
   package:
     needs: check
+    if: needs.check.outputs.made != 'true'
     uses: ./.github/workflows/package.yml
   draft:
     needs: [check, package]
