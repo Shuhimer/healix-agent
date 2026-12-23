@@ -81,26 +81,44 @@ fn open(held: &[Event]) -> bool {
     s.rfind(START).is_some_and(|at| !s[at..].contains(END))
 }
 
-/// Keys that came at once are a paste if a line ends among them. A line end
-/// that stands last may as well be somebody's Enter.
+/// Keys that came at once, as what they mean. A key that is no text, such as
+/// Ctrl+U or an arrow, may stand directly before or after a paste.
 fn bundle(held: Vec<Event>) -> Vec<Event> {
-    let keys: Vec<&Event> = held.iter().filter(|e| !released(e)).collect();
-    let Some(all) = keys.iter().map(|e| text(e)).collect::<Option<String>>() else { return held };
-    // What stands before the mark was typed.
-    if let Some((before, rest)) = all.split_once(&format!("\x1b{START}")) {
-        let (pasted, after) = rest.split_once(&format!("\x1b{END}")).unwrap_or((rest, ""));
-        let typed = |from: usize, n: usize| keys[from..from + n].iter().map(|e| (*e).clone());
-        let (first, last) = (before.chars().count(), after.chars().count());
-        let mut out: Vec<Event> = typed(0, first).collect();
-        out.push(Event::Paste(pasted.into()));
-        out.extend(typed(keys.len() - last, last));
-        return out;
+    let mut out = vec![];
+    let mut run = vec![];
+    for e in held {
+        if released(&e) || text(&e).is_some() {
+            run.push(e);
+        } else {
+            out.extend(marked(std::mem::take(&mut run)));
+            out.push(e);
+        }
     }
-    let inner = all.trim_end_matches('\n');
-    if all.contains('\x1b') || !inner.contains('\n') || inner.trim().is_empty() {
-        return held;
+    out.extend(marked(run));
+    out
+}
+
+/// A paste between the marks of the terminal; what stands around it was typed.
+fn marked(run: Vec<Event>) -> Vec<Event> {
+    let keys: Vec<&Event> = run.iter().filter(|e| !released(e)).collect();
+    let all: String = keys.iter().filter_map(|e| text(e)).collect();
+    let Some((before, rest)) = all.split_once(&format!("\x1b{START}")) else { return lines(run, &all) };
+    let (pasted, after) = rest.split_once(&format!("\x1b{END}")).unwrap_or((rest, ""));
+    let typed = |from: usize, n: usize| keys[from..from + n].iter().map(|e| (*e).clone());
+    let (first, last) = (before.chars().count(), after.chars().count());
+    let mut out: Vec<Event> = typed(0, first).collect();
+    out.push(Event::Paste(pasted.into()));
+    out.extend(typed(keys.len() - last, last));
+    out
+}
+
+/// Without marks it is a paste if a line ends in the middle. A line end that
+/// stands first or last may as well be somebody's Enter.
+fn lines(run: Vec<Event>, all: &str) -> Vec<Event> {
+    if all.contains('\x1b') || !all.trim_matches('\n').contains('\n') || all.trim().is_empty() {
+        return run;
     }
-    vec![Event::Paste(all)]
+    vec![Event::Paste(all.into())]
 }
 
 #[cfg(test)]
@@ -126,12 +144,15 @@ mod tests {
     fn lines_that_come_at_once_are_a_paste() {
         let paste = |s: &str| vec![Event::Paste(s.into())];
         assert_eq!(bundle(keys("하나\n\ttwo\n")), paste("하나\n\ttwo\n"));
-        for typed in ["w", "\n", "yes\n", "\n\n", "\x1b", "\x1b\n2"] {
+        for typed in ["w", "\n", "yes\n", "\n/next one", "\n\n", "\x1b", "\x1b\n2"] {
             assert_eq!(bundle(keys(typed)), keys(typed), "{typed:?} is no paste");
         }
-        let mut arrow = keys("a\nb");
-        arrow.push(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
-        assert_eq!(bundle(arrow.clone()), arrow);
+        // The line is cleared, and at once something is pasted.
+        let clear = Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let mut held = vec![clear.clone()];
+        held.extend(keys("a\nb"));
+        held.push(clear.clone());
+        assert_eq!(bundle(held), [clear.clone(), Event::Paste("a\nb".into()), clear]);
     }
 
     #[test]
