@@ -295,7 +295,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         follow: entry.follow,
         from_dashboard: entry.dashboard,
         running: None,
-        seen: Printer::live(columns()),
+        seen: Printer::live(columns()).speaking(app.lang),
         seq: snap["seq"].as_i64().unwrap_or(0),
         blank: false,
         small: false,
@@ -627,6 +627,15 @@ impl Chat<'_> {
     /// Put text at the cursor; a long one stands there as a word.
     fn paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        // Terminals paste the path of a file that is dropped on them.
+        if !matches!(self.kind, Kind::Remote(_))
+            && self.question.is_none()
+            && !self.editor.buf.starts_with(['/', '!'])
+            && let Some(m) = dropped(&s)
+        {
+            let apart = self.editor.buf[..self.editor.pos].chars().next_back().is_some_and(|c| !c.is_whitespace());
+            return self.editor.insert(&format!("{}{m}", if apart { " " } else { "" }));
+        }
         let lines = s.lines().count();
         if lines <= PASTE.0 && s.len() <= PASTE.1 {
             return self.editor.insert(&s);
@@ -1969,6 +1978,23 @@ fn optional(rest: &str) -> bool {
 fn mention(f: &str) -> String {
     let end = if f.ends_with('/') { "" } else { " " };
     if f.contains(char::is_whitespace) { format!("@\"{f}\"{end}") } else { format!("@{f}{end}") }
+}
+
+/// The mention of an image if this is the path of one, as terminals write it:
+/// plain, in quotes or with backslashes before special characters.
+fn dropped(s: &str) -> Option<String> {
+    let s = s.trim();
+    let bare = ['\'', '"'].iter().find_map(|q| s.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(s);
+    let mut plain = String::new();
+    let mut chars = bare.chars();
+    while let Some(c) = chars.next() {
+        plain.push(if c == '\\' { chars.next()? } else { c });
+    }
+    [bare, &plain].into_iter().find_map(|p| {
+        let path = std::path::Path::new(p);
+        let fits = p.len() < 4096 && path.is_absolute() && !p.contains(['"', '\n']);
+        (fits && healix_agent::image::is_image(path)).then(|| mention(p))
+    })
 }
 
 /// Parameters of a new session in the current directory.

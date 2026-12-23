@@ -8,6 +8,7 @@ pub mod custom;
 pub mod external;
 pub mod find;
 pub mod hooks;
+pub mod image;
 pub mod mcp;
 pub mod memory;
 pub mod policy;

@@ -155,15 +155,23 @@ pub fn tools() -> Vec<Tool> {
     let path = json!({"type": "string", "description": "Path, absolute or relative to the workspace"});
     vec![
         Tool::new(
-            "files", "read", "Read a text file. Lines are numbered. Use offset and limit for long files.",
+            "files", "read", "Read a text file or look at an image (png, jpeg, gif, webp). Lines are numbered. Use offset and limit for long files.",
             json!({"path": path, "offset?": {"type": "integer", "minimum": 1, "description": "First line"},
                    "limit?": {"type": "integer", "minimum": 1, "description": "Number of lines, default 1000"}}),
         )
         .core()
-        .output("numbered lines, then a note if more remain")
+        .output("numbered lines, then a note if more remain; an image follows in a message of its own")
         .assess(reads("read"))
         .run(|a, c| async move {
             let p = c.path(s(&a, "path"));
+            let q = p.clone();
+            if let Some(i) = with_deadline(FS_LIMIT, &c.cancel, move || crate::image::load(&q)).await?? {
+                // Not every service takes images in the result of a tool.
+                let i = c.rt.show(&c.session, s(&a, "path"), "you read", &i)?;
+                let about = format!("{}, {}x{}", i.mime, i.width, i.height);
+                let text = format!("This is an image ({about}). It follows in a message after the results.");
+                return Ok(ToolOutput::text(text).brief(about));
+            }
             let q = p.clone();
             let body = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
             c.session.live().seen.insert(p, sha256_hex(&body));

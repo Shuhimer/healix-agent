@@ -41,6 +41,20 @@ that fits; `@"my notes.txt"` is for names with spaces, `@src/` for a list of wha
 is there. A line under the prompt says what was attached. Files that the agent
 may not read are not attached either.
 
+`@shot.png` shows the model an image (PNG, JPEG, GIF or WebP). Dropping an image
+on the terminal writes its `@path`, if the terminal pastes the path. The agent can
+also look at images by itself. One image may have 3.75 MB and 8000 pixels on a
+side, a conversation 20 images and 15 MB; `/compact` makes room. Of an animation
+Claude sees the first picture and OpenAI takes none. Passwords in a screenshot are
+not recognised: they go to the service.
+
+Not every model takes images. For a provider of the kind `openai_compatible` set
+`supports_images` to `true` if yours does ([configuration](configuration.md)). If
+a service refuses an image, a line says so, and the conversation goes on without it.
+
+The daemon reads what `@` names. In a session on another host that is a file on
+that host, not on your computer; copy an image there first.
+
 `/login` adds a model service or replaces its key without leaving the
 conversation, `/model` switches between models.
 

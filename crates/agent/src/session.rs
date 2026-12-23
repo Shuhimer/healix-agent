@@ -64,6 +64,8 @@ pub struct Live {
     pub seen: HashMap<PathBuf, String>,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
+    /// Messages with pictures, added after them.
+    pub images: Vec<Message>,
     /// The prompt that is being worked on. Subagents share that of their parent.
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
@@ -404,6 +406,10 @@ impl Sessions {
                 params![s.id, new.id, end],
             )?;
             c.execute(
+                "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1",
+                params![s.id, new.id],
+            )?;
+            c.execute(
                 "UPDATE sessions SET title=?2, objective=?3, summary=?4,
                  frame=(SELECT frame FROM sessions WHERE id=?5) WHERE id=?1",
                 params![new.id, format!("{} (branch)", s.title), s.objective, s.summary, s.id],
@@ -548,6 +554,13 @@ mod tests {
         assert_eq!((b.parent_id.as_deref(), b.profile), (Some(a.id.as_str()), Profile::Supervised));
         let e = s.export(&a.id).unwrap().to_string();
         assert!(e.contains("서버 점검") && !e.contains("private thoughts"));
+    }
+
+    #[test]
+    fn messages_from_before_images_are_read() {
+        let old = r#"{"role":"user","text":"안녕"}"#;
+        let m: Message = serde_json::from_str(old).unwrap();
+        assert_eq!((&m, serde_json::to_string(&m).unwrap().as_str()), (&Message::user("안녕"), old));
     }
 
     #[test]

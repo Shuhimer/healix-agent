@@ -923,7 +923,9 @@ impl Ui for HubUi {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
             }
             AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),
-            AgentEvent::Attached { path, note } => self.emit(&s, "file.attached", json!({"path": path, "note": note})),
+            AgentEvent::Attached { path, note, code, detail } => {
+                self.emit(&s, "file.attached", json!({"path": path, "note": note, "code": code, "detail": detail}));
+            }
             AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
             AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
         }

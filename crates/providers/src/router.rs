@@ -208,11 +208,14 @@ impl ModelRouter {
             }
         }
         let mut last = None;
+        let images = std::mem::take(&mut req.images);
         for (i, m) in chain.iter().enumerate() {
             if i > 0 {
                 sink(StreamEvent::Fallback { from: chain[i - 1].to_string(), to: m.to_string() });
             }
             req.model = m.model.clone();
+            let sees = self.client(&m.provider).is_ok_and(|c| c.capabilities().images);
+            req.images = if sees { images.clone() } else { Default::default() };
             match self.attempt(m, &req, sink, cancel).await {
                 Ok(r) => return Ok(r),
                 Err(e) if e.try_fallback() => last = Some(e),

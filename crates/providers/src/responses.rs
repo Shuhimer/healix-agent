@@ -17,7 +17,22 @@ impl Responses {
         let mut input = vec![];
         for m in &req.messages {
             match m {
-                Message::User { text } => input.push(json!({"role": "user", "content": text})),
+                Message::User { text, images } => {
+                    let (shown, text) = req.user(text, images);
+                    input.push(if shown.is_empty() {
+                        json!({"role": "user", "content": text})
+                    } else {
+                        // The default of newer models is full size, which can
+                        // cost tens of thousands of tokens or be refused.
+                        let image = |(mime, data): (&str, &str)| {
+                            json!({"type": "input_image", "detail": "high",
+                                "image_url": format!("data:{mime};base64,{data}")})
+                        };
+                        let mut parts: Vec<Value> = shown.into_iter().map(image).collect();
+                        parts.push(json!({"type": "input_text", "text": text}));
+                        json!({"role": "user", "content": parts})
+                    });
+                }
                 Message::Tool { call_id, content, .. } => {
                     input.push(json!({"type": "function_call_output", "call_id": call_id, "output": content}));
                 }
@@ -97,6 +112,7 @@ fn failure(e: &Value) -> ProviderError {
     match e["code"].as_str().unwrap_or("") {
         "context_length_exceeded" => ProviderError::ContextTooLong(m),
         "rate_limit_exceeded" => ProviderError::RateLimited { message: m, retry_after: None },
+        c if c.contains("image") => ProviderError::Invalid(m),
         "invalid_prompt" | "invalid_request_error" => ProviderError::Invalid(m),
         _ => ProviderError::Unavailable(m),
     }

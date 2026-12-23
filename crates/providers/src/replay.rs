@@ -75,7 +75,11 @@ pub fn prefixes(req: &ChatRequest) -> Vec<String> {
     let mut out = vec![first];
     for m in &req.messages {
         let own = match m {
-            Message::User { text } => json!(["user", text]),
+            Message::User { text, images } if images.is_empty() => json!(["user", text]),
+            Message::User { text, images } => {
+                let images: Vec<Value> = images.iter().map(|i| json!([i.hash, req.shows(i)])).collect();
+                json!(["user", text, images])
+            }
             Message::Assistant { text, tool_calls, .. } => json!(["assistant", text, tool_calls]),
             Message::Tool { call_id, content, is_error, .. } => json!(["tool", call_id, content, is_error]),
         };

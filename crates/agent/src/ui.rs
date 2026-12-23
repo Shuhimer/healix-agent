@@ -66,6 +66,12 @@ pub enum AgentEvent {
     Attached {
         path: String,
         note: String,
+        /// A text for people about a picture, `image.<code>`, and what to
+        /// put into it.
+        #[serde(default)]
+        code: String,
+        #[serde(default)]
+        detail: String,
     },
     FileChanged {
         path: String,

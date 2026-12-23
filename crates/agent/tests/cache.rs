@@ -45,11 +45,13 @@ async fn serve(answer: fn(&Value) -> Value) -> (String, Seen) {
                     return;
                 }
             };
-            let out = json!({"choices": [{"message": answer(&body), "finish_reason": "stop"}],
+            let message = answer(&body);
+            let status = if message["error"].is_null() { "200 OK" } else { "400 Bad Request" };
+            let out = json!({"error": message["error"], "choices": [{"message": message, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 7}}})
             .to_string();
             log.lock().unwrap().push(body);
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close";
+            let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close");
             let _ = s.write_all(format!("{head}\r\ncontent-length: {}\r\n\r\n{out}", out.len()).as_bytes()).await;
         }
     });
@@ -81,6 +83,39 @@ async fn turn(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> Turn
     rt.run_turn(s, input, Arc::new(Quiet), &CancellationToken::new()).await.unwrap()
 }
 
+/// A picture of that size, as far as anybody looks at it here.
+fn png(width: u32, extra: usize) -> Vec<u8> {
+    let head = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &width.to_be_bytes(), &600u32.to_be_bytes()].concat();
+    [head, vec![0; extra]].concat()
+}
+
+/// A prompt as a person sends it, with the files it names. Returns what was
+/// said about them.
+async fn person(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> (TurnOutcome, Vec<String>) {
+    let ui = Arc::new(Notes::default());
+    let (dy, cancel): (Arc<dyn Ui>, _) = (ui.clone(), CancellationToken::new());
+    rt.attach(s, input, &dy, &cancel).await;
+    let o = rt.run_turn(s, input, dy, &cancel).await.unwrap();
+    let notes = ui.0.lock().unwrap().clone();
+    (o, notes)
+}
+#[derive(Default)]
+struct Notes(Mutex<Vec<String>>);
+#[async_trait]
+impl Ui for Notes {
+    fn event(&self, e: AgentEvent) {
+        if let AgentEvent::Attached { path, note, code, .. } = e {
+            self.0.lock().unwrap().push(format!("{path} {code}: {note}"));
+        }
+    }
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        Approval::Once
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
 /// How many tools `b` has more than `a`, whose request it has to go on from.
 fn goes_on(a: &Value, b: &Value, what: &str) -> usize {
     let part = |v: &Value, k: &str| v[k].as_array().cloned().unwrap_or_default();
@@ -99,16 +134,32 @@ async fn every_request_begins_like_the_one_before() {
     let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("") {
         "load" => call("tool_search", json!({"query": "memory_search"})),
         "look" => call("list_directory", json!({})),
+        "see" => call("read", json!({"path": "b.png"})),
         _ => json!({"content": "ok"}),
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let rt = runtime(dir.path(), &url, "");
+    let more = "supports_images=true";
+    let rt = runtime(dir.path(), &url, more);
     let ws = dir.path().join("ws");
     std::fs::write(ws.join("AGENTS.md"), "Use tabs.").unwrap();
     let s = rt.create_session("chat", &ws).unwrap();
     turn(&rt, &s, "look").await;
     turn(&rt, &s, "load").await;
+    // Pictures, from the person and from a tool. Later the files change.
+    std::fs::write(ws.join("a.png"), png(800, 0)).unwrap();
+    std::fs::write(ws.join("b.png"), png(801, 0)).unwrap();
+    let (_, notes) = person(&rt, &s, "what is in @a.png?").await;
+    assert_eq!(notes, ["a.png? : image/png, 800x600"]);
+    turn(&rt, &s, "see").await;
+    let sent = seen.lock().unwrap().last().unwrap().clone();
+    let image = &last(&sent)["content"];
+    assert!(image[0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBORw0KGgo"), "{image}");
+    assert!(image[1]["text"].as_str().unwrap().contains("you read b.png: the image before this text"), "{image}");
+    let shown = |v: &Value| v["messages"].to_string().matches("image_url\":{").count();
+    assert_eq!(shown(&sent), 2);
+    std::fs::write(ws.join("a.png"), "gone").unwrap();
+    std::fs::remove_file(ws.join("b.png")).unwrap();
     // Everything that used to be written into the instructions changes.
     std::fs::write(ws.join("AGENTS.md"), "Use spaces.").unwrap();
     s.live().permission = Some(Profile::ReadOnly);
@@ -126,7 +177,7 @@ async fn every_request_begins_like_the_one_before() {
     let info = rt.sessions.get(&s.id).unwrap();
     let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
     drop((s, rt));
-    let rt = runtime(dir.path(), &url, "");
+    let rt = runtime(dir.path(), &url, more);
     let again = rt.open(&info).unwrap();
     again.live().permission = Some(Profile::ReadOnly);
     turn(&rt, &again, "더 해줘").await;
@@ -139,6 +190,7 @@ async fn every_request_begins_like_the_one_before() {
     let new: Vec<usize> = chat.windows(2).map(|w| goes_on(&w[0], &w[1], "conversation")).collect();
     assert_eq!(new.iter().sum::<usize>(), 1, "one tool was loaded, at the end: {new:?}");
     goes_on(&chat[chat.len() - 2], &copied[0], "copy");
+    assert_eq!((shown(&chat[chat.len() - 1]), shown(&copied[0])), (2, 2), "still there, and in the copy");
     let used = rt.sessions.get(&info.id).unwrap();
     assert_eq!(used.cached_tokens, 7 * chat.len() as u64, "counted as the service reports it");
 }
@@ -217,4 +269,112 @@ async fn a_limit_ends_the_turn_and_keeps_the_beginning() {
     assert_eq!(goes_on(&v[1], &v[2], "at the limit"), 0);
     assert_eq!(v[2]["messages"], v[3]["messages"], "asked once more, without tools");
     assert_eq!(v[2]["messages"].to_string().matches("limit of this turn").count(), 1);
+}
+
+const REFUSED: fn(&Value) -> Value = |b| match b["messages"].to_string().contains("AAAAAAAA") {
+    true => json!({"error": {"message": "Could not process image"}}),
+    false => json!({"content": "ok"}),
+};
+
+#[tokio::test]
+async fn a_refused_image_does_not_stay_in_the_way() {
+    let (url, seen) = serve(REFUSED).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "supports_images=true");
+    let ws = dir.path().join("ws");
+    let s = rt.create_session("chat", &ws).unwrap();
+    std::fs::write(ws.join("good.png"), png(1, 0)).unwrap();
+    std::fs::write(ws.join("bad.png"), png(1, 99)).unwrap();
+    person(&rt, &s, "see @good.png").await;
+    let (o, notes) = person(&rt, &s, "see @bad.png").await;
+    assert_eq!(o.text, "ok");
+    assert!(notes[1].starts_with("bad.png refused: ") && notes[1].contains("Could not process image"), "{notes:?}");
+    turn(&rt, &s, "and now?").await;
+    let v = seen.lock().unwrap().clone();
+    assert_eq!(v.len(), 4, "tried without it once, and then not with it again");
+    goes_on(&v[2], &v[3], "after it was refused");
+    let all = v[3]["messages"].to_string();
+    assert_eq!((all.matches("image_url\":{").count(), all.matches("1 image(s) left out here").count()), (1, 1));
+
+    // Another reason: the picture is not to blame and stays.
+    let (url, seen) = serve(|b| match b["messages"].to_string().contains("nonsense") {
+        true => json!({"error": {"message": "unknown field"}}),
+        false => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "supports_images=true");
+    let ws = dir.path().join("ws");
+    let s = rt.create_session("chat", &ws).unwrap();
+    std::fs::write(ws.join("good.png"), png(1, 0)).unwrap();
+    person(&rt, &s, "see @good.png").await;
+    let e = rt.run_turn(&s, "nonsense", Arc::new(Quiet), &CancellationToken::new()).await.unwrap_err();
+    assert!(e.to_string().contains("unknown field"), "{e}");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert!(rt.sessions.active(&s.id).unwrap().iter().all(|(_, m)| m.images().iter().all(|i| !i.refused)));
+}
+
+#[tokio::test]
+async fn images_are_limited_kept_apart_and_deleted_with_the_session() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        if t.starts_with("Compact this conversation") {
+            json!({"content": "THE SUMMARY"})
+        } else if t == "try" {
+            call("read", json!({"path": "0.png"}))
+        } else {
+            json!({"content": "ok"})
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    // Nobody has said that the model takes them.
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    for n in 0..21 {
+        std::fs::write(ws.join(format!("{n}.png")), png(n + 1, 0)).unwrap();
+    }
+    let (_, notes) = person(&rt, &s, "see @0.png").await;
+    assert!(notes[0].starts_with("0.png model: not attached: the model p/m takes no images"), "{notes:?}");
+    turn(&rt, &s, "try").await;
+    let v = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(v.contains("set supports_images") && !v.contains("image_url"), "{v}");
+    drop(rt);
+
+    let rt = runtime(dir.path(), &url, "supports_images=true");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let count = |id: &str| rt.db.count("SELECT count(*) FROM images WHERE session_id=?1", [id]).unwrap();
+    std::fs::write(ws.join("wide.png"), png(9000, 0)).unwrap();
+    std::fs::write(ws.join("large.png"), png(1, 3_750_000)).unwrap();
+    std::fs::write(ws.join("half.png"), &png(1, 0)[..20]).unwrap();
+    let (_, notes) = person(&rt, &s, "@wide.png @large.png @half.png").await;
+    for (n, code) in notes.iter().zip(["side", "bytes", "damaged"]) {
+        assert!(n.contains(&format!(" {code}: not attached: ")), "{n}");
+    }
+    assert_eq!((notes.len(), count(&s.id)), (3, 0));
+
+    let names = |r: std::ops::Range<u32>| r.map(|n| format!("@{n}.png")).collect::<Vec<_>>().join(" ");
+    person(&rt, &s, &names(0..10)).await;
+    person(&rt, &s, &names(10..20)).await;
+    let (_, notes) = person(&rt, &s, "@20.png").await;
+    assert!(notes[0].starts_with("20.png full: "), "{notes:?}");
+    assert_eq!(count(&s.id), 20);
+    let export = rt.sessions.export(&s.id).unwrap().to_string();
+    assert!(export.contains("19.png") && !export.contains("iVBOR"), "{export}");
+    let largest = rt.db.count("SELECT max(length(body)) FROM messages", []).unwrap();
+    assert!(largest < 2000, "{largest}");
+
+    // Compacting is asked with the same pictures; afterwards there is room.
+    let window = rt.router.capabilities(None, "default").unwrap().context_window;
+    let before = seen.lock().unwrap().last().unwrap().clone();
+    let cancel = CancellationToken::new();
+    context::compact(&rt, &s, "default", window, Some(""), &cancel).await.unwrap().unwrap();
+    goes_on(&before, seen.lock().unwrap().last().unwrap(), "the question for a summary");
+    let (_, notes) = person(&rt, &s, "@20.png").await;
+    assert_eq!(notes, ["20.png : image/png, 21x600"]);
+    let found = context::recall(&rt.sessions.history(&s.id).unwrap(), Some("13.png image"), None, None).unwrap();
+    assert!(found.contains("13.png: the image before this text"), "{found}");
+    rt.sessions.delete(&s.id).unwrap();
+    assert_eq!(count(&s.id), 0);
 }

@@ -17,7 +17,7 @@ use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopRea
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -299,6 +299,8 @@ impl Runtime {
         let mut repeats: HashMap<String, u32> = HashMap::new();
         let (mut overflow, mut continued, mut held) = (0, 0, 0);
         let (mut told, mut bare) = (false, false);
+        // Messages whose pictures the next request goes without, and why.
+        let (mut without, mut refusal) = (HashSet::<i64>::new(), String::new());
         loop {
             if cancel.is_cancelled() {
                 out.stop = StopKind::Cancelled;
@@ -334,6 +336,10 @@ impl Runtime {
             for n in inbox {
                 self.sessions.append(&s.id, &Message::notice(&redact(&n)))?;
             }
+            let images = std::mem::take(&mut s.live().images);
+            for m in images {
+                self.sessions.append(&s.id, &m)?;
+            }
             if let Some(l) = limit
                 && !told
             {
@@ -354,9 +360,13 @@ impl Runtime {
                 let m = Message::notice(&redact(&c));
                 active.push((self.sessions.append(&s.id, &m)?, m));
             }
+            for (_, m) in active.iter_mut().filter(|(seq, _)| without.contains(seq)) {
+                m.refuse_images();
+            }
             let messages = context::assemble(&self.sessions.get(&s.id)?, &active);
             let context_tokens = context::tokens(&messages) + text::estimate_tokens(&system);
             let req = ChatRequest {
+                images: self.sessions.images(&s.id, &messages)?,
                 system,
                 // At a limit the list stays, for the same reason.
                 tools: if bare { vec![] } else { self.tool_specs(s) },
@@ -389,14 +399,50 @@ impl Runtime {
                 Err(ProviderError::ContextTooLong(m)) if overflow < 2 => {
                     overflow += 1;
                     tracing::warn!("context overflow: {m}");
-                    match context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await? {
-                        Some((before, after)) => ui.event(AgentEvent::Compacted { before, after }),
-                        None => return Err(ProviderError::ContextTooLong(m).into()),
+                    if let Some((before, after)) =
+                        context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await?
+                    {
+                        ui.event(AgentEvent::Compacted { before, after });
+                    } else {
+                        // Perhaps it is a picture that is too large.
+                        let next = if caps.images { suspects(&active) } else { vec![] };
+                        if next.is_empty() {
+                            return Err(ProviderError::ContextTooLong(m).into());
+                        }
+                        refusal = m;
+                        without.extend(next);
                     }
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // A picture that is refused would be refused with every
+                    // later request too. It stays away only if that helps.
+                    let next = if caps.images && about_images(&e) { suspects(&active) } else { vec![] };
+                    if next.is_empty() {
+                        return Err(e.into());
+                    }
+                    tracing::warn!("trying again without images: {e}");
+                    ui.event(AgentEvent::TextReset);
+                    if without.is_empty() {
+                        refusal = e.to_string();
+                    }
+                    without.extend(next);
+                    continue;
+                }
             };
+            for (seq, m) in active.iter().filter(|(seq, _)| without.remove(seq)) {
+                self.sessions.refuse_images(*seq, m)?;
+                for i in m.images() {
+                    let detail = text::fit(&redact(&refusal), 200);
+                    ui.event(AgentEvent::Attached {
+                        path: i.name.clone(),
+                        note: format!("left out from now on, the service did not accept it: {detail}"),
+                        code: "refused".into(),
+                        detail,
+                    });
+                }
+            }
+            without.clear();
             out.steps += 1;
             out.input_tokens += resp.usage.input;
             out.output_tokens += resp.usage.output;
@@ -953,6 +999,26 @@ impl Runtime {
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
     }
+}
+
+/// Whether the pictures of a request can be the reason for this.
+fn about_images(e: &ProviderError) -> bool {
+    match e {
+        ProviderError::Invalid(_) | ProviderError::ContextTooLong(_) => true,
+        ProviderError::Unavailable(m) | ProviderError::Malformed(m) => m.to_lowercase().contains("image"),
+        _ => false,
+    }
+}
+
+/// Messages with pictures to try without next: first those that no model has
+/// answered yet, then all.
+fn suspects(active: &[(i64, Message)]) -> Vec<i64> {
+    let new = active.iter().rposition(|(_, m)| matches!(m, Message::Assistant { .. })).map_or(0, |i| i + 1);
+    let of = |part: &[(i64, Message)]| -> Vec<i64> {
+        part.iter().filter(|(_, m)| m.images().iter().any(|i| !i.refused)).map(|(seq, _)| *seq).collect()
+    };
+    let fresh = of(&active[new..]);
+    if fresh.is_empty() { of(active) } else { fresh }
 }
 
 fn redact_calls(calls: &[ToolCall]) -> Vec<ToolCall> {

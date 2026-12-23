@@ -46,7 +46,20 @@ impl OpenAi {
         }
         for m in &req.messages {
             messages.push(match m {
-                Message::User { text } => json!({"role": "user", "content": text}),
+                Message::User { text, images } => {
+                    let (shown, text) = req.user(text, images);
+                    if shown.is_empty() {
+                        // Some servers know no other form than this.
+                        json!({"role": "user", "content": text})
+                    } else {
+                        let image = |(mime, data): (&str, &str)| {
+                            json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{data}")}})
+                        };
+                        let mut parts: Vec<Value> = shown.into_iter().map(image).collect();
+                        parts.push(json!({"type": "text", "text": text}));
+                        json!({"role": "user", "content": parts})
+                    }
+                }
                 Message::Assistant { text, tool_calls, meta } => {
                     let mut o = json!({"role": "assistant", "content": text});
                     if !tool_calls.is_empty() {
@@ -216,6 +229,7 @@ impl Provider for OpenAi {
             streaming: self.cfg.supports_streaming,
             tools: self.cfg.supports_tools,
             structured_output: true,
+            images: self.cfg.images(),
             context_window: self.cfg.context_window,
             max_output_tokens: self.cfg.max_output_tokens,
         }
