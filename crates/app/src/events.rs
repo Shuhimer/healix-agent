@@ -71,7 +71,7 @@ impl Printer {
                 out.lines().map(|l| wrap(l, self.width, 2)).collect::<Vec<_>>().join("\n")
             }
             "message.assistant" => markdown(&s("text"), self.width),
-            "message.reset" => dim("(the answer was interrupted and starts again)"),
+            "message.reset" => dim(&self.lang.t("chat.note.restarted")),
             "tool.started" => {
                 self.calls.push(Call::new(p));
                 if self.live {
@@ -110,7 +110,8 @@ impl Printer {
                 let at = self.calls.iter().position(|c| p["call_id"] == c.id.as_str());
                 let call = at.map(|i| self.calls.remove(i));
                 let asked = self.refused.take().filter(|_| call.is_none());
-                let Block { text: block, full, small } = show::finished(call.as_ref(), asked, p, ok, self.width);
+                let Block { text: block, full, small } =
+                    show::finished(call.as_ref(), asked, p, ok, self.width, self.lang);
                 self.small = small;
                 if let Some(f) = full {
                     self.full.push(f);
@@ -123,8 +124,12 @@ impl Printer {
                 }
                 let ms = p["duration_ms"].as_u64().unwrap_or(0);
                 let took = if ms >= 100 { format!(" {:.1}s", ms as f64 / 1000.0) } else { String::new() };
-                let brief = if s("brief").is_empty() { &p["preview"] } else { &p["brief"] };
-                let preview = text::fit(&one_line(brief), 160);
+                let brief = if s("brief").is_empty() {
+                    one_line(&p["preview"])
+                } else {
+                    self.lang.result(&one_line(&p["brief"]))
+                };
+                let preview = text::fit(&brief, 160);
                 if ok {
                     format!("  {}{} {}", green("✓"), dim(&took), dim(&preview))
                 } else {
@@ -136,9 +141,16 @@ impl Printer {
                 self.refused = Some((s("tool"), summary));
                 return None;
             }
-            "approval.requested" => format!("{} {}", yellow("Approval required:"), one_line(&p["context"]["summary"])),
+            "approval.requested" => {
+                let asked = format!("{}:", self.lang.t("chat.approval_required"));
+                format!("{} {}", yellow(&asked), one_line(&p["context"]["summary"]))
+            }
             "approval.resolved" => {
-                format!("{} {} by {}", dim("approval"), crate::view::state(&s("status")), s("decided_by"))
+                let status = s("status");
+                let word = self.lang.word("dash.state", &status);
+                let status = crate::view::state(&status).replace(&status, &word);
+                let by = self.lang.tf("chat.note.by", &[("who", &s("decided_by"))]);
+                format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval")))
             }
             "input.requested" if self.live => format!("{} {}", yellow("?"), bold(&s("question"))),
             "input.requested" => {
@@ -149,18 +161,21 @@ impl Printer {
                 t
             }
             "task.completed" if self.all || p["background"] == true => {
-                format!("{} task {} completed: {}", green("✓"), crate::view::short(&p["id"]), s("title"))
+                let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
+                format!("{} {}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
             }
-            "task.failed" => format!("{} {}", red("✗ failed:"), s("error")),
+            "task.failed" => format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), s("error")),
             "task.progress" if p["state"] == "cancelled" => format!("{} {}", yellow("■"), s("error")),
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
-            "task.progress" if p["state"] == "paused" => yellow("‖ paused"),
-            "context.compacted" => dim(&format!("(context shortened: {} → {} tokens)", p["before"], p["after"])),
+            "task.progress" if p["state"] == "paused" => yellow(&format!("‖ {}", self.lang.t("chat.note.paused"))),
+            "context.compacted" => {
+                let (before, after) = (p["before"].to_string(), p["after"].to_string());
+                dim(&self.lang.tf("chat.note.compacted", &[("before", &before), ("after", &after)]))
+            }
             "context.rewound" => {
                 let n = p["files"].as_array().map_or(0, Vec::len);
-                let what =
-                    if p["conversation"] == true { "went back to before" } else { "took back file changes since" };
-                yellow(&format!("({what} \"{}\"; {n} files put back)", one_line(&p["prompt"])))
+                let key = if p["conversation"] == true { "chat.note.rewound" } else { "chat.note.files_back" };
+                yellow(&self.lang.tf(key, &[("prompt", &one_line(&p["prompt"])), ("n", &n.to_string())]))
             }
             "file.attached" => {
                 let (code, detail) = (s("code"), s("detail"));
@@ -188,7 +203,8 @@ impl Printer {
                     out.push_str(&format!("\n{l}"));
                 }
                 if l.len() > SHELL_LINES {
-                    out.push_str(&dim(&format!("\n… {} more lines", l.len() - SHELL_LINES)));
+                    let more = [("n", &*(l.len() - SHELL_LINES).to_string())];
+                    out.push_str(&dim(&format!("\n{}", self.lang.tf("chat.note.more_output", &more))));
                 }
                 if p["ok"] != true || l.is_empty() {
                     out.push_str(&format!("\n{}", dim(head)));
@@ -196,15 +212,24 @@ impl Printer {
                 out
             }
             "client.control" => match p["controller"].as_str() {
-                Some(c) => dim(&format!("({} now controls this session)", clean(c))),
-                None => dim("(nobody controls this session)"),
+                Some(c) => dim(&self.lang.tf("chat.note.controls", &[("who", &clean(c))])),
+                None => dim(&self.lang.t("chat.note.nobody_controls")),
             },
-            "client.requested" => yellow(&format!("{} asks for control; /release-control hands it over", s("name"))),
-            "session.recovered" => yellow("(recovered after an unexpected end)"),
+            "client.requested" => yellow(&self.lang.tf("chat.note.asks_control", &[("name", &s("name"))])),
+            "session.recovered" => yellow(&self.lang.t("chat.note.recovered")),
             "agent.updated" => match p["state"].as_str() {
-                Some("completed") => dim(&format!("  subagent {} finished", s("role"))),
-                Some("failed") => yellow(&format!("  subagent {} failed", s("role"))),
-                _ if self.all => dim(&format!("  subagent {}: {} {}", s("role"), s("state"), s("tool"))),
+                Some("completed") => {
+                    dim(&format!("  {}", self.lang.tf("chat.note.subagent_finished", &[("role", &s("role"))])))
+                }
+                Some("failed") => {
+                    yellow(&format!("  {}", self.lang.tf("chat.note.subagent_failed", &[("role", &s("role"))])))
+                }
+                _ if self.all => {
+                    let (role, tool) = (s("role"), s("tool"));
+                    let state = self.lang.word("dash.state", &s("state"));
+                    let line = [("role", &*role), ("state", &*state), ("tool", &*tool)];
+                    dim(&format!("  {}", self.lang.tf("chat.note.subagent", &line)))
+                }
                 _ => return None,
             },
             _ if self.all => {

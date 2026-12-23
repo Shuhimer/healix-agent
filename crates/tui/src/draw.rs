@@ -475,7 +475,7 @@ fn table(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
             let key = (host.name().to_string(), if l.kind == Kind::Host { String::new() } else { l.id.clone() });
             let mark = if ui.collapsed.contains(&key) { look.pick("▸", "+") } else { look.pick("▾", "-") };
             let s = match l.kind {
-                Kind::Host => format!("{mark} {}  {}", host.name(), rows::state(host, Kind::Host, &v)),
+                Kind::Host => format!("{mark} {}  {}", host.name(), ui.lang_state(&rows::state(host, Kind::Host, &v))),
                 _ => format!("{}{mark} {}", "  ".repeat(l.depth.into()), clean(&l.id)),
             };
             put(buf, x, y, i.width - 1, &s, base.unwrap_or(look.tone(Tone::Strong)));
@@ -498,10 +498,20 @@ fn table(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
                 s = format!("{}{s}", look.pick("★ ", "* "));
             } else if c.key == "state" {
                 s = ui.lang_state(&s);
+            } else if c.key == "kind" && l.kind != Kind::Event {
+                s = ui.lang.word("dash.kind", &s);
+            } else if c.key == "activity" || (c.key == "detail" && l.kind == Kind::Session) {
+                // A tool keeps its name: it has no text.
+                s = ui.lang.word("chat.doing", &s);
             }
-            let style = look.tone(tone);
-            let style =
-                if selected && ui.focus == Focus::Main { style.add_modifier(Modifier::REVERSED) } else { style };
+            // The row in use is one bar: reversed, a color of a cell would
+            // become its background.
+            let style = match base {
+                Some(row) if ui.focus == Focus::Main && ui.modal.is_none() => {
+                    row.add_modifier(look.tone(tone).add_modifier)
+                }
+                _ => look.tone(tone),
+            };
             align(buf, x, y, *w, &s, style, c.right);
             x += w + 1;
         }
@@ -583,7 +593,11 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
                     format!(
                         "{}{}",
                         clean(&h.hello.user),
-                        if h.hello.role == healix_client::Role::Observer { " (observer)" } else { "" }
+                        if h.hello.role == healix_client::Role::Observer {
+                            ui.t("dash.observer_mark")
+                        } else {
+                            String::new()
+                        }
                     ),
                 ),
                 ("model", clean(str(&h.info, "model"))),
@@ -648,7 +662,8 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
         }
         Kind::Session => {
             add("workspace", raw("workspace"), Tone::Plain);
-            for k in ["activity", "profile", "model"] {
+            add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
+            for k in ["profile", "model"] {
                 add(k, cell(k).0, Tone::Plain);
             }
             for k in [
@@ -678,26 +693,33 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
             add(
                 "tokens",
-                format!(
-                    "{} in{}, {} out",
-                    amount(v["input_tokens"].as_f64().unwrap_or(0.0)),
-                    match v["cached_tokens"].as_f64() {
-                        Some(n) if n > 0.0 => format!(" ({} from cache)", amount(n)),
-                        _ => String::new(),
-                    },
-                    amount(v["output_tokens"].as_f64().unwrap_or(0.0))
+                ui.lang.tf(
+                    "dash.tokens_io",
+                    &[
+                        ("in", &amount(v["input_tokens"].as_f64().unwrap_or(0.0))),
+                        (
+                            "cached",
+                            &match v["cached_tokens"].as_f64() {
+                                Some(n) if n > 0.0 => ui.lang.tf("dash.tokens_cached", &[("n", &amount(n))]),
+                                _ => String::new(),
+                            },
+                        ),
+                        ("out", &amount(v["output_tokens"].as_f64().unwrap_or(0.0))),
+                    ],
                 ),
                 Tone::Plain,
             );
             add("created", time("created_at"), Tone::Plain);
             add("updated", time("updated_at"), Tone::Plain);
             for (id, a) in h.all(Kind::Agent).filter(|(_, a)| a["parent"] == r.id.as_str()) {
-                add("agent", format!("{} {} {}", rows::short(id), clean(str(a, "role")), str(a, "state")), Tone::Plain);
+                let state = ui.lang.word("dash.state", str(a, "state"));
+                add("agent", format!("{} {} {state}", rows::short(id), clean(str(a, "role"))), Tone::Plain);
             }
         }
         Kind::Task => {
             add("session", cell("session").0, Tone::Plain);
-            for k in ["activity", "priority", "origin", "duration", "attempt"] {
+            add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
+            for k in ["priority", "origin", "duration", "attempt"] {
                 add(k, cell(k).0, Tone::Plain);
             }
             for k in ["steps", "recovery"] {
@@ -721,7 +743,9 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
         }
         Kind::Agent => {
-            for k in ["session", "activity", "model", "tokens", "duration"] {
+            add("session", cell("session").0, Tone::Plain);
+            add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
+            for k in ["model", "tokens", "duration"] {
                 add(k, cell(k).0, Tone::Plain);
             }
             add("prompt", raw("task"), Tone::Plain);
@@ -771,9 +795,8 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             let (s, t) = cell("risk");
             add("risk", s, t);
             add("session", cell("session").0, Tone::Plain);
-            for k in ["tool", "reason"] {
-                add(k, raw(k), Tone::Plain);
-            }
+            add("tool", raw("tool"), Tone::Plain);
+            add("reason", ui.lang.reason(&raw("reason")), Tone::Plain);
             add("requested", time("requested_at"), Tone::Plain);
             add("expires", time("expires_at"), Tone::Plain);
         }
@@ -1177,7 +1200,8 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
     add("operation", s(c, "summary"), Tone::Strong);
     add("risk", s(v, "risk"), rows::cell(h, Kind::Approval, v, "risk").1);
     for k in ["reason", "impact", "validation", "rollback", "kubernetes_context"] {
-        add(k, if v[k].is_null() { s(c, k) } else { s(v, k) }, Tone::Plain);
+        let text = if v[k].is_null() { s(c, k) } else { s(v, k) };
+        add(k, if k == "reason" { ui.lang.reason(&text) } else { text }, Tone::Plain);
     }
     let args = match &v["args"] {
         Value::String(a) => serde_json::from_str::<Value>(a).unwrap_or_else(|_| v["args"].clone()),

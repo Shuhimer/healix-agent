@@ -97,7 +97,11 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             .skip(from)
             .take(rows)
             .map(|(i, s)| {
-                let state = s["state"].as_str().filter(|s| *s != "idle").map(|s| format!(" [{s}]")).unwrap_or_default();
+                let state = s["state"]
+                    .as_str()
+                    .filter(|s| *s != "idle")
+                    .map(|s| format!(" [{}]", app.lang.word("dash.state", s)))
+                    .unwrap_or_default();
                 let tail = format!("{state}  {}  {}", view::ago(&s["updated_at"]), view::cell(&s["workspace"]));
                 let head = text::fit(&title(s), (width / 2).max(16));
                 let l = text::fit(&format!("{} {head}{tail}", if i == at { "›" } else { " " }), width);

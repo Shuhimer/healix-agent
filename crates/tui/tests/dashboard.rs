@@ -445,3 +445,68 @@ fn scale() {
         assert!(worst[0].0.as_millis() < 1500 && events.as_secs() < 10);
     }
 }
+
+#[test]
+fn the_selected_row_is_one_bar() {
+    use ratatui::style::Modifier;
+    for color in [true, false] {
+        let mut ui = ui(&["prod-1", "local"]);
+        ui.color = color;
+        for (h, srv) in [("prod-1", "srv_1"), ("local", "srv_l")] {
+            let approval = json!({"id": format!("apr_{srv}"), "risk": "R3", "status": "pending", "requested_at": healix_core::now(), "context": {"summary": "rm x"}});
+            live(
+                &mut ui,
+                h,
+                srv,
+                json!({"sessions": [session("ses_1", "backend", "running")], "approvals": [approval]}),
+            );
+        }
+        for view in ["1", "2", "3", "7"] {
+            press(&mut ui, view);
+            ui.refresh(true);
+            let mut t = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            t.draw(|f| healix_tui::draw::draw(f, &mut ui)).unwrap();
+            let b = t.backend().buffer();
+            // The mark at its start tells where the row is.
+            let (x0, y) = (0..40)
+                .flat_map(|y| (0..160).map(move |x| (x, y)))
+                .find(|&(x, y)| b[(x, y)].symbol() == "▌")
+                .expect("a selected row");
+            // Up to the border of the table.
+            let row: Vec<_> = (x0..160).map(|x| &b[(x, y)]).take_while(|c| c.symbol() != "│").collect();
+            let look = |c: &ratatui::buffer::Cell| (c.fg, c.bg, c.modifier.contains(Modifier::REVERSED));
+            assert!(row.len() > 40 && look(row[0]).2, "view {view}");
+            for (n, c) in row.iter().enumerate() {
+                assert_eq!(look(c), look(row[0]), "color {color}, view {view}, column {n}: {:?}", c.symbol());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_korean_interface_shows_no_words_of_the_protocol() {
+    let approval = json!({"id": "apr_1", "risk": "R3", "tool": "shell", "reason": "python3: not known to be read-only", "status": "pending", "requested_at": healix_core::now(), "context": {"summary": "python3 x.py"}});
+    let mut busy = session("ses_1", "backend", "running");
+    busy["activity"] = json!("waiting_for_model");
+    let snapshot = json!({"sessions": [busy], "approvals": [approval]});
+    for (lang, said, unsaid) in [
+        (Lang::Ko, ["생각 중", "▌승인", " 세션      "], ["waiting_for_model", "approval", "session"]),
+        (Lang::En, ["waiting_for_model", "▌approval", " session "], ["생각 중", "승인", "세션"]),
+    ] {
+        let mut ui = ui(&["local"]);
+        ui.lang = lang;
+        live(&mut ui, "local", "srv", snapshot.clone());
+        // Kinds and activities in the overview.
+        let s = shot(&mut ui, 180, 40);
+        for (said, unsaid) in said.iter().zip(unsaid) {
+            assert!(s.contains(said) && !s.contains(unsaid), "{lang:?} {said}: {s}");
+        }
+        press(&mut ui, "7");
+        let s = shot(&mut ui, 180, 45);
+        let why = lang.reason("python3: not known to be read-only");
+        assert_eq!(why.starts_with("python3: not known"), lang == Lang::En);
+        // Wide characters wrap, the start of the reason is enough.
+        let start: String = why.chars().take(14).collect();
+        assert!(s.contains(&start), "{lang:?}: {s}");
+    }
+}

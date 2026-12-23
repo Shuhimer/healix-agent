@@ -229,7 +229,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
                             if !json_out && !r.stream && !last.is_empty() { eprintln!("{last}"); }
                             last = printer.event(&e).unwrap_or_default();
                         }
-                        "approval.requested" => declined |= approve(conn, r, &e.payload, tty).await?,
+                        "approval.requested" => declined |= approve(conn, r, &e.payload, tty, app.lang).await?,
                         "input.requested" => answer(conn, &id, &e.payload, tty).await?,
                         "message.user" => {}
                         _ if !json_out && !r.stream => if let Some(t) = printer.event(&e) {
@@ -273,14 +273,14 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
 }
 
 /// Returns whether the action was declined.
-async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool) -> Result<bool> {
+async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool, lang: healix_core::Lang) -> Result<bool> {
     if !tty && r.wait_approvals {
         eprintln!("waiting for approval {} from another client", view::short(&a["id"]));
         return Ok(false);
     }
     let mut yes = false;
     if tty {
-        let (what, about) = crate::show::request(a, 0);
+        let (what, about) = crate::show::request(a, 0, lang);
         eprintln!("{what}\n{about}\n");
         yes = question("Approve exactly this action? [y/N]")
             .await
