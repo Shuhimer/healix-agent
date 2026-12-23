@@ -916,6 +916,27 @@ fn going_back_asks_before_it_discards_what_others_did() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("nothing is unfinished"));
 }
 
+/// Without a daemon the program itself must see where it comes from.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_of_the_agent_cannot_shed_its_mark() {
+    let e = Env::new();
+    let run = |mark: bool| {
+        let mut c = std::process::Command::new("sh");
+        // Another command after it, so that the shell stays.
+        c.args(["-c", "env -u HEALIX_AGENT_CHILD \"$0\" --standalone policy remediation off; r=$?; exit $r", BIN]);
+        c.current_dir(e.work()).env("HEALIX_HOME", e.home()).env("NO_COLOR", "1");
+        if mark {
+            c.env("HEALIX_AGENT_CHILD", "1");
+        }
+        c.output().unwrap()
+    };
+    let o = run(false);
+    assert!(o.status.success(), "{o:?}");
+    let o = run(true);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("observer"), "{o:?}");
+}
+
 #[test]
 fn escape_twice_goes_back_to_an_earlier_prompt() {
     let e = Env::new();

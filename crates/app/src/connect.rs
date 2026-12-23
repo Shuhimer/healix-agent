@@ -186,8 +186,7 @@ impl App {
     pub async fn open_standalone(&self, me: Identity) -> Result<Conn> {
         let server = Server::start(self.runtime()?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
         let weak = Arc::downgrade(&server);
-        let child =
-            brand::env(brand::AGENT_CHILD_SUFFIX).is_some() || healix_platform::sys::is_agent_child(std::process::id());
+        let child = crate::update::by_agent();
         // A program the agent started may look, but not act as its operator.
         let me = Identity { role: if child { Role::Observer } else { me.role }, ..me };
         let c = Arc::new(Memory(Box::new(move || {
@@ -223,7 +222,7 @@ impl App {
             Err(e) if e.kind != ErrorKind::Unavailable => bail!(Exit(exit::UNREACHABLE, e.message)),
             Err(_) => {}
         }
-        if e.auto_start_daemon && brand::env(brand::AGENT_CHILD_SUFFIX).is_none() {
+        if e.auto_start_daemon && !crate::update::by_agent() {
             crate::daemon::start(self, Duration::from_secs(20)).await?;
             return self.open_daemon(me).await;
         }

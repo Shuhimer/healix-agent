@@ -110,6 +110,11 @@ or the program.
 ## Known limits
 
 - No sandbox: an approved command runs with all rights of the account.
+- Programs that the agent starts are recognized by a mark in their environment and
+  by the processes they come from, and may only watch. A program that takes pains to
+  hide where it comes from, for example through a task scheduler or by removing the
+  mark and outliving those that started it, is not recognized. It has all rights of
+  the account anyway, also to the files of HEALIX.
 - On Windows, only the daemon's own account, SYSTEM and administrators can be
   let in; there is no list of operators.
 - Release files have checksums and build provenance, but no Authenticode

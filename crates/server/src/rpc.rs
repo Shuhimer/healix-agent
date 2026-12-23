@@ -180,6 +180,11 @@ impl Server {
 
     /// Serve one connection until it ends.
     pub async fn serve(self: Arc<Self>, stream: Stream, peer: Peer) {
+        // Before anything is read: the program that connected may end and leave
+        // the connection to another. Looking at processes can take a moment.
+        let me = self.clone();
+        let who = peer.clone();
+        let allowed = tokio::task::spawn_blocking(move || me.role_of(&who)).await.unwrap_or(None);
         let (r, mut w) = tokio::io::split(stream);
         let mut r = BufReader::new(r);
         let Ok(Ok(Some(line))) = tokio::time::timeout(HELLO_LIMIT, proto::read_frame(&mut r)).await else { return };
@@ -202,7 +207,7 @@ impl Server {
             let _ = w.shutdown().await;
         });
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let greeting = self.greet(&req, &peer, out.clone());
+        let greeting = self.greet(&req, &peer, allowed, out.clone());
         let answer = greeting.as_ref().map(|(_, h)| json!(h)).map_err(Clone::clone);
         let _ = out.send(proto::response(&req["id"], answer)).await;
         let Ok((conn, _)) = greeting else {
@@ -245,7 +250,13 @@ impl Server {
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     }
 
-    fn greet(&self, req: &Value, peer: &Peer, out: mpsc::Sender<String>) -> Result<(Conn, Hello), RpcError> {
+    fn greet(
+        &self,
+        req: &Value,
+        peer: &Peer,
+        allowed: Option<Role>,
+        out: mpsc::Sender<String>,
+    ) -> Result<(Conn, Hello), RpcError> {
         let p = &req["params"];
         if req["method"] != "hello" {
             return Err(RpcError::new(code::INVALID, "the first request must be hello"));
@@ -259,7 +270,7 @@ impl Server {
             );
             return Err(RpcError::new(code::INCOMPATIBLE, m));
         }
-        let allowed = self.role_of(peer).ok_or_else(|| denied("this account may not use this daemon"))?;
+        let allowed = allowed.ok_or_else(|| denied("this account may not use this daemon"))?;
         let wanted: Role = serde_json::from_value(p["role"].clone()).unwrap_or(Role::Observer);
         let role = if allowed == Role::Observer { allowed } else { wanted };
         let max_clients = self.rt.config.limits.max_clients;

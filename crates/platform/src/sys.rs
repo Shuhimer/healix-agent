@@ -53,67 +53,99 @@ pub fn username() -> String {
 }
 
 /// Whether a process was started by the agent, directly or through others.
-/// Such a process must not operate the agent on its own behalf.
+/// Such a process must not operate the agent on its own behalf. One that has
+/// ended cannot be asked, and may have left its connection to another.
 pub fn is_agent_child(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
-        let me = std::process::id();
-        let mut p = pid;
-        for _ in 0..64 {
-            if p <= 1 || p == me {
-                break;
-            }
-            let env = std::fs::read(format!("/proc/{p}/environ")).unwrap_or_default();
-            if env.split(|b| *b == 0).any(|v| v == mark.as_bytes()) {
-                return true;
-            }
-            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
-            let parent = stat.rsplit(')').next().and_then(|r| r.split_whitespace().nth(1)).and_then(|s| s.parse().ok());
-            p = parent.unwrap_or(0);
-        }
-        // A direct descendant of this process that cleared its environment.
-        p == me && pid != me
-    }
-    #[cfg(not(target_os = "linux"))]
-    marked_or_below(pid, std::process::id())
+    comes_from_agent(pid, Some(std::process::id()))
 }
 
-/// Whether a process or one that it comes from has the mark of the agent, or
-/// comes from the process `me`.
-#[cfg(not(target_os = "linux"))]
-fn marked_or_below(pid: u32, me: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+/// The same for this process, whatever its own environment says.
+pub fn started_by_agent() -> bool {
+    comes_from_agent(std::process::id(), None)
+}
+
+/// What the system says about a process.
+struct Origin {
+    marked: bool,
+    parent: u32,
+    /// Windows keeps the number of a parent that has ended, and gives it to
+    /// others. No parent is younger than its child. Zero where it is not needed.
+    started: u64,
+}
+
+/// Look for the mark of the agent in a process and those it comes from. What
+/// comes from `me` is the agent's without a mark.
+fn comes_from_agent(pid: u32, me: Option<u32>) -> bool {
     let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
-    let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else { return true };
-    let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
+    let mut look = Processes::default();
     let mut p = pid;
-    let mut child_started = u64::MAX;
-    for _ in 0..64 {
-        // Not one of the first processes of the system, which come from nobody.
+    let mut child_started = 0;
+    for n in 0..256 {
+        // The first process of the system comes from nobody, and 0 is one of
+        // another container.
         if p <= 1 {
             return false;
         }
-        let id = Pid::from_u32(p);
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
-        let Some(proc) = sys.process(id) else { return p == me && pid != me };
-        // Windows keeps the number of a parent that has ended, and gives it to
-        // others. No parent is younger than its child.
-        if proc.start_time() > child_started {
+        let found = look.at(p, &mark);
+        if Some(p) == me {
+            return p != pid && found.is_none_or(|o| child_started == 0 || o.started <= child_started);
+        }
+        let Some(o) = found else { return n == 0 };
+        if child_started != 0 && o.started > child_started {
             return false;
         }
-        if p == me {
-            return pid != me;
-        }
-        if proc.environ().iter().any(|v| *v == *mark) {
+        if o.marked {
             return true;
         }
-        if proc.start_time() != 0 {
-            child_started = proc.start_time();
-        }
-        p = proc.parent().map_or(0, Pid::as_u32);
+        (child_started, p) = (o.started, o.parent);
     }
-    false
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Processes(());
+#[cfg(target_os = "linux")]
+impl Processes {
+    fn at(&mut self, p: u32, mark: &str) -> Option<Origin> {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+            // Those of other accounts may be hidden.
+            let gone = i32::try_from(p).is_ok_and(|p| kill(Pid::from_raw(p), None) == Err(Errno::ESRCH));
+            return (!gone).then_some(Origin { marked: false, parent: 0, started: 0 });
+        };
+        let mut f = stat.rsplit(')').next().unwrap_or("").split_whitespace();
+        // Ended, and only its parent has not looked yet.
+        if matches!(f.next(), Some("Z" | "X" | "x")) {
+            return None;
+        }
+        let parent = f.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let env = std::fs::read(format!("/proc/{p}/environ")).unwrap_or_default();
+        Some(Origin { marked: env.split(|b| *b == 0).any(|v| v == mark.as_bytes()), parent, started: 0 })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct Processes(Option<sysinfo::System>);
+#[cfg(not(target_os = "linux"))]
+impl Processes {
+    fn at(&mut self, p: u32, mark: &str) -> Option<Origin> {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+        if self.0.is_none() {
+            self.0 = System::new_with_specifics(RefreshKind::nothing()).ok();
+        }
+        let sys = self.0.as_mut()?;
+        let id = Pid::from_u32(p);
+        let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
+        let proc = sys.process(id)?;
+        Some(Origin {
+            marked: proc.environ().iter().any(|v| *v == *mark),
+            parent: proc.parent().map_or(0, Pid::as_u32),
+            started: if cfg!(windows) { proc.start_time() } else { 0 },
+        })
+    }
 }
 
 /// Whether names that differ only in case are usually the same file.
@@ -469,15 +501,30 @@ mod tests {
         // The mark is not needed directly below this process.
         let found = [is_agent_child(with.id()), is_agent_child(without.id()), is_agent_child(std::process::id())];
         // Seen from elsewhere only the mark tells.
-        #[cfg(not(target_os = "linux"))]
-        let elsewhere = [marked_or_below(with.id(), 0), marked_or_below(without.id(), 0)];
+        let elsewhere = [comes_from_agent(with.id(), None), comes_from_agent(without.id(), None)];
+        let _ = with.kill();
+        // Ended, but on Unix still in the list until somebody waits for it.
+        #[cfg(target_os = "linux")]
+        wait_for(|| comes_from_agent(with.id(), None) && Processes::default().at(with.id(), "").is_none());
         for c in [&mut with, &mut without] {
             let _ = c.kill();
             let _ = c.wait();
         }
+        let ended = without.id();
+        drop(without);
         assert_eq!(found, [true, true, false]);
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(elsewhere, [true, false]);
+        // Unless these tests are run by the agent.
+        assert_eq!(elsewhere, [true, started_by_agent()]);
+        assert!(is_agent_child(ended), "nobody can say who holds its connection now");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for(f: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[cfg(unix)]

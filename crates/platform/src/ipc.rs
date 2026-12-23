@@ -128,7 +128,10 @@ impl Listener {
             use std::os::windows::io::AsRawHandle;
             windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(s.as_raw_handle(), &mut pid)
         };
-        Ok((Box::new(s), Peer { uid: None, pid: (ok != 0).then_some(pid) }))
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((Box::new(s), Peer { uid: None, pid: Some(pid) }))
     }
 }
 

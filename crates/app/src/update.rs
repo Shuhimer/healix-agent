@@ -117,8 +117,11 @@ struct State {
     later_at: String,
 }
 
+/// Whether the agent started this program. A script can clear the mark for what
+/// it starts, but not for itself.
 pub fn by_agent() -> bool {
-    brand::env(brand::AGENT_CHILD_SUFFIX).is_some()
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| brand::env(brand::AGENT_CHILD_SUFFIX).is_some() || healix_platform::sys::started_by_agent())
 }
 
 /// Whether more time than this has passed.
