@@ -41,10 +41,8 @@ impl Db {
         }
         let existed = path.exists();
         let conn = Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
-        #[cfg(unix)]
         if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            private(path)?;
         }
         let db = Self::init(conn, path.into(), existed)?;
         Ok(db)
@@ -288,12 +286,52 @@ impl Db {
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        self.remove_leftovers();
         let tmp = dest.with_extension("partial");
-        let _ = std::fs::remove_file(&tmp);
-        self.with(|c| c.backup("main", &tmp, None::<fn(rusqlite::backup::Progress)>))?;
-        check_file(&tmp)?;
+        remove_database(&tmp);
+        let copied = self.copy_to(&tmp);
+        if let Err(e) = copied {
+            remove_database(&tmp);
+            return Err(e);
+        }
+        // Of a backup that is replaced: SQLite would apply them to the new one.
+        for f in sidecars(dest) {
+            let _ = std::fs::remove_file(f);
+        }
         std::fs::rename(&tmp, dest)?;
         Ok(())
+    }
+
+    /// A checked copy of the database that is one file and only for its owner.
+    fn copy_to(&self, to: &Path) -> Result<()> {
+        // Empty is a valid database; this way its content is never open to others.
+        create_private(to)?;
+        self.with(|c| c.backup("main", to, None::<fn(rusqlite::backup::Progress)>))?;
+        // The copy is in WAL mode like its source, so that even reading it
+        // leaves files beside it. Leaving that mode moves all into the one file.
+        let c = Connection::open(to)?;
+        let mode: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        if mode != "delete" {
+            bail!("{} could not be made a single file ({mode})", to.display());
+        }
+        c.close().map_err(|(_, e)| e)?;
+        check_file(to)
+    }
+
+    /// 0.1.3 left the helper files of its check beside the database. Only
+    /// these exact names, and nothing that could hold data.
+    fn remove_leftovers(&self) {
+        for v in 1..=latest_version() {
+            let partial = self.path.with_extension(format!("pre-v{v}.partial"));
+            if partial.exists() {
+                continue;
+            }
+            let [wal, shm, _] = sidecars(&partial);
+            if std::fs::metadata(&wal).map_or(true, |m| m.len() == 0) {
+                let _ = std::fs::remove_file(wal);
+                let _ = std::fs::remove_file(shm);
+            }
+        }
     }
 
     /// Replace the database with a verified backup. The previous file is kept
@@ -371,6 +409,39 @@ impl Db {
             }
             Ok(Value::Object(out))
         })
+    }
+}
+
+/// Only for its owner. Windows gives it the rights of its directory.
+fn private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_private(path: &Path) -> Result<()> {
+    std::fs::File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
+    Ok(private(path)?)
+}
+
+/// The files that SQLite may put beside a database.
+fn sidecars(path: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|e| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(e);
+        name.into()
+    })
+}
+
+fn remove_database(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for f in sidecars(path) {
+        let _ = std::fs::remove_file(f);
     }
 }
 
@@ -663,5 +734,54 @@ mod tests {
         std::fs::write(&b, "garbage").unwrap();
         assert!(Db::restore(&p, &b).is_err());
         assert_eq!(db.get("k").unwrap().as_deref(), Some("old"), "failed restore leaves data in place");
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_backup_is_one_private_file_with_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("healix.db");
+        let out = dir.path().join("out");
+        let db = Db::open(&p).unwrap();
+        // Still only in the log of the source.
+        db.set("k", "latest").unwrap();
+        // As 0.1.3 left them, and files that only look like them.
+        for f in ["healix.pre-v8.partial-shm", "healix.pre-v8.partial-wal", "healix.pre-v99.partial-shm", "a-shm"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let b = out.join("healix.pre-v8.bak");
+        db.backup(&b).unwrap();
+        db.backup(&b).unwrap();
+        assert_eq!(files_in(&out), ["healix.pre-v8.bak"]);
+        let left = files_in(dir.path());
+        assert!(!left.iter().any(|f| f.starts_with("healix.pre-v8.")), "{left:?}");
+        assert!(left.contains(&"healix.pre-v99.partial-shm".into()) && left.contains(&"a-shm".into()), "{left:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // The header says that nothing is kept beside it.
+        assert_eq!(std::fs::read(&b).unwrap()[18..20], [1, 1]);
+        check_file(&b).unwrap();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&b, &copy).unwrap();
+        assert_eq!(Db::open(&copy).unwrap().get("k").unwrap().as_deref(), Some("latest"));
+    }
+
+    #[test]
+    fn a_backup_that_fails_its_check_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let db = Db::open(&dir.path().join("healix.db")).unwrap();
+        db.exec("PRAGMA user_version=0", []).unwrap();
+        assert!(db.backup(&out.join("x.bak")).is_err());
+        assert_eq!(files_in(&out), Vec::<String>::new());
     }
 }
