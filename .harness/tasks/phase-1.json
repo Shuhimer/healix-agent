@@ -230,5 +230,50 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-07",
+    "title": "Lists for approvals, modes, interrupting, login, attached files",
+    "description": "Work in a conversation the way other coding agents do.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-06"
+    ],
+    "acceptance": [
+      "An approval is chosen from a list, and text that was being typed never answers it",
+      "Escape interrupts and keeps the draft",
+      "A key switches between asking, accepting edits and read only, also for the running task",
+      "A service is added in the conversation without a restart",
+      "The content of a file named with @ goes to the model, unless the agent may not read it"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/app/src/chat/choice.rs::enter_alone_starts_nothing_dangerous",
+      "crates/app/src/chat/choice.rs::keys_of_a_running_sentence_are_no_answer",
+      "crates/agent/src/attach.rs::finds_what_is_meant",
+      "crates/providers/src/router.rs::changed_settings_are_used_without_a_restart",
+      "crates/app/tests/sessions.rs::conversation_with_approval_question_and_korean",
+      "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
+      "crates/app/tests/person.rs::read_only_holds_for_the_task_that_runs",
+      "crates/app/tests/person.rs::a_named_file_goes_to_the_model",
+      "crates/app/tests/person.rs::a_service_is_added_in_the_conversation"
+    ],
+    "verify": [
+      "cargo xtask test-sessions",
+      "cargo xtask test-e2e"
+    ],
+    "files": [
+      "docs/adr/0043-keys-of-a-conversation.md",
+      "crates/app/src/chat/choice.rs",
+      "crates/agent/src/attach.rs",
+      "crates/providers/src/router.rs"
+    ],
+    "limitations": [
+      "Images are not attached"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

@@ -54,6 +54,11 @@ pub enum AgentEvent {
     Notice {
         message: String,
     },
+    /// A file that the person named with `@` went to the model.
+    Attached {
+        path: String,
+        note: String,
+    },
     FileChanged {
         path: String,
     },

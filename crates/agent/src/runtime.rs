@@ -7,6 +7,7 @@ use crate::session::{Live, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
+use crate::tools::FILE_EDITS;
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
@@ -181,7 +182,7 @@ impl Runtime {
             depth,
             settings: info.settings.clone(),
             pause: Default::default(),
-            live: Mutex::new(live),
+            live: Arc::new(Mutex::new(live)),
         }))
     }
 
@@ -262,7 +263,11 @@ impl Runtime {
             if cancel.is_cancelled() {
                 break; // It stays queued and runs on its own.
             }
-            any |= ui.settle(&id, refused.as_deref()) && refused.is_none();
+            let ok = refused.is_none();
+            if ui.settle(&id, refused.as_deref()) && ok {
+                self.attach(s, &text, ui, cancel).await;
+                any = true;
+            }
         }
         any
     }
@@ -600,11 +605,11 @@ impl Runtime {
                 &ctx.actor(),
                 action,
                 &tool.name,
-                &json!({"summary": summary, "risk": a.risk, "profile": s.profile, "detail": extra}),
+                &json!({"summary": summary, "risk": a.risk, "profile": s.permission(), "detail": extra}),
             )
         };
         let decision = if self.tool_allowed(s, &tool.name) {
-            self.policy.decide(&tool.name, &a, s.profile, &s.workspace)
+            self.policy.decide(&tool.name, &a, s.permission(), &s.workspace)
         } else {
             Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
         };
@@ -623,7 +628,8 @@ impl Runtime {
             }
             Decision::Ask { risk, reason, always } => {
                 let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
-                if scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
+                let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
+                if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                     None
                 } else {
                     self.ask_operator(&ctx, &tool, &call.arguments, risk, &summary, &reason, scope).await?
@@ -881,7 +887,7 @@ impl Runtime {
         let ctx = self.ctx(s, &ui, cancel, &call);
         let a = tool.assessment(&call.arguments, &ctx);
         let summary = redact(&a.summary);
-        let mut decision = self.policy.decide(&tool.name, &a, s.profile, &s.workspace);
+        let mut decision = self.policy.decide(&tool.name, &a, s.permission(), &s.workspace);
         if !matches!(decision, Decision::Deny { .. }) {
             let hook =
                 self.hooks(s, "PreToolUse", &tool.name, Some(&a), crate::hooks::tool_input(&call), &ui, cancel).await;

@@ -7,7 +7,9 @@
 
 `healix` starts a session in the current directory. Type a request; Enter
 sends, Alt+Enter or a trailing `\` starts a new line. `/` lists commands and `@`
-files while you type: arrows choose, Tab or Enter takes one, Esc closes. Ctrl+C interrupts the turn, twice leaves.
+files while you type: arrows choose, Tab or Enter takes one, Esc closes.
+Esc also interrupts the work and keeps what you have typed; Ctrl+C does too, and
+twice leaves.
 
 ```sh
 healix --continue                # the latest session of this directory
@@ -17,9 +19,30 @@ healix --worktree fix-login      # an isolated git worktree on this branch
 healix -m local/qwen -C ~/src/api
 ```
 
-Before the agent changes something it shows the exact operation and asks:
-`y` once, `a` for the same kind of operation in this session, `n` no. What asks
-and what does not is described in [SECURITY.md](../../SECURITY.md).
+Before the agent changes something it shows the exact operation and a list: yes,
+yes also for similar operations in this session, no. Arrows and Enter choose, Esc
+means no. Keys that arrive while you are still typing something else are kept as
+your text and never taken for the answer. For dangerous operations the list
+starts at no.
+
+Shift+Tab switches what happens without a question, at once and for this session
+only. The line above the input shows it:
+
+| | |
+| --- | --- |
+| asks before changes | the default |
+| accepts edits | edits of files inside the workspace need no approval, everything else asks |
+| read only | nothing is changed; good for questions and plans |
+
+Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
+
+`@src/main.rs` in a prompt gives the model that file along with it, up to a size
+that fits; `@"my notes.txt"` is for names with spaces, `@src/` for a list of what
+is there. A line under the prompt says what was attached. Files that the agent
+may not read are not attached either.
+
+`/login` adds a model service or replaces its key without leaving the
+conversation, `/model` switches between models.
 
 ### While the agent works
 
@@ -30,7 +53,7 @@ and what does not is described in [SECURITY.md](../../SECURITY.md).
 | `/now TEXT` | stops the current task and runs this |
 | `/branch TEXT` | runs in a copy of this conversation; you stay here |
 | `/side TEXT` | runs in a new, empty session for the same directory; you stay here |
-| Ctrl+C or `/cancel` | stops the current task |
+| Esc, Ctrl+C or `/cancel` | stops the current task |
 
 A program that is running is not interrupted by text; the agent reads it when
 the program ends. `healix config set execution.while_busy queue` makes Enter
@@ -185,8 +208,8 @@ Read issue $1 and correct what it describes. Also: $ARGUMENTS
 `$ARGUMENTS` is all that follows the name, `$1` to `$9` are single words. Such a
 command is a prompt and gives no permissions. `/commands` lists them with where
 they come from. Skills are commands as well. `/init` lets the agent write
-`AGENTS.md`, `/review` looks for mistakes in changes. `@` and Tab complete the
-name of a file in a prompt.
+`AGENTS.md`, `/review` looks for mistakes in changes. `@` attaches
+a file to a prompt.
 
 ## Skills, MCP, other agents, memory
 

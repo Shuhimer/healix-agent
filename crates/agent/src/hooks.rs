@@ -169,7 +169,7 @@ impl Runtime {
         if run.is_empty() {
             return out;
         }
-        let mode = match s.profile {
+        let mode = match s.permission() {
             _ if self.config.shared.dont_ask => "dontAsk",
             Profile::ReadOnly => "plan",
             Profile::Autonomous => "auto",

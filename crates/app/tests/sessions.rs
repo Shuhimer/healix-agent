@@ -60,22 +60,27 @@ fn conversation_with_approval_question_and_korean() {
     c.line("메모 파일을 만들어줘");
     c.wait("Approve?");
     // Typing that began before the request is no answer to it.
-    c.line("x");
-    c.wait("Answer y");
-    assert!(!e.work().join("메모.txt").exists());
     c.line("y");
+    let s = c.wait("› 1. Yes");
+    assert!(s.contains("3. No") && !e.work().join("메모.txt").exists(), "{s}");
+    c.answer("y");
     c.wait("파일을 만들었습니다.");
+    // It is still there as what it was.
+    c.wait_until("the draft", |s| s.contains("› y"));
+    c.send("\x15");
     assert_eq!(std::fs::read_to_string(e.work().join("메모.txt")).unwrap(), "안녕하세요\n");
 
     c.line("ask me");
     // The call is shown before the question is open.
-    c.wait("Answer ›");
-    c.line("2");
+    c.wait("› 1. red");
+    c.send("\x1b[B");
+    c.wait("› 2. blue");
+    c.answer("");
     c.wait("You said:");
     assert!(c.screen().contains("blue"));
 
     c.line("slow work");
-    c.wait("Ctrl+C interrupts");
+    c.wait("Esc interrupts");
     c.send("\x03");
     c.wait("■");
     c.wait("idle");

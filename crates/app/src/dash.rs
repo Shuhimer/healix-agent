@@ -158,6 +158,7 @@ impl Shell for Host<'_> {
         let mut drafts = self.drafts.lock().await;
         let left = loop {
             match chat::run(app, &conn, session, &entry, &mut drafts).await {
+                Ok(Outcome::Login) => chat::models::login(app, &conn, session).await,
                 Ok(Outcome::Model) => chat::models::choose(app, &conn, session).await,
                 Ok(Outcome::Edit(what)) => chat::edit(app, &conn, session, &what).await,
                 r => break r,
@@ -168,7 +169,7 @@ impl Shell for Host<'_> {
             Ok(o) => match o {
                 Outcome::Detached | Outcome::Dashboard => End::Back,
                 // Handled above.
-                Outcome::Edit(_) | Outcome::Model => End::Back,
+                Outcome::Edit(_) | Outcome::Model | Outcome::Login => End::Back,
                 Outcome::Exit => End::Quit,
                 Outcome::Update => match crate::update::from_chat(app, &conn.kind, session).await {
                     Ok(true) => End::Quit,

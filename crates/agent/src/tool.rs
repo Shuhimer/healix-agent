@@ -29,7 +29,7 @@ impl ToolCtx {
         resolve(&self.session.workspace, p)
     }
     pub fn profile(&self) -> Profile {
-        self.session.profile
+        self.session.permission()
     }
     pub fn actor(&self) -> String {
         format!("agent:{}", self.session.id)

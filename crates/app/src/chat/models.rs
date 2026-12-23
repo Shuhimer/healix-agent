@@ -62,3 +62,21 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
         }
     }
 }
+
+/// Set up another service without leaving the conversation, and use it here.
+pub async fn login(app: &App, conn: &Conn, session: &str) {
+    if let Err(e) = add(app, conn, session).await {
+        eprintln!("{}", red(&view::clean(&healix_core::redact::redact(&format!("{e:#}")))));
+    }
+}
+
+async fn add(app: &App, conn: &Conn, session: &str) -> Result<()> {
+    let Some(model) = crate::init::add(app).await? else { return Ok(()) };
+    let v = conn.link.act("provider.reload", json!({})).await?;
+    for p in v["problems"].as_array().into_iter().flatten() {
+        eprintln!("{}", yellow(&view::cell(p)));
+    }
+    let v = conn.link.act("session.update", json!({"session": session, "model": model})).await?;
+    println!("{}", dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
+    Ok(())
+}

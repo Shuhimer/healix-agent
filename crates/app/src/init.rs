@@ -214,6 +214,51 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
     }
 }
 
+/// Add a service to the settings that are there. Returns the model to use.
+pub async fn add(app: &App) -> Result<Option<String>> {
+    let Some(mut c) = choose(&app.lang, &Init::default()).await? else { return Ok(None) };
+    app.edit_config(|doc| {
+        if doc[settings::OWN].is_null() {
+            doc[settings::OWN] = json!({"version": healix_core::config::CONFIG_VERSION});
+        }
+        let all = &mut doc[settings::OWN]["providers"];
+        if all.is_null() {
+            *all = json!({});
+        }
+        let name = free_name(all, &c.name, &c.provider);
+        if let Some(old) = all.get(&name).and_then(Value::as_object) {
+            // The same service again: a new key or one more model.
+            let mut new = old.clone();
+            let mut models = old.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+            if !models.contains(&json!(c.model)) {
+                models.push(json!(c.model));
+            }
+            new.insert("models".into(), json!(models));
+            match c.provider.get("api_key") {
+                Some(k) => new.insert("api_key".into(), k.clone()),
+                None => new.shift_remove("api_key"),
+            };
+            c.provider = json!(new);
+        }
+        all[&name] = c.provider.clone();
+        c.name = name;
+        if doc["model"].is_null() && app.config.model.name.is_empty() {
+            doc["model"] = json!(format!("{}/{}", c.name, c.model));
+        }
+        Ok(())
+    })?;
+    Ok(Some(format!("{}/{}", c.name, c.model)))
+}
+
+/// The name itself, unless it stands for a service somewhere else.
+fn free_name(all: &Value, name: &str, new: &Value) -> String {
+    let fits = |n: &String| all[n].is_null() || all[n]["base_url"] == new["base_url"] && all[n]["kind"] == new["kind"];
+    std::iter::once(name.to_string())
+        .chain((2..).map(|i| format!("{name}-{i}")))
+        .find(fits)
+        .unwrap_or_else(|| name.into())
+}
+
 /// On the first start without settings the person is led through them.
 pub async fn first(app: App) -> Result<App> {
     let needed = App::interactive()

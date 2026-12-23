@@ -1,8 +1,8 @@
 //! Model selection, bounded retries, circuit breaking and fallback.
 use crate::gate::Gate;
 use crate::types::*;
-use healix_core::config::Config;
-use std::collections::HashMap;
+use healix_core::config::{Config, ModelConfig, ProviderConfig};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -56,28 +56,73 @@ struct Breaker {
     open_until: Option<Instant>,
 }
 
+/// The part of the settings that can change while the process runs.
+struct Setup {
+    providers: BTreeMap<String, ProviderConfig>,
+    model: ModelConfig,
+}
+
 pub struct ModelRouter {
-    config: Config,
+    setup: Mutex<Arc<Setup>>,
     clients: Mutex<HashMap<String, Arc<dyn Provider>>>,
     breakers: Mutex<HashMap<String, Breaker>>,
     /// Replaces the configured default for this process.
     selected: Mutex<Option<ModelRef>>,
     total: Gate,
-    gates: HashMap<String, Gate>,
-    stats: Mutex<std::collections::BTreeMap<(String, String), ModelStats>>,
+    gates: Mutex<HashMap<String, Gate>>,
+    stats: Mutex<BTreeMap<(String, String), ModelStats>>,
 }
 
 impl ModelRouter {
     pub fn new(config: Config) -> Self {
         Self {
             total: Gate::new(config.limits.max_llm_requests),
-            gates: config.providers.iter().map(|(k, p)| (k.clone(), Gate::new(p.max_concurrency))).collect(),
-            config,
+            gates: Mutex::new(
+                config.providers.iter().map(|(k, p)| (k.clone(), Gate::new(p.max_concurrency))).collect(),
+            ),
+            setup: Mutex::new(Arc::new(Setup { providers: config.providers, model: config.model })),
             clients: Default::default(),
             breakers: Default::default(),
             selected: Default::default(),
             stats: Default::default(),
         }
+    }
+
+    fn setup(&self) -> Arc<Setup> {
+        self.setup.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Use providers and models of changed settings from the next request on.
+    /// Returns what keeps one of the changed providers from being used.
+    pub fn reload(&self, new: &Config) -> Vec<String> {
+        let old = self.setup();
+        let same = |n: &str| {
+            let json = |p: Option<&ProviderConfig>| serde_json::to_value(p).ok();
+            json(old.providers.get(n)) == json(new.providers.get(n))
+        };
+        let changed: Vec<&String> =
+            new.providers.keys().chain(old.providers.keys().filter(|k| !new.providers.contains_key(*k))).collect();
+        let changed: Vec<&String> = changed.into_iter().filter(|n| !same(n)).collect();
+        *self.setup.lock().unwrap_or_else(|e| e.into_inner()) =
+            Arc::new(Setup { providers: new.providers.clone(), model: new.model.clone() });
+        let mut problems = vec![];
+        for n in changed {
+            self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(n);
+            self.breakers.lock().unwrap_or_else(|e| e.into_inner()).remove(n);
+            let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = new.providers.get(n) else {
+                gates.remove(n);
+                continue;
+            };
+            if old.providers.get(n).is_none_or(|o| o.max_concurrency != p.max_concurrency) {
+                gates.insert(n.clone(), Gate::new(p.max_concurrency));
+            }
+            drop(gates);
+            if let Err(e) = self.client(n) {
+                problems.push(format!("{n}: {}", healix_core::redact::redact(&e.to_string())));
+            }
+        }
+        problems
     }
 
     pub fn configured(&self) -> bool {
@@ -86,12 +131,13 @@ impl ModelRouter {
 
     /// Parse `provider/model`, or a bare model of the default provider.
     pub fn parse(&self, s: &str) -> Result<ModelRef, ProviderError> {
+        let setup = self.setup();
         let (provider, model) = match s.split_once('/') {
             // vLLM model names contain slashes; only split on a known provider.
-            Some((p, m)) if self.config.providers.contains_key(p) => (p, m),
-            _ => (self.config.model.provider.as_str(), s),
+            Some((p, m)) if setup.providers.contains_key(p) => (p, m),
+            _ => (setup.model.provider.as_str(), s),
         };
-        if !self.config.providers.contains_key(provider) || model.is_empty() {
+        if !setup.providers.contains_key(provider) || model.is_empty() {
             return Err(ProviderError::NotConfigured(if provider.is_empty() {
                 "no model provider is configured".into()
             } else {
@@ -117,13 +163,14 @@ impl ModelRouter {
         if let Some(m) = session_model {
             return self.parse(m);
         }
-        if let Some(m) = self.config.model.tasks.get(task) {
+        let setup = self.setup();
+        if let Some(m) = setup.model.tasks.get(task) {
             return self.parse(m);
         }
         if let Some(m) = self.selected.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(m);
         }
-        self.parse(&self.config.model.name)
+        self.parse(&setup.model.name)
     }
 
     pub fn client(&self, provider: &str) -> Result<Arc<dyn Provider>, ProviderError> {
@@ -131,8 +178,8 @@ impl ModelRouter {
         if let Some(c) = clients.get(provider) {
             return Ok(c.clone());
         }
-        let cfg = self
-            .config
+        let setup = self.setup();
+        let cfg = setup
             .providers
             .get(provider)
             .ok_or_else(|| ProviderError::NotConfigured(format!("unknown provider {provider:?}")))?;
@@ -154,7 +201,7 @@ impl ModelRouter {
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
         let mut chain = vec![self.resolve_for(req.model_override.as_deref(), task)?];
-        for f in &self.config.model.fallback {
+        for f in &self.setup().model.fallback {
             let m = self.parse(f)?;
             if !chain.contains(&m) {
                 chain.push(m);
@@ -186,12 +233,13 @@ impl ModelRouter {
             return Err(ProviderError::Unavailable(format!("{} is paused after repeated failures", m.provider)));
         }
         let client = self.client(&m.provider)?;
-        let max = self.config.providers.get(&m.provider).map_or(0, |p| p.max_retries);
+        let max = self.setup().providers.get(&m.provider).map_or(0, |p| p.max_retries);
         let mut n = 0;
         loop {
             // The provider's queue first, so that waiting for a busy server
             // does not take a slot from requests to other servers.
-            let own = match self.gates.get(&m.provider) {
+            let gate = self.gates.lock().unwrap_or_else(|e| e.into_inner()).get(&m.provider).cloned();
+            let own = match gate {
                 Some(g) => Some(g.enter(req.priority, &req.owner, cancel).await?),
                 None => None,
             };
@@ -262,7 +310,8 @@ impl ModelRouter {
     /// services offer. The second part says which of them did not answer.
     pub async fn models(&self, online: bool) -> (Vec<serde_json::Value>, Vec<String>) {
         let default = self.resolve("default").ok().map(|m| m.to_string());
-        let ask = self.config.providers.iter().map(|(name, cfg)| async move {
+        let setup = self.setup();
+        let ask = setup.providers.iter().map(|(name, cfg)| async move {
             let mut names = cfg.models.clone();
             let mut problem = None;
             if online {
@@ -287,7 +336,7 @@ impl ModelRouter {
             }
         };
         if let Ok(m) = self.resolve("default") {
-            add(m.to_string(), self.config.providers.get(&m.provider).map_or(0, |p| p.context_window));
+            add(m.to_string(), setup.providers.get(&m.provider).map_or(0, |p| p.context_window));
         }
         for (name, window, names, problem) in futures::future::join_all(ask).await {
             names.into_iter().for_each(|m| add(format!("{name}/{m}"), window));
@@ -300,8 +349,9 @@ impl ModelRouter {
         let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = vec![];
-        for (name, cfg) in &self.config.providers {
-            let (free, queued) = self.gates.get(name).map_or((0, 0), Gate::load);
+        let gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, cfg) in &self.setup().providers {
+            let (free, queued) = gates.get(name).map_or((0, 0), Gate::load);
             let limit = cfg.max_concurrency.max(1);
             let models: Vec<ModelStats> = stats
                 .iter()
@@ -450,5 +500,23 @@ mod tests {
         assert_eq!(r.resolve("report").unwrap().to_string(), "b/big");
         assert_eq!(r.resolve("investigate").unwrap().to_string(), "a/m");
         assert!(matches!(ModelRouter::new(Config::default()).resolve("x"), Err(ProviderError::NotConfigured(_))));
+    }
+
+    #[tokio::test]
+    async fn changed_settings_are_used_without_a_restart() {
+        let toml = |s: &str| Config::parse_toml(s, std::path::Path::new("x")).unwrap();
+        let one = "[model]\nprovider='a'\nname='m'\n[providers.a]\nbase_url='http://127.0.0.1:1/v1'\nmodels=['m']\n";
+        let r = ModelRouter::new(toml(one));
+        let before = r.client("a").unwrap();
+        assert!(r.parse("b/n").is_ok_and(|m| m.provider == "a"), "b is no provider yet");
+        let two = format!("{one}[providers.b]\nbase_url='http://127.0.0.1:2/v1'\nmodels=['n']\n");
+        assert!(r.reload(&toml(&two)).is_empty());
+        assert_eq!(r.parse("b/n").unwrap().provider, "b");
+        assert!(Arc::ptr_eq(&before, &r.client("a").unwrap()), "what did not change stays");
+        assert_eq!(r.stats().len(), 2);
+        let p = r.reload(&toml(&format!("{two}api_key='env:HEALIX_NOT_SET_ANYWHERE'\n")));
+        assert!(p.len() == 1 && p[0].starts_with("b: "), "{p:?}");
+        r.reload(&toml(one));
+        assert!(r.client("b").is_err());
     }
 }

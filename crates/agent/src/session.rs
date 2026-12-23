@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A session that is open in this process.
 pub struct Session {
@@ -22,7 +22,8 @@ pub struct Session {
     pub settings: SessionPreset,
     /// Set to stop at the next safe point between steps.
     pub pause: std::sync::atomic::AtomicBool,
-    pub live: Mutex<Live>,
+    /// Shared with what replaces this one when settings change meanwhile.
+    pub live: Arc<Mutex<Live>>,
 }
 
 /// State that matters only while the session is open, except `activated`,
@@ -41,6 +42,11 @@ pub struct Live {
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
     pub greeted: bool,
+    /// Changes the profile while a task runs.
+    pub permission: Option<Profile>,
+    /// Edits of files in the workspace need no approval, as if a person had
+    /// approved the first one for the session.
+    pub accept_edits: bool,
 }
 
 /// One prompt and the work on it, as the unit of undoing.
@@ -59,6 +65,10 @@ impl Turn {
 }
 
 impl Session {
+    /// The profile that applies now.
+    pub fn permission(&self) -> Profile {
+        self.live().permission.unwrap_or(self.profile)
+    }
     pub fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }

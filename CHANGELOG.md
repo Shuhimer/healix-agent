@@ -19,6 +19,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The first start leads through service, key and model with lists. Only the key is
   pasted; the models come from the service. `healix init` does the same.
 - `/` and `@` open a list of commands and files that narrows while you type.
+- Approvals and questions with options are lists: arrows and Enter choose. What
+  you were typing when one appears is kept and never taken for the answer.
+- Esc interrupts the work and keeps the text in the input.
+- Shift+Tab switches between asking, accepting edits in the workspace and read
+  only, also while a task runs. The mode is shown above the input.
+- `/login` adds a model service or a new key in a conversation, without a restart.
+- `@file` in a prompt gives its content to the model.
 - `healix init` finds Claude Code, OpenCode, Pi and Codex on the computer and
   offers to take over providers, models, MCP servers, rules, hooks, skills,
   commands and instructions, after showing them. Later: `healix config import`,

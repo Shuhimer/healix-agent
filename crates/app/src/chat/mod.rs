@@ -1,5 +1,6 @@
 //! Interactive client of one session.
 
+mod choice;
 pub mod history;
 mod menu;
 pub mod models;
@@ -11,6 +12,7 @@ use crate::events::{Markdown, Printer};
 use crate::ops::{self, Out};
 use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
+use choice::{Choice, Reply};
 use clap::Parser;
 use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
@@ -56,6 +58,8 @@ pub enum Outcome {
     History,
     /// The list of models.
     Model,
+    /// Set up another service.
+    Login,
     Dashboard,
     Switcher,
     /// Install the new version and come back to this session.
@@ -86,6 +90,8 @@ enum Msg {
     Commands(Vec<(String, String, String)>),
     /// The prompt that such a command stands for.
     Send(String),
+    /// An answer to an approval or question did not arrive.
+    Unsent,
     /// A command started with `!` has ended.
     Ran,
 }
@@ -118,6 +124,7 @@ const HELP: &[(&str, &str)] = &[
     ("/release-control", "chat.help.release"),
     ("/workspace", "chat.help.workspace"),
     ("/model [NAME]", "chat.help.model"),
+    ("/login", "chat.help.login"),
     ("/context", "chat.help.context"),
     ("/compact [FOCUS]", "chat.help.compact"),
     ("/compact show|edit", "chat.help.compact_edit"),
@@ -181,12 +188,16 @@ struct Chat<'a> {
     chord: bool,
     asking_switch: bool,
     last_interrupt: Option<Instant>,
+    last_esc: Option<Instant>,
     link_state: LinkState,
     tx: mpsc::UnboundedSender<Msg>,
     finished: Vec<String>,
     /// Name, description and what to write after it.
     commands: Vec<(String, String, String)>,
     menu: Option<Menu>,
+    /// The open approval or question as a list.
+    choice: Option<Choice>,
+    last_key: Option<Instant>,
     /// Escape closed the list for this word.
     quiet: bool,
     /// Commands started with `!` that still run.
@@ -258,11 +269,14 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         chord: false,
         asking_switch: false,
         last_interrupt: None,
+        last_esc: None,
         link_state: conn.link.state(),
         tx,
         finished: vec![],
         commands: vec![],
         menu: None,
+        choice: None,
+        last_key: None,
         quiet: false,
         shells: 0,
         proposed: Default::default(),
@@ -297,11 +311,18 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut version = crate::update::found();
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
     let outcome = loop {
+        c.offer_choice();
         let status = c.status();
         let label = c.label();
         let partial = c.partial.clone();
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let below = c.menu.as_ref().map(|m| m.text(&c.t("chat.menu"), usize::from(w.max(20)) - 1, h.into()));
+        let width = usize::from(w.max(20)) - 1;
+        let below = match (&c.choice, &c.menu) {
+            (Some(l), None) if c.choosing() => {
+                Some(l.text(&c.t(if l.is_approval() { "chat.choice.keys" } else { "chat.choice.answer_keys" }), width))
+            }
+            (_, m) => m.as_ref().map(|m| m.text(&c.t("chat.menu"), width, h.into())),
+        };
         let below = below.unwrap_or_default();
         screen.draw(
             &std::mem::take(&mut c.finished).join("\n"),
@@ -322,9 +343,14 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     } else if let Some(o) = c.key(k) {
                         break o;
                     }
+                    c.last_key = Some(Instant::now());
                 }
                 Some(Ok(Term::Paste(s))) => {
-                    c.editor.insert(&s);
+                    if c.choosing() && !c.approvals.is_empty() {
+                        c.keep(&s);
+                    } else {
+                        c.editor.insert(&s);
+                    }
                     c.menu = None;
                 }
                 Some(Ok(_)) => {}
@@ -358,6 +384,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
+                Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
             },
@@ -521,8 +548,18 @@ impl Chat<'_> {
         if n("clients") > 1 {
             parts.push(dim(&format!("{} {}", n("clients"), self.t("chat.clients"))));
         }
-        if self.running.is_some() && self.mode == "interactive" {
-            parts.push(dim(&self.t("chat.interrupt_hint")));
+        if self.mode == "interactive" {
+            let (key, warn) = match (i["permission"].as_str(), i["accept_edits"] == true) {
+                (Some("read_only"), _) => ("chat.mode.read_only", false),
+                (Some("autonomous"), _) => ("chat.mode.autonomous", true),
+                (_, true) => ("chat.mode.accept_edits", true),
+                _ => ("chat.mode.ask", false),
+            };
+            let t = self.t(key);
+            parts.push(if warn { yellow(&t) } else { dim(&t) });
+            if self.running.is_some() {
+                parts.push(dim(&self.t("chat.interrupt_hint")));
+            }
         }
         parts.join(&dim(" · "))
     }
@@ -732,6 +769,21 @@ impl Chat<'_> {
             self.unstash();
             return None;
         }
+        if k.code == KeyCode::BackTab || k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT) {
+            self.next_mode();
+            return None;
+        }
+        if self.choosing() && self.choose(k) {
+            return None;
+        }
+        // What was typed stays, a list is closed first.
+        if k.code == KeyCode::Esc && self.menu.is_none() {
+            if self.busy() && self.last_esc.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                self.last_esc = Some(Instant::now());
+                self.stop_turn();
+            }
+            return None;
+        }
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
         if let Some(m) = &mut self.menu {
             let ctrl = k.modifiers == KeyModifiers::CONTROL;
@@ -800,6 +852,123 @@ impl Chat<'_> {
         Some(o)
     }
 
+    // ---- choosing ----
+
+    /// Bring the list in line with what is open.
+    fn offer_choice(&mut self) {
+        let approval = self.approvals.front();
+        let open = approval.or(self.question.as_ref()).filter(|_| self.mode == "interactive");
+        let Some(open) = open else {
+            self.choice = None;
+            return;
+        };
+        if self.choice.as_ref().is_none_or(|c| open["id"] != c.id.as_str()) {
+            self.choice = match approval {
+                Some(a) => Some(Choice::approval(a, |k| self.app.lang.t(k))),
+                None => Choice::question(open),
+            };
+        }
+    }
+    /// The list is shown and takes the keys, unless something is being typed.
+    fn choosing(&self) -> bool {
+        self.choice.is_some() && !self.asking_switch && self.editor.buf.is_empty()
+    }
+    /// Text that was on its way when an approval appeared.
+    fn keep(&mut self, s: &str) {
+        self.stash.get_or_insert_default().push_str(s);
+    }
+    /// Whether the list took the key.
+    fn choose(&mut self, k: KeyEvent) -> bool {
+        let Some(c) = &mut self.choice else { return false };
+        let approval = c.is_approval();
+        let command = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let meant = c.meant(self.last_key);
+        match k.code {
+            _ if command => return false,
+            KeyCode::Esc if approval => return self.reply(Reply::Deny),
+            KeyCode::Up => c.step(false),
+            KeyCode::Down | KeyCode::Tab => c.step(true),
+            KeyCode::Enter if meant => {
+                let r = c.rows[c.at].1.clone();
+                return self.reply(r);
+            }
+            KeyCode::Enter => {}
+            // Commands work meanwhile; any other text answers a question.
+            KeyCode::Char('/') if meant => return false,
+            KeyCode::Char(ch) if approval && meant => c.letter(ch),
+            KeyCode::Char(ch) if approval => self.keep(&ch.to_string()),
+            KeyCode::Backspace if approval && !meant => {
+                self.stash.as_mut().and_then(String::pop);
+            }
+            _ => return approval,
+        }
+        true
+    }
+    fn reply(&mut self, r: Reply) -> bool {
+        let Some(c) = self.choice.as_mut().filter(|c| !c.sent) else { return true };
+        c.sent = true;
+        let (method, p) = match (&r, self.approvals.front(), &self.question) {
+            (Reply::Answer(text), _, Some(q)) => {
+                let p = json!({"session": self.id, "question": q["id"], "text": text});
+                let line = format!("  {} {}", cyan("›"), view::clean(text));
+                self.print(line);
+                ("question.answer", p)
+            }
+            // Bound to the request that was shown.
+            (_, Some(a), _) => {
+                let decision = if r == Reply::Deny { "deny" } else { "approve" };
+                let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision,
+                    "remember": r == Reply::Always});
+                ("approval.resolve", p)
+            }
+            _ => return true,
+        };
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            if let Err(e) = link.act(method, p).await {
+                let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                let _ = tx.send(Msg::Unsent);
+            }
+        });
+        true
+    }
+
+    /// Ask, accept edits, only read, and from the start.
+    fn next_mode(&mut self) {
+        if self.mode != "interactive" {
+            let m = self.t("chat.need_control");
+            self.print(yellow(&m));
+            return;
+        }
+        let edits = self.info["accept_edits"] == true;
+        let (permission, edits) = match self.info["permission"].as_str() {
+            Some("interactive") if !edits && self.can("accept_edits") => ("interactive", true),
+            Some("read_only") => ("interactive", false),
+            _ => ("read_only", false),
+        };
+        self.set_mode(permission, edits);
+    }
+    fn set_mode(&self, permission: &str, edits: bool) {
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        let p = json!({"session": self.id, "permission": permission, "accept_edits": edits});
+        tokio::spawn(async move {
+            let _ = tx.send(match link.act("session.update", p).await {
+                Ok(v) => Msg::Refresh(v),
+                Err(e) => Msg::Print(red(&view::clean(&e.message))),
+            });
+        });
+    }
+
+    /// Whether something runs that this terminal may stop.
+    fn busy(&self) -> bool {
+        (self.running.is_some() || self.shells > 0) && self.mode == "interactive"
+    }
+    fn stop_turn(&mut self) {
+        let m = self.t("chat.cancelling");
+        self.print(yellow(&m));
+        self.call("session.interrupt", json!({"session": self.id}), |_| None);
+    }
+
     fn interrupt(&mut self) -> Option<Outcome> {
         if self.asking_switch {
             self.asking_switch = false;
@@ -810,10 +979,8 @@ impl Chat<'_> {
             self.editor.take();
             return None;
         }
-        if (self.running.is_some() || self.shells > 0) && self.mode == "interactive" {
-            let m = self.t("chat.cancelling");
-            self.print(yellow(&m));
-            self.call("session.interrupt", json!({"session": self.id}), |_| None);
+        if self.busy() {
+            self.stop_turn();
             return None;
         }
         if self.last_interrupt.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -883,20 +1050,11 @@ impl Chat<'_> {
             self.editor.set(&s);
             return None;
         }
-        if let Some(a) = self.approvals.front().cloned() {
-            let (decision, remember) = match s.to_lowercase().as_str() {
-                "y" | "yes" | "예" | "네" => ("approve", false),
-                "a" | "always" => ("approve", true),
-                "n" | "no" | "아니오" | "아니요" => ("deny", false),
-                _ => {
-                    let m = self.t("chat.approve_help");
-                    self.print(yellow(&m));
-                    return None;
-                }
-            };
-            // Bound to the request that was shown.
-            let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision, "remember": remember});
-            self.call("approval.resolve", p, |_| None);
+        if !self.approvals.is_empty() {
+            // Decided with the list, which text cannot do.
+            let m = self.t("chat.approve_help");
+            self.print(yellow(&m));
+            self.keep(&s);
             return None;
         }
         if let Some(q) = self.question.clone() {
@@ -1142,6 +1300,15 @@ impl Chat<'_> {
                 self.call("session.release", json!({"session": me}), |_| None);
             }
             "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),
+            "login" if matches!(self.kind, Kind::Remote(_)) => {
+                let m = self.t("login.remote");
+                self.print(yellow(&m));
+            }
+            "login" => {
+                if self.need("providers.reload") {
+                    return self.leave(Outcome::Login);
+                }
+            }
             "model" if rest.is_empty() && self.can("models") => return self.leave(Outcome::Model),
             "model" if rest.is_empty() => {
                 let all: Vec<String> = self
@@ -1157,6 +1324,11 @@ impl Chat<'_> {
             "permissions" | "permission" if rest.is_empty() => {
                 let t = format!("{} — {}", bold(&view::cell(&self.info["permission"])), self.t("chat.permissions"));
                 self.print(t);
+            }
+            "permissions" | "permission" if matches!(rest, "accept_edits" | "accept-edits") => {
+                if self.need("accept_edits") {
+                    self.set_mode("interactive", true);
+                }
             }
             "permissions" | "permission" => self.update(json!({"session": me, "permission": rest.replace('-', "_")})),
             "context" => self.query("session.context", json!({"session": me}), |v| {
@@ -1351,8 +1523,7 @@ impl Chat<'_> {
         if word.is_empty() {
             self.quiet = false;
         }
-        let answering = !self.approvals.is_empty() || self.question.is_some() || self.asking_switch;
-        if self.quiet || answering {
+        if self.quiet || self.asking_switch {
             self.menu = None;
             return;
         }
@@ -1533,6 +1704,7 @@ pub async fn session_loop(
                 Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
             },
             Outcome::Model => models::choose(app, &conn, &session).await,
+            Outcome::Login => models::login(app, &conn, &session).await,
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}

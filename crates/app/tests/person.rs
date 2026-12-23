@@ -121,7 +121,7 @@ fn own_commands_shell_and_undo_in_a_conversation() {
     t.line("/note buy milk");
     t.wait("› 메모: buy milk");
     t.wait("Approve?");
-    t.line("y");
+    t.answer("y");
     t.wait("메모.txt 파일을 만들었습니다.");
     let file = e.work().join("메모.txt");
     assert!(file.exists());
@@ -539,4 +539,122 @@ fn files_of_an_earlier_version_move_to_the_new_place() {
     assert_eq!(run(&["config", "path"]), home.join(".healix/settings.json").to_string_lossy());
     assert!(!old.exists());
     assert!(run(&["run", "hello"]).contains("I heard you"));
+}
+
+#[test]
+fn modes_change_with_a_key_and_escape_stops() {
+    let e = Env::new();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 60);
+    t.wait("asks before changes");
+    let file = e.work().join("메모.txt");
+    // Refused with the list, by Escape.
+    t.line("메모 one");
+    t.wait("› 1. Yes");
+    t.send("\x1b");
+    t.wait("DENIED by the operator");
+    t.wait_until("idle", |s| !s.contains("Approve?") && !s.contains("Esc interrupts"));
+    assert!(!file.exists());
+    // Edits are accepted without a question, and are not any more after that.
+    t.send("\x1b[Z");
+    t.wait("accepts edits");
+    t.line("메모 two");
+    wait("the file", || file.exists().then_some(()));
+    let s = e.json(&["session", "list"]);
+    assert!(s[0]["accept_edits"] == true && s[0]["permission"] == "interactive", "{s}");
+    t.send("\x1b[Z");
+    t.wait("read only");
+    t.wait_until("idle", |s| !s.contains("Esc interrupts"));
+    std::fs::remove_file(&file).unwrap();
+    t.line("메모 three");
+    t.wait("the read-only profile allows no changes");
+    assert!(!file.exists());
+    t.wait_until("idle", |s| !s.contains("Esc interrupts"));
+    t.send("\x1b[Z");
+    t.wait("asks before changes");
+
+    t.line("slow work");
+    t.wait("Esc interrupts");
+    t.send("half a thought");
+    t.wait("half a thought");
+    t.send("\x1b");
+    t.wait("Cancelling");
+    t.wait_until("the end, with the draft", |s| !s.contains("Esc interrupts") && s.contains("› half a thought"));
+}
+
+#[test]
+fn a_named_file_goes_to_the_model() {
+    let e = Env::new();
+    std::fs::write(e.work().join("notes.md"), "the secret word is mango\n").unwrap();
+    std::fs::write(e.work().join(".env"), "TOKEN=1\n").unwrap();
+    std::fs::create_dir_all(e.work().join(".claude")).unwrap();
+    std::fs::write(e.work().join(".claude/settings.json"), r#"{"permissions": {"deny": ["Read(./.env)"]}}"#).unwrap();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 120, 50);
+    t.wait("/help lists commands");
+    t.line("compare @notes.md, and @.env with me@example.org please");
+    let s = t.wait("@.env · not attached");
+    assert!(s.contains("@notes.md, · 1 lines") && !s.contains("example.org ·"), "{s}");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let all = e.json(&["session", "export", &id]).to_string();
+    assert!(all.contains("the secret word is mango") && !all.contains("TOKEN=1"), "{all}");
+}
+
+#[test]
+fn a_service_is_added_in_the_conversation() {
+    let e = Env::new();
+    e.daemon();
+    let at = service();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 60);
+    t.wait("mock/mock");
+    t.line("/login");
+    t.wait("Which service answers?");
+    t.send("compat");
+    t.wait("› OpenAI-compatible");
+    t.send("\r");
+    t.wait("Where is it?");
+    t.send("another");
+    t.wait("› Another address");
+    t.send("\r");
+    t.wait("Up to and with /v1");
+    t.send("\x15");
+    t.line(&at);
+    t.wait("No key");
+    t.send("paste");
+    t.wait("› Paste an API key");
+    t.send("\r");
+    t.wait("saved in your settings.json");
+    t.line("right-key-0123456789");
+    t.wait("› big-model");
+    t.send("\r");
+    // The daemon that is running uses it at once.
+    t.wait_until("the new model", |s| s.matches("openai-compatible/big-model").count() >= 2);
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.home().join("config/settings.json")).unwrap()).unwrap();
+    let p = &v["healix"]["providers"];
+    assert!(p["mock"].is_object() && p["openai-compatible"]["base_url"] == at.as_str(), "{v}");
+    assert!(v["model"].is_null() && v["healix"]["model"]["name"] == "mock", "the default stays: {v}");
+    assert!(!t.screen().contains("right-key"));
+}
+
+#[test]
+fn read_only_holds_for_the_task_that_runs() {
+    let e = Env::new();
+    let script = json!([
+        {"when": "late", "step": 0, "text": "Thinking.\n", "delay_ms": 3000,
+         "tool_calls": [{"name": "write", "arguments": {"path": "late.txt", "content": "x"}}]},
+        {"when": "", "text": "Done."}
+    ]);
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 50);
+    t.wait("asks before changes");
+    t.send("\x1b[Z");
+    t.wait("accepts edits");
+    t.line("late");
+    t.wait("Esc interrupts");
+    t.send("\x1b[Z");
+    t.wait("read only");
+    t.wait("the read-only profile allows no changes");
+    assert!(!e.work().join("late.txt").exists());
 }

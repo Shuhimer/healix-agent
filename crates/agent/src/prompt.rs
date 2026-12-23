@@ -39,7 +39,7 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
         rt.programs.join(", "),
         chrono::Local::now().format("%Y-%m-%d %Z"),
     );
-    let mode = match s.profile {
+    let mode = match s.permission() {
         Profile::ReadOnly => "read-only: every change is denied; observe and recommend",
         Profile::Interactive => "interactive: the operator is asked before changes",
         Profile::Supervised => "supervised: changes wait for an operator's approval, which may take a while",

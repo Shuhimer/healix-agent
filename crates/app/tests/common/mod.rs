@@ -195,6 +195,12 @@ impl Tui {
         std::thread::sleep(Duration::from_millis(80));
         self.send("\r")
     }
+    /// Answer a list that has just appeared. Keys that follow it at once are
+    /// taken for the end of what was being typed.
+    pub fn answer(&self, s: &str) -> &Self {
+        std::thread::sleep(Duration::from_millis(800));
+        self.line(s)
+    }
     pub fn resize(&self, cols: u16, rows: u16) {
         self.master.resize(PtySize { rows, cols, ..Default::default() }).unwrap();
         self.parser.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));

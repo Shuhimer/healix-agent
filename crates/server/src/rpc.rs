@@ -43,6 +43,8 @@ pub const CAPABILITIES: &[&str] = &[
     "mcp",
     "models",
     "files",
+    "accept_edits",
+    "providers.reload",
 ];
 
 /// Requests one connection may have in progress.
@@ -132,7 +134,8 @@ fn access(method: &str) -> Option<Access> {
         | "session.redo"
         | "session.shell"
         | "mcp.decide"
-        | "mcp.test" => Write,
+        | "mcp.test"
+        | "provider.reload" => Write,
         _ => return None,
     })
 }
@@ -1037,6 +1040,17 @@ impl Server {
                 let (models, problems) = self.rt.router.models(p["online"] == true).await;
                 json!({"models": models, "problems": problems})
             }
+            // Reads the settings again, but takes only providers and models from
+            // them. Everything else needs a restart.
+            "provider.reload" => {
+                let new = healix_core::Config::load(&self.rt.paths.config_file())?;
+                if let Some(p) = new.validate().first() {
+                    bail!("the settings cannot be used: {p}");
+                }
+                let problems = self.rt.router.reload(&new);
+                self.rt.db.audit(&format!("user:{}", conn.user), method, "", &json!({"problems": problems}))?;
+                json!({"providers": new.providers.keys().collect::<Vec<_>>(), "problems": problems})
+            }
             "provider.list" => json!(self.rt.router.stats()),
             "resource.snapshot" => self.resources(),
             "tool.list" => {
@@ -1254,6 +1268,21 @@ impl Server {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
+        }
+        if !p["permission"].is_null() || p["accept_edits"].is_boolean() {
+            // Applies at once, also to a task that runs.
+            let new = self.rt.sessions.get(&i.id)?;
+            let fixed = self.workspace_policy(&new.workspace)? == "read_only";
+            if let Some(o) = lock(&self.open).get(&i.id) {
+                o.live().permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
+                o.live().accept_edits = false;
+            }
+            if p["accept_edits"] == true {
+                self.adopt(&i.id)?;
+                let open = lock(&self.open).get(&i.id).cloned();
+                let open = open.map_or_else(|| self.session(&new, &Value::Null), Ok)?;
+                open.live().accept_edits = true;
+            }
         }
         self.changed(&i.id, "session.updated")?;
         self.summary(&self.rt.sessions.get(&i.id)?)

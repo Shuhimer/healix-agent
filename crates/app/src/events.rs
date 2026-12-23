@@ -97,6 +97,7 @@ impl Printer {
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
             "task.progress" if p["state"] == "paused" => yellow("‖ paused"),
             "context.compacted" => dim(&format!("(context shortened: {} → {} tokens)", p["before"], p["after"])),
+            "file.attached" => dim(&format!("  @{} · {}", s("path"), s("note"))),
             "notice" => yellow(&s("message")),
             "shell.completed" => {
                 let t = s("text");

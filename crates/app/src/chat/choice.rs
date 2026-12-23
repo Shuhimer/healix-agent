@@ -1,0 +1,129 @@
+//! Deciding about an approval, or choosing one of the offered answers.
+use crate::view::{clean, cyan, dim, red};
+use healix_core::text;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+/// A key pressed so soon after the list appeared, or while keys keep coming,
+/// belongs to what the person was typing.
+const PAUSE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Approve,
+    /// Also for similar actions in this session.
+    Always,
+    Deny,
+    Answer(String),
+}
+
+pub struct Choice {
+    /// Of the approval or question.
+    pub id: String,
+    pub rows: Vec<(String, Reply)>,
+    pub at: usize,
+    shown: Instant,
+    armed: bool,
+    /// An answer is on its way.
+    pub sent: bool,
+}
+
+impl Choice {
+    fn new(id: &Value, rows: Vec<(String, Reply)>) -> Self {
+        let id = id.as_str().unwrap_or("").to_string();
+        Self { id, rows, at: 0, shown: Instant::now(), armed: false, sent: false }
+    }
+    pub fn approval(a: &Value, t: impl Fn(&str) -> String) -> Self {
+        let mut rows = vec![(t("chat.choice.once"), Reply::Approve)];
+        if a["context"]["rememberable"] == true || a["can_remember"] == true {
+            rows.push((t("chat.choice.always"), Reply::Always));
+        }
+        rows.push((t("chat.choice.deny"), Reply::Deny));
+        let mut c = Self::new(&a["id"], rows);
+        // Enter alone must not start what is dangerous.
+        if !matches!(a["risk"].as_str(), Some("R0" | "R1" | "R2" | "R3")) {
+            c.at = c.rows.len() - 1;
+        }
+        c
+    }
+    pub fn question(q: &Value) -> Option<Self> {
+        let all = q["options"].as_array()?.iter().filter_map(Value::as_str);
+        let rows: Vec<_> = all.map(|o| (clean(o).replace('\n', " "), Reply::Answer(o.into()))).collect();
+        (!rows.is_empty()).then(|| Self::new(&q["id"], rows))
+    }
+    pub fn is_approval(&self) -> bool {
+        !matches!(self.rows[0].1, Reply::Answer(_))
+    }
+    /// Whether a key is meant for the list. `last` is when the one before came.
+    pub fn meant(&mut self, last: Option<Instant>) -> bool {
+        self.armed |= self.shown.elapsed() >= PAUSE && last.is_none_or(|t| t.elapsed() >= PAUSE);
+        self.armed
+    }
+    pub fn step(&mut self, down: bool) {
+        let n = self.rows.len();
+        self.at = if down { (self.at + 1) % n } else { (self.at + n - 1) % n };
+    }
+    /// A letter or number moves to its row; Enter still has to follow.
+    pub fn letter(&mut self, c: char) {
+        let to = |r: Reply| self.rows.iter().position(|x| x.1 == r);
+        let at = match c.to_ascii_lowercase() {
+            // The same keys while a Korean keyboard layout is active.
+            'y' | 'ㅛ' | '예' | '네' => to(Reply::Approve),
+            'a' | 'ㅁ' => to(Reply::Always),
+            'n' | 'ㅜ' => to(Reply::Deny),
+            c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
+        };
+        self.at = at.unwrap_or(self.at);
+    }
+    pub fn text(&self, keys: &str, width: usize) -> String {
+        let mut lines: Vec<String> = vec![];
+        for (n, (label, reply)) in self.rows.iter().enumerate() {
+            let here = n == self.at;
+            let l = text::fit(&format!("{} {}. {label}", if here { "›" } else { " " }, n + 1), width);
+            lines.push(match (here, reply) {
+                (true, Reply::Deny) => red(&l),
+                (true, _) => cyan(&l),
+                _ => l,
+            });
+        }
+        lines.push(dim(&text::fit(&format!("  {keys}"), width)));
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn enter_alone_starts_nothing_dangerous() {
+        let a = |risk: &str, remember: bool| {
+            Choice::approval(&json!({"id": "x", "risk": risk, "context": {"rememberable": remember}}), |k| k.into())
+        };
+        let mut c = a("R2", true);
+        assert_eq!((c.rows.len(), c.rows[c.at].1.clone()), (3, Reply::Approve));
+        c.letter('ㅜ');
+        assert_eq!(c.rows[c.at].1, Reply::Deny);
+        c.letter('2');
+        assert_eq!(c.rows[c.at].1, Reply::Always);
+        c.letter('9');
+        assert_eq!(c.at, 1);
+        let mut c = a("R4", false);
+        assert_eq!((c.rows.len(), c.rows[c.at].1.clone()), (2, Reply::Deny));
+        c.letter('a');
+        assert_eq!(c.rows[c.at].1, Reply::Deny, "what cannot be chosen changes nothing");
+        assert_eq!(a("", false).at, 1, "an unknown class is dangerous");
+    }
+
+    #[test]
+    fn keys_of_a_running_sentence_are_no_answer() {
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        let mut c = Choice::question(&json!({"id": "q", "options": ["a", "b"]})).unwrap();
+        assert!(!c.meant(ago(2000)), "it has only just appeared");
+        c.shown = ago(2000).unwrap();
+        assert!(!c.meant(ago(100)), "keys keep coming");
+        assert!(c.meant(ago(600)) && c.meant(ago(10)));
+        assert!(Choice::question(&json!({"id": "q", "options": []})).is_none());
+    }
+}

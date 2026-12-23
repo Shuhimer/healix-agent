@@ -10,6 +10,9 @@ pub use net::checked_client;
 
 use crate::tool::Registry;
 
+/// Scope of an approval that covers edits of files.
+pub const FILE_EDITS: &str = "file edits";
+
 pub fn register(r: &Registry) {
     for t in files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()) {
         r.add(t);

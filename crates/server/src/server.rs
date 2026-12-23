@@ -309,10 +309,14 @@ impl Server {
         {
             return Ok(o.clone());
         }
-        let s = self.rt.open(&info)?;
+        let mut s = self.rt.open(&info)?;
         if let Some(o) = old {
-            // Keep loaded tools, permissions given for the session and file state.
-            *s.live() = std::mem::take(&mut *o.live());
+            // Keep loaded tools, permissions given for the session and file
+            // state, also for a task that still runs with the old one.
+            o.live().permission = Some(info.profile);
+            if let Some(s) = Arc::get_mut(&mut s) {
+                s.live = o.live.clone();
+            }
         }
         lock(&self.open).insert(info.id.clone(), s.clone());
         Ok(s)
@@ -466,7 +470,7 @@ impl Server {
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
                 json!({
                     "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
-                    "kind": s.kind, "profile": s.preset, "permission": s.profile, "labels": s.labels,
+                    "kind": s.kind, "profile": s.preset, "permission": s.profile, "accept_edits": self.accepts_edits(s), "labels": s.labels,
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
                     "model": self.model_of(s), "priority": s.settings.priority,
@@ -480,6 +484,12 @@ impl Server {
                 })
             })
             .collect())
+    }
+
+    fn accepts_edits(&self, s: &SessionInfo) -> bool {
+        s.profile != Profile::ReadOnly
+            && (self.rt.config.policy.auto_accept_edits
+                || lock(&self.open).get(&s.id).is_some_and(|o| o.live().accept_edits))
     }
 
     fn model_of(&self, s: &SessionInfo) -> Option<String> {

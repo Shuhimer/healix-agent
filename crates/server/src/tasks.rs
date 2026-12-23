@@ -509,6 +509,11 @@ impl Server {
                     let u: Arc<dyn Ui> = u.clone();
                     rt.admit(&s, &prompt, &u, &c).await?;
                     server.enter(&s.id, &task, &prompt, &origin, None)?;
+                    // Only what a person wrote names files; text from
+                    // elsewhere could name any.
+                    if matches!(origin.as_str(), "operator" | "standalone") {
+                        rt.attach(&s, &prompt, &u, &c).await;
+                    }
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
@@ -917,6 +922,7 @@ impl Ui for HubUi {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
             }
             AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),
+            AgentEvent::Attached { path, note } => self.emit(&s, "file.attached", json!({"path": path, "note": note})),
             AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
             AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
         }

@@ -21,7 +21,7 @@ fn writes(name: &'static str) -> impl Fn(&Value, &ToolCtx) -> Assessment + Send 
         Assessment::new(Risk::R2, format!("{name} {}", s(a, "path")))
             .writes(c.path(s(a, "path")))
             .because("changes a file")
-            .scope("file edits")
+            .scope(super::FILE_EDITS)
     }
 }
 
