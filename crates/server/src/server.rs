@@ -99,6 +99,8 @@ pub struct Server {
     pub(crate) questions: Mutex<HashMap<String, Question>>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
+    /// Commands that people run in a session with `!`.
+    pub(crate) shells: Mutex<Vec<(String, CancellationToken)>>,
     pub(crate) conns: Mutex<BTreeMap<u64, ConnInfo>>,
     /// Sessions this standalone process holds.
     pub(crate) owned: Mutex<HashSet<String>>,
@@ -183,6 +185,7 @@ impl Server {
             questions: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
+            shells: Default::default(),
             conns: Default::default(),
             owned: Default::default(),
             wake: Notify::new(),

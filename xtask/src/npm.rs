@@ -283,7 +283,7 @@ fn steps(tmp: &Path) -> Result<()> {
     healix(&["daemon", "stop"])?;
     if cfg!(unix) {
         step("update after the end of the work");
-        background(&bin, &modules, &raw, &installed)?;
+        background(&bin, &modules, &raw, &|a| npm(a).map(drop), &installed)?;
         // The program was replaced by a stand-in.
         npm(&["install", "--force", NAME])?;
         step("signals reach the program");
@@ -302,6 +302,7 @@ fn background(
     bin: &Path,
     modules: &Path,
     raw: &dyn Fn(&[&str]) -> Result<Output>,
+    npm: &dyn Fn(&[&str]) -> Result<()>,
     installed: &dyn Fn() -> Result<String>,
 ) -> Result<()> {
     let own = format!("{NAME}-{}/bin/healix", std::env::consts::OS.replace("macos", "darwin"));
@@ -311,13 +312,20 @@ fn background(
         .into_iter()
         .find(|p| p.exists())
         .context("program")?;
-    let script = format!(
-        "#!/bin/sh\necho '{{\"version\":\"{}\",\"wait\":false}}' > \"$HEALIX_NPM_REQUEST\"\nexit 7\n",
-        LATER[1]
-    );
-    std::fs::remove_file(&program)?;
-    std::fs::write(&program, script)?;
-    Command::new("chmod").arg("755").arg(&program).status()?;
+    let stand_in = |request: serde_json::Value| -> Result<()> {
+        std::fs::remove_file(&program)?;
+        std::fs::write(&program, format!("#!/bin/sh\necho '{request}' > \"$HEALIX_NPM_REQUEST\"\nexit 7\n"))?;
+        Command::new("chmod").arg("755").arg(&program).status()?;
+        Ok(())
+    };
+    // "Update now": the new version does what was asked for.
+    stand_in(serde_json::json!({"version": LATER[1], "wait": true, "then": ["version"]}))?;
+    let o = raw(&[])?;
+    // The stand-in's own exit code stays; what follows is the real program.
+    let said = String::from_utf8_lossy(&o.stdout).contains("protocol");
+    ensure!(o.status.code() == Some(7) && said && installed()? == LATER[1], "not started again: {o:?}");
+    npm(&["install", &format!("{NAME}@{}", LATER[0])])?;
+    stand_in(serde_json::json!({"version": LATER[1], "wait": false}))?;
     ensure!(raw(&[])?.status.code() == Some(7), "the exit code is lost");
     let start = Instant::now();
     while !(installed().is_ok_and(|v| v == LATER[1]) && bin.exists()) {

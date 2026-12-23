@@ -57,7 +57,7 @@
       ]
     },
     "updates": {
-      "mode": "auto"
+      "mode": "ask"
     },
     "notifications": {
       "channels": {

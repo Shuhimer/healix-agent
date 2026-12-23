@@ -24,7 +24,9 @@ client that expects another `server_id` must stop there. Clients look at
 | Group | Methods |
 | --- | --- |
 | daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
-| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles` |
+| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `shell` |
+| command | `list`, `expand`: prompts that people wrote as commands |
+| mcp | `list`, `test`, `decide` |
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
 | approval, question | `list`, `get`, `resolve`; `question.answer` |
@@ -36,6 +38,12 @@ client that expects another `server_id` must stop there. Clients look at
 task takes it over between two steps, in one transaction with the message; if it
 ends earlier the prompt runs as an ordinary task. So it is neither lost nor used
 twice.
+
+`mcp.decide` carries the `fingerprint` of the entry that the person saw, and
+fails if the file has changed. `session.shell` is a command that a person typed:
+it is not asked about, but what the policy forbids stays forbidden. Its output
+comes as the event `shell.completed`. These need the capabilities `mcp`,
+`shell`, `undo` and `commands`.
 
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a

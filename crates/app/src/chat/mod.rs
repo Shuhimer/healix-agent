@@ -53,6 +53,8 @@ pub enum Outcome {
     History,
     Dashboard,
     Switcher,
+    /// Install the new version and come back to this session.
+    Update,
     /// The session or the connection is gone.
     Ended(String),
 }
@@ -73,6 +75,12 @@ enum Msg {
     /// Candidates for the word being completed.
     Complete(Vec<String>),
     Refresh(Value),
+    /// Names of the commands that people wrote themselves.
+    Commands(Vec<String>),
+    /// The prompt that such a command stands for.
+    Send(String),
+    /// A command started with `!` has ended.
+    Ran,
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -106,6 +114,18 @@ const HELP: &[(&str, &str)] = &[
     ("/context", "chat.help.context"),
     ("/compact [FOCUS]", "chat.help.compact"),
     ("/compact show|edit", "chat.help.compact_edit"),
+    ("!COMMAND", "chat.help.shell"),
+    ("/diff", "chat.help.diff"),
+    ("/undo", "chat.help.undo"),
+    ("/redo", "chat.help.redo"),
+    ("/commands", "chat.help.commands"),
+    ("/init", "chat.help.init"),
+    ("/review [WHAT]", "chat.help.review"),
+    ("/mcp", "chat.help.mcp"),
+    ("/mcp approve|deny NAME", "chat.help.mcp_decide"),
+    ("/a2a", "chat.help.a2a"),
+    ("/export [FILE]", "chat.help.export"),
+    ("/update", "chat.help.update"),
     ("/usage", "chat.help.usage"),
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/approvals", "chat.help.approvals"),
@@ -157,7 +177,15 @@ struct Chat<'a> {
     link_state: LinkState,
     tx: mpsc::UnboundedSender<Msg>,
     finished: Vec<String>,
+    commands: Vec<String>,
+    /// Commands started with `!` that still run.
+    shells: usize,
+    /// Servers of the project as they were shown, by name.
+    proposed: Proposed,
 }
+
+/// Name and fingerprint. An answer counts for what the person has seen.
+type Proposed = Arc<std::sync::Mutex<HashMap<String, Value>>>;
 
 /// Where a session is, for people: `local/backend`.
 pub fn place(kind: &Kind) -> String {
@@ -222,9 +250,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         link_state: conn.link.state(),
         tx,
         finished: vec![],
+        commands: vec![],
+        shells: 0,
+        proposed: Default::default(),
         id: id.clone(),
     };
     c.banner(&snap);
+    c.look_around();
     if let Some(d) = drafts.remove(&id) {
         c.editor.set(&d);
     }
@@ -249,6 +281,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut screen = Screen::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut version = crate::update::found();
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
     let outcome = loop {
         let status = c.status();
@@ -295,6 +328,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::End(o)) => break o,
                 Some(Msg::Complete(v)) => c.offer(v),
                 Some(Msg::Refresh(v)) => c.info = v,
+                Some(Msg::Commands(v)) => c.commands = v,
+                Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
+                Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
             },
             _ = state.changed() => {
@@ -305,6 +341,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     for n in c.link.take_notices() { c.print(yellow(&n)); }
                 }
                 c.link_state = s;
+            }
+            Ok(()) = version.changed() => {
+                version.mark_unchanged();
+                if let Some(v) = crate::update::news() {
+                    c.print(yellow(&app.lang.tf("update.in_chat", &[("version", &v)])));
+                }
             }
             _ = tick.tick(), if c.running.is_some() || !c.link_state.is_live() => {}
             // The terminal was closed or the program was asked to end.
@@ -370,6 +412,34 @@ impl Chat<'_> {
         self.print(String::new());
     }
 
+    /// Fetch what is good to know but nothing to wait for.
+    fn look_around(&self) {
+        let (link, tx, me) = (self.link.clone(), self.tx.clone(), json!({"session": self.id}));
+        if self.can("commands") {
+            let (link, tx, me) = (link.clone(), tx.clone(), me.clone());
+            tokio::spawn(async move {
+                let v = link.get("command.list", me).await.unwrap_or_default();
+                let names = v["commands"].as_array().into_iter().flatten();
+                let _ = tx.send(Msg::Commands(names.filter_map(|c| c["name"].as_str().map(String::from)).collect()));
+            });
+        }
+        if self.can("mcp") && self.mode == "interactive" {
+            let (seen, lang) = (self.proposed.clone(), self.app.lang);
+            tokio::spawn(async move {
+                let v = link.get("mcp.list", me).await.unwrap_or_default();
+                for s in v.as_array().into_iter().flatten().filter(|s| s["state"] == "unapproved") {
+                    let name = s["server"].as_str().unwrap_or("").to_string();
+                    let t = lang.tf(
+                        "chat.mcp_waiting",
+                        &[("name", &view::cell(&s["server"])), ("target", &view::cell(&s["target"]))],
+                    );
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(name, s["fingerprint"].clone());
+                    let _ = tx.send(Msg::Print(yellow(&t)));
+                }
+            });
+        }
+    }
+
     fn status(&self) -> String {
         if self.chord {
             return yellow(&self.t("chat.chord"));
@@ -405,6 +475,9 @@ impl Chat<'_> {
         }
         if let (Some(u), Some(w)) = (i["context_tokens"].as_f64(), i["context_window"].as_f64().filter(|w| *w > 0.0)) {
             parts.push(dim(&format!("{} {:.0}%", self.t("chat.context"), u / w * 100.0)));
+        }
+        if self.shells > 0 {
+            parts.push(cyan("!"));
         }
         let n = |k: &str| i[k].as_u64().unwrap_or(0);
         if n("tasks_queued") > 0 {
@@ -663,7 +736,7 @@ impl Chat<'_> {
             self.editor.take();
             return None;
         }
-        if self.running.is_some() && self.mode == "interactive" {
+        if (self.running.is_some() || self.shells > 0) && self.mode == "interactive" {
             let m = self.t("chat.cancelling");
             self.print(yellow(&m));
             self.call("session.interrupt", json!({"session": self.id}), |_| None);
@@ -705,11 +778,12 @@ impl Chat<'_> {
 
     fn op(&self, op: Op) {
         let (link, tx, local) = (self.link.clone(), self.tx.clone(), !matches!(self.kind, Kind::Remote(_)));
+        let place = json!({"session": self.id});
         tokio::spawn(async move {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, confirm: None, write: &write };
+            let out = Out { json: false, confirm: None, write: &write, place };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&format!("{e:#}"))));
             }
@@ -758,6 +832,12 @@ impl Chat<'_> {
             return None;
         }
         self.save_history(&s);
+        if let Some(c) = s.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty()) {
+            if self.need("shell") {
+                self.shell(c);
+            }
+            return None;
+        }
         let join = self.app.config.execution.while_busy == WhileBusy::Join;
         self.send(&s, join);
         None
@@ -774,6 +854,74 @@ impl Chat<'_> {
         let note = self.t(if join { "chat.will_join" } else { "chat.was_queued" });
         let busy = self.running.is_some();
         self.call("task.submit", p, move |v| busy.then(|| dim(&format!("{note} ({})", view::short(&v["id"])))));
+    }
+    /// Run a command line at the session's place. Its output comes as an event.
+    fn shell(&mut self, command: &str) {
+        self.shells += 1;
+        self.print(dim(&format!("! {command} …")));
+        let (link, tx, p) = (self.link.clone(), self.tx.clone(), json!({"session": self.id, "command": command}));
+        tokio::spawn(async move {
+            if let Err(e) = link.act("session.shell", p).await {
+                let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+            }
+            let _ = tx.send(Msg::Ran);
+        });
+    }
+
+    /// A prompt that somebody wrote as a command. False if the name is unknown.
+    fn custom(&self, name: &str, args: &str) -> bool {
+        if !self.can("commands") || self.mode != "interactive" {
+            return false;
+        }
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        let p = json!({"session": self.id, "name": name, "arguments": args});
+        let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
+        let known = self.commands.iter().any(|c| c == name);
+        tokio::spawn(async move {
+            let _ = tx.send(match link.get("command.expand", p).await {
+                Ok(v) => Msg::Send(v["prompt"].as_str().unwrap_or("").into()),
+                Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
+                Err(_) => Msg::Print(yellow(&unknown)),
+            });
+        });
+        true
+    }
+
+    /// Write the conversation to a new file on this machine.
+    fn export(&self, file: &str) {
+        let file = match file {
+            "" => format!("{}-{}.md", healix_core::brand::BIN_NAME, chrono::Local::now().format("%Y%m%d-%H%M%S")),
+            f => f.into(),
+        };
+        let (link, tx, me) = (self.link.clone(), self.tx.clone(), self.id.clone());
+        tokio::spawn(async move {
+            let work = async {
+                let path = std::path::absolute(&file)?;
+                let v = link.get("session.export", json!({"session": me})).await?;
+                let mut o = std::fs::OpenOptions::new();
+                // Never over something that is there.
+                o.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                let mut f = o.open(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+                std::io::Write::write_all(&mut f, ops::transcript(&v).as_bytes())?;
+                anyhow::Ok(path)
+            };
+            let _ = tx.send(Msg::Print(match work.await {
+                Ok(p) => dim(&format!("→ {}", p.display())),
+                Err(e) => red(&view::clean(&format!("{e:#}"))),
+            }));
+        });
+    }
+
+    /// Whether the server can do something, saying so if not.
+    fn need(&mut self, what: &str) -> bool {
+        let ok = self.can(what);
+        if !ok {
+            let n = self.app.lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]);
+            self.print(yellow(&n));
+        }
+        ok
     }
     fn can(&self, what: &str) -> bool {
         self.link.hello().capabilities.iter().any(|c| c == what)
@@ -972,6 +1120,25 @@ impl Chat<'_> {
                 Some(("delete" | "search" | "show", _)) => self.words(cmd, line),
                 _ => self.words(cmd, &format!("memory search {rest}")),
             },
+            "undo" | "redo" | "diff" if rest.is_empty() => {
+                if self.need("undo") {
+                    let me = json!({"session": me});
+                    let head = self.t(if cmd == "undo" { "chat.undone" } else { "chat.redone" });
+                    let show = move |v: Value| Some(format!("{}\n{}", green(&head), ops::undone(&v)));
+                    match cmd {
+                        "undo" => self.call("session.undo", me, show),
+                        "redo" => self.call("session.redo", me, show),
+                        _ => self.query("session.changes", me, |v| ops::changes(&v, 400)),
+                    }
+                }
+            }
+            "export" => self.export(rest),
+            "update" => return self.leave(Outcome::Update),
+            "a2a" if rest.is_empty() => {
+                let t = crate::local::a2a_list(self.app).1;
+                self.print(t);
+            }
+            "mcp" => self.mcp(rest, line),
             "skills" => self.query("skill.list", json!({"session": me}), |v| {
                 view::list(
                     &v["skills"],
@@ -1005,6 +1172,41 @@ impl Chat<'_> {
         None
     }
 
+    fn mcp(&mut self, rest: &str, line: &str) {
+        if !self.need("mcp") {
+            return;
+        }
+        let me = json!({"session": self.id});
+        match rest.split_once(char::is_whitespace).map_or((rest, ""), |(c, n)| (c, n.trim())) {
+            ("", _) | ("list", "") => {
+                let seen = self.proposed.clone();
+                self.query("mcp.list", me, move |v| {
+                    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                    for s in v.as_array().into_iter().flatten().filter(|s| !s["fingerprint"].is_null()) {
+                        seen.insert(s["server"].as_str().unwrap_or("").into(), s["fingerprint"].clone());
+                    }
+                    ops::mcp_list(&v)
+                });
+            }
+            (c @ ("approve" | "deny"), name) if !name.is_empty() => {
+                let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
+                let Some(fingerprint) = seen else {
+                    let m = self.t("chat.mcp_look_first");
+                    return self.print(yellow(&m));
+                };
+                let allow = c == "approve";
+                let done = self.t(if allow { "chat.mcp_approved" } else { "chat.mcp_denied" });
+                let p = json!({"session": self.id, "name": name, "fingerprint": fingerprint, "allow": allow});
+                self.call("mcp.decide", p, move |_| Some(dim(&done)));
+            }
+            ("add" | "remove", _) => {
+                let m = self.app.lang.tf("chat.mcp_outside", &[("program", healix_core::brand::BIN_NAME)]);
+                self.print(yellow(&m));
+            }
+            _ => self.words("mcp", line),
+        }
+    }
+
     /// A command as on the command line.
     fn words(&mut self, cmd: &str, line: &str) {
         let words =
@@ -1014,6 +1216,9 @@ impl Chat<'_> {
             Err(e) => {
                 let unknown =
                     Slash::try_parse_from([cmd]).is_err_and(|e| e.kind() == clap::error::ErrorKind::InvalidSubcommand);
+                if unknown && self.custom(cmd, line[cmd.len()..].trim()) {
+                    return;
+                }
                 let t =
                     if unknown { self.app.lang.tf("chat.unknown_command", &[("command", cmd)]) } else { e.to_string() };
                 self.print(yellow(t.trim_end()));
@@ -1046,9 +1251,11 @@ impl Chat<'_> {
         if word.starts_with('/') && first == word {
             let v: Vec<String> = HELP
                 .iter()
-                .map(|(c, _)| c.split(' ').next().unwrap_or(c).to_string())
+                .map(|(c, _)| c.split([' ', ',']).next().unwrap_or(c).to_string())
+                .chain(self.commands.iter().map(|c| format!("/{c}")))
                 .filter(|c| c.starts_with(&word))
                 .collect();
+            let v: Vec<String> = v.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
             self.offer(v);
         } else if self.asking_switch || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume") {
             let (link, tx) = (self.link.clone(), self.tx.clone());
@@ -1067,7 +1274,9 @@ impl Chat<'_> {
             let root = std::path::PathBuf::from(self.info["workspace"].as_str().unwrap_or("."));
             let tx = self.tx.clone();
             tokio::task::spawn_blocking(move || {
-                let (dir, part) = word.rsplit_once('/').map_or(("", word.as_str()), |(d, p)| (d, p));
+                // `@path` in a prompt names a file as well.
+                let (at, word) = word.strip_prefix('@').map_or(("", word.as_str()), |w| ("@", w));
+                let (dir, part) = word.rsplit_once('/').unwrap_or(("", word));
                 let keep = word[..word.len() - part.len()].to_string();
                 let mut v: Vec<String> = std::fs::read_dir(root.join(if keep == "/" { "/" } else { dir }))
                     .into_iter()
@@ -1076,7 +1285,7 @@ impl Chat<'_> {
                     .take(5000)
                     .filter_map(|e| {
                         let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
-                        Some(format!("{keep}{n}{}", if e.path().is_dir() { "/" } else { "" }))
+                        Some(format!("{at}{keep}{n}{}", if e.path().is_dir() { "/" } else { "" }))
                     })
                     .collect();
                 v.sort();
@@ -1149,6 +1358,11 @@ pub async fn session_loop(
                 eprintln!("{}", yellow(&view::clean(&m)));
                 return Ok(conn);
             }
+            Outcome::Update => match crate::update::from_chat(app, &conn.kind, &session).await {
+                Ok(true) => return Ok(conn),
+                Ok(false) => {}
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            },
             Outcome::Edit(what) => edit(app, &conn, &session, &what).await,
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,

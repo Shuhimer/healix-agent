@@ -55,7 +55,8 @@ Enter를 항상 "끝난 뒤 실행"으로 쓰려면
 
 `healix resume` 또는 대화 중 `/history`로 목록을 엽니다. 입력하면 검색되고,
 Enter는 열기, Ctrl+R은 제목 변경, Ctrl+B는 브랜치 생성, Ctrl+X는 보관,
-Ctrl+D는 삭제입니다. 제목은 최근 프롬프트와 응답 5건을 모델이 요약해 짓고,
+Ctrl+D는 삭제입니다. 처음에는 현재 디렉터리의 세션만 보이고, Tab으로 전체와
+전환합니다. 제목은 최근 프롬프트와 응답 5건을 모델이 요약해 짓고,
 직접 바꾼 제목은 그대로 둡니다.
 
 ## 긴 대화 줄이기
@@ -67,9 +68,60 @@ Ctrl+D는 삭제입니다. 제목은 최근 프롬프트와 응답 5건을 모�
 
 모델 서버가 응답하지 않으면 간격을 늘려 가며 최대 10번 다시 시도합니다.
 
+## 변경 확인과 되돌리기
+
+| 입력 | 결과 |
+| --- | --- |
+| `/diff` | 에이전트가 파일에서 바꾼 내용 |
+| `/undo` | 파일을 바꾼 가장 최근 요청의 변경을 되돌림. 다시 입력하면 그 앞 요청 |
+| `/redo` | 되돌린 변경을 다시 적용 |
+| `!git status` | 명령을 직접 실행. 에이전트도 출력을 봅니다 |
+| `/export 대화.md` | 대화를 새 파일로 저장 |
+
+`/undo`는 에이전트가 파일 도구로 바꾼 것만 되돌립니다. 에이전트가 실행한
+프로그램이 바꾼 파일은 git으로 되돌리세요. 그 뒤에 누군가 파일을 고쳤다면
+아무것도 되돌리지 않고 이유를 알려 줍니다.
+
+## 나만의 명령
+
+Markdown 파일 하나가 명령 하나입니다. 설정 파일 옆 `commands/fix.md`는 어디서나
+`/fix`로, 프로젝트의 `.healix/commands/`나 `.claude/commands/`에 두면 그
+프로젝트에서만 쓸 수 있습니다. 본문의 `$ARGUMENTS`는 명령 뒤에 쓴 내용 전체,
+`$1`부터 `$9`는 단어 하나씩입니다. `/commands`로 목록을 봅니다. 스킬도
+`/스킬이름`으로 실행합니다. `/init`은 `AGENTS.md`를 작성하고, `/review`는 변경
+내용에서 실수를 찾습니다. `@` 뒤에서 Tab을 누르면 파일 이름이 완성됩니다.
+
+## MCP 서버와 외부 에이전트(A2A)
+
+```sh
+healix mcp add files -- npx -y some-server --root .
+healix mcp add tickets https://tickets.example/mcp --token env:TICKETS_TOKEN
+healix mcp test tickets          # 연결해서 도구 목록 확인
+healix mcp list
+
+healix a2a add translator https://agents.example --token env:TRANSLATOR_TOKEN
+healix a2a show translator       # 무엇을 할 수 있는지 확인
+```
+
+추가하면 다음 요청부터 사용합니다. `--scope project`를 붙이면 프로젝트의
+`.mcp.json`에 저장합니다. 프로젝트에 들어 있던 서버는 승인하기 전에는 실행하지
+않습니다. 대화에 안내가 나오면 `/mcp show 이름`으로 내용을 보고
+`/mcp approve 이름`으로 승인하세요. 승인하면 그 프로그램이 내 권한으로
+실행됩니다. 내용이 바뀌면 다시 묻습니다.
+
+외부 에이전트에 보내는 메시지는 이 컴퓨터 밖으로 나가므로 보낼 때마다 먼저
+묻습니다. 토큰은 값이 아니라 `env:이름`처럼 있는 곳만 적습니다.
+
 ## 업데이트
 
-npm으로 설치했다면 새 버전을 스스로 찾아 프로그램을 종료할 때 설치합니다.
+npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작할 때 물어봅니다.
+
+1. **지금 업데이트**: 설치한 뒤 하려던 작업을 이어서 시작합니다.
+2. **나중에**(Enter): 하루 뒤에 다시 묻습니다. 그동안은 알림만 표시합니다.
+3. **이 버전 건너뛰기**: 다음 버전이 나올 때까지 알리지 않습니다.
+
+대화 중에는 `/update`로 설치하고 그 대화로 돌아올 수 있습니다. 묻지 않고 종료할
+때 설치하게 하려면 `healix config set updates.mode auto`를 실행하세요.
 `healix update`는 바로 설치하고, `healix update --restart`는 데몬도 새 버전으로
 다시 시작합니다. 끄려면 `healix config set updates.mode off`를 실행하세요.
 

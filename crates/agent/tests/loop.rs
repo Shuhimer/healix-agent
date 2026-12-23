@@ -395,7 +395,7 @@ async fn session_scope_approval_is_remembered() {
 #[test]
 fn every_tool_has_a_valid_contract() {
     let e = env(json!([]), Approval::Once);
-    let tools = e.rt.registry.all();
+    let tools = e.rt.registry.all(&e.ws());
     assert!(tools.len() >= 30);
     for t in tools {
         assert!(!t.description.is_empty() && !t.output.is_empty());

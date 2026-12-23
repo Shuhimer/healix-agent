@@ -265,6 +265,7 @@ fn updates_are_found_and_requested() {
 #[test]
 fn a_new_version_is_installed_after_the_work() {
     let e = Env::new();
+    e.ok(&["config", "set", "updates.mode", "auto"]);
     let launcher = e.dir.path().join("launcher.sh");
     std::fs::write(&launcher, "echo 99.0.0").unwrap();
     let request = e.dir.path().join("request.json");

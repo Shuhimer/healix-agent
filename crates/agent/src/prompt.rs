@@ -48,6 +48,7 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
         }
     };
     let _ = writeln!(p, "- Permission profile: {mode}");
+    p.push_str("- `@path` in a message of the operator names a file or directory of the workspace\n");
 
     let lang = &rt.config.language.conversation;
     if lang == "auto" {
@@ -65,7 +66,7 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
 
     let loaded = s.live().activated.clone();
     let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
-    for t in rt.registry.all() {
+    for t in rt.registry.all(&s.workspace) {
         if !t.core && !loaded.contains(&t.name) && rt.tool_allowed(s, &t.name) {
             groups.entry(t.category).or_default().push(t.name.clone());
         }
@@ -112,7 +113,8 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
 }
 
 fn project_instructions(s: &Session) -> Option<String> {
-    let text = std::fs::read_to_string(s.workspace.join("AGENTS.md")).ok()?;
+    // The first that exists; the second often only points to the first.
+    let text = ["AGENTS.md", "CLAUDE.md"].iter().find_map(|f| std::fs::read_to_string(s.workspace.join(f)).ok())?;
     Some(healix_core::text::truncate_middle(&text, 16_000).0)
 }
 

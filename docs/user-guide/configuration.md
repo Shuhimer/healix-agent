@@ -368,10 +368,29 @@ A server with `command` or `url`.
 | `url` | `""` | Streamable HTTP endpoint; used when `command` is empty. |
 | `env` | `{}` |  |
 | `auth_token` |  | Secret reference sent as a bearer token to an HTTP server. |
+| `headers` | `{}` | Sent with every request to an HTTP server; may be secret references. |
 | `enabled` | `true` |  |
 | `risk` | `"R3"` | Risk class of this server's tools unless overridden. |
 | `tool_risk` | `{}` |  |
 | `timeout_secs` | `60` |  |
+
+`healix mcp add` writes these. Changes to `mcp` and `a2a` take effect with the
+next prompt; everything else needs a restart of the daemon.
+
+### `a2a.NAME`
+
+An agent elsewhere that speaks the Agent2Agent protocol. `healix a2a add`
+writes these.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `url` | `""` | Address of the agent, or of its card. |
+| `description` | `""` | When to use it, for the model. Empty: what the agent says of itself. |
+| `auth_token` |  | Secret reference sent as a bearer token. |
+| `headers` | `{}` | Sent with every request; may be secret references. |
+| `enabled` | `true` |  |
+| `risk` | `"R3"` | Risk class of a message to this agent. |
+| `timeout_secs` | `60` | Limit for one request. Longer work is asked for again. |
 
 ### `profiles.NAME`
 
@@ -450,6 +469,6 @@ See [installation](../installation/README.md#updates).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"auto"` | `auto`: install a new version when the program ends. `notify`: only say that there is one. `off`: do not look. |
+| `mode` | `"ask"` | `ask`: say that there is a new version and ask whether to install it. `auto`: install it when the program ends. `notify`: only say that there is one. `off`: do not look. |
 | `minimum_version` | `""` | Never install an older version than this. `minimumVersion` sets it too. |
 

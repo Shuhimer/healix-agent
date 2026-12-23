@@ -4,10 +4,12 @@ use crate::cli::*;
 use crate::connect::{App, Exit, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
+use healix_agent::a2a;
 use healix_agent::skills::{self, Skills};
 use healix_client::Connector;
 use healix_client::transport::{Local, Remote};
-use healix_core::{Config, brand, settings};
+use healix_core::config::A2aConfig;
+use healix_core::{Config, brand, mcp_json, settings};
 use healix_providers::{ChatRequest, Message, ToolSpec};
 use healix_storage::Db;
 use serde_json::{Value, json};
@@ -642,4 +644,251 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+// ---- MCP servers and agents elsewhere ----
+
+/// Settings must not hold a secret, and neither must a file of the project.
+fn no_secret(name: &str, value: &str, project: bool) -> Result<()> {
+    let n = name.to_lowercase();
+    let secret =
+        ["token", "secret", "password", "key", "authorization", "cookie", "credential"].iter().any(|w| n.contains(w))
+            || healix_core::redact::redact(value) != value;
+    let refers = if project { value.contains("${") } else { healix_core::secret::validate(value).is_ok() };
+    if secret && !refers {
+        let how = if project { "${VARIABLE}" } else { "env:VARIABLE, file:PATH or command:PROGRAM" };
+        bail!(Exit(
+            exit::USAGE,
+            format!("{name} looks like a secret, which is not written to a file; say where it is: {how}")
+        ));
+    }
+    Ok(())
+}
+
+fn may_change() -> Result<()> {
+    if crate::update::by_agent() {
+        bail!("the agent may not change what it can reach");
+    }
+    Ok(())
+}
+
+/// Add or remove an MCP server. The result is for `say`.
+pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
+    may_change()?;
+    let file = std::env::current_dir()?.join(mcp_json::FILE);
+    let program = brand::BIN_NAME;
+    let change = |name: &str, server: Option<Value>| -> Result<()> {
+        let old = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            r => r.with_context(|| file.display().to_string())?,
+        };
+        let new = mcp_json::change(&old, name, server).map_err(anyhow::Error::msg)?;
+        std::fs::write(&file, new).with_context(|| file.display().to_string())
+    };
+    match cmd {
+        McpCmd::Add { name, target, scope, env, header, token, risk } => {
+            let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            if name.is_empty() || name.len() > 40 || name.contains("__") || !name.chars().all(ok) {
+                bail!(Exit(exit::USAGE, "use letters, digits, - and _ for the name".into()));
+            }
+            let web = target[0].starts_with("https://") || target[0].starts_with("http://");
+            if web && (target.len() > 1 || !env.is_empty()) || !web && (!header.is_empty() || token.is_some()) {
+                bail!(Exit(
+                    exit::USAGE,
+                    "an address takes --header and --token, a program takes arguments and --env".into()
+                ));
+            }
+            let project = scope == Scope::Project;
+            for (k, v) in env.iter().chain(&header) {
+                no_secret(k, v, project)?;
+            }
+            let map = |v: &[(String, String)]| {
+                v.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>()
+            };
+            if project {
+                if token.is_some() {
+                    bail!(Exit(exit::USAGE, "in a project use --header 'Authorization=Bearer ${VARIABLE}'".into()));
+                }
+                let server = if web {
+                    json!({"type": "http", "url": target[0], "headers": map(&header)})
+                } else {
+                    json!({"type": "stdio", "command": target[0], "args": target[1..], "env": map(&env)})
+                };
+                change(&name, Some(server))?;
+                // Who writes it here has looked at it.
+                let place = json!({"workspace": std::env::current_dir()?});
+                let conn = app.open("command").await?;
+                let r = async {
+                    let all = conn.link.get("mcp.list", place.clone()).await?;
+                    let it = all
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|s| s["server"] == name.as_str() && !s["fingerprint"].is_null());
+                    let mut p = place;
+                    p["name"] = json!(name);
+                    p["fingerprint"] = it.map(|s| s["fingerprint"].clone()).unwrap_or_default();
+                    p["allow"] = json!(true);
+                    conn.link.act("mcp.decide", p).await
+                }
+                .await;
+                conn.close().await;
+                r?;
+                let t = format!(
+                    "added to {}; others are asked before it is used. Check it with `{program} mcp test {name}`",
+                    file.display()
+                );
+                return Ok((json!({"added": name, "file": file}), t));
+            }
+            let mut s = json!({"risk": risk});
+            if web {
+                s["url"] = json!(target[0]);
+                s["headers"] = json!(map(&header));
+                if let Some(t) = token {
+                    s["auth_token"] = json!(t);
+                }
+            } else {
+                s["command"] = json!(target);
+                s["env"] = json!(map(&env));
+            }
+            if let Some(o) = s.as_object_mut() {
+                o.retain(|_, v| v.as_object().is_none_or(|m| !m.is_empty()));
+            }
+            app.edit_config(|d| {
+                d[settings::OWN]["mcp"][&name] = s;
+                Ok(())
+            })?;
+            Ok((
+                json!({"added": name}),
+                format!("added; used from the next prompt. Check it with `{program} mcp test {name}`"),
+            ))
+        }
+        McpCmd::Remove { name, scope: Scope::Project } => {
+            change(&name, None)?;
+            Ok((json!({"removed": name}), "removed".into()))
+        }
+        McpCmd::Remove { name, .. } => {
+            remove_entry(app, "mcp", &name)?;
+            Ok((json!({"removed": name}), "removed".into()))
+        }
+        _ => bail!("nothing to change"),
+    }
+}
+
+fn remove_entry(app: &App, part: &str, name: &str) -> Result<()> {
+    app.edit_config(|d| {
+        let all = d[settings::OWN][part].as_object_mut();
+        all.and_then(|o| o.shift_remove(name))
+            .with_context(|| format!("there is no {name:?} in {}.{part}", settings::OWN))?;
+        Ok(())
+    })
+}
+
+/// The registered agents, as the file says now.
+pub fn a2a_list(app: &App) -> (Value, String) {
+    let all = Config::load(&app.paths.config_file()).map(|c| c.a2a).unwrap_or_else(|_| app.config.a2a.clone());
+    let v: Vec<Value> = all
+        .iter()
+        .map(|(n, a)| json!({"name": n, "url": a.url, "risk": a.risk, "enabled": a.enabled, "description": a.description}))
+        .collect();
+    let v = json!(v);
+    let t = view::list(
+        &v,
+        &[("name", "AGENT"), ("url", "ADDRESS"), ("risk", "RISK"), ("enabled", "ON"), ("description", "DESCRIPTION")],
+    );
+    (v, t)
+}
+
+pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let get =
+        |name: &str| app.config.a2a.get(name).cloned().with_context(|| format!("no agent {name:?} is registered"));
+    let show = |c: &a2a::Card| {
+        let v = c.json();
+        let mut t = format!(
+            "{} {}\n{}",
+            view::bold(&view::cell(&v["name"])),
+            view::cell(&v["version"]),
+            view::cell(&v["description"])
+        );
+        for k in &c.skills {
+            t.push_str(&format!("\n  {} — {}", view::cyan(&view::cell(&k["name"])), view::cell(&k["description"])));
+        }
+        t + &view::dim(&format!("\n{} · A2A {}", view::cell(&v["endpoint"]), view::cell(&v["protocol"])))
+    };
+    let mut work = None;
+    match cmd {
+        A2aCmd::List => {
+            let (v, t) = a2a_list(app);
+            app.say(&v, &t);
+        }
+        A2aCmd::Add { name, url, token, header, description, risk } => {
+            may_change()?;
+            for (k, v) in &header {
+                no_secret(k, v, false)?;
+            }
+            let c = A2aConfig {
+                url,
+                auth_token: token,
+                headers: header.into_iter().collect(),
+                description: description.unwrap_or_default(),
+                risk,
+                ..Default::default()
+            };
+            let mut v = json!({"url": c.url, "risk": c.risk});
+            if c.auth_token.is_some() {
+                v["auth_token"] = json!(c.auth_token);
+            }
+            if !c.headers.is_empty() {
+                v["headers"] = json!(c.headers);
+            }
+            if !c.description.is_empty() {
+                v["description"] = json!(c.description);
+            }
+            app.edit_config(|d| {
+                d[settings::OWN]["a2a"][&name] = v;
+                Ok(())
+            })?;
+            match a2a::card(&app.config, &c, &stop).await {
+                Ok(card) => app.say(&json!({"added": name, "card": card.json()}), &format!("added\n{}", show(&card))),
+                Err(e) => {
+                    let m = view::clean(&format!("{e:#}"));
+                    app.say(
+                        &json!({"added": name, "problem": m}),
+                        &view::yellow(&format!("added, but it does not answer yet: {m}")),
+                    );
+                }
+            }
+        }
+        A2aCmd::Remove { name } => {
+            may_change()?;
+            remove_entry(app, "a2a", &name)?;
+            app.say(&json!({"removed": name}), "removed");
+        }
+        A2aCmd::Show { name } => {
+            let c = a2a::card(&app.config, &get(&name)?, &stop).await?;
+            app.say(&c.json(), &show(&c));
+        }
+        A2aCmd::Send { name, message, task, context, wait } => {
+            may_change()?;
+            let text = message.join(" ");
+            let m = a2a::Send {
+                text: &text,
+                task: task.as_deref(),
+                context: context.as_deref(),
+                wait: std::time::Duration::from_secs(wait),
+            };
+            work = Some(a2a::send(&app.config, &get(&name)?, m, &stop).await?);
+        }
+        A2aCmd::Task { name, task, cancel: true } => {
+            may_change()?;
+            work = Some(a2a::stop(&app.config, &get(&name)?, &task, &stop).await?);
+        }
+        A2aCmd::Task { name, task, .. } => {
+            work = Some(a2a::task(&app.config, &get(&name)?, &task, Default::default(), &stop).await?);
+        }
+    }
+    let Some(v) = work else { return Ok(0) };
+    app.say(&v, &view::clean(&a2a::describe(&v)));
+    Ok(if matches!(v["state"].as_str(), Some("failed" | "rejected")) { exit::FAILED } else { 0 })
 }

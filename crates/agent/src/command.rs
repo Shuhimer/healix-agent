@@ -513,7 +513,8 @@ fn own_command(args: &[String]) -> Verdict {
         a.as_slice(),
         ["version" | "doctor", ..] | ["daemon" | "service", "status"] | [_, "list" | "show" | "logs" | "status"]
     );
-    if read {
+    // What follows `run` is a prompt.
+    if read && a[0] != "run" {
         (Risk::R1, format!("{}: read-only command", brand::BIN_NAME))
     } else {
         (Risk::R5, format!("the agent may not operate {} itself", brand::BIN_NAME))

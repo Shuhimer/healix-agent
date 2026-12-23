@@ -476,6 +476,9 @@ impl Server {
                 }
             });
         }
+        // The same after an interruption, so that all of the work is one.
+        let prompt = t["prompt"].as_str().unwrap_or("");
+        session.live().turn = Some(healix_agent::session::Turn::new(&id, &info.id, prompt));
         let cancel = CancellationToken::new();
         let reason = Arc::new(Mutex::new(None));
         lock(&self.running).insert(

@@ -14,6 +14,8 @@ pub struct Out<'a> {
     /// Ask for confirmation; `None` when nobody can answer.
     pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub write: &'a (dyn Fn(&str) + Sync),
+    /// The directory or session that is meant if none is named.
+    pub place: Value,
 }
 impl Out<'_> {
     fn put(&self, v: &Value, text: impl FnOnce(&Value) -> String) {
@@ -36,6 +38,114 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
 pub fn rename(session: &str, to: &str) -> Value {
     let key = if to.contains(char::is_whitespace) { "title" } else { "name" };
     json!({"session": session, key: to})
+}
+
+/// Commands of a conversation that are prompts.
+pub fn commands(v: &Value) -> String {
+    let mut t = view::list(
+        &v["commands"],
+        &[("name", "COMMAND"), ("hint", "ARGUMENTS"), ("description", "DESCRIPTION"), ("source", "SOURCE")],
+    );
+    for p in v["problems"].as_array().into_iter().flatten() {
+        t.push_str(&format!("\n{}", view::yellow(&view::cell(p))));
+    }
+    t
+}
+
+/// Changed files with at most `most` lines of difference.
+pub fn changes(v: &Value, most: usize) -> String {
+    let mut out = vec![];
+    for f in v.as_array().into_iter().flatten() {
+        let since = if f["changed_since"] == true { view::yellow(" (changed since)") } else { String::new() };
+        out.push(format!("{} {}{since}", view::cell(&f["state"]), view::bold(&view::cell(&f["path"]))));
+        for l in view::clean(f["diff"].as_str().unwrap_or("")).lines() {
+            out.push(match l.as_bytes().first() {
+                Some(b'+') => view::green(l),
+                Some(b'-') => view::red(l),
+                Some(b'@') => view::cyan(l),
+                _ => l.into(),
+            });
+        }
+    }
+    if out.is_empty() {
+        return "(no changes by the agent)".into();
+    }
+    if out.len() > most {
+        let more = out.len() - most;
+        out.truncate(most);
+        out.push(view::dim(&format!("… {more} more lines")));
+    }
+    out.join("\n")
+}
+
+pub fn undone(v: &Value) -> String {
+    let files: Vec<String> = v["files"].as_array().into_iter().flatten().map(view::cell).collect();
+    let of = v["prompt"].as_str().filter(|p| !p.is_empty()).map(|p| format!("  ({})", view::clean(p)));
+    format!("{}{}", files.join("\n"), view::dim(&of.unwrap_or_default()))
+}
+
+pub fn mcp_list(v: &Value) -> String {
+    let mut t = view::list(
+        v,
+        &[
+            ("server", "SERVER"),
+            ("scope", "FROM"),
+            ("state", "STATE"),
+            ("tools", "TOOLS"),
+            ("target", "STARTS"),
+            ("error", "PROBLEM"),
+        ],
+    );
+    for s in v.as_array().into_iter().flatten().filter(|s| s["state"] == "unapproved") {
+        let n = view::cell(&s["server"]);
+        t.push_str(&view::yellow(&format!("\n{n} is proposed by this project and not used until `mcp approve {n}`")));
+    }
+    t
+}
+
+async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
+    let list = async || link.get("mcp.list", out.place.clone()).await;
+    let find = async |name: &str| -> Result<Value> {
+        let v = list().await?;
+        let mut all = v.as_array().cloned().unwrap_or_default().into_iter();
+        all.find(|s| s["server"] == name).with_context(|| format!("no MCP server {name:?} here; see `mcp list`"))
+    };
+    match cmd {
+        McpCmd::List => out.put(&list().await?, mcp_list),
+        McpCmd::Show { name } => {
+            let v = find(&name).await?;
+            out.put(&v, |v| view::clean(&serde_json::to_string_pretty(v).unwrap_or_default()));
+        }
+        McpCmd::Test { name } => {
+            let v = link.act("mcp.test", merge(out.place.clone(), json!({"name": name}))).await?;
+            out.put(&v, |v| {
+                let t: Vec<String> = v["tools"].as_array().into_iter().flatten().map(view::cell).collect();
+                format!("{} {} tools: {}", view::green("✓"), t.len(), t.join(", "))
+            });
+        }
+        McpCmd::Approve { .. } | McpCmd::Deny { .. } => {
+            let (name, allow, yes) = match cmd {
+                McpCmd::Approve { name, yes } => (name, true, yes),
+                McpCmd::Deny { name } => (name, false, true),
+                _ => return Ok(0),
+            };
+            let v = find(&name).await?;
+            if v["fingerprint"].is_null() {
+                bail!("{name} is a server of your own settings; there is nothing to decide");
+            }
+            let entry = view::clean(&serde_json::to_string_pretty(&v["entry"]).unwrap_or_default());
+            let q =
+                format!("{entry}\nThis comes from the project. Let {} use it here?", healix_core::brand::DISPLAY_NAME);
+            if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
+                bail!(Exit(exit::USAGE, "not approved; confirm, or use --yes".into()));
+            }
+            let p = json!({"name": name, "fingerprint": v["fingerprint"], "allow": allow});
+            let v = link.act("mcp.decide", merge(out.place.clone(), p)).await?;
+            out.done(&v, if allow { "approved; used from the next prompt" } else { "refused" });
+        }
+        McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!("servers are added and removed on this machine only"),
+    }
+    Ok(0)
 }
 
 /// Let a person change a text in their editor. `None` if it stays the same.
@@ -653,6 +763,8 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             }
             MemoryCmd::Delete { id } => act!("memory.delete", json!({"id": id}), "deleted"),
         },
+        Op::Mcp { cmd } => return mcp(link, cmd, out).await,
+        Op::Commands => get!("command.list", out.place.clone(), commands),
         Op::Tools => get!("tool.list", json!({}), |v| view::list(
             v,
             &[("name", "NAME"), ("category", "CATEGORY"), ("risk", "MIN RISK"), ("description", "DESCRIPTION")]
@@ -942,6 +1054,18 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 }
                 None => (out.write)(&t),
             }
+        }
+        SessionCmd::Changes { session } => {
+            let v = link.get("session.changes", json!({"session": session})).await?;
+            out.put(&v, |v| changes(v, usize::MAX));
+        }
+        SessionCmd::Undo { session } => {
+            let v = link.act("session.undo", json!({"session": session})).await?;
+            out.put(&v, undone);
+        }
+        SessionCmd::Redo { session } => {
+            let v = link.act("session.redo", json!({"session": session})).await?;
+            out.put(&v, undone);
         }
         SessionCmd::History { session, limit } => {
             let v = link.get("session.history", json!({"session": session, "limit": limit})).await?;

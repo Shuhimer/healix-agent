@@ -1,5 +1,6 @@
 //! The agent loop.
 use crate::context;
+use crate::external::External;
 use crate::mcp::Mcp;
 use crate::policy::{Decision, PolicyEngine, Risk};
 use crate::session::{Live, Session, SessionInfo, Sessions};
@@ -33,6 +34,7 @@ pub struct Runtime {
     pub procs: ProcessManager,
     pub skills: Skills,
     pub mcp: Mcp,
+    pub external: External,
     pub subagents: Subagents,
     pub host: HostInfo,
     pub shell: Option<Shell>,
@@ -113,8 +115,6 @@ enum Prep {
 
 impl Runtime {
     pub fn new(config: Config, paths: Paths, db: Db) -> Result<Arc<Self>> {
-        let mut scrub = config.execution.scrub_env.clone();
-        scrub.extend(config.secret_env_names());
         let rt = Self {
             sessions: Sessions { db: db.clone() },
             router: ModelRouter::new(config.clone()),
@@ -122,7 +122,8 @@ impl Runtime {
             registry: Registry::default(),
             procs: ProcessManager::default(),
             skills: Skills::new(&paths, db.clone()),
-            mcp: Mcp::new(&config, scrub),
+            mcp: Mcp::default(),
+            external: External::new(&config, paths.config_file()),
             subagents: Subagents::default(),
             host: healix_platform::host::info(),
             shell: Shell::select(&config.execution.shell).ok(),
@@ -133,11 +134,6 @@ impl Runtime {
             db,
         };
         tools::register(&rt.registry);
-        if !rt.mcp.is_empty() {
-            for t in crate::mcp::resource_tools() {
-                rt.registry.add(t);
-            }
-        }
         Ok(Arc::new(rt))
     }
 
@@ -149,7 +145,7 @@ impl Runtime {
         spec.max_output = e.max_output_bytes;
         spec.encoding = e.encoding.clone();
         spec.scrub = e.scrub_env.clone();
-        spec.scrub.extend(self.config.secret_env_names());
+        spec.scrub.extend(self.external.current().secret_env.iter().cloned());
         // First, so that a call can replace them.
         let general = self.config.shared.env.iter().map(|(k, v)| (k.clone(), v.clone()));
         spec.env.splice(0..0, general);
@@ -218,9 +214,11 @@ impl Runtime {
             self.sessions.set_objective(&s.id, &redact(input))?;
             self.sessions.append(&s.id, &Message::user(redact(input)))?;
         }
-        if !self.mcp.is_empty() {
-            self.mcp.connect_all(self).await;
+        if s.depth == 0 && !input.is_empty() {
+            s.live().turn = Some(crate::session::Turn::new(&new_id("turn"), &s.id, input));
         }
+        self.mcp.connect_all(self, &s.workspace).await;
+        crate::a2a::offer(self);
         let r = self.run_loop(task, s, ui, cancel).await;
         if !matches!(&r, Ok(o) if o.stop == StopKind::Paused) {
             self.checkpoint(s, "idle", 0)?;
@@ -472,7 +470,7 @@ impl Runtime {
     fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
         let on = s.live().activated.clone();
         self.registry
-            .all()
+            .all(&s.workspace)
             .iter()
             .filter(|t| (t.core || on.contains(&t.name)) && self.tool_allowed(s, &t.name))
             .map(|t| t.spec())
@@ -509,7 +507,7 @@ impl Runtime {
                 let ctx = self.ctx(s, ui, cancel, &call);
                 let quiet = self
                     .registry
-                    .get(&call.name)
+                    .get(&call.name, &s.workspace)
                     .is_some_and(|t| call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates);
                 if !quiet {
                     self.flush(s, &mut batch, ui, cancel).await?;
@@ -563,8 +561,9 @@ impl Runtime {
         if cancel.is_cancelled() {
             return fail(call, "NOT EXECUTED: cancelled by the operator.".into());
         }
-        let Some(tool) = self.registry.get(&call.name) else {
-            let near: Vec<String> = self.registry.search(&call.name, 3).iter().map(|t| t.name.clone()).collect();
+        let Some(tool) = self.registry.get(&call.name, &s.workspace) else {
+            let near: Vec<String> =
+                self.registry.search(&call.name, 3, &s.workspace).iter().map(|t| t.name.clone()).collect();
             let m = format!(
                 "There is no tool named {:?}. Similar: {}. Use tool_search to find tools.",
                 call.name,
@@ -775,7 +774,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn invoke(
+    async fn perform(
         self: &Arc<Self>,
         s: &Arc<Session>,
         call: &ToolCall,
@@ -829,6 +828,22 @@ impl Runtime {
             params![exec_id, if out.is_error { "error" } else { "ok" }, ms as i64, now()],
         )?;
         tracing::info!(session = %s.id, tool = %tool.name, ok = !out.is_error, ms, "{summary}");
+        Ok(out)
+    }
+
+    /// Run a call and prepare its result for the model.
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        call: &ToolCall,
+        tool: &Tool,
+        exec_id: &str,
+        summary: &str,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        let mut out = self.perform(s, call, tool, exec_id, summary, ui, cancel).await?;
         if out.untrusted {
             out.text = prompt::untrusted(&tool.name, &out.text);
         }
@@ -844,6 +859,50 @@ impl Runtime {
             }
         }
         Ok(out)
+    }
+
+    /// Run a command line that the operator typed. They have decided by typing
+    /// it, so nothing is asked; what the policy forbids stays forbidden.
+    pub async fn operator_shell(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        command: &str,
+        user: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutput> {
+        let tool = self.registry.get("shell", &s.workspace).context("there is no shell tool")?;
+        let call = ToolCall {
+            id: new_id("call"),
+            name: tool.name.clone(),
+            arguments: json!({"command": command, "timeout_secs": self.config.execution.max_timeout_secs}),
+            invalid: None,
+        };
+        let ui: Arc<dyn Ui> = Arc::new(crate::ui::QuietUi);
+        let ctx = self.ctx(s, &ui, cancel, &call);
+        let a = tool.assessment(&call.arguments, &ctx);
+        let summary = redact(&a.summary);
+        let mut decision = self.policy.decide(&tool.name, &a, s.profile, &s.workspace);
+        if !matches!(decision, Decision::Deny { .. }) {
+            let hook =
+                self.hooks(s, "PreToolUse", &tool.name, Some(&a), crate::hooks::tool_input(&call), &ui, cancel).await;
+            decision = self.policy.conclude(decision, hook.verdict, a.risk);
+        }
+        let detail = json!({"summary": summary, "risk": a.risk, "session": s.id});
+        let actor = format!("user:{user}");
+        if let Decision::Deny { reason } = decision {
+            self.db.audit(&actor, "shell.denied", &tool.name, &detail)?;
+            anyhow::bail!("not run: {reason}");
+        }
+        let id = new_id("exe");
+        self.db.exec(
+            "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,summary,started_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'started',?8,?9)",
+            params![
+                id, s.id, call.id, tool.name, a.risk.to_string(), a.mutates,
+                healix_core::redact::redact_json(&call.arguments).to_string(), summary, now()
+            ],
+        )?;
+        self.db.audit(&actor, "shell.start", &tool.name, &detail)?;
+        self.perform(s, &call, &tool, &id, &summary, &ui, cancel).await
     }
 
     pub async fn shutdown(&self) {

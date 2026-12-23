@@ -3,6 +3,7 @@
 pub mod brand;
 pub mod config;
 pub mod i18n;
+pub mod mcp_json;
 pub mod paths;
 pub mod redact;
 pub mod secret;

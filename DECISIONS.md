@@ -41,3 +41,7 @@ one that replaces it.
 | 0034 | [Settings in the format of Claude Code](docs/adr/0034-settings-of-claude-code.md) |
 | 0035 | [Updates through npm](docs/adr/0035-updates-through-npm.md) |
 | 0036 | [Text that arrives during work](docs/adr/0036-text-during-work.md) |
+| 0037 | [Asking before an update](docs/adr/0037-asking-before-an-update.md) |
+| 0038 | [Servers that a project proposes](docs/adr/0038-servers-that-a-project-proposes.md) |
+| 0039 | [Agents elsewhere through A2A](docs/adr/0039-agents-elsewhere.md) |
+| 0040 | [Undoing changes of files](docs/adr/0040-undoing-changes-of-files.md) |

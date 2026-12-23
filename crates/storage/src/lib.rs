@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_learning.sql"),
     include_str!("migrations/003_sessions.sql"),
     include_str!("migrations/004_titles.sql"),
+    include_str!("migrations/005_file_changes.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several

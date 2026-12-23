@@ -1,7 +1,7 @@
 # Skills
 
 A skill is a Markdown file `NAME.md`, or a directory with `SKILL.md`, in
-`skills/` next to the configuration, or in `.healix/skills/` of a workspace.
+`skills/` next to the configuration, or in `.healix/skills/` or `.claude/skills/` of a workspace.
 
 ```markdown
 ---
@@ -16,9 +16,11 @@ max_risk: R2
 2. ...
 ```
 
+In a directory the name may be left out; it is that of the directory.
+
 The agent sees names and descriptions and loads the text when it fits.
 `max_risk` lowers what may be done while the skill is in use; nothing in a
-skill can raise it.
+skill can raise it. You can also start one yourself: `/nginx-recovery the web server`.
 
 ```sh
 healix skill validate ./nginx-recovery

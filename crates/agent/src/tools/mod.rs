@@ -1,7 +1,7 @@
 //! Built-in tools. Operational tools are registered by the `ops` crate.
 mod agent;
 mod exec;
-mod files;
+pub(crate) mod files;
 mod net;
 
 pub use exec::quote;

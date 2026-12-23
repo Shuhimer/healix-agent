@@ -1,7 +1,7 @@
 //! Choosing an earlier session, and keeping the list of them in order.
 use super::screen::{Live, RawMode, Screen};
 use crate::connect::{App, Conn, Kind};
-use crate::view::{self, cyan, dim, red, yellow};
+use crate::view::{self, bold, cyan, dim, red, yellow};
 use anyhow::Result;
 use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
@@ -28,17 +28,20 @@ fn title(s: &Value) -> String {
     }
 }
 
+/// Whether a session works in the current directory.
+fn ours(conn: &Conn, s: &Value) -> bool {
+    let here = std::env::current_dir().unwrap_or_default();
+    !matches!(conn.kind, Kind::Remote(_)) && s["workspace"].as_str().is_some_and(|w| Path::new(w) == here)
+}
+
 /// Sessions of this directory first, the latest on top.
 async fn load(conn: &Conn, all: bool) -> Result<Vec<Value>> {
     let v = conn.link.get("session.list", json!({"all": all})).await?;
     let mut v: Vec<Value> = v.as_array().cloned().unwrap_or_default();
     v.retain(|s| s["kind"] != "subagent");
-    let here = std::env::current_dir().unwrap_or_default();
-    let local = !matches!(conn.kind, Kind::Remote(_));
-    let ours = |s: &Value| local && s["workspace"].as_str().is_some_and(|w| Path::new(w) == here);
     v.sort_by(|a, b| {
-        ours(b)
-            .cmp(&ours(a))
+        ours(conn, b)
+            .cmp(&ours(conn, a))
             .then_with(|| b["updated_at"].as_str().unwrap_or("").cmp(a["updated_at"].as_str().unwrap_or("")))
     });
     Ok(v)
@@ -64,6 +67,8 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
     let t = |k: &str| app.lang.t(k);
     let mut all = false;
     let mut list = load(conn, all).await?;
+    // Tab switches between this directory and everywhere.
+    let mut only_here = list.iter().any(|s| ours(conn, s));
     let mut asking = Asking::Filter;
     let mut editor = Editor::default();
     let (mut at, mut note) = (0usize, String::new());
@@ -77,6 +82,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
         }
         let shown: Vec<&Value> = list
             .iter()
+            .filter(|s| !only_here || ours(conn, s))
             .filter(|s| {
                 let hay = format!("{} {} {}", title(s), s["workspace"].as_str().unwrap_or(""), s["id"]).to_lowercase();
                 filter.split_whitespace().all(|w| hay.contains(w))
@@ -84,7 +90,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             .collect();
         at = at.min(shown.len().saturating_sub(1));
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let (width, rows) = (usize::from(w.max(20)) - 1, usize::from(h).saturating_sub(5).clamp(3, 15));
+        let (width, rows) = (usize::from(w.max(20)) - 1, usize::from(h).saturating_sub(6).clamp(3, 15));
         let from = (at + 1).saturating_sub(rows);
         let mut lines: Vec<String> = shown
             .iter()
@@ -102,6 +108,9 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
         if shown.is_empty() {
             lines.push(dim(&t("history.none")));
         }
+        let mine = list.iter().filter(|s| ours(conn, s)).count().to_string();
+        let (key, total) = (if only_here { "history.here" } else { "history.everywhere" }, list.len().to_string());
+        lines.insert(0, bold(&text::fit(&app.lang.tf(key, &[("here", &mine), ("all", &total)]), width)));
         lines.push(if note.is_empty() { dim(&t("history.keys")) } else { note.clone() });
         let label = match asking {
             Asking::Filter => dim("/ "),
@@ -148,6 +157,12 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
                 }
                 (KeyCode::PageDown, _) => {
                     at += rows;
+                    continue;
+                }
+                (KeyCode::Tab, _) => {
+                    // Without sessions here there is nothing to switch to.
+                    only_here = !only_here && list.iter().any(|s| ours(conn, s));
+                    at = 0;
                     continue;
                 }
                 (KeyCode::Char('a'), true) => {

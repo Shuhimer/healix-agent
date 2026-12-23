@@ -171,6 +171,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Cmd::Provider { cmd }) => local::provider(&app, cmd).await,
         Some(Cmd::Model { cmd }) => local::model(&app, cmd),
         Some(Cmd::Skill { cmd }) => local::skill(&app, cmd).await,
+        Some(Cmd::A2a { cmd }) => local::a2a(&app, cmd).await,
+        Some(Cmd::Op(Op::Mcp { cmd: cmd @ (cli::McpCmd::Add { .. } | cli::McpCmd::Remove { .. }) })) => {
+            let (v, t) = local::mcp(&app, cmd).await?;
+            app.say(&v, &t);
+            Ok(0)
+        }
         Some(Cmd::Remote { cmd }) => local::remote(&app, cmd).await,
         Some(Cmd::Data { cmd }) => local::data(&app, cmd).await,
         Some(Cmd::Bridge { start_daemon, .. }) => daemon::bridge(&app, start_daemon).await,
@@ -193,8 +199,9 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
             std::process::exit(0);
         }
     };
-    let out = ops::Out { json: app.global.json, confirm: App::interactive().then_some(&ask), write: &write };
     let local = !matches!(conn.kind, connect::Kind::Remote(_));
+    let place = if local { serde_json::json!({"workspace": std::env::current_dir()?}) } else { serde_json::json!({}) };
+    let out = ops::Out { json: app.global.json, confirm: App::interactive().then_some(&ask), write: &write, place };
     let r = tokio::select! {
         r = ops::exec(&conn.link, op, local, &out) => r,
         _ = tokio::signal::ctrl_c() => Ok(exit::INTERRUPTED),

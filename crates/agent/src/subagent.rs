@@ -124,6 +124,7 @@ impl Subagents {
             ..Default::default()
         })?;
         let session = rt.open_with(&info, parent.incident.clone(), parent.depth + 1)?;
+        session.live().turn = parent.live().turn.clone();
         let id = format!("agent_{}", &info.id[info.id.len() - 6..]);
         let cancel = parent_cancel.child_token();
         let status = AgentStatus {
@@ -192,7 +193,14 @@ impl Subagents {
     }
 
     /// Give a child further instructions; restarts it if it had finished.
-    pub fn message(&self, rt: &Arc<Runtime>, ui: Arc<dyn Ui>, id: &str, text: &str) -> Result<AgentStatus> {
+    pub fn message(
+        &self,
+        rt: &Arc<Runtime>,
+        parent: &Session,
+        ui: Arc<dyn Ui>,
+        id: &str,
+        text: &str,
+    ) -> Result<AgentStatus> {
         let mut map = self.map();
         let Some(c) = map.get_mut(id) else { bail!("no subagent {id:?}") };
         if c.status.state == "running" {
@@ -206,6 +214,7 @@ impl Subagents {
         c.status.result.clear();
         let (session, cancel, status) = (c.session.clone(), c.cancel.clone(), c.status.clone());
         drop(map);
+        session.live().turn = parent.live().turn.clone();
         self.drive(rt.clone(), id.into(), session, ui, text.into(), cancel);
         Ok(status)
     }

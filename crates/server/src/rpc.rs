@@ -37,6 +37,10 @@ pub const CAPABILITIES: &[&str] = &[
     "incidents",
     "reports",
     "logs",
+    "commands",
+    "undo",
+    "shell",
+    "mcp",
 ];
 
 /// Requests one connection may have in progress.
@@ -64,7 +68,8 @@ fn access(method: &str) -> Option<Access> {
         | "process.list" | "process.output" | "provider.list" | "resource.snapshot" | "tool.list" | "skill.list"
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
-        | "notification.list" | "learning.list" | "learning.get" | "audit.list" => Read,
+        | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
+        | "command.list" | "command.expand" | "mcp.list" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -120,7 +125,12 @@ fn access(method: &str) -> Option<Access> {
         | "report.generate"
         | "notification.test"
         | "learning.decide"
-        | "learning.run" => Write,
+        | "learning.run"
+        | "session.undo"
+        | "session.redo"
+        | "session.shell"
+        | "mcp.decide"
+        | "mcp.test" => Write,
         _ => return None,
     })
 }
@@ -618,6 +628,14 @@ impl Server {
         let s = |k: &str| p[k].as_str().unwrap_or("");
         let limit = |d: u64, max: u64| p["limit"].as_u64().unwrap_or(d).min(max) as usize;
         let session = || self.rt.sessions.get(if s("session").is_empty() { s("id") } else { s("session") });
+        // A directory that is named here is read with this process's rights.
+        let place = || -> Result<std::path::PathBuf> {
+            match s("workspace") {
+                "" => Ok(session()?.workspace.into()),
+                _ if conn.role != Role::Operator => Err(denied("only an operator may name a directory").into()),
+                d => Ok(d.into()),
+            }
+        };
         Ok(match method {
             "ping" => json!({"at": now()}),
             "daemon.info" => self.info()?,
@@ -723,7 +741,12 @@ impl Server {
             "session.interrupt" => {
                 let i = session()?;
                 self.check_control(conn, &i.id)?;
-                json!({"task": self.interrupt_session(&i.id, &conn.user)})
+                let mut shells = 0;
+                for (_, c) in lock(&self.shells).iter().filter(|(s, _)| *s == i.id) {
+                    c.cancel();
+                    shells += 1;
+                }
+                json!({"task": self.interrupt_session(&i.id, &conn.user), "shells": shells})
             }
             "session.pause" => {
                 let i = session()?;
@@ -1006,7 +1029,71 @@ impl Server {
             "process.stop" => json!(self.rt.procs.stop(s("id")).await?),
             "provider.list" => json!(self.rt.router.stats()),
             "resource.snapshot" => self.resources(),
-            "tool.list" => json!(self.rt.registry.all().iter().map(|t| t.describe()).collect::<Vec<_>>()),
+            "tool.list" => {
+                let all = match session() {
+                    Ok(i) => self.rt.registry.all(std::path::Path::new(&i.workspace)),
+                    Err(_) => self.rt.registry.every(),
+                };
+                json!(all.iter().map(|t| t.describe()).collect::<Vec<_>>())
+            }
+            "command.list" => {
+                let (commands, problems) = healix_agent::custom::discover(&self.rt, &place()?);
+                json!({"commands": commands, "problems": problems})
+            }
+            "command.expand" => {
+                json!({"prompt": healix_agent::custom::expand(&self.rt, &place()?, s("name"), s("arguments"))?})
+            }
+            "mcp.list" => json!(self.rt.mcp.status(&self.rt, &place()?).await),
+            "mcp.test" => json!({"tools": self.rt.mcp.test(&self.rt, &place()?, s("name")).await?}),
+            // Whether a server that a project proposes may be used.
+            "mcp.decide" => {
+                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let dir = place()?;
+                healix_agent::mcp::answer(&self.rt, &dir, s("name"), s("fingerprint"), yes)?;
+                let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
+                self.rt.db.audit(&format!("user:{}", conn.user), "mcp.decide", s("name"), &what)?;
+                json!({"name": s("name"), "allow": yes})
+            }
+
+            "session.changes" => json!(healix_agent::undo::changes(&self.rt, &session()?.id)?),
+            "session.undo" | "session.redo" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                self.require_quiet(&i.id)?;
+                if self.workspace_policy(&i.workspace)? == "read_only" {
+                    return Err(denied("this workspace is read-only").into());
+                }
+                let again = method == "session.redo";
+                let v = healix_agent::undo::undo(&self.rt, &i.id, again).await?;
+                self.rt.db.audit(&format!("user:{}", conn.user), method, &i.id, &v)?;
+                let what = if again { "has put back changes that were undone" } else { "has undone changes of yours" };
+                self.tell(&i, &format!("the operator {what}. Files: {}", v["files"]))?;
+                v
+            }
+            "session.shell" => {
+                let i = session()?;
+                self.adopt(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                let command = s("command").trim();
+                if command.is_empty() {
+                    bail!("the command is empty");
+                }
+                let open = self.session(&i, &Value::Null)?;
+                let stop = self.stop.child_token();
+                lock(&self.shells).push((i.id.clone(), stop.clone()));
+                let r = self.rt.operator_shell(&open, command, &conn.user, &stop).await;
+                stop.cancel();
+                lock(&self.shells).retain(|(_, c)| !c.is_cancelled());
+                let out = r?;
+                let shown = healix_core::redact::redact(command);
+                let text = healix_core::text::truncate_middle(&out.text, 16 * 1024).0;
+                let body = healix_agent::prompt::untrusted("shell", &out.text);
+                self.tell(&i, &format!("the operator ran `{shown}` in the workspace. Its output:\n{body}\n"))?;
+                let v = json!({"command": shown, "text": text, "ok": !out.is_error, "by": conn.user});
+                self.hub.emit(&i.id, None, "shell.completed", v.clone());
+                v
+            }
             "skill.list" => {
                 let dir = session().map(|s| s.workspace).unwrap_or_default();
                 let (skills, problems) = self.rt.skills.discover(std::path::Path::new(&dir));
@@ -1087,6 +1174,20 @@ impl Server {
                 t["id"].as_str().unwrap_or(""),
                 t["state"].as_str().unwrap_or("active")
             );
+        }
+        Ok(())
+    }
+
+    /// Let the model know what a person did, with its next request.
+    fn tell(&self, i: &healix_agent::SessionInfo, text: &str) -> Result<()> {
+        let open = self.session(i, &Value::Null)?;
+        // Held so that no turn starts in between: a message between a call
+        // and its result would break the conversation.
+        let running = lock(&self.running);
+        if running.contains_key(&i.id) {
+            open.live().inbox.push(text.into());
+        } else {
+            self.rt.sessions.append(&i.id, &healix_providers::Message::notice(text))?;
         }
         Ok(())
     }

@@ -30,7 +30,7 @@ fn summary(a: &Value) -> String {
 }
 
 /// Decode a file, refusing binary content.
-fn load(p: &Path) -> Result<String> {
+pub(crate) fn load(p: &Path) -> Result<String> {
     let m = p.metadata().with_context(|| p.display().to_string())?;
     if m.is_dir() {
         bail!("{} is a directory; use list_directory", p.display());
@@ -38,17 +38,20 @@ fn load(p: &Path) -> Result<String> {
     if m.len() > MAX_READ {
         bail!("{} is {} MiB; use grep, or exec with head/tail", p.display(), m.len() / 1024 / 1024);
     }
-    let b = std::fs::read(p).with_context(|| p.display().to_string())?;
+    decode(&std::fs::read(p).with_context(|| p.display().to_string())?, p)
+}
+
+pub(crate) fn decode(b: &[u8], p: &Path) -> Result<String> {
     let utf16 = b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]);
     if !utf16 && b.iter().take(8000).any(|b| *b == 0) {
         bail!("{} is a binary file ({} bytes)", p.display(), b.len());
     }
     let enc = healix_platform::sys::legacy_encoding_label().and_then(|l| text::Encoding::for_label(l.as_bytes()));
-    Ok(text::decode(&b, "auto", enc.or(Some(text::Encoding::for_label(b"euc-kr").context("encoding")?))))
+    Ok(text::decode(b, "auto", enc.or(Some(text::Encoding::for_label(b"euc-kr").context("encoding")?))))
 }
 
 /// Write through a temporary file, keeping permissions.
-fn store(p: &Path, content: &str) -> Result<()> {
+pub(crate) fn store(p: &Path, content: &[u8]) -> Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
     }
@@ -64,6 +67,19 @@ fn store(p: &Path, content: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| p.display().to_string());
     }
+    Ok(())
+}
+
+/// Write a file for the model, keeping what was there so that a person can
+/// take it back.
+async fn replace(c: &ToolCtx, p: &Path, new: &str) -> Result<()> {
+    let (c2, q, n) = (c.clone(), p.to_path_buf(), new.to_string());
+    with_deadline(FS_LIMIT, &c.cancel, move || {
+        let kept = crate::undo::keep(&c2, &q, &n)?;
+        store(&q, n.as_bytes()).inspect_err(|_| crate::undo::forget(&c2, kept))
+    })
+    .await??;
+    c.session.live().seen.insert(p.to_path_buf(), sha256_hex(new));
     Ok(())
 }
 
@@ -142,9 +158,7 @@ pub fn tools() -> Vec<Tool> {
             } else {
                 None
             };
-            let (q, n) = (p.clone(), new.clone());
-            with_deadline(FS_LIMIT, &c.cancel, move || store(&q, &n)).await??;
-            c.session.live().seen.insert(p.clone(), sha256_hex(&new));
+            replace(&c, &p, &new).await?;
             c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
             Ok(ToolOutput::text(match old {
                 Some(o) => format!("Replaced {}\n{}", p.display(), unified_diff(&o, &new, "before", "after")),
@@ -179,9 +193,7 @@ pub fn tools() -> Vec<Tool> {
                 n => bail!("`old` occurs {n} times; include more context, or set all=true"),
             }
             let out = body.replace(&old, &new);
-            let (q, n) = (p.clone(), out.clone());
-            with_deadline(FS_LIMIT, &c.cancel, move || store(&q, &n)).await??;
-            c.session.live().seen.insert(p.clone(), sha256_hex(&out));
+            replace(&c, &p, &out).await?;
             c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
             Ok(ToolOutput::text(unified_diff(&body, &out, &p.display().to_string(), &p.display().to_string())))
         }),

@@ -31,6 +31,8 @@ pub struct Config {
     pub remediation: RemediationConfig,
     pub reports: ReportConfig,
     pub mcp: BTreeMap<String, McpServerConfig>,
+    /// Agents elsewhere that speak the Agent2Agent protocol.
+    pub a2a: BTreeMap<String, A2aConfig>,
     pub limits: Limits,
     /// Session profiles, extending or replacing the built-in ones.
     pub profiles: BTreeMap<String, SessionPreset>,
@@ -54,6 +56,7 @@ defaults!(Config {
     remediation: Default::default(),
     reports: Default::default(),
     mcp: Default::default(),
+    a2a: Default::default(),
     limits: Default::default(),
     profiles: Default::default(),
     remotes: Default::default(),
@@ -736,7 +739,7 @@ pub struct ReportConfig {
     pub narrative: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     /// Program and arguments of a stdio server.
@@ -746,6 +749,8 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     /// Secret reference sent as a bearer token to an HTTP server.
     pub auth_token: Option<String>,
+    /// Sent with every request to an HTTP server; may be secret references.
+    pub headers: BTreeMap<String, String>,
     pub enabled: bool,
     /// Risk class of this server's tools unless overridden.
     pub risk: String,
@@ -757,11 +762,59 @@ defaults!(McpServerConfig {
     url: String::new(),
     env: BTreeMap::new(),
     auth_token: None,
+    headers: BTreeMap::new(),
     enabled: true,
     risk: "R3".into(),
     tool_risk: BTreeMap::new(),
     timeout_secs: 60,
 });
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct A2aConfig {
+    /// Address of the agent, or of its card.
+    pub url: String,
+    /// When to use it, for the model. Empty: what the agent says of itself.
+    pub description: String,
+    /// Secret reference sent as a bearer token.
+    pub auth_token: Option<String>,
+    /// Sent with every request; may be secret references.
+    pub headers: BTreeMap<String, String>,
+    pub enabled: bool,
+    /// Risk class of a message to this agent.
+    pub risk: String,
+    /// Limit for one request. Longer work is asked for again.
+    pub timeout_secs: u64,
+}
+defaults!(A2aConfig {
+    url: String::new(),
+    description: String::new(),
+    auth_token: None,
+    headers: BTreeMap::new(),
+    enabled: true,
+    risk: "R3".into(),
+    timeout_secs: 60,
+});
+
+/// Whether this can be part of the name of a tool.
+fn tool_word(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+impl McpServerConfig {
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        if self.command.is_empty() == self.url.is_empty() {
+            out.push("set exactly one of command or url".into());
+        }
+        for r in self.tool_risk.values().chain([&self.risk]) {
+            if parse_risk(r).is_none() {
+                out.push(format!("invalid risk {r:?}"));
+            }
+        }
+        out
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -814,7 +867,9 @@ pub fn migrate(doc: &mut toml::Table) -> Result<bool, ConfigError> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
-    /// `auto`: install a new version when the program ends. `notify`: only say that there is one. `off`: do not look.
+    /// `ask`: say that there is a new version and ask whether to install it.
+    /// `auto`: install it when the program ends. `notify`: only say that there
+    /// is one. `off`: do not look.
     pub mode: UpdateMode,
     /// Never install an older version than this. `minimumVersion` sets it too.
     pub minimum_version: String,
@@ -824,6 +879,7 @@ pub struct UpdateConfig {
 #[serde(rename_all = "snake_case")]
 pub enum UpdateMode {
     #[default]
+    Ask,
     Auto,
     Notify,
     Off,
@@ -986,13 +1042,22 @@ impl Config {
             }
         }
         for (name, m) in &self.mcp {
-            if m.command.is_empty() == m.url.is_empty() {
-                bad(format!("mcp.{name}: set exactly one of command or url"));
+            for p in m.problems() {
+                bad(format!("mcp.{name}: {p}"));
             }
-            for r in m.tool_risk.values().chain([&m.risk]) {
-                if parse_risk(r).is_none() {
-                    bad(format!("mcp.{name}: invalid risk {r:?}"));
-                }
+        }
+        for (name, a) in &self.a2a {
+            if !tool_word(name) {
+                bad(format!("a2a.{name}: use letters, digits, - and _ for the name"));
+            }
+            if !a.url.starts_with("https://") && !a.url.starts_with("http://") {
+                bad(format!("a2a.{name}: url must start with https:// or http://"));
+            }
+            if parse_risk(&a.risk).is_none() {
+                bad(format!("a2a.{name}: invalid risk {:?}", a.risk));
+            }
+            if let Some(Err(e)) = a.auth_token.as_deref().map(secret::validate) {
+                bad(format!("a2a.{name}: auth_token: {e}"));
             }
         }
         out
@@ -1002,6 +1067,9 @@ impl Config {
     pub fn secret_env_names(&self) -> Vec<String> {
         let mut refs: Vec<&str> = self.providers.values().filter_map(|p| p.api_key.as_deref()).collect();
         refs.extend(self.mcp.values().filter_map(|m| m.auth_token.as_deref()));
+        refs.extend(self.mcp.values().flat_map(|m| m.headers.values().map(String::as_str)));
+        refs.extend(self.a2a.values().filter_map(|m| m.auth_token.as_deref()));
+        refs.extend(self.a2a.values().flat_map(|m| m.headers.values().map(String::as_str)));
         for c in self.notifications.channels.values() {
             match &c.kind {
                 ChannelKind::Webhook { url, .. } | ChannelKind::Slack { url } | ChannelKind::Teams { url } => {

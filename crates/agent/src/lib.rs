@@ -1,7 +1,10 @@
 //! The coding agent: tool registry, policy, sessions, context management and
 //! the execution loop.
+pub mod a2a;
 pub mod command;
 pub mod context;
+pub mod custom;
+pub mod external;
 pub mod hooks;
 pub mod mcp;
 pub mod memory;
@@ -16,6 +19,7 @@ pub mod title;
 pub mod tool;
 pub mod tools;
 pub mod ui;
+pub mod undo;
 
 pub use policy::{Assessment, Decision, PolicyEngine, Risk};
 pub use runtime::{Runtime, StopKind, TurnOutcome};

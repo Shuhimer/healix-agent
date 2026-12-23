@@ -183,7 +183,8 @@ fn main() -> Result<()> {
             }
         }
         Cmd::TestSessions => {
-            tests(&["-p", "healix-server", "--test", "sessions"])?;
+            tests(&["-p", "healix-server", "--test", "sessions", "--test", "person"])?;
+            tests(&["-p", "healix", "--test", "person"])?;
             tests(&["-p", "healix-server", "--test", "tasks", "sessions_delegate"])?;
         }
         Cmd::TestDaemon => {

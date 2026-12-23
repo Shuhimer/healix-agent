@@ -3,6 +3,43 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-23
+
+### Added
+
+- A question when there is a new version: update now, later, or skip it. After
+  "now" the same command starts again with the new version. A version found
+  during a conversation is announced there, and `/update` installs it and comes
+  back to the conversation.
+- `healix mcp add`, `list`, `show`, `test`, `remove`, and `/mcp`. Changes take
+  effect with the next prompt, without a restart. Servers with an address can
+  have headers.
+- `.mcp.json` of a project. A server in it is not started or contacted before
+  you approve exactly that entry, and exists only for that directory.
+- Agents elsewhere through the Agent2Agent protocol (A2A 1.0 and 0.3 over
+  JSON-RPC): `healix a2a`, `/a2a`, and tools for the agent.
+- `/undo`, `/redo` and `/diff` for what the agent did to files with its file
+  tools, also as `healix session undo`, `redo` and `changes`.
+- `!command` in a conversation runs a command yourself; the agent sees the output.
+- Commands of your own: Markdown files in `commands/` next to the settings, in
+  `.healix/commands` and `.claude/commands`. Skills are commands too, and
+  `/init` and `/review` are built in.
+- `/export` writes the conversation to a Markdown file.
+- Tab in the list of sessions switches between this directory and everywhere.
+- Completion of `@path`, and of your own commands.
+- Skills in `.claude/skills`, also with front matter over several lines or
+  without a name. `CLAUDE.md` is read where there is no `AGENTS.md`.
+
+### Changed
+
+- New versions are no longer installed without asking. `updates.mode` `auto`
+  does that as before.
+
+### Fixed
+
+- 0.1.1 and 0.1.2 did not say that they had found a new version until the next
+  start.
+
 ## [0.1.2] - 2026-12-23
 
 The program is the same as in 0.1.1.

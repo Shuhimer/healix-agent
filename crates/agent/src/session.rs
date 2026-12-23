@@ -37,8 +37,25 @@ pub struct Live {
     pub seen: HashMap<PathBuf, String>,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
+    /// The prompt that is being worked on. Subagents share that of their parent.
+    pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
     pub greeted: bool,
+}
+
+/// One prompt and the work on it, as the unit of undoing.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub id: String,
+    /// The session that a person sees.
+    pub session: String,
+    pub prompt: String,
+}
+impl Turn {
+    pub fn new(id: &str, session: &str, prompt: &str) -> Self {
+        let prompt = healix_core::redact::redact(prompt).replace(char::is_control, " ");
+        Self { id: id.into(), session: session.into(), prompt: healix_core::text::fit(prompt.trim(), 80) }
+    }
 }
 
 impl Session {

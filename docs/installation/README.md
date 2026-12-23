@@ -23,10 +23,16 @@ command starts through Node.js, the program itself does not use it.
 
 ## Updates
 
-An installation with npm keeps itself up to date. While you work in the
-terminal, HEALIX asks npm at most every four hours for the newest finished
-version. If there is one it says so, and installs it when you leave. Nothing is
-replaced while it runs.
+While you work in the terminal, an installation with npm asks npm at most every
+four hours for the newest finished version. If there is one, it says so and asks
+at the next start:
+
+1. **Update now**: installs it and goes on with what you started.
+2. **Later** (Enter): asks again after a day, and only mentions it until then.
+3. **Skip this version**: says nothing before the next one.
+
+In a conversation `/update` installs it and comes back to the conversation.
+Nothing is replaced while it runs.
 
 ```sh
 healix update --check            # only look
@@ -42,6 +48,7 @@ daemon as after any restart.
 
 | To | Set |
 | --- | --- |
+| have it installed without a question, when you leave | `healix config set updates.mode auto` |
 | only be told | `healix config set updates.mode notify` |
 | not look at all | `updates.mode` `off`, or the variable `DISABLE_AUTOUPDATER=1` |
 | forbid `healix update` as well | the variable `DISABLE_UPDATES=1` |

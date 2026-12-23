@@ -5,6 +5,8 @@ use crate::runtime::Runtime;
 use crate::tool::{Tool, ToolOutput, s, summarize};
 use anyhow::{Context, Result, anyhow, bail};
 use healix_core::config::{McpServerConfig, parse_risk};
+use healix_core::mcp_json;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -12,7 +14,8 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -27,38 +30,154 @@ struct Server {
     retry_at: Option<Instant>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct McpStatus {
     pub server: String,
-    pub connected: bool,
+    /// `user`, or `project` for one from the `.mcp.json` of a project.
+    pub scope: &'static str,
+    /// `connected`, `ready` (not started yet), `failed`, `off`, `unapproved`,
+    /// `refused` or `invalid`.
+    pub state: &'static str,
+    /// What is started or contacted.
+    pub target: String,
     pub tools: usize,
     pub error: Option<String>,
+    /// Identifies what a person is asked about.
+    pub fingerprint: Option<String>,
+    /// The entry of a project as written, without known secrets.
+    pub entry: Option<Value>,
 }
 
+/// One server in use. Those of a project exist only for sessions there.
+struct Slot {
+    cfg: McpServerConfig,
+    server: Mutex<Server>,
+}
+type Key = (Option<PathBuf>, String);
+
+#[derive(Default)]
 pub struct Mcp {
-    configs: BTreeMap<String, McpServerConfig>,
-    servers: BTreeMap<String, Mutex<Server>>,
-    scrub: Vec<String>,
+    slots: RwLock<BTreeMap<Key, Arc<Slot>>>,
+}
+
+fn target(c: &McpServerConfig) -> String {
+    if c.command.is_empty() { c.url.clone() } else { c.command.join(" ") }
+}
+
+/// Where the answer to an entry of a project is kept.
+fn answer_key(workspace: &Path, fingerprint: &str) -> String {
+    let ws = crate::policy::normalize(workspace);
+    format!("mcp.project.{}.{fingerprint}", healix_core::sha256_hex(ws.to_string_lossy().as_bytes()))
+}
+
+/// Remember what a person said about one entry of a project's file. Any change
+/// of the entry makes it a new question.
+pub fn answer(rt: &Runtime, workspace: &Path, name: &str, fingerprint: &str, yes: bool) -> Result<()> {
+    let all = mcp_json::load(workspace).map_err(anyhow::Error::msg)?;
+    let e = all.iter().find(|e| e.name == name).with_context(|| format!("no server {name:?} in {}", mcp_json::FILE))?;
+    if e.fingerprint() != fingerprint {
+        bail!("{} has changed in the meantime; look at it again", mcp_json::FILE);
+    }
+    rt.db.set(&answer_key(workspace, fingerprint), if yes { "yes" } else { "no" })
 }
 
 impl Mcp {
-    pub fn new(config: &healix_core::Config, scrub: Vec<String>) -> Self {
-        let configs: BTreeMap<_, _> =
-            config.mcp.iter().filter(|(_, c)| c.enabled).map(|(k, v)| (k.clone(), v.clone())).collect();
-        Self { servers: configs.keys().map(|k| (k.clone(), Default::default())).collect(), configs, scrub }
+    fn slots(&self) -> BTreeMap<Key, Arc<Slot>> {
+        self.slots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.configs.is_empty()
+    /// Entries of the project's file with the answer to each.
+    fn proposed(rt: &Runtime, workspace: &Path) -> (Vec<(mcp_json::Entry, Option<bool>)>, Option<String>) {
+        match mcp_json::load(workspace) {
+            Ok(v) => {
+                let known = |e: &mcp_json::Entry| {
+                    let a = rt.db.get(&answer_key(workspace, &e.fingerprint())).ok().flatten();
+                    a.map(|a| a == "yes")
+                };
+                (v.into_iter().map(|e| (known(&e), e)).map(|(k, e)| (e, k)).collect(), None)
+            }
+            Err(e) => (vec![], Some(e)),
+        }
     }
 
-    async fn open(&self, cfg: &McpServerConfig) -> Result<Client> {
+    /// Bring the servers in line with the settings and with what the project
+    /// proposes and a person allowed.
+    fn sync(&self, rt: &Runtime, workspace: &Path) {
+        let own = rt.external.current();
+        let mut want: BTreeMap<Key, McpServerConfig> =
+            own.mcp.iter().filter(|(_, c)| c.enabled).map(|(n, c)| ((None, n.clone()), c.clone())).collect();
+        for (e, answer) in Self::proposed(rt, workspace).0 {
+            // A project cannot replace a server of the person.
+            if answer == Some(true) && !own.mcp.contains_key(&e.name) {
+                match e.config(&|n| rt.config.shared.env.get(n).cloned().or_else(|| std::env::var(n).ok())) {
+                    Ok(c) => {
+                        want.insert((Some(workspace.into()), e.name), c);
+                    }
+                    Err(m) => tracing::warn!(server = e.name, "{}: {m}", mcp_json::FILE),
+                }
+            }
+        }
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|k, s| {
+            let ours = k.0.is_none() || k.0.as_deref() == Some(workspace);
+            let keep = !ours || want.get(k) == Some(&s.cfg);
+            if !keep {
+                rt.registry.remove_prefix(&format!("mcp__{}__", k.1), k.0.as_deref());
+                if let Ok(mut s) = s.server.try_lock()
+                    && let Some(c) = s.client.take()
+                {
+                    c.cancellation_token().cancel();
+                }
+            }
+            keep
+        });
+        for (k, cfg) in want {
+            slots.entry(k).or_insert_with(|| Arc::new(Slot { cfg, server: Default::default() }));
+        }
+        let any = !slots.is_empty();
+        drop(slots);
+        if any && rt.registry.get("mcp_list_resources", workspace).is_none() {
+            for t in resource_tools() {
+                rt.registry.add(t);
+            }
+        }
+    }
+
+    fn find(&self, workspace: &Path, name: &str) -> Result<(Key, Arc<Slot>)> {
+        let mut slots = self.slots();
+        for scope in [None, Some(workspace.to_path_buf())] {
+            let k = (scope, name.to_string());
+            if let Some(s) = slots.remove(&k) {
+                return Ok((k, s));
+            }
+        }
+        bail!("no MCP server {name:?} is in use here")
+    }
+
+    async fn open(&self, rt: &Runtime, cfg: &McpServerConfig, project: Option<&Path>) -> Result<Client> {
+        // The operator's settings may refer to secrets. A project's file may
+        // not: such a reference can start a program.
+        let value = |v: &String| -> Result<String> {
+            let refers = project.is_none() && healix_core::secret::validate(v).is_ok();
+            Ok(if refers { healix_core::secret::resolve(v)? } else { v.clone() })
+        };
         if !cfg.url.is_empty() {
             let mut t = StreamableHttpClientTransportConfig::with_uri(cfg.url.clone());
             if let Some(r) = &cfg.auth_token {
                 t = t.auth_header(healix_core::secret::resolve(r)?);
             }
-            let http = healix_providers::http_client().build()?;
+            for (k, v) in &cfg.headers {
+                let mut v = HeaderValue::from_str(&value(v)?).with_context(|| format!("header {k}"))?;
+                v.set_sensitive(true);
+                t.custom_headers.insert(HeaderName::from_bytes(k.as_bytes())?, v);
+            }
+            // Headers may hold credentials, so they never go to another host.
+            let same_host = reqwest::redirect::Policy::custom(|a| {
+                let first = a.previous().first().map(|u| (u.scheme().to_string(), u.host_str().map(String::from)));
+                let next = Some((a.url().scheme().to_string(), a.url().host_str().map(String::from)));
+                if a.previous().len() < 5 && first == next { a.follow() } else { a.stop() }
+            });
+            let http = healix_providers::http_client().redirect(same_host).build()?;
             return Ok(().serve(StreamableHttpClientTransport::with_client(http, t)).await?);
         }
         let (prog, args) = cfg.command.split_first().context("no command")?;
@@ -66,15 +185,17 @@ impl Mcp {
         let exe = healix_platform::which(prog).with_context(|| format!("{prog} is not installed"))?;
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args);
-        let probe =
-            healix_platform::ExecSpec { scrub: self.scrub.clone(), ..healix_platform::ExecSpec::new("", [""; 0]) };
+        if let Some(ws) = project {
+            cmd.current_dir(ws);
+        }
+        let mut scrub = rt.config.execution.scrub_env.clone();
+        scrub.extend(rt.external.current().secret_env.iter().cloned());
+        let probe = healix_platform::ExecSpec { scrub, ..healix_platform::ExecSpec::new("", [""; 0]) };
         for name in probe.scrubbed_names() {
             cmd.env_remove(name);
         }
         for (k, v) in &cfg.env {
-            // A server's own credentials may be given as secret references.
-            let v = if healix_core::secret::validate(v).is_ok() { healix_core::secret::resolve(v)? } else { v.clone() };
-            cmd.env(k, v);
+            cmd.env(k, value(v)?);
         }
         cmd.env(healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX), "1");
         let (t, _) = TokioChildProcess::builder(cmd).stderr(std::process::Stdio::null()).spawn()?;
@@ -82,18 +203,17 @@ impl Mcp {
     }
 
     /// Return a live connection, reconnecting with backoff if necessary.
-    async fn client(&self, rt: &Runtime, name: &str) -> Result<Arc<Client>> {
-        let (Some(cfg), Some(slot)) = (self.configs.get(name), self.servers.get(name)) else {
-            bail!("no MCP server {name:?}")
-        };
-        let mut s = slot.lock().await;
+    async fn client(&self, rt: &Runtime, workspace: &Path, name: &str, now: bool) -> Result<Arc<Client>> {
+        let ((scope, _), slot) = self.find(workspace, name)?;
+        let cfg = &slot.cfg;
+        let mut s = slot.server.lock().await;
         if let Some(c) = &s.client {
             if !c.is_closed() {
                 return Ok(c.clone());
             }
             s.client = None;
         }
-        if let Some(t) = s.retry_at.filter(|t| *t > Instant::now()) {
+        if let Some(t) = s.retry_at.filter(|t| *t > Instant::now() && !now) {
             bail!(
                 "{} (next attempt in {}s)",
                 s.error.as_deref().unwrap_or("unavailable"),
@@ -102,7 +222,7 @@ impl Mcp {
         }
         let limit = Duration::from_secs(cfg.timeout_secs);
         let opened = tokio::time::timeout(limit, async {
-            let c = self.open(cfg).await?;
+            let c = self.open(rt, cfg, scope.as_deref()).await?;
             let tools = c.list_all_tools().await?;
             Ok::<_, anyhow::Error>((c, tools))
         })
@@ -112,12 +232,12 @@ impl Mcp {
             Ok((c, tools)) => {
                 let c = Arc::new(c);
                 let prefix = format!("mcp__{name}__");
-                rt.registry.remove_prefix(&prefix);
+                rt.registry.remove_prefix(&prefix, scope.as_deref());
                 let mut n = 0;
                 for t in tools {
                     match adapt(name, &prefix, cfg, &t) {
                         Ok(t) => {
-                            rt.registry.add(t);
+                            rt.registry.add(t.only_in(scope.clone()));
                             n += 1;
                         }
                         Err(e) => tracing::warn!(server = name, tool = %t.name, "skipped MCP tool: {e:#}"),
@@ -136,17 +256,34 @@ impl Mcp {
     }
 
     /// Connect to every server that is not connected yet; failures are only logged.
-    pub async fn connect_all(&self, rt: &Runtime) {
-        let all = self.configs.keys().map(|n| async move {
-            if let Err(e) = self.client(rt, n).await {
+    pub async fn connect_all(&self, rt: &Runtime, workspace: &Path) {
+        self.sync(rt, workspace);
+        let slots = self.slots();
+        let names = slots.keys().filter(|k| k.0.is_none() || k.0.as_deref() == Some(workspace));
+        let all = names.map(|k| async move {
+            if let Err(e) = self.client(rt, workspace, &k.1, false).await {
                 tracing::warn!("{e:#}");
             }
         });
         futures::future::join_all(all).await;
     }
 
-    pub async fn call(&self, rt: &Runtime, server: &str, tool: &str, args: Value) -> Result<ToolOutput> {
-        let c = self.client(rt, server).await?;
+    /// Start or contact one server now, for a person who wants to see it work.
+    pub async fn test(&self, rt: &Runtime, workspace: &Path, name: &str) -> Result<Vec<String>> {
+        self.sync(rt, workspace);
+        let c = self.client(rt, workspace, name, true).await?;
+        Ok(c.list_all_tools().await?.into_iter().map(|t| t.name.to_string()).collect())
+    }
+
+    pub async fn call(
+        &self,
+        rt: &Runtime,
+        workspace: &Path,
+        server: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<ToolOutput> {
+        let c = self.client(rt, workspace, server, false).await?;
         let mut p = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(o) = args {
             p = p.with_arguments(o);
@@ -174,31 +311,84 @@ impl Mcp {
         Ok(ToolOutput::external(text.join("\n")).error(v["isError"] == true))
     }
 
-    pub async fn resources(&self, rt: &Runtime, server: &str) -> Result<Value> {
-        Ok(serde_json::to_value(self.client(rt, server).await?.list_all_resources().await?)?)
+    pub async fn resources(&self, rt: &Runtime, workspace: &Path, server: &str) -> Result<Value> {
+        Ok(serde_json::to_value(self.client(rt, workspace, server, false).await?.list_all_resources().await?)?)
     }
 
-    pub async fn read_resource(&self, rt: &Runtime, server: &str, uri: &str) -> Result<String> {
+    pub async fn read_resource(&self, rt: &Runtime, workspace: &Path, server: &str, uri: &str) -> Result<String> {
         let v = serde_json::to_value(
-            self.client(rt, server).await?.read_resource(ReadResourceRequestParams::new(uri)).await?,
+            self.client(rt, workspace, server, false).await?.read_resource(ReadResourceRequestParams::new(uri)).await?,
         )?;
         let parts = v["contents"].as_array().into_iter().flatten();
         Ok(parts.map(|c| c["text"].as_str().unwrap_or("[binary content]").to_string()).collect::<Vec<_>>().join("\n"))
     }
 
-    pub async fn status(&self) -> Vec<McpStatus> {
+    /// Every server that is registered or proposed for a directory.
+    pub async fn status(&self, rt: &Runtime, workspace: &Path) -> Vec<McpStatus> {
+        self.sync(rt, workspace);
+        let slots = self.slots();
+        let live = async |k: Key, mut st: McpStatus| {
+            let Some(slot) = slots.get(&k) else { return st };
+            // One that is being started is not waited for.
+            if let Ok(s) = slot.server.try_lock() {
+                let connected = s.client.as_ref().is_some_and(|c| !c.is_closed());
+                st.state = if connected {
+                    "connected"
+                } else if s.error.is_some() {
+                    "failed"
+                } else {
+                    "ready"
+                };
+                (st.tools, st.error) = (s.tools, s.error.clone());
+            }
+            st
+        };
         let mut out = vec![];
-        for (n, s) in &self.servers {
-            let s = s.lock().await;
-            let connected = s.client.as_ref().is_some_and(|c| !c.is_closed());
-            out.push(McpStatus { server: n.clone(), connected, tools: s.tools, error: s.error.clone() });
+        let own = rt.external.current();
+        for (n, c) in &own.mcp {
+            let state = if c.enabled { "ready" } else { "off" };
+            let st = McpStatus { server: n.clone(), scope: "user", state, target: target(c), ..Default::default() };
+            out.push(live((None, n.clone()), st).await);
+        }
+        let (proposed, problem) = Self::proposed(rt, workspace);
+        if let Some(e) = problem {
+            out.push(McpStatus {
+                server: mcp_json::FILE.into(),
+                scope: "project",
+                state: "invalid",
+                error: Some(e),
+                ..Default::default()
+            });
+        }
+        for (e, answer) in proposed {
+            let mut st = McpStatus {
+                server: e.name.clone(),
+                scope: "project",
+                state: match answer {
+                    None => "unapproved",
+                    Some(false) => "refused",
+                    Some(true) => "invalid",
+                },
+                target: healix_core::redact::redact(&e.target()),
+                fingerprint: Some(e.fingerprint()),
+                entry: Some(healix_core::redact::redact_json(&e.raw)),
+                ..Default::default()
+            };
+            if own.mcp.contains_key(&e.name) {
+                (st.state, st.error) = ("off", Some("a server of yours has this name".into()));
+            } else if answer == Some(true) {
+                let var = |n: &str| rt.config.shared.env.get(n).cloned().or_else(|| std::env::var(n).ok());
+                st.error = e.config(&var).err();
+                st = live((Some(workspace.into()), e.name.clone()), st).await;
+            }
+            out.push(st);
         }
         out
     }
 
     pub async fn shutdown(&self) {
-        for s in self.servers.values() {
-            if let Some(c) = s.lock().await.client.take() {
+        for s in self.slots().values() {
+            if let Some(c) = s.server.lock().await.client.take() {
                 c.cancellation_token().cancel();
             }
         }
@@ -231,7 +421,7 @@ fn adapt(server: &str, prefix: &str, cfg: &McpServerConfig, t: &rmcp::model::Too
         })
         .run(move |a, c| {
             let (srv, remote) = (srv.clone(), remote.clone());
-            async move { c.rt.mcp.call(&c.rt, &srv, &remote, a).await }
+            async move { c.rt.mcp.call(&c.rt, &c.session.workspace, &srv, &remote, a).await }
         }))
 }
 
@@ -246,7 +436,9 @@ pub fn resource_tools() -> Vec<Tool> {
         )
         .output("JSON array of resources")
         .run(|a, c| async move {
-            Ok(ToolOutput::external(c.rt.mcp.resources(&c.rt, s(&a, "server")).await?.to_string()))
+            Ok(ToolOutput::external(
+                c.rt.mcp.resources(&c.rt, &c.session.workspace, s(&a, "server")).await?.to_string(),
+            ))
         }),
         Tool::new(
             "mcp",
@@ -256,7 +448,9 @@ pub fn resource_tools() -> Vec<Tool> {
         )
         .risk(Risk::R1)
         .run(|a, c| async move {
-            Ok(ToolOutput::external(c.rt.mcp.read_resource(&c.rt, s(&a, "server"), s(&a, "uri")).await?))
+            Ok(ToolOutput::external(
+                c.rt.mcp.read_resource(&c.rt, &c.session.workspace, s(&a, "server"), s(&a, "uri")).await?,
+            ))
         }),
     ]
 }

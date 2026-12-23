@@ -102,5 +102,49 @@
       "Local Linux x86_64 container, 2026-12-22: the listed tests",
       ".harness/evidence/2026-12-23-ci-51202135064.md"
     ]
+  },
+  {
+    "id": "A-04",
+    "title": "MCP servers and agents elsewhere",
+    "description": "Register, test and remove them while the program runs; .mcp.json of a project; an A2A client.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-02"
+    ],
+    "acceptance": [
+      "A change takes effect with the next prompt",
+      "Nothing of a project's server is started or contacted before a person approved exactly that entry",
+      "It exists only in its directory",
+      "No value of a secret gets into a file",
+      "A message to another agent is sent once and needs approval by default"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/agent/tests/external.rs::a_server_registered_during_the_work_is_there_with_the_next_prompt",
+      "crates/agent/tests/external.rs::servers_of_a_project_wait_for_a_person_and_stay_in_the_project",
+      "crates/agent/tests/external.rs::work_is_given_to_an_agent_elsewhere",
+      "crates/agent/tests/external.rs::failures_of_agents_are_told_as_they_are",
+      "crates/app/tests/person.rs::servers_and_agents_are_registered_from_the_command_line",
+      "crates/app/tests/person.rs::a_project_server_is_shown_before_it_is_used"
+    ],
+    "verify": [
+      "cargo xtask test-sessions",
+      "cargo xtask test-integration"
+    ],
+    "files": [
+      "docs/adr/0038-servers-that-a-project-proposes.md",
+      "docs/adr/0039-agents-elsewhere.md",
+      "crates/agent/src/mcp.rs",
+      "crates/agent/src/a2a.rs",
+      "crates/core/src/mcp_json.rs"
+    ],
+    "limitations": [
+      "Tried with small servers written for the tests, not with MCP servers or A2A agents of others",
+      "A2A: no streaming, no gRPC, client only"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

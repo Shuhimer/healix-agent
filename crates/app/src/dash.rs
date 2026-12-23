@@ -169,6 +169,11 @@ impl Shell for Host<'_> {
                 // Handled above.
                 Outcome::Edit(_) => End::Back,
                 Outcome::Exit => End::Quit,
+                Outcome::Update => match crate::update::from_chat(app, &conn.kind, session).await {
+                    Ok(true) => End::Quit,
+                    Ok(false) => End::Back,
+                    Err(e) => End::Ended(format!("{e:#}")),
+                },
                 Outcome::Switch(s) => End::Switch(s),
                 // The host is on the dashboard; its default session is chosen there.
                 Outcome::Connect(h) => {

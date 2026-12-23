@@ -135,6 +135,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
+    /// Agents elsewhere that speak the Agent2Agent protocol
+    A2a {
+        #[command(subcommand)]
+        cmd: A2aCmd,
+    },
     /// Remote daemons
     Remote {
         #[command(subcommand)]
@@ -157,6 +162,124 @@ pub enum Cmd {
     },
     #[command(flatten)]
     Op(Op),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum A2aCmd {
+    /// Agents that are registered
+    List,
+    /// Register an agent by its address
+    Add {
+        name: String,
+        url: String,
+        /// Where its token is: env:NAME, file:PATH or command:PROGRAM
+        #[arg(long, value_name = "REFERENCE")]
+        token: Option<String>,
+        /// Sent with every request; the value may be a reference like --token
+        #[arg(long, short = 'H', value_name = "NAME=VALUE", value_parser = pair)]
+        header: Vec<(String, String)>,
+        /// When to use it, for the model
+        #[arg(long)]
+        description: Option<String>,
+        /// R0 to R4: how careful to be with messages to it
+        #[arg(long, default_value = "R3")]
+        risk: String,
+    },
+    Remove {
+        name: String,
+    },
+    /// Ask the agent what it is and what it can do
+    Show {
+        name: String,
+    },
+    /// Send it a message yourself
+    Send {
+        name: String,
+        #[arg(required = true)]
+        message: Vec<String>,
+        /// Continue this task
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        context: Option<String>,
+        /// How long to wait for the end
+        #[arg(long, value_parser = duration, default_value = "2m")]
+        wait: u64,
+    },
+    /// Look at a task of the agent
+    Task {
+        name: String,
+        task: String,
+        /// Ask the agent to stop it
+        #[arg(long)]
+        cancel: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum Scope {
+    /// Your settings, for every directory
+    User,
+    /// .mcp.json of this directory, for everybody who works here
+    Project,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum McpCmd {
+    /// Servers for this directory and their state
+    List,
+    Show {
+        name: String,
+    },
+    /// Register a server: a program to start, or an address
+    #[command(
+        after_help = "Options for the program go after `--`:\n  healix mcp add files -- npx -y some-server --root ."
+    )]
+    Add {
+        name: String,
+        /// Program with its arguments, or http(s) address
+        #[arg(required = true, trailing_var_arg = true)]
+        target: Vec<String>,
+        #[arg(long, short, value_enum, default_value = "user")]
+        scope: Scope,
+        /// Variable for the program; the value may be a reference like --token
+        #[arg(long, short, value_name = "NAME=VALUE", value_parser = pair)]
+        env: Vec<(String, String)>,
+        /// Sent to an address with every request; the value may be a reference
+        #[arg(long, short = 'H', value_name = "NAME=VALUE", value_parser = pair)]
+        header: Vec<(String, String)>,
+        /// Where the token for an address is: env:NAME, file:PATH or command:PROGRAM
+        #[arg(long, value_name = "REFERENCE")]
+        token: Option<String>,
+        /// R0 to R4: how careful to be with its tools
+        #[arg(long, default_value = "R3")]
+        risk: String,
+    },
+    Remove {
+        name: String,
+        #[arg(long, short, value_enum, default_value = "user")]
+        scope: Scope,
+    },
+    /// Start or contact a server now and list its tools
+    Test {
+        name: String,
+    },
+    /// Allow a server that the project proposes in .mcp.json
+    Approve {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Refuse a server that the project proposes
+    Deny {
+        name: String,
+    },
+}
+
+/// `NAME=VALUE` or, as headers are written, `NAME: VALUE`.
+fn pair(s: &str) -> Result<(String, String), String> {
+    let at = s.find(['=', ':']).filter(|i| *i > 0).ok_or("expected NAME=VALUE")?;
+    Ok((s[..at].trim().into(), s[at + 1..].trim().into()))
 }
 
 #[derive(Debug, Args, Clone)]
@@ -604,6 +727,13 @@ pub enum Op {
         #[command(subcommand)]
         cmd: MemoryCmd,
     },
+    /// Servers that give the agent more tools (Model Context Protocol)
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+    /// Commands you can use in a conversation, your own included
+    Commands,
     /// Tools the agent has
     Tools,
     /// Model usage and provider measurements
@@ -747,6 +877,18 @@ pub enum SessionCmd {
         /// Readable text instead of JSON
         #[arg(long)]
         markdown: bool,
+    },
+    /// Files the agent changed, compared with before
+    Changes {
+        session: String,
+    },
+    /// Take back the file changes of the latest prompt that made any
+    Undo {
+        session: String,
+    },
+    /// Do again what was undone
+    Redo {
+        session: String,
     },
     /// Shorten the context the model sees
     Compact {

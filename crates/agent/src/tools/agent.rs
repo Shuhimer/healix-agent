@@ -83,7 +83,7 @@ pub fn tools() -> Vec<Tool> {
         }),
         Tool::new("agents", "agent_message", "Send a subagent further instructions.", json!({"id": string, "message": {"type": "string", "minLength": 1}}))
             .output("JSON status")
-            .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.subagents.message(&c.rt, c.ui.clone(), s(&a, "id"), s(&a, "message"))?)) }),
+            .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.subagents.message(&c.rt, &c.session, c.ui.clone(), s(&a, "id"), s(&a, "message"))?)) }),
         Tool::new("agents", "agent_cancel", "Cancel a subagent.", id.clone())
             .run(|a, c| async move {
                 c.rt.subagents.cancel(s(&a, "id"))?;
@@ -99,7 +99,7 @@ pub fn tools() -> Vec<Tool> {
             let mut found = vec![];
             // Several exact names may be requested at once.
             for q in s(&a, "query").split(',') {
-                let hits = c.rt.registry.search(q, 6);
+                let hits = c.rt.registry.search(q, 6, &c.session.workspace);
                 let exact = hits.first().filter(|t| t.name == q.trim().to_lowercase()).cloned();
                 found.extend(exact.map_or(hits, |t| vec![t]));
             }
@@ -140,7 +140,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .output("JSON with the approval id")
         .run(|a, c| async move {
-            let t = c.rt.registry.get(s(&a, "tool")).with_context(|| format!("no tool {:?}", s(&a, "tool")))?;
+            let t = c.rt.registry.get(s(&a, "tool"), &c.session.workspace).with_context(|| format!("no tool {:?}", s(&a, "tool")))?;
             t.validate(&a["arguments"]).map_err(anyhow::Error::msg)?;
             let x = t.assessment(&a["arguments"], &c);
             if x.risk >= Risk::R5 {
@@ -163,7 +163,7 @@ pub fn tools() -> Vec<Tool> {
             .run(|a, c| async move {
                 let mut out = String::new();
                 for k in c.rt.skills.load(&c.session.workspace, s(&a, "name"))? {
-                    c.session.live().activated.extend(k.tools.iter().filter(|t| c.rt.registry.get(t).is_some()).cloned());
+                    c.session.live().activated.extend(k.tools.iter().filter(|t| c.rt.registry.get(t, &c.session.workspace).is_some()).cloned());
                     out.push_str(&format!("# Skill {} (version {})\n{}\n\n", k.name, k.version, k.body));
                 }
                 out.push_str("A skill is guidance. It does not grant permissions.");

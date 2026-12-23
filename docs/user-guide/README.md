@@ -145,11 +145,79 @@ healix report weekly --format html
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
 starts an agent session on the incident. More in [operations](../operations/README.md).
 
-## Skills, MCP, memory
+## Looking at changes and taking them back
+
+| | |
+| --- | --- |
+| `/diff` | what the agent changed in files, compared with before |
+| `/undo` | takes back the file changes of the latest prompt that made any; again for the one before |
+| `/redo` | does again what was undone |
+| `!git status` | runs a command yourself. The agent sees its output. |
+| `/export talk.md` | writes the conversation to a new file |
+
+`/undo` knows what the agent did with its file tools. What programs did to files
+that it started is not covered; use git for that. If somebody changed one of the
+files afterwards, nothing is undone. From outside: `healix session changes`,
+`undo` and `redo`. A command after `!` is not asked about, because you typed it,
+but what the policy forbids stays forbidden.
+
+## Your own commands
+
+A Markdown file is a command: `commands/fix.md` next to the settings is `/fix`
+everywhere, in `.healix/commands/` or `.claude/commands/` it belongs to a
+project. `git/tidy.md` is `/git:tidy`.
+
+```markdown
+---
+description: Fix an issue
+argument-hint: NUMBER
+---
+Read issue $1 and correct what it describes. Also: $ARGUMENTS
+```
+
+`$ARGUMENTS` is all that follows the name, `$1` to `$9` are single words. Such a
+command is a prompt and gives no permissions. `/commands` lists them with where
+they come from. Skills are commands as well. `/init` lets the agent write
+`AGENTS.md`, `/review` looks for mistakes in changes. `@` and Tab complete the
+name of a file in a prompt.
+
+## Skills, MCP, other agents, memory
 
 [Skills](skills.md) are instructions in Markdown that the agent loads when they
-fit. MCP servers are added in the configuration; their tools count as R3 until
-you classify them:
+fit.
+
+MCP servers give the agent more tools:
+
+```sh
+healix mcp add files -- npx -y some-server --root .
+healix mcp add tickets https://tickets.example/mcp --token env:TICKETS_TOKEN
+healix mcp test tickets          # its tools
+healix mcp list
+healix mcp remove files
+```
+
+They are used from the next prompt. `--scope project` writes to `.mcp.json` of
+the directory instead, the format of Claude Code. In it `${NAME}` stands for a
+variable. A server that a project brings along is not started before you have
+said yes to it: you are told in the conversation, `/mcp show NAME` shows the
+entry and `/mcp approve NAME` or `healix mcp approve NAME` allows it. When the
+entry changes, you are asked again. Approving means that its program runs with
+your rights, so look at what it starts.
+
+Agents elsewhere that speak the Agent2Agent protocol can be given work:
+
+```sh
+healix a2a add translator https://agents.example --token env:TRANSLATOR_TOKEN
+healix a2a show translator       # what it says it can do
+healix a2a send translator "Translate: good morning"
+```
+
+The agent then does so itself when it fits. It asks before each message, as long
+as the agent's `risk` is R3. A message leaves this machine: it goes to whoever
+runs that agent. HEALIX is not an A2A agent for others, and streaming and gRPC
+are not supported.
+
+Tools of MCP servers count as R3 until you classify them:
 
 ```json
 {

@@ -27,17 +27,17 @@ With npm, on Linux, macOS and Windows, x64 and arm64:
 npm install -g @shuhimer/healix-agent
 ```
 
-It keeps itself up to date: a new version is installed when you leave.
+It tells you about new versions and asks whether to install them.
 
 Release archives contain an installer that needs neither npm nor a network:
 
 ```sh
-tar -xzf healix-v0.1.2-linux-x86_64.tar.gz
-sh healix-v0.1.2-linux-x86_64/install.sh
+tar -xzf healix-v0.1.3-linux-x86_64.tar.gz
+sh healix-v0.1.3-linux-x86_64/install.sh
 ```
 
 ```powershell
-Expand-Archive healix-v0.1.2-windows-x86_64.zip healix
+Expand-Archive healix-v0.1.3-windows-x86_64.zip healix
 powershell -ExecutionPolicy Bypass -File healix\install.ps1
 ```
 

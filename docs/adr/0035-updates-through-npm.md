@@ -1,6 +1,6 @@
 # 0035. Updates through npm
 
-Status: accepted
+Status: accepted; since 0.1.3 it asks first, see [0037](0037-asking-before-an-update.md)
 
 ## Situation
 

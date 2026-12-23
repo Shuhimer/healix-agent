@@ -1,9 +1,10 @@
 //! Updates of an installation that came from npm.
 //!
-//! The program looks for a newer version while it is used, and asks its
-//! launcher to install it when it ends. What runs is never replaced under its
-//! feet, and the agent has no part in any of this.
-use crate::connect::{App, Exit, exit};
+//! The program looks for a newer version while it is used, says so and asks
+//! whether to install it. Its launcher does that after the program has ended,
+//! and then starts it again. What runs is never replaced under its feet, and
+//! the agent has no part in any of this.
+use crate::connect::{App, Exit, Kind, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
 use healix_core::config::UpdateMode;
@@ -12,10 +13,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Time between two looks at the registry, and between two attempts.
 const PAUSE: chrono::Duration = chrono::Duration::hours(4);
+/// How long "later" lasts.
+const LATER: chrono::Duration = chrono::Duration::hours(24);
+
+/// A version that was found while the program runs.
+static FOUND: LazyLock<watch::Sender<String>> = LazyLock::new(|| watch::Sender::new(String::new()));
+
+/// Tells an open conversation about a new version.
+pub fn found() -> watch::Receiver<String> {
+    let mut r = FOUND.subscribe();
+    // It may have been quicker than the conversation.
+    if !r.borrow().is_empty() {
+        r.mark_changed();
+    }
+    r
+}
+/// The version to tell about, once.
+pub fn news() -> Option<String> {
+    let mut v = String::new();
+    FOUND.send_if_modified(|f| {
+        v = std::mem::take(f);
+        false
+    });
+    (!v.is_empty()).then_some(v)
+}
 
 /// `1.2.3` or `1.2.3-rc.1`, for comparing.
 fn parse(v: &str) -> Option<([u64; 3], bool, &str)> {
@@ -83,14 +110,20 @@ struct State {
     /// The version that was last tried to be installed, and when.
     tried: String,
     tried_at: String,
+    /// The version that the person does not want.
+    skipped: String,
+    /// The version they want to be asked about later, and since when.
+    later: String,
+    later_at: String,
 }
 
-fn by_agent() -> bool {
+pub fn by_agent() -> bool {
     brand::env(brand::AGENT_CHILD_SUFFIX).is_some()
 }
 
-fn since(t: &str) -> bool {
-    parse_time(t).is_none_or(|t| chrono::Utc::now() - t > PAUSE || t > chrono::Utc::now())
+/// Whether more time than this has passed.
+fn since(t: &str, pause: chrono::Duration) -> bool {
+    parse_time(t).is_none_or(|t| chrono::Utc::now() - t > pause || t > chrono::Utc::now())
 }
 
 fn state_file(app: &App) -> PathBuf {
@@ -124,7 +157,7 @@ fn mode(app: &App) -> (UpdateMode, String) {
     let m = app.config.updates.mode;
     match Npm::here() {
         None => (UpdateMode::Off, "not installed with npm".into()),
-        Some(n) if !n.global && m == UpdateMode::Auto => {
+        Some(n) if !n.global && matches!(m, UpdateMode::Auto | UpdateMode::Ask) => {
             (UpdateMode::Notify, "the installation cannot be changed by this account".into())
         }
         Some(_) => (m, format!("{}.updates.mode", healix_core::settings::OWN)),
@@ -146,61 +179,160 @@ fn wanted<'a>(app: &App, latest: &'a str) -> Option<&'a str> {
 }
 
 /// Work that a person does in the terminal, with updates around it.
-pub async fn around<T>(app: &App, offline: bool, work: impl Future<Output = T>) -> T {
-    if !App::interactive() || offline {
+pub async fn around(app: &App, offline: bool, work: impl Future<Output = Result<i32>>) -> Result<i32> {
+    if !App::interactive() || offline || !concerned(app) {
         return work.await;
     }
-    if let Some(n) = begin(app) {
-        eprintln!("{}", view::yellow(&n));
+    let s = state(app);
+    if let Some(v) = wanted(app, &s.latest).filter(|v| *v != s.skipped) {
+        let args = [("version", v), ("program", brand::BIN_NAME), ("current", brand::VERSION)];
+        let asked = s.later == v && !since(&s.later_at, LATER);
+        let key = match mode(app).0 {
+            UpdateMode::Ask if !asked => {
+                if ask(app, v)? && install(app, v, again()).await? {
+                    return Ok(0);
+                }
+                ""
+            }
+            UpdateMode::Auto if s.tried != v => "update.at_end",
+            UpdateMode::Auto => "update.failed",
+            _ => "update.available",
+        };
+        if !key.is_empty() {
+            eprintln!("{}", view::yellow(&app.lang.tf(key, &args)));
+        }
     }
+    look(app);
     let r = work.await;
     end(app);
     r
 }
 
-/// Looks for a newer version in the
-/// background and returns what there is to say about the last look.
-fn begin(app: &App) -> Option<String> {
-    let (m, _) = mode(app);
-    if m == UpdateMode::Off || std::env::var_os("CI").is_some() || by_agent() {
-        return None;
-    }
-    let npm = Npm::here()?;
-    let s = state(app);
-    let note = wanted(app, &s.latest).map(|v| {
-        let key = match m {
-            UpdateMode::Auto if s.tried != v => "update.at_end",
-            UpdateMode::Auto => "update.failed",
-            _ => "update.available",
+/// Whether anything about updates is to be said or done here.
+fn concerned(app: &App) -> bool {
+    mode(app).0 != UpdateMode::Off && std::env::var_os("CI").is_none() && !by_agent()
+}
+
+/// Let the person choose. True means to install it now.
+fn ask(app: &App, v: &str) -> Result<bool> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    let args = [("version", v), ("current", brand::VERSION)];
+    eprintln!("{}", view::yellow(&app.lang.tf("update.ask", &args)));
+    eprint!("{} ", app.lang.t("update.choices"));
+    crossterm::terminal::enable_raw_mode()?;
+    let answer = loop {
+        let k = match read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => k,
+            Ok(_) => continue,
+            Err(_) => break '2',
         };
-        app.lang.tf(key, &[("version", v), ("program", brand::BIN_NAME)])
-    });
-    if since(&s.checked) {
-        let app = app.clone();
-        tokio::spawn(async move {
-            let r = npm.latest().await;
-            let mut s = state(&app);
-            s.checked = now();
-            match r {
-                Ok(v) => s.latest = v,
-                // No network is no reason to bother anybody.
-                Err(e) => tracing::info!("looking for updates: {e:#}"),
-            }
-            save(&app, &s);
-        });
+        match k.code {
+            KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => break '2',
+            KeyCode::Char(c @ '1'..='3') => break c,
+            KeyCode::Char('y') => break '1',
+            KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => break '2',
+            _ => {}
+        }
+    };
+    crossterm::terminal::disable_raw_mode()?;
+    eprintln!("{answer}");
+    let mut s = state(app);
+    match answer {
+        '1' => return Ok(true),
+        '3' => s.skipped = v.into(),
+        _ => (s.later, s.later_at) = (v.into(), now()),
     }
-    note
+    save(app, &s);
+    Ok(false)
+}
+
+/// The command line that started this program, for starting it again.
+fn again() -> Vec<String> {
+    std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+/// Leave a request to install a version after the end and to go on with
+/// `then`. False if that is not possible now; the reason was said.
+async fn install(app: &App, v: &str, then: Vec<String>) -> Result<bool> {
+    let args = [("version", v), ("program", brand::BIN_NAME)];
+    let Some(npm) = Npm::here().filter(|n| n.global) else {
+        eprintln!("{}", view::yellow(&app.lang.tf("update.by_hand", &args)));
+        return Ok(false);
+    };
+    if cfg!(windows) && app.daemon_running().await {
+        eprintln!("{}", view::yellow(&app.lang.tf("update.daemon_blocks", &args)));
+        return Ok(false);
+    }
+    npm.request(&json!({"version": v, "wait": true, "then": then}))?;
+    eprintln!("{}", app.lang.tf("update.installing", &args));
+    Ok(true)
+}
+
+/// `/update` in a conversation: install and come back to it.
+pub async fn from_chat(app: &App, kind: &Kind, session: &str) -> Result<bool> {
+    if switch(app, "DISABLE_UPDATES") {
+        bail!("updates are switched off by DISABLE_UPDATES");
+    }
+    let args = [("version", brand::VERSION)];
+    let npm = Npm::here().with_context(|| app.lang.tf("update.not_npm", &args))?;
+    let latest = npm.latest().await?;
+    let Some(v) = wanted(app, &latest) else {
+        eprintln!("{}", app.lang.tf("update.current", &args));
+        return Ok(false);
+    };
+    let mut then = home(app)?;
+    if let Kind::Remote(r) = kind {
+        then.extend(["--remote".into(), r.clone()]);
+    }
+    if *kind == Kind::Standalone {
+        then.push("--standalone".into());
+    }
+    then.extend(["resume".into(), session.into()]);
+    install(app, v, then).await
+}
+
+fn home(app: &App) -> Result<Vec<String>> {
+    Ok(match &app.global.home {
+        Some(h) => vec!["--home".into(), std::path::absolute(h)?.to_string_lossy().into_owned()],
+        None => vec![],
+    })
+}
+
+/// Look for a newer version in the background.
+fn look(app: &App) {
+    let Some(npm) = Npm::here() else { return };
+    if !since(&state(app).checked, PAUSE) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let r = npm.latest().await;
+        let mut s = state(&app);
+        s.checked = now();
+        match r {
+            Ok(v) => {
+                let news = v != s.latest && v != s.skipped && wanted(&app, &v).is_some();
+                s.latest = v.clone();
+                if news && !matches!(mode(&app).0, UpdateMode::Auto) {
+                    FOUND.send_replace(v);
+                }
+            }
+            // No network is no reason to bother anybody.
+            Err(e) => tracing::info!("looking for updates: {e:#}"),
+        }
+        save(&app, &s);
+    });
 }
 
 /// Hand a version that was found over to the launcher.
 fn end(app: &App) {
-    if mode(app).0 != UpdateMode::Auto || by_agent() || std::env::var_os("CI").is_some() {
+    if mode(app).0 != UpdateMode::Auto {
         return;
     }
     let Some(npm) = Npm::here() else { return };
     let mut s = state(app);
     let Some(v) = wanted(app, &s.latest).map(String::from) else { return };
-    if s.tried == v && !since(&s.tried_at) {
+    if s.tried == v && !since(&s.tried_at, PAUSE) {
         return;
     }
     if npm.request(&json!({"version": v, "wait": false})).is_ok() {
@@ -247,10 +379,7 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     let mut request = json!({"version": v, "wait": true});
     if running && restart {
         crate::daemon::stop(app).await?;
-        let mut then = vec![];
-        if let Some(h) = &app.global.home {
-            then.extend(["--home".to_string(), std::path::absolute(h)?.to_string_lossy().into_owned()]);
-        }
+        let mut then = home(app)?;
         then.extend(["daemon".into(), "start".into()]);
         request["then"] = json!(then);
     }

@@ -111,5 +111,44 @@
       "Local Linux x86_64 container, 2026-12-22: the listed tests",
       ".harness/evidence/2026-12-23-ci-51202135064.md"
     ]
+  },
+  {
+    "id": "S-04",
+    "title": "Undo, own commands, shell, export",
+    "description": "What a person does in a session besides prompting.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Undoing never destroys a change that somebody else made",
+      "Bytes come back as they were",
+      "A command that the policy forbids is not run for a person either",
+      "A command file gives no permissions"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/server/tests/person.rs::changes_are_taken_back_and_done_again",
+      "crates/server/tests/person.rs::a_person_runs_a_command_within_the_policy",
+      "crates/server/tests/person.rs::commands_of_a_project_are_prompts",
+      "crates/app/tests/person.rs::sessions_of_this_directory_or_of_all",
+      "crates/app/tests/person.rs::own_commands_shell_and_undo_in_a_conversation"
+    ],
+    "verify": [
+      "cargo xtask test-sessions",
+      "cargo xtask test-integration"
+    ],
+    "files": [
+      "docs/adr/0040-undoing-changes-of-files.md",
+      "crates/agent/src/undo.rs",
+      "crates/agent/src/custom.rs"
+    ],
+    "limitations": [
+      "Changes made by programs that the agent started cannot be undone"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

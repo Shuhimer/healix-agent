@@ -3,7 +3,8 @@
 As of 2026-12-23. Details: `cargo xtask status`, `.harness/tasks`.
 
 All parts of version 0.1 are written. 0.1.2 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.2.md)).
+GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.2.md)). 0.1.3 is ready
+but not released; what is new in it is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
@@ -30,6 +31,7 @@ the test suites did not run there.
 - **Real language models.** All tests use scripted answers or a local server
   that speaks the protocol. OpenAI, Claude and compatible servers were never
   contacted, so the provider task A-01 stays "implemented".
+- MCP servers and A2A agents of others. The tests use small servers of their own.
 - Installing and updating from the npm registry on other systems than Linux
   x86_64. There both were tested with a registry on the same machine.
 - Windows 10, Windows 11 on x86_64, and other Linux distributions than Ubuntu

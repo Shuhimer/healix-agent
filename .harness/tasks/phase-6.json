@@ -103,12 +103,14 @@
       "npm installs, updates and removes it on each system",
       "Nothing is replaced while it runs",
       "The agent cannot start an update",
-      "It can be switched off"
+      "It can be switched off",
+      "A person is told of a new version and asked"
     ],
     "status": "verified",
     "tests": [
       "crates/app/tests/sessions.rs::updates_are_found_and_requested",
-      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work"
+      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work",
+      "crates/app/tests/person.rs::a_person_is_told_and_asked_about_a_new_version"
     ],
     "verify": [
       "cargo xtask package",
@@ -117,6 +119,7 @@
     "files": [
       "docs/adr/0033-npm-packages.md",
       "docs/adr/0035-updates-through-npm.md",
+      "docs/adr/0037-asking-before-an-update.md",
       "packaging/npm/healix.js",
       "xtask/src/npm.rs"
     ],

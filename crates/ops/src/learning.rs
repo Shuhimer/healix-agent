@@ -408,7 +408,8 @@ impl Ops {
         let skill = skills::parse(text(s, "content"), "generated")?;
         let mut r = evaluate(&skill).await?;
         let mut extra = vec![check("unchanged", sha256_hex(text(s, "content")) == text(s, "checksum"), "")];
-        let unknown: Vec<_> = skill.tools.iter().filter(|t| self.rt.registry.get(t).is_none()).collect();
+        let unknown: Vec<_> =
+            skill.tools.iter().filter(|t| self.rt.registry.get(t, std::path::Path::new("")).is_none()).collect();
         extra.push(check("tools exist", unknown.is_empty(), format!("{unknown:?}")));
         let wanted: Vec<&str> =
             skill.body.lines().filter_map(|l| l.split("`remediate` with action `").nth(1)?.split('`').next()).collect();

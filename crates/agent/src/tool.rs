@@ -85,6 +85,8 @@ pub struct Tool {
     /// Sent with every request instead of on demand.
     pub core: bool,
     pub timeout: Duration,
+    /// Exists only for sessions in this directory.
+    pub workspace: Option<PathBuf>,
     assess: Option<AssessFn>,
     run: RunFn,
 }
@@ -112,6 +114,7 @@ impl Tool {
             base_risk: Risk::R0,
             core: false,
             timeout: Duration::from_secs(120),
+            workspace: None,
             assess: None,
             run: Box::new(|_, _| Box::pin(async { anyhow::bail!("not implemented") })),
         }
@@ -127,6 +130,10 @@ impl Tool {
     }
     pub fn risk(mut self, r: Risk) -> Self {
         self.base_risk = r;
+        self
+    }
+    pub fn only_in(mut self, workspace: Option<PathBuf>) -> Self {
+        self.workspace = workspace;
         self
     }
     pub fn core(mut self) -> Self {
@@ -197,27 +204,42 @@ pub fn summarize(name: &str, args: &Value) -> String {
     healix_core::text::fit(&s, 160)
 }
 
+type Key = (String, Option<PathBuf>);
+
 #[derive(Default)]
 pub struct Registry {
-    tools: RwLock<BTreeMap<String, Arc<Tool>>>,
+    tools: RwLock<BTreeMap<Key, Arc<Tool>>>,
 }
 
 impl Registry {
     pub fn add(&self, t: Tool) {
-        self.tools.write().unwrap_or_else(|e| e.into_inner()).insert(t.name.clone(), Arc::new(t));
+        let k = (t.name.clone(), t.workspace.clone());
+        self.tools.write().unwrap_or_else(|e| e.into_inner()).insert(k, Arc::new(t));
     }
-    pub fn remove_prefix(&self, prefix: &str) {
-        self.tools.write().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(prefix));
+    pub fn remove_prefix(&self, prefix: &str, workspace: Option<&Path>) {
+        let mut all = self.tools.write().unwrap_or_else(|e| e.into_inner());
+        all.retain(|k, _| !(k.0.starts_with(prefix) && k.1.as_deref() == workspace));
     }
-    pub fn get(&self, name: &str) -> Option<Arc<Tool>> {
-        self.tools.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+    /// A tool as a session in this directory sees it. General ones come first.
+    pub fn get(&self, name: &str, workspace: &Path) -> Option<Arc<Tool>> {
+        let all = self.tools.read().unwrap_or_else(|e| e.into_inner());
+        all.get(&(name.into(), None)).or_else(|| all.get(&(name.into(), Some(workspace.into())))).cloned()
     }
-    pub fn all(&self) -> Vec<Arc<Tool>> {
+    /// Every tool of every directory.
+    pub fn every(&self) -> Vec<Arc<Tool>> {
         self.tools.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+    /// What a session in this directory has.
+    pub fn all(&self, workspace: &Path) -> Vec<Arc<Tool>> {
+        let mut v = self.every();
+        v.retain(|t| t.workspace.as_deref().is_none_or(|w| w == workspace));
+        // The general one of two with the same name stands first.
+        v.dedup_by(|b, a| a.name == b.name);
+        v
     }
 
     /// Tools matching free text, best first.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<Arc<Tool>> {
+    pub fn search(&self, query: &str, limit: usize, workspace: &Path) -> Vec<Arc<Tool>> {
         let words: Vec<String> = query
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -225,7 +247,7 @@ impl Registry {
             .map(String::from)
             .collect();
         let mut hits: Vec<(usize, Arc<Tool>)> = self
-            .all()
+            .all(workspace)
             .into_iter()
             .map(|t| {
                 let (name, desc) = (t.name.to_lowercase(), format!("{} {}", t.category, t.description).to_lowercase());

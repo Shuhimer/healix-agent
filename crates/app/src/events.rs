@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 /// Lines of live tool output shown per call.
 const OUTPUT_LINES: usize = 12;
+/// The same for a command that a person ran and wants to see.
+const SHELL_LINES: usize = 200;
 
 #[derive(Default)]
 pub struct Printer {
@@ -96,6 +98,22 @@ impl Printer {
             "task.progress" if p["state"] == "paused" => yellow("‖ paused"),
             "context.compacted" => dim(&format!("(context shortened: {} → {} tokens)", p["before"], p["after"])),
             "notice" => yellow(&s("message")),
+            "shell.completed" => {
+                let t = s("text");
+                let (head, body) = t.split_once('\n').unwrap_or((&t, ""));
+                let l: Vec<&str> = body.trim_end().lines().collect();
+                let mut out = format!("{} {}", cyan("!"), bold(&s("command")));
+                for l in l.iter().take(SHELL_LINES) {
+                    out.push_str(&format!("\n{l}"));
+                }
+                if l.len() > SHELL_LINES {
+                    out.push_str(&dim(&format!("\n… {} more lines", l.len() - SHELL_LINES)));
+                }
+                if p["ok"] != true || l.is_empty() {
+                    out.push_str(&format!("\n{}", dim(head)));
+                }
+                out
+            }
             "client.control" => match p["controller"].as_str() {
                 Some(c) => dim(&format!("({} now controls this session)", clean(c))),
                 None => dim("(nobody controls this session)"),

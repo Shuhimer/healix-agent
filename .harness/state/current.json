@@ -20,5 +20,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.3: ask before updating, `healix mcp add` and .mcp.json, a key for this directory only in the list of sessions. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01)."
+  "next_action": "A person runs the release workflow for 0.1.3 and publishes the draft; then check npm and the update from 0.1.2. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01)."
 }
