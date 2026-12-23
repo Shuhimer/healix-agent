@@ -75,33 +75,45 @@ pub fn is_agent_child(pid: u32) -> bool {
         // A direct descendant of this process that cleared its environment.
         p == me && pid != me
     }
-    #[cfg(target_os = "macos")]
-    {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
-        let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
-        let me = std::process::id();
-        let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else { return true };
-        let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
-        let mut p = pid;
-        for _ in 0..64 {
-            if p <= 1 || p == me {
-                break;
-            }
-            let id = Pid::from_u32(p);
-            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
-            let Some(proc) = sys.process(id) else { break };
-            if proc.environ().iter().any(|v| *v == *mark) {
-                return true;
-            }
-            p = proc.parent().map_or(0, Pid::as_u32);
+    #[cfg(not(target_os = "linux"))]
+    marked_or_below(pid, std::process::id())
+}
+
+/// Whether a process or one that it comes from has the mark of the agent, or
+/// comes from the process `me`.
+#[cfg(not(target_os = "linux"))]
+fn marked_or_below(pid: u32, me: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+    let mark = format!("{}=1", healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX));
+    let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else { return true };
+    let what = ProcessRefreshKind::nothing().with_environ(UpdateKind::Always);
+    let mut p = pid;
+    let mut child_started = u64::MAX;
+    for _ in 0..64 {
+        // Not one of the first processes of the system, which come from nobody.
+        if p <= 1 {
+            return false;
         }
-        p == me && pid != me
+        let id = Pid::from_u32(p);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, what);
+        let Some(proc) = sys.process(id) else { return p == me && pid != me };
+        // Windows keeps the number of a parent that has ended, and gives it to
+        // others. No parent is younger than its child.
+        if proc.start_time() > child_started {
+            return false;
+        }
+        if p == me {
+            return pid != me;
+        }
+        if proc.environ().iter().any(|v| *v == *mark) {
+            return true;
+        }
+        if proc.start_time() != 0 {
+            child_started = proc.start_time();
+        }
+        p = proc.parent().map_or(0, Pid::as_u32);
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        false
-    }
+    false
 }
 
 /// Whether names that differ only in case are usually the same file.
@@ -432,6 +444,40 @@ mod tests {
         drop(a);
         assert!(!FileLock::held(&p) && !FileLock::held(&d.path().join("none")));
         assert!(FileLock::acquire(&p).unwrap().is_some());
+    }
+
+    #[test]
+    fn programs_of_the_agent_are_recognized() {
+        let mark = healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX);
+        let start = |marked: bool| {
+            let mut c = if cfg!(windows) {
+                let mut c = std::process::Command::new("ping");
+                c.args(["-n", "30", "127.0.0.1"]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sleep");
+                c.arg("30");
+                c
+            };
+            c.env_remove(&mark).stdout(std::process::Stdio::null());
+            if marked {
+                c.env(&mark, "1");
+            }
+            c.spawn().unwrap()
+        };
+        let (mut with, mut without) = (start(true), start(false));
+        // The mark is not needed directly below this process.
+        let found = [is_agent_child(with.id()), is_agent_child(without.id()), is_agent_child(std::process::id())];
+        // Seen from elsewhere only the mark tells.
+        #[cfg(not(target_os = "linux"))]
+        let elsewhere = [marked_or_below(with.id(), 0), marked_or_below(without.id(), 0)];
+        for c in [&mut with, &mut without] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert_eq!(found, [true, true, false]);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(elsewhere, [true, false]);
     }
 
     #[cfg(unix)]

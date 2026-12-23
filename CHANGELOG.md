@@ -106,6 +106,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   that could not start.
 - A key pressed at the moment a list opened, such as that of `/model`, or the
   question about a new version appeared, could be lost.
+- On Windows a program that the agent started could act as you towards the daemon,
+  for example answer its own approvals. As on other systems it can only watch now.
 - The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.
