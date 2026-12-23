@@ -445,3 +445,35 @@ fn scale() {
         assert!(worst[0].0.as_millis() < 1500 && events.as_secs() < 10);
     }
 }
+
+#[test]
+fn the_selected_row_is_one_bar() {
+    use ratatui::style::Modifier;
+    for color in [true, false] {
+        let mut ui = ui(&["prod-1", "local"]);
+        ui.color = color;
+        for (h, srv) in [("prod-1", "srv_1"), ("local", "srv_l")] {
+            let approval = json!({"id": format!("apr_{srv}"), "risk": "R3", "status": "pending", "requested_at": healix_core::now(), "context": {"summary": "rm x"}});
+            live(&mut ui, h, srv, json!({"sessions": [session("ses_1", "backend", "running")], "approvals": [approval]}));
+        }
+        for view in ["1", "2", "3", "7"] {
+            press(&mut ui, view);
+            ui.refresh(true);
+            let mut t = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            t.draw(|f| healix_tui::draw::draw(f, &mut ui)).unwrap();
+            let b = t.backend().buffer();
+            // The mark at its start tells where the row is.
+            let (x0, y) = (0..40)
+                .flat_map(|y| (0..160).map(move |x| (x, y)))
+                .find(|&(x, y)| b[(x, y)].symbol() == "▌")
+                .expect("a selected row");
+            // Up to the border of the table.
+            let row: Vec<_> = (x0..160).map(|x| &b[(x, y)]).take_while(|c| c.symbol() != "│").collect();
+            let look = |c: &ratatui::buffer::Cell| (c.fg, c.bg, c.modifier.contains(Modifier::REVERSED));
+            assert!(row.len() > 40 && look(row[0]).2, "view {view}");
+            for (n, c) in row.iter().enumerate() {
+                assert_eq!(look(c), look(row[0]), "color {color}, view {view}, column {n}: {:?}", c.symbol());
+            }
+        }
+    }
+}

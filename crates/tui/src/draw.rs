@@ -499,9 +499,14 @@ fn table(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
             } else if c.key == "state" {
                 s = ui.lang_state(&s);
             }
-            let style = look.tone(tone);
-            let style =
-                if selected && ui.focus == Focus::Main { style.add_modifier(Modifier::REVERSED) } else { style };
+            // The row in use is one bar: reversed, a color of a cell would
+            // become its background.
+            let style = match base {
+                Some(row) if ui.focus == Focus::Main && ui.modal.is_none() => {
+                    row.add_modifier(look.tone(tone).add_modifier)
+                }
+                _ => look.tone(tone),
+            };
             align(buf, x, y, *w, &s, style, c.right);
             x += w + 1;
         }
