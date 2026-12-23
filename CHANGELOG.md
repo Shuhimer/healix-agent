@@ -26,6 +26,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   every detail, and all of any result that was shortened.
 - `?` lists the keys, Ctrl+R searches earlier prompts, Ctrl+G opens your editor,
   Esc twice clears the input. A long pasted text stands as one word.
+  On Windows, pasted lines are no longer sent one by one.
 - `/clear` starts an empty conversation instead of only clearing the screen; the
   one before stays in `/resume`. Ctrl+L draws the screen again.
 - Choosing a model, `/login` and editing no longer print the conversation again.

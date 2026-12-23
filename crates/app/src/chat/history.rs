@@ -3,8 +3,7 @@ use super::screen::{Live, RawMode, Screen};
 use crate::connect::{App, Conn, Kind};
 use crate::view::{self, bold, cyan, dim, red, yellow};
 use anyhow::Result;
-use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event as Term, KeyCode, KeyEventKind, KeyModifiers};
 use healix_core::text;
 use healix_tui::editor::{Action, Editor};
 use serde_json::{Value, json};
@@ -74,7 +73,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
     let (mut at, mut note) = (0usize, String::new());
     let mut screen = Screen::default();
     let _raw = RawMode::enter()?;
-    let mut keys = EventStream::new();
+    let mut keys = healix_tui::input::Input::default();
     let mut filter = String::new();
     loop {
         if matches!(asking, Asking::Filter) {
