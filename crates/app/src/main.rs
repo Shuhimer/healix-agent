@@ -150,6 +150,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     if !matches!(cli.cmd, Some(Cmd::Daemon { cmd: cli::DaemonCmd::Run { .. } })) && app.global.verbose > 0 {
         logging(&app, true, false)?;
     }
+    let starts = matches!(cli.cmd, None | Some(Cmd::Run(_)));
+    let app = if starts { init::first(app).await? } else { app };
     match cli.cmd {
         None => update::around(&app, false, run::interactive(&app, cli.start)).await,
         Some(Cmd::Run(r)) => run::run(&app, r).await,
@@ -160,7 +162,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Cmd::Attach(a)) => update::around(&app, false, run::attach(&app, a)).await,
         Some(Cmd::Dashboard(d)) => update::around(&app, d.offline, dash::open(&app, &d)).await,
         Some(Cmd::Daemon { cmd }) => daemon::command(&app, cmd).await,
-        Some(Cmd::Init(i)) => init::run(&app, i),
+        Some(Cmd::Init(i)) => init::run(&app, i).await,
         Some(Cmd::Config { cmd }) => local::config(&app, cmd),
         Some(Cmd::Doctor { online }) => {
             let r = doctor::check(&app, online).await;

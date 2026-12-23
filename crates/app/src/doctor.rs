@@ -151,6 +151,17 @@ pub async fn check(app: &App, online: bool) -> Value {
             format!("none is configured; monitors and incidents work without one. Run `{} init`", brand::BIN_NAME),
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = app.paths.config_file();
+        let open = f.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+        let mut keys = app.config.providers.values().filter_map(|p| p.api_key.as_deref());
+        if open && keys.any(healix_core::secret::is_key) {
+            let f = f.display();
+            r.add("config", "keys", "warn", format!("others on this computer can read the keys: chmod 600 {f}"));
+        }
+    }
     for (n, p) in &app.config.providers {
         if online {
             let t = crate::local::test_provider(app, n).await;
@@ -162,7 +173,7 @@ pub async fn check(app: &App, online: bool) -> Value {
             r.add("model", n, s, d);
             continue;
         }
-        match p.api_key.as_ref().map(|k| healix_core::secret::resolve(k)) {
+        match p.api_key.as_ref().map(|k| healix_core::secret::resolve_key(k)) {
             Some(Err(e)) => r.add("model", n, "fail", e.to_string()),
             _ => r.add("model", n, "ok", format!("{} (not contacted; use --online)", p.address())),
         }

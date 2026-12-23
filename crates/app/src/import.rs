@@ -73,6 +73,7 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
             let models = p["models"].as_array().map(Vec::len).unwrap_or(0);
             let url = p["base_url"].as_str().or(p["kind"].as_str()).unwrap_or("");
             let key = p["api_key"].as_str().unwrap_or("-");
+            let key = if secret::is_key(key) && key != "-" { "[REDACTED]" } else { key };
             let models = lang.tf("import.n.models", &[("n", &models.to_string())]);
             t.push_str(&line("import.provider", &format!("{n} · {url} · {models} · {key}")));
         }
@@ -233,16 +234,14 @@ pub fn choose_model(lang: &Lang, doc: &mut Value) -> Result<()> {
 pub fn missing(doc: &Value) -> Vec<String> {
     let all = doc[settings::OWN]["providers"].as_object().into_iter().flatten();
     all.filter_map(|(n, p)| Some((n, p["api_key"].as_str().filter(|k| !k.starts_with("command:"))?)))
-        .filter_map(|(n, k)| secret::resolve(k).err().map(|e| format!("{n}: {e}")))
+        .filter_map(|(n, k)| secret::resolve_key(k).err().map(|e| format!("{n}: {e}")))
         .collect()
 }
 
 pub fn yes(lang: &Lang, key: &str, default: bool) -> Result<bool> {
-    let a = crate::init::ask(&lang.t(key), if default { "Y/n" } else { "y/N" })?.to_lowercase();
-    Ok(match a.as_str() {
-        "y/n" => default,
-        a => matches!(a, "y" | "yes" | "예" | "네" | "ㅛ"),
-    })
+    let mut items = vec![Item::new(lang.t("import.yes"), ""), Item::new(lang.t("import.no"), "")];
+    let r = pick(&lang.t(key), &lang.t("init.keys"), &mut items, usize::from(!default), false)?;
+    Ok(r == Picked::These(vec![0]))
 }
 
 /// `config import` for other agents.

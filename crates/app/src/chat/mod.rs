@@ -1,6 +1,7 @@
 //! Interactive client of one session.
 
 pub mod history;
+mod menu;
 pub mod models;
 pub(crate) mod screen;
 
@@ -17,6 +18,7 @@ use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
 use healix_tui::editor::{Action, Editor};
+use menu::{Item, Menu};
 use screen::{Live, RawMode, Screen};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -76,10 +78,12 @@ enum Msg {
     Print(String),
     End(Outcome),
     /// Candidates for the word being completed.
-    Complete(Vec<String>),
+    /// For the word: what Tab found, and what fits while typing.
+    Complete(String, Vec<Item>),
+    Menu(String, Vec<Item>),
     Refresh(Value),
     /// Names of the commands that people wrote themselves.
-    Commands(Vec<String>),
+    Commands(Vec<(String, String, String)>),
     /// The prompt that such a command stands for.
     Send(String),
     /// A command started with `!` has ended.
@@ -180,7 +184,11 @@ struct Chat<'a> {
     link_state: LinkState,
     tx: mpsc::UnboundedSender<Msg>,
     finished: Vec<String>,
-    commands: Vec<String>,
+    /// Name, description and what to write after it.
+    commands: Vec<(String, String, String)>,
+    menu: Option<Menu>,
+    /// Escape closed the list for this word.
+    quiet: bool,
     /// Commands started with `!` that still run.
     shells: usize,
     /// Servers of the project as they were shown, by name.
@@ -254,6 +262,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         tx,
         finished: vec![],
         commands: vec![],
+        menu: None,
+        quiet: false,
         shells: 0,
         proposed: Default::default(),
         id: id.clone(),
@@ -290,9 +300,19 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         let status = c.status();
         let label = c.label();
         let partial = c.partial.clone();
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let below = c.menu.as_ref().map(|m| m.text(&c.t("chat.menu"), usize::from(w.max(20)) - 1, h.into()));
+        let below = below.unwrap_or_default();
         screen.draw(
             &std::mem::take(&mut c.finished).join("\n"),
-            Some(&Live { partial: &partial, status: &status, label: &label, input: &c.editor.buf, pos: c.editor.pos }),
+            Some(&Live {
+                partial: &partial,
+                status: &status,
+                label: &label,
+                input: &c.editor.buf,
+                pos: c.editor.pos,
+                below: &below,
+            }),
         )?;
         tokio::select! {
             k = keys.next() => match k {
@@ -303,7 +323,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         break o;
                     }
                 }
-                Some(Ok(Term::Paste(s))) => c.editor.insert(&s),
+                Some(Ok(Term::Paste(s))) => {
+                    c.editor.insert(&s);
+                    c.menu = None;
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Outcome::Ended(e.to_string()),
                 None => break Outcome::Detached,
@@ -329,7 +352,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             m = rx.recv() => match m {
                 Some(Msg::Print(t)) => c.print(t),
                 Some(Msg::End(o)) => break o,
-                Some(Msg::Complete(v)) => c.offer(v),
+                Some(Msg::Complete(word, v)) => c.offer(word, v),
+                // An answer for what was typed before is of no use any more.
+                Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
@@ -423,7 +448,11 @@ impl Chat<'_> {
             tokio::spawn(async move {
                 let v = link.get("command.list", me).await.unwrap_or_default();
                 let names = v["commands"].as_array().into_iter().flatten();
-                let _ = tx.send(Msg::Commands(names.filter_map(|c| c["name"].as_str().map(String::from)).collect()));
+                let _ = tx.send(Msg::Commands(
+                    names
+                        .map(|c| (view::cell(&c["name"]), view::cell(&c["description"]), view::cell(&c["hint"])))
+                        .collect(),
+                ));
             });
         }
         if self.can("mcp") && self.mode == "interactive" {
@@ -662,6 +691,7 @@ impl Chat<'_> {
     }
     /// Set typed text aside, so that it is never taken for an answer.
     fn stash(&mut self) {
+        self.menu = None;
         if self.stash.is_none() {
             self.stash = Some(self.editor.take());
         }
@@ -702,7 +732,48 @@ impl Chat<'_> {
             self.unstash();
             return None;
         }
-        match self.editor.key(k) {
+        let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        if let Some(m) = &mut self.menu {
+            let ctrl = k.modifiers == KeyModifiers::CONTROL;
+            match k.code {
+                KeyCode::Up if plain => {
+                    m.step(false);
+                    return None;
+                }
+                KeyCode::Down if plain => {
+                    m.step(true);
+                    return None;
+                }
+                KeyCode::Char('p') if ctrl => {
+                    m.step(false);
+                    return None;
+                }
+                KeyCode::Char('n') if ctrl => {
+                    m.step(true);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    self.take();
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.quiet = true;
+                    self.menu = None;
+                    return None;
+                }
+                // The whole name was typed: send it as it is.
+                KeyCode::Enter if plain && m.word == m.current().insert.trim_end() => {}
+                KeyCode::Enter if plain && !self.take() => return None,
+                _ => {}
+            }
+        }
+        let action = self.editor.key(k);
+        match k.code {
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.suggest(),
+            KeyCode::Tab => {}
+            _ => self.menu = None,
+        }
+        match action {
             Action::None | Action::Clear => None,
             Action::Complete => {
                 self.complete();
@@ -881,7 +952,7 @@ impl Chat<'_> {
         let (link, tx) = (self.link.clone(), self.tx.clone());
         let p = json!({"session": self.id, "name": name, "arguments": args});
         let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
-        let known = self.commands.iter().any(|c| c == name);
+        let known = self.commands.iter().any(|c| c.0 == name);
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
                 Ok(v) => Msg::Send(v["prompt"].as_str().unwrap_or("").into()),
@@ -1251,60 +1322,147 @@ impl Chat<'_> {
 
     // ---- completion ----
 
+    /// All commands with what they do.
+    fn all_commands(&self) -> Vec<Item> {
+        let mut out: Vec<Item> = vec![];
+        for (usage, key) in HELP.iter().filter(|h| h.0.starts_with('/')) {
+            // `/resume, /history` are two names, `[X]` can be left out.
+            let (names, rest) = usage.split_once(' ').filter(|u| !u.0.ends_with(',')).unwrap_or((usage, ""));
+            for n in names.split(", ") {
+                if !out.iter().any(|i| i.insert.trim_end() == n) {
+                    // Leaving needs the whole name, or a second Enter.
+                    let run = optional(rest) && !matches!(n, "/exit" | "/quit");
+                    out.push(Item { insert: format!("{n} "), detail: self.t(key), run });
+                }
+            }
+        }
+        for (name, about, hint) in &self.commands {
+            let insert = format!("/{name} ");
+            if !out.iter().any(|i| i.insert == insert) {
+                out.push(Item { insert, detail: about.clone(), run: optional(hint) });
+            }
+        }
+        out
+    }
+
+    /// Show what fits the word before the cursor.
+    fn suggest(&mut self) {
+        let word = self.editor.word().to_string();
+        if word.is_empty() {
+            self.quiet = false;
+        }
+        let answering = !self.approvals.is_empty() || self.question.is_some() || self.asking_switch;
+        if self.quiet || answering {
+            self.menu = None;
+            return;
+        }
+        if word.len() == self.editor.pos && word.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
+            self.menu = Menu::new(word.clone(), menu::matching(self.all_commands(), &word));
+        } else if let Some(part) = word.strip_prefix('@') {
+            let outside = part.starts_with(['/', '~', '.']) && part.contains('/');
+            if outside || !self.can("files") {
+                if part.contains('/') || !part.is_empty() {
+                    self.paths(word);
+                }
+                return;
+            }
+            let (link, tx) = (self.link.clone(), self.tx.clone());
+            let p = json!({"session": self.id, "query": part.trim_start_matches('"')});
+            tokio::spawn(async move {
+                let v = link.get("file.find", p).await.unwrap_or_default();
+                let files = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                let items = files.map(|f| Item { insert: mention(f), detail: String::new(), run: false }).collect();
+                let _ = tx.send(Msg::Menu(word, items));
+            });
+        } else {
+            self.menu = None;
+        }
+    }
+
+    /// Put the chosen item in place of the word. Returns whether to send it.
+    fn take(&mut self) -> bool {
+        let Some(m) = self.menu.take() else { return false };
+        let item = m.current().clone();
+        self.editor.replace_word(&item.insert);
+        // Inside a directory the search goes on.
+        if item.insert.ends_with('/') {
+            self.suggest();
+        }
+        item.run
+    }
+
+    /// Tab without a list.
     fn complete(&mut self) {
         let word = self.editor.word().to_string();
         let first = self.editor.buf.split_whitespace().next().unwrap_or("").to_string();
-        if word.starts_with('/') && first == word {
-            let v: Vec<String> = HELP
-                .iter()
-                .map(|(c, _)| c.split([' ', ',']).next().unwrap_or(c).to_string())
-                .chain(self.commands.iter().map(|c| format!("/{c}")))
-                .filter(|c| c.starts_with(&word))
-                .collect();
-            let v: Vec<String> = v.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            self.offer(v);
+        if word.starts_with('/') && first == word || word.starts_with('@') {
+            self.quiet = false;
+            self.suggest();
         } else if self.asking_switch || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume") {
             let (link, tx) = (self.link.clone(), self.tx.clone());
             tokio::spawn(async move {
                 let v = link.get("session.list", json!({})).await.unwrap_or_default();
-                let v = v
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| s["name"].as_str().map(String::from))
-                    .filter(|n| n.starts_with(&word))
+                let all = v.as_array().into_iter().flatten().filter_map(|s| Some((s["name"].as_str()?, &s["title"])));
+                let items = all
+                    .filter(|(n, _)| n.starts_with(&word))
+                    .map(|(n, t)| Item { insert: format!("{n} "), detail: view::cell(t), run: false })
                     .collect();
-                let _ = tx.send(Msg::Complete(v));
+                let _ = tx.send(Msg::Complete(word, items));
             });
-        } else if !matches!(self.kind, Kind::Remote(_)) && !word.is_empty() {
-            let root = std::path::PathBuf::from(self.info["workspace"].as_str().unwrap_or("."));
-            let tx = self.tx.clone();
-            tokio::task::spawn_blocking(move || {
-                // `@path` in a prompt names a file as well.
-                let (at, word) = word.strip_prefix('@').map_or(("", word.as_str()), |w| ("@", w));
-                let (dir, part) = word.rsplit_once('/').unwrap_or(("", word));
-                let keep = word[..word.len() - part.len()].to_string();
-                let mut v: Vec<String> = std::fs::read_dir(root.join(if keep == "/" { "/" } else { dir }))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .take(5000)
-                    .filter_map(|e| {
-                        let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
-                        Some(format!("{at}{keep}{n}{}", if e.path().is_dir() { "/" } else { "" }))
-                    })
-                    .collect();
-                v.sort();
-                let _ = tx.send(Msg::Complete(v));
-            });
+        } else if !word.is_empty() {
+            self.paths(word);
         }
     }
-    fn offer(&mut self, v: Vec<String>) {
-        if !self.editor.complete(&v) && v.len() > 1 {
-            let t: Vec<String> = v.iter().take(40).cloned().collect();
-            self.print(dim(&t.join("  ")));
+
+    /// Paths as in a shell. Only for this computer.
+    fn paths(&self, word: String) {
+        if matches!(self.kind, Kind::Remote(_)) {
+            return;
+        }
+        let root = std::path::PathBuf::from(self.info["workspace"].as_str().unwrap_or("."));
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (at, path) = word.strip_prefix('@').map_or(("", word.as_str()), |w| ("@", w));
+            let part = path.rsplit('/').next().unwrap_or("");
+            let keep = &path[..path.len() - part.len()];
+            let dir = root.join(healix_core::settings::expand_home(if keep.is_empty() { "." } else { keep }));
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(5000)
+                .filter_map(|e| {
+                    let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
+                    Some(format!("{at}{keep}{n}{}", if e.path().is_dir() { "/" } else { " " }))
+                })
+                .collect();
+            v.sort();
+            let items = v.into_iter().map(|insert| Item { insert, detail: String::new(), run: false }).collect();
+            let _ = tx.send(if at.is_empty() { Msg::Complete(word, items) } else { Msg::Menu(word, items) });
+        });
+    }
+
+    /// The answer to Tab: a single one is taken at once.
+    fn offer(&mut self, word: String, items: Vec<Item>) {
+        if word != self.editor.word() {
+            return;
+        }
+        self.menu = Menu::new(word, items);
+        if self.menu.as_ref().is_some_and(|m| m.items.len() == 1) {
+            self.take();
         }
     }
+}
+
+/// Whether a command does something without what may follow it.
+fn optional(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with('[') && rest.ends_with(']')
+}
+
+/// A file in a prompt. A name with spaces needs quotes to be read as one.
+fn mention(f: &str) -> String {
+    let end = if f.ends_with('/') { "" } else { " " };
+    if f.contains(char::is_whitespace) { format!("@\"{f}\"{end}") } else { format!("@{f}{end}") }
 }
 
 /// Parameters of a new session in the current directory.

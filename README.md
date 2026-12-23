@@ -52,9 +52,8 @@ Upgrades, rollback, services, containers: [installation guide](docs/installation
 ## Start
 
 ```sh
-healix init                      # takes over other agents' settings, or asks
+healix                           # sets up at the first start, then a session here
 healix doctor --online           # checks everything, including the model
-healix                           # a session in the current directory
 healix resume                    # or go on with an earlier one
 healix run "why does the build fail?"
 ```

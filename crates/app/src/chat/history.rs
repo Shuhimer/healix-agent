@@ -118,7 +118,14 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             Asking::Delete => red(&t("history.delete")),
         };
         let here = shown.get(at).map(|s| (*s).clone());
-        let live = Live { partial: &lines.join("\n"), status: "", label: &label, input: &editor.buf, pos: editor.pos };
+        let live = Live {
+            partial: &lines.join("\n"),
+            status: "",
+            label: &label,
+            input: &editor.buf,
+            pos: editor.pos,
+            below: "",
+        };
         screen.draw("", Some(&live))?;
         let k = match keys.next().await {
             Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => k,

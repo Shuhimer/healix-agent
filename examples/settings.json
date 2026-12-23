@@ -45,7 +45,7 @@
       },
       "claude": {
         "kind": "anthropic",
-        "api_key": "env:ANTHROPIC_API_KEY",
+        "api_key": "sk-ant-your-key",
         "context_window": 200000,
         "max_output_tokens": 64000
       }

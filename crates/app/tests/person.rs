@@ -315,11 +315,12 @@ fn the_first_setup_offers_what_other_agents_have() {
     t.send("one");
     t.wait_until("one model", |s| !s.contains("local/m-two") || s.contains("› local/m-one"));
     t.send("\r");
+    // Claude Code's key is there, so nothing else is asked.
     let s = t.wait("Take this over?");
     assert!(!s.contains("SECRETVALUE"), "{s}");
     t.line("y");
     assert_eq!(t.exit_code(), 0);
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(at.join("config/settings.json")).unwrap()).unwrap();
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(at.join("settings.json")).unwrap()).unwrap();
     assert_eq!((&v["model"], &v["healix"]["language"]["interface"]), (&json!("local/m-one"), &json!("en")));
     assert!(v["permissions"]["allow"].is_null() && v["healix"]["mcp"]["files"].is_object(), "{v}");
 }
@@ -364,4 +365,178 @@ fn a_small_stack_of_the_first_thread_is_enough() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{o:?}");
+}
+
+/// A service that knows one key and two models.
+fn service() -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}/v1", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let (mut b, mut n) = (vec![0; 8192], 0);
+            while !b[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b[n..]) {
+                    Ok(r) if r > 0 => n += r,
+                    _ => break,
+                }
+            }
+            let (code, body) = if String::from_utf8_lossy(&b[..n]).contains("Bearer right-key-0123456789") {
+                ("200 OK", r#"{"data": [{"id": "text-embedding-1"}, {"id": "big-model"}, {"id": "small-model"}]}"#)
+            } else {
+                ("401 Unauthorized", r#"{"error": {"message": "wrong key"}}"#)
+            };
+            let len = body.len();
+            let _ = write!(
+                s,
+                "HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    at
+}
+
+#[test]
+fn the_first_start_sets_up_from_lists() {
+    let e = Env::new();
+    let home = e.dir.path().join("nobody");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut t = Tui::spawn_with(&home, &e.work(), &[], 110, 50, |c| {
+        // Without HEALIX_HOME everything is in `.healix` of the person.
+        c.env_remove("HEALIX_HOME");
+        c.env("HOME", &home);
+        c.env("USERPROFILE", &home);
+        for v in PLACES.into_iter().chain(["APPDATA", "LOCALAPPDATA", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) {
+            c.env_remove(v);
+        }
+    });
+    let s = t.wait("Which service answers?");
+    assert!(s.contains("› Claude") && !s.contains("Language"), "{s}");
+    t.send("compat");
+    t.wait("› OpenAI-compatible");
+    t.send("\r");
+    t.wait("Ollama");
+    t.send("another");
+    t.wait("› Another address");
+    t.send("\r");
+    t.wait("Up to and with /v1");
+    t.send("\x15");
+    t.line(&service());
+    t.wait("No key");
+    t.send("paste");
+    t.wait("› Paste an API key");
+    t.send("\r");
+    t.wait("saved in your settings.json");
+    t.line("wrong-key-0123456789");
+    let s = t.wait("Enter the key again");
+    assert!(s.contains("/v1 did not give its models") && !s.contains("wrong-key"), "{s}");
+    t.send("\r");
+    t.wait("No key");
+    t.send("paste");
+    t.wait("› Paste an API key");
+    t.send("\r");
+    t.wait_until("the second question", |s| s.matches("Paste it and press Enter").count() == 1);
+    t.line("right-key-0123456789");
+    // What cannot hold a conversation is last.
+    let s = t.wait("› big-model");
+    assert!(s.contains("text-embedding-1"), "{s}");
+    t.send("small");
+    t.wait("› small-model");
+    t.send("\r");
+    // The conversation starts by itself.
+    let s = t.wait("/help lists commands");
+    assert!(s.contains("openai-compatible/small-model"), "{s}");
+    let file = home.join(".healix/settings.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(v["healix"]["providers"]["openai-compatible"]["api_key"], "right-key-0123456789");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    t.line("/exit");
+    assert_eq!(t.exit_code(), 0);
+}
+
+#[test]
+fn commands_and_files_are_offered_while_typing() {
+    let e = Env::new();
+    for f in ["src/main.rs", "src/domain.rs", "my notes.txt"] {
+        let p = e.work().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("/help lists commands");
+    t.send("/");
+    let s = t.wait("› /help");
+    assert!(s.contains("this list") && s.contains("/status"), "{s}");
+    t.send("\x1b[B");
+    t.wait("› /status");
+    // A few letters and Enter are enough.
+    t.send("mode");
+    t.wait("› /model");
+    t.send("\r");
+    t.wait("Model for this conversation");
+    t.send("\x1b");
+    t.wait_until("the conversation", |s| !s.contains("Model for this conversation"));
+    // A command that needs something waits for it.
+    t.send("/que");
+    t.wait("› /queue");
+    t.send("\r");
+    t.wait_until("the rest is awaited", |s| s.contains("› /queue") && !s.contains("Tab completes"));
+    t.send("\x15look at @main");
+    t.wait("› @src/main.rs");
+    t.send("\t");
+    t.wait_until("the file", |s| s.contains("› look at @src/main.rs") && !s.contains("Tab completes"));
+    t.send("and @note");
+    t.wait("› @\"my notes.txt\"");
+    t.send("\r");
+    t.wait("and @\"my notes.txt\"");
+    // Escape closes the list and keeps the text.
+    t.send("@dom");
+    t.wait("› @src/domain.rs");
+    t.send("\x1b");
+    t.wait_until("no list", |s| s.contains("@dom") && !s.contains("Tab completes"));
+    t.send("\r");
+    t.wait("I heard you");
+}
+
+#[test]
+fn a_key_in_the_settings_is_used_and_not_shown() {
+    let e = Env::new();
+    let at = service();
+    e.ok(&["config", "set", "providers.own", &json!({"base_url": at, "api_key": "right-key-0123456789"}).to_string()]);
+    let o = e.run(&["config", "set", "providers.own.api_key", "two words"]);
+    assert!(!o.status.success());
+    for a in [&["config", "show"][..], &["provider", "list"], &["doctor"], &["config", "validate"]] {
+        let o = e.run(a);
+        let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!t.contains("right-key"), "{a:?}: {t}");
+    }
+    assert_eq!(e.json(&["config", "show"])["healix"]["providers"]["own"]["api_key"], "[REDACTED]");
+    assert_eq!(e.json(&["provider", "list"])[1]["credential"], "found");
+}
+
+#[cfg(unix)]
+#[test]
+fn files_of_an_earlier_version_move_to_the_new_place() {
+    let e = Env::new();
+    let home = e.dir.path().join("before");
+    let old = home.join(".config/healix/settings.json");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::copy(e.home().join("config/settings.json"), &old).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = e.cmd(args);
+        for v in PLACES.into_iter().chain(["HEALIX_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) {
+            c.env_remove(v);
+        }
+        let o = c.env("HOME", &home).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    assert_eq!(run(&["config", "path"]), home.join(".healix/settings.json").to_string_lossy());
+    assert!(!old.exists());
+    assert!(run(&["run", "hello"]).contains("I heard you"));
 }

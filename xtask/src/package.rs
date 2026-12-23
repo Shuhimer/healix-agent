@@ -423,11 +423,11 @@ fn steps(archive: &Path, tmp: &Path) -> Result<()> {
     if bin.exists() {
         bail!("{} is still there", bin.display());
     }
-    ensure!(home.join("config/settings.json").exists(), "removal must keep configuration and data");
+    ensure!(home.join("settings.json").exists(), "removal must keep configuration and data");
     step("purge");
     let mut purge = place.clone();
     purge.push(if cfg!(windows) { "-Purge" } else { "--purge" });
     script("uninstall", &purge)?;
-    ensure!(!home.join("config/settings.json").exists(), "purge must remove the data");
+    ensure!(!home.join("settings.json").exists(), "purge must remove the data");
     Ok(())
 }

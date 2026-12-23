@@ -5,6 +5,7 @@ pub mod command;
 pub mod context;
 pub mod custom;
 pub mod external;
+pub mod find;
 pub mod hooks;
 pub mod mcp;
 pub mod memory;

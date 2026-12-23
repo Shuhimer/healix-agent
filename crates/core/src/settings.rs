@@ -155,6 +155,8 @@ pub fn parse(src: &str, path: &Path) -> Result<Config, ConfigError> {
     // From the text again, so that errors carry line numbers.
     let f: File = serde_json::from_str(src).map_err(err)?;
     let mut c = apply(f);
+    // From here on the keys do not appear in anything that is shown or stored.
+    c.providers.values().filter_map(|p| p.api_key.as_deref()).for_each(crate::secret::register_key);
     c.shared.base = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let unused = |v: &Value, used: &[&str], prefix: &str| -> Vec<String> {
         let keys = v.as_object().into_iter().flat_map(Map::keys);
@@ -228,7 +230,7 @@ fn apply(f: File) -> Config {
     env.retain(|k, _| {
         let secret = credential_name(k);
         if secret {
-            notes.push(format!("env.{k} is ignored: name a reference in api_key instead of writing a credential here"));
+            notes.push(format!("env.{k} is ignored: put the key into api_key of the provider"));
         }
         !secret
     });

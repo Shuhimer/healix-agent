@@ -20,6 +20,11 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
             eprintln!("{}", dim(&app.lang.t("model.asking")));
         }
         let v = conn.link.get("model.list", json!({"online": online})).await?;
+        // One model is no choice.
+        if !online && v["models"].as_array().is_none_or(|m| m.len() < 2) {
+            online = true;
+            continue;
+        }
         for p in v["problems"].as_array().into_iter().flatten() {
             eprintln!("{}", yellow(&view::cell(p)));
         }

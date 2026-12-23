@@ -46,3 +46,4 @@ one that replaces it.
 | 0039 | [Agents elsewhere through A2A](docs/adr/0039-agents-elsewhere.md) |
 | 0040 | [Undoing changes of files](docs/adr/0040-undoing-changes-of-files.md) |
 | 0041 | [Settings of other agents](docs/adr/0041-settings-of-other-agents.md) |
+| 0042 | [One directory, and keys in the settings](docs/adr/0042-one-directory-and-keys-in-the-settings.md) |

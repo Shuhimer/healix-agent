@@ -17,18 +17,30 @@ fn var(name: &str) -> Option<PathBuf> {
 }
 
 impl Paths {
-    /// `<PREFIX>_HOME` relocates everything; otherwise OS conventions apply.
+    /// `.healix` in the home directory, or what `<PREFIX>_HOME` says.
     pub fn discover() -> anyhow::Result<Self> {
         if let Some(home) = brand::env("HOME") {
             return Ok(Self::under(Path::new(&home)));
         }
-        Self::platform_default()
+        let home = if cfg!(windows) { var("USERPROFILE") } else { var("HOME") };
+        let home = home.ok_or_else(|| {
+            let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            anyhow::anyhow!("{name} is not set; set {} instead", brand::env_name("HOME"))
+        })?;
+        let root = home.join(format!(".{}", brand::BIN_NAME));
+        Ok(match Self::before(&home) {
+            Some(old) => adopt(old, &root),
+            None => Self::under(&root),
+        })
     }
 
+    /// Everything in one directory, the settings at its top.
     pub fn under(root: &Path) -> Self {
         let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        // Until 0.1.2 the settings were one level below.
+        let config = root.join("config");
         Self {
-            config_dir: root.join("config"),
+            config_dir: if config.is_dir() { config } else { root.clone() },
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
             log_dir: root.join("logs"),
@@ -36,27 +48,22 @@ impl Paths {
         }
     }
 
-    #[cfg(windows)]
-    fn platform_default() -> anyhow::Result<Self> {
-        let app = var("APPDATA").ok_or_else(|| anyhow::anyhow!("APPDATA is not set"))?;
-        let local = var("LOCALAPPDATA").unwrap_or_else(|| app.clone());
-        let local = local.join(brand::BIN_NAME);
-        Ok(Self {
-            config_dir: app.join(brand::BIN_NAME),
-            data_dir: local.join("data"),
-            cache_dir: local.join("cache"),
-            log_dir: local.join("logs"),
-            runtime_dir: local.join("run"),
-        })
-    }
-
-    #[cfg(not(windows))]
-    fn platform_default() -> anyhow::Result<Self> {
-        let home =
-            var("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set; set {} instead", brand::env_name("HOME")))?;
+    /// Where versions until 0.1.2 kept things without `<PREFIX>_HOME`.
+    fn before(home: &Path) -> Option<Self> {
+        if cfg!(windows) {
+            let app = var("APPDATA")?.join(brand::BIN_NAME);
+            let local = var("LOCALAPPDATA").map_or_else(|| app.clone(), |l| l.join(brand::BIN_NAME));
+            return Some(Self {
+                config_dir: app,
+                data_dir: local.join("data"),
+                cache_dir: local.join("cache"),
+                log_dir: local.join("logs"),
+                runtime_dir: local.join("run"),
+            });
+        }
         let pick = |xdg: &str, default: &str| var(xdg).unwrap_or_else(|| home.join(default)).join(brand::BIN_NAME);
         let state = pick("XDG_STATE_HOME", ".local/state");
-        Ok(Self {
+        Some(Self {
             config_dir: pick("XDG_CONFIG_HOME", ".config"),
             data_dir: pick("XDG_DATA_HOME", ".local/share"),
             cache_dir: pick("XDG_CACHE_HOME", ".cache"),
@@ -117,14 +124,64 @@ impl Paths {
             let existed = dir.exists();
             std::fs::create_dir_all(dir)
                 .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
-            #[cfg(unix)]
             if !existed {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                private(dir);
             }
-            let _ = existed;
         }
         Ok(())
+    }
+}
+
+/// Move what an earlier version left to `root`, once. Nothing is copied or
+/// deleted. If it cannot be moved now, the old places stay in use.
+fn adopt(old: Paths, root: &Path) -> Paths {
+    let new = Paths::under(root);
+    let there = |p: &Path| p.join("settings.json").exists() || p.join("config.toml").exists();
+    if root.exists() || !(there(&old.config_dir) || old.database().exists()) {
+        return new;
+    }
+    // Git and stored sessions know worktrees by their full path.
+    if std::fs::read_dir(old.worktrees()).is_ok_and(|mut d| d.next().is_some()) {
+        return old;
+    }
+    // A daemon that runs keeps this locked.
+    let lock = std::fs::File::open(old.daemon_lock());
+    if lock.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+        return old;
+    }
+    let stage = root.with_extension(format!("{}.tmp", std::process::id()));
+    let moves = [
+        (old.config_dir.clone(), stage.clone()),
+        (old.data_dir.clone(), stage.join("data")),
+        (old.log_dir.clone(), stage.join("logs")),
+        (stage.clone(), root.to_path_buf()),
+    ];
+    let mut done: Vec<&(PathBuf, PathBuf)> = vec![];
+    for m in &moves {
+        if !m.0.exists() {
+            continue;
+        }
+        let made = m.1.parent().map_or(Ok(()), std::fs::create_dir_all);
+        if made.and_then(|()| std::fs::rename(&m.0, &m.1)).is_err() {
+            for (from, to) in done.into_iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            // Only if it is empty.
+            let _ = std::fs::remove_dir(&stage);
+            // Perhaps another process was faster.
+            return if root.exists() { Paths::under(root) } else { old };
+        }
+        done.push(m);
+    }
+    private(root);
+    Paths::under(root)
+}
+
+fn private(_dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_dir, std::fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -141,4 +198,62 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_earlier_version_left_moves_once() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |p: &str| d.path().join(p);
+        let old = Paths {
+            config_dir: at("c"),
+            data_dir: at("s/data"),
+            cache_dir: at("cache"),
+            log_dir: at("s/logs"),
+            runtime_dir: at("r"),
+        };
+        let root = at("home/.healix");
+        let put = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        // Nothing there: the new place, and nothing is made.
+        assert_eq!(adopt(old.clone(), &root).config_dir, root);
+        assert!(!root.exists());
+        put(old.config_file());
+        put(old.config_dir.join("skills/a/SKILL.md"));
+        put(old.database());
+        // While a daemon runs or worktrees exist everything stays.
+        let lock = std::fs::File::create(old.daemon_lock()).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        drop(lock);
+        std::fs::create_dir_all(old.worktrees().join("w")).unwrap();
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        std::fs::remove_dir(old.worktrees().join("w")).unwrap();
+        // If one of the moves fails, those before it are taken back.
+        std::fs::create_dir_all(old.config_dir.join("data/in-the-way")).unwrap();
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        assert!(old.config_file().exists() && old.database().exists() && !root.exists());
+        std::fs::remove_dir_all(old.config_dir.join("data")).unwrap();
+
+        let new = adopt(old.clone(), &root);
+        assert_eq!(new.config_file(), root.join("settings.json"));
+        assert!(new.config_file().exists() && new.database().exists() && new.user_skills().join("a").exists());
+        assert!(!old.config_dir.exists() && !old.data_dir.exists());
+        // What appears in the old place later is left alone.
+        put(old.config_file());
+        assert_eq!(adopt(old, &root).config_dir, root);
+    }
+
+    #[test]
+    fn a_directory_of_an_earlier_version_keeps_its_layout() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(Paths::under(d.path()).config_dir, d.path());
+        std::fs::create_dir(d.path().join("config")).unwrap();
+        assert_eq!(Paths::under(d.path()).config_dir, d.path().join("config"));
+    }
 }

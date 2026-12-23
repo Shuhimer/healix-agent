@@ -36,7 +36,7 @@ pub fn ensure_tls() {
 /// Create the adapter for one configured provider.
 pub fn create(name: &str, cfg: &ProviderConfig) -> Result<Arc<dyn Provider>, ProviderError> {
     let key = match &cfg.api_key {
-        Some(r) => Some(healix_core::secret::resolve(r).map_err(|e| ProviderError::Auth(e.to_string()))?),
+        Some(r) => Some(healix_core::secret::resolve_key(r).map_err(|e| ProviderError::Auth(e.to_string()))?),
         None => None,
     };
     Ok(match cfg.kind {

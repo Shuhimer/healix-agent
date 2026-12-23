@@ -4,10 +4,16 @@ HEALIX는 터미널에서 코드를 고치고 시스템을 살피는 에이전�
 하나로 동작하며, 데몬을 켜 두면 터미널을 닫아도 작업이 계속됩니다.
 
 ```sh
-healix init --language ko        # 한국어 화면으로 설정
-healix                           # 현재 디렉터리에서 대화 시작
+healix                           # 처음이면 설정부터, 그다음 대화 시작
 healix run "빌드가 왜 실패하는지 알려줘"
 ```
+
+처음 실행하면 서비스, API 키, 모델을 차례로 고릅니다. 방향키와 Enter로 선택하고,
+직접 입력하는 것은 API 키뿐입니다(붙여넣기). 모델 목록은 그 키로 서비스에서
+가져옵니다. 다시 하려면 `healix init --force`를 실행하세요.
+
+모든 파일은 홈 디렉터리의 `.healix` 폴더에 있습니다. 설정은
+`~/.healix/settings.json`입니다. 0.1.2까지의 파일은 처음 실행할 때 옮깁니다.
 
 컴퓨터에 Claude Code, OpenCode, Pi, Codex가 있으면 `healix init`이 찾아서
 제공자, 모델, MCP 서버, 권한 규칙, 스킬 등을 가져올지 묻습니다. 가져올 내용을
@@ -16,8 +22,8 @@ healix run "빌드가 왜 실패하는지 알려줘"
 한 번 더 묻습니다. 나중에는 `healix config import`를 쓰고, `--dry-run`을 붙이면
 내용만 확인합니다.
 
-화면 언어와 대화 언어는 따로 정합니다. `language`가 `auto`이면 입력한
-언어로 답합니다.
+화면은 영어이고, 대화는 입력한 언어로 답합니다. 한국어 화면을 쓰려면
+`healix config set language.interface ko`를 실행하세요.
 
 설정은 `settings.json` 하나이고 Claude Code의 설정 파일과 형식이 같습니다.
 HEALIX에만 있는 설정은 `healix` 키 아래에 씁니다. 이미 Claude Code를 쓰고
@@ -33,13 +39,16 @@ HEALIX에만 있는 설정은 `healix` 키 아래에 씁니다. 이미 Claude Co
     "deny": ["Read(./.env)"]
   },
   "healix": {
-    "language": { "interface": "ko", "notification": "ko", "report": "ko" },
     "providers": {
-      "claude": { "kind": "anthropic", "api_key": "env:ANTHROPIC_API_KEY" }
+      "claude": { "kind": "anthropic", "api_key": "sk-ant-발급받은-키" }
     }
   }
 }
 ```
+
+`api_key`에는 키를 그대로 넣습니다. 파일은 본인만 읽을 수 있게 저장하고, 화면과
+로그에서는 키를 가립니다. 파일을 다른 사람과 나누거나 저장소에 둔다면
+`env:변수이름`처럼 위치만 적을 수도 있습니다.
 
 Claude Code보다 엄격한 점이 있습니다. `allow` 규칙이 있어도 데이터를 지우거나
 시스템을 바꾸는 명령(R4)은 매번 묻고, 프로젝트 안의 설정 파일은 `deny`와
@@ -103,7 +112,8 @@ Markdown 파일 하나가 명령 하나입니다. 설정 파일 옆 `commands/fi
 프로젝트에서만 쓸 수 있습니다. 본문의 `$ARGUMENTS`는 명령 뒤에 쓴 내용 전체,
 `$1`부터 `$9`는 단어 하나씩입니다. `/commands`로 목록을 봅니다. 스킬도
 `/스킬이름`으로 실행합니다. `/init`은 `AGENTS.md`를 작성하고, `/review`는 변경
-내용에서 실수를 찾습니다. `@` 뒤에서 Tab을 누르면 파일 이름이 완성됩니다.
+내용에서 실수를 찾습니다. `/`나 `@`를 입력하면 명령과 파일 목록이 바로 뜨고, 계속 입력하면 좁혀집니다.
+방향키로 고르고 Tab이나 Enter로 넣으며, Esc로 닫습니다.
 
 ## MCP 서버와 외부 에이전트(A2A)
 

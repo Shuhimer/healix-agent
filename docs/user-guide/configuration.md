@@ -15,7 +15,7 @@ you have there can be used here. What only HEALIX knows is under one key,
   },
   "healix": {
     "providers": {
-      "claude": { "kind": "anthropic", "api_key": "env:ANTHROPIC_API_KEY" }
+      "claude": { "kind": "anthropic", "api_key": "sk-ant-your-key" }
     }
   }
 }
@@ -29,6 +29,12 @@ A longer example is [examples/settings.json](../../examples/settings.json).
 | `healix config validate` | finds mistakes, and names keys that have no effect |
 | `healix config set KEY VALUE` | changes one value; `null` removes it. `policy.profile` is short for `healix.policy.profile` |
 | `healix config show` | prints what is in effect |
+
+`api_key` of a provider is the key itself. The file is readable only by you, the
+key is hidden wherever settings, logs or output are shown, and the agent may not
+read the file. If you share the file or keep it in a repository, write where the
+key is instead: `env:NAME`, `file:/path` or `command:program args`. Other secrets
+(tokens of MCP servers and notifications) are always written that way.
 
 The daemon reads the file when it starts; use `healix daemon restart` after a
 change. Running work continues.
@@ -229,7 +235,7 @@ the top wins.
 | --- | --- | --- |
 | `kind` | `"openai_compatible"` |  |
 | `base_url` | `""` | Needed for `openai_compatible`; the others know their address. |
-| `api_key` |  | Secret reference: `env:NAME`, `file:/path` or `command:prog args`. |
+| `api_key` |  | The key, or where it is: `env:NAME`, `file:/path`, `command:prog args`. |
 | `models` | `[]` |  |
 | `headers` | `{}` |  |
 | `context_window` | `128000` |  |

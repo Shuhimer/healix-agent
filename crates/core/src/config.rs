@@ -342,7 +342,7 @@ pub struct ProviderConfig {
     pub kind: ProviderKind,
     /// Needed for `openai_compatible`; the others know their address.
     pub base_url: String,
-    /// Secret reference: `env:NAME`, `file:/path` or `command:prog args`.
+    /// The key, or where it is: `env:NAME`, `file:/path`, `command:prog args`.
     pub api_key: Option<String>,
     pub models: Vec<String>,
     pub headers: BTreeMap<String, String>,
@@ -959,7 +959,7 @@ impl Config {
                 bad(format!("providers.{name}.base_url must be an http(s) URL"));
             }
             if let Some(k) = &p.api_key
-                && let Err(e) = secret::validate(k)
+                && let Err(e) = secret::validate_key(k)
             {
                 bad(format!("providers.{name}.api_key: {e}"));
             }
@@ -1158,9 +1158,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_keys_and_raw_secrets() {
+    fn rejects_unknown_keys_and_misplaced_secrets() {
         assert!(parse("[agent]\nmax_stepz = 1").is_err());
-        let c = parse("[providers.x]\nbase_url='https://e.x'\napi_key='sk-raw-key-value'").unwrap();
+        let key = |k: &str| parse(&format!("[providers.x]\nbase_url='https://e.x'\napi_key='{k}'")).unwrap().validate();
+        assert!(key("sk-raw-key-value").is_empty() && key("env:NAME").is_empty());
+        for k in ["", "two words", "$NAME", "{env:NAME}", "env:"] {
+            assert_eq!(key(k).len(), 1, "{k:?}");
+        }
+        let c = parse("[a2a.x]\nurl='https://e.x'\nauth_token='raw-token'").unwrap();
         assert!(c.validate().iter().any(|m| m.contains("raw secrets")));
     }
 

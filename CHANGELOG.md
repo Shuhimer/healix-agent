@@ -16,6 +16,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   have headers.
 - `.mcp.json` of a project. A server in it is not started or contacted before
   you approve exactly that entry, and exists only for that directory.
+- The first start leads through service, key and model with lists. Only the key is
+  pasted; the models come from the service. `healix init` does the same.
+- `/` and `@` open a list of commands and files that narrows while you type.
 - `healix init` finds Claude Code, OpenCode, Pi and Codex on the computer and
   offers to take over providers, models, MCP servers, rules, hooks, skills,
   commands and instructions, after showing them. Later: `healix config import`,
@@ -34,12 +37,16 @@ versions follow [Semantic Versioning](https://semver.org/).
   `/init` and `/review` are built in.
 - `/export` writes the conversation to a Markdown file.
 - Tab in the list of sessions switches between this directory and everywhere.
-- Completion of `@path`, and of your own commands.
 - Skills in `.claude/skills`, also with front matter over several lines or
   without a name. `CLAUDE.md` is read where there is no `AGENTS.md`.
 
 ### Changed
 
+- Everything is in `~/.healix` instead of four places. The files of an earlier
+  version are moved there at the first start.
+- `api_key` of a provider may be the key itself. It is hidden wherever settings
+  or output are shown.
+- `healix init` asks neither for a language nor for a permission profile.
 - New versions are no longer installed without asking. `updates.mode` `auto`
   does that as before.
 

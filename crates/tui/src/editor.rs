@@ -182,27 +182,10 @@ impl Editor {
         let t = &self.buf[..self.pos];
         &t[t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(1, char::len_utf8))..]
     }
-    /// Extend the current word as far as the candidates agree. Returns whether
-    /// anything was added.
-    pub fn complete(&mut self, candidates: &[String]) -> bool {
-        let word = self.word().to_string();
-        let Some(first) = candidates.first() else { return false };
-        let mut common = first.clone();
-        for c in candidates {
-            while !c.starts_with(&common) {
-                common.pop();
-            }
-        }
-        if candidates.len() == 1 && !common.ends_with(['/', '\\']) {
-            common.push(' ');
-        }
-        if common.len() <= word.len() {
-            return false;
-        }
-        let from = self.pos - word.len();
-        self.buf.replace_range(from..self.pos, &common);
-        self.pos = from + common.len();
-        true
+    pub fn replace_word(&mut self, with: &str) {
+        let from = self.pos - self.word().len();
+        self.buf.replace_range(from..self.pos, with);
+        self.pos = from + with.len();
     }
 }
 
@@ -266,12 +249,9 @@ mod tests {
         let mut e = Editor::default();
         e.insert("x\r\ny\u{1b}[31m\u{7}");
         assert_eq!(e.buf, "x\ny[31m");
-        e.set("/se");
-        assert!(e.complete(&["/session".into(), "/sessions".into()]));
-        assert_eq!(e.buf, "/session");
-        assert!(!e.complete(&["/session".into(), "/sessions".into()]));
-        e.set("/attach 백");
-        assert!(e.complete(&["백엔드".into()]));
-        assert_eq!(e.buf, "/attach 백엔드 ");
+        e.set("/attach 백 뒤");
+        e.pos = "/attach 백".len();
+        e.replace_word("백엔드");
+        assert_eq!((e.buf.as_str(), e.pos), ("/attach 백엔드 뒤", "/attach 백엔드".len()));
     }
 }

@@ -43,7 +43,10 @@ pub fn systemd_unit(o: &InstallOptions) -> String {
     let env_file = o
         .home
         .as_ref()
-        .map(|h| format!("EnvironmentFile=-{}\n", h.join("config").join("environment").display()))
+        .map(|h| {
+            let f = |p: std::path::PathBuf| format!("EnvironmentFile=-{}\n", p.display());
+            f(h.join("environment")) + &f(h.join("config").join("environment"))
+        })
         .unwrap_or_default();
     format!(
         "[Unit]

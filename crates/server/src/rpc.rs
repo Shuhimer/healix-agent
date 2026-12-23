@@ -42,6 +42,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shell",
     "mcp",
     "models",
+    "files",
 ];
 
 /// Requests one connection may have in progress.
@@ -70,7 +71,7 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "command.list" | "command.expand" | "mcp.list" | "model.list" => Read,
+        | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -1048,6 +1049,12 @@ impl Server {
             "command.list" => {
                 let (commands, problems) = healix_agent::custom::discover(&self.rt, &place()?);
                 json!({"commands": commands, "problems": problems})
+            }
+            // Names only, for completing `@name` in a prompt.
+            "file.find" => {
+                let (dir, query) = (place()?, s("query").to_string());
+                let files = tokio::task::spawn_blocking(move || healix_agent::find::find(&dir, &query, 50)).await?;
+                json!({"files": files})
             }
             "command.expand" => {
                 json!({"prompt": healix_agent::custom::expand(&self.rt, &place()?, s("name"), s("arguments"))?})

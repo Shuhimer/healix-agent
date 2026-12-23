@@ -445,14 +445,14 @@ pub struct Init {
     /// Do not ask anything
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// openai-compatible, openai, claude or none
+    /// claude, openai, openai-compatible, ollama, lmstudio, vllm, openrouter, deepseek, groq, mistral, xai or none
     #[arg(long)]
     pub provider: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long)]
     pub base_url: Option<String>,
-    /// Secret reference such as env:NAME, file:/path or command:prog args
+    /// The key, or where it is: env:NAME, file:/path or command:prog args
     #[arg(long)]
     pub api_key: Option<String>,
     /// en or ko

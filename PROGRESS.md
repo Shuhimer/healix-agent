@@ -31,6 +31,7 @@ the test suites did not run there.
 - **Real language models.** All tests use scripted answers or a local server
   that speaks the protocol. OpenAI, Claude and compatible servers were never
   contacted, so the provider task A-01 stays "implemented".
+- The setup with a real service: its lists were tried with a small local server.
 - Settings of other agents as real installations have them. The tests use files
   written from the documentation and source of those programs.
 - MCP servers and A2A agents of others. The tests use small servers of their own.

@@ -1,4 +1,5 @@
-//! Secrets are referenced, never stored in configuration.
+//! Where secrets come from. `api_key` of a provider may be the key itself;
+//! everything else that is secret is a reference:
 //!
 //! * `env:NAME` reads an environment variable.
 //! * `file:/path` reads a file and trims trailing whitespace.
@@ -13,6 +14,8 @@ use std::process::{Command, Stdio};
 pub enum SecretError {
     #[error("secret reference must start with env:, file: or command: (raw secrets are not accepted)")]
     BadReference,
+    #[error("write the key itself, or where it is: env:NAME, file:/path or command:program args")]
+    BadKey,
     #[error("environment variable {0} is not set")]
     MissingEnv(String),
     #[error("cannot read secret file {0}: {1}")]
@@ -76,6 +79,38 @@ pub fn resolve(reference: &str) -> Result<String, SecretError> {
     }
     crate::redact::register(&value);
     Ok(value)
+}
+
+/// Whether `api_key` is the key itself and not a reference to it.
+pub fn is_key(v: &str) -> bool {
+    validate(v).is_err() && !v.starts_with(['$', '{'])
+}
+
+/// Check `api_key` of a provider: the key itself or a reference.
+pub fn validate_key(v: &str) -> Result<(), SecretError> {
+    let prefix = ["env:", "file:", "command:"].iter().any(|p| v.starts_with(p));
+    if validate(v).is_ok() || !prefix && is_key(v) && !v.is_empty() && v.chars().all(|c| c.is_ascii_graphic()) {
+        return Ok(());
+    }
+    Err(SecretError::BadKey)
+}
+
+/// The key that `api_key` stands for.
+pub fn resolve_key(v: &str) -> Result<String, SecretError> {
+    if validate(v).is_ok() {
+        return resolve(v);
+    }
+    validate_key(v)?;
+    register_key(v);
+    Ok(v.into())
+}
+
+/// Local servers take any word as a key. Hiding such a word everywhere would
+/// make text unreadable, and it is no secret.
+pub fn register_key(v: &str) {
+    if is_key(v) && v.len() >= 12 {
+        crate::redact::register(v);
+    }
 }
 
 /// Environment variable names used by `env:` references; these are removed

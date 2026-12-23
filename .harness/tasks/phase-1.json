@@ -189,5 +189,46 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-06",
+    "title": "First start, one directory, lists while typing",
+    "description": "Set up with lists, keep everything in ~/.healix, take keys in the settings, offer commands and files while typing.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-05"
+    ],
+    "acceptance": [
+      "Only the key has to be entered to start with Claude, OpenAI or a known compatible server",
+      "A key in the settings is not shown and not readable by the file tools",
+      "Files of an earlier version are kept",
+      "Commands and files are chosen from a list that narrows while typing"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/core/src/paths.rs::what_an_earlier_version_left_moves_once",
+      "crates/agent/src/find.rs::the_nearest_name_comes_first",
+      "crates/app/src/chat/menu.rs::lists_what_fits_and_keeps_the_choice_visible",
+      "crates/app/tests/person.rs::the_first_start_sets_up_from_lists",
+      "crates/app/tests/person.rs::commands_and_files_are_offered_while_typing",
+      "crates/app/tests/person.rs::a_key_in_the_settings_is_used_and_not_shown",
+      "crates/app/tests/person.rs::files_of_an_earlier_version_move_to_the_new_place"
+    ],
+    "verify": [
+      "cargo xtask test-sessions"
+    ],
+    "files": [
+      "docs/adr/0042-one-directory-and-keys-in-the-settings.md",
+      "crates/core/src/paths.rs",
+      "crates/app/src/init.rs",
+      "crates/app/src/chat/menu.rs"
+    ],
+    "limitations": [
+      "The setup was tried with a small HTTP service, not with a real provider"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

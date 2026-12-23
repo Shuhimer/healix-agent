@@ -66,7 +66,14 @@ pub fn pick(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bo
         }
         lines.push(dim(&text::fit(keys, width)));
         let label = if many { String::new() } else { dim("/ ") };
-        let live = Live { partial: &lines.join("\n"), status: "", label: &label, input: &editor.buf, pos: editor.pos };
+        let live = Live {
+            partial: &lines.join("\n"),
+            status: "",
+            label: &label,
+            input: &editor.buf,
+            pos: editor.pos,
+            below: "",
+        };
         screen.draw("", Some(&live))?;
         let k = match read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => k,
@@ -101,6 +108,57 @@ pub fn pick(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bo
             }
         }
     };
-    screen.draw("", None)?;
+    let done = match &r {
+        Picked::These(i) if !i.is_empty() => {
+            let l: Vec<&str> = i.iter().map(|i| items[*i].label.as_str()).collect();
+            format!("{} {}", dim(title), l.join(", "))
+        }
+        _ => String::new(),
+    };
+    screen.draw(&done, None)?;
     Ok(r)
+}
+
+/// One line from the person, or nothing after Escape. With `hidden` only its
+/// length is shown.
+pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Option<String>> {
+    let mut editor = Editor::default();
+    editor.set(initial);
+    let mut screen = Screen::default();
+    let _raw = RawMode::enter()?;
+    let r = loop {
+        let width = usize::from(crossterm::terminal::size().map_or(80, |s| s.0).max(20)) - 1;
+        let head = format!("{}\n{}", bold(&text::fit(title, width)), dim(&text::fit(keys, width)));
+        let dots = |s: &str| "•".repeat(s.chars().count());
+        let (shown, pos) = if hidden {
+            (dots(&editor.buf), dots(&editor.buf[..editor.pos]).len())
+        } else {
+            (editor.buf.clone(), editor.pos)
+        };
+        screen.draw("", Some(&Live { partial: &head, status: "", label: "› ", input: &shown, pos, below: "" }))?;
+        match read()? {
+            Event::Paste(s) => editor.insert(s.trim()),
+            Event::Key(k) if k.kind != KeyEventKind::Release => match (k.code, k.modifiers) {
+                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break None,
+                (KeyCode::Enter, _) if !editor.buf.trim().is_empty() => break Some(editor.buf.trim().to_string()),
+                (KeyCode::Enter | KeyCode::Tab | KeyCode::Up | KeyCode::Down, _)
+                | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {}
+                _ => {
+                    editor.key(k);
+                }
+            },
+            _ => {}
+        }
+    };
+    let done = match &r {
+        Some(v) => format!("{} {}", dim(title), if hidden { "••••".into() } else { crate::view::clean(v) }),
+        None => String::new(),
+    };
+    screen.draw(&done, None)?;
+    Ok(r)
+}
+
+/// Let go of the runtime's thread while the person thinks.
+pub fn wait<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
 }

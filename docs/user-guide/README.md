@@ -6,8 +6,8 @@
 ## Sessions
 
 `healix` starts a session in the current directory. Type a request; Enter
-sends, Alt+Enter or a trailing `\` starts a new line, `/` lists commands,
-`@` completes paths. Ctrl+C interrupts the turn, twice leaves.
+sends, Alt+Enter or a trailing `\` starts a new line. `/` lists commands and `@`
+files while you type: arrows choose, Tab or Enter takes one, Esc closes. Ctrl+C interrupts the turn, twice leaves.
 
 ```sh
 healix --continue                # the latest session of this directory

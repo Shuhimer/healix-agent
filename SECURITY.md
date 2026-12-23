@@ -64,7 +64,10 @@ makes prompt injection harder, not impossible; the policy does not depend on it.
 
 ## Secrets
 
-Keys are references (`env:`, `file:`, `command:`) and are resolved when used.
+The key of a model provider may be in `settings.json`, which is written with mode
+600; the agent's file tools may not read that file. Every other secret, and that
+key if you like, is a reference (`env:`, `file:`, `command:`) that is resolved when
+used.
 Known secret values and common key formats are replaced before anything is
 stored, logged, listed, exported or sent. Variables named by references and by
 `execution.scrub_env` are removed from child processes. The database itself is

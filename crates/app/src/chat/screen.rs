@@ -49,6 +49,8 @@ pub struct Live<'a> {
     pub label: &'a str,
     pub input: &'a str,
     pub pos: usize,
+    /// Lines under the input, such as a list to choose from.
+    pub below: &'a str,
 }
 
 /// Split into rows of at most `width` columns. Color sequences take no space.
@@ -103,6 +105,9 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     rows.extend(wrap(&shown(l.input), width));
     if cur >= rows.len() {
         rows.push(String::new());
+    }
+    if !l.below.is_empty() {
+        rows.extend(l.below.lines().map(|s| text_row(s, width)));
     }
     // A long input scrolls within the live area, keeping the cursor visible.
     let max = height.saturating_sub(1).max(1);
@@ -162,7 +167,9 @@ mod tests {
 
     #[test]
     fn layout_places_the_cursor_in_wide_text() {
-        let l = Live { partial: "", status: "st", label: "› ", input: "한글\n둘", pos: "한글\n둘".len() };
+        let l = Live {
+            partial: "", status: "st", label: "› ", input: "한글\n둘", pos: "한글\n둘".len(), below: ""
+        };
         assert_eq!(layout(&l, 20, 10), (vec!["st".into(), "› 한글".into(), "  둘".into()], 2, 4));
         let l = Live { input: "가나다라", pos: 12, ..l };
         // Two columns per character: 3 fit beside the label in 9 columns.
@@ -172,6 +179,8 @@ mod tests {
         let (rows, cur, _) = layout(&Live { input: &long, pos: 0, ..l }, 20, 5);
         assert!(rows.len() == 4 && cur < 4);
         assert_eq!(wrap("\u{1b}[31mab\u{1b}[0mc", 3).len(), 1);
-        let _ = layout(&Live { partial: "", status: "", label: "", input: "", pos: 0 }, 1, 1);
+        let _ = layout(&Live { partial: "", status: "", label: "", input: "", pos: 0, below: "" }, 1, 1);
+        let (rows, cur, _) = layout(&Live { input: "/", pos: 1, below: "a\nb", ..l }, 20, 10);
+        assert_eq!((rows.len(), cur), (4, 1), "the cursor stays in the input");
     }
 }

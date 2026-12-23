@@ -59,13 +59,19 @@ impl App {
     /// The settings in effect, in the form of the file.
     pub fn effective(&self) -> Value {
         let s = &self.config.shared;
+        let mut own = (*self.config).clone();
+        for k in own.providers.values_mut().filter_map(|p| p.api_key.as_mut()) {
+            if healix_core::secret::is_key(k) {
+                *k = "[REDACTED]".into();
+            }
+        }
         json!({
             "permissions": {"allow": s.allow, "ask": s.ask, "deny": s.deny,
                 "defaultMode": if s.dont_ask { Some("dontAsk") } else { None }},
             // Only names: a value may be nobody's business.
             "env": s.env.keys().collect::<Vec<_>>(),
             "hooks": s.hooks,
-            settings::OWN: *self.config,
+            settings::OWN: own,
         })
     }
 }
@@ -159,7 +165,7 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
                 .map(|(n, p)| {
                     let key = match &p.api_key {
                         None => "not needed".to_string(),
-                        Some(r) => healix_core::secret::resolve(r).map_or_else(|e| e.to_string(), |_| "found".into()),
+                        Some(r) => healix_core::secret::resolve_key(r).map_or_else(|e| e.to_string(), |_| "found".into()),
                     };
                     json!({"name": n, "kind": p.kind, "base_url": p.address(), "models": p.models, "credential": key, "default": *n == app.config.model.provider})
                 })

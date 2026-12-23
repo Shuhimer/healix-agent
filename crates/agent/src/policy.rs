@@ -142,6 +142,8 @@ pub struct PolicyEngine {
     config: Config,
     denied: GlobSet,
     protected: Vec<PathBuf>,
+    config_dir: PathBuf,
+    config_file: PathBuf,
     artifacts: PathBuf,
     worktrees: PathBuf,
     db: Db,
@@ -173,6 +175,8 @@ impl PolicyEngine {
             config: config.clone(),
             denied: set.build()?,
             protected,
+            config_dir: normalize(&paths.config_dir),
+            config_file: normalize(&paths.config_file()),
             artifacts: normalize(&paths.artifacts()),
             worktrees: normalize(&paths.worktrees()),
             db,
@@ -270,7 +274,11 @@ impl PolicyEngine {
     /// Configuration and state directories. Artifacts and logs may be read.
     fn is_secret_store(&self, p: &Path) -> bool {
         let db = self.db.path();
-        !db.as_os_str().is_empty() && fold(p).starts_with(&fold(&normalize(db)))
+        // The settings and their copies may contain keys.
+        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let settings = name.starts_with("settings.") && p.parent().is_some_and(|d| fold(d) == fold(&self.config_dir))
+            || fold(p) == fold(&self.config_file);
+        settings || !db.as_os_str().is_empty() && fold(p).starts_with(&fold(&normalize(db)))
     }
 
     fn is_protected(&self, p: &Path) -> bool {
@@ -464,7 +472,7 @@ mod tests {
         assert!(e.engine.path_denied(&db));
         assert!(e.engine.path_denied(&e.dir.path().join("ws/.ssh/new")));
         assert!(e.engine.path_denied(Path::new("/etc/shadow")) || cfg!(windows));
-        let config = e.dir.path().join("home/CONFIG/new.json");
+        let config = e.dir.path().join("HOME/new.json");
         let d = e.engine.decide("t", &Assessment::new(Risk::R2, "w").writes(config), Profile::Autonomous, e.dir.path());
         assert_eq!(denies(&d), CASE_INSENSITIVE_PATHS);
         assert_eq!(e.engine.path_denied(&e.dir.path().join("ws/.SSH/new")), CASE_INSENSITIVE_PATHS);
@@ -506,6 +514,11 @@ mod tests {
         }
         let db = e.dir.path().join("home/data/healix.db-wal");
         assert!(denies(&e.decide(Assessment::new(Risk::R0, "r").reads(db), Profile::Interactive)));
+        // Keys may be in the settings and in copies of them, not in skills.
+        let reads = |p: std::path::PathBuf| e.decide(Assessment::new(Risk::R0, "r").reads(p), Profile::Autonomous);
+        assert!(denies(&reads(e.engine.config_file.clone())));
+        assert!(denies(&reads(e.engine.config_dir.join("settings.json.1.bak"))));
+        assert_eq!(reads(e.engine.config_dir.join("skills/a/SKILL.md")), Decision::Allow);
         assert!(asks(&e.decide(e.write("other/file"), Profile::Autonomous)), "outside the workspace needs approval");
         assert_eq!(e.decide(e.write("ws/한글/file"), Profile::Autonomous), Decision::Allow);
     }
@@ -515,12 +528,11 @@ mod tests {
     fn symlinks_do_not_escape() {
         let e = env(|_| {});
         let link = e.dir.path().join("ws/link");
-        std::os::unix::fs::symlink(e.dir.path().join("home/config"), &link).unwrap();
+        std::os::unix::fs::symlink(e.dir.path().join("home/data"), &link).unwrap();
         assert!(denies(&e.decide(e.write("ws/link/settings.json"), Profile::Autonomous)));
-        std::os::unix::fs::symlink(e.dir.path().join("home/config/new.json"), e.dir.path().join("ws/dangling"))
-            .unwrap();
+        std::os::unix::fs::symlink(e.dir.path().join("home/new.json"), e.dir.path().join("ws/dangling")).unwrap();
         assert!(denies(&e.decide(e.write("ws/dangling"), Profile::Autonomous)));
-        assert!(denies(&e.decide(e.write("ws/link/../data/x"), Profile::Autonomous)));
+        assert!(denies(&e.decide(e.write("ws/link/../settings.json"), Profile::Autonomous)));
     }
 
     #[test]

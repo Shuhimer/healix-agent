@@ -292,7 +292,7 @@ fn steps(tmp: &Path) -> Result<()> {
     step("remove");
     npm(&["uninstall", NAME])?;
     ensure!(!bin.exists(), "{} is still there", bin.display());
-    ensure!(home.join("config/settings.json").exists(), "removal must keep configuration and data");
+    ensure!(home.join("settings.json").exists(), "removal must keep configuration and data");
     Ok(())
 }
 

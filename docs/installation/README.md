@@ -103,21 +103,30 @@ preferred over Windows PowerShell if both are present; CMD works too.
 healix init --yes --provider openai --model NAME --api-key env:OPENAI_API_KEY --language ko
 ```
 
-Keys are given as references: `env:NAME`, `file:/path` or `command:program args`
-(for example a password manager). They are never written to the configuration.
+The first start asks for the service, the key and the model; only the key has to
+be pasted. It is saved in `settings.json`, readable only by you. A reference
+(`env:NAME`, `file:/path`, `command:program args`) works as well.
 
 If you use Claude Code, `healix config import` takes over its settings:
 permissions, hooks and more. See [configuration](../user-guide/configuration.md).
 
 ## Where things are
 
-| | Linux, macOS | Windows |
-| --- | --- | --- |
-| Configuration | `~/.config/healix` | `%APPDATA%\healix` |
-| Data | `~/.local/share/healix` | `%LOCALAPPDATA%\healix\data` |
-| Logs | `~/.local/state/healix/logs` | `%LOCALAPPDATA%\healix\logs` |
+Everything is in `.healix` in your home directory (`%USERPROFILE%\.healix` on
+Windows):
 
-`HEALIX_HOME` or `--home` puts all of it into one directory.
+| | |
+| --- | --- |
+| `settings.json` | [settings](../user-guide/configuration.md) |
+| `AGENTS.md`, `skills/`, `commands/` | your instructions, skills and commands for all projects |
+| `data/` | sessions and everything else that is remembered |
+| `logs/`, `cache/`, `run/` | can be deleted while nothing runs |
+
+`HEALIX_HOME` or `--home` names another directory. Versions until 0.1.2 used
+`~/.config/healix`, `~/.local/share/healix` and `~/.local/state/healix`, or
+`%APPDATA%` and `%LOCALAPPDATA%`. The first start without a running daemon moves
+them. With isolated worktrees in the old place it stays in use, because Git knows
+them by their path; remove those sessions to let it move.
 
 ## As a service
 
@@ -133,7 +142,7 @@ healix service status
 There is no service for macOS (launchd) yet; use `healix daemon start` there.
 
 A user service stops at logout unless `loginctl enable-linger` is set.
-With `--home DIR`, `DIR/config/environment` may hold `NAME=value` lines for
+With `--home DIR`, `DIR/environment` may hold `NAME=value` lines for
 keys; protect it with mode 600.
 
 ```powershell
