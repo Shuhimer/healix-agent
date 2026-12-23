@@ -121,12 +121,13 @@
       "xtask/src/npm.rs"
     ],
     "limitations": [
-      "An update from the npm registry itself has not happened yet; the tests use a local one"
+      "Updated from the npm registry itself only on Linux x86_64; elsewhere the tests use a local one"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-22: the listed tests",
       ".harness/evidence/2026-12-23-ci-51202135064.md",
-      ".harness/evidence/2026-12-23-npm-0.1.1.md"
+      ".harness/evidence/2026-12-23-npm-0.1.1.md",
+      ".harness/evidence/2026-12-23-npm-0.1.2.md"
     ]
   }
 ]
