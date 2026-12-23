@@ -601,6 +601,40 @@ fn a_named_file_goes_to_the_model() {
 }
 
 #[test]
+fn a_picture_goes_to_the_model() {
+    let e = Env::new();
+    let script = json!([{"system": "You name conversations", "text": "Pictures"},
+        {"when": "", "text": "I see {{images}} of them."}]);
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+    let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 3, 32, 0, 0, 2, 88]].concat();
+    // The content counts, not the name.
+    for n in ["shot", "my shot.png", "secret.png"] {
+        std::fs::write(e.work().join(n), &png).unwrap();
+    }
+    std::fs::create_dir_all(e.work().join(".claude")).unwrap();
+    let rules = r#"{"permissions": {"deny": ["Read(./secret.png)"]}}"#;
+    std::fs::write(e.work().join(".claude/settings.json"), rules).unwrap();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 160, 50);
+    t.wait("/help lists commands");
+    t.line("what is in @shot, and @secret.png ?");
+    let s = t.wait("I see 1 of them.");
+    assert!(s.contains("@shot, · image/png, 800x600") && s.contains("@secret.png · not attached"), "{s}");
+    // Dropped on the terminal, which pastes the path, here as Unix ones do.
+    if cfg!(unix) {
+        t.send("and");
+        let path = e.work().join("my shot.png").display().to_string().replace(' ', "\\ ");
+        t.send(&format!("\x1b[200~{path} \x1b[201~"));
+        t.wait_until("a mention", |s| s.contains("› and @\"/") && s.contains("my shot.png\""));
+        t.line("?");
+        t.wait("I see 2 of them.");
+    }
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let all = e.json(&["session", "export", &id]).to_string();
+    assert!(all.contains("800") && !all.contains("iVBOR"), "{all}");
+}
+
+#[test]
 fn a_service_is_added_in_the_conversation() {
     let e = Env::new();
     e.daemon();
@@ -764,7 +798,10 @@ fn the_input_behaves_as_elsewhere() {
     assert!(!s.contains("pasted 7"), "{s}");
     t.send("\x7f");
     t.wait("Ask for something");
-    t.send(&format!("look: \x1b[200~{long}\x1b[201~"));
+    // Windows passes no marks on, so what is typed has to be there before.
+    t.send("look: ");
+    t.wait("› look:");
+    t.send(&format!("\x1b[200~{long}\x1b[201~"));
     t.wait("› look: [Pasted text #2 +40 lines]");
     t.line("");
     t.wait("I heard you.");

@@ -1,4 +1,5 @@
 //! Durable conversations.
+use crate::image::{FOLLOWS, READ};
 use crate::prompt::Frame;
 use anyhow::{Result, bail};
 use healix_core::config::{Profile, SessionPreset};
@@ -64,6 +65,10 @@ pub struct Live {
     pub seen: HashMap<PathBuf, String>,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
+    /// Messages with pictures, added after them.
+    pub images: Vec<Message>,
+    /// What the current turn runs as, which decides on the model.
+    pub task: String,
     /// The prompt that is being worked on. Subagents share that of their parent.
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
@@ -434,8 +439,14 @@ impl Sessions {
             c.execute(
                 "INSERT INTO compactions(session_id,seq,cut)
                  SELECT ?1,max(seq),coalesce(max(CASE WHEN active=0 THEN seq END),0) FROM messages
-                 WHERE session_id=?1 AND ?2<>'' HAVING count(*)>0",
+                 WHERE session_id=?1 HAVING ?2<>'' OR min(active)=0",
                 params![new.id, s.summary],
+            )?;
+            c.execute(
+                "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1 AND hash IN (
+                   SELECT json_extract(i.value,'$.hash') FROM messages m, json_each(m.body,'$.images') i
+                   WHERE m.session_id=?2)",
+                params![s.id, new.id],
             )?;
             // With the same tools the copy begins like the original, so the
             // service can go on from what it has in its cache.
@@ -544,6 +555,22 @@ impl Sessions {
                 &Message::Tool { call_id: c.id.clone(), name: c.name.clone(), content: content.into(), is_error: true },
             )?;
         }
+        // Results are stored before the pictures they promise.
+        let after = || msgs[at + 1..].iter().map(|(_, m)| m);
+        let promised = after()
+            .filter(
+                |m| matches!(m, Message::Tool { name, content, .. } if name == "read" && content.ends_with(FOLLOWS)),
+            )
+            .count();
+        let read = format!("{}{READ} ", Message::NOTICE);
+        let there = after().filter(|m| !m.images().is_empty() && m.text().starts_with(&read)).count();
+        let lost = Message::notice(
+            "an image that you read did not reach this conversation, because the work was interrupted. \
+             Read the file again if you need it.",
+        );
+        if promised > there && !after().any(|m| *m == lost) {
+            self.append(id, &lost)?;
+        }
         self.db.exec(
             "UPDATE tool_executions SET status='interrupted', finished_at=?2 WHERE session_id=?1 AND status='started'",
             params![id, now()],
@@ -577,6 +604,13 @@ mod tests {
         assert_eq!((b.parent_id.as_deref(), b.profile), (Some(a.id.as_str()), Profile::Supervised));
         let e = s.export(&a.id).unwrap().to_string();
         assert!(e.contains("서버 점검") && !e.contains("private thoughts"));
+    }
+
+    #[test]
+    fn messages_from_before_images_are_read() {
+        let old = r#"{"role":"user","text":"안녕"}"#;
+        let m: Message = serde_json::from_str(old).unwrap();
+        assert_eq!((&m, serde_json::to_string(&m).unwrap().as_str()), (&Message::user("안녕"), old));
     }
 
     #[test]

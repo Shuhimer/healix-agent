@@ -141,6 +141,7 @@ pub fn conversation(rt: &Runtime, s: &Session, seq: i64, restored: &[String]) ->
     // before it changes them.
     live.seen.clear();
     live.inbox.clear();
+    live.images.clear();
     if empty {
         live.greeted = false;
     }

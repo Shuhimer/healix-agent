@@ -353,6 +353,9 @@ pub struct ProviderConfig {
     pub temperature: Option<f32>,
     pub supports_tools: bool,
     pub supports_streaming: bool,
+    /// Whether the models take images. Unless set: yes for `openai` and
+    /// `anthropic`, no for `openai_compatible`, where nobody can know.
+    pub supports_images: Option<bool>,
     /// Name of the output limit field for `openai_compatible`; some servers
     /// want `max_completion_tokens`.
     pub max_tokens_field: String,
@@ -382,6 +385,7 @@ defaults!(ProviderConfig {
     temperature: None,
     supports_tools: true,
     supports_streaming: true,
+    supports_images: None,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),
     request_timeout_secs: 600,
@@ -391,6 +395,9 @@ defaults!(ProviderConfig {
     max_concurrency: 4,
 });
 impl ProviderConfig {
+    pub fn images(&self) -> bool {
+        self.supports_images.unwrap_or(self.kind != ProviderKind::OpenaiCompatible)
+    }
     pub fn address(&self) -> &str {
         match self.kind {
             _ if !self.base_url.is_empty() => &self.base_url,

@@ -31,4 +31,5 @@ CREATE TABLE compactions (
   PRIMARY KEY (session_id, seq)) WITHOUT ROWID;
 INSERT INTO compactions(session_id, seq, cut)
   SELECT s.id, max(m.seq), coalesce(max(CASE WHEN m.active = 0 THEN m.seq END), 0)
-  FROM sessions s JOIN messages m ON m.session_id = s.id WHERE s.summary <> '' GROUP BY s.id;
+  FROM sessions s JOIN messages m ON m.session_id = s.id GROUP BY s.id
+  HAVING s.summary <> '' OR min(m.active) = 0;

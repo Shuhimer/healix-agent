@@ -243,6 +243,7 @@ the top wins.
 | `temperature` |  |  |
 | `supports_tools` | `true` |  |
 | `supports_streaming` | `true` |  |
+| `supports_images` |  | Whether the models take images. Unless set: yes for `openai` and `anthropic`, no for `openai_compatible`, where nobody can know. |
 | `max_tokens_field` | `"max_tokens"` | Name of the output limit field for `openai_compatible`; some servers want `max_completion_tokens`. |
 | `extra_body` |  | Extra top-level request fields, merged verbatim. |
 | `request_timeout_secs` | `600` |  |

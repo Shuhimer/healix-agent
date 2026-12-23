@@ -16,8 +16,7 @@ use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
 use choice::{Choice, Reply};
 use clap::Parser;
-use crossterm::event::{Event as Term, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
@@ -104,6 +103,8 @@ struct Back {
 }
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
+/// How long a pasted path is looked at. After that it is text.
+const LOOK: Duration = Duration::from_millis(300);
 
 enum Msg {
     Print(String),
@@ -301,7 +302,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         follow: entry.follow,
         from_dashboard: entry.dashboard,
         running: None,
-        seen: Printer::live(columns()),
+        seen: Printer::live(columns()).speaking(app.lang),
         seq: snap["seq"].as_i64().unwrap_or(0),
         blank: false,
         small: false,
@@ -366,7 +367,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
     let _raw = RawMode::enter()?;
-    let mut keys = EventStream::new();
+    let mut keys = healix_tui::input::Input::default();
     let mut screen = Screen::default();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -641,6 +642,15 @@ impl Chat<'_> {
     /// Put text at the cursor; a long one stands there as a word.
     fn paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        // Terminals paste the path of a file that is dropped on them.
+        if !matches!(self.kind, Kind::Remote(_))
+            && self.question.is_none()
+            && !self.editor.buf.starts_with(['/', '!'])
+            && let Some(m) = dropped(&s, healix_agent::image::is_image)
+        {
+            let apart = self.editor.buf[..self.editor.pos].chars().next_back().is_some_and(|c| !c.is_whitespace());
+            return self.editor.insert(&format!("{}{m}", if apart { " " } else { "" }));
+        }
         let lines = s.lines().count();
         if lines <= PASTE.0 && s.len() <= PASTE.1 {
             return self.editor.insert(&s);
@@ -2026,6 +2036,33 @@ fn mention(f: &str) -> String {
     if f.contains(char::is_whitespace) { format!("@\"{f}\"{end}") } else { format!("@{f}{end}") }
 }
 
+/// The mention of an image if this is the path of one, as terminals write it:
+/// plain, in quotes or with backslashes before special characters.
+/// `look` says whether a file is an image.
+fn dropped(s: &str, look: fn(&std::path::Path) -> bool) -> Option<String> {
+    let s = s.trim();
+    let bare = ['\'', '"'].iter().find_map(|q| s.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(s);
+    let mut plain = String::new();
+    let mut chars = bare.chars();
+    while let Some(c) = chars.next() {
+        plain.push(if c == '\\' { chars.next()? } else { c });
+    }
+    let fits = |p: &String| {
+        p.len() < 4096
+            && !healix_platform::sys::names_host(p)
+            && std::path::Path::new(p).is_absolute()
+            && !p.contains(['"', '\n'])
+    };
+    let paths: Vec<String> = [bare.into(), plain].into_iter().filter(fits).collect();
+    if paths.is_empty() {
+        return None;
+    }
+    // A thread of its own, as a drive that does not answer may hold it for good.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(paths.into_iter().find(|p| look(std::path::Path::new(p)))));
+    rx.recv_timeout(LOOK).ok().flatten().map(|p| mention(&p))
+}
+
 /// Parameters of a new session in the current directory.
 pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Result<String> {
     let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
@@ -2199,5 +2236,27 @@ pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> 
         [] => anyhow::bail!("there are no sessions yet"),
         [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
         _ => anyhow::bail!("say which session to attach to:\n{}", view::sessions(&v)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasting_neither_contacts_a_host_nor_waits() {
+        let here = if cfg!(windows) { r"C:\shot.png" } else { "/shot.png" };
+        assert_eq!(dropped(here, |_| true), Some(mention(here)));
+        assert_eq!(dropped(here, |_| false), None);
+        for p in ["//host/share/a.png", r"\\host\share\a.png", r"'\\host\share\a.png'", r"\\\\host\\share\\a.png"] {
+            assert_eq!(dropped(p, |_| true), None, "{p}");
+        }
+        let t = Instant::now();
+        let dead = |_: &std::path::Path| {
+            std::thread::sleep(Duration::from_secs(20));
+            true
+        };
+        assert_eq!(dropped(here, dead), None);
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

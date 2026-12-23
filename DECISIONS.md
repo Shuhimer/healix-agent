@@ -51,3 +51,4 @@ one that replaces it.
 | 0044 | [Looks of a conversation](docs/adr/0044-looks-of-a-conversation.md) |
 | 0045 | [Requests that a cache can reuse](docs/adr/0045-requests-that-a-cache-can-reuse.md) |
 | 0046 | [Going back in a conversation](docs/adr/0046-going-back-in-a-conversation.md) |
+| 0047 | [Images in a conversation](docs/adr/0047-images-in-a-conversation.md) |

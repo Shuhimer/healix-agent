@@ -76,6 +76,15 @@ pub struct Submit {
     pub depth: u32,
 }
 
+/// What the turns of a session with this preset run as.
+pub(crate) fn kind(preset: &str) -> &'static str {
+    match preset {
+        "investigation" => "investigate",
+        "reporting" => "report",
+        _ => "default",
+    }
+}
+
 impl Server {
     pub fn submit(&self, p: Submit) -> Result<Value> {
         let info = self.rt.sessions.get(&p.session)?;
@@ -494,11 +503,7 @@ impl Server {
         self.mark(&id, "running", "")?;
         self.set_state(&info.id, "running")?;
         self.doing(&info.id, "waiting_for_model", "");
-        let kind = match info.preset.as_str() {
-            "investigation" => "investigate",
-            "reporting" => "report",
-            _ => "default",
-        };
+        let kind = kind(&info.preset);
         tokio::spawn(async move {
             let ui = Arc::new(HubUi::new(&me, &info.id, &id));
             // A separate task, so that a panic ends this turn and not the server.
@@ -512,7 +517,7 @@ impl Server {
                     // Only what a person wrote names files; text from
                     // elsewhere could name any.
                     if matches!(origin.as_str(), "operator" | "standalone") {
-                        rt.attach(&s, &prompt, &u, &c).await;
+                        rt.attach(kind, &s, &prompt, &u, &c).await;
                     }
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
@@ -923,7 +928,9 @@ impl Ui for HubUi {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
             }
             AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),
-            AgentEvent::Attached { path, note } => self.emit(&s, "file.attached", json!({"path": path, "note": note})),
+            AgentEvent::Attached { path, note, code, detail } => {
+                self.emit(&s, "file.attached", json!({"path": path, "note": note, "code": code, "detail": detail}));
+            }
             AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
             AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
         }
