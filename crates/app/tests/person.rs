@@ -348,7 +348,7 @@ fn a_model_is_chosen_from_a_list() {
     t.wait_until("the list again", |s| s.matches("Tab asks the services").count() >= 1);
     t.send("\x1b");
     // Together with what follows, Escape would mean Alt.
-    t.wait_until("the conversation", |s| s.matches("/help lists commands").count() == 3);
+    t.wait_until("the conversation", |s| s.contains("? keys") && s.matches("/help lists commands").count() == 1);
     t.line("/model mock/third");
     t.wait("mock/third ·");
     assert!(!t.screen().contains("I heard you"), "a name with a slash is no prompt");
@@ -657,4 +657,154 @@ fn read_only_holds_for_the_task_that_runs() {
     t.wait("read only");
     t.wait("the read-only profile allows no changes");
     assert!(!e.work().join("late.txt").exists());
+}
+
+/// Calls for the looks of a conversation.
+fn scripted(e: &Env, script: Value) {
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+}
+
+#[test]
+fn a_change_is_shown_before_and_after_it_is_approved() {
+    let e = Env::new();
+    std::fs::write(e.work().join("a.txt"), (1..=9).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
+    let edit = |old: &str, new: &str| json!([{"name": "edit", "arguments": {"path": "a.txt", "old": old, "new": new}}]);
+    scripted(
+        &e,
+        json!([
+            {"when": "go", "step": 0, "text": "| A | B |\n|---|---|\n| x | **y** |\n",
+             "tool_calls": [{"name": "read", "arguments": {"path": "a.txt"}}]},
+            {"when": "go", "step": 1, "tool_calls": edit("line 5\n", "line five\n")},
+            {"when": "go", "step": 2, "tool_calls": edit("line 6\n", "line six\n")},
+            {"when": "", "text": "Finished."}
+        ]),
+    );
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 100, 60);
+    t.wait("? keys");
+    t.line("go");
+    let s = t.wait("› 1. Yes");
+    // What would change, where and with which risk, without internal numbers.
+    for part in [
+        "A │ B",
+        "x │ y",
+        "● Read a.txt",
+        "⎿ 9 lines",
+        "Edit a.txt",
+        "5 - line 5",
+        "5 + line five",
+        "R2 · changes a file",
+    ] {
+        assert!(s.contains(part), "{part}: {s}");
+    }
+    assert!(!s.contains("apr_") && !s.contains("Exact arguments") && !s.contains("|---|"), "{s}");
+    // All of it is one key away.
+    t.send("\x0f");
+    t.wait("Exact arguments");
+    assert!(std::fs::read_to_string(e.work().join("a.txt")).unwrap().contains("line 5"));
+    t.answer("");
+    let s = t.wait("6 + line six");
+    assert!(s.contains("● Edit a.txt") && s.contains("⎿ +1 -1"), "{s}");
+    t.answer("n");
+    let s = t.wait("Finished.");
+    assert!(s.contains("⎿ DENIED by the operator") && !s.contains("6 + line six"), "{s}");
+    let text = std::fs::read_to_string(e.work().join("a.txt")).unwrap();
+    assert!(text.contains("line five") && text.contains("line 6"));
+}
+
+#[test]
+fn a_long_request_says_that_it_goes_on() {
+    let e = Env::new();
+    let content = (1..=80).map(|n| format!("row {n}\n")).collect::<String>();
+    scripted(
+        &e,
+        json!([
+            {"when": "go", "step": 0, "tool_calls": [{"name": "write", "arguments": {"path": "b.txt", "content": content}}]},
+            {"when": "", "text": "Finished."}
+        ]),
+    );
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("? keys");
+    t.line("go");
+    let s = t.wait("› 1. Yes");
+    assert!(s.contains("row 1") && s.contains("Ctrl+O shows all of it") && s.contains("R2 ·"), "{s}");
+    t.answer("");
+    let s = t.wait("Finished.");
+    assert!(s.contains("lines (Ctrl+O)"), "{s}");
+    t.send("\x0f");
+    t.wait("80 + row 80");
+    t.send("\x0f");
+    t.wait("Nothing more was left out.");
+}
+
+#[test]
+fn the_input_behaves_as_elsewhere() {
+    let e = Env::new();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 100, 50);
+    t.wait("Ask for something");
+    // The keys, for as long as nothing else is pressed.
+    t.send("?");
+    t.wait("search earlier prompts");
+    t.send("w");
+    t.wait_until("the keys closed", |s| s.contains("› w") && !s.contains("search earlier prompts"));
+    // Escape twice clears it, the arrow brings it back.
+    t.send("\x1b");
+    t.wait("Esc again clears");
+    t.send("\x1b");
+    t.wait("Ask for something");
+    t.send("\x1b[A");
+    t.wait("› w");
+    t.send("\x15");
+    // A long pasted text is a word that goes away as one, and arrives whole.
+    let long: String = (1..=40).map(|n| format!("pasted {n}\n")).collect();
+    t.send(&format!("\x1b[200~{long}\x1b[201~"));
+    let s = t.wait("[Pasted text #1 +40 lines]");
+    assert!(!s.contains("pasted 7"), "{s}");
+    t.send("\x7f");
+    t.wait("Ask for something");
+    t.send(&format!("look: \x1b[200~{long}\x1b[201~"));
+    t.wait("› look: [Pasted text #2 +40 lines]");
+    t.line("");
+    t.wait("I heard you.");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    assert!(e.json(&["session", "export", &id]).to_string().contains("pasted 40"));
+    // Earlier prompts by a part of them. The conversation is not printed again.
+    t.line("second words");
+    t.wait_until("both answers", |s| s.matches("I heard you.").count() == 2);
+    t.send("\x12");
+    t.wait("Earlier prompts");
+    t.send("second");
+    t.wait_until("one prompt", |s| s.contains("› second words") && !s.contains("  look:"));
+    t.send("\r");
+    let s = t.wait_until("it is in the input", |s| s.contains("? keys") || s.contains("(Shift+Tab)"));
+    assert!(s.matches("I heard you.").count() == 2 && s.matches("/help lists").count() <= 1, "{s}");
+    t.wait_until("the text", |s| s.matches("› second words").count() == 2);
+    t.send("\x15");
+    // An empty conversation; the old one stays.
+    t.line("/clear");
+    let s = t.wait("New conversation");
+    assert!(!s.contains("I heard you."), "{s}");
+    t.wait("Ask for something");
+    assert_eq!(e.json(&["session", "list"]).as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_is_written_in_an_editor() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    e.daemon();
+    let ed = e.dir.path().join("ed.sh");
+    std::fs::write(&ed, "#!/bin/sh\nprintf ' and more' >> \"$1\"\n").unwrap();
+    std::fs::set_permissions(&ed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let t = Tui::spawn_with(&e.home(), &e.work(), &[], 100, 30, |c| {
+        c.env("VISUAL", &ed);
+    });
+    t.wait("Ask for something");
+    t.send("a start");
+    t.wait("› a start");
+    t.send("\x07");
+    t.wait("› a start and more");
 }

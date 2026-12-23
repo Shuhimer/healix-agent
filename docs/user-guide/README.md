@@ -55,6 +55,25 @@ conversation, `/model` switches between models.
 | `/side TEXT` | runs in a new, empty session for the same directory; you stay here |
 | Esc, Ctrl+C or `/cancel` | stops the current task |
 
+### Keys
+
+`?` in an empty input lists them.
+
+| Key | What it does |
+| --- | --- |
+| Esc | interrupts the work; twice clears the input (↑ brings it back) |
+| Shift+Tab | what happens without a question |
+| Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
+| Ctrl+R | search earlier prompts |
+| Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
+| Alt+Enter, Ctrl+J, `\` and Enter | a new line |
+| Ctrl+D | leave |
+| Ctrl+B, then S N P C O | another session, next, previous, new, dashboard |
+
+A long text that you paste stands in the input as one word and is sent whole.
+`/clear` starts an empty conversation in the same place; the one before stays in
+`/resume`. Ctrl+L only draws the screen again.
+
 A program that is running is not interrupted by text; the agent reads it when
 the program ends. `healix config set execution.while_busy queue` makes Enter
 wait for the end of the task instead. `/branch` leaves out a step that is still

@@ -8,9 +8,11 @@ mod events;
 mod import;
 mod init;
 mod local;
+mod markdown;
 mod ops;
 mod pick;
 mod run;
+mod show;
 mod update;
 mod view;
 

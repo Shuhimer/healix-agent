@@ -1,6 +1,5 @@
 //! Deciding about an approval, or choosing one of the offered answers.
 use crate::view::{clean, cyan, dim, red};
-use healix_core::text;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -79,14 +78,16 @@ impl Choice {
         let mut lines: Vec<String> = vec![];
         for (n, (label, reply)) in self.rows.iter().enumerate() {
             let here = n == self.at;
-            let l = text::fit(&format!("{} {}. {label}", if here { "›" } else { " " }, n + 1), width);
+            // Never cut, the end may be what matters.
+            let l = format!("{} {}. {label}", if here { "›" } else { " " }, n + 1);
+            let l = crate::markdown::wrap(&l, width, 5);
             lines.push(match (here, reply) {
-                (true, Reply::Deny) => red(&l),
-                (true, _) => cyan(&l),
+                (true, Reply::Deny) => l.lines().map(red).collect::<Vec<_>>().join("\n"),
+                (true, _) => l.lines().map(cyan).collect::<Vec<_>>().join("\n"),
                 _ => l,
             });
         }
-        lines.push(dim(&text::fit(&format!("  {keys}"), width)));
+        lines.push(crate::markdown::wrap(&dim(&format!("  {keys}")), width, 2));
         lines.join("\n")
     }
 }
@@ -107,6 +108,8 @@ mod tests {
         assert_eq!(c.rows[c.at].1, Reply::Deny);
         c.letter('2');
         assert_eq!(c.rows[c.at].1, Reply::Always);
+        let shown = healix_core::text::strip_ansi(&c.text("", 20)).replace(char::is_whitespace, "");
+        assert!(shown.contains("2.chat.choice.always"), "nothing is cut: {shown}");
         c.letter('9');
         assert_eq!(c.at, 1);
         let mut c = a("R4", false);

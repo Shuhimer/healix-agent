@@ -19,6 +19,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The first start leads through service, key and model with lists. Only the key is
   pasted; the models come from the service. `healix init` does the same.
 - `/` and `@` open a list of commands and files that narrows while you type.
+- The conversation looks like that of other agents: a framed input with a line of
+  state below it, calls together with their results, changes with line numbers and
+  colours, tables, and lines that break between words.
+- An approval shows what would change instead of internal numbers. Ctrl+O shows
+  every detail, and all of any result that was shortened.
+- `?` lists the keys, Ctrl+R searches earlier prompts, Ctrl+G opens your editor,
+  Esc twice clears the input. A long pasted text stands as one word.
+- `/clear` starts an empty conversation instead of only clearing the screen; the
+  one before stays in `/resume`. Ctrl+L draws the screen again.
+- Choosing a model, `/login` and editing no longer print the conversation again.
 - Approvals and questions with options are lists: arrows and Enter choose. What
   you were typing when one appears is kept and never taken for the answer.
 - Esc interrupts the work and keeps the text in the input.

@@ -30,7 +30,18 @@ pub enum Picked {
 /// One of a list, which typing narrows, or with `many` any number.
 ///
 /// Waits for keys without giving way to other tasks.
-pub fn pick(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool) -> Result<Picked> {
+pub fn pick(title: &str, keys: &str, items: &mut [Item], at: usize, many: bool) -> Result<Picked> {
+    let r = ask(title, keys, items, at, many)?;
+    if let Picked::These(i) = &r
+        && !i.is_empty()
+    {
+        let l: Vec<&str> = i.iter().map(|i| items[*i].label.as_str()).collect();
+        println!("{} {}", dim(title), l.join(", "));
+    }
+    Ok(r)
+}
+
+fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool) -> Result<Picked> {
     let mut editor = Editor::default();
     let mut screen = Screen::default();
     let _raw = RawMode::enter()?;
@@ -68,11 +79,10 @@ pub fn pick(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bo
         let label = if many { String::new() } else { dim("/ ") };
         let live = Live {
             partial: &lines.join("\n"),
-            status: "",
             label: &label,
             input: &editor.buf,
             pos: editor.pos,
-            below: "",
+            ..Default::default()
         };
         screen.draw("", Some(&live))?;
         let k = match read()? {
@@ -108,15 +118,18 @@ pub fn pick(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bo
             }
         }
     };
-    let done = match &r {
-        Picked::These(i) if !i.is_empty() => {
-            let l: Vec<&str> = i.iter().map(|i| items[*i].label.as_str()).collect();
-            format!("{} {}", dim(title), l.join(", "))
-        }
-        _ => String::new(),
-    };
-    screen.draw(&done, None)?;
+    screen.draw("", None)?;
     Ok(r)
+}
+
+/// One of a list, where nothing more can be asked for. Leaves no trace.
+pub fn choose(title: &str, keys: &str, items: &mut [Item]) -> Result<Picked> {
+    loop {
+        let r = ask(title, keys, items, 0, false)?;
+        if r != Picked::More {
+            return Ok(r);
+        }
+    }
 }
 
 /// One line from the person, or nothing after Escape. With `hidden` only its
@@ -135,7 +148,7 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
         } else {
             (editor.buf.clone(), editor.pos)
         };
-        screen.draw("", Some(&Live { partial: &head, status: "", label: "› ", input: &shown, pos, below: "" }))?;
+        screen.draw("", Some(&Live { partial: &head, label: "› ", input: &shown, pos, ..Default::default() }))?;
         match read()? {
             Event::Paste(s) => editor.insert(s.trim()),
             Event::Key(k) if k.kind != KeyEventKind::Release => match (k.code, k.modifiers) {

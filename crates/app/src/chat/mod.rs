@@ -8,7 +8,8 @@ pub(crate) mod screen;
 
 use crate::cli::{NewSession, Op, Slash};
 use crate::connect::{App, Conn, Kind};
-use crate::events::{Markdown, Printer};
+use crate::events::Printer;
+use crate::markdown::Markdown;
 use crate::ops::{self, Out};
 use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
@@ -54,6 +55,10 @@ pub enum Outcome {
     Connect(String),
     /// Open an editor, which needs the terminal, and come back.
     Edit(Edit),
+    /// Leave this conversation as it is and start an empty one like it.
+    Clear,
+    /// Choose one of the earlier prompts.
+    Past,
     /// The list of earlier sessions.
     History,
     /// The list of models.
@@ -73,10 +78,29 @@ pub enum Edit {
     /// What the model remembers of the shortened part of this session.
     Summary,
     Memory(String),
+    /// What is being typed.
+    Prompt,
 }
 
 /// Unsent text per session, kept while switching.
-pub type Drafts = HashMap<String, String>;
+pub type Drafts = HashMap<String, Draft>;
+
+#[derive(Default)]
+pub struct Draft {
+    pub text: String,
+    /// Set if the person only looked away for a moment.
+    back: Option<Back>,
+}
+/// What the terminal already shows of a session.
+struct Back {
+    seq: i64,
+    streamed: String,
+    partial: String,
+    md: Markdown,
+    proposed: Proposed,
+}
+/// A pasted text longer than this is shown as one word.
+const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
     Print(String),
@@ -99,12 +123,25 @@ enum Msg {
 const HELP: &[(&str, &str)] = &[
     ("/help", "chat.help.help"),
     ("/status", "chat.help.status"),
+    ("/model [NAME]", "chat.help.model"),
+    ("/clear", "chat.help.clear"),
+    ("/resume, /history", "chat.help.resume"),
+    ("/compact [FOCUS]", "chat.help.compact"),
+    ("/diff", "chat.help.diff"),
+    ("/undo", "chat.help.undo"),
+    ("/redo", "chat.help.redo"),
+    ("/permissions [LEVEL]", "chat.help.permissions"),
+    ("/login", "chat.help.login"),
+    ("/init", "chat.help.init"),
+    ("/review [WHAT]", "chat.help.review"),
+    ("/export [FILE]", "chat.help.export"),
+    ("/usage", "chat.help.usage"),
+    ("!COMMAND", "chat.help.shell"),
     ("/sessions", "chat.help.sessions"),
     ("/session", "chat.help.session"),
     ("/new [NAME]", "chat.help.new"),
     ("/switch [HOST/]SESSION", "chat.help.switch"),
     ("/attach [HOST/]SESSION", "chat.help.switch"),
-    ("/resume, /history", "chat.help.resume"),
     ("/rename NAME or TITLE", "chat.help.rename"),
     ("/fork [NAME]", "chat.help.fork"),
     ("/handoff [TEXT]", "chat.help.handoff"),
@@ -123,25 +160,13 @@ const HELP: &[(&str, &str)] = &[
     ("/control", "chat.help.control"),
     ("/release-control", "chat.help.release"),
     ("/workspace", "chat.help.workspace"),
-    ("/model [NAME]", "chat.help.model"),
-    ("/login", "chat.help.login"),
     ("/context", "chat.help.context"),
-    ("/compact [FOCUS]", "chat.help.compact"),
     ("/compact show|edit", "chat.help.compact_edit"),
-    ("!COMMAND", "chat.help.shell"),
-    ("/diff", "chat.help.diff"),
-    ("/undo", "chat.help.undo"),
-    ("/redo", "chat.help.redo"),
     ("/commands", "chat.help.commands"),
-    ("/init", "chat.help.init"),
-    ("/review [WHAT]", "chat.help.review"),
     ("/mcp", "chat.help.mcp"),
     ("/mcp approve|deny NAME", "chat.help.mcp_decide"),
     ("/a2a", "chat.help.a2a"),
-    ("/export [FILE]", "chat.help.export"),
     ("/update", "chat.help.update"),
-    ("/usage", "chat.help.usage"),
-    ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/approvals", "chat.help.approvals"),
     ("/monitor …", "chat.help.monitor"),
     ("/schedule …", "chat.help.schedule"),
@@ -158,7 +183,6 @@ const HELP: &[(&str, &str)] = &[
     ("/config", "chat.help.config"),
     ("/doctor", "chat.help.doctor"),
     ("/dashboard", "chat.help.dashboard"),
-    ("/clear", "chat.help.clear"),
     ("/detach", "chat.help.detach"),
     ("/exit", "chat.help.exit"),
 ];
@@ -175,6 +199,16 @@ struct Chat<'a> {
     /// The running task of this session.
     running: Option<(String, Instant)>,
     seen: Printer,
+    /// The latest event that was shown.
+    seq: i64,
+    /// Whether the last line that was printed is empty.
+    blank: bool,
+    /// The latest thing printed was a result of one line.
+    small: bool,
+    /// Long texts that stand as a word in the input.
+    pastes: Vec<(String, String)>,
+    /// The keys are listed below the input.
+    keys_shown: bool,
     /// Text of the current answer that was already shown.
     streamed: String,
     /// Incomplete last line of it.
@@ -189,6 +223,9 @@ struct Chat<'a> {
     asking_switch: bool,
     last_interrupt: Option<Instant>,
     last_esc: Option<Instant>,
+    last_clear: Option<Instant>,
+    /// The approval that this terminal has decided about.
+    decided: Option<String>,
     link_state: LinkState,
     tx: mpsc::UnboundedSender<Msg>,
     finished: Vec<String>,
@@ -258,10 +295,15 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         follow: entry.follow,
         from_dashboard: entry.dashboard,
         running: None,
-        seen: Printer::default(),
+        seen: Printer::live(columns()),
+        seq: snap["seq"].as_i64().unwrap_or(0),
+        blank: false,
+        small: false,
+        pastes: vec![],
+        keys_shown: false,
         streamed: String::new(),
         partial: String::new(),
-        md: Markdown::default(),
+        md: Markdown::new(columns()),
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
@@ -270,6 +312,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         asking_switch: false,
         last_interrupt: None,
         last_esc: None,
+        last_clear: None,
+        decided: None,
         link_state: conn.link.state(),
         tx,
         finished: vec![],
@@ -282,24 +326,35 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         proposed: Default::default(),
         id: id.clone(),
     };
-    c.banner(&snap);
-    c.look_around();
+    let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
-        c.editor.set(&d);
+        if !d.text.is_empty() {
+            c.paste(&d.text);
+        }
+        if let Some(b) = d.back {
+            shown = b.seq;
+            (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
+        }
     }
+    if shown < 0 {
+        c.banner(&snap);
+    }
+    c.look_around();
     for e in snap["events"].as_array().into_iter().flatten() {
         if let Ok(e) = serde_json::from_value(e.clone()) {
-            c.replay(&e);
+            c.replay(&e, shown);
         }
+    }
+    if snap["tasks"].as_array().is_none_or(|t| t.iter().all(|t| !t["finished_at"].is_null())) {
+        c.seen.calls.clear();
     }
     if let Some(t) =
         snap["tasks"].as_array().and_then(|t| t.iter().find(|t| t["finished_at"].is_null() && t["state"] != "queued"))
     {
         c.running = Some((t["id"].as_str().unwrap_or("").into(), Instant::now()));
     }
-    if let Some(a) = c.approvals.front() {
-        let a = a.clone();
-        c.present(&a);
+    if !c.approvals.is_empty() && c.mode == "interactive" {
+        c.stash();
     }
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
@@ -314,14 +369,22 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         c.offer_choice();
         let status = c.status();
         let label = c.label();
-        let partial = c.partial.clone();
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let width = usize::from(w.max(20)) - 1;
+        if c.seen.width != width {
+            c.seen.width = width;
+            c.md.width = width;
+        }
+        let partial = c.above(width, h.into());
+        let placeholder = c.t("chat.placeholder");
+        let free = c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && !c.asking_switch;
         let below = match (&c.choice, &c.menu) {
             (Some(l), None) if c.choosing() => {
                 Some(l.text(&c.t(if l.is_approval() { "chat.choice.keys" } else { "chat.choice.answer_keys" }), width))
             }
-            (_, m) => m.as_ref().map(|m| m.text(&c.t("chat.menu"), width, h.into())),
+            (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
+            _ if c.keys_shown => Some(c.keys_text(width)),
+            _ => Some(c.footer()),
         };
         let below = below.unwrap_or_default();
         screen.draw(
@@ -333,12 +396,17 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 input: &c.editor.buf,
                 pos: c.editor.pos,
                 below: &below,
+                placeholder: if free { &placeholder } else { "" },
+                framed: !(c.choosing() && c.menu.is_none()),
             }),
         )?;
         tokio::select! {
             k = keys.next() => match k {
                 Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => {
-                    if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    c.keys_shown = k.code == KeyCode::Char('?') && c.editor.buf.is_empty() && !c.choosing()
+                        && !c.keys_shown;
+                    if c.keys_shown {
+                    } else if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         screen.clear()?;
                     } else if let Some(o) = c.key(k) {
                         break o;
@@ -349,7 +417,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     if c.choosing() && !c.approvals.is_empty() {
                         c.keep(&s);
                     } else {
-                        c.editor.insert(&s);
+                        c.paste(&s);
                     }
                     c.menu = None;
                 }
@@ -360,9 +428,11 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             f = feed.recv() => {
                 match f {
                     Some(Feed::Event(e)) => {
+                        c.seq = c.seq.max(e.seq);
                         c.event(&e);
                         // Draw a burst once.
                         while let Ok(Feed::Event(e)) = feed.try_recv() {
+                            c.seq = c.seq.max(e.seq);
                             c.event(&e);
                             if c.finished.len() > 200 { break; }
                         }
@@ -376,7 +446,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
             }
             m = rx.recv() => match m {
-                Some(Msg::Print(t)) => c.print(t),
+                Some(Msg::Print(t)) => {
+                    if t.contains('\n') {
+                        c.gap();
+                    }
+                    c.print(t);
+                }
                 Some(Msg::End(o)) => break o,
                 Some(Msg::Complete(word, v)) => c.offer(word, v),
                 // An answer for what was typed before is of no use any more.
@@ -409,9 +484,17 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         }
     };
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
-    let draft = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
-    if !draft.trim().is_empty() {
-        drafts.insert(id.clone(), draft);
+    let text = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
+    let text = if text.trim().is_empty() { String::new() } else { c.unpaste(&text) };
+    let back = outcome.is_aside().then(|| Back {
+        seq: c.seq,
+        streamed: std::mem::take(&mut c.streamed),
+        partial: std::mem::take(&mut c.partial),
+        md: std::mem::take(&mut c.md),
+        proposed: c.proposed.clone(),
+    });
+    if !text.is_empty() || back.is_some() {
+        drafts.insert(id.clone(), Draft { text, back });
     }
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
@@ -420,11 +503,149 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     Ok(outcome)
 }
 
+impl Outcome {
+    /// Whether it is dealt with quickly and the same conversation goes on.
+    fn is_aside(&self) -> bool {
+        matches!(self, Self::Edit(_) | Self::Model | Self::Login | Self::Past)
+    }
+}
+
+/// What is done between two visits of the same session. False if the outcome
+/// means something else.
+pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &mut Drafts) -> bool {
+    match what {
+        Outcome::Model => models::choose(app, conn, session).await,
+        Outcome::Login => models::login(app, conn, session).await,
+        Outcome::Edit(Edit::Prompt) => {
+            // Under the whole id, which `session` need not be.
+            let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
+            match crate::pick::wait(|| ops::edit(&d.text)) {
+                Ok(Some(t)) => d.text = t.trim_end().into(),
+                Ok(None) => {}
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            }
+        }
+        Outcome::Edit(what) => edit(app, conn, session, what).await,
+        Outcome::Past => {
+            let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
+            match past(app) {
+                Ok(Some(t)) => d.text = t,
+                Ok(None) => {}
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Let the person look for an earlier prompt.
+fn past(app: &App) -> Result<Option<String>> {
+    let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
+    let mut texts: Vec<String> = vec![];
+    for t in all.lines().rev().filter_map(|l| serde_json::from_str::<String>(l).ok()) {
+        if texts.len() < 1000 && !texts.contains(&t) {
+            texts.push(t);
+        }
+    }
+    if texts.is_empty() {
+        println!("{}", dim(&app.lang.t("chat.past_none")));
+        return Ok(None);
+    }
+    let mut items: Vec<crate::pick::Item> =
+        texts.iter().map(|t| crate::pick::Item::new(view::clean(t).replace(['\n', '\t'], " "), "")).collect();
+    let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
+    Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
+        crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
+        _ => None,
+    })
+}
+
+/// Columns for text of this terminal.
+fn columns() -> usize {
+    view::width() - 1
+}
+
 impl Chat<'_> {
+    /// An empty line before a new block, but never two.
+    fn gap(&mut self) {
+        if !self.blank {
+            self.print(String::new());
+        }
+    }
+    /// What stands above the input: a request, calls that run, unfinished text.
+    fn above(&self, width: usize, height: usize) -> String {
+        if let Some(a) = self.approvals.front() {
+            let (what, about) = crate::show::request(a, width);
+            let about: Vec<&str> = about.lines().collect();
+            let rows = screen::wrap(&what, width);
+            let room = height.saturating_sub(about.len() + 9).max(3);
+            let mut out = vec![String::new()];
+            if rows.len() > room {
+                out.extend(rows.iter().take(room - 1).cloned());
+                let more = format!("… +{} · {}", rows.len() + 1 - room, self.t("chat.expand_hint"));
+                out.push(format!("\u{1b}[0m{}", yellow(&more)));
+            } else {
+                out.extend(rows);
+            }
+            out.extend(about.iter().map(|l| l.to_string()));
+            return if view::color() { out.join("\n") } else { text::strip_ansi(&out.join("\n")) };
+        }
+        let mut out = vec![];
+        if !self.partial.is_empty() {
+            out.push(self.md.unfinished(&self.partial));
+        }
+        let calls = &self.seen.calls;
+        if !calls.is_empty() {
+            if !self.blank || !out.is_empty() {
+                out.push(String::new());
+            }
+            let room = if height < 20 { 1 } else { 3 };
+            out.extend(calls.iter().take(room).map(|c| c.live(width)));
+            if calls.len() > room {
+                out.push(dim(&format!("  … +{}", calls.len() - room)));
+            }
+        }
+        out.join("\n")
+    }
+    fn keys_text(&self, width: usize) -> String {
+        const KEYS: [&str; 13] = [
+            "slash", "newline", "esc", "mode", "expand", "past", "history", "editor", "shell", "cancel", "leave",
+            "chord", "redraw",
+        ];
+        let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
+        let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
+        let wide = rows.iter().map(|r| text::width(r.0)).max().unwrap_or(0);
+        let line = |r: &(&str, &str)| {
+            if width < wide + 20 {
+                return dim(&text::fit(&format!("  {}: {}", r.0, r.1), width));
+            }
+            format!("  {}  {}", cyan(&text::pad(r.0, wide)), dim(&text::fit(r.1, width - wide - 4)))
+        };
+        rows.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+    /// Put text at the cursor; a long one stands there as a word.
+    fn paste(&mut self, s: &str) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = s.lines().count();
+        if lines <= PASTE.0 && s.len() <= PASTE.1 {
+            return self.editor.insert(&s);
+        }
+        let word = format!("[Pasted text #{} +{lines} lines]", self.pastes.len() + 1);
+        self.editor.insert(&word);
+        self.pastes.push((word, s));
+    }
+    /// The text as it was pasted.
+    fn unpaste(&self, s: &str) -> String {
+        self.pastes.iter().fold(s.to_string(), |s, (word, all)| s.replace(word.as_str(), all))
+    }
+
     fn t(&self, key: &str) -> String {
         self.app.lang.t(key)
     }
     fn print(&mut self, s: String) {
+        self.blank = s.is_empty() || s.ends_with('\n');
+        self.small = false;
         self.finished.push(s);
     }
 
@@ -443,15 +664,12 @@ impl Chat<'_> {
         if s["title"].as_str().is_some_and(|t| !t.is_empty() && s["title"] != s["name"]) {
             self.print(view::cell(&s["title"]));
         }
-        self.print(dim(&format!(
-            "{} · {} · {} · {} · {}@{}",
-            view::cell(&s["workspace"]),
-            view::cell(&s["model"]),
-            view::cell(&s["profile"]),
-            view::cell(&s["permission"]),
-            view::clean(&h.user),
-            view::clean(&h.hostname)
-        )));
+        let mut about = vec![view::cell(&s["model"]), self.workspace()];
+        // On another computer it matters where and as whom.
+        if matches!(self.kind, Kind::Remote(_)) {
+            about.push(format!("{}@{}", view::clean(&h.user), view::clean(&h.hostname)));
+        }
+        self.print(dim(&about.join(" · ")));
         if matches!(self.kind, Kind::Daemon) && h.version != healix_core::brand::VERSION {
             let n = self.app.lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]);
             self.print(yellow(&n));
@@ -464,7 +682,18 @@ impl Chat<'_> {
             )));
         }
         self.print(dim(&self.t("chat.hint")));
-        self.print(String::new());
+    }
+    /// The directory of the session, short if it is under home.
+    fn workspace(&self) -> String {
+        let w = view::cell(&self.info["workspace"]);
+        if matches!(self.kind, Kind::Remote(_)) {
+            return w;
+        }
+        let home = healix_core::settings::expand_home("~").to_string_lossy().into_owned();
+        match w.strip_prefix(&home) {
+            Some(r) if home.len() > 1 && (r.is_empty() || r.starts_with(['/', '\\'])) => format!("~{r}"),
+            _ => w,
+        }
     }
 
     /// Fetch what is good to know but nothing to wait for.
@@ -492,8 +721,10 @@ impl Chat<'_> {
                         "chat.mcp_waiting",
                         &[("name", &view::cell(&s["server"])), ("target", &view::cell(&s["target"]))],
                     );
-                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(name, s["fingerprint"].clone());
-                    let _ = tx.send(Msg::Print(yellow(&t)));
+                    let old = seen.lock().unwrap_or_else(|e| e.into_inner()).insert(name, s["fingerprint"].clone());
+                    if old.as_ref() != Some(&s["fingerprint"]) {
+                        let _ = tx.send(Msg::Print(yellow(&t)));
+                    }
                 }
             });
         }
@@ -512,26 +743,59 @@ impl Chat<'_> {
             return yellow(&format!("{} {why}", self.t("chat.reconnecting")));
         }
         let i = &self.info;
-        let mut parts = vec![];
+        // The list says what the keys do.
+        if self.choosing() {
+            return String::new();
+        }
         if let Some((_, since)) = &self.running {
             const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
             let frame = (since.elapsed().as_millis() / 250 % 4) as usize;
             let state = i["state"].as_str().unwrap_or("");
-            let doing = match (i["activity"].as_str(), i["tool"].as_str()) {
-                _ if state.starts_with("waiting") => state.to_string(),
-                (Some(a), Some(t)) if !t.is_empty() => format!("{a} · {t}"),
-                (Some(a), _) if !a.is_empty() => a.to_string(),
-                _ => i["state"].as_str().unwrap_or("running").to_string(),
+            let doing = match i["activity"].as_str() {
+                _ if state.starts_with("waiting") => state,
+                _ if !self.streamed.is_empty() => "writing",
+                Some(a) if !a.is_empty() => a,
+                _ => "running",
             };
-            parts.push(cyan(&format!(
-                "{} {} {}",
-                SPIN[frame],
-                view::clean(&doing),
-                view::secs(since.elapsed().as_secs() as i64)
-            )));
-        } else {
-            parts.push(dim(&view::cell(&i["state"])));
+            let key = format!("chat.doing.{doing}");
+            // An activity that this version does not know has no text.
+            let name = Some(self.t(&key)).filter(|t| *t != key).unwrap_or_else(|| view::clean(doing).replace('_', " "));
+            let mut out = cyan(&format!("{} {name}…", SPIN[frame]));
+            let took = view::secs(since.elapsed().as_secs() as i64);
+            out.push_str(&dim(&if self.mode == "interactive" {
+                format!(" ({took} · {})", self.t("chat.interrupt_hint"))
+            } else {
+                format!(" ({took})")
+            }));
+            return out;
         }
+        if self.clearing() { dim(&self.t("chat.esc_clears")) } else { String::new() }
+    }
+    /// Escape was pressed once and would clear the input.
+    fn clearing(&self) -> bool {
+        !self.editor.buf.is_empty() && self.last_clear.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    }
+
+    /// What is good to know all the time.
+    fn footer(&self) -> String {
+        let i = &self.info;
+        let mut parts = vec![];
+        if self.mode == "interactive" {
+            let (key, warn) = match (i["permission"].as_str(), i["accept_edits"] == true) {
+                (Some("read_only"), _) => ("chat.mode.read_only", false),
+                (Some("autonomous"), _) => ("chat.mode.autonomous", true),
+                (_, true) => ("chat.mode.accept_edits", true),
+                _ => ("chat.mode.ask", false),
+            };
+            let t = self.t(key);
+            let key = self.t("chat.mode_key");
+            parts.push(format!("{}{}", if warn { yellow(&t) } else { dim(&t) }, dim(&format!(" ({key})"))));
+        }
+        // What is usual needs no word.
+        if self.running.is_none() && !matches!(i["state"].as_str(), None | Some("idle" | "running" | "completed")) {
+            parts.push(yellow(&view::cell(&i["state"])));
+        }
+        parts.push(dim(&view::cell(&i["model"])));
         if let (Some(u), Some(w)) = (i["context_tokens"].as_f64(), i["context_window"].as_f64().filter(|w| *w > 0.0)) {
             parts.push(dim(&format!("{} {:.0}%", self.t("chat.context"), u / w * 100.0)));
         }
@@ -548,20 +812,10 @@ impl Chat<'_> {
         if n("clients") > 1 {
             parts.push(dim(&format!("{} {}", n("clients"), self.t("chat.clients"))));
         }
-        if self.mode == "interactive" {
-            let (key, warn) = match (i["permission"].as_str(), i["accept_edits"] == true) {
-                (Some("read_only"), _) => ("chat.mode.read_only", false),
-                (Some("autonomous"), _) => ("chat.mode.autonomous", true),
-                (_, true) => ("chat.mode.accept_edits", true),
-                _ => ("chat.mode.ask", false),
-            };
-            let t = self.t(key);
-            parts.push(if warn { yellow(&t) } else { dim(&t) });
-            if self.running.is_some() {
-                parts.push(dim(&self.t("chat.interrupt_hint")));
-            }
+        if self.editor.buf.is_empty() {
+            parts.push(dim(&self.t("chat.hints")));
         }
-        parts.join(&dim(" · "))
+        format!("  {}", parts.join(&dim(" · ")))
     }
 
     fn label(&self) -> String {
@@ -585,16 +839,31 @@ impl Chat<'_> {
 
     // ---- events ----
 
-    fn replay(&mut self, e: &healix_client::Event) {
+    /// Print what an event tells, apart from what came before.
+    fn show(&mut self, e: &healix_client::Event) {
+        let was_small = self.small;
+        let Some(t) = self.seen.event(e) else { return };
+        let result = matches!(e.kind.as_str(), "tool.completed" | "tool.failed");
+        let block = result || matches!(e.kind.as_str(), "message.user" | "message.assistant" | "input.requested");
+        // Short results in a row stay together.
+        if block && !(result && was_small && self.seen.small) {
+            self.gap();
+        }
+        self.print(t);
+        self.small = result && self.seen.small;
+    }
+
+    fn replay(&mut self, e: &healix_client::Event, shown: i64) {
         match e.kind.as_str() {
             // These are shown again from the current state if still open.
             "approval.requested" | "usage" | "message.delta" => {}
             k if k.starts_with("client.") => {}
-            _ => {
-                if let Some(t) = self.seen.event(e) {
-                    self.print(t);
-                }
+            // It is already there, but calls that began then may still run.
+            _ if e.seq <= shown => {
+                self.seen.event(e);
             }
+            "message.assistant" => self.event(e),
+            _ => self.show(e),
         }
     }
 
@@ -604,12 +873,16 @@ impl Chat<'_> {
         match e.kind.as_str() {
             "message.delta" => {
                 let t = view::clean(p["text"].as_str().unwrap_or(""));
+                if self.streamed.is_empty() && !t.is_empty() {
+                    self.gap();
+                }
                 self.streamed.push_str(&t);
                 self.partial.push_str(&t);
                 while let Some(i) = self.partial.find('\n') {
                     let l: String = self.partial.drain(..=i).collect();
-                    let l = self.md.line(l.trim_end_matches('\n'));
-                    self.print(l);
+                    if let Some(l) = self.md.line(l.trim_end_matches('\n')) {
+                        self.print(l);
+                    }
                 }
                 return;
             }
@@ -621,19 +894,26 @@ impl Chat<'_> {
                     None if self.streamed.starts_with(full.as_str()) => self.partial.clone(),
                     None => full,
                 };
+                if self.streamed.is_empty() {
+                    self.gap();
+                }
                 self.partial.clear();
                 for l in rest.lines() {
-                    let l = self.md.line(l);
+                    if let Some(l) = self.md.line(l) {
+                        self.print(l);
+                    }
+                }
+                if let Some(l) = self.md.finish() {
                     self.print(l);
                 }
-                self.md = Markdown::default();
+                self.md = Markdown::new(self.seen.width);
                 self.streamed.clear();
                 return;
             }
             "message.reset" => {
                 self.partial.clear();
                 self.streamed.clear();
-                self.md = Markdown::default();
+                self.md = Markdown::new(self.seen.width);
             }
             "usage" => {
                 self.info["context_tokens"] = p["context_tokens"].clone();
@@ -650,8 +930,8 @@ impl Chat<'_> {
             "approval.requested" => {
                 if self.approvals.iter().all(|a| a["id"] != p["id"]) {
                     self.approvals.push_back(p.clone());
-                    if self.approvals.len() == 1 {
-                        self.present(p);
+                    if self.approvals.len() == 1 && self.mode == "interactive" {
+                        self.stash();
                     }
                 }
                 return;
@@ -661,9 +941,20 @@ impl Chat<'_> {
                 self.approvals.retain(|a| a["id"] != p["id"]);
                 if first {
                     self.unstash();
-                    if let Some(a) = self.approvals.front().cloned() {
-                        self.present(&a);
+                    if !self.approvals.is_empty() && self.mode == "interactive" {
+                        self.stash();
                     }
+                }
+                // The person who just decided knows; the call follows.
+                let mine = self.decided.as_deref() == p["id"].as_str();
+                if p["status"] == "approved" {
+                    if !mine {
+                        let what = view::cell(&p["context"]["summary"]);
+                        let who = view::cell(&p["decided_by"]);
+                        let t = self.app.lang.tf("chat.approved_by", &[("who", &who), ("what", &what)]);
+                        self.print(dim(&t));
+                    }
+                    return;
                 }
             }
             "input.requested" => {
@@ -704,7 +995,15 @@ impl Chat<'_> {
                         self.question = None;
                         if !self.partial.is_empty() {
                             let l = std::mem::take(&mut self.partial);
-                            self.print(l);
+                            let l = self.md.line(&l);
+                            l.into_iter().for_each(|l| self.print(l));
+                        }
+                        let l = self.md.finish();
+                        l.into_iter().for_each(|l| self.print(l));
+                        self.md = Markdown::new(self.seen.width);
+                        for t in self.seen.abandon() {
+                            self.gap();
+                            self.print(t);
                         }
                         self.streamed.clear();
                         self.unstash();
@@ -714,17 +1013,19 @@ impl Chat<'_> {
             }
             _ => {}
         }
-        if let Some(t) = self.seen.event(e) {
-            self.print(t);
-        }
+        self.show(e);
     }
 
-    fn present(&mut self, a: &Value) {
-        let head = yellow(&self.t("chat.approval_required"));
-        self.print(format!("{head}\n{}", view::approval(a)));
-        if self.mode == "interactive" {
-            self.stash();
-        }
+    /// Everything about the open request, or the latest shortened result, then
+    /// the one before.
+    fn expand(&mut self) {
+        let t = match self.approvals.front() {
+            Some(a) => Some(format!("{}\n{}", yellow(&self.t("chat.approval_required")), view::approval(a))),
+            None => self.seen.full.pop(),
+        };
+        let t = t.unwrap_or_else(|| dim(&self.t("chat.expand_none")));
+        self.gap();
+        self.print(t);
     }
     /// Set typed text aside, so that it is never taken for an answer.
     fn stash(&mut self) {
@@ -773,6 +1074,18 @@ impl Chat<'_> {
             self.next_mode();
             return None;
         }
+        if k.modifiers == KeyModifiers::CONTROL && !self.asking_switch {
+            match k.code {
+                KeyCode::Char('o') => {
+                    self.expand();
+                    return None;
+                }
+                // They put a text into the input, which a request has emptied.
+                KeyCode::Char('r') if self.approvals.is_empty() => return Some(Outcome::Past),
+                KeyCode::Char('g') if self.approvals.is_empty() => return Some(Outcome::Edit(Edit::Prompt)),
+                _ => {}
+            }
+        }
         if self.choosing() && self.choose(k) {
             return None;
         }
@@ -781,6 +1094,17 @@ impl Chat<'_> {
             if self.busy() && self.last_esc.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.last_esc = Some(Instant::now());
                 self.stop_turn();
+            } else if !self.busy() && !self.editor.buf.is_empty() {
+                // Not by impatient repeating of what stopped the work.
+                let recent = self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                if self.clearing() {
+                    let s = self.editor.take();
+                    // The arrow brings it back.
+                    self.editor.remember(&s);
+                    self.last_clear = None;
+                } else if !recent {
+                    self.last_clear = Some(Instant::now());
+                }
             }
             return None;
         }
@@ -817,6 +1141,15 @@ impl Chat<'_> {
                 KeyCode::Enter if plain && m.word == m.current().insert.trim_end() => {}
                 KeyCode::Enter if plain && !self.take() => return None,
                 _ => {}
+            }
+        }
+        if k.code == KeyCode::Backspace && k.modifiers.is_empty() {
+            let left = &self.editor.buf[..self.editor.pos];
+            if let Some(n) = self.pastes.iter().find(|p| left.ends_with(&p.0)).map(|p| p.0.len()) {
+                let at = self.editor.pos - n;
+                self.editor.buf.replace_range(at..self.editor.pos, "");
+                self.editor.pos = at;
+                return None;
             }
         }
         let action = self.editor.key(k);
@@ -916,6 +1249,7 @@ impl Chat<'_> {
             }
             // Bound to the request that was shown.
             (_, Some(a), _) => {
+                self.decided = a["id"].as_str().map(String::from);
                 let decision = if r == Reply::Deny { "deny" } else { "approve" };
                 let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision,
                     "remember": r == Reply::Always});
@@ -1032,7 +1366,7 @@ impl Chat<'_> {
     }
 
     fn submit(&mut self, s: String) -> Option<Outcome> {
-        let s = s.trim().to_string();
+        let s = self.unpaste(s.trim());
         if self.asking_switch {
             self.asking_switch = false;
             self.unstash();
@@ -1047,7 +1381,7 @@ impl Chat<'_> {
         if self.mode != "interactive" {
             let m = self.t("chat.need_control");
             self.print(yellow(&m));
-            self.editor.set(&s);
+            self.paste(&s);
             return None;
         }
         if !self.approvals.is_empty() {
@@ -1202,7 +1536,7 @@ impl Chat<'_> {
                 let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
                 let t: Vec<String> =
                     HELP.iter().map(|(c, k)| format!("{}  {}", cyan(&text::pad(c, w)), self.t(k))).collect();
-                let keys = self.t("chat.keys");
+                let keys = self.keys_text(self.seen.width);
                 self.print(format!("{}\n\n{keys}", t.join("\n")));
             }
             "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
@@ -1213,7 +1547,7 @@ impl Chat<'_> {
             "switch" | "attach" if !rest.is_empty() => return self.leave(Outcome::Switch(rest.into())),
             "switch" | "attach" | "sessions" => return self.slash("session list"),
             "new" => return self.leave(Outcome::New(some(rest))),
-            "clear" => self.finished.push("\x1b[2J\x1b[H".into()),
+            "clear" => return self.leave(Outcome::Clear),
             "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v| view::session(&v)),
             "rename" => self.call("session.update", ops::rename(&me, rest), |v| {
                 Some(dim(&format!("{} · {}", view::cell(&v["name"]), view::cell(&v["title"]))))
@@ -1644,11 +1978,28 @@ pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Resu
     Ok(v["id"].as_str().unwrap_or_default().into())
 }
 
+/// An empty session for the same place and with the same model.
+async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
+    let old = conn.link.get("session.get", json!({"session": session})).await?;
+    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
+    for k in ["model", "profile", "permission"] {
+        p[k] = old[k].clone();
+    }
+    // A directory; `workspace` would be the name of a configured one.
+    p["cwd"] = old["workspace"].clone();
+    for k in ["workspace", "worktree"] {
+        p.as_object_mut().map(|p| p.remove(k));
+    }
+    let v = conn.link.act("session.create", p).await?;
+    Ok(v["id"].as_str().unwrap_or_default().into())
+}
+
 /// Open the editor between two visits of a session.
 pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
     let r = match what {
         Edit::Summary => ops::edit_summary(&conn.link, session).await,
         Edit::Memory(id) => ops::edit_memory(&conn.link, id).await,
+        Edit::Prompt => return,
     };
     match r {
         Ok(v) => println!("{}", dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
@@ -1668,6 +2019,9 @@ pub async fn session_loop(
     loop {
         let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
         entry = Entry::default();
+        if aside(app, &conn, &session, &outcome, &mut drafts).await {
+            continue;
+        }
         let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));
         match outcome {
             Outcome::Detached | Outcome::Exit => {
@@ -1698,13 +2052,19 @@ pub async fn session_loop(
                 Ok(false) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             },
-            Outcome::Edit(what) => edit(app, &conn, &session, &what).await,
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
             },
-            Outcome::Model => models::choose(app, &conn, &session).await,
-            Outcome::Login => models::login(app, &conn, &session).await,
+            Outcome::Clear => match again(&conn, &session, &new).await {
+                Ok(id) => {
+                    session = id;
+                    println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
+                }
+                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+            },
+            // Done above.
+            Outcome::Edit(_) | Outcome::Model | Outcome::Login | Outcome::Past => {}
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}

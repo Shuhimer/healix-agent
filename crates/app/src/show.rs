@@ -1,0 +1,328 @@
+//! Tool calls, changes of files and requests for approval, for people.
+use crate::markdown::wrap;
+use crate::view::{bold, cell, clean, cyan, dim, green, red, yellow};
+use healix_core::text;
+use serde_json::Value;
+
+/// Lines of a change that are shown at once.
+const DIFF: usize = 24;
+/// Lines of output: from the start and from the end.
+const OUTPUT: (usize, usize) = (3, 5);
+/// Output that is kept to be shown on request.
+const KEEP: usize = 64 * 1024;
+
+pub fn is_program(tool: &str) -> bool {
+    matches!(tool, "shell" | "exec")
+}
+
+/// `Read src/main.rs` for a tool and what it says about itself.
+fn title(tool: &str, summary: &str) -> (String, String) {
+    let name = match tool {
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "grep" => "Search",
+        "glob" => "Find",
+        "list_directory" => "List",
+        "shell" | "exec" => "Run",
+        "ask_user" => "Ask",
+        t => t,
+    };
+    // Most summaries repeat the name of the tool.
+    let rest = summary.strip_prefix(tool).filter(|r| r.is_empty() || r.starts_with(' ')).unwrap_or(summary);
+    (name.into(), rest.trim().into())
+}
+fn first_line(s: &str) -> String {
+    let mut l = s.lines();
+    let first = l.next().unwrap_or("").trim().to_string();
+    if l.next().is_some() { format!("{first} …") } else { first }
+}
+pub fn head(tool: &str, summary: &str) -> String {
+    let (name, rest) = title(tool, summary);
+    format!("{} {}", bold(&name), text::fit(&first_line(&rest), 200)).trim_end().to_string()
+}
+
+/// A call that has begun.
+pub struct Call {
+    pub id: String,
+    tool: String,
+    summary: String,
+    output: String,
+}
+impl Call {
+    pub fn new(p: &Value) -> Self {
+        let s = |k: &str| clean(p[k].as_str().unwrap_or(""));
+        Self {
+            id: p["call_id"].as_str().unwrap_or("").into(),
+            tool: s("tool"),
+            summary: s("summary"),
+            output: String::new(),
+        }
+    }
+    pub fn push(&mut self, chunk: &str) {
+        self.output.push_str(&clean(chunk));
+        if self.output.len() > KEEP {
+            self.output = text::truncate_middle(&self.output, KEEP * 3 / 4).0;
+        }
+    }
+    /// While it runs: the call and the latest lines of its output.
+    pub fn live(&self, width: usize) -> String {
+        let mut out = text::fit(&text::strip_ansi(&head(&self.tool, &self.summary)), width.saturating_sub(2));
+        out.insert_str(0, &format!("{} ", cyan("●")));
+        let lines: Vec<&str> = self.output.lines().filter(|l| !l.trim().is_empty()).collect();
+        for l in &lines[lines.len().saturating_sub(3)..] {
+            out.push_str(&format!("\n{}", dim(&text::fit(&format!("  │ {l}"), width))));
+        }
+        out
+    }
+    pub fn stopped(&self) -> String {
+        format!("{} {}", yellow("■"), head(&self.tool, &self.summary))
+    }
+}
+
+/// How a finished call looks, and everything about it if that was shortened.
+pub struct Block {
+    pub text: String,
+    pub full: Option<String>,
+    /// One line of result at most.
+    pub small: bool,
+}
+
+/// A finished call. `call` is missing if it was refused before it began, then
+/// `asked` may know what it was. `width` 0 leaves lines as they are.
+pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value, ok: bool, width: usize) -> Block {
+    let tool = clean(p["tool"].as_str().unwrap_or(""));
+    let (tool, summary) = match (call, asked) {
+        (Some(c), _) => (c.tool.clone(), c.summary.clone()),
+        (None, Some(a)) => a,
+        _ => (tool, String::new()),
+    };
+    let ms = p["duration_ms"].as_u64().unwrap_or(0);
+    let took = if ms >= 1000 { dim(&format!(" ({:.1}s)", ms as f64 / 1000.0)) } else { String::new() };
+    let top = format!("{} {}{took}", if ok { green("●") } else { red("●") }, head(&tool, &summary));
+    let preview = clean(p["preview"].as_str().unwrap_or(""));
+    let brief = clean(p["brief"].as_str().unwrap_or(""));
+    let program = is_program(&tool);
+    let all: Vec<String> = if p["diff"] == true {
+        let mut v = vec![brief.clone()];
+        v.extend(diff(&preview));
+        v
+    } else if program {
+        // The first line tells how it ended.
+        let (end, rest) = preview.split_once('\n').unwrap_or((&preview, ""));
+        let output = call.map(|c| c.output.trim_end()).filter(|o| !o.is_empty()).unwrap_or(rest.trim_end());
+        let mut v: Vec<String> = output.lines().map(dim).collect();
+        if !ok {
+            v.push(red(end));
+        } else if v.is_empty() {
+            v.push(dim("(no output)"));
+        }
+        v
+    } else if !ok {
+        preview.lines().map(red).collect()
+    } else {
+        preview.lines().map(dim).collect()
+    };
+    // The preview may be a part of the result already.
+    let missing = (p["lines"].as_u64().unwrap_or(0) as usize).saturating_sub(preview.lines().count());
+    let total = all.len() + if program { 0 } else { missing };
+    let (from, to) = match () {
+        _ if p["diff"] == true => (DIFF, 0),
+        _ if program => OUTPUT,
+        _ if ok => (if brief.is_empty() { 3 } else { 0 }, 0),
+        _ => (6, 0),
+    };
+    let mut cut = false;
+    let mut fit = |l: &String| {
+        let plain = text::strip_ansi(l);
+        if width == 0 || text::width(&plain) <= width.saturating_sub(4) {
+            return l.clone();
+        }
+        cut = true;
+        dim(&text::fit(&plain, width.saturating_sub(4)))
+    };
+    let mut body: Vec<String> = vec![];
+    if from == 0 {
+        body.push(dim(&brief));
+        cut |= total > 0;
+    } else if all.len() <= from + to + 1 && total <= all.len() {
+        body.extend(all.iter().map(&mut fit));
+    } else {
+        body.extend(all.iter().take(from).map(&mut fit));
+        body.push(dim(&format!("… +{} lines (Ctrl+O)", total.saturating_sub(from + to))));
+        body.extend(all[all.len().saturating_sub(to)..].iter().map(&mut fit));
+        cut = true;
+    }
+    let small = body.len() <= 1;
+    let block = |body: &[String]| {
+        let mut out = top.clone();
+        for (n, l) in body.iter().enumerate() {
+            out.push_str(&format!("\n  {} {l}", if n == 0 { dim("⎿") } else { " ".into() }));
+        }
+        out
+    };
+    let full = cut.then(|| {
+        let mut all = all.clone();
+        if total > all.len() {
+            all.push(dim(&format!("… +{} lines, which only the model has", total - all.len())));
+        }
+        // A command is shown whole as well.
+        if summary.lines().count() > 1 || text::width(&summary) > 200 {
+            all.insert(0, format!("{summary}\n"));
+        }
+        block(&all)
+    });
+    Block { text: block(&body), full, small }
+}
+
+/// Lines of a unified diff with their numbers.
+fn diff(d: &str) -> Vec<String> {
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut out: Vec<String> = vec![];
+    let mut begun = false;
+    for l in d.lines() {
+        if let Some(h) = l.strip_prefix("@@ -") {
+            let n = |s: Option<&str>| {
+                s.and_then(|s| s.split([',', ' ']).next()).and_then(|s| s.parse().ok()).unwrap_or(1usize)
+            };
+            (old, new) = (n(Some(h)), n(h.split_once(" +").map(|x| x.1)));
+            if begun {
+                out.push(dim("     ⋮"));
+            }
+            begun = true;
+            continue;
+        }
+        if !begun && (l.starts_with("---") || l.starts_with("+++")) {
+            continue;
+        }
+        match l.as_bytes().first() {
+            Some(b'+') => {
+                out.push(green(&format!("{new:>5} + {}", &l[1..])));
+                new += 1;
+            }
+            Some(b'-') => {
+                out.push(red(&format!("{old:>5} - {}", &l[1..])));
+                old += 1;
+            }
+            Some(b' ') => {
+                out.push(format!("{}   {}", dim(&format!("{new:>5}")), &l[1..]));
+                old += 1;
+                new += 1;
+            }
+            _ => out.push(dim(l)),
+        }
+    }
+    out
+}
+
+/// What is to be approved: all of it, and in a line where and how risky.
+pub fn request(a: &Value, width: usize) -> (String, String) {
+    let c = &a["context"];
+    let tool = clean(a["tool"].as_str().unwrap_or(""));
+    let summary = clean(c["summary"].as_str().unwrap_or(""));
+    let args = a["args"].as_object().cloned().unwrap_or_default();
+    let change = c["diff"].as_str().map(clean);
+    let mut lines = vec![];
+    if tool == "shell" {
+        lines.push(bold(&title(&tool, "").0));
+        for l in clean(args.get("command").and_then(Value::as_str).unwrap_or("")).lines() {
+            lines.push(format!("  {l}"));
+        }
+    } else {
+        lines.push(head(&tool, &summary));
+    }
+    if let Some(d) = &change {
+        lines.extend(diff(d));
+    }
+    // Everything else that the call was given.
+    for (k, v) in &args {
+        let shown = match k.as_str() {
+            "command" => tool == "shell",
+            "path" => {
+                matches!(tool.as_str(), "write" | "edit") && summary.ends_with(&clean(v.as_str().unwrap_or("\0")))
+            }
+            "old" | "new" | "content" => change.is_some(),
+            _ => false,
+        };
+        if shown {
+            continue;
+        }
+        let v = v.as_str().map_or_else(|| v.to_string(), String::from);
+        let v = clean(&v);
+        if v.contains('\n') {
+            lines.push(format!("  {}", dim(&format!("{k}:"))));
+            lines.extend(v.lines().map(|l| format!("    {l}")));
+        } else {
+            lines.push(format!("  {} {v}", dim(&format!("{k}:"))));
+        }
+    }
+    let risk = cell(&a["risk"]);
+    let risk = match risk.as_str() {
+        "R0" | "R1" | "R2" => dim(&risk),
+        "R3" => yellow(&risk),
+        _ => red(&risk),
+    };
+    let mut meta = vec![risk];
+    let host = if a["hostname"].is_null() { &c["host"] } else { &a["hostname"] };
+    let who = Value::from(format!("{}@{}", cell(&c["user"]), cell(host)));
+    let about = [&a["reason"], &c["reason_detail"], &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
+    meta.extend(about.iter().filter(|v| !v.is_null() && **v != "").map(|v| dim(&cell(v))));
+    (lines.join("\n"), wrap(&meta.join(&dim(" · ")), width, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(tool: &str, summary: &str) -> Call {
+        Call::new(&json!({"call_id": "c", "tool": tool, "summary": summary}))
+    }
+
+    #[test]
+    fn results_are_short_and_complete_on_request() {
+        let mut c = call("shell", "seq 30");
+        c.push("한\u{1b}[2J");
+        c.push(&(1..=30).map(|n| format!("{n}\n")).collect::<String>());
+        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80);
+        assert!(b.text.starts_with("● Run seq 30\n  ⎿ 한1\n") && b.text.contains("… +22 lines"), "{}", b.text);
+        assert!(b.text.ends_with("30") && !b.text.contains("exit") && !b.text.contains('\u{1b}'));
+        let full = b.full.unwrap();
+        assert!((1..=30).all(|n| full.contains(&n.to_string())));
+        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 3]"}), false, 80);
+        assert!(b.text.ends_with("[exit 3]"));
+        // Results of other tools in a few words.
+        let p = json!({"tool": "read", "preview": "    1\ta\n    2\tb", "brief": "2 lines", "lines": 2});
+        let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80);
+        assert_eq!(b.text, "● Read a.txt\n  ⎿ 2 lines");
+        assert!(b.small && b.full.unwrap().contains("2\tb"));
+        // From a daemon that says less.
+        let b = finished(None, None, &json!({"tool": "x", "preview": "one"}), true, 80);
+        assert_eq!((b.text.as_str(), b.full.is_none()), ("● x\n  ⎿ one", true));
+    }
+
+    #[test]
+    fn changes_have_line_numbers() {
+        let d = "--- before\n+++ after\n@@ -9,3 +9,3 @@\n a\n---x\n+++y\n b\n";
+        assert_eq!(diff(d), ["    9   a", "   10 - --x", "   10 + ++y", "   11   b"]);
+    }
+
+    #[test]
+    fn a_request_leaves_nothing_out() {
+        let a = json!({"tool": "shell", "risk": "R3", "reason": "why", "args": {"command": "a\nrm b", "cwd": "/x", "env": {"K": "v"}},
+            "context": {"summary": "a; rm b", "host": "h", "user": "u", "workspace": "/w"}});
+        let (what, meta) = request(&a, 80);
+        for part in ["  a\n", "  rm b", "cwd: /x", r#"{"K":"v"}"#] {
+            assert!(what.contains(part), "{part}: {what}");
+        }
+        assert_eq!(meta, "R3 · why · u@h · /w");
+        // Without a diff the arguments are all there is.
+        let mut a = json!({"tool": "edit", "risk": "R2", "args": {"path": "f", "old": "1", "new": "2", "all": true},
+            "context": {"summary": "edit f"}});
+        assert_eq!(request(&a, 80).0, "Edit f\n  old: 1\n  new: 2\n  all: true");
+        a["context"]["diff"] = json!("@@ -1 +1 @@\n-1\n+2\n");
+        assert_eq!(request(&a, 80).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
+        a["args"]["path"] = json!("elsewhere");
+        assert!(request(&a, 80).0.contains("path: elsewhere"));
+    }
+}

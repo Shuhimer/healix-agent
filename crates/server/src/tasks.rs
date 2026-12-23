@@ -888,14 +888,15 @@ impl Ui for HubUi {
                     self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk}));
                 }
             }
-            AgentEvent::ToolFinished { call_id, tool, ok, preview, duration_ms } => {
+            AgentEvent::ToolFinished { call_id, tool, ok, preview, lines, brief, diff, duration_ms } => {
                 lock(&self.output).remove(&call_id);
                 s.doing(&self.session, "waiting_for_model", "");
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
                 self.emit(
                     &s,
                     kind,
-                    json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview, "duration_ms": duration_ms}),
+                    json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
+                        "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms}),
                 );
             }
             AgentEvent::ApprovalPending { id, .. } => {

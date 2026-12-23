@@ -52,9 +52,23 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Content came from outside: files, processes, networks, other systems.
     pub untrusted: bool,
+    /// The result in a few words, for people. May be empty.
+    pub brief: String,
+    /// What changed in a file, for people.
+    pub diff: String,
 }
 
 impl ToolOutput {
+    pub fn brief(mut self, s: impl Into<String>) -> Self {
+        self.brief = s.into();
+        self
+    }
+    /// Show people a change instead of the text for the model.
+    pub fn change(mut self, old: &str, new: &str) -> Self {
+        self.diff = crate::tools::files::unified_diff(old, new, "before", "after");
+        self.brief = crate::tools::files::changed_lines(&self.diff);
+        self
+    }
     pub fn text(s: impl Into<String>) -> Self {
         Self { text: s.into(), ..Default::default() }
     }

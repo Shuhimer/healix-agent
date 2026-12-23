@@ -379,7 +379,8 @@ fn describe(kind: &str, p: &Value) -> String {
         .unwrap_or("");
     let extra = match kind {
         "tool.started" => str(p, "summary"),
-        "tool.completed" | "tool.failed" => str(p, "preview"),
+        "tool.completed" | "tool.failed" if str(p, "brief").is_empty() => str(p, "preview"),
+        "tool.completed" | "tool.failed" => str(p, "brief"),
         "approval.requested" => str(&p["context"], "summary"),
         _ => ["error", "detail", "state", "status"].iter().map(|k| str(p, k)).find(|s| !s.is_empty()).unwrap_or(""),
     };

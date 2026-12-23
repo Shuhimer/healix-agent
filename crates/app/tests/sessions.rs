@@ -83,7 +83,7 @@ fn conversation_with_approval_question_and_korean() {
     c.wait("Esc interrupts");
     c.send("\x03");
     c.wait("■");
-    c.wait("idle");
+    c.wait_until("the end", |s| !s.contains("Esc interrupts"));
     // Unknown commands are explained, known ones work.
     c.line("/nonsense");
     c.wait("Unknown command /nonsense");
@@ -127,7 +127,7 @@ fn one_controller_many_watchers() {
     e.daemon();
     e.ok(&["session", "create", "s"]);
     let a = e.tui(&["attach", "s"]);
-    a.wait("idle");
+    a.wait("? keys");
     let b = e.tui(&["attach", "s"]);
     b.wait("Read-only");
     b.line("hello");

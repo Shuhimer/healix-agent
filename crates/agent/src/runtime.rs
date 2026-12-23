@@ -559,6 +559,9 @@ impl Runtime {
                 tool: call.name.clone(),
                 ok: false,
                 preview: text::fit(m.lines().next().unwrap_or(""), 300),
+                lines: 1,
+                brief: String::new(),
+                diff: false,
                 duration_ms: 0,
             });
             Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) })
@@ -692,7 +695,13 @@ impl Runtime {
             can_remember: scope.is_some(),
         };
         // What an operator needs to judge the request from anywhere.
-        let context = json!({"host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
+        let diff = {
+            let (c, name, a) = (ctx.clone(), tool.name.clone(), args.clone());
+            let work = move || crate::tools::files::proposed(&c, &name, &a);
+            let limit = Duration::from_secs(10);
+            healix_platform::sys::with_deadline(limit, &ctx.cancel, work).await.ok().flatten().map(|d| redact(&d))
+        };
+        let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
             "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some()});
         self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
         let me = healix_platform::sys::username();
@@ -809,6 +818,12 @@ impl Runtime {
         };
         let mut out = r.unwrap_or_else(|e| ToolOutput::text(format!("Error: {e:#}")).error(true));
         out.text = redact(&out.text);
+        let is_diff = !out.diff.is_empty();
+        let whole = if is_diff { redact(&out.diff) } else { out.text.clone() };
+        // A change is what people look at; of other results a part will do.
+        let (lines, bytes) = if is_diff { (400, 32_000) } else { (60, 6000) };
+        let preview: String = whole.lines().take(lines).collect::<Vec<_>>().join("\n");
+        let preview = text::truncate_middle(&preview, bytes).0;
         let max = self.config.agent.max_result_bytes;
         if out.text.len() > max {
             let file = self.paths.artifacts().join(format!("{exec_id}.txt"));
@@ -821,12 +836,14 @@ impl Runtime {
             );
         }
         let ms = t.elapsed().as_millis() as u64;
-        let first: String = out.text.lines().take(12).collect::<Vec<_>>().join("\n");
         ui.event(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
             tool: tool.name.clone(),
             ok: !out.is_error,
-            preview: text::truncate_middle(&first, 1500).0,
+            preview,
+            lines: whole.lines().count(),
+            brief: redact(&out.brief),
+            diff: is_diff,
             duration_ms: ms,
         });
         self.db.exec(

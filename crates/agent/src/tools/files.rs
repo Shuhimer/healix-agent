@@ -87,6 +87,48 @@ pub fn unified_diff(old: &str, new: &str, a: &str, b: &str) -> String {
     similar::TextDiff::from_lines(old, new).unified_diff().context_radius(3).header(a, b).to_string()
 }
 
+/// `+3 -1` for a unified diff.
+pub fn changed_lines(diff: &str) -> String {
+    let n = |c| diff.lines().skip(2).filter(|l| l.starts_with(c)).count();
+    format!("+{} -{}", n('+'), n('-'))
+}
+
+/// `old` and `new` as they fit a file. Models write LF; a CRLF file stays one.
+fn line_ends(body: &str, a: &Value) -> (String, String) {
+    let (old, new) = (s(a, "old"), s(a, "new"));
+    if body.contains("\r\n") && !old.contains("\r\n") && !body.contains(old) {
+        return (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"));
+    }
+    (old.into(), new.into())
+}
+
+/// What a call would change, for the person who decides about it. Nothing if
+/// it would be refused anyway or is too large to keep; the arguments remain.
+pub(crate) fn proposed(c: &ToolCtx, tool: &str, a: &Value) -> Option<String> {
+    let p = c.path(s(a, "path"));
+    let known = c.session.live().seen.get(&p).cloned();
+    let body = match known {
+        // Without a look at a file that the session has not read.
+        Some(hash) => Some(load(&p).ok().filter(|b| sha256_hex(b) == hash)?),
+        None => None,
+    };
+    let (old, new) = match (tool, body) {
+        ("write", None) if !p.exists() => (String::new(), s(a, "content").to_string()),
+        ("write", Some(b)) => (b, s(a, "content").to_string()),
+        ("edit", Some(b)) => {
+            let (old, new) = line_ends(&b, a);
+            let n = b.matches(&old).count();
+            if n == 0 || n > 1 && a["all"] != true {
+                return None;
+            }
+            let out = b.replace(&old, &new);
+            (b, out)
+        }
+        _ => return None,
+    };
+    Some(unified_diff(&old, &new, "before", "after")).filter(|d| d.len() < 64 * 1024)
+}
+
 /// Refuse to overwrite a file that changed since the model last saw it.
 fn check_seen(c: &ToolCtx, p: &Path, current: &str) -> Result<()> {
     match c.session.live().seen.get(p) {
@@ -128,6 +170,10 @@ pub fn tools() -> Vec<Tool> {
             let from = a["offset"].as_u64().unwrap_or(1) as usize;
             let limit = a["limit"].as_u64().unwrap_or(1000) as usize;
             let total = body.lines().count();
+            let brief = match total.saturating_sub(from - 1) {
+                n if n > limit => format!("lines {from}-{} of {total}", from + limit - 1),
+                n => format!("{n} lines"),
+            };
             let mut out = String::new();
             for (i, l) in body.lines().enumerate().skip(from - 1).take(limit) {
                 let _ = writeln!(out, "{:>5}\t{}", i + 1, text::truncate_middle(l, 2000).0);
@@ -137,7 +183,7 @@ pub fn tools() -> Vec<Tool> {
             } else if out.is_empty() {
                 out = format!("[no lines; the file has {total}]");
             }
-            Ok(ToolOutput::external(out))
+            Ok(ToolOutput::external(out).brief(brief))
         }),
         Tool::new(
             "files", "write", "Create a file or replace its whole content. An existing file must have been read first.",
@@ -160,10 +206,11 @@ pub fn tools() -> Vec<Tool> {
             };
             replace(&c, &p, &new).await?;
             c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
-            Ok(ToolOutput::text(match old {
-                Some(o) => format!("Replaced {}\n{}", p.display(), unified_diff(&o, &new, "before", "after")),
+            let text = match &old {
+                Some(o) => format!("Replaced {}\n{}", p.display(), unified_diff(o, &new, "before", "after")),
                 None => format!("Created {} ({} lines)", p.display(), new.lines().count()),
-            }))
+            };
+            Ok(ToolOutput::text(text).change(old.as_deref().unwrap_or(""), &new))
         }),
         Tool::new(
             "files", "edit",
@@ -180,12 +227,7 @@ pub fn tools() -> Vec<Tool> {
             let q = p.clone();
             let body = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
             check_seen(&c, &p, &body)?;
-            let (mut old, mut new) = (s(&a, "old").to_string(), s(&a, "new").to_string());
-            // Models write LF; keep a CRLF file consistent.
-            if body.contains("\r\n") && !old.contains("\r\n") && !body.contains(&old) {
-                old = old.replace('\n', "\r\n");
-                new = new.replace('\n', "\r\n");
-            }
+            let (old, new) = line_ends(&body, &a);
             match body.matches(&old).count() {
                 0 => bail!("`old` was not found; it must match the file exactly, including whitespace"),
                 1 => {}
@@ -195,7 +237,8 @@ pub fn tools() -> Vec<Tool> {
             let out = body.replace(&old, &new);
             replace(&c, &p, &out).await?;
             c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
-            Ok(ToolOutput::text(unified_diff(&body, &out, &p.display().to_string(), &p.display().to_string())))
+            let name = p.display().to_string();
+            Ok(ToolOutput::text(unified_diff(&body, &out, &name, &name)).change(&body, &out))
         }),
         Tool::new(
             "files", "glob", "Find files by name pattern, e.g. `**/*.log`. Newest first.",
@@ -230,7 +273,8 @@ pub fn tools() -> Vec<Tool> {
             if found.len() > 300 {
                 out.push(format!("[{} more]", found.len() - 300));
             }
-            Ok(ToolOutput::external(if out.is_empty() { "No files match.".into() } else { out.join("\n") }))
+            let brief = format!("{} files", found.len());
+            Ok(ToolOutput::external(if out.is_empty() { "No files match.".into() } else { out.join("\n") }).brief(brief))
         }),
         Tool::new(
             "files", "grep", "Search file contents with a regular expression.",
@@ -248,7 +292,7 @@ pub fn tools() -> Vec<Tool> {
             let ctx_lines = a["context"].as_u64().unwrap_or(0) as usize;
             let max = a["max_results"].as_u64().unwrap_or(200) as usize;
             let (all, rt, stop, ws) = (a["include_ignored"] == true, c.rt.clone(), c.cancel.clone(), c.session.workspace.clone());
-            let out = with_deadline(FS_LIMIT, &c.cancel, move || {
+            let (out, hits) = with_deadline(FS_LIMIT, &c.cancel, move || {
                 let (mut out, mut hits) = (String::new(), 0);
                 for e in walk(&root, all).flatten() {
                     if stop.is_cancelled() || hits >= max {
@@ -279,10 +323,11 @@ pub fn tools() -> Vec<Tool> {
                         shown = (i + ctx_lines + 1).min(lines.len());
                     }
                 }
-                out
+                (out, hits)
             })
             .await?;
-            Ok(ToolOutput::external(if out.is_empty() { "No matches.".into() } else { out }))
+            let brief = format!("{hits} matches");
+            Ok(ToolOutput::external(if out.is_empty() { "No matches.".into() } else { out }).brief(brief))
         }),
         Tool::new(
             "files", "diff", "Compare two files, or a file with given text.",

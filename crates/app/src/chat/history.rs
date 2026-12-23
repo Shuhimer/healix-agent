@@ -120,11 +120,10 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
         let here = shown.get(at).map(|s| (*s).clone());
         let live = Live {
             partial: &lines.join("\n"),
-            status: "",
             label: &label,
             input: &editor.buf,
             pos: editor.pos,
-            below: "",
+            ..Default::default()
         };
         screen.draw("", Some(&live))?;
         let k = match keys.next().await {

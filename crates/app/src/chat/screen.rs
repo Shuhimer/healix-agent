@@ -38,10 +38,14 @@ impl Drop for RawMode {
 
 #[derive(Default)]
 pub struct Screen {
-    /// Rows from the top of the live area to the cursor.
-    above: u16,
+    /// Columns of the rows from the top of the live area to the cursor, whose
+    /// own row is the last one.
+    above: Vec<usize>,
+    /// Width of the terminal when they were drawn.
+    width: usize,
 }
 
+#[derive(Default)]
 pub struct Live<'a> {
     /// Incomplete last line of streaming text.
     pub partial: &'a str,
@@ -49,12 +53,16 @@ pub struct Live<'a> {
     pub label: &'a str,
     pub input: &'a str,
     pub pos: usize,
+    /// Shown while nothing was entered.
+    pub placeholder: &'a str,
+    /// Lines around the input set it apart.
+    pub framed: bool,
     /// Lines under the input, such as a list to choose from.
     pub below: &'a str,
 }
 
 /// Split into rows of at most `width` columns. Color sequences take no space.
-fn wrap(s: &str, width: usize) -> Vec<String> {
+pub fn wrap(s: &str, width: usize) -> Vec<String> {
     let mut rows = vec![String::new()];
     let mut w = 0;
     let mut esc = false;
@@ -90,8 +98,16 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     if !l.partial.is_empty() {
         rows.extend(wrap(l.partial, width));
     }
+    let framed = l.framed && height >= 12;
+    if framed {
+        rows.push(String::new());
+    }
     if !l.status.is_empty() {
         rows.push(text_row(l.status, width));
+    }
+    let rule = crate::view::dim(&"─".repeat(width));
+    if framed {
+        rows.push(rule.clone());
     }
     let indent = " ".repeat(text::width(&text::strip_ansi(l.label)));
     let shown = |s: &str| format!("{}{}", l.label, s.replace('\n', &format!("\n{indent}")));
@@ -102,9 +118,16 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
         cur += 1;
         col = 0;
     }
-    rows.extend(wrap(&shown(l.input), width));
+    if l.input.is_empty() && !l.placeholder.is_empty() {
+        rows.push(text_row(&format!("{}{}", l.label, crate::view::dim(l.placeholder)), width));
+    } else {
+        rows.extend(wrap(&shown(l.input), width));
+    }
     if cur >= rows.len() {
         rows.push(String::new());
+    }
+    if framed {
+        rows.push(rule);
     }
     if !l.below.is_empty() {
         rows.extend(l.below.lines().map(|s| text_row(s, width)));
@@ -125,11 +148,20 @@ fn text_row(s: &str, width: usize) -> String {
 
 impl Screen {
     fn erase(&mut self, out: &mut impl Write) -> Result<()> {
-        if self.above > 0 {
-            queue!(out, cursor::MoveUp(self.above))?;
+        // A terminal that became narrower has broken long rows into several.
+        let now = terminal::size().map_or(80, |s| usize::from(s.0)).max(1);
+        let narrow = now < self.width;
+        let last = self.above.len().saturating_sub(1);
+        let rows = |(n, w): (usize, &usize)| {
+            let more = if narrow { w.saturating_sub(1) / now } else { 0 };
+            more + usize::from(n < last)
+        };
+        let up: usize = self.above.iter().enumerate().map(rows).sum();
+        if up > 0 {
+            queue!(out, cursor::MoveUp(up.min(usize::from(u16::MAX)) as u16))?;
         }
         queue!(out, cursor::MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
-        self.above = 0;
+        self.above.clear();
         Ok(())
     }
 
@@ -150,13 +182,15 @@ impl Screen {
                 queue!(out, cursor::MoveUp(below))?;
             }
             queue!(out, cursor::MoveToColumn(col))?;
-            self.above = cur;
+            self.above = rows[..usize::from(cur)].iter().map(|r| text::width(&text::strip_ansi(r))).collect();
+            self.above.push(usize::from(col));
+            self.width = usize::from(w);
         }
         queue!(out, cursor::Show, EndSynchronizedUpdate)?;
         out.flush()
     }
     pub fn clear(&mut self) -> Result<()> {
-        self.above = 0;
+        self.above.clear();
         queue!(stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0))
     }
 }
@@ -167,9 +201,8 @@ mod tests {
 
     #[test]
     fn layout_places_the_cursor_in_wide_text() {
-        let l = Live {
-            partial: "", status: "st", label: "› ", input: "한글\n둘", pos: "한글\n둘".len(), below: ""
-        };
+        let l =
+            Live { status: "st", label: "› ", input: "한글\n둘", pos: "한글\n둘".len(), ..Default::default() };
         assert_eq!(layout(&l, 20, 10), (vec!["st".into(), "› 한글".into(), "  둘".into()], 2, 4));
         let l = Live { input: "가나다라", pos: 12, ..l };
         // Two columns per character: 3 fit beside the label in 9 columns.
@@ -179,8 +212,12 @@ mod tests {
         let (rows, cur, _) = layout(&Live { input: &long, pos: 0, ..l }, 20, 5);
         assert!(rows.len() == 4 && cur < 4);
         assert_eq!(wrap("\u{1b}[31mab\u{1b}[0mc", 3).len(), 1);
-        let _ = layout(&Live { partial: "", status: "", label: "", input: "", pos: 0, below: "" }, 1, 1);
+        let _ = layout(&Live::default(), 1, 1);
         let (rows, cur, _) = layout(&Live { input: "/", pos: 1, below: "a\nb", ..l }, 20, 10);
         assert_eq!((rows.len(), cur), (4, 1), "the cursor stays in the input");
+        let l = Live { input: "", pos: 0, placeholder: "ask", framed: true, below: "keys", ..l };
+        let (rows, cur, col) = layout(&l, 6, 20);
+        assert_eq!((&rows[1..], cur, col), (&["st", "──────", "› ask", "──────", "keys"].map(String::from)[..], 3, 2));
+        assert_eq!(layout(&l, 6, 8).0.len(), 3, "a small terminal has no room for lines");
     }
 }

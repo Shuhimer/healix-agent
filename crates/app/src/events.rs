@@ -1,4 +1,6 @@
 //! Turns session events into terminal text.
+use crate::markdown::{markdown, wrap};
+use crate::show::{self, Block, Call};
 use crate::view::{bold, clean, cyan, dim, green, red, yellow};
 use healix_client::Event;
 use healix_core::text;
@@ -14,16 +16,38 @@ const SHELL_LINES: usize = 200;
 pub struct Printer {
     /// Also describe events that a conversation view leaves out.
     pub all: bool,
+    /// The interface shows calls that run by itself. They are told of when
+    /// they have ended, in one piece.
+    pub live: bool,
+    /// Columns, or 0 to leave lines as they are.
+    pub width: usize,
+    /// Calls that run.
+    pub calls: Vec<Call>,
+    /// The latest results that were shortened, as a whole.
+    pub full: Vec<String>,
+    /// Whether the latest result was only a line.
+    pub small: bool,
+    /// What the person refused: tool and summary.
+    refused: Option<(String, String)>,
     output: HashMap<String, (String, usize)>,
 }
+/// Results that are kept to be shown on request.
+const FULL: usize = 30;
 
 fn one_line(v: &Value) -> String {
     clean(v.as_str().unwrap_or("")).lines().next().unwrap_or("").trim().to_string()
 }
 
 impl Printer {
+    /// Calls that were running when the work ended.
+    pub fn abandon(&mut self) -> Vec<String> {
+        self.calls.drain(..).map(|c| c.stopped()).collect()
+    }
     pub fn new(all: bool) -> Self {
         Self { all, ..Default::default() }
+    }
+    pub fn live(width: usize) -> Self {
+        Self { live: true, width, ..Default::default() }
     }
     pub fn event(&mut self, e: &Event) -> Option<String> {
         let p = &e.payload;
@@ -40,14 +64,24 @@ impl Printer {
                 for l in lines {
                     out.push_str(&format!("\n  {}", bold(l)));
                 }
-                out
+                out.lines().map(|l| wrap(l, self.width, 2)).collect::<Vec<_>>().join("\n")
             }
-            "message.assistant" => markdown(&s("text")),
+            "message.assistant" => markdown(&s("text"), self.width),
             "message.reset" => dim("(the answer was interrupted and starts again)"),
             "tool.started" => {
-                format!("{} {} {}", cyan("●"), bold(&s("tool")), dim(&text::fit(&one_line(&p["summary"]), 200)))
+                self.calls.push(Call::new(p));
+                if self.live {
+                    return None;
+                }
+                format!("{} {}", cyan("●"), show::head(&s("tool"), &s("summary")))
             }
             "tool.output" => {
+                if let Some(c) = self.calls.iter_mut().find(|c| p["call_id"] == c.id.as_str()) {
+                    c.push(p["chunk"].as_str().unwrap_or(""));
+                }
+                if self.live {
+                    return None;
+                }
                 let id = p["call_id"].as_str().unwrap_or("").to_string();
                 let (rest, shown) = self.output.entry(id).or_default();
                 rest.push_str(&s("chunk"));
@@ -69,19 +103,40 @@ impl Printer {
             "tool.completed" | "tool.failed" => {
                 self.output.remove(p["call_id"].as_str().unwrap_or(""));
                 let ok = e.kind == "tool.completed";
+                let at = self.calls.iter().position(|c| p["call_id"] == c.id.as_str());
+                let call = at.map(|i| self.calls.remove(i));
+                let asked = self.refused.take().filter(|_| call.is_none());
+                let Block { text: block, full, small } = show::finished(call.as_ref(), asked, p, ok, self.width);
+                self.small = small;
+                if let Some(f) = full {
+                    self.full.push(f);
+                    if self.full.len() > FULL {
+                        self.full.remove(0);
+                    }
+                }
+                if self.live || p["diff"] == true {
+                    return Some(block);
+                }
                 let ms = p["duration_ms"].as_u64().unwrap_or(0);
                 let took = if ms >= 100 { format!(" {:.1}s", ms as f64 / 1000.0) } else { String::new() };
-                let preview = text::fit(&one_line(&p["preview"]), 160);
+                let brief = if s("brief").is_empty() { &p["preview"] } else { &p["brief"] };
+                let preview = text::fit(&one_line(brief), 160);
                 if ok {
                     format!("  {}{} {}", green("✓"), dim(&took), dim(&preview))
                 } else {
                     format!("  {} {}{} {preview}", red("✗"), s("tool"), dim(&took))
                 }
             }
+            "approval.resolved" if p["status"] == "denied" && self.live => {
+                let summary = clean(p["context"]["summary"].as_str().unwrap_or(""));
+                self.refused = Some((s("tool"), summary));
+                return None;
+            }
             "approval.requested" => format!("{} {}", yellow("Approval required:"), one_line(&p["context"]["summary"])),
             "approval.resolved" => {
                 format!("{} {} by {}", dim("approval"), crate::view::state(&s("status")), s("decided_by"))
             }
+            "input.requested" if self.live => format!("{} {}", yellow("?"), bold(&s("question"))),
             "input.requested" => {
                 let mut t = format!("{} {}", yellow("?"), bold(&s("question")));
                 for (i, o) in p["options"].as_array().into_iter().flatten().enumerate() {
@@ -140,72 +195,6 @@ impl Printer {
     }
 }
 
-/// Simple Markdown for terminals. Keeps the text readable when copied.
-pub fn markdown(t: &str) -> String {
-    let mut m = Markdown::default();
-    t.lines().map(|l| m.line(l)).collect::<Vec<_>>().join("\n")
-}
-
-#[derive(Default)]
-pub struct Markdown {
-    code: bool,
-}
-impl Markdown {
-    pub fn line(&mut self, l: &str) -> String {
-        let trimmed = l.trim_start();
-        if trimmed.starts_with("```") {
-            self.code = !self.code;
-            return dim(l);
-        }
-        if self.code {
-            return match l.as_bytes().first() {
-                Some(b'+') => green(l),
-                Some(b'-') => red(l),
-                _ => cyan(l),
-            };
-        }
-        if trimmed.starts_with('#') {
-            return bold(trimmed.trim_start_matches('#').trim_start());
-        }
-        let indent = &l[..l.len() - trimmed.len()];
-        let body = match trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            Some(rest) => format!("• {rest}"),
-            None => trimmed.into(),
-        };
-        format!("{indent}{}", inline(&body))
-    }
-}
-
-fn inline(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find(['`', '*']) {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let mark = if tail.starts_with("**") {
-            "**"
-        } else if tail.starts_with('`') {
-            "`"
-        } else {
-            ""
-        };
-        let inner = (!mark.is_empty()).then(|| tail[mark.len()..].find(mark)).flatten().filter(|n| *n > 0);
-        match inner {
-            Some(n) => {
-                let t = &tail[mark.len()..mark.len() + n];
-                out.push_str(&if mark == "`" { cyan(t) } else { bold(t) });
-                rest = &tail[2 * mark.len() + n..];
-            }
-            None => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,11 +218,5 @@ mod tests {
         assert!(t.contains("한글") && !t.contains('\u{1b}') && t.lines().count() == OUTPUT_LINES + 1);
         e.kind = "future.kind".into();
         assert!(p.event(&e).is_none());
-    }
-
-    #[test]
-    fn markdown_keeps_unmatched_marks() {
-        assert_eq!(markdown("## 제목\n- a `b` **c** 2 * 3\n```\n# x\n```"), "제목\n• a b c 2 * 3\n```\n# x\n```");
-        assert_eq!(inline("**"), "**");
     }
 }

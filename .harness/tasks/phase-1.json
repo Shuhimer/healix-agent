@@ -275,5 +275,51 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-08",
+    "title": "A conversation that looks and behaves like that of other agents",
+    "description": "Reviewed on rendered screens at 100, 48 and 36 columns, in English and Korean.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-07"
+    ],
+    "acceptance": [
+      "A result stands with its call, and a change is shown as a diff",
+      "An approval shows what would change, its risk and place, and says when something is not shown",
+      "Anything shortened can be shown whole as far as it is kept",
+      "Keys known from other agents work",
+      "Tables and long lines are readable in narrow terminals"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/app/src/show.rs::results_are_short_and_complete_on_request",
+      "crates/app/src/show.rs::a_request_leaves_nothing_out",
+      "crates/app/src/show.rs::changes_have_line_numbers",
+      "crates/app/src/markdown.rs::tables_line_up_or_become_lists",
+      "crates/app/src/markdown.rs::lines_break_between_words",
+      "crates/app/tests/person.rs::a_change_is_shown_before_and_after_it_is_approved",
+      "crates/app/tests/person.rs::a_long_request_says_that_it_goes_on",
+      "crates/app/tests/person.rs::the_input_behaves_as_elsewhere",
+      "crates/app/tests/person.rs::a_prompt_is_written_in_an_editor"
+    ],
+    "verify": [
+      "cargo xtask test-sessions",
+      "cargo xtask test-e2e"
+    ],
+    "files": [
+      "docs/adr/0044-looks-of-a-conversation.md",
+      "crates/app/src/show.rs",
+      "crates/app/src/markdown.rs",
+      "crates/app/src/chat/mod.rs"
+    ],
+    "limitations": [
+      "No going back to an earlier point with Escape twice",
+      "Not looked at in terminals on macOS and Windows; there only the automated tests"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

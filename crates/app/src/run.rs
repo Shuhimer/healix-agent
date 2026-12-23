@@ -264,7 +264,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             )?
         );
     } else if !r.stream && end["state"] == "completed" {
-        println!("{}", if std::io::stdout().is_terminal() { crate::events::markdown(&result) } else { result });
+        println!("{}", if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
     }
     Ok(match ops::task_exit(&end) {
         0 if declined => exit::DECLINED,
@@ -280,7 +280,8 @@ async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool) -> Result<bool> {
     }
     let mut yes = false;
     if tty {
-        eprintln!("{}\n", view::approval(a));
+        let (what, about) = crate::show::request(a, 0);
+        eprintln!("{what}\n{about}\n");
         yes = question("Approve exactly this action? [y/N]")
             .await
             .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes" | "예" | "네"));

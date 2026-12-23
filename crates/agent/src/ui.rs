@@ -31,6 +31,11 @@ pub enum AgentEvent {
         tool: String,
         ok: bool,
         preview: String,
+        /// Lines of the whole result, of which the preview may be a part.
+        lines: usize,
+        brief: String,
+        /// The preview is a unified diff.
+        diff: bool,
         duration_ms: u64,
     },
     ApprovalPending {

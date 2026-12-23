@@ -28,7 +28,7 @@ fn attach_and_return_while_work_continues() {
     d.send("\r");
     std::thread::sleep(Duration::from_millis(150));
     d.send("\r");
-    d.wait_until("the session", |s| s.contains("Working on it.") && s.contains("Enter sends"));
+    d.wait_until("the session", |s| s.contains("Working on it.") && s.contains("Esc interrupts"));
     assert!(!d.alternate());
     d.send("\x02d");
     d.wait("Back from local/백엔드");
