@@ -1,21 +1,32 @@
-# A tag vX.Y.Z builds, tests and collects the files in a draft release. A
-# person looks at the draft and publishes it.
+# A tag vX.Y.Z, or "Run workflow" on main, builds, tests and collects the files
+# in a draft release. A person looks at the draft and publishes it; without a
+# tag, GitHub makes it then, on the commit that was built.
 name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
   check:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
       - name: Tag and version agree
+        id: version
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          test "v$v" = "$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "v$v" = "$GITHUB_REF_NAME"
+          elif git ls-remote --exit-code --tags origin "refs/tags/v$v"; then
+            echo "::error::v$v exists already"; exit 1
+          fi
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
           grep -q "^## \[$v\]" CHANGELOG.md
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask verify
@@ -23,7 +34,7 @@ jobs:
     needs: check
     uses: ./.github/workflows/package.yml
   draft:
-    needs: package
+    needs: [check, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -40,5 +51,5 @@ jobs:
       # Signed provenance from the workflow's own identity; no key to keep.
       - uses: actions/attest-build-provenance@v3
         with: { subject-path: "dist/*" }
-      - run: gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md" dist/*
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - run: gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "See CHANGELOG.md" dist/*
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ needs.check.outputs.tag }}" }

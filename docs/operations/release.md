@@ -1,8 +1,9 @@
 # Releasing
 
 1. Set the version in `Cargo.toml` and head the changes in `CHANGELOG.md` with it.
-2. Push the tag `vX.Y.Z`. The workflow "Release" checks, builds and installs
-   everything on each system and makes a draft release.
+2. Push the tag `vX.Y.Z`, or run the workflow "Release" on `main` in the
+   browser; GitHub then makes the tag when the draft is published. It checks,
+   builds and installs everything on each system and makes a draft release.
 3. Look at the draft and publish it. The workflow "npm" then publishes the
    seven npm packages of that release, unchanged. npm never accepts the same
    version twice, so this cannot be undone.
