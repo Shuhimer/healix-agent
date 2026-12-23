@@ -91,7 +91,8 @@ fn the_service_manager_supervises_the_daemon() {
     // One directory, one daemon.
     e.ok(&["daemon", "start"]);
     let o = service.run("install");
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("daemon stop"), "{o:?}");
+    // With --json, errors are on the standard output.
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stdout).contains("daemon stop"), "{o:?}");
     assert_eq!(service.status()["installed"], false);
     assert!(!service.run_as(&service.exe, &["service", "status", "--daemon"]).status.success());
     e.ok(&["daemon", "stop"]);

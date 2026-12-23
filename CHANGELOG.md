@@ -98,6 +98,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   fails, the program and what ran before are restored.
 - `healix service install --system` on Linux without `--account` made a service
   that could not start.
+- A key pressed at the moment a list opened, such as that of `/model`, could be lost.
 - The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.

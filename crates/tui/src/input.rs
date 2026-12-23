@@ -18,7 +18,8 @@ const START: &str = "[200~";
 const END: &str = "[201~";
 
 pub struct Input {
-    keys: EventStream,
+    /// Only gone while this is dropped.
+    keys: Option<EventStream>,
     /// Collected and not yet understood. Kept here, because `next` may be
     /// given up at any time.
     held: Vec<Event>,
@@ -27,27 +28,38 @@ pub struct Input {
 
 impl Default for Input {
     fn default() -> Self {
-        Self { keys: EventStream::new(), held: vec![], ready: VecDeque::new() }
+        Self { keys: Some(EventStream::new()), held: vec![], ready: VecDeque::new() }
+    }
+}
+
+impl Drop for Input {
+    /// The stream leaves a wake-up behind when it goes. A key that arrives
+    /// together with that is not noticed until the next one, so it is taken out
+    /// here, before anything else is shown that waits for keys.
+    fn drop(&mut self) {
+        self.keys = None;
+        let _ = crossterm::event::poll(Duration::ZERO);
     }
 }
 
 impl Input {
     pub async fn next(&mut self) -> Option<io::Result<Event>> {
+        let keys = self.keys.as_mut()?;
         if !cfg!(windows) {
-            return self.keys.next().await;
+            return keys.next().await;
         }
         loop {
             if let Some(e) = self.ready.pop_front() {
                 return Some(Ok(e));
             }
             if self.held.is_empty() {
-                match self.keys.next().await? {
+                match keys.next().await? {
                     Ok(e) => self.held.push(e),
                     e => return Some(e),
                 }
                 continue;
             }
-            match tokio::time::timeout(patience(&self.held), self.keys.next()).await {
+            match tokio::time::timeout(patience(&self.held), keys.next()).await {
                 Ok(Some(Ok(e))) => self.held.push(e),
                 // What was typed before comes first; the stream says it again.
                 _ => self.ready.extend(bundle(std::mem::take(&mut self.held))),
