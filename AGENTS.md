@@ -40,6 +40,11 @@ everything else is.
 - Do not change the user's git state, publish releases or contact real systems
   to test something.
 
+## Several at once
+
+Build parts that do not depend on each other in parallel, and choose the model
+by how hard the task is: [parallel work](docs/development/parallel-work.md).
+
 ## When you finish something
 
 Update the task in `.harness/tasks` with evidence, `.harness/state/current.json`
