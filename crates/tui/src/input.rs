@@ -8,6 +8,10 @@ use std::time::Duration;
 
 /// Nobody types this fast, and no held key repeats this fast.
 const GAP: Duration = Duration::from_millis(12);
+/// So many characters without such a gap are no typing. More of them may take
+/// a moment to come on a busy machine.
+const FAST: usize = 4;
+const PASTING: Duration = Duration::from_millis(50);
 /// Longest silence inside a paste whose end the terminal will mark.
 const MARKED: Duration = Duration::from_millis(500);
 const START: &str = "[200~";
@@ -43,8 +47,7 @@ impl Input {
                 }
                 continue;
             }
-            let wait = if open(&self.held) { MARKED } else { GAP };
-            match tokio::time::timeout(wait, self.keys.next()).await {
+            match tokio::time::timeout(patience(&self.held), self.keys.next()).await {
                 Ok(Some(Ok(e))) => self.held.push(e),
                 // What was typed before comes first; the stream says it again.
                 _ => self.ready.extend(bundle(std::mem::take(&mut self.held))),
@@ -73,6 +76,17 @@ fn text(e: &Event) -> Option<char> {
 
 fn released(e: &Event) -> bool {
     matches!(e, Event::Key(k) if k.kind == KeyEventKind::Release)
+}
+
+/// How long the next key may take and still belong to these.
+fn patience(held: &[Event]) -> Duration {
+    if open(held) {
+        MARKED
+    } else if held.iter().filter_map(text).count() >= FAST {
+        PASTING
+    } else {
+        GAP
+    }
 }
 
 /// Whether the beginning of a marked paste is there, but not its end.
@@ -153,6 +167,13 @@ mod tests {
         held.extend(keys("a\nb"));
         held.push(clear.clone());
         assert_eq!(bundle(held), [clear.clone(), Event::Paste("a\nb".into()), clear]);
+    }
+
+    #[test]
+    fn a_paste_may_falter_and_typing_is_not_held_up() {
+        assert_eq!(patience(&keys("a")), GAP);
+        assert_eq!(patience(&keys("pasted 1")), PASTING);
+        assert_eq!(patience(&keys("\x1b[200~a")), MARKED);
     }
 
     #[test]
