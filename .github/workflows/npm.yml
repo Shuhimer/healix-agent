@@ -2,50 +2,20 @@
 # are the files that were built, tested and attested there; nothing is built
 # here. Versions that npm already has are skipped, so it can run again.
 #
-# npm trusts this workflow by name (trusted publishing). Only the first
-# publication of each package needs the secret NPM_TOKEN; see
-# docs/operations/release.md.
+# npm trusts this workflow by name (trusted publishing), so there is no token;
+# see docs/operations/release.md.
 name: npm
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
-      tag: { description: "Published release, such as v0.1.1; empty only checks the token", required: false }
+      tag: { description: "Published release, such as v0.1.1; empty only checks that npm trusts this workflow", required: false }
 permissions:
   contents: read
 
 jobs:
-  # Publishes nothing. npm has no way to ask whether a token may publish.
-  token:
-    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
-    runs-on: ubuntu-24.04
-    environment: npm
-    steps:
-      - uses: actions/setup-node@v6
-        with: { node-version: 24, registry-url: "https://registry.npmjs.org" }
-      - name: The secret exists and npm accepts it
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          test -n "$NODE_AUTH_TOKEN" || { echo "::error::the environment npm has no secret NPM_TOKEN"; exit 1; }
-          npm whoami > /dev/null
-          echo "npm accepts the token"
-          # A token that asks for a one-time password cannot publish from here.
-          # Never the names or values of tokens: this log is public.
-          npm token list --json > tokens.json 2> /dev/null || { echo "::notice::npm does not let this token describe itself"; exit 0; }
-          node -e '
-            const own = process.env.NODE_AUTH_TOKEN;
-            const shown = (t) => String(t.token || "").split(/\.{3}|…/)[0];
-            const kind = (n) => (!n || /^(\*|all)/i.test(n) ? String(n) : !n.startsWith("@") ? "one name" : n.includes("/") ? "one name in a scope" : "a scope");
-            const all = JSON.parse(require("fs").readFileSync("tokens.json", "utf8"));
-            for (const t of all) {
-              const used = shown(t).length > 4 && own.startsWith(shown(t)) ? "this one" : "";
-              console.log(JSON.stringify({ used, created: t.created, expires: t.expires ?? t.expiry, bypass_2fa: t.bypass_2fa ?? "not reported", permissions: t.permissions, scopes: (t.scopes || []).map((x) => ({ ...x, name: kind(x.name) })) }));
-            }
-          '
   publish:
-    if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
@@ -57,18 +27,44 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, package-manager-cache: false }
+      # Before anything is published, so that a release is not left half done.
+      # npm itself only says "not logged in" when a package lacks the setting.
+      - name: npm trusts this workflow
+        run: |
+          npm --version
+          cat > trust.mjs <<'EOF'
+          const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: bearer } = process.env;
+          const got = await fetch(`${url}&audience=npm:registry.npmjs.org`, { headers: { authorization: `Bearer ${bearer}` } });
+          const id = (await got.json()).value;
+          let missing = 0;
+          for (const end of ["", "-linux-x64", "-linux-arm64", "-darwin-x64", "-darwin-arm64", "-win32-x64", "-win32-arm64"]) {
+            const name = `@shuhimer/healix-agent${end}`;
+            const at = `https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`;
+            const r = await fetch(at, { method: "POST", headers: { authorization: `Bearer ${id}` } });
+            const body = await r.json().catch(() => ({}));
+            // The answer holds a short-lived token: never print it, this log is public.
+            const ok = r.ok && Boolean(body.token);
+            if (!ok) missing += 1;
+            console.log(ok ? `trusted      ${name}` : `NOT trusted  ${name} (${r.status} ${JSON.stringify(String(body.message ?? "")).slice(0, 200)})`);
+          }
+          if (missing) {
+            console.log(`::error::${missing} packages do not trust this workflow; see docs/operations/release.md`);
+            process.exit(1);
+          }
+          EOF
+          node trust.mjs
       - name: Files of the release
+        if: env.TAG != ''
         run: |
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false
           gh release download "$TAG" --pattern '*.tgz' --pattern SHA256SUMS
           sha256sum --check --ignore-missing SHA256SUMS
           test "$(ls healix-agent-*.tgz | wc -l)" = 7
           for f in *.tgz; do gh attestation verify "$f" --repo "$GH_REPO"; done
-      - uses: actions/setup-node@v6
-        with: { node-version: 24, registry-url: "https://registry.npmjs.org" }
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        if: env.TAG != ''
         run: |
           v=${TAG#v}
           case $v in *-*) tag=next ;; *) tag=latest ;; esac

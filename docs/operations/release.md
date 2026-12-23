@@ -8,22 +8,30 @@
    seven npm packages of that release, unchanged. npm never accepts the same
    version twice, so this cannot be undone.
 
-## Once, before the first npm release
+## Once: npm trusts the workflow
 
-The packages are `@shuhimer/healix-agent` and one for each system. Only the npm
-account or organization `shuhimer` can publish in that scope.
+No token is stored. For each of the seven packages, `@shuhimer/healix-agent` and
+the one of each system, open Settings on npmjs.com and add a trusted publisher:
 
-1. In the GitHub repository, create the environment `npm`, if wanted with
-   people who must approve.
-2. On npmjs.com, create a granular access token that may publish and bypasses
-   two-factor authentication, for all packages (those that do not exist yet
-   cannot be chosen), with a short life. Save it as the secret `NPM_TOKEN` of
-   that environment. Running the workflow "npm" without a tag shows whether the
-   token has these properties and publishes nothing.
-3. Publish the first release as above.
-4. For each of the seven packages on npmjs.com, add a trusted publisher: this
-   repository, workflow `npm.yml`, environment `npm`. Then delete the secret
-   and the token. From then on no secret is stored.
+| Field | Value |
+| --- | --- |
+| Publisher | GitHub Actions |
+| Organization or user | `Shuhimer` |
+| Repository | `healix-agent` |
+| Workflow filename | `npm.yml` |
+| Environment name | `npm` |
+| Allowed actions | `npm publish` as well; without it npm only accepts staged versions |
+
+npm compares every letter, but does not check the values when they are saved.
+Run the workflow "npm" without a tag to see which packages trust it; that
+publishes nothing. A new publisher expires unless it publishes within two days,
+so add them when a release is ready.
+
+After the first release that was published this way, choose "Require two-factor
+authentication and disallow tokens" under Publishing access of each package.
+
+A package for another system has to exist before it can have a trusted
+publisher. Its first version is published by hand or with a short-lived token.
 
 ## Trying it without publishing
 
