@@ -167,9 +167,10 @@ pub fn tools() -> Vec<Tool> {
             let q = p.clone();
             if let Some(i) = with_deadline(FS_LIMIT, &c.cancel, move || crate::image::load(&q)).await?? {
                 // Not every service takes images in the result of a tool.
-                let i = c.rt.show(&c.session, s(&a, "path"), "you read", &i)?;
+                let task = c.session.live().task.clone();
+                let i = c.rt.show(&task, &c.session, s(&a, "path"), crate::image::READ, &i)?;
                 let about = format!("{}, {}x{}", i.mime, i.width, i.height);
-                let text = format!("This is an image ({about}). It follows in a message after the results.");
+                let text = format!("This is an image ({about}). {}", crate::image::FOLLOWS);
                 return Ok(ToolOutput::text(text).brief(about));
             }
             let q = p.clone();

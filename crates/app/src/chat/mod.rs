@@ -100,6 +100,8 @@ struct Back {
 }
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
+/// How long a pasted path is looked at. After that it is text.
+const LOOK: Duration = Duration::from_millis(300);
 
 enum Msg {
     Print(String),
@@ -630,7 +632,7 @@ impl Chat<'_> {
         if !matches!(self.kind, Kind::Remote(_))
             && self.question.is_none()
             && !self.editor.buf.starts_with(['/', '!'])
-            && let Some(m) = dropped(&s)
+            && let Some(m) = dropped(&s, healix_agent::image::is_image)
         {
             let apart = self.editor.buf[..self.editor.pos].chars().next_back().is_some_and(|c| !c.is_whitespace());
             return self.editor.insert(&format!("{}{m}", if apart { " " } else { "" }));
@@ -1981,7 +1983,8 @@ fn mention(f: &str) -> String {
 
 /// The mention of an image if this is the path of one, as terminals write it:
 /// plain, in quotes or with backslashes before special characters.
-fn dropped(s: &str) -> Option<String> {
+/// `look` says whether a file is an image.
+fn dropped(s: &str, look: fn(&std::path::Path) -> bool) -> Option<String> {
     let s = s.trim();
     let bare = ['\'', '"'].iter().find_map(|q| s.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(s);
     let mut plain = String::new();
@@ -1989,11 +1992,20 @@ fn dropped(s: &str) -> Option<String> {
     while let Some(c) = chars.next() {
         plain.push(if c == '\\' { chars.next()? } else { c });
     }
-    [bare, &plain].into_iter().find_map(|p| {
-        let path = std::path::Path::new(p);
-        let fits = p.len() < 4096 && path.is_absolute() && !p.contains(['"', '\n']);
-        (fits && healix_agent::image::is_image(path)).then(|| mention(p))
-    })
+    let fits = |p: &String| {
+        p.len() < 4096
+            && !healix_platform::sys::names_host(p)
+            && std::path::Path::new(p).is_absolute()
+            && !p.contains(['"', '\n'])
+    };
+    let paths: Vec<String> = [bare.into(), plain].into_iter().filter(fits).collect();
+    if paths.is_empty() {
+        return None;
+    }
+    // A thread of its own, as a drive that does not answer may hold it for good.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(paths.into_iter().find(|p| look(std::path::Path::new(p)))));
+    rx.recv_timeout(LOOK).ok().flatten().map(|p| mention(&p))
 }
 
 /// Parameters of a new session in the current directory.
@@ -2169,5 +2181,27 @@ pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> 
         [] => anyhow::bail!("there are no sessions yet"),
         [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
         _ => anyhow::bail!("say which session to attach to:\n{}", view::sessions(&v)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasting_neither_contacts_a_host_nor_waits() {
+        let here = if cfg!(windows) { r"C:\shot.png" } else { "/shot.png" };
+        assert_eq!(dropped(here, |_| true), Some(mention(here)));
+        assert_eq!(dropped(here, |_| false), None);
+        for p in ["//host/share/a.png", r"\\host\share\a.png", r"'\\host\share\a.png'", r"\\\\host\\share\\a.png"] {
+            assert_eq!(dropped(p, |_| true), None, "{p}");
+        }
+        let t = Instant::now();
+        let dead = |_: &std::path::Path| {
+            std::thread::sleep(Duration::from_secs(20));
+            true
+        };
+        assert_eq!(dropped(here, dead), None);
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

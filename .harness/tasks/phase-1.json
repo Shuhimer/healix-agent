@@ -386,7 +386,15 @@
       "crates/agent/src/session.rs::messages_from_before_images_are_read",
       "crates/agent/tests/cache.rs::every_request_begins_like_the_one_before",
       "crates/agent/tests/cache.rs::a_refused_image_does_not_stay_in_the_way",
+      "crates/agent/tests/cache.rs::a_body_that_is_too_large_is_first_tried_without_the_new_image",
+      "crates/agent/tests/cache.rs::an_accepted_image_survives_errors_about_something_else",
+      "crates/agent/tests/cache.rs::what_a_fallback_refuses_stays_for_the_first_model",
+      "crates/agent/tests/cache.rs::an_image_that_was_read_survives_the_end_of_the_program",
+      "crates/agent/tests/cache.rs::the_model_of_the_running_turn_decides_about_images",
+      "crates/agent/tests/cache.rs::images_that_the_model_does_not_get_take_no_room",
       "crates/agent/tests/cache.rs::images_are_limited_kept_apart_and_deleted_with_the_session",
+      "crates/app/src/chat/mod.rs::pasting_neither_contacts_a_host_nor_waits",
+      "crates/platform/src/sys.rs::paths_that_name_a_host",
       "crates/providers/tests/wire.rs::images_in_the_form_of_each_service",
       "crates/providers/tests/wire.rs::claude_thinking_goes_with_an_image_that_goes",
       "crates/app/tests/person.rs::a_picture_goes_to_the_model"
@@ -404,9 +412,10 @@
     ],
     "limitations": [
       "No real service has seen an image from this program; the tests compare what is sent with the documentation (A-01)",
-      "How services word a refusal of an image is not known from experience; the retry does not depend on it for HTTP 400",
+      "How services word a refusal of an image is not known from experience; new images are left out whatever the words are (HTTP 400, 413, 415, 422), accepted ones for good only if the error says image",
       "Images are not made smaller",
       "An image of this computer cannot be sent to a session on another host",
+      "That pasting a network path contacts no host was tested on Linux by the text of the path, not on Windows",
       "Dropping files was not tried in real terminals; the test sends what they are expected to paste"
     ],
     "evidence": [

@@ -28,10 +28,22 @@ too.
 - `supports_images` of a provider says whether its models take images. Without it:
   yes for `openai` and `anthropic`, no for `openai_compatible`, where some servers
   refuse them and others ignore them silently.
-- If a request with images is refused, it is tried again without those that no
-  model has answered yet, then without any. If that helps, they are marked in the
-  conversation, the person is told, and text stands in their place from then on.
-  If it does not help, they were not the reason and stay.
+- Such an image is stored right after the results, also when the turn is cancelled or
+  paused. If the process ends between the two, `repair` tells the model that the
+  image did not arrive.
+- Images are suspected if a request with them is refused with HTTP 400, 413, 415 or 422,
+  or with an error that says so of images. Other errors, such as 409 while a model is
+  loaded, are about something else. The request is tried again without the images that
+  no model has answered yet. If that helps, they are marked in the conversation, the
+  person is told, and text stands in their place from then on. If it does not help,
+  they were not the reason and stay.
+- Then it is tried without any. Images that were accepted before are marked only if the
+  error speaks of images; otherwise only this one answer is made without them, which
+  a notice says.
+- A request that is too long is tried without the new images before the conversation
+  is compacted: a proxy with a limit for the size of a body also answers 413.
+- A fallback model that refuses images is asked once more without them. That marks
+  nothing, because the first model may accept them.
 - OpenAI is asked for `detail: high`. The default of its newer models is the full size,
   which costs up to 30,000 squares and refuses what is larger.
 
@@ -57,4 +69,7 @@ Redaction does not look into images: a password in a screenshot goes to the
 service, as does what a camera wrote into the file. Compacting takes images out of
 the context, and only the summary tells what they showed; the bytes stay in the
 database until the session is deleted. Several new images in one prompt are left
-out together if one of them is refused.
+out together if one of them is refused. A service that keeps refusing accepted
+images without saying that it is about them costs two requests for each step. A
+pasted path that names another host (`\\host\share`) stays text, so that pasting
+contacts nobody; one that is not read within 0.3 seconds does too.

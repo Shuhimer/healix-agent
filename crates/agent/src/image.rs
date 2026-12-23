@@ -143,13 +143,18 @@ pub fn load(p: &Path) -> Result<Option<Picture>> {
     Ok(Some(Picture { mime, width, height, data }))
 }
 
+/// How the message with a picture that `read` looked at begins, and how its
+/// result ends.
+pub(crate) const READ: &str = "you read";
+pub(crate) const FOLLOWS: &str = "It follows in a message after the results.";
+
 impl Runtime {
-    /// Put a picture into the conversation, at the next step. The bytes are
-    /// not looked through for secrets.
-    pub(crate) fn show(&self, s: &Session, name: &str, how: &str, p: &Picture) -> Result<Image> {
+    /// Put a picture into the conversation, at the next step. `task` is what
+    /// the conversation runs as. The bytes are not looked through for secrets.
+    pub(crate) fn show(&self, task: &str, s: &Session, name: &str, how: &str, p: &Picture) -> Result<Image> {
         let model = s.settings.model.as_deref();
-        if !self.router.capabilities(model, "default")?.images {
-            let m = self.router.resolve_for(model, "default")?;
+        if !self.router.capabilities(model, task)?.images {
+            let m = self.router.resolve_for(model, task)?;
             return Err(Problem::Model(m.to_string()).into());
         }
         let image = Image {

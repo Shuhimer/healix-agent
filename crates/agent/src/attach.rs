@@ -94,15 +94,17 @@ fn content(p: &Path, max: usize) -> Result<(String, String, Option<String>)> {
 
 impl Runtime {
     /// Add the files named in a person's prompt. The same rules apply as if
-    /// the model read them, except that nobody is asked.
+    /// the model read them, except that nobody is asked. `task` is what the
+    /// conversation runs as.
     pub async fn attach(
         self: &Arc<Self>,
+        task: &str,
         s: &Arc<Session>,
         prompt: &str,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
     ) {
-        let window = self.router.capabilities(s.settings.model.as_deref(), "default").map_or(0, |c| c.context_window);
+        let window = self.router.capabilities(s.settings.model.as_deref(), task).map_or(0, |c| c.context_window);
         // About a quarter of what the model can take in.
         let mut left = if window == 0 { MAX_ALL } else { MAX_ALL.min(window) };
         for name in mentions(prompt).into_iter().take(MAX_FILES) {
@@ -125,7 +127,7 @@ impl Runtime {
             let (mut code, mut detail) = (String::new(), String::new());
             let r = r.and_then(|found| match found {
                 Found::Image(i) => {
-                    let i = self.show(s, &name, "the person attached", &i)?;
+                    let i = self.show(task, s, &name, "the person attached", &i)?;
                     Ok(format!("{}, {}x{}", i.mime, i.width, i.height))
                 }
                 Found::Text(body, note, hash) => {

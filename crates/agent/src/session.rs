@@ -1,4 +1,5 @@
 //! Durable conversations.
+use crate::image::{FOLLOWS, READ};
 use crate::prompt::Frame;
 use anyhow::{Result, bail};
 use healix_core::config::{Profile, SessionPreset};
@@ -66,6 +67,8 @@ pub struct Live {
     pub inbox: Vec<String>,
     /// Messages with pictures, added after them.
     pub images: Vec<Message>,
+    /// What the current turn runs as, which decides on the model.
+    pub task: String,
     /// The prompt that is being worked on. Subagents share that of their parent.
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
@@ -520,6 +523,22 @@ impl Sessions {
                 id,
                 &Message::Tool { call_id: c.id.clone(), name: c.name.clone(), content: content.into(), is_error: true },
             )?;
+        }
+        // Results are stored before the pictures they promise.
+        let after = || msgs[at + 1..].iter().map(|(_, m)| m);
+        let promised = after()
+            .filter(
+                |m| matches!(m, Message::Tool { name, content, .. } if name == "read" && content.ends_with(FOLLOWS)),
+            )
+            .count();
+        let read = format!("{}{READ} ", Message::NOTICE);
+        let there = after().filter(|m| !m.images().is_empty() && m.text().starts_with(&read)).count();
+        let lost = Message::notice(
+            "an image that you read did not reach this conversation, because the work was interrupted. \
+             Read the file again if you need it.",
+        );
+        if promised > there && !after().any(|m| *m == lost) {
+            self.append(id, &lost)?;
         }
         self.db.exec(
             "UPDATE tool_executions SET status='interrupted', finished_at=?2 WHERE session_id=?1 AND status='started'",

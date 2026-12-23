@@ -21,8 +21,11 @@ pub fn assemble(info: &SessionInfo, active: &[(i64, Message)]) -> Vec<Message> {
     out
 }
 
-pub fn tokens(messages: &[Message]) -> usize {
-    messages.iter().map(Message::estimate_tokens).sum()
+/// `images`: whether the model gets to see them.
+pub fn tokens(messages: &[Message], images: bool) -> usize {
+    let all: usize = messages.iter().map(Message::estimate_tokens).sum();
+    let shown = messages.iter().flat_map(|m| m.images()).filter(|i| !i.refused);
+    if images { all } else { all - shown.map(|i| i.estimate_tokens()).sum::<usize>() }
 }
 
 /// First index to keep verbatim. Never separates a tool call from its result.
@@ -182,9 +185,13 @@ pub async fn compact(
     cancel: &CancellationToken,
 ) -> Result<Option<(usize, usize)>> {
     let info = rt.sessions.get(&s.id)?;
-    let msgs = rt.sessions.active(&s.id)?;
+    let mut msgs = rt.sessions.active(&s.id)?;
+    if !rt.router.capabilities(s.settings.model.as_deref(), task).is_ok_and(|c| c.images) {
+        // They are not sent to this model and take no room.
+        msgs.iter_mut().for_each(|(_, m)| m.refuse_images());
+    }
     let force = focus.is_some();
-    let before = tokens(&assemble(&info, &msgs));
+    let before = tokens(&assemble(&info, &msgs), true);
     if !force && (before as f64) < window as f64 * rt.config.agent.compact_at {
         return Ok(None);
     }

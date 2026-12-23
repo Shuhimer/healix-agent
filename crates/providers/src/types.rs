@@ -278,6 +278,24 @@ impl ProviderError {
         self.retryable() || matches!(self, Self::Auth(_) | Self::NotConfigured(_))
     }
 
+    /// Whether the pictures of the request can be the reason. Not every service
+    /// says so.
+    pub fn may_be_images(&self) -> bool {
+        match self {
+            Self::ContextTooLong(_) => true,
+            Self::Invalid(m) => match m.strip_prefix("HTTP ").and_then(|m| m.get(..3)) {
+                Some("400" | "413" | "415" | "422") => true,
+                // Others, such as 404 and 409, are about something else.
+                Some(status) => status.starts_with('5') && self.speaks_of_images(),
+                None => self.speaks_of_images(),
+            },
+            _ => false,
+        }
+    }
+    pub fn speaks_of_images(&self) -> bool {
+        self.to_string().to_lowercase().contains("image")
+    }
+
     pub(crate) fn from_reqwest(e: reqwest::Error) -> Self {
         let mut msg = e.to_string();
         let mut src = std::error::Error::source(&e);

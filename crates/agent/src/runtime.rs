@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -254,7 +255,13 @@ impl Runtime {
     }
 
     /// Take in what people added while the work was going on.
-    async fn join(self: &Arc<Self>, s: &Arc<Session>, ui: &Arc<dyn Ui>, cancel: &CancellationToken) -> bool {
+    async fn join(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) -> bool {
         let mut any = false;
         for (id, text) in ui.additions() {
             let refused = self.admit(s, &text, ui, cancel).await.err().map(|e| e.to_string());
@@ -263,7 +270,7 @@ impl Runtime {
             }
             let ok = refused.is_none();
             if ui.settle(&id, refused.as_deref()) && ok {
-                self.attach(s, &text, ui, cancel).await;
+                self.attach(task, s, &text, ui, cancel).await;
                 any = true;
             }
         }
@@ -300,14 +307,17 @@ impl Runtime {
         let (mut overflow, mut continued, mut held) = (0, 0, 0);
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
-        let (mut without, mut refusal) = (HashSet::<i64>::new(), String::new());
+        let (mut without, mut refusal, mut for_good) = (HashSet::<i64>::new(), String::new(), false);
+        s.live().task = task.into();
         loop {
             if cancel.is_cancelled() {
+                self.place_images(s)?;
                 out.stop = StopKind::Cancelled;
                 return Ok(out);
             }
-            if s.pause.load(std::sync::atomic::Ordering::Relaxed) {
+            if s.pause.load(Relaxed) {
                 out.stop = StopKind::Paused;
+                self.place_images(s)?;
                 self.checkpoint(s, "paused", out.steps)?;
                 return Ok(out);
             }
@@ -324,7 +334,7 @@ impl Runtime {
             };
             self.checkpoint(s, "model", out.steps)?;
             if limit.is_none() {
-                self.join(s, &ui, cancel).await;
+                self.join(task, s, &ui, cancel).await;
             }
             match context::compact(self, s, task, window, None, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
@@ -336,10 +346,7 @@ impl Runtime {
             for n in inbox {
                 self.sessions.append(&s.id, &Message::notice(&redact(&n)))?;
             }
-            let images = std::mem::take(&mut s.live().images);
-            for m in images {
-                self.sessions.append(&s.id, &m)?;
-            }
+            self.place_images(s)?;
             if let Some(l) = limit
                 && !told
             {
@@ -364,7 +371,7 @@ impl Runtime {
                 m.refuse_images();
             }
             let messages = context::assemble(&self.sessions.get(&s.id)?, &active);
-            let context_tokens = context::tokens(&messages) + text::estimate_tokens(&system);
+            let context_tokens = context::tokens(&messages, caps.images) + text::estimate_tokens(&system);
             let req = ChatRequest {
                 images: self.sessions.images(&s.id, &messages)?,
                 system,
@@ -379,7 +386,8 @@ impl Runtime {
                 owner: s.id.clone(),
                 ..Default::default()
             };
-            let sink_ui = ui.clone();
+            let fell = Arc::new(AtomicBool::new(false));
+            let (sink_ui, sink_fell) = (ui.clone(), fell.clone());
             let sink = move |e: StreamEvent| match e {
                 StreamEvent::Text(delta) => sink_ui.event(AgentEvent::Text { delta }),
                 StreamEvent::ToolCall(_) => {}
@@ -389,6 +397,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message });
                 }
                 StreamEvent::Fallback { from, to } => {
+                    sink_fell.store(true, Relaxed);
                     sink_ui.event(AgentEvent::TextReset);
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
@@ -396,28 +405,31 @@ impl Runtime {
             let resp = match self.router.chat(task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => continue,
-                Err(ProviderError::ContextTooLong(m)) if overflow < 2 => {
-                    overflow += 1;
-                    tracing::warn!("context overflow: {m}");
-                    if let Some((before, after)) =
-                        context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await?
-                    {
-                        ui.event(AgentEvent::Compacted { before, after });
-                    } else {
-                        // Perhaps it is a picture that is too large.
-                        let next = if caps.images { suspects(&active) } else { vec![] };
-                        if next.is_empty() {
-                            return Err(ProviderError::ContextTooLong(m).into());
-                        }
-                        refusal = m;
-                        without.extend(next);
-                    }
-                    continue;
-                }
                 Err(e) => {
+                    // The router has already asked a fallback without images,
+                    // and what that one refuses says nothing about this model.
+                    let ours = caps.images && !fell.load(Relaxed) && e.may_be_images();
+                    let (fresh, older) = if ours { suspects(&active) } else { Default::default() };
+                    if fresh.is_empty()
+                        && overflow < 2
+                        && let ProviderError::ContextTooLong(m) = &e
+                    {
+                        overflow += 1;
+                        tracing::warn!("context overflow: {m}");
+                        if let Some((before, after)) =
+                            context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await?
+                        {
+                            ui.event(AgentEvent::Compacted { before, after });
+                            // The pictures were not the reason, or not alone.
+                            without.clear();
+                            continue;
+                        }
+                    }
                     // A picture that is refused would be refused with every
-                    // later request too. It stays away only if that helps.
-                    let next = if caps.images && about_images(&e) { suspects(&active) } else { vec![] };
+                    // later request too. It stays away only if that helps, and
+                    // one that was accepted before only if the error is about
+                    // images: it may be a passing one.
+                    let (next, blamed) = if fresh.is_empty() { (older, e.speaks_of_images()) } else { (fresh, true) };
                     if next.is_empty() {
                         return Err(e.into());
                     }
@@ -426,23 +438,31 @@ impl Runtime {
                     if without.is_empty() {
                         refusal = e.to_string();
                     }
+                    for_good = blamed;
                     without.extend(next);
                     continue;
                 }
             };
-            for (seq, m) in active.iter().filter(|(seq, _)| without.remove(seq)) {
-                self.sessions.refuse_images(*seq, m)?;
-                for i in m.images() {
-                    let detail = text::fit(&redact(&refusal), 200);
-                    ui.event(AgentEvent::Attached {
-                        path: i.name.clone(),
-                        note: format!("left out from now on, the service did not accept it: {detail}"),
-                        code: "refused".into(),
-                        detail,
-                    });
+            if !without.is_empty() {
+                let detail = text::fit(&redact(&refusal), 200);
+                if for_good && !fell.load(Relaxed) {
+                    for (seq, m) in active.iter().filter(|(seq, _)| without.contains(seq)) {
+                        self.sessions.refuse_images(*seq, m)?;
+                        for i in m.images() {
+                            ui.event(AgentEvent::Attached {
+                                path: i.name.clone(),
+                                note: format!("left out from now on, the service did not accept it: {detail}"),
+                                code: "refused".into(),
+                                detail: detail.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    let message = format!("this answer was made without images, which stay for the next: {detail}");
+                    ui.event(AgentEvent::Notice { message });
                 }
+                without.clear();
             }
-            without.clear();
             out.steps += 1;
             out.input_tokens += resp.usage.input;
             out.output_tokens += resp.usage.output;
@@ -496,7 +516,7 @@ impl Runtime {
             }
             if calls.is_empty() {
                 // Somebody added something while the last answer was written.
-                if self.join(s, &ui, cancel).await {
+                if self.join(task, s, &ui, cancel).await {
                     continue;
                 }
                 if resp.stop == StopReason::Refusal && out.text.is_empty() {
@@ -513,11 +533,30 @@ impl Runtime {
                 return Ok(out);
             }
             self.checkpoint(s, "tools", out.steps)?;
-            let looping = self.execute(s, calls, &ui, cancel, &mut repeats).await?;
+            let looping = match self.execute(s, calls, &ui, cancel, &mut repeats).await {
+                Ok(l) => l,
+                Err(e) => {
+                    // Some results are missing, and pictures may not stand
+                    // between results. `repair` tells the model.
+                    s.live().images.clear();
+                    return Err(e);
+                }
+            };
+            // At once: the results promise them, and this process may end.
+            self.place_images(s)?;
             if looping {
                 out.stop = StopKind::Loop;
             }
         }
+    }
+
+    /// Store the pictures that wait. Only after all results of a response.
+    fn place_images(&self, s: &Session) -> Result<()> {
+        let images = std::mem::take(&mut s.live().images);
+        for m in images {
+            self.sessions.append(&s.id, &m)?;
+        }
+        Ok(())
     }
 
     fn over_budget(&self, s: &Session) -> Result<bool> {
@@ -1001,24 +1040,14 @@ impl Runtime {
     }
 }
 
-/// Whether the pictures of a request can be the reason for this.
-fn about_images(e: &ProviderError) -> bool {
-    match e {
-        ProviderError::Invalid(_) | ProviderError::ContextTooLong(_) => true,
-        ProviderError::Unavailable(m) | ProviderError::Malformed(m) => m.to_lowercase().contains("image"),
-        _ => false,
-    }
-}
-
-/// Messages with pictures to try without next: first those that no model has
-/// answered yet, then all.
-fn suspects(active: &[(i64, Message)]) -> Vec<i64> {
+/// Messages with pictures that can be the reason for a refusal: those that no
+/// model has answered yet, and the others.
+fn suspects(active: &[(i64, Message)]) -> (Vec<i64>, Vec<i64>) {
     let new = active.iter().rposition(|(_, m)| matches!(m, Message::Assistant { .. })).map_or(0, |i| i + 1);
     let of = |part: &[(i64, Message)]| -> Vec<i64> {
         part.iter().filter(|(_, m)| m.images().iter().any(|i| !i.refused)).map(|(seq, _)| *seq).collect()
     };
-    let fresh = of(&active[new..]);
-    if fresh.is_empty() { of(active) } else { fresh }
+    (of(&active[new..]), of(&active[..new]))
 }
 
 fn redact_calls(calls: &[ToolCall]) -> Vec<ToolCall> {
