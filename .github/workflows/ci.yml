@@ -68,6 +68,13 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: cargo xtask test-remote
         env: { HEALIX_TEST_DISPOSABLE: "1" }
+      - name: launchd, for the user and for the machine
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          cargo test --locked -p healix --test service --no-run
+          t=$(ls -t target/debug/deps/service-* | grep -v '\.d$' | head -1)
+          HEALIX_TEST_DISPOSABLE=1 "$t" --ignored --nocapture
+          sudo HEALIX_TEST_DISPOSABLE=1 "$t" --ignored --nocapture
       - name: Service manager
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |

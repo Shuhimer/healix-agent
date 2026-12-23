@@ -91,7 +91,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: DaemonCmd,
     },
-    /// Register the daemon with systemd or the Windows service manager
+    /// Register the daemon with systemd, launchd or the Windows service manager
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
@@ -408,7 +408,7 @@ pub enum DaemonCmd {
 #[derive(Debug, Subcommand)]
 pub enum ServiceCmd {
     Install {
-        /// Machine-wide instead of for this user (Linux)
+        /// Machine-wide instead of for this user (Linux, macOS)
         #[arg(long)]
         system: bool,
         /// Account to run as

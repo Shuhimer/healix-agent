@@ -19,3 +19,5 @@ Start with `healix doctor --online`, then `healix logs` or `-v`.
 | Boxes look broken | `healix config set dashboard.ascii true`, or use a UTF-8 locale. |
 | Service on Windows cannot read keys | It does not see user variables. Use `file:` or machine variables. |
 | User service stops at logout (Linux) | `loginctl enable-linger`. |
+| Service on macOS finds no programs of Homebrew, or no keys | Put them in `~/.healix/environment`, see [installation](../installation/README.md#as-a-service). |
+| `the service does not stay up` (macOS) | The message ends with what the daemon said last. Often another one runs already: `healix daemon stop`, then `healix service start`. |

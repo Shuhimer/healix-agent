@@ -73,7 +73,8 @@ enum Cmd {
     TestDashboardRecovery,
     /// Release build with many hosts, sessions and events
     TestDashboardScale,
-    /// The real service manager. Installs and removes a service on this machine
+    /// The real service manager. Installs and removes a service on this machine;
+    /// on macOS the one of the user, or with sudo that of the machine
     TestService,
     /// Monitors, schedules, incidents, remediation, learning
     TestOperations,

@@ -132,5 +132,43 @@
       ".harness/evidence/2026-12-23-npm-0.1.1.md",
       ".harness/evidence/2026-12-23-npm-0.1.2.md"
     ]
+  },
+  {
+    "id": "P-05",
+    "title": "Service on macOS",
+    "description": "The daemon under launchd, for a user and for the machine, equal to systemd on Linux.",
+    "phase": 6,
+    "priority": "P1",
+    "dependencies": [
+      "S-02",
+      "P-01"
+    ],
+    "acceptance": [
+      "launchd starts the daemon and restarts it after a crash, not after a stop",
+      "Each step can be repeated; installing again uses the new program",
+      "It works at the desktop and over SSH",
+      "No secret is in the property list",
+      "Removal leaves nothing of the service"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon",
+      "crates/platform/src/launchd.rs::every_step_can_be_repeated",
+      "crates/platform/src/launchd.rs::property_list_escapes_and_names_everything"
+    ],
+    "verify": [
+      "cargo xtask test-service"
+    ],
+    "files": [
+      "crates/platform/src/launchd.rs",
+      "crates/platform/src/service.rs",
+      "docs/adr/0048-a-service-with-launchd.md"
+    ],
+    "limitations": [
+      "Not yet run on macOS; written on Linux with a stand-in for launchctl",
+      "A session without a desktop, a restart of the Mac and --account have no test on macOS",
+      "No counterpart of systemd's watchdog"
+    ],
+    "evidence": []
   }
 ]

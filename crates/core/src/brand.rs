@@ -7,6 +7,8 @@ pub const DISPLAY_NAME: &str = "HEALIX";
 pub const BIN_NAME: &str = "healix";
 /// Prefix of every environment variable the application reads.
 pub const ENV_PREFIX: &str = "HEALIX";
+/// Name of the service on macOS, where such names begin with a domain.
+pub const SERVICE_LABEL: &str = "io.github.shuhimer.healix";
 pub const SERVICE_DESCRIPTION: &str = "HEALIX autonomous operations agent";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

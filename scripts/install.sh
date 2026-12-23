@@ -10,7 +10,7 @@ Usage: install.sh [--system] [--prefix DIR] [--service] [--rollback]
   (default)      for the current user, in ~/.local
   --system       for everybody, in /usr/local (needs root)
   --prefix DIR   somewhere else
-  --service      also register the background service with systemd
+  --service      also register the background service with systemd or launchd
   --rollback     go back to the version before the last upgrade
 EOF
 }
@@ -39,10 +39,24 @@ kept=$prefix/lib/healix/healix.previous
 running() { [ -x "$old" ] && "$old" daemon status >/dev/null 2>&1; }
 # Work under way ends in a resumable state and goes on with the new version.
 restart=0
-stop() { if running; then restart=1; "$old" daemon stop >/dev/null; fi; }
-start() { if [ $restart = 1 ] && ! running; then "$old" daemon start; fi; }
+scope=''
+if [ $system = 1 ]; then scope=--system; fi
+stop() {
+    running || return 0
+    # One that the service manager started goes back to it.
+    if "$old" service status $scope >/dev/null 2>&1; then restart=service; else restart=daemon; fi
+    "$old" daemon stop >/dev/null
+}
+start() {
+    # Registering the service starts it, and there can only be one daemon.
+    if [ $restart = 0 ] || [ $service = 1 ] || running; then return 0; fi
+    # A version from before may not know this kind of service.
+    if [ $restart = service ] && "$old" service start $scope; then return 0; fi
+    "$old" daemon start
+}
 
 if [ $rollback = 1 ]; then
+    service=0
     [ -f "$kept" ] || { echo "there is no previous version in $prefix" >&2; exit 1; }
     stop
     mv -f "$old" "$kept.new" && mv -f "$kept" "$old" && mv -f "$kept.new" "$kept"
@@ -70,7 +84,7 @@ fi
 start
 echo "installed $("$old" version | head -n 1) in $bin"
 if [ $service = 1 ]; then
-    if [ $system = 1 ]; then "$old" service install --system; else "$old" service install; fi
+    "$old" service install $scope
 fi
 case ":$PATH:" in
     *":$bin:"*) ;;

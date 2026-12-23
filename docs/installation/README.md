@@ -60,6 +60,9 @@ Where this account may not write to npm's directory, for example after
 packages below are not updated; upgrade those the way you installed them.
 `healix doctor` shows which case applies.
 
+With a service on Linux or macOS, `healix update` and then
+`healix service install` start it with the new version.
+
 A service registered from an npm installation points into the directory of that
 Node.js version. If a version manager such as nvm switches it, run
 `healix service install` again.
@@ -134,16 +137,34 @@ The daemon can run without one (`healix daemon start`). A service also starts
 it with the machine and restarts it after a crash.
 
 ```sh
-healix service install                      # systemd, your account
+healix service install                      # systemd or launchd, your account
 sudo healix service install --system --account healix
 healix service status
 ```
 
-There is no service for macOS (launchd) yet; use `healix daemon start` there.
+Stop a daemon that you started by hand first (`healix daemon stop`): one
+directory has one daemon.
 
-A user service stops at logout unless `loginctl enable-linger` is set.
+On Linux a user service stops at logout unless `loginctl enable-linger` is set.
 With `--home DIR`, `DIR/environment` may hold `NAME=value` lines for
 keys; protect it with mode 600.
+
+On macOS:
+
+- Your service is a LaunchAgent (`~/Library/LaunchAgents`). It starts when you
+  log in at the desktop and ends when you log out. Installed over SSH, without
+  anybody at the desktop, it runs in the background session of your account;
+  after a restart of the Mac, `healix service start` may be needed. For a
+  server use `--system`, a LaunchDaemon that starts with the machine. Its
+  settings are in `.healix` in the home directory of its account.
+- After `healix service stop` it stays off until `healix service start`, the
+  next login or the next start of the machine.
+- launchd passes on few variables, and `PATH` has no Homebrew. Lines in
+  `~/.healix/environment` (or `DIR/environment`) are read there too, for example
+  `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+- What goes wrong before the daemon writes its own log is in
+  `~/Library/Logs/healix-service.log`, with `--system` in `/Library/Logs`.
+- `--account` needs `--system`.
 
 ```powershell
 healix service install                      # elevated; LocalSystem

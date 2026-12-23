@@ -202,8 +202,11 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
     match cmd {
         ServiceCmd::Install { system, account, no_start, dry_run } => {
             app.check()?;
-            app.paths.ensure()?;
             let default = app.global.home.is_none() && brand::env("HOME").is_none();
+            // sudo on macOS keeps HOME, and these would then be root's in there.
+            if !(default && system && cfg!(target_os = "macos")) {
+                app.paths.ensure()?;
+            }
             let o = service::InstallOptions {
                 exe: sys::current_exe()?,
                 // A service account has no user profile of its own to find these in.
@@ -213,7 +216,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
                 start: !no_start,
             };
             if dry_run {
-                print!("{}", service::systemd_unit(&o));
+                print!("{}", service::definition(&o)?);
                 return Ok(0);
             }
             let at = service::install(&o)?;

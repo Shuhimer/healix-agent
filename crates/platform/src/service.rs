@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub exe: PathBuf,
-    /// Machine-wide service instead of a per-user one (Linux).
+    /// Machine-wide service instead of a per-user one (Linux, macOS).
     pub system: bool,
     /// Value for `<PREFIX>_HOME`, if not the default location.
     pub home: Option<PathBuf>,
@@ -75,7 +75,18 @@ WantedBy={target}
     )
 }
 
-#[cfg(unix)]
+/// Definitions of a machine-wide service. The agent may not change them.
+pub fn system_files() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        vec![]
+    } else if cfg!(target_os = "macos") {
+        vec![format!("/Library/LaunchDaemons/{}.plist", brand::SERVICE_LABEL).into()]
+    } else {
+        vec![format!("/etc/systemd/system/{}.service", brand::BIN_NAME).into()]
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
     use super::*;
     use std::process::Command;
@@ -116,6 +127,11 @@ mod imp {
             bail!("systemctl {}: {}", args.join(" "), text.trim());
         }
         Ok(text.trim().to_string())
+    }
+
+    /// What `install` would register.
+    pub fn definition(o: &InstallOptions) -> Result<String> {
+        Ok(systemd_unit(o))
     }
 
     pub fn install(o: &InstallOptions) -> Result<String> {
@@ -171,6 +187,108 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::launchd::{self, Launchd};
+    use nix::unistd::{User, geteuid};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const LAUNCHCTL: &str = "/bin/launchctl";
+
+    fn home() -> Result<PathBuf> {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).context("HOME is not set")
+    }
+
+    fn place(system: bool) -> Result<Launchd> {
+        let library = if system { PathBuf::from("/Library") } else { home()?.join("Library") };
+        let kind = if system { "LaunchDaemons" } else { "LaunchAgents" };
+        Ok(Launchd {
+            ctl: vec![LAUNCHCTL.into()],
+            system,
+            uid: geteuid().as_raw(),
+            plist: library.join(kind).join(format!("{}.plist", brand::SERVICE_LABEL)),
+            log: library.join("Logs").join(format!("{}-service.log", brand::BIN_NAME)),
+            settle: Duration::from_secs(1),
+            // More than ExitTimeOut.
+            limit: Duration::from_secs(45),
+        })
+    }
+
+    /// The place, if this process may change it.
+    fn mine(system: bool) -> Result<Launchd> {
+        available()?;
+        match (system, crate::sys::is_privileged()) {
+            (true, false) => bail!("a machine-wide service needs root; run with sudo, or omit --system"),
+            // sudo keeps HOME, so this would end up between two accounts.
+            (false, true) => bail!("a service of root is machine-wide; add --system, or run without sudo"),
+            _ => place(system),
+        }
+    }
+
+    /// Home directory and, for a machine-wide service, number of the account.
+    fn account(o: &InstallOptions) -> Result<(PathBuf, Option<u32>)> {
+        if !o.system {
+            if o.account.is_some() {
+                bail!("--account needs --system; without it the service runs as you");
+            }
+            return Ok((home()?, None));
+        }
+        let name = o.account.as_deref().unwrap_or("root");
+        let u = User::from_name(name)?.with_context(|| format!("there is no account {name}"))?;
+        Ok((u.dir, Some(u.uid.as_raw())))
+    }
+
+    pub fn available() -> Result<String> {
+        if !Path::new(LAUNCHCTL).exists() {
+            bail!("{LAUNCHCTL} is missing; use `{} daemon start`", brand::BIN_NAME);
+        }
+        Ok("launchd".into())
+    }
+
+    /// What `install` would register.
+    pub fn definition(o: &InstallOptions) -> Result<String> {
+        launchd::plist(o, &account(o)?.0, &place(o.system)?.log)
+    }
+
+    pub fn install(o: &InstallOptions) -> Result<String> {
+        let l = mine(o.system)?;
+        l.install(&definition(o)?, account(o)?.1, o.start)?;
+        Ok(l.plist.display().to_string())
+    }
+    pub fn uninstall(system: bool) -> Result<()> {
+        mine(system)?.uninstall()
+    }
+    pub fn start(system: bool) -> Result<()> {
+        mine(system)?.start()
+    }
+    pub fn stop(system: bool) -> Result<()> {
+        mine(system)?.stop()
+    }
+
+    pub fn status(system: bool) -> Result<ServiceStatus> {
+        let manager = available()?;
+        let l = place(system)?;
+        let (running, detail) = match l.loaded()? {
+            Some((domain, j)) => (j.pid.is_some(), format!("{domain}: {}", j.describe())),
+            None => (false, "not loaded".into()),
+        };
+        Ok(ServiceStatus { manager, installed: l.installed(), running, detail })
+    }
+
+    /// Become the daemon. launchd knows no files with variables, so they are
+    /// read here, on the way.
+    pub fn dispatch(_: fn(CancellationToken) -> i32) -> Result<()> {
+        let root = match brand::env("HOME") {
+            Some(h) => PathBuf::from(h),
+            None => home()?.join(format!(".{}", brand::BIN_NAME)),
+        };
+        Err(launchd::daemon(&crate::sys::current_exe()?, &root).exec()).context("starting the daemon")
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -197,6 +315,10 @@ mod imp {
         let m = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         m.open_service(brand::BIN_NAME, access)
             .context("opening the service (is it installed, and is this an elevated prompt?)")
+    }
+
+    pub fn definition(o: &InstallOptions) -> Result<String> {
+        Ok(systemd_unit(o))
     }
 
     pub fn install(o: &InstallOptions) -> Result<String> {
@@ -337,7 +459,7 @@ mod imp {
     use windows_service::service::ServiceStatus as ServiceStatus_;
 }
 
-pub use imp::{available, dispatch, install, start, status, stop, uninstall};
+pub use imp::{available, definition, dispatch, install, start, status, stop, uninstall};
 
 #[cfg(test)]
 mod tests {

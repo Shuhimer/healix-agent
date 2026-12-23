@@ -168,9 +168,7 @@ impl PolicyEngine {
         if let Ok(exe) = std::env::current_exe() {
             protected.push(normalize(&exe));
         }
-        if !cfg!(windows) {
-            protected.push(PathBuf::from(format!("/etc/systemd/system/{}.service", brand::BIN_NAME)));
-        }
+        protected.extend(healix_platform::service::system_files());
         Ok(Self {
             config: config.clone(),
             denied: set.build()?,

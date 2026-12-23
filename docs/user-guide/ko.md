@@ -212,6 +212,23 @@ healix attach 백엔드             # Ctrl+B d 로 나오면 작업은 계속됩
 healix dashboard
 ```
 
+컴퓨터를 켜거나 로그인할 때 저절로 시작하고, 비정상 종료되면 다시 시작하게 하려면
+`healix daemon start` 대신 서비스로 등록하세요. Linux는 systemd, macOS는 launchd,
+Windows는 서비스 관리자를 씁니다.
+
+```sh
+healix service install           # macOS: 데스크톱에 로그인할 때 시작
+healix service status
+healix service stop
+healix service uninstall         # 설정과 데이터는 남습니다
+```
+
+macOS에서 컴퓨터를 켤 때부터 동작해야 하면 `sudo healix service install --system`을
+쓰세요. launchd의 `PATH`에는 Homebrew가 없습니다. 필요한 변수는
+`~/.healix/environment`에 `이름=값` 형식으로 한 줄씩 적으세요. API 키를 넣는다면 파일
+권한을 600으로 하세요. 자세한 내용은 [설치 안내](../installation/README.md#as-a-service)에
+있습니다.
+
 ## 감시와 보고서
 
 ```sh

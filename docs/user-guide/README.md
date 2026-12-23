@@ -156,7 +156,11 @@ Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 
 ```sh
 healix daemon start
+healix service install           # instead: starts by itself and after a crash
 ```
+
+The [service](../installation/README.md#as-a-service) uses systemd, launchd or
+the Windows service manager.
 
 From now on sessions belong to the daemon. Closing the terminal, or Ctrl+B d,
 only detaches. `healix attach NAME` shows what happened meanwhile and goes on

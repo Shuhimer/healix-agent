@@ -1,8 +1,10 @@
-//! Operating system abstraction. Everything that differs between Linux and
-//! Windows is behind this crate.
+//! Operating system abstraction. Everything that differs between Linux, macOS
+//! and Windows is behind this crate.
 pub mod exec;
 pub mod host;
 pub mod ipc;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+mod launchd;
 pub mod process;
 pub mod pty;
 pub mod service;

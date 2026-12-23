@@ -10,7 +10,7 @@
 | Dashboard | `crates/tui/tests` | state and drawing on a test screen |
 | End to end | `crates/app/tests` | the executable, its daemon, `kill -9`, a pseudo terminal (ConPTY on Windows) |
 | Remote | `crates/app/tests/ssh.rs`, `kubernetes.rs` | OpenSSH, a kind cluster with the example manifests |
-| Service | `crates/app/tests/service.rs` | systemd, the Windows Service Control Manager |
+| Service | `crates/app/tests/service.rs` | systemd, launchd, the Windows Service Control Manager |
 | Installation | `cargo xtask test-install`, CI | archive, deb, rpm, MSI |
 | Load | `cargo xtask test-dashboard-scale`, `measure`, `soak` | release build |
 
@@ -27,7 +27,7 @@ the scripted mock, so **no real language model is part of any test**.
 cargo xtask test-remote                      # needs sshd; uses a private one on loopback
 HEALIX_TEST_KUBECONFIG=... HEALIX_TEST_IMAGE=healix:test \
   cargo xtask test-remote --kubernetes       # a disposable cluster
-sudo HEALIX_TEST_DISPOSABLE=1 cargo xtask test-service   # installs a service
+sudo HEALIX_TEST_DISPOSABLE=1 cargo xtask test-service   # installs a service; on macOS also without sudo
 cargo xtask soak --seconds 3600
 ```
 
