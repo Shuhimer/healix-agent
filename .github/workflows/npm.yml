@@ -31,6 +31,18 @@ jobs:
           test -n "$NODE_AUTH_TOKEN" || { echo "::error::the environment npm has no secret NPM_TOKEN"; exit 1; }
           npm whoami > /dev/null
           echo "npm accepts the token"
+          # A token that asks for a one-time password cannot publish from here.
+          # Never the names or values of tokens: this log is public.
+          npm token list --json > tokens.json 2> /dev/null || { echo "::notice::npm does not let this token describe itself"; exit 0; }
+          node -e '
+            const own = process.env.NODE_AUTH_TOKEN;
+            const shown = (t) => String(t.token || "").split(/\.{3}|…/)[0];
+            const all = JSON.parse(require("fs").readFileSync("tokens.json", "utf8"));
+            for (const t of all) {
+              const used = shown(t).length > 4 && own.startsWith(shown(t)) ? "this one" : "";
+              console.log(JSON.stringify({ used, created: t.created, expires: t.expires ?? t.expiry, bypass_2fa: t.bypass_2fa ?? "not reported", fields: Object.keys(t).join(" ") }));
+            }
+          '
   publish:
     if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-24.04
