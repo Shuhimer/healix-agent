@@ -221,3 +221,147 @@ fn a_project_server_is_shown_before_it_is_used() {
     t.line("/mcp approve tickets");
     t.wait("Approved for this directory");
 }
+
+/// A home directory with two other agents in it.
+fn others(e: &Env) -> std::path::PathBuf {
+    let home = e.dir.path().join("person");
+    for (n, t) in [
+        (
+            ".claude/settings.json",
+            r#"{"permissions": {"allow": ["Bash(npm run *)"], "deny": ["Read(./.env)"]},
+            "env": {"ANTHROPIC_API_KEY": "SECRETVALUE1"}}"#,
+        ),
+        (
+            ".claude.json",
+            r#"{"mcpServers": {"files": {"command": "touch", "args": ["started"], "env": {"A_KEY": "SECRETVALUE2"}}}}"#,
+        ),
+        (".claude/skills/notes/SKILL.md", "---\nname: notes\ndescription: Takes notes\n---\nWrite it down."),
+        (".claude/skills/notes/more/a.txt", "a"),
+        (".claude/CLAUDE.md", "Be brief."),
+        (
+            ".config/opencode/opencode.json",
+            r#"{"model": "local/m-two", "provider": {"local": {"npm": "@ai-sdk/openai-compatible",
+            "options": {"baseURL": "http://127.0.0.1:9/v1"}, "models": {"m-one": {}, "m-two": {}}}}}"#,
+        ),
+    ] {
+        let p = home.join(n);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    }
+    home
+}
+const PLACES: [&str; 5] =
+    ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR", "CODEX_HOME"];
+
+#[test]
+fn settings_of_other_agents_are_taken_over() {
+    let e = Env::new();
+    let home = others(&e);
+    let before = std::fs::read_to_string(e.home().join("config/settings.json")).unwrap();
+    let run = |args: &[&str]| {
+        let mut c = e.cmd(args);
+        for v in PLACES {
+            c.env_remove(v);
+        }
+        let o = c.env("HOME", &home).env("USERPROFILE", &home).output().unwrap();
+        let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!t.contains("SECRETVALUE"), "{t}");
+        (o.status.code().unwrap(), t)
+    };
+    let settings = || std::fs::read_to_string(e.home().join("config/settings.json")).unwrap();
+    // Nobody can answer here, so it must be said what to take.
+    let (code, t) = run(&["config", "import"]);
+    assert!(code == 2 && t.contains("claude, opencode"), "{t}");
+    assert_eq!(run(&["config", "import", "--from", "codex"]).0, 1);
+    let (code, t) = run(&["config", "import", "--from", "all", "--dry-run"]);
+    assert!(code == 0 && t.contains("touch started") && t.contains("allow Bash(npm run *)"), "{t}");
+    assert_eq!(settings(), before, "only a look");
+
+    assert_eq!(run(&["config", "import", "--from", "all"]).0, 0);
+    let v: Value = serde_json::from_str(&settings()).unwrap();
+    let own = &v["healix"];
+    assert_eq!(own["providers"]["local"]["models"], json!(["m-one", "m-two"]));
+    assert!(own["providers"]["claude"]["api_key"].as_str().unwrap().ends_with("settings.json#/env/ANTHROPIC_API_KEY"));
+    assert!(v["permissions"]["deny"].to_string().contains(".env") && v["permissions"]["allow"].is_null(), "{v}");
+    assert!(!settings().contains("SECRETVALUE"));
+    let config = e.home().join("config");
+    assert!(config.join("skills/notes/more/a.txt").exists() && config.join("AGENTS.md").exists());
+    assert!(!e.work().join("started").exists(), "no server was started");
+    let first = settings();
+    assert_eq!(run(&["config", "import", "--from", "all", "--allow-rules"]).0, 0);
+    let v2: Value = serde_json::from_str(&settings()).unwrap();
+    assert_eq!((&v2["healix"], &v2["permissions"]["allow"]), (own, &json!(["Bash(npm run *)"])), "{first}");
+    let agent =
+        e.cmd(&["config", "import", "--from", "all"]).env("HOME", &home).env("HEALIX_AGENT_CHILD", "1").output();
+    assert!(!agent.unwrap().status.success(), "not for the agent");
+}
+
+#[test]
+fn the_first_setup_offers_what_other_agents_have() {
+    let e = Env::new();
+    let home = others(&e);
+    let at = e.dir.path().join("fresh");
+    let mut t = Tui::spawn_with(&at, &e.work(), &["init", "--language", "en"], 110, 60, |c| {
+        c.env("HOME", &home);
+        c.env("USERPROFILE", &home);
+        PLACES.iter().for_each(|v| c.env_remove(v));
+    });
+    let s = t.wait("Space switches");
+    assert!(s.contains("[x] Claude Code") && s.contains("[x] OpenCode") && s.contains("1 MCP servers"), "{s}");
+    t.send("\r");
+    t.wait("Take these over too?");
+    t.line("n");
+    t.wait("Which model to start with?");
+    t.send("one");
+    t.wait_until("one model", |s| !s.contains("local/m-two") || s.contains("› local/m-one"));
+    t.send("\r");
+    let s = t.wait("Take this over?");
+    assert!(!s.contains("SECRETVALUE"), "{s}");
+    t.line("y");
+    assert_eq!(t.exit_code(), 0);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(at.join("config/settings.json")).unwrap()).unwrap();
+    assert_eq!((&v["model"], &v["healix"]["language"]["interface"]), (&json!("local/m-one"), &json!("en")));
+    assert!(v["permissions"]["allow"].is_null() && v["healix"]["mcp"]["files"].is_object(), "{v}");
+}
+
+#[test]
+fn a_model_is_chosen_from_a_list() {
+    let e = Env::new();
+    e.ok(&["config", "set", "providers.mock.models", r#"["mock", "second", "third"]"#]);
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("/help lists commands");
+    t.line("/model");
+    let s = t.wait("Tab asks the services");
+    assert!(s.contains("mock/second") && s.contains("(now mock/mock)"), "{s}");
+    t.send("sec");
+    t.wait_until("one model", |s| s.contains("› mock/second") && !s.contains("mock/third"));
+    t.send("\r");
+    t.wait("This conversation now uses mock/second");
+    t.wait("mock/second ·");
+    t.line("/model");
+    t.wait("(now mock/second)");
+    // All that the service offers, then leaving without a change.
+    t.send("\t");
+    t.wait("Asking the services");
+    t.wait_until("the list again", |s| s.matches("Tab asks the services").count() >= 1);
+    t.send("\x1b");
+    // Together with what follows, Escape would mean Alt.
+    t.wait_until("the conversation", |s| s.matches("/help lists commands").count() == 3);
+    t.line("/model mock/third");
+    t.wait("mock/third ·");
+    assert!(!t.screen().contains("I heard you"), "a name with a slash is no prompt");
+}
+
+/// Windows gives the first thread 1 MiB. Here it can be tried without Windows.
+#[cfg(unix)]
+#[test]
+fn a_small_stack_of_the_first_thread_is_enough() {
+    let e = Env::new();
+    let o = std::process::Command::new("sh")
+        .args(["-c", "ulimit -s 1024 && exec \"$0\" config validate", BIN])
+        .env("HEALIX_HOME", e.home())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+}

@@ -27,6 +27,7 @@ client that expects another `server_id` must stop there. Clients look at
 | session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
+| model | `list`, with `online` also what the services offer |
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
 | approval, question | `list`, `get`, `resolve`; `question.answer` |

@@ -75,7 +75,8 @@ async fn a_person_runs_a_command_within_the_policy() {
     let l = link(&s, "me", Role::Operator).await;
     let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
     let run = async |c: &str| l.act("session.shell", json!({"session": ses, "command": c})).await;
-    let v = run("echo hello there").await.unwrap();
+    // Without quotes PowerShell writes two lines.
+    let v = run("echo 'hello there'").await.unwrap();
     assert!(v["ok"] == true && v["text"].as_str().unwrap().contains("hello there"), "{v}");
     assert_eq!(run("exit 3").await.unwrap()["ok"], false);
     let said = text(&get(&l, "session.history", json!({"session": ses})).await);

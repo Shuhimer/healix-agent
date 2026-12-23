@@ -2,6 +2,8 @@
 //!
 //! * `env:NAME` reads an environment variable.
 //! * `file:/path` reads a file and trims trailing whitespace.
+//! * `file:/path#/a/b` reads the text at `a`, `b` in a JSON file, such as the
+//!   one where another program keeps its keys.
 //! * `command:prog arg ...` runs a program without a shell and uses its
 //!   standard output. This is the bridge to OS credential stores, e.g.
 //!   `command:secret-tool lookup service healix`.
@@ -15,6 +17,8 @@ pub enum SecretError {
     MissingEnv(String),
     #[error("cannot read secret file {0}: {1}")]
     File(String, std::io::Error),
+    #[error("there is no secret at {0}")]
+    NotInFile(String),
     #[error("secret command {0} failed")]
     Command(String),
 }
@@ -27,6 +31,22 @@ pub fn validate(reference: &str) -> Result<(), SecretError> {
     }
 }
 
+fn read(what: &str) -> Result<String, SecretError> {
+    let open = |p: &str| std::fs::read_to_string(p).map_err(|e| SecretError::File(p.into(), e));
+    // A file may have such a name itself.
+    let Some(i) = what.rfind("#/").filter(|_| !std::path::Path::new(what).exists()) else { return open(what) };
+    let none = || SecretError::NotInFile(what.into());
+    let v = crate::foreign::jsonc(&open(&what[..i])?).map_err(|_| none())?;
+    v.pointer(&what[i + 1..]).and_then(|v| v.as_str()).map(String::from).ok_or_else(none)
+}
+
+/// Whether a value with this name should not be written to a file.
+pub fn looks_secret(name: &str, value: &str) -> bool {
+    let n = name.to_lowercase();
+    ["token", "secret", "password", "key", "authorization", "cookie", "credential"].iter().any(|w| n.contains(w))
+        || crate::redact::redact(value) != value
+}
+
 /// Resolve a reference and register the value for redaction.
 pub fn resolve(reference: &str) -> Result<String, SecretError> {
     validate(reference)?;
@@ -34,7 +54,7 @@ pub fn resolve(reference: &str) -> Result<String, SecretError> {
     let rest = rest.trim();
     let value = match kind {
         "env" => std::env::var(rest).map_err(|_| SecretError::MissingEnv(rest.into()))?,
-        "file" => std::fs::read_to_string(rest).map_err(|e| SecretError::File(rest.into(), e))?,
+        "file" => read(rest)?,
         _ => {
             let mut parts = rest.split_whitespace();
             let prog = parts.next().ok_or(SecretError::BadReference)?;

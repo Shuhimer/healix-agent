@@ -1,6 +1,6 @@
 //! Commands about this installation: configuration, providers, skills,
 //! remotes and stored data. None of them needs a running server.
-use crate::cli::*;
+use crate::cli::{self, *};
 use crate::connect::{App, Exit, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
@@ -77,12 +77,16 @@ pub fn keep(file: &Path) -> Result<PathBuf> {
     Ok(kept)
 }
 
-fn import(app: &App, from: Option<PathBuf>) -> Result<i32> {
+fn import(app: &App, o: cli::Import) -> Result<i32> {
+    may_change()?;
     let mine = app.paths.config_file();
     let old = mine.with_file_name("config.toml");
-    let from = from.unwrap_or_else(|| {
-        if old.exists() && !mine.exists() { old } else { settings::expand_home("~/.claude/settings.json") }
-    });
+    let is_new = mine.exists() || !old.exists();
+    let from = match o.file.clone() {
+        Some(f) => f,
+        None if is_new || !o.from.is_empty() => return crate::import::command(app, &o),
+        None => old,
+    };
     let src = std::fs::read_to_string(&from).with_context(|| from.display().to_string())?;
     let is_old = from.extension().is_some_and(|e| e == "toml");
     let kept = if mine.exists() { Some(keep(&mine)?) } else { None };
@@ -140,7 +144,7 @@ pub fn config(app: &App, cmd: ConfigCmd) -> Result<i32> {
             let full = full.join(".");
             app.say(&json!({"changed": full}), &format!("{full} changed; a running daemon uses it after a restart"));
         }
-        ConfigCmd::Import { file } => return import(app, file),
+        ConfigCmd::Import(o) => return import(app, o),
     }
     Ok(0)
 }
@@ -650,10 +654,7 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
 
 /// Settings must not hold a secret, and neither must a file of the project.
 fn no_secret(name: &str, value: &str, project: bool) -> Result<()> {
-    let n = name.to_lowercase();
-    let secret =
-        ["token", "secret", "password", "key", "authorization", "cookie", "credential"].iter().any(|w| n.contains(w))
-            || healix_core::redact::redact(value) != value;
+    let secret = healix_core::secret::looks_secret(name, value);
     let refers = if project { value.contains("${") } else { healix_core::secret::validate(value).is_ok() };
     if secret && !refers {
         let how = if project { "${VARIABLE}" } else { "env:VARIABLE, file:PATH or command:PROGRAM" };

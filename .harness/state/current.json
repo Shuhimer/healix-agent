@@ -5,7 +5,9 @@
   "known_issues": [
     "chrono and chrono-tz are unmaintained (task P-03)"
   ],
-  "failed_tests": [],
+  "failed_tests": [
+    "CI run 51251539690 (bf7753d) on both Windows runners: the program overflowed the 1 MiB stack of the first thread, and a test expected one line from PowerShell's echo. Both changed since; the next run on Windows is the evidence."
+  ],
   "platforms": {
     "Linux x86_64": "All tests, SSH, Kubernetes (kind), systemd, all packages, npm, soak",
     "Linux aarch64": "All tests, systemd, all packages, npm",
@@ -20,5 +22,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "A person runs the release workflow for 0.1.3 and publishes the draft; then check npm and the update from 0.1.2. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01)."
+  "next_action": "Check CI of main, on Windows above all. Then a person runs the release workflow for 0.1.3 and publishes the draft; then check npm and the update from 0.1.2. A person deletes the secret NPM_TOKEN and the npm token, and tries a real provider (A-01)."
 }

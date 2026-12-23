@@ -258,6 +258,44 @@ impl ModelRouter {
     }
 
     /// Load and measurements of every configured provider.
+    /// Every model that is known by name, and with `online` those that the
+    /// services offer. The second part says which of them did not answer.
+    pub async fn models(&self, online: bool) -> (Vec<serde_json::Value>, Vec<String>) {
+        let default = self.resolve("default").ok().map(|m| m.to_string());
+        let ask = self.config.providers.iter().map(|(name, cfg)| async move {
+            let mut names = cfg.models.clone();
+            let mut problem = None;
+            if online {
+                let limit = Duration::from_secs(15);
+                let r = match self.client(name) {
+                    Ok(c) => tokio::time::timeout(limit, c.models()).await.map_err(|_| "no answer".to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match r {
+                    Ok(Ok(all)) => names.extend(all),
+                    Ok(Err(e)) => problem = Some(format!("{name}: {}", healix_core::redact::redact(&e.to_string()))),
+                    Err(e) => problem = Some(format!("{name}: {e}")),
+                }
+            }
+            (name, cfg.context_window, names, problem)
+        });
+        let (mut out, mut problems, mut seen) = (vec![], vec![], std::collections::HashSet::new());
+        let mut add = |m: String, window: usize| {
+            if seen.insert(m.clone()) {
+                let is = default.as_ref() == Some(&m);
+                out.push(serde_json::json!({"model": m, "context_window": window, "default": is}));
+            }
+        };
+        if let Ok(m) = self.resolve("default") {
+            add(m.to_string(), self.config.providers.get(&m.provider).map_or(0, |p| p.context_window));
+        }
+        for (name, window, names, problem) in futures::future::join_all(ask).await {
+            names.into_iter().for_each(|m| add(format!("{name}/{m}"), window));
+            problems.extend(problem);
+        }
+        (out, problems)
+    }
+
     pub fn stats(&self) -> Vec<ProviderStats> {
         let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());

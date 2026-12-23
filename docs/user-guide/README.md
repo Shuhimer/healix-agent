@@ -59,6 +59,13 @@ prompts, from the latest five prompts and answers. A title that you chose
 stays; an empty one is automatic again. `agent.auto_title` `false` keeps the
 first prompt as the title, `model.tasks.title` names a smaller model.
 
+### Models
+
+Several providers and models can be registered (`models` of a provider).
+`/model` shows them and you choose one for this conversation; Tab asks the
+services for everything they offer. `/model openai/NAME` changes it directly,
+`healix model select` the default for new sessions.
+
 ### Long conversations
 
 The model has limited room. When it fills up, older parts are replaced by a

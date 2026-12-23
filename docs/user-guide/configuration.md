@@ -25,7 +25,7 @@ A longer example is [examples/settings.json](../../examples/settings.json).
 
 | Command | |
 | --- | --- |
-| `healix config import` | takes over `~/.claude/settings.json`, or another file, and lists what it left out |
+| `healix config import` | takes over settings of [other coding agents](#coming-from-another-coding-agent), and lists what it left out |
 | `healix config validate` | finds mistakes, and names keys that have no effect |
 | `healix config set KEY VALUE` | changes one value; `null` removes it. `policy.profile` is short for `healix.policy.profile` |
 | `healix config show` | prints what is in effect |
@@ -136,6 +136,42 @@ the call. Changing the call (`updatedInput`) is not supported and refuses it.
 Keys and passwords are never values but **references**: `env:NAME`,
 `file:/path` or `command:program args`. Values under `env` that look like
 credentials (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`) are ignored.
+
+## Coming from another coding agent
+
+`healix init` looks for other agents and offers what they have. Later
+`healix config import` does the same:
+
+```sh
+healix config import                        # choose, look, say yes
+healix config import --from opencode,pi     # without choosing
+healix config import --from all --dry-run   # only look
+healix config import FILE                   # one file in the format of Claude Code
+```
+
+| From | Files | Taken over |
+| --- | --- | --- |
+| `claude` | `~/.claude`, `~/.claude.json` | model, rules, hooks, variables, MCP servers, skills, commands, `CLAUDE.md` |
+| `opencode` | `~/.config/opencode`, versions 1 and 2 | providers, models, rules, MCP servers, skills, commands, `AGENTS.md` |
+| `pi` | `~/.pi/agent` | providers, models, MCP servers, skills, prompts, `AGENTS.md` |
+| `codex` | `~/.codex` | providers, model, MCP servers, skills, prompts, `AGENTS.md` |
+
+Those files are only read, and only yours: never those of a project. What
+HEALIX already has stays, and a copy of its settings is kept. Everything that is
+not taken over is listed with the reason.
+
+- **Keys** are not copied. A reference says where they are, also inside a file of
+  the other program: if you log out there, the key is missing here.
+- **Logins** of a subscription (Claude, ChatGPT) belong to that program and are
+  not used. You need an API key.
+- **Rules that allow** something without a question, `acceptEdits` and additional
+  directories need a separate yes, or `--allow-rules`. Rules that allow
+  everything are left out.
+- **MCP servers and hooks** start programs. They are shown, and none is started
+  while importing.
+- Rules of OpenCode are in order and the last one wins; here a prohibition
+  always wins. Where that makes a difference the result is stricter, or the rule
+  is left out and named.
 
 ## Coming from config.toml
 

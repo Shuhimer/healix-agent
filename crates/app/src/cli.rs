@@ -461,9 +461,34 @@ pub struct Init {
     /// read_only, interactive, supervised or autonomous
     #[arg(long)]
     pub policy: Option<String>,
+    /// Take over settings of claude, opencode, pi, codex or all
+    #[arg(long, value_delimiter = ',')]
+    pub import: Vec<String>,
+    /// Do not look for other agents
+    #[arg(long, conflicts_with = "import")]
+    pub no_import: bool,
     /// Replace an existing configuration (a copy is kept)
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct Import {
+    /// A settings file in the format of Claude Code, or an old config.toml.
+    /// Default: an old config.toml if there is one, or the agents installed here
+    pub file: Option<PathBuf>,
+    /// claude, opencode, pi, codex or all
+    #[arg(long, value_delimiter = ',', conflicts_with = "file")]
+    pub from: Vec<String>,
+    /// Only show what would be taken over
+    #[arg(long, conflicts_with = "file")]
+    pub dry_run: bool,
+    /// Also take over what allows actions without a question
+    #[arg(long, conflicts_with = "file")]
+    pub allow_rules: bool,
+    /// Do not ask anything
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -477,11 +502,8 @@ pub enum ConfigCmd {
         key: String,
         value: String,
     },
-    /// Take over settings of Claude Code, or an old config.toml
-    Import {
-        /// Default: an old config.toml if there is one, or ~/.claude/settings.json
-        file: Option<std::path::PathBuf>,
-    },
+    /// Take over settings of other coding agents: Claude Code, OpenCode, Pi, Codex
+    Import(Import),
 }
 
 #[derive(Debug, Subcommand)]

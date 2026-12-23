@@ -52,7 +52,7 @@ Upgrades, rollback, services, containers: [installation guide](docs/installation
 ## Start
 
 ```sh
-healix init                      # asks for provider, model and key reference
+healix init                      # takes over other agents' settings, or asks
 healix doctor --online           # checks everything, including the model
 healix                           # a session in the current directory
 healix resume                    # or go on with an earlier one

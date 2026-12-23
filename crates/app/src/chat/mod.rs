@@ -1,7 +1,8 @@
 //! Interactive client of one session.
 
 pub mod history;
-mod screen;
+pub mod models;
+pub(crate) mod screen;
 
 use crate::cli::{NewSession, Op, Slash};
 use crate::connect::{App, Conn, Kind};
@@ -51,6 +52,8 @@ pub enum Outcome {
     Edit(Edit),
     /// The list of earlier sessions.
     History,
+    /// The list of models.
+    Model,
     Dashboard,
     Switcher,
     /// Install the new version and come back to this session.
@@ -797,7 +800,9 @@ impl Chat<'_> {
             self.unstash();
             return self.leave(Outcome::Switch(s));
         }
-        if s.starts_with('/') && !s[1..].contains('/') || s.starts_with("/switch ") || s.starts_with("/attach ") {
+        // `/etc/hosts is wrong` is a prompt, `/model openai/x` is not.
+        let first = s.split_whitespace().next().unwrap_or("");
+        if first.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
             self.save_history(&s);
             return self.slash(&s[1..]);
         }
@@ -1066,6 +1071,7 @@ impl Chat<'_> {
                 self.call("session.release", json!({"session": me}), |_| None);
             }
             "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),
+            "model" if rest.is_empty() && self.can("models") => return self.leave(Outcome::Model),
             "model" if rest.is_empty() => {
                 let all: Vec<String> = self
                     .app
@@ -1368,6 +1374,7 @@ pub async fn session_loop(
                 Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
             },
+            Outcome::Model => models::choose(app, &conn, &session).await,
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}

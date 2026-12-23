@@ -45,3 +45,4 @@ one that replaces it.
 | 0038 | [Servers that a project proposes](docs/adr/0038-servers-that-a-project-proposes.md) |
 | 0039 | [Agents elsewhere through A2A](docs/adr/0039-agents-elsewhere.md) |
 | 0040 | [Undoing changes of files](docs/adr/0040-undoing-changes-of-files.md) |
+| 0041 | [Settings of other agents](docs/adr/0041-settings-of-other-agents.md) |

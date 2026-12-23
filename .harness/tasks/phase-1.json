@@ -146,5 +146,48 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-05",
+    "title": "Settings of other agents, choosing a model",
+    "description": "Take over what Claude Code, OpenCode, Pi and Codex have; choose the model from a list.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-03"
+    ],
+    "acceptance": [
+      "No secret is shown or copied",
+      "Nothing is started or contacted while importing",
+      "What HEALIX already has stays",
+      "What takes away questions needs its own yes",
+      "What is left out is named with a reason"
+    ],
+    "status": "verified",
+    "tests": [
+      "crates/core/src/foreign.rs::claude_code",
+      "crates/core/src/foreign.rs::opencode_of_both_versions",
+      "crates/core/src/foreign.rs::pi_and_codex",
+      "crates/core/src/foreign.rs::what_is_there_stays_and_broken_files_do_not_stop_the_rest",
+      "crates/app/tests/person.rs::settings_of_other_agents_are_taken_over",
+      "crates/app/tests/person.rs::the_first_setup_offers_what_other_agents_have",
+      "crates/app/tests/person.rs::a_model_is_chosen_from_a_list"
+    ],
+    "verify": [
+      "cargo xtask test-sessions"
+    ],
+    "files": [
+      "docs/adr/0041-settings-of-other-agents.md",
+      "crates/core/src/foreign.rs",
+      "crates/app/src/import.rs",
+      "crates/app/src/pick.rs"
+    ],
+    "limitations": [
+      "Tried with files written from documentation, not with those of real installations",
+      "Keys of OpenCode 2 are in a database and are not found"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-23: the listed tests"
+    ]
   }
 ]

@@ -16,6 +16,14 @@ versions follow [Semantic Versioning](https://semver.org/).
   have headers.
 - `.mcp.json` of a project. A server in it is not started or contacted before
   you approve exactly that entry, and exists only for that directory.
+- `healix init` finds Claude Code, OpenCode, Pi and Codex on the computer and
+  offers to take over providers, models, MCP servers, rules, hooks, skills,
+  commands and instructions, after showing them. Later: `healix config import`,
+  with `--from`, `--dry-run` and `--allow-rules`. No key is copied, only where it
+  is; logins of subscriptions stay with their program.
+- `/model` opens a list to choose from. Tab asks the services for all of theirs.
+- `file:PATH#/a/b` refers to a value inside a JSON file.
+- `AGENTS.md` next to the settings applies to every project.
 - Agents elsewhere through the Agent2Agent protocol (A2A 1.0 and 0.3 over
   JSON-RPC): `healix a2a`, `/a2a`, and tools for the agent.
 - `/undo`, `/redo` and `/diff` for what the agent did to files with its file
@@ -37,6 +45,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `/model PROVIDER/NAME` and other commands with a slash in what follows
+  were sent to the model as a prompt.
 - 0.1.1 and 0.1.2 did not say that they had found a new version until the next
   start.
 

@@ -41,6 +41,7 @@ pub const CAPABILITIES: &[&str] = &[
     "undo",
     "shell",
     "mcp",
+    "models",
 ];
 
 /// Requests one connection may have in progress.
@@ -69,7 +70,7 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "command.list" | "command.expand" | "mcp.list" => Read,
+        | "command.list" | "command.expand" | "mcp.list" | "model.list" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -1027,6 +1028,14 @@ impl Server {
                 json!({"text": healix_core::redact::redact(&text::strip_ansi(&t)), "next": next})
             }
             "process.stop" => json!(self.rt.procs.stop(s("id")).await?),
+            "model.list" => {
+                // Asking the services uses this process's keys.
+                if p["online"] == true && conn.role != Role::Operator {
+                    return Err(denied("only an operator may ask the services").into());
+                }
+                let (models, problems) = self.rt.router.models(p["online"] == true).await;
+                json!({"models": models, "problems": problems})
+            }
             "provider.list" => json!(self.rt.router.stats()),
             "resource.snapshot" => self.resources(),
             "tool.list" => {

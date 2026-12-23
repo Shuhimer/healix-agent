@@ -104,7 +104,7 @@ struct File {
 }
 
 /// Keys with an effect, here or in `File`.
-const USED: &[&str] = &[
+pub(crate) const USED: &[&str] = &[
     OWN,
     "$schema",
     "model",

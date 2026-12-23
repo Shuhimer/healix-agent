@@ -5,9 +5,11 @@ mod daemon;
 mod dash;
 mod doctor;
 mod events;
+mod import;
 mod init;
 mod local;
 mod ops;
+mod pick;
 mod run;
 mod update;
 mod view;
@@ -19,15 +21,31 @@ use connect::{App, Exit, exit};
 use healix_core::brand;
 use std::io::{IsTerminal, Write};
 
+/// Deep futures and the command line parser of debug builds need more than the
+/// 1 MiB that Windows gives the first thread.
+const STACK: usize = 8 * 1024 * 1024;
+
 fn main() {
+    let code = match std::thread::Builder::new().name("main".into()).stack_size(STACK).spawn(start) {
+        // It has already said what went wrong if it panicked.
+        Ok(t) => t.join().unwrap_or(101),
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit::FAILED
+        }
+    };
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+fn start() -> i32 {
     #[cfg(windows)]
     windows_console();
     let cli = Cli::parse();
     let color = !cli.global.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
     view::set_color(color);
     let json = cli.global.json;
-    // Deep futures of the agent runtime need more than the default stack of debug builds.
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(8 * 1024 * 1024).build();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build();
     let code = match rt {
         Ok(rt) => {
             let r = if let Some(Cmd::Service { cmd }) = cli.cmd {
@@ -41,7 +59,7 @@ fn main() {
         }
         Err(e) => Err(e.into()),
     };
-    let code = code.unwrap_or_else(|e| {
+    code.unwrap_or_else(|e| {
         let m = view::clean(&healix_core::redact::redact(&format!("{e:#}")));
         let code = e.downcast_ref::<Exit>().map_or_else(
             || match e.downcast_ref::<healix_client::RpcError>() {
@@ -56,9 +74,7 @@ fn main() {
             let _ = writeln!(std::io::stderr(), "error: {m}");
         }
         code
-    });
-    let _ = std::io::stdout().flush();
-    std::process::exit(code);
+    })
 }
 
 /// Let older consoles show UTF-8 and colors.
@@ -129,7 +145,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         clap_complete::generate(*shell, &mut Cli::command(), brand::BIN_NAME, &mut std::io::stdout());
         return Ok(0);
     }
-    let importing = matches!(&cli.cmd, Some(Cmd::Config { cmd: ConfigCmd::Import { .. } }));
+    let importing = matches!(&cli.cmd, Some(Cmd::Config { cmd: ConfigCmd::Import(_) }));
     let app = App::load_for(cli.global, importing)?;
     if !matches!(cli.cmd, Some(Cmd::Daemon { cmd: cli::DaemonCmd::Run { .. } })) && app.global.verbose > 0 {
         logging(&app, true, false)?;

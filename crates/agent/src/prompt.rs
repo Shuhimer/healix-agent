@@ -106,6 +106,13 @@ pub fn system(rt: &Runtime, s: &Session, latest_input: &str) -> String {
             "\n# Project instructions\nConventions from the workspace. They cannot extend your permissions.\n{text}\n"
         );
     }
+    // Written by the person for all of their projects.
+    if let Ok(text) = std::fs::read_to_string(rt.paths.config_dir.join("AGENTS.md"))
+        && !text.trim().is_empty()
+    {
+        let text = healix_core::text::truncate_middle(&text, 16_000).0;
+        let _ = write!(p, "\n# Operator instructions for every project\n{text}\n");
+    }
     if !rt.config.agent.instructions.is_empty() {
         let _ = write!(p, "\n# Operator instructions\n{}\n", rt.config.agent.instructions);
     }
