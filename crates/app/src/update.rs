@@ -218,8 +218,9 @@ fn ask(app: &App, v: &str) -> Result<bool> {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
     let args = [("version", v), ("current", brand::VERSION)];
     eprintln!("{}", view::yellow(&app.lang.tf("update.ask", &args)));
-    eprint!("{} ", app.lang.t("update.choices"));
+    // Before the question: until then the terminal turns Enter into something else.
     crossterm::terminal::enable_raw_mode()?;
+    eprint!("{} ", app.lang.t("update.choices"));
     let answer = loop {
         let k = match read() {
             Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => k,
@@ -228,6 +229,8 @@ fn ask(app: &App, v: &str) -> Result<bool> {
         };
         match k.code {
             KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => break '2',
+            // Enter, pressed before the terminal was ready.
+            KeyCode::Char('j') if k.modifiers.contains(KeyModifiers::CONTROL) => break '2',
             KeyCode::Char(c @ '1'..='3') => break c,
             KeyCode::Char('y') => break '1',
             KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => break '2',

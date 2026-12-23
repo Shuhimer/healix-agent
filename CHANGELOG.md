@@ -31,6 +31,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   so does dropping one on the terminal. The agent can look at images with `read`.
   Set `supports_images` for an `openai_compatible` server whose model takes them.
   An image that a service refuses is left out, and the conversation goes on.
+- Esc twice in an empty input, or `/rewind`, goes back to an earlier prompt: the
+  conversation, the files, or both. The prompt comes back into the input. What
+  commands did is not undone.
 - `/clear` starts an empty conversation instead of only clearing the screen; the
   one before stays in `/resume`. Ctrl+L draws the screen again.
 - Choosing a model, `/login` and editing no longer print the conversation again.
@@ -98,7 +101,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   fails, the program and what ran before are restored.
 - `healix service install --system` on Linux without `--account` made a service
   that could not start.
-- A key pressed at the moment a list opened, such as that of `/model`, could be lost.
+- A key pressed at the moment a list opened, such as that of `/model`, or the
+  question about a new version appeared, could be lost.
+- `/undo` no longer overwrites what you changed between two edits of the same prompt.
+  It and `/redo` change all files of a prompt or none, also after an error or a
+  crash, and are refused while a subagent works.
 - The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.
