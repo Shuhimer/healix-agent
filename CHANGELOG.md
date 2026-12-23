@@ -65,6 +65,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Tab in the list of sessions switches between this directory and everywhere.
 - Skills in `.claude/skills`, also with front matter over several lines or
   without a name. `CLAUDE.md` is read where there is no `AGENTS.md`.
+- `healix service` on macOS, with launchd: for your account, or with `--system` for
+  the machine. It starts the daemon at login or with the machine, and again after a
+  crash. Variables such as `PATH` or keys can stand in `~/.healix/environment`.
 
 ### Changed
 
@@ -80,9 +83,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `healix init` asks neither for a language nor for a permission profile.
 - New versions are no longer installed without asking. `updates.mode` `auto`
   does that as before.
+- `healix service install --system` on Linux and macOS refuses a program that others
+  than root can change, for example one from npm. Install it with
+  `sudo sh install.sh --system` first. Installing a service again keeps `--home` and
+  `--account`; it is refused while another daemon uses the same directory.
 
 ### Fixed
 
+- `uninstall.sh --purge` and `uninstall.ps1 -Purge` delete `.healix` in the home
+  directory, as documented, also if it is a link, and never the home directory or
+  one around it. `uninstall.ps1 -System -Purge` deletes the directory of the service.
+- `install.sh`, `install.ps1`, `healix update --restart` and `healix daemon restart`
+  give a daemon back to the service that ran it. If a step of an installation
+  fails, the program and what ran before are restored.
+- `healix service install --system` on Linux without `--account` made a service
+  that could not start.
 - The dashboard counted tokens of a turn several times until it was refreshed.
 - `/model PROVIDER/NAME` and other commands with a slash in what follows
   were sent to the model as a prompt.
