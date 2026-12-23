@@ -8,6 +8,7 @@ use healix_core::{brand, now, parse_time};
 use healix_platform::{ipc, service, sys};
 use healix_server::{Mode, Options, Server};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -29,10 +30,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             app.say(&json!({"stopped": true}), "daemon stopped");
         }
         DaemonCmd::Restart => {
-            if app.daemon_running().await {
-                stop(app).await?;
-            }
-            let pid = start(app, Duration::from_secs(20)).await?;
+            let pid = restart(app).await?;
             app.say(&json!({"started": true, "pid": pid}), &format!("daemon restarted (process {pid})"));
         }
         DaemonCmd::Status { alive } => {
@@ -222,11 +220,58 @@ pub async fn supervised(app: &App) -> Option<bool> {
     }
 }
 
+/// How to start the daemon again, which belongs back to a service that ran it:
+/// `Some(true)` is the one of the machine. None if this account may not.
+pub fn start_again(supervised: Option<bool>, privileged: bool) -> Option<&'static [&'static str]> {
+    match supervised {
+        None => Some(&["daemon", "start"]),
+        Some(false) => Some(&["service", "start"]),
+        Some(true) if !privileged => None,
+        // Windows has only one kind and ignores this.
+        Some(true) => Some(&["service", "start", "--system"]),
+    }
+}
+
+/// Stop the daemon, and wait until a service that ran it knows of it.
+pub async fn stop_of(app: &App, supervised: Option<bool>) -> Result<()> {
+    stop(app).await?;
+    if let Some(system) = supervised {
+        tokio::task::spawn_blocking(move || service::stop(system)).await??;
+    }
+    Ok(())
+}
+
+/// Stop it, start it as it was started before, and wait until it answers.
+async fn restart(app: &App) -> Result<u32> {
+    let by = supervised(app).await;
+    if start_again(by, sys::is_privileged()).is_none() {
+        bail!(
+            "the daemon belongs to the service of the machine; restart it as administrator with `{0} service stop --system` and `{0} service start --system`",
+            brand::BIN_NAME
+        );
+    }
+    if app.daemon_running().await {
+        stop_of(app, by).await?;
+    }
+    let Some(system) = by else { return start(app, Duration::from_secs(20)).await };
+    tokio::task::spawn_blocking(move || service::start(system)).await??;
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(pid) = daemon_pid(app).await {
+            return Ok(pid);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!("the service was started, but its daemon does not answer; see {}", app.paths.log_dir.display())
+}
+
 /// A service cannot start while a daemon that it does not run uses the same
-/// directory.
-fn no_other_daemon(app: &App, system: bool, default: bool, account: Option<&str>) -> Result<()> {
+/// directory: `home`, or that of its account.
+fn no_other_daemon(app: &App, system: bool, home: Option<&Path>, account: Option<&str>) -> Result<()> {
     let mut app = app.clone();
-    if system && default && cfg!(unix) {
+    if let Some(h) = home {
+        app.paths = healix_core::Paths::under(h);
+    } else if system && cfg!(unix) {
         let home = service::account(account)?.0;
         app.paths = healix_core::Paths::under(&home.join(format!(".{}", brand::BIN_NAME)));
     }
@@ -269,7 +314,8 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             app.check()?;
             let default = app.global.home.is_none() && brand::env("HOME").is_none();
             // sudo on macOS keeps HOME, and these would then be root's in there.
-            if !(default && system && cfg!(target_os = "macos")) {
+            // On Windows the service has a directory of its own, and makes it.
+            if !(default && (cfg!(windows) || system && cfg!(target_os = "macos"))) {
                 app.paths.ensure()?;
             }
             let o = service::InstallOptions {
@@ -285,7 +331,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
                 return Ok(0);
             }
             if o.start {
-                no_other_daemon(app, system, o.home.is_none(), o.account.as_deref())?;
+                no_other_daemon(app, system, o.home.as_deref(), o.account.as_deref())?;
             }
             let at = service::install(&o)?;
             let v = json!({"installed": at, "home": o.home, "account": o.account});
@@ -297,15 +343,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
         }
         ServiceCmd::Start { system } => {
             let r = service::registered(system);
-            let given;
-            let app = match &r.home {
-                Some(h) => {
-                    given = App::load(crate::cli::Global { home: Some(h.clone()), ..app.global.clone() })?;
-                    &given
-                }
-                None => app,
-            };
-            no_other_daemon(app, system, r.home.is_none(), r.account.as_deref())?;
+            no_other_daemon(app, system, r.home.as_deref(), r.account.as_deref())?;
             service::start(system)?;
             app.say(&json!({"started": true}), "service started");
         }
@@ -394,4 +432,17 @@ pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
     }
     // The blocking standard input reader would otherwise keep the process.
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::start_again;
+
+    #[test]
+    fn a_daemon_goes_back_to_its_service() {
+        assert_eq!(start_again(None, false).unwrap(), ["daemon", "start"]);
+        assert_eq!(start_again(Some(false), false).unwrap(), ["service", "start"]);
+        assert_eq!(start_again(Some(true), true).unwrap(), ["service", "start", "--system"]);
+        assert!(start_again(Some(true), false).is_none());
+    }
 }

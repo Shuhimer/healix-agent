@@ -192,13 +192,20 @@ what its account can do.
 Run the installer of the new version. A running daemon is stopped in an orderly
 way and started again, by its service if one ran it; its work continues. With
 `--system` that is only the service of the machine, not a daemon that somebody
-started. The old program is kept:
+started. A service of yours that has another `--home` is restarted as well, since
+it has the same program. The old program is kept:
 
 ```sh
 sh install.sh --rollback         # install.ps1 -Rollback
 sh uninstall.sh                  # keeps configuration and data
 sh uninstall.sh --purge          # deletes them
 ```
+
+If a step fails, what ran before is started again. `--purge` deletes `~/.healix`,
+the directories of versions until 0.1.2, or the one that `HEALIX_HOME` names; if
+it is a link, also what it leads to. With `--system` it deletes only the
+directory of the machine (`/var/lib/healix`, `%ProgramData%\healix`): what a
+service has in the home directory of its account stays.
 
 The database is upgraded when a new version first opens it. An older program
 refuses a newer database, so make a backup before upgrades that you may want to

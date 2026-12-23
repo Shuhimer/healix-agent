@@ -242,6 +242,7 @@
 "update.daemon_blocks" = "Windows does not replace a running program. Use `{program} update --restart` to stop the daemon and start the new one."
 "update.daemon_old" = "The daemon keeps running the old version until `{program} daemon restart`."
 "update.service_of_machine" = "The daemon belongs to the service of the machine. Run `{program} update` alone, then restart the service as administrator."
+"update.service_old" = "Your service runs with another directory and keeps the old version until `{program} service stop` and then `{program} service start`."
 "update.ask" = "HEALIX {version} is available. This is {current}."
 "update.choices" = "1) update now and go on  2) later (Enter)  3) skip this version ›"
 "update.in_chat" = "Version {version} is available. /update installs it and comes back here."

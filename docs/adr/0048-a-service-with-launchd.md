@@ -47,8 +47,12 @@ systemd in some points that matter:
 - On every system, installing again keeps the directory and the account that are
   registered. Installing and starting are refused while a daemon that the
   service does not run has the directory.
+- Without `--account` the unit for systemd names root, since systemd sets `HOME`
+  only for an account that is named.
 - Who runs a daemon is decided by its process number, not by whether a service is
-  registered. `install.sh` and `healix update --restart` give it back to that one.
+  registered. `install.sh`, `healix update --restart` and `healix daemon restart`
+  give it back to that one. A service with another directory has the same program:
+  `install.sh` restarts it too, `healix update` says how to.
   With `--system`, `install.sh` deals with the service alone, because `sudo` may
   lead it to the daemon of whoever called it.
 - `ProcessType` is `Interactive`: otherwise launchd slows down builds that the

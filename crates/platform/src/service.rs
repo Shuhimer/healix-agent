@@ -28,6 +28,8 @@ pub struct ServiceStatus {
     pub detail: String,
 }
 
+const ROOT: &str = "root";
+
 /// What an installation was told to use, for keeping it in the next one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registered {
@@ -44,7 +46,8 @@ fn registered_unit(text: &str) -> Registered {
         if let Some(h) = l.strip_prefix(&home).and_then(|h| h.strip_suffix('"')) {
             r.home = Some(h.replace("%%", "%").into());
         } else if let Some(u) = l.strip_prefix("User=") {
-            r.account = Some(u.into());
+            // What is written if none was given.
+            r.account = Some(u.to_string()).filter(|u| u != ROOT);
         }
     }
     r
@@ -63,7 +66,7 @@ fn registered_command(line: &str) -> Option<PathBuf> {
 /// as, by default root.
 #[cfg(unix)]
 pub fn account(name: Option<&str>) -> Result<(PathBuf, u32)> {
-    let name = name.unwrap_or("root");
+    let name = name.unwrap_or(ROOT);
     let u = nix::unistd::User::from_name(name)?.with_context(|| format!("there is no account {name}"))?;
     Ok((u.dir, u.uid.as_raw()))
 }
@@ -102,6 +105,8 @@ pub fn systemd_unit(o: &InstallOptions) -> String {
     }
     let user = match &o.account {
         Some(u) if o.system => format!("User={u}\n"),
+        // Named, because systemd sets HOME only for a named account.
+        None if o.system => format!("User={ROOT}\n"),
         _ => String::new(),
     };
     let env_file = o
@@ -465,8 +470,12 @@ mod imp {
     }
 
     fn stop_and_wait(s: &Service) -> Result<()> {
-        if s.query_status()?.current_state != ServiceState::Stopped {
-            s.stop()?;
+        let state = s.query_status()?.current_state;
+        if state != ServiceState::Stopped {
+            // One that is ending already refuses to be told again.
+            if state != ServiceState::StopPending {
+                s.stop()?;
+            }
             for _ in 0..60 {
                 if s.query_status()?.current_state == ServiceState::Stopped {
                     return Ok(());
@@ -568,7 +577,11 @@ mod tests {
         };
         let r = registered_unit(&systemd_unit(&o));
         assert_eq!((r.home, r.account), (o.home.take(), o.account.take()));
+        // Without a name systemd would set no HOME, and nothing would start.
+        assert!(systemd_unit(&o).contains("\nUser=root\n"));
         assert_eq!(registered_unit(&systemd_unit(&o)), Registered::default());
+        o.system = false;
+        assert!(!systemd_unit(&o).contains("User="));
         for (line, home) in [
             (r#""C:\Program Files\healix\healix.exe" service run --home "D:\내 data""#, Some(r"D:\내 data")),
             (r"C:\healix.exe service run --home C:\ProgramData\healix", Some(r"C:\ProgramData\healix")),

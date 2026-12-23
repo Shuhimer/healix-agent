@@ -242,6 +242,7 @@
 "update.daemon_blocks" = "Windows에서는 실행 중인 프로그램을 바꿀 수 없습니다. `{program} update --restart`로 데몬을 멈추고 새 버전으로 다시 시작하세요."
 "update.daemon_old" = "데몬은 `{program} daemon restart` 전까지 이전 버전으로 동작합니다."
 "update.service_of_machine" = "데몬이 시스템 전체 서비스로 실행 중입니다. `{program} update`만 실행한 뒤 관리자 권한으로 서비스를 다시 시작하세요."
+"update.service_old" = "서비스가 다른 디렉터리로 실행 중이며, `{program} service stop` 다음에 `{program} service start`를 실행할 때까지 이전 버전으로 동작합니다."
 "update.ask" = "HEALIX 새 버전 {version}이 있습니다. 현재 버전은 {current}입니다."
 "update.choices" = "1) 지금 업데이트하고 계속  2) 나중에 (Enter)  3) 이 버전 건너뛰기 ›"
 "update.in_chat" = "새 버전 {version}이 있습니다. /update 로 설치하고 이 대화로 돌아옵니다."

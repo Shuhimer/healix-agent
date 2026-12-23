@@ -42,27 +42,44 @@ else
         /*) ;;
         *) echo "HOME is not set; configuration and data are not touched" >&2; exit 1 ;;
     esac
+    home=${HOME%/}
+    # As the program does: a relative path does not count.
+    xdg() { case $1 in /*) echo "$1/healix" ;; *) echo "$home/$2/healix" ;; esac; }
     # The last four are from versions until 0.1.2.
-    set -- "${HOME%/}/.healix" "${XDG_CONFIG_HOME:-$HOME/.config}/healix" "${XDG_DATA_HOME:-$HOME/.local/share}/healix" "${XDG_CACHE_HOME:-$HOME/.cache}/healix" "${XDG_STATE_HOME:-$HOME/.local/state}/healix"
+    set -- "$home/.healix" "$(xdg "${XDG_CONFIG_HOME:-}" .config)" "$(xdg "${XDG_DATA_HOME:-}" .local/share)" \
+        "$(xdg "${XDG_CACHE_HOME:-}" .cache)" "$(xdg "${XDG_STATE_HOME:-}" .local/state)"
 fi
+
+real() { CDPATH='' cd -- "$1" 2>/dev/null && pwd -P; }
+case ${HOME:-} in /*) home=$(real "$HOME" || echo "${HOME%/}") ;; *) home='' ;; esac
+# Whether a directory, with links resolved, is recognisably ours.
+ours() {
+    if grep -qs '"healix"' "$1/settings.json" "$1/config/settings.json"; then return 0; fi
+    for f in config.toml config/config.toml healix.db data/healix.db; do
+        if [ -e "$1/$f" ]; then return 0; fi
+    done
+    [ "$(basename "$1")" = healix ] || { [ -n "$home" ] && [ "$1" = "$home/.healix" ]; }
+}
 for d in "$@"; do
+    [ "$d" = / ] || d=${d%/}
     [ -d "$d" ] || continue
-    at=$(CDPATH='' cd -- "$d" && pwd -P)
-    if [ "$at" = / ] || [ "$at" = "$(CDPATH='' cd -- "${HOME:-/}" 2>/dev/null && pwd -P)" ]; then
-        echo "not deleted, because it is no directory of its own: $d" >&2
+    at=$(real "$d") || continue
+    if [ $purge = 0 ]; then
+        echo "kept $d"
         continue
     fi
-    if [ $purge = 1 ]; then
-        # Only directories that are recognisably ours.
-        if grep -qs '"healix"' "$d/settings.json" "$d/config/settings.json" ||
-            [ -e "$d/config.toml" ] || [ -e "$d/config/config.toml" ] || [ -e "$d/healix.db" ] || [ -e "$d/data/healix.db" ] || [ "$(basename "$d")" = healix ] ||
-            { [ -n "${HOME:-}" ] && [ "$d" = "${HOME%/}/.healix" ]; }; then
-            rm -rf "$d"
-            echo "deleted $d"
-        else
-            echo "not deleted, because it does not look like a healix directory: $d" >&2
-        fi
+    # Neither the root, nor the home directory or anything around it.
+    case $home/ in
+        "${at%/}"/*)
+            echo "not deleted, because it is no directory of its own: $d" >&2
+            continue
+            ;;
+    esac
+    if [ "$at" != / ] && ours "$at"; then
+        rm -rf -- "$at"
+        if [ -L "$d" ]; then rm -f -- "$d"; fi
+        echo "deleted $d"
     else
-        echo "kept $d"
+        echo "not deleted, because it does not look like a healix directory: $d" >&2
     fi
 done

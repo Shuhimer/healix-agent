@@ -134,6 +134,60 @@ fn the_service_manager_supervises_the_daemon() {
     }
     let s = service.status();
     assert_eq!(s["installed"], false, "{s}");
+    if service.system {
+        without_settings(&service);
+    }
+}
+
+/// `service install --system` and nothing else: it runs in a directory of its
+/// own, whoever installs it.
+fn without_settings(service: &Service) {
+    let home = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("ProgramData").unwrap()).join("healix")
+    } else {
+        healix_platform::service::account(None).unwrap().0.join(".healix")
+    };
+    assert!(!home.exists(), "{} is in use; this test would change it", home.display());
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            // Windows may hold on to a file for a moment.
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(&self.0).is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    let clean = Clean(home.clone());
+    // Settings of whoever calls it, whose directory must not count.
+    let run = |args: &[&str]| {
+        let mut c = Command::new(&service.exe);
+        c.args(args).env_remove("HEALIX_HOME").stdin(std::process::Stdio::null());
+        c.output().unwrap()
+    };
+    let answers = || run(&["--home", home.to_str().unwrap(), "daemon", "status"]).status.success().then_some(());
+    let ok = |args: &[&str]| {
+        let o = run(args);
+        assert!(o.status.success(), "{args:?}: {o:?}");
+    };
+    ok(&["service", "install", "--system"]);
+    wait("a service without settings answers", answers);
+    // The second time nothing is lost or made up.
+    ok(&["service", "install", "--system"]);
+    wait("it answers again", answers);
+    assert!(home.join("data/healix.db").exists());
+
+    // Restarted by the daemon's own command, it still belongs to the service.
+    ok(&["--home", home.to_str().unwrap(), "daemon", "restart"]);
+    let o = run(&["--json", "service", "status", "--system"]);
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["running"], true, "{s}");
+    ok(&["--home", home.to_str().unwrap(), "service", "status", "--daemon", "--system"]);
+    ok(&["service", "uninstall", "--system"]);
+    assert!(answers().is_none());
+    drop(clean);
 }
 
 /// What only launchd has: its files, repeated steps, stopping during work, a

@@ -161,7 +161,11 @@
       "crates/platform/src/sys.rs::a_program_that_others_can_change_is_recognized",
       "xtask/src/scripts.rs::an_upgrade_leaves_running_what_ran",
       "xtask/src/scripts.rs::registering_a_service_never_ends_without_a_daemon",
-      "xtask/src/scripts.rs::for_the_machine_only_its_service_is_touched"
+      "xtask/src/scripts.rs::for_the_machine_only_its_service_is_touched",
+      "xtask/src/scripts.rs::old_and_new_versions_help_each_other",
+      "xtask/src/scripts.rs::a_failure_in_the_middle_leaves_a_program_that_runs",
+      "xtask/src/scripts.rs::purging_deletes_exactly_the_directories_of_healix",
+      "xtask/src/scripts_windows.rs::purging_deletes_exactly_the_directories_of_healix"
     ],
     "verify": [
       "cargo xtask test-service"
@@ -171,12 +175,14 @@
       "crates/platform/src/service.rs",
       "docs/adr/0048-a-service-with-launchd.md",
       "scripts/install.sh",
-      "xtask/src/scripts.rs"
+      "xtask/src/scripts.rs",
+      "xtask/src/scripts_windows.rs"
     ],
     "limitations": [
       "Not yet run on macOS; written on Linux with a stand-in for launchctl",
       "A session without a desktop, a restart of the Mac and --account have no test on macOS",
-      "No counterpart of systemd's watchdog"
+      "No counterpart of systemd's watchdog",
+      "The PowerShell scripts and their tests were written without PowerShell"
     ],
     "evidence": []
   }

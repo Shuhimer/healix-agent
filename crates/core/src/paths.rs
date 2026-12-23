@@ -161,6 +161,10 @@ fn adopt(old: Paths, root: &Path) -> Paths {
     if lock.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
         return old;
     }
+    // A link stays, and what it leads to is replaced.
+    let place = root;
+    let resolved = if root.is_symlink() { root.canonicalize() } else { Ok(root.to_path_buf()) };
+    let Ok(root) = resolved.as_deref() else { return old };
     // Two files with variables: only a person can tell which one is right.
     if root.join(ENVIRONMENT).exists() && old.config_dir.join(ENVIRONMENT).exists() {
         return old;
@@ -177,7 +181,7 @@ fn adopt(old: Paths, root: &Path) -> Paths {
     ];
     let mut done: Vec<&(PathBuf, PathBuf)> = vec![];
     for m in &moves {
-        if !m.0.exists() {
+        if m.0.symlink_metadata().is_err() {
             continue;
         }
         let made = m.1.parent().map_or(Ok(()), std::fs::create_dir_all);
@@ -188,13 +192,13 @@ fn adopt(old: Paths, root: &Path) -> Paths {
             // Only if it is empty.
             let _ = std::fs::remove_dir(&stage);
             // Perhaps another process was faster.
-            return if used(root) { Paths::under(root) } else { old };
+            return if used(root) { Paths::under(place) } else { old };
         }
         done.push(m);
     }
     let _ = std::fs::remove_dir(&aside);
     private(root);
-    Paths::under(root)
+    Paths::under(place)
 }
 
 fn private(_dir: &Path) {
@@ -280,6 +284,32 @@ mod tests {
         // What appears in the old place later is left alone.
         put(old.config_file());
         assert_eq!(adopt(old, &root).config_dir, root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_empty_directory_stays_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |p: &str| d.path().join(p);
+        let old = Paths {
+            config_dir: at("c"),
+            data_dir: at("s/data"),
+            cache_dir: at("cache"),
+            log_dir: at("s/logs"),
+            runtime_dir: at("r"),
+        };
+        std::fs::create_dir_all(&old.config_dir).unwrap();
+        std::fs::write(old.config_file(), "x").unwrap();
+        let root = at(".healix");
+        // It leads nowhere now, perhaps to a disk that is not there.
+        std::os::unix::fs::symlink(at("disk/healix"), &root).unwrap();
+        assert_eq!(adopt(old.clone(), &root).config_dir, old.config_dir);
+        std::fs::create_dir_all(at("disk/healix")).unwrap();
+        std::fs::write(at("disk/healix").join(ENVIRONMENT), "A=1").unwrap();
+        assert_eq!(adopt(old, &root).config_dir, root);
+        assert!(root.is_symlink() && !at("c").exists());
+        assert!(at("disk/healix/settings.json").exists() && at("disk/healix").join(ENVIRONMENT).exists());
+        assert_eq!(std::fs::read_dir(at("disk")).unwrap().count(), 1);
     }
 
     #[test]

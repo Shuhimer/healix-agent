@@ -24,6 +24,7 @@ $exe = Join-Path $Prefix 'healix.exe'
 $kept = Join-Path $Prefix 'healix.previous.exe'
 $new = Join-Path $PSScriptRoot 'healix.exe'
 $script:restart = $null
+$script:registered = $false
 
 function Test-Daemon {
     if (-not (Test-Path -LiteralPath $exe)) { return $false }
@@ -35,16 +36,25 @@ function Test-Daemon {
 function Stop-Healix {
     $s = Get-Service -Name healix -ErrorAction SilentlyContinue
     if ($s -and $s.Status -eq 'Running') {
-        Stop-Service -Name healix
         $script:restart = 'service'
+        Stop-Service -Name healix
     } elseif (Test-Daemon) {
-        & $exe daemon stop | Out-Null
         $script:restart = 'daemon'
+        & $exe daemon stop | Out-Null
     }
 }
 function Start-Healix {
-    if ($script:restart -eq 'service') { Start-Service -Name healix }
-    elseif ($script:restart -eq 'daemon') { & $exe daemon start | Out-Host }
+    $how = $script:restart
+    $script:restart = $null
+    # The new service may have the same directory, and need a moment.
+    if ($script:registered -and $how -eq 'daemon') {
+        for ($i = 0; $i -lt 5 -and -not (Test-Daemon); $i++) { Start-Sleep -Seconds 1 }
+    }
+    if ($how -eq 'service') { Start-Service -Name healix }
+    elseif ($how -eq 'daemon' -and -not (Test-Daemon)) {
+        & $exe daemon start | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'the daemon does not start again' }
+    }
 }
 # The process may need a moment to let go of its file.
 function Move-Stubborn($from, $to) {
@@ -56,11 +66,16 @@ function Move-Stubborn($from, $to) {
 
 if ($Rollback) {
     if (-not (Test-Path -LiteralPath $kept)) { throw "there is no previous version in $Prefix" }
-    Stop-Healix
-    Move-Stubborn $exe "$kept.new"
-    Move-Stubborn $kept $exe
-    Move-Stubborn "$kept.new" $kept
-    Start-Healix
+    # However this ends, there is a program, and what ran before runs again.
+    try {
+        Stop-Healix
+        Move-Stubborn $exe "$kept.new"
+        Move-Stubborn $kept $exe
+        Move-Stubborn "$kept.new" $kept
+    } finally {
+        if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath "$kept.new")) { Move-Stubborn "$kept.new" $exe }
+        Start-Healix
+    }
     Write-Output "back to $((& $exe version) | Select-Object -First 1)"
     exit 0
 }
@@ -71,23 +86,34 @@ if ($LASTEXITCODE -ne 0) { throw 'this build does not run on this computer' }
 
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 Copy-Item -LiteralPath $new -Destination (Join-Path $Prefix 'healix.new.exe') -Force
-Stop-Healix
-if (Test-Path -LiteralPath $exe) { Move-Stubborn $exe $kept }
-Move-Stubborn (Join-Path $Prefix 'healix.new.exe') $exe
-Start-Healix
-Write-Output "installed $((& $exe version) | Select-Object -First 1) in $Prefix"
-
-if (-not $NoPath) {
-    $scope = if ($System) { 'Machine' } else { 'User' }
-    $path = [Environment]::GetEnvironmentVariable('Path', $scope)
-    if (($path -split ';') -notcontains $Prefix) {
-        [Environment]::SetEnvironmentVariable('Path', (@($path, $Prefix) | Where-Object { $_ }) -join ';', $scope)
-        Write-Output 'added to PATH; open a new terminal to use it'
+$code = 0
+# However this ends, there is a program, and what ran before runs again.
+try {
+    Stop-Healix
+    if (Test-Path -LiteralPath $exe) { Move-Stubborn $exe $kept }
+    Move-Stubborn (Join-Path $Prefix 'healix.new.exe') $exe
+    Write-Output "installed $((& $exe version) | Select-Object -First 1) in $Prefix"
+    if (-not $NoPath) {
+        $scope = if ($System) { 'Machine' } else { 'User' }
+        $path = [Environment]::GetEnvironmentVariable('Path', $scope)
+        if (($path -split ';') -notcontains $Prefix) {
+            [Environment]::SetEnvironmentVariable('Path', (@($path, $Prefix) | Where-Object { $_ }) -join ';', $scope)
+            Write-Output 'added to PATH; open a new terminal to use it'
+        }
     }
+    if ($Service) {
+        # Starts it as well, and there can only be one daemon in a directory.
+        & $exe service install | Out-Host
+        $code = $LASTEXITCODE
+        if ($code -eq 0) {
+            $script:registered = $true
+            if ($script:restart -eq 'service') { $script:restart = $null }
+        }
+    }
+} finally {
+    if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $kept)) { Copy-Item -LiteralPath $kept -Destination $exe }
+    Start-Healix
 }
-if ($Service) {
-    & $exe service install
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+if ($code -ne 0) { exit $code }
 Write-Output 'next: healix init'
 exit 0

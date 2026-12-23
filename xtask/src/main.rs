@@ -6,6 +6,8 @@ mod npm;
 mod package;
 #[cfg(all(test, unix))]
 mod scripts;
+#[cfg(all(test, windows))]
+mod scripts_windows;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};

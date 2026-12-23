@@ -341,18 +341,6 @@ fn end(app: &App) {
     }
 }
 
-/// How to start the daemon again, which belongs back to a service that ran it:
-/// `Some(true)` is the one of the machine. None if this account may not.
-fn start_again(supervised: Option<bool>, privileged: bool) -> Option<&'static [&'static str]> {
-    match supervised {
-        None => Some(&["daemon", "start"]),
-        Some(false) => Some(&["service", "start"]),
-        Some(true) if !privileged => None,
-        // Windows has only one kind and ignores this.
-        Some(true) => Some(&["service", "start", "--system"]),
-    }
-}
-
 /// `healix update`
 pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     if by_agent() {
@@ -388,14 +376,17 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     if running && !restart && cfg!(windows) {
         bail!(Exit(exit::USAGE, app.lang.tf("update.daemon_blocks", &args)));
     }
+    let by = if running { crate::daemon::supervised(app).await } else { None };
+    // A service with another directory has the same program.
+    let apart = by.is_none() && healix_platform::service::status(false).is_ok_and(|s| s.running);
     let mut request = json!({"version": v, "wait": true});
     if running && restart {
         // Asked first: without a right to start it again it would stay off.
-        let how = start_again(crate::daemon::supervised(app).await, healix_platform::sys::is_privileged());
+        let how = crate::daemon::start_again(by, healix_platform::sys::is_privileged());
         let how = how.with_context(|| app.lang.tf("update.service_of_machine", &args))?;
         let mut then = home(app)?;
         then.extend(how.iter().map(ToString::to_string));
-        crate::daemon::stop(app).await?;
+        crate::daemon::stop_of(app, by).await?;
         request["then"] = json!(then);
     }
     npm.request(&request)?;
@@ -403,20 +394,15 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     if running && !restart {
         eprintln!("{}", view::yellow(&app.lang.tf("update.daemon_old", &args)));
     }
+    if apart {
+        eprintln!("{}", view::yellow(&app.lang.tf("update.service_old", &args)));
+    }
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_daemon_goes_back_to_its_service() {
-        assert_eq!(start_again(None, false).unwrap(), ["daemon", "start"]);
-        assert_eq!(start_again(Some(false), false).unwrap(), ["service", "start"]);
-        assert_eq!(start_again(Some(true), true).unwrap(), ["service", "start", "--system"]);
-        assert!(start_again(Some(true), false).is_none());
-    }
 
     #[test]
     fn versions_are_compared_as_numbers() {
