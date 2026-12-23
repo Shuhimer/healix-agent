@@ -338,7 +338,7 @@ fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
 pub async fn decide(link: &Link, id: &str, approve: bool, remember: bool, yes: bool, out: &Out<'_>) -> Result<Value> {
     let a = link.get("approval.get", json!({"id": id})).await?;
     if approve && !yes {
-        (out.write)(&view::approval(&a));
+        (out.write)(&view::approval(&a, healix_core::Lang::En));
         match out.confirm {
             Some(ask) if ask("Approve exactly this action?") => {}
             Some(_) => bail!(Exit(exit::DECLINED, "not approved; the request is still open".into())),
@@ -435,7 +435,9 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         }),
         Op::Approval { cmd } => match cmd {
             ApprovalCmd::List { all } => get!("approval.list", json!({"all": all}), view::approvals),
-            ApprovalCmd::Show { id } => get!("approval.get", json!({"id": id}), view::approval),
+            ApprovalCmd::Show { id } => {
+                get!("approval.get", json!({"id": id}), |a| view::approval(a, healix_core::Lang::En))
+            }
             ApprovalCmd::Approve { id, remember, yes } => {
                 let v = decide(link, &id, true, remember, yes, out).await?;
                 out.done(&v, "approved");

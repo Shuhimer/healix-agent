@@ -327,7 +327,8 @@ impl Ui {
             && target.host == host
             && e.payload["id"] == target.id.as_str()
         {
-            *closed = Some(format!("{} ({})", str(&e.payload, "status"), clean(str(&e.payload, "decided_by"))));
+            let status = self.lang.word("dash.state", str(&e.payload, "status"));
+            *closed = Some(format!("{status} ({})", clean(str(&e.payload, "decided_by"))));
         }
         let gone = matches!(&u, Update::State(s) if !s.is_live());
         let events_only = matches!(&u, Update::Event(e) if e.kind.starts_with("message.") || e.kind == "usage");
@@ -545,7 +546,7 @@ impl Ui {
                 self.modal = Some(Modal::Review {
                     target: target.clone(),
                     word: danger.then(|| target.host.clone()),
-                    closed: (str(&v, "status") != "pending").then(|| str(&v, "status").to_string()),
+                    closed: (str(&v, "status") != "pending").then(|| self.lang.word("dash.state", str(&v, "status"))),
                     detail: v,
                     choice: 0,
                     input: Editor::default(),
@@ -957,7 +958,10 @@ impl Ui {
                 let all = self
                     .sessions()
                     .into_iter()
-                    .map(|r| (format!("{}  {}", self.label(&r), str(&self.item(&r), "state")), Pick::Session(r)))
+                    .map(|r| {
+                        let state = self.lang.word("dash.state", str(&self.item(&r), "state"));
+                        (format!("{}  {state}", self.label(&r)), Pick::Session(r))
+                    })
                     .collect();
                 self.modal =
                     Some(Modal::Choose { title: self.t("dash.switcher"), input: Editor::default(), all, index: 0 });
@@ -1391,7 +1395,7 @@ impl Ui {
                 rows::short(&r.id)
             ),
         ];
-        let state = rows::state(h, r.kind, &v);
+        let state = self.lang.word("dash.state", &rows::state(h, r.kind, &v));
         lines.push(format!("{}: {state}", self.t("dash.col.state")));
         if r.kind == Kind::Session {
             let n = h.count(Kind::Task, |t| t["session"] == r.id.as_str() && !finished(str(t, "state")));

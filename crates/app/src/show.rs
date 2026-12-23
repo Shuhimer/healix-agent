@@ -1,7 +1,7 @@
 //! Tool calls, changes of files and requests for approval, for people.
 use crate::markdown::wrap;
 use crate::view::{bold, cell, clean, cyan, dim, green, red, yellow};
-use healix_core::text;
+use healix_core::{Lang, text};
 use serde_json::Value;
 
 /// Lines of a change that are shown at once.
@@ -90,7 +90,14 @@ pub struct Block {
 
 /// A finished call. `call` is missing if it was refused before it began, then
 /// `asked` may know what it was. `width` 0 leaves lines as they are.
-pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value, ok: bool, width: usize) -> Block {
+pub fn finished(
+    call: Option<&Call>,
+    asked: Option<(String, String)>,
+    p: &Value,
+    ok: bool,
+    width: usize,
+    lang: Lang,
+) -> Block {
     let tool = clean(p["tool"].as_str().unwrap_or(""));
     let (tool, summary) = match (call, asked) {
         (Some(c), _) => (c.tool.clone(), c.summary.clone()),
@@ -101,7 +108,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     let took = if ms >= 1000 { dim(&format!(" ({:.1}s)", ms as f64 / 1000.0)) } else { String::new() };
     let top = format!("{} {}{took}", if ok { green("●") } else { red("●") }, head(&tool, &summary));
     let preview = clean(p["preview"].as_str().unwrap_or(""));
-    let brief = clean(p["brief"].as_str().unwrap_or(""));
+    let brief = lang.result(&clean(p["brief"].as_str().unwrap_or("")));
     let program = is_program(&tool);
     let all: Vec<String> = if p["diff"] == true {
         let mut v = vec![brief.clone()];
@@ -115,7 +122,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
         if !ok {
             v.push(red(end));
         } else if v.is_empty() {
-            v.push(dim("(no output)"));
+            v.push(dim(&lang.t("chat.no_output")));
         }
         v
     } else if !ok {
@@ -149,7 +156,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
         body.extend(all.iter().map(&mut fit));
     } else {
         body.extend(all.iter().take(from).map(&mut fit));
-        body.push(dim(&format!("… +{} lines (Ctrl+O)", total.saturating_sub(from + to))));
+        body.push(dim(&lang.tf("chat.more_lines", &[("n", &total.saturating_sub(from + to).to_string())])));
         body.extend(all[all.len().saturating_sub(to)..].iter().map(&mut fit));
         cut = true;
     }
@@ -164,7 +171,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     let full = cut.then(|| {
         let mut all = all.clone();
         if total > all.len() {
-            all.push(dim(&format!("… +{} lines, which only the model has", total - all.len())));
+            all.push(dim(&lang.tf("chat.more_for_model", &[("n", &(total - all.len()).to_string())])));
         }
         // A command is shown whole as well.
         if summary.lines().count() > 1 || text::width(&summary) > 200 {
@@ -216,7 +223,7 @@ fn diff(d: &str) -> Vec<String> {
 }
 
 /// What is to be approved: all of it, and in a line where and how risky.
-pub fn request(a: &Value, width: usize) -> (String, String) {
+pub fn request(a: &Value, width: usize, lang: Lang) -> (String, String) {
     let c = &a["context"];
     let tool = clean(a["tool"].as_str().unwrap_or(""));
     let summary = clean(c["summary"].as_str().unwrap_or(""));
@@ -265,8 +272,10 @@ pub fn request(a: &Value, width: usize) -> (String, String) {
     let mut meta = vec![risk];
     let host = if a["hostname"].is_null() { &c["host"] } else { &a["hostname"] };
     let who = Value::from(format!("{}@{}", cell(&c["user"]), cell(host)));
-    let about = [&a["reason"], &c["reason_detail"], &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
-    meta.extend(about.iter().filter(|v| !v.is_null() && **v != "").map(|v| dim(&cell(v))));
+    let why = |v: &Value| v.as_str().map_or_else(|| v.clone(), |s| Value::from(lang.reason(s)));
+    let about =
+        [&why(&a["reason"]), &why(&c["reason_detail"]), &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
+    meta.extend(about.iter().filter(|v| !v.is_null() && ***v != "").map(|v| dim(&cell(v))));
     (lines.join("\n"), wrap(&meta.join(&dim(" · ")), width, 0))
 }
 
@@ -284,20 +293,20 @@ mod tests {
         let mut c = call("shell", "seq 30");
         c.push("한\u{1b}[2J");
         c.push(&(1..=30).map(|n| format!("{n}\n")).collect::<String>());
-        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80);
+        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80, Lang::En);
         assert!(b.text.starts_with("● Run seq 30\n  ⎿ 한1\n") && b.text.contains("… +22 lines"), "{}", b.text);
         assert!(b.text.ends_with("30") && !b.text.contains("exit") && !b.text.contains('\u{1b}'));
         let full = b.full.unwrap();
         assert!((1..=30).all(|n| full.contains(&n.to_string())));
-        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 3]"}), false, 80);
+        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 3]"}), false, 80, Lang::En);
         assert!(b.text.ends_with("[exit 3]"));
         // Results of other tools in a few words.
         let p = json!({"tool": "read", "preview": "    1\ta\n    2\tb", "brief": "2 lines", "lines": 2});
-        let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80);
+        let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80, Lang::En);
         assert_eq!(b.text, "● Read a.txt\n  ⎿ 2 lines");
         assert!(b.small && b.full.unwrap().contains("2\tb"));
         // From a daemon that says less.
-        let b = finished(None, None, &json!({"tool": "x", "preview": "one"}), true, 80);
+        let b = finished(None, None, &json!({"tool": "x", "preview": "one"}), true, 80, Lang::En);
         assert_eq!((b.text.as_str(), b.full.is_none()), ("● x\n  ⎿ one", true));
     }
 
@@ -311,7 +320,7 @@ mod tests {
     fn a_request_leaves_nothing_out() {
         let a = json!({"tool": "shell", "risk": "R3", "reason": "why", "args": {"command": "a\nrm b", "cwd": "/x", "env": {"K": "v"}},
             "context": {"summary": "a; rm b", "host": "h", "user": "u", "workspace": "/w"}});
-        let (what, meta) = request(&a, 80);
+        let (what, meta) = request(&a, 80, Lang::En);
         for part in ["  a\n", "  rm b", "cwd: /x", r#"{"K":"v"}"#] {
             assert!(what.contains(part), "{part}: {what}");
         }
@@ -319,10 +328,25 @@ mod tests {
         // Without a diff the arguments are all there is.
         let mut a = json!({"tool": "edit", "risk": "R2", "args": {"path": "f", "old": "1", "new": "2", "all": true},
             "context": {"summary": "edit f"}});
-        assert_eq!(request(&a, 80).0, "Edit f\n  old: 1\n  new: 2\n  all: true");
+        assert_eq!(request(&a, 80, Lang::En).0, "Edit f\n  old: 1\n  new: 2\n  all: true");
         a["context"]["diff"] = json!("@@ -1 +1 @@\n-1\n+2\n");
-        assert_eq!(request(&a, 80).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
+        assert_eq!(request(&a, 80, Lang::En).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
         a["args"]["path"] = json!("elsewhere");
-        assert!(request(&a, 80).0.contains("path: elsewhere"));
+        assert!(request(&a, 80, Lang::En).0.contains("path: elsewhere"));
+    }
+
+    #[test]
+    fn what_the_program_says_is_in_the_interface_language() {
+        let a = json!({"tool": "edit", "risk": "R2", "reason": "changes a file", "args": {"path": "f"},
+            "context": {"summary": "edit f", "host": "h", "user": "u", "workspace": "/w"}});
+        assert_eq!(request(&a, 80, Lang::Ko).1, "R2 · 파일을 변경합니다 · u@h · /w");
+        assert_eq!(request(&a, 80, Lang::En).1, "R2 · changes a file · u@h · /w");
+        let p = json!({"tool": "read", "preview": "a", "brief": "10 lines", "lines": 10});
+        let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80, Lang::Ko);
+        assert_eq!(b.text, "● Read a.txt\n  ⎿ 10줄");
+        assert!(b.full.unwrap().contains("… +9줄은 모델만"));
+        let c = call("shell", "true");
+        let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80, Lang::Ko);
+        assert!(b.text.ends_with("(출력 없음)"), "{}", b.text);
     }
 }

@@ -94,7 +94,7 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
 
 /// `key  value` lines for the given fields that are present.
 pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
-    let w = keys.iter().map(|(_, l)| l.len()).max().unwrap_or(0);
+    let w = keys.iter().map(|(_, l)| healix_core::text::width(l)).max().unwrap_or(0);
     keys.iter()
         .filter(|(k, _)| !v[*k].is_null() && v[*k] != "" && !v[*k].as_array().is_some_and(|a| a.is_empty()))
         .map(|(k, l)| {
@@ -103,7 +103,8 @@ pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
             } else {
                 cell(&v[*k])
             };
-            format!("{}  {x}", dim(&format!("{l:w$}")))
+            let pad = " ".repeat(w - healix_core::text::width(l));
+            format!("{}  {x}", dim(&format!("{l}{pad}")))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -298,7 +299,7 @@ pub fn approvals(v: &Value) -> String {
 }
 
 /// Everything a person needs to decide.
-pub fn approval(a: &Value) -> String {
+pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     let c = &a["context"];
     let mut flat = a.clone();
     for k in ["summary", "workspace", "user", "reason_detail", "kubernetes_context", "impact"] {
@@ -306,30 +307,37 @@ pub fn approval(a: &Value) -> String {
             flat[k] = c[k].clone();
         }
     }
-    let mut s = fields(
-        &flat,
-        &[
-            ("id", "Approval"),
-            ("status", "Status"),
-            ("hostname", "Host"),
-            ("server_id", "Daemon"),
-            ("session_name", "Session"),
-            ("workspace", "Directory"),
-            ("user", "Runs as"),
-            ("kubernetes_context", "Kubernetes"),
-            ("tool", "Tool"),
-            ("summary", "Action"),
-            ("risk", "Risk"),
-            ("reason", "Reason"),
-            ("impact", "Impact"),
-            ("requested_at", "Requested"),
-            ("expires_at", "Expires"),
-            ("decided_by", "Decided by"),
-        ],
-    );
+    if let Some(r) = a["reason"].as_str() {
+        flat["reason"] = lang.reason(r).into();
+    }
+    if let Some(s) = a["status"].as_str() {
+        flat["status"] = lang.word("dash.state", s).into();
+    }
+    let labels: Vec<(&str, String)> = [
+        "id",
+        "status",
+        "hostname",
+        "server_id",
+        "session_name",
+        "workspace",
+        "user",
+        "kubernetes_context",
+        "tool",
+        "summary",
+        "risk",
+        "reason",
+        "impact",
+        "requested_at",
+        "expires_at",
+        "decided_by",
+    ]
+    .into_iter()
+    .map(|k| (k, lang.t(&format!("approval.field.{k}"))))
+    .collect();
+    let mut s = fields(&flat, &labels.iter().map(|(k, l)| (*k, l.as_str())).collect::<Vec<_>>());
     s.push_str(&format!(
         "\n{}\n{}",
-        dim("Exact arguments"),
+        dim(&lang.t("approval.field.args")),
         clean(&serde_json::to_string_pretty(&a["args"]).unwrap_or_default())
     ));
     s

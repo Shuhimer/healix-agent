@@ -68,6 +68,77 @@ impl Lang {
         table.get(key).or_else(|| EN.get(key)).cloned().unwrap_or_else(|| key.to_string())
     }
 
+    /// A state, activity or kind of the protocol, for people. English shows
+    /// the word of the protocol, as does a word that has no text.
+    pub fn word(self, group: &str, word: &str) -> String {
+        if self == Lang::En {
+            return word.into();
+        }
+        let key = format!("{group}.{word}");
+        Some(self.t(&key)).filter(|t| *t != key).unwrap_or_else(|| word.into())
+    }
+
+    /// Why something needs approval, for display. The daemon says it in
+    /// English and stores it so; a reason that is not known here, from another
+    /// version or from a hook, stays as it is.
+    pub fn reason(self, reason: &str) -> String {
+        match self {
+            Lang::En => reason.into(),
+            _ => self.known_reason(reason).unwrap_or_else(|| reason.into()),
+        }
+    }
+
+    fn known_reason(self, reason: &str) -> Option<String> {
+        if let Some(rest) = reason.strip_prefix("elevated privileges; ") {
+            return Some(format!("{}; {}", self.t("reason.elevated_privileges"), self.reason(rest)));
+        }
+        self.phrase(reason).or_else(|| {
+            // `python3: not known to be read-only`
+            let named = reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.phrase(r)?)));
+            // What a hook added stays after the reason.
+            named.or_else(|| reason.split_once("; ").and_then(|(a, b)| Some(format!("{}; {b}", self.known_reason(a)?))))
+        })
+    }
+
+    /// One phrase: a fixed one, or one with a part that varies.
+    fn phrase(self, s: &str) -> Option<String> {
+        let mut key = String::from("reason.");
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() {
+                key.push(c.to_ascii_lowercase());
+            } else if !key.ends_with(['_', '.']) {
+                key.push('_');
+            }
+        }
+        let key = key.trim_end_matches('_');
+        if EN.get(key).is_some_and(|v| v == s) {
+            return Some(self.t(key));
+        }
+        EN.iter().filter(|(k, _)| k.starts_with("reason.")).find_map(|(k, v)| {
+            let (before, rest) = v.split_once('{')?;
+            let (name, after) = rest.split_once('}')?;
+            let value = s.strip_prefix(before)?.strip_suffix(after).filter(|v| !v.is_empty())?;
+            Some(self.tf(k, &[(name, value)]))
+        })
+    }
+
+    /// The short result that the daemon gives of a call, such as `10 lines`.
+    pub fn result(self, brief: &str) -> String {
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let words: Vec<&str> = brief.split(' ').collect();
+        match words.as_slice() {
+            _ if self == Lang::En => brief.into(),
+            [n, what @ ("lines" | "files" | "matches")] if number(n) => self.tf(&format!("result.{what}"), &[("n", n)]),
+            ["lines", range, "of", total] if number(total) => match range.split_once('-') {
+                Some((from, to)) if number(from) && number(to) => {
+                    self.tf("result.range", &[("from", from), ("to", to), ("total", total)])
+                }
+                _ => brief.into(),
+            },
+            _ => brief.into(),
+        }
+    }
+
     /// Translate and substitute `{name}` placeholders.
     pub fn tf(self, key: &str, args: &[(&str, &str)]) -> String {
         args.iter().fold(self.t(key), |s, (k, v)| s.replace(&format!("{{{k}}}"), v))
@@ -91,6 +162,39 @@ mod tests {
             assert_eq!(holes(v), holes(ko), "placeholders differ in {k}");
         }
         assert_eq!(EN.len(), KO.len());
+    }
+
+    #[test]
+    fn reasons_and_results_are_translated_only_for_display() {
+        let ko = |s: &str| Lang::Ko.reason(s);
+        for (s, has) in [
+            ("changes a file", "파일"),
+            ("python3: not known to be read-only", "python3: "),
+            ("find: -exec acts on files", "find: -exec"),
+            ("systemctl enable: high impact", "systemctl enable: "),
+            ("elevated privileges; rm: high impact", "; rm: "),
+            ("/etc/a: b is outside the workspace", "/etc/a: b"),
+            ("the rule shell(echo a: b) asks for approval", "shell(echo a: b)"),
+            ("classified R3 by configuration", "R3"),
+            ("another agent may act on it; classified R4 by configuration", "R4"),
+            ("changes a file; said by a hook", "; said by a hook"),
+        ] {
+            let t = ko(s);
+            assert!(t != s && t.contains(has) && Lang::detect(&t) == Lang::Ko, "{s}: {t}");
+            assert_eq!(Lang::En.reason(s), s);
+        }
+        for s in ["", "a reason of a newer daemon", "tool: something new; and more", "changes a file now"] {
+            assert_eq!(ko(s), s);
+        }
+        assert_eq!(Lang::Ko.result("10 lines"), "10줄");
+        assert_eq!(Lang::Ko.result("lines 1-9 of 20"), "20줄 중 1-9줄");
+        for s in ["+1 -2", "image/png, 2x2", "many lines"] {
+            assert_eq!(Lang::Ko.result(s), s);
+        }
+        assert_eq!(Lang::En.result("10 lines"), "10 lines");
+        assert_eq!(Lang::En.word("chat.doing", "waiting_for_model"), "waiting_for_model");
+        assert_eq!(Lang::Ko.word("chat.doing", "waiting_for_model"), "생각 중");
+        assert_eq!(Lang::Ko.word("chat.doing", "shell"), "shell");
     }
 
     #[test]

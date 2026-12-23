@@ -594,7 +594,7 @@ impl Chat<'_> {
     /// What stands above the input: a request, calls that run, unfinished text.
     fn above(&self, width: usize, height: usize) -> String {
         if let Some(a) = self.approvals.front() {
-            let (what, about) = crate::show::request(a, width);
+            let (what, about) = crate::show::request(a, width, self.app.lang);
             let about: Vec<&str> = about.lines().collect();
             let rows = screen::wrap(&what, width);
             let room = height.saturating_sub(about.len() + 9).max(3);
@@ -1066,7 +1066,9 @@ impl Chat<'_> {
     /// the one before.
     fn expand(&mut self) {
         let t = match self.approvals.front() {
-            Some(a) => Some(format!("{}\n{}", yellow(&self.t("chat.approval_required")), view::approval(a))),
+            Some(a) => {
+                Some(format!("{}\n{}", yellow(&self.t("chat.approval_required")), view::approval(a, self.app.lang)))
+            }
             None => self.seen.full.pop(),
         };
         let t = t.unwrap_or_else(|| dim(&self.t("chat.expand_none")));
@@ -1653,21 +1655,25 @@ impl Chat<'_> {
                     let m = self.t("chat.background_needs_daemon");
                     self.print(yellow(&m));
                 }
-                self.call("task.submit", json!({"session": me, "prompt": rest, "background": true}), |v| {
-                    Some(dim(&format!("{} {}", view::short(&v["id"]), view::cell(&v["state"]))))
+                let lang = self.app.lang;
+                self.call("task.submit", json!({"session": me, "prompt": rest, "background": true}), move |v| {
+                    let state = lang.word("dash.state", &view::cell(&v["state"]));
+                    Some(dim(&format!("{} {state}", view::short(&v["id"]))))
                 });
             }
             "foreground" | "fg" => {
                 let id = some(rest).or_else(|| self.running.as_ref().map(|r| r.0.clone()));
                 match id {
                     Some(id) => self.query("task.get", json!({"id": id}), |v| view::task(&v)),
-                    None => self.print(dim("(none)")),
+                    None => self.print(dim(&self.t("chat.note.none"))),
                 }
             }
             "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
             "cancel" => match (rest, self.running.is_some()) {
-                ("", _) => self
-                    .call("session.interrupt", json!({"session": me}), |v| v["task"].is_null().then(|| dim("(none)"))),
+                ("", _) => self.call("session.interrupt", json!({"session": me}), {
+                    let none = self.t("chat.note.none");
+                    move |v| v["task"].is_null().then(|| dim(&none))
+                }),
                 (id, _) => self.call("task.cancel", json!({"id": id}), |_| None),
             },
             "pause" if rest.is_empty() => self.call("session.pause", json!({"session": me}), |_| None),
@@ -1676,7 +1682,9 @@ impl Chat<'_> {
                 return self.leave(Outcome::History);
             }
             "resume" if rest.is_empty() => {
-                self.call("session.resume", json!({"session": me}), |v| Some(dim(&view::cell(&v["state"]))))
+                let lang = self.app.lang;
+                let state = move |v: Value| Some(dim(&lang.word("dash.state", &view::cell(&v["state"]))));
+                self.call("session.resume", json!({"session": me}), state)
             }
             "resume" => return self.leave(Outcome::Switch(rest.into())),
             "jobs" => return self.slash("process list"),
@@ -1751,9 +1759,12 @@ impl Chat<'_> {
                 let m = self.t("chat.busy");
                 self.print(yellow(&m));
             }
-            "compact" => self.call("session.compact", json!({"session": me, "focus": rest}), |v| {
-                (v["compacted"] != true).then(|| dim("(nothing to shorten)"))
-            }),
+            "compact" => {
+                let nothing = self.t("chat.note.nothing_to_shorten");
+                self.call("session.compact", json!({"session": me, "focus": rest}), move |v| {
+                    (v["compacted"] != true).then(|| dim(&nothing))
+                })
+            }
             "approvals" if rest.is_empty() => return self.slash("approval list"),
             "incidents" if rest.is_empty() => return self.slash("incident list"),
             "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
