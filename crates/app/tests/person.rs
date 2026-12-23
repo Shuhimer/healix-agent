@@ -1017,13 +1017,13 @@ fn a_person_chooses_what_stands_under_the_input() {
         v["healix"]["status_line"]["items"].clone()
     };
     let t = e.tui(&[]);
-    t.wait("⎇ feature/x");
+    t.wait("git:feature/x");
     t.line("/statusline");
     t.wait("What stands under the input");
     // The first is the mode.
     t.send(" \r");
     t.wait("What stands under the input state, model");
-    t.wait("⎇ feature/x");
+    t.wait("git:feature/x");
     assert_eq!(items(), json!(["state", "model", "branch", "context", "work", "hints"]));
     let last = |s: String| s.trim_end().lines().last().unwrap_or("").to_string();
     assert!(!last(t.screen()).contains("(Shift+Tab)"), "{}", t.screen());

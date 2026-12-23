@@ -23,12 +23,13 @@ const LINES: usize = 5;
 /// What goes first when the terminal is narrow. The mode never does.
 const LEAST: [&str; 12] = [
     "hints",
+    // The longest; without it the others usually fit.
+    "directory",
     "version",
     "host",
     "session",
     "cache",
     "tokens",
-    "directory",
     "branch",
     "model",
     "work",
@@ -335,7 +336,7 @@ impl Chat<'_> {
             },
             "model" => dim(&view::cell(&i["model"])),
             "directory" => dim(&self.workspace()),
-            "branch" => dim(&format!("⎇ {}", self.bar.branch.name.as_ref()?)),
+            "branch" => dim(&format!("git:{}", self.bar.branch.name.as_ref()?)),
             "context" => {
                 let p = self.context_used()?;
                 let t = format!("{} {p:.0}%", self.t("chat.context"));
