@@ -276,6 +276,19 @@ pub enum McpCmd {
     },
 }
 
+#[derive(Debug, Subcommand, Clone)]
+pub enum HooksCmd {
+    /// Hooks for this directory, and which of them run
+    List,
+    /// Let the hooks run that the settings of this project contain
+    Allow {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Refuse the hooks of this project
+    Forbid,
+}
+
 /// `NAME=VALUE` or, as headers are written, `NAME: VALUE`.
 fn pair(s: &str) -> Result<(String, String), String> {
     let at = s.find(['=', ':']).filter(|i| *i > 0).ok_or("expected NAME=VALUE")?;
@@ -757,6 +770,11 @@ pub enum Op {
     Mcp {
         #[command(subcommand)]
         cmd: McpCmd,
+    },
+    /// Programs and addresses that hear of events, yours and those of a project
+    Hooks {
+        #[command(subcommand)]
+        cmd: Option<HooksCmd>,
     },
     /// Commands you can use in a conversation, your own included
     Commands,

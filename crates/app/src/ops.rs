@@ -5,6 +5,7 @@ use crate::events::Printer;
 use crate::view;
 use anyhow::{Context, Result, bail};
 use healix_client::{Feed, Filter, Link};
+use healix_core::Lang;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ pub struct Out<'a> {
     pub write: &'a (dyn Fn(&str) + Sync),
     /// The directory or session that is meant if none is named.
     pub place: Value,
+    pub lang: Lang,
 }
 impl Out<'_> {
     fn put(&self, v: &Value, text: impl FnOnce(&Value) -> String) {
@@ -145,6 +147,61 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
         }
         McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!("servers are added and removed on this machine only"),
     }
+    Ok(0)
+}
+
+pub fn hooks_list(l: Lang, v: &Value) -> String {
+    let mut all = v["hooks"].clone();
+    for h in all.as_array_mut().into_iter().flatten() {
+        let state = format!("hooks.state.{}", view::cell(&h["state"]));
+        h["state"] = json!(l.t(&state));
+        if h["async"] == true {
+            h["runs"] = json!(format!("{} (async)", h["runs"].as_str().unwrap_or("")));
+        }
+    }
+    let mut t = view::list(
+        &all,
+        &[("event", "EVENT"), ("matcher", "MATCHER"), ("source", "FROM"), ("state", "STATE"), ("runs", "RUNS")],
+    );
+    for n in v["unused"].as_array().into_iter().flatten() {
+        t.push_str(&view::dim(&format!("\n{}", view::cell(n))));
+    }
+    let p = &v["project"];
+    for f in p["files"].as_array().into_iter().flatten() {
+        t.push_str(&view::dim(&format!("\n{}", l.tf("hooks.file", &[("file", &view::cell(f))]))));
+    }
+    if let Some(e) = p["problem"].as_str() {
+        t.push_str(&view::yellow(&format!("\n{}", l.tf("hooks.problem", &[("why", &view::clean(e))]))));
+    } else if matches!(p["state"].as_str(), Some("unapproved" | "changed")) {
+        t.push_str(&view::yellow(&format!("\n{}", l.t(&format!("hooks.waiting.{}", view::cell(&p["state"]))))));
+    }
+    t
+}
+
+async fn hooks(link: &Link, cmd: HooksCmd, out: &Out<'_>) -> Result<i32> {
+    let l = out.lang;
+    let v = link.get("hooks.list", out.place.clone()).await?;
+    let (allow, yes) = match cmd {
+        HooksCmd::List => {
+            out.put(&v, |v| hooks_list(l, v));
+            return Ok(0);
+        }
+        HooksCmd::Allow { yes } => (true, yes),
+        HooksCmd::Forbid => (false, true),
+    };
+    let p = &v["project"];
+    if p.is_null() {
+        bail!("{}", l.t("hooks.none"));
+    }
+    let theirs: Vec<&Value> =
+        v["hooks"].as_array().into_iter().flatten().filter(|h| h["source"] == "project").collect();
+    let q = format!("{}\n{}", hooks_list(l, &json!({"hooks": theirs, "project": p})), l.t("hooks.ask"));
+    if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
+        bail!(Exit(exit::USAGE, "not allowed; confirm, or use --yes".into()));
+    }
+    let p = json!({"fingerprint": p["fingerprint"], "allow": allow});
+    let v = link.act("hooks.decide", merge(out.place.clone(), p)).await?;
+    out.done(&v, &l.t(if allow { "hooks.allowed" } else { "hooks.refused" }));
     Ok(0)
 }
 
@@ -766,6 +823,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             MemoryCmd::Delete { id } => act!("memory.delete", json!({"id": id}), "deleted"),
         },
         Op::Mcp { cmd } => return mcp(link, cmd, out).await,
+        Op::Hooks { cmd } => return hooks(link, cmd.unwrap_or(HooksCmd::List), out).await,
         Op::Commands => get!("command.list", out.place.clone(), commands),
         Op::Tools => get!("tool.list", json!({}), |v| view::list(
             v,

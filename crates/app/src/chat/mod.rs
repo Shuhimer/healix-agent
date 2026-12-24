@@ -198,6 +198,8 @@ const HELP: &[(&str, &str)] = &[
     ("/commands", "chat.help.commands"),
     ("/mcp", "chat.help.mcp"),
     ("/mcp approve|deny NAME", "chat.help.mcp_decide"),
+    ("/hooks", "chat.help.hooks"),
+    ("/hooks allow|forbid", "chat.help.hooks_decide"),
     ("/a2a", "chat.help.a2a"),
     ("/update", "chat.help.update"),
     ("/approvals", "chat.help.approvals"),
@@ -284,6 +286,8 @@ struct Chat<'a> {
 }
 
 /// Name and fingerprint. An answer counts for what the person has seen.
+/// Its key for the hooks of the project; no server can have this name.
+const HOOKS: &str = "/hooks";
 type Proposed = Arc<std::sync::Mutex<HashMap<String, Value>>>;
 
 /// Where a session is, for people: `local/backend`.
@@ -817,6 +821,15 @@ impl Chat<'_> {
                         .map(|c| (view::cell(&c["name"]), view::cell(&c["description"]), view::cell(&c["hint"])))
                         .collect(),
                 ));
+            });
+        }
+        if self.can("hooks") && self.mode == "interactive" {
+            let (link, me, tx, l) = (link.clone(), me.clone(), tx.clone(), self.app.lang);
+            tokio::spawn(async move {
+                let v = link.get("hooks.list", me).await.unwrap_or_default();
+                if let Some(state @ ("unapproved" | "changed")) = v["project"]["state"].as_str() {
+                    let _ = tx.send(Msg::Print(yellow(&l.t(&format!("hooks.chat.{state}")))));
+                }
             });
         }
         if self.can("mcp") && self.mode == "interactive" {
@@ -1506,11 +1519,12 @@ impl Chat<'_> {
     fn op(&self, op: Op) {
         let (link, tx, local) = (self.link.clone(), self.tx.clone(), !matches!(self.kind, Kind::Remote(_)));
         let place = json!({"session": self.id});
+        let lang = self.app.lang;
         tokio::spawn(async move {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, confirm: None, write: &write, place };
+            let out = Out { json: false, confirm: None, write: &write, place, lang: lang };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&format!("{e:#}"))));
             }
@@ -1913,6 +1927,7 @@ impl Chat<'_> {
                 self.print(t);
             }
             "mcp" => self.mcp(rest, line),
+            "hooks" => self.hooks(rest, line),
             "skills" => self.query("skill.list", json!({"session": me}), |v| {
                 view::list(
                     &v["skills"],
@@ -1978,6 +1993,36 @@ impl Chat<'_> {
                 self.print(yellow(&m));
             }
             _ => self.words("mcp", line),
+        }
+    }
+
+    fn hooks(&mut self, rest: &str, line: &str) {
+        if !self.need("hooks") {
+            return;
+        }
+        let l = self.app.lang;
+        match rest {
+            "" | "list" => {
+                let seen = self.proposed.clone();
+                self.query("hooks.list", json!({"session": self.id}), move |v| {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(HOOKS.into(), v["project"].clone());
+                    ops::hooks_list(l, &v)
+                });
+            }
+            "allow" | "forbid" => {
+                let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(HOOKS).cloned();
+                let Some(seen) = seen else {
+                    return self.print(yellow(&l.t("hooks.look_first")));
+                };
+                if seen.is_null() {
+                    return self.print(yellow(&l.t("hooks.none")));
+                }
+                let allow = rest == "allow";
+                let done = l.t(if allow { "hooks.allowed" } else { "hooks.refused" });
+                let p = json!({"session": self.id, "fingerprint": seen["fingerprint"], "allow": allow});
+                self.call("hooks.decide", p, move |_| Some(dim(&done)));
+            }
+            _ => self.words("hooks", line),
         }
     }
 

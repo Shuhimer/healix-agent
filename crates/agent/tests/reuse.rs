@@ -238,6 +238,19 @@ async fn a_refusal_is_no_reason_to_begin_anew_or_to_shorten_ever_after() {
     // Not named, it is found again each time, which costs little.
     let silent = work(Case { said: 128_000, real: 32_000, apart: 6, ..CASE }).await;
     assert!(silent.anew == 0 && silent.refused <= 3 * silent.summaries, "{} {}", silent.refused, silent.anew);
+    // Nothing is left but the latest results, or they are many.
+    let six = Case { said: 128_000, real: 32_768, files: 6, lines: 1000, share: 0.3, apart: 1, ..CASE };
+    let many = [
+        Case { exact: true, ..six },
+        Case { exact: true, files: 4, output: 8192, ..six },
+        Case { exact: true, said: 64_000, real: 16_384, ..six },
+        Case { exact: true, output: 32_000, files: 1, lines: 200, ..six },
+        six,
+        Case { said: 16_000, real: 0, files: 20, ..six },
+    ];
+    for job in many.map(|c| tokio::spawn(work(c))) {
+        job.await.unwrap();
+    }
     // Something else refused once.
     let once = work(Case { said: 128_000, blocked: 5, share: 0.93, apart: 20, ..CASE }).await;
     assert!(once.refused == 1 && once.summaries <= 3, "{} {}", once.refused, once.summaries);

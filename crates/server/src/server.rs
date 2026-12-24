@@ -285,6 +285,11 @@ impl Server {
         while !lock(&self.running).is_empty() && Instant::now() < end {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if self.mode == Mode::Standalone {
+            // Those of a daemon go on when it is back.
+            let open: Vec<_> = lock(&self.open).values().cloned().collect();
+            open.iter().for_each(|s| self.session_ended(s, "prompt_input_exit", "exit"));
+        }
         self.rt.shutdown().await;
         let _ = self.record_processes();
         let _ = self.rt.db.exec("DELETE FROM locks WHERE owner=?1", [self.owner()]);
@@ -319,6 +324,14 @@ impl Server {
     /// The stricter of two permission profiles.
     pub(crate) fn cap(&self, a: Profile, b: Profile) -> Profile {
         a.at_most(b, self.rt.config.policy.auto_accept_edits)
+    }
+
+    /// Hooks hear once of the end of a session that they saw begin.
+    pub(crate) fn session_ended(&self, s: &Session, reason: &str, action: &str) {
+        if s.depth == 0 && std::mem::take(&mut s.live().greeted) {
+            let input = json!({"reason": reason, "action": action});
+            self.rt.tell_hooks(Some(s), "SessionEnd", reason, None, input);
+        }
     }
 
     /// The one open session with this id, if there is one. Whoever starts or

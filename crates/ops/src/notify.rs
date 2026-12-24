@@ -9,7 +9,7 @@ use healix_platform::ExecSpec;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct Message {
@@ -48,6 +48,7 @@ impl Ops {
             "notification.sent",
             json!({"severity": m.severity, "title": redact(&l.tf(m.title.0, &args)), "incident_id": m.incident}),
         );
+        self.tell_hooks(m, &l.tf(m.title.0, &args), &body);
         let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(c.dedup_secs as i64));
         for (name, ch) in &c.channels {
             let wanted = if m.channels.is_empty() {
@@ -73,6 +74,28 @@ impl Ops {
         }
         self.outbox.notify_one();
         Ok(())
+    }
+
+    /// Hooks of the operator hear of it too, also without any channel.
+    fn tell_hooks(&self, m: &Message, title: &str, body: &str) {
+        let key = m.title.0.trim_start_matches("notify.");
+        let kind = match key.split('_').next().unwrap_or(key) {
+            // The session tells of these itself.
+            "task" | "approval" => return,
+            "agent" => "message",
+            k => k,
+        };
+        let lately = Duration::from_secs(self.rt.config.notifications.dedup_secs);
+        {
+            let mut told = crate::lock(&self.told);
+            told.retain(|_, at| at.elapsed() < lately);
+            if !m.dedup.is_empty() && told.insert(m.dedup.clone(), Instant::now()).is_some() {
+                return;
+            }
+        }
+        let input = json!({"notification_type": kind, "title": title, "message": body,
+            "severity": m.severity, "incident_id": m.incident});
+        self.rt.tell_hooks(None, "Notification", kind, None, input);
     }
 
     pub(crate) async fn notification_engine(self: Arc<Self>) -> Result<()> {

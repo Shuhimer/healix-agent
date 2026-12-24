@@ -318,7 +318,6 @@ impl ProviderError {
         if e.is_timeout() { Self::Timeout(msg) } else { Self::Network(msg) }
     }
 
-    /// Classify an HTTP error response.
     /// The size of the window, if a service that refused a request names it.
     pub fn window(&self) -> Option<usize> {
         let Self::ContextTooLong(m) = self else { return None };
@@ -328,7 +327,8 @@ impl ProviderError {
             let end = rest.find(|c: char| !c.is_ascii_digit() && c != ',').unwrap_or(rest.len());
             rest[..end].replace(',', "").parse::<usize>().ok().filter(|n| *n >= 1024)
         };
-        const SAID: [&str; 8] = [
+        const SAID: [&str; 9] = [
+            "maximum model length of",
             "context length is", // vLLM, OpenAI
             "context length of", // SGLang
             "context length",
@@ -341,6 +341,7 @@ impl ProviderError {
         SAID.into_iter().find_map(after)
     }
 
+    /// Classify an HTTP error response.
     pub(crate) async fn from_response(r: reqwest::Response) -> Self {
         let status = r.status().as_u16();
         let retry_after = r
@@ -376,6 +377,8 @@ impl ProviderError {
                     || lower.contains("context size")
                     || lower.contains("context window")
                     || lower.contains("maximum context")
+                    || lower.contains("context limit")
+                    || lower.contains("maximum model length")
                     || lower.contains("prompt is too long") =>
             {
                 Self::ContextTooLong(message)

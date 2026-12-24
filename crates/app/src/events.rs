@@ -232,6 +232,10 @@ impl Printer {
                 let left: Vec<String> = p["left"].as_array().into_iter().flatten().map(crate::view::cell).collect();
                 yellow(&match s("code").as_str() {
                     "unsettled" => self.lang.tf("undo.unsettled", &[("why", &s("why"))]),
+                    "hooks" => {
+                        let why = self.lang.t(&format!("hooks.state.{}", s("state")));
+                        self.lang.tf("hooks.unused", &[("why", &why), ("events", &s("events"))])
+                    }
                     "restored" if left.is_empty() => self.lang.t("undo.restored"),
                     "restored" => self.lang.tf("undo.restored_left", &[("files", &left.join(", "))]),
                     _ => s("message"),

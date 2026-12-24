@@ -203,13 +203,18 @@ pub(crate) fn runs_file(db: &Db, workspace: &Path, file: &Path) -> bool {
 
 impl Project {
     pub fn state(&self, rt: &Runtime, workspace: &Path) -> State {
-        if rt.config.shared.hooks_off || self.off {
+        self.state_in(&rt.db, rt.config.shared.hooks_off, workspace)
+    }
+
+    /// `off`: the operator wants no hooks at all.
+    pub fn state_in(&self, db: &Db, off: bool, workspace: &Path) -> State {
+        if off || self.off {
             return State::Off;
         }
         if self.problem.is_some() {
             return State::Invalid;
         }
-        match answered(&rt.db, workspace) {
+        match answered(db, workspace) {
             // Taking away what was allowed is a change like others.
             a if self.hooks.is_empty() && a.as_ref().is_none_or(|a| a["allow"] != true) => State::Off,
             None => State::Unapproved,

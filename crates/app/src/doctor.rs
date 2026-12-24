@@ -132,6 +132,18 @@ pub async fn check(app: &App, online: bool) -> Value {
         ),
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
     }
+    if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
+        let p = healix_agent::project_hooks::load(&dir);
+        let state = p.state_in(&db, app.config.shared.hooks_off, &dir);
+        use healix_agent::project_hooks::State;
+        if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
+            let why = match &p.problem {
+                Some(e) => e.clone(),
+                None => format!("do not run ({}): {}; see `{} hooks`", state.name(), p.events(), brand::BIN_NAME),
+            };
+            r.add("configuration", "hooks of this project", "warn", why);
+        }
+    }
     for (n, d) in [("data directory", &app.paths.data_dir), ("log directory", &app.paths.log_dir)] {
         let probe = d.join(format!(".write-test-{}", std::process::id()));
         match std::fs::write(&probe, "x") {
