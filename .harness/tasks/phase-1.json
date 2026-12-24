@@ -882,20 +882,61 @@
       "Grants survive a restart of the daemon and hold for schedules, monitors and subagents where the person says so; the emergency pause, read only and planning win over them",
       "Every use is in the audit with its grant; the person sees afterwards what ran by a grant and what waited or was not done"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/grants.rs::the_policy_makes_the_list_and_a_person_chooses",
+      "crates/server/tests/grants.rs::a_plan_can_bring_its_list",
+      "crates/server/tests/grants.rs::only_the_same_operation_is_covered",
+      "crates/server/tests/grants.rs::high_impact_only_by_name_and_forbidden_never",
+      "crates/server/tests/grants.rs::what_the_policy_wants_to_be_asked_is_asked",
+      "crates/server/tests/grants.rs::pause_read_only_and_planning_win",
+      "crates/server/tests/grants.rs::it_ends_on_time_and_when_it_is_withdrawn",
+      "crates/server/tests/grants.rs::it_stays_in_its_session_unless_it_was_said_otherwise",
+      "crates/server/tests/grants.rs::subagents_only_where_it_was_said",
+      "crates/server/tests/grants.rs::what_was_typed_is_not_asked_again",
+      "crates/server/tests/grants.rs::a_withdrawn_command_of_the_prompt_is_asked_again",
+      "crates/server/tests/grants.rs::an_addition_can_name_and_forbid",
+      "crates/server/tests/grants.rs::granting_lets_go_what_waits_and_withdrawing_does_not",
+      "crates/server/tests/grants.rs::an_approval_can_be_for_longer",
+      "crates/server/tests/grants.rs::nobody_there_does_not_hold_up_the_rest",
+      "crates/server/tests/grants.rs::a_list_that_nobody_can_answer_holds_nothing_up",
+      "crates/server/tests/grants.rs::one_request_is_one_grant",
+      "crates/agent/src/grants.rs::what_ended_a_moment_ago_does_not_run",
+      "crates/agent/src/typed.rs::a_sentence_that_forbids_or_doubts_does_not_count",
+      "crates/agent/src/typed.rs::what_was_not_typed_leaves_a_hole",
+      "crates/agent/tests/cache.rs::approval_in_advance_only_adds_to_the_end",
+      "crates/tui/src/editor.rs::only_what_was_typed_counts_as_typed",
+      "crates/app/src/chat/grants.rs::enter_alone_never_grants_the_most",
+      "crates/app/tests/grants.rs::a_list_is_chosen_from_with_the_keys",
+      "crates/app/tests/grants.rs::a_list_can_wait_in_korean",
+      "crates/app/tests/grants.rs::only_what_was_typed_by_hand_is_not_asked",
+      "crates/app/tests/grants.rs::grants_on_the_command_line",
+      "crates/tui/tests/dashboard.rs::an_approval_can_be_for_the_whole_work"
+    ],
     "verify": [
       "cargo xtask verify"
     ],
     "files": [
-      "crates/agent/src/policy.rs",
+      "crates/agent/src/grants.rs",
+      "crates/agent/src/typed.rs",
+      "crates/agent/src/tools/approval.rs",
       "crates/agent/src/runtime.rs",
-      "crates/storage/src/migrations",
-      "crates/server/src/rpc.rs",
-      "crates/app/src"
+      "crates/storage/src/migrations/011_grants.sql",
+      "crates/server/src/grants.rs",
+      "crates/app/src/chat/grants.rs",
+      "crates/app/src/ops.rs",
+      "crates/tui/src/editor.rs",
+      "docs/adr/0053-approval-in-advance.md"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "What was typed is what the client says; whoever can use the account can use a client that lies",
+      "Whether a real model proposes useful lists was not tried; the tests use a scripted one",
+      "The dashboard can approve for this work, but shows neither lists nor grants",
+      "A command typed in the PowerShell or cmd of Windows only counts if the whole line is the same"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests, cargo xtask verify, and lint for x86_64-pc-windows-gnu. Nothing was run on Windows or macOS"
+    ]
   },
   {
     "id": "A-19",

@@ -58,14 +58,16 @@ impl Choice {
         if a["context"]["rememberable"] == true || a["can_remember"] == true {
             rows.push((t("chat.choice.always"), Reply::Always));
         }
+        rows.push((t("chat.choice.deny"), Reply::Deny));
+        let no = rows.len() - 1;
+        // Last, so that the others keep their numbers.
         if a["context"]["grantable"] == true || a["context"]["similar"].is_string() {
             rows.push((t("chat.choice.longer"), Reply::Longer));
         }
-        rows.push((t("chat.choice.deny"), Reply::Deny));
         let mut c = Self::of(&a["id"], rows);
         // Enter alone must not start what is dangerous.
         if !matches!(a["risk"].as_str(), Some("R0" | "R1" | "R2" | "R3")) {
-            c.at = c.rows.len() - 1;
+            c.at = no;
         }
         c
     }
@@ -144,6 +146,12 @@ mod tests {
         c.letter('a');
         assert_eq!(c.rows[c.at].1, Reply::Deny, "what cannot be chosen changes nothing");
         assert_eq!(a("", false).at, 1, "an unknown class is dangerous");
+        // More than this one time is there if it can be, and never by itself.
+        let a = json!({"id": "x", "risk": "R4", "context": {"grantable": true}});
+        let mut c = Choice::approval(&a, |k| k.into());
+        assert_eq!((c.rows.len(), c.rows[c.at].1.clone()), (3, Reply::Deny));
+        c.letter('ㅣ');
+        assert_eq!(c.rows[c.at].1, Reply::Longer);
     }
 
     #[test]

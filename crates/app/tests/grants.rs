@@ -71,11 +71,11 @@ fn a_list_is_chosen_from_with_the_keys() {
     t.send("\r");
     t.wait("approved in advance: touch a.txt");
     // The other one is asked about, and the answer can hold for longer.
-    let s = t.wait("Yes, and for longer or for similar ones");
+    let s = t.wait("Yes, for longer or for similar ones");
     assert!(there("a.txt") && !there("b.txt") && s.contains("› 1. Yes"), "{s}");
     pause();
     t.send("l");
-    t.wait("› 3. Yes, and for longer");
+    t.wait("› 4. Yes, for longer");
     t.send("\r");
     t.wait("Enter approves · Esc back");
     pause();
@@ -149,7 +149,7 @@ fn only_what_was_typed_by_hand_is_not_asked() {
     let t = open(&e);
     t.wait("asks before changes");
     let denied = |n: usize| {
-        t.wait("Yes, and for longer");
+        t.wait("Yes, for longer");
         t.send("\x1b");
         t.wait_until("the end", |s| s.matches("Done.").count() == n && !s.contains("Esc interrupts"));
         assert!(!file.exists());

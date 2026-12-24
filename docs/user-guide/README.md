@@ -20,7 +20,7 @@ healix -m local/qwen -C ~/src/api
 ```
 
 Before the agent changes something it shows the exact operation and a list: yes,
-yes also for similar operations in this session, yes for longer, no. Arrows and Enter choose, Esc
+yes also for similar operations in this session, no, or yes for longer. Arrows and Enter choose, Esc
 means no. Keys that arrive while you are still typing something else are kept as
 your text and never taken for the answer. For dangerous operations the list
 starts at no.
@@ -65,7 +65,7 @@ out the risk of each operation itself and shows only those that would be asked a
 | Esc | later; the work goes on, and `/grants` shows the list again |
 
 Operations of high impact (R4) are never chosen beforehand and only hold for exactly that
-command. "Yes, and for longer …" under a request offers the same keys.
+command. "Yes, for longer …" under a request offers the same keys.
 
 A command that you type in your prompt is not asked about again for this work, and a line
 says so: ``Fix the tests, then run `cargo publish` ``. It has to be the whole command as it

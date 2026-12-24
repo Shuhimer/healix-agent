@@ -152,7 +152,7 @@
 "chat.approve_help" = "Choose from the list with the arrows and Enter."
 "chat.choice.once" = "Yes"
 "chat.choice.always" = "Yes, and do not ask again for similar actions in this session"
-"chat.choice.longer" = "Yes, and for longer or for similar ones …"
+"chat.choice.longer" = "Yes, for longer or for similar ones …"
 "chat.choice.deny" = "No"
 "chat.choice.keys" = "↑↓ choose · Enter confirms · Esc no · Ctrl+O all details"
 "chat.choice.answer_keys" = "↑↓ choose · Enter answers · or type your own answer"
