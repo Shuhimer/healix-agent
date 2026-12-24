@@ -650,3 +650,87 @@ pub fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
 pub fn mark(op: &Op) -> String {
     sha256_hex(serde_json::to_string(op).unwrap_or_default())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::QuietUi;
+    use healix_core::{Config, Paths};
+    use std::sync::Arc;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn similar_ones_begin_with_what_is_done() {
+        for (c, n) in [
+            ("cargo test --all", Some(2)),
+            ("npm run build", Some(3)),
+            ("npm run", None),
+            ("docker compose up -d", Some(3)),
+            ("make", Some(1)),
+            ("./deploy.sh ./prod", Some(1)),
+            ("git -C /other push", None),
+            ("docker run x", None),
+            ("python3.12 x.py", None),
+            ("/bin/bash x.sh", None),
+            ("sudo make", None),
+        ] {
+            assert_eq!(prefix(&words(c)), n, "{c}");
+        }
+    }
+
+    /// Between the look at a grant and the start of the call.
+    #[tokio::test]
+    async fn what_ended_a_moment_ago_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let db = Db::open(&paths.database()).unwrap();
+        let rt = Runtime::new(Config::default(), paths, db).unwrap();
+        let s = rt.create_session("chat", dir.path()).unwrap();
+        s.live().turn = Some(crate::session::Turn::new("tsk_1", &s.id, "x"));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolCtx { rt: rt.clone(), session: s.clone(), ui: Arc::new(QuietUi), cancel, call_id: "c".into() };
+        let args = json!({"program": "unknown-tool", "args": ["x"]});
+        let tool = rt.registry.get("exec", &s.workspace).unwrap();
+        let op = look_at(&ctx, "exec", &args).unwrap();
+        let give = |until: Until| {
+            let c = Caller::of(&s);
+            let n = New {
+                session: &c.session,
+                workspace: &c.workspace,
+                reach: "session",
+                covers: "exact",
+                until,
+                source: "command",
+                by: "me",
+            };
+            let g = add(&rt.db, &rt.host.hostname, &op, n).unwrap();
+            assert!(rt.granted(&ctx, &op, &args).unwrap().is_some());
+            g["id"].as_str().unwrap().to_string()
+        };
+        let start = || rt.start_granted(&ctx, &tool, &args, "exe").unwrap();
+
+        let g = give(Until::Withdrawn);
+        assert_eq!(start(), None);
+        assert!(withdraw(&rt.db, &g, "me").unwrap() && !withdraw(&rt.db, &g, "me").unwrap());
+        assert!(start().unwrap().contains("has ended") && !take(&rt.db, &g).unwrap());
+
+        let g = give(Until::At(fmt_time(chrono::Utc::now() + chrono::Duration::hours(1))));
+        rt.db.exec("UPDATE grants SET expires_at='2020-01-01T00:00:00.000Z' WHERE id=?1", [&g]).unwrap();
+        assert!(start().is_some() && !take(&rt.db, &g).unwrap());
+
+        give(Until::Work(Some("tsk_1".into())));
+        assert_eq!(start(), None);
+        rt.db.set(crate::policy::KV_PAUSED, "now").unwrap();
+        assert!(start().unwrap().contains("emergency pause"));
+        rt.db.unset(crate::policy::KV_PAUSED).unwrap();
+        s.live().planning.store(true, Ordering::SeqCst);
+        assert!(start().unwrap().contains("read-only"));
+        s.live().planning.store(false, Ordering::SeqCst);
+        assert_eq!(start(), None);
+        assert_eq!(rt.db.count("SELECT count(*) FROM audit WHERE action='grant.used'", []).unwrap(), 3);
+    }
+}

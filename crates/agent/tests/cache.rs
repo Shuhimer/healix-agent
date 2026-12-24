@@ -287,6 +287,43 @@ async fn planning_only_adds_to_the_end() {
 }
 
 #[tokio::test]
+async fn approval_in_advance_only_adds_to_the_end() {
+    use healix_agent::grants::{self, Caller, New, Until};
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("") {
+        "list" => {
+            let c = json!({"tool": "exec", "arguments": {"program": "unknown-tool"}, "reason": "to see"});
+            call("approval_propose", json!({"calls": [c]}))
+        }
+        t if t.contains("approved in advance") || t == "run" => call("exec", json!({"program": "unknown-tool"})),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &dir.path().join("ws")).unwrap();
+    turn(&rt, &s, "hello").await;
+    turn(&rt, &s, "list").await;
+    let l = grants::open_list(&rt.db, &s.id).unwrap().expect("a list");
+    let op = serde_json::from_value(l["items"][0]["op"].clone()).unwrap();
+    let c = Caller::of(&s);
+    let (session, workspace) = (c.session.as_str(), c.workspace.as_str());
+    let until = Until::Withdrawn;
+    let n = New { session, workspace, reach: "session", covers: "exact", until, source: "list", by: "me" };
+    let g = grants::add(&rt.db, &rt.host.hostname, &op, n).unwrap();
+    // As the daemon tells it, and later that it is withdrawn.
+    s.live().inbox.push("the operator approved in advance: unknown-tool".into());
+    turn(&rt, &s, "run").await;
+    grants::withdraw(&rt.db, g["id"].as_str().unwrap(), "me").unwrap();
+    s.live().inbox.push("the operator withdrew it".into());
+    turn(&rt, &s, "bye").await;
+    let v = seen.lock().unwrap().clone();
+    for w in v.windows(2) {
+        assert_eq!(goes_on(&w[0], &w[1], "approval in advance"), 0, "no tool comes or goes");
+    }
+    assert_eq!(grants::get(&rt.db, g["id"].as_str().unwrap()).unwrap()["uses"], 1);
+}
+
+#[tokio::test]
 async fn compacting_goes_on_from_the_conversation_and_loses_no_request() {
     let (url, seen) = serve(|b| {
         let t = last(b)["content"].as_str().unwrap_or("");

@@ -343,14 +343,24 @@ async fn it_stays_in_its_session_unless_it_was_said_otherwise() {
     assert!(here(&far).asks("go").await, "but no other one");
 
     // Work that no person gave needs the whole workspace.
-    let from_agent = |sid: String| {
-        let s = healix_server::Submit { session: sid, prompt: "go".into(), origin: "session".into(), ..Default::default() };
+    let from = |origin: &str| {
+        let s = healix_server::Submit {
+            session: c.sid.clone(),
+            prompt: "go".into(),
+            origin: origin.into(),
+            ..Default::default()
+        };
         id(&c.s.submit(s).unwrap())
     };
-    assert!(!c.asked(&from_agent(c.sid.clone())).await);
+    let origins = ["session", "schedule:nightly", "monitor:disk", "incident:inc_1"];
+    for o in origins {
+        assert!(!c.asked(&from(o)).await, "{o}");
+    }
     act(&c.l, "grant.withdraw", json!({"all": true})).await;
     c.add("touch a.txt", json!({"until": "withdrawn", "reach": "subagents"})).await.unwrap();
-    assert!(c.asked(&from_agent(c.sid.clone())).await);
+    for o in origins {
+        assert!(c.asked(&from(o)).await, "{o}");
+    }
 
     // Another host has the same database, such as a copy of it.
     assert!(!c.asks("go").await);
@@ -585,4 +595,30 @@ async fn one_request_is_one_grant() {
     let raw = |p: &Value| c.l.get("grant.add", p.clone());
     let (a, b) = (raw(&p).await.unwrap(), raw(&p).await.unwrap());
     assert_eq!((id(&a), c.grants().await.len()), (id(&b), 1));
+}
+
+#[tokio::test]
+async fn a_plan_can_bring_its_list() {
+    let calls = json!([{"tool": "shell", "arguments": {"command": "touch a.txt"}, "reason": "the marker"}]);
+    let plan = call("plan_propose", json!({"plan": "1. make a.txt", "approvals": calls}));
+    let c = Case::new(script(&[
+        says("plan", &[propose(&["touch a.txt"]), plan, sh("touch a.txt")]),
+        says("no", &[sh("touch a.txt")]),
+    ]))
+    .await;
+    act(&c.l, "session.update", json!({"session": c.sid, "planning": true})).await;
+    let t = c.typed("plan it").await;
+    until(&c.l, &t, &["waiting_for_input"]).await;
+    assert!(c.list().await.is_null(), "nothing before the plan is agreed to");
+    let eye = link(&c.s, "eye", Role::Observer).await;
+    let q = get(&eye, "session.attach", json!({"session": c.sid, "tail": 0})).await["question"].clone();
+    let yes = json!({"session": c.sid, "id": q["id"], "fingerprint": q["plan"]["fingerprint"], "answer": "yes"});
+    act(&c.l, "plan.answer", yes).await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    assert_eq!(l["items"][0]["why"], "the marker");
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    c.done(&t).await;
+    assert!(c.there("a.txt"));
+    assert!(c.history().await.contains("The operator agreed to this plan"));
 }
