@@ -7,6 +7,7 @@ mod ops;
 mod plan;
 mod rpc;
 mod server;
+mod slots;
 mod tasks;
 mod tools;
 mod workspace;

@@ -176,8 +176,6 @@ pub struct SessionInfo {
     /// Nothing is changed until a person has agreed to a plan. `profile` is
     /// the one from before.
     pub planning: bool,
-    /// Whether edits were accepted before planning began.
-    pub edits_before: bool,
 }
 
 impl SessionInfo {
@@ -271,10 +269,8 @@ impl Sessions {
         Ok(())
     }
 
-    /// Begin planning, remembering whether edits were accepted, or end it.
-    pub fn set_planning(&self, id: &str, edits_before: Option<bool>) -> Result<()> {
-        let n = edits_before.map_or(0, |e| if e { 2 } else { 1 });
-        self.db.exec("UPDATE sessions SET planning=?2 WHERE id=?1", params![id, n])?;
+    pub fn set_planning(&self, id: &str, planning: bool) -> Result<()> {
+        self.db.exec("UPDATE sessions SET planning=?2 WHERE id=?1", params![id, planning])?;
         Ok(())
     }
 
@@ -289,7 +285,6 @@ impl Sessions {
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
-        let planning: i64 = r.get(21)?;
         Ok(SessionInfo {
             id: r.get(0)?,
             parent_id: r.get(1)?,
@@ -312,8 +307,7 @@ impl Sessions {
             settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
             incident_id: r.get(19)?,
             cached_tokens: r.get::<_, i64>(20)? as u64,
-            planning: planning != 0,
-            edits_before: planning == 2,
+            planning: r.get(21)?,
         })
     }
 

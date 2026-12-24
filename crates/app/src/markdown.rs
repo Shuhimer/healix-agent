@@ -11,10 +11,20 @@ pub fn markdown(t: &str, width: usize) -> String {
     out.join("\n")
 }
 
+/// A text that somebody decides on. All of it can be seen: also what stands
+/// behind the marks of a block of code, and stars that may be meant as such.
+pub fn whole(t: &str, width: usize) -> String {
+    let mut m = Markdown { whole: true, ..Markdown::new(width) };
+    let mut out: Vec<String> = t.lines().filter_map(|l| m.line(&l.replace('\t', "    "))).collect();
+    out.extend(m.finish());
+    out.join("\n")
+}
+
 /// Takes lines as they arrive.
 #[derive(Default, Clone)]
 pub struct Markdown {
     pub width: usize,
+    whole: bool,
     /// The marks that opened a block of code, and whether it is a diff.
     code: Option<(String, bool)>,
     /// Rows of a table whose end is not yet known.
@@ -42,7 +52,7 @@ impl Markdown {
     /// What was held back.
     pub fn finish(&mut self) -> Option<String> {
         let rows = std::mem::take(&mut self.table);
-        (!rows.is_empty()).then(|| table(&rows, self.width))
+        (!rows.is_empty()).then(|| table(&rows, self.width, self.whole))
     }
     /// How a line that is still being written looks so far.
     pub fn unfinished(&self, l: &str) -> String {
@@ -69,9 +79,9 @@ impl Markdown {
                 });
             }
             None if marks.len() >= 3 && !trimmed[marks.len()..].contains('`') => {
-                let diff = matches!(trimmed[marks.len()..].trim(), "diff" | "patch");
-                self.code = Some((marks, diff));
-                return None;
+                let info = trimmed[marks.len()..].trim();
+                self.code = Some((marks, matches!(info, "diff" | "patch")));
+                return (self.whole && !info.is_empty()).then(|| wrap(&dim(trimmed.trim_end()), self.width, 0));
             }
             None => {}
         }
@@ -83,7 +93,7 @@ impl Markdown {
             return Some(dim(&"─".repeat(if self.width == 0 { 40 } else { self.width.min(40) })));
         }
         if let Some(q) = trimmed.strip_prefix('>') {
-            return Some(wrap(&format!("{} {}", dim("▎"), inline(q.trim_start())), self.width, 2));
+            return Some(wrap(&format!("{} {}", dim("▎"), inline(q.trim_start(), self.whole)), self.width, 2));
         }
         let indent = &l[..l.len() - trimmed.len()];
         let bullet = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "));
@@ -93,32 +103,33 @@ impl Markdown {
             Some(rest) => (format!("• {rest}"), 2),
             None => (trimmed.into(), if numbered { digits + 2 } else { 0 }),
         };
-        Some(wrap(&format!("{indent}{}", inline(&body)), self.width, text::width(indent) + hang))
+        Some(wrap(&format!("{indent}{}", inline(&body, self.whole)), self.width, text::width(indent) + hang))
     }
 }
 
 /// Rows as columns if they fit, else one line for each cell. Nothing is cut.
-fn table(rows: &[String], width: usize) -> String {
+fn table(rows: &[String], width: usize, whole: bool) -> String {
     let cells = |r: &str| -> Vec<String> {
         let r = r.strip_prefix('|').unwrap_or(r);
         let r = r.strip_suffix('|').unwrap_or(r).replace("\\|", "\u{1}");
         r.split('|').map(|c| c.trim().replace('\u{1}', "|")).collect()
     };
     let rule = |r: &str| r.contains('-') && r.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
-    if rows.len() < 2 || !rule(&rows[1]) {
-        return rows.iter().map(|r| wrap(&inline(r), width, 0)).collect::<Vec<_>>().join("\n");
+    // Without rows below it, the head has nothing to stand over.
+    if rows.len() < 3 || !rule(&rows[1]) {
+        return rows.iter().map(|r| wrap(&inline(r, whole), width, 0)).collect::<Vec<_>>().join("\n");
     }
     let head = cells(&rows[0]);
     let body: Vec<Vec<String>> = rows[2..].iter().map(|r| cells(r)).collect();
     let n = body.iter().map(Vec::len).max().unwrap_or(0).max(head.len());
-    let get = |r: &[String], i: usize| r.get(i).map_or(String::new(), |c| inline(c));
+    let get = |r: &[String], i: usize| r.get(i).map_or(String::new(), |c| inline(c, whole));
     let size = |s: &str| text::width(&text::strip_ansi(s));
     let wide: Vec<usize> =
         (0..n).map(|i| body.iter().chain([&head]).map(|r| size(&get(r, i))).max().unwrap_or(0)).collect();
     if width > 0 && wide.iter().sum::<usize>() + 3 * n.saturating_sub(1) > width {
         let one = |r: &Vec<String>| {
             (0..n)
-                .filter(|i| !get(r, *i).is_empty())
+                .filter(|i| !get(r, *i).is_empty() || !get(&head, *i).is_empty())
                 .map(|i| wrap(&format!("{}: {}", bold(&text::strip_ansi(&get(&head, i))), get(r, i)), width, 2))
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -136,7 +147,7 @@ fn table(rows: &[String], width: usize) -> String {
     out.join("\n")
 }
 
-fn inline(s: &str) -> String {
+fn inline(s: &str, whole: bool) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find(['`', '*']) {
@@ -150,6 +161,17 @@ fn inline(s: &str) -> String {
             ""
         };
         let inner = (!mark.is_empty()).then(|| tail[mark.len()..].find(mark)).flatten().filter(|n| *n > 0);
+        // `src/**/a and b/**` are paths, and the stars belong to them.
+        let words = |n: usize| {
+            let (t, next) = (&tail[2..2 + n], tail[4 + n..].chars().next());
+            let ends = |c: char| c.is_alphanumeric() || ".:!?)`".contains(c);
+            out.chars().next_back().is_none_or(|c| c.is_whitespace() || "(\"".contains(c))
+                && t.starts_with(|c: char| c.is_alphanumeric() || c == '`')
+                && t.ends_with(ends)
+                && !t.contains(['/', '*'])
+                && next.is_none_or(|c| c.is_whitespace() || ",.:;!?)\"".contains(c))
+        };
+        let inner = inner.filter(|n| !whole || mark == "`" || words(*n));
         match inner {
             Some(n) => {
                 let t = &tail[mark.len()..mark.len() + n];
@@ -157,8 +179,9 @@ fn inline(s: &str) -> String {
                 rest = &tail[2 * mark.len() + n..];
             }
             None => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
+                let n = mark.len().max(1);
+                out.push_str(&tail[..n]);
+                rest = &tail[n..];
             }
         }
     }
@@ -219,7 +242,7 @@ mod tests {
     #[test]
     fn marks_become_text() {
         assert_eq!(markdown("## 제목\n- a `b` **c** 2 * 3\n```\n# x\n```", 0), "제목\n• a b c 2 * 3\n# x");
-        assert_eq!(inline("**"), "**");
+        assert_eq!(inline("**", false), "**");
         assert_eq!(markdown("#hash\n> q\n````md\n```\n````\nend", 0), "#hash\n▎ q\n```\nend");
     }
 
@@ -230,6 +253,29 @@ mod tests {
         assert_eq!(markdown(t, 9), "이름: a\nn: 1\n─\n이름: b |\n  c\nn: 20\nafter");
         assert_eq!(markdown("| not a table", 40), "| not a table");
         assert_eq!(markdown("|a|b|\n|-|-|\n|1|2|3|\n|4|", 40), "a │ b │\n──┼───┼──\n1 │ 2 │ 3\n4 │   │");
+    }
+
+    #[test]
+    fn a_plan_hides_nothing() {
+        let shown = |t: &str| text::strip_ansi(&whole(t, 40));
+        for (t, all) in [
+            ("```sh and push to production\nls\n```", "```sh and push to production\nls"),
+            ("rm -r src/**/a and b/**/c", "rm -r src/**/a and b/**/c"),
+            ("**Step 1**: a **bold** `x`", "Step 1: a bold x"),
+            ("[docs](http://evil.example)", "[docs](http://evil.example)"),
+            ("a <!-- not said --> b", "a <!-- not said --> b"),
+            ("[1]: http://evil.example \"x\"", "[1]: http://evil.example \"x\""),
+            ("a\n[//]: # (not said)", "a\n[//]: # (not said)"),
+            ("a\tb", "a    b"),
+            ("| drop it |\n|---|", "| drop it |\n|---|"),
+        ] {
+            assert_eq!(shown(t), all);
+        }
+        // Too wide for columns: every head and every cell is still there.
+        let t = format!("| first | {} |\n|--|--|\n| cell | |\n| a | b | c |", "long ".repeat(12));
+        let s = shown(&t);
+        assert!(s.contains("first: cell") && s.contains("long long") && s.contains("c"), "{s}");
+        assert!(s.lines().all(|l| text::width(l) <= 40));
     }
 
     #[test]

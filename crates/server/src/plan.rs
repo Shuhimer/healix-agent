@@ -21,12 +21,17 @@ pub(crate) struct Proposal {
     pub after: Profile,
     /// Whether accepting edits would be more than that, and may be chosen.
     pub edits: bool,
+    /// Whether changes are asked about after a plain yes.
+    pub asks: bool,
+    /// The setting that keeps a yes from having an effect.
+    pub limit: Option<&'static str>,
     pub answer: oneshot::Sender<PlanAnswer>,
 }
 
 impl Proposal {
     pub(crate) fn json(&self) -> Value {
-        json!({"text": self.text, "fingerprint": self.fingerprint, "permission_after": self.after, "can_accept_edits": self.edits})
+        json!({"text": self.text, "fingerprint": self.fingerprint, "permission_after": self.after,
+            "can_accept_edits": self.edits, "asks_after": self.asks, "limited_by": self.limit})
     }
 }
 
@@ -73,17 +78,14 @@ impl Server {
         if i.kind == "subagent" {
             bail!("a subagent plans with the session that started it");
         }
-        if !i.planning {
-            let edits = lock(&self.open).get(&i.id).is_some_and(|o| o.live().accept_edits);
-            self.rt.sessions.set_planning(&i.id, Some(edits))?;
-        }
+        self.rt.sessions.set_planning(&i.id, true)?;
         self.planning_flag(&i.id).store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// The caller holds `modes`. The profile stays the one from before.
     pub(crate) fn end_planning(&self, session: &str, accept_edits: bool) -> Result<()> {
-        self.rt.sessions.set_planning(session, None)?;
+        self.rt.sessions.set_planning(session, false)?;
         let i = &self.rt.sessions.get(session)?;
         if accept_edits {
             // Remembered with an open session, as always.
@@ -189,12 +191,21 @@ impl Server {
             }
             let fixed = self.workspace_policy(&i.workspace)? == "read_only";
             let after = if fixed { Profile::ReadOnly } else { i.profile };
-            let edits =
-                matches!(after, Profile::Interactive | Profile::Supervised) && !self.rt.config.policy.auto_accept_edits;
+            let asks = match after {
+                Profile::ReadOnly | Profile::Supervised => true,
+                Profile::Interactive => !self.rt.config.policy.auto_accept_edits,
+                Profile::Autonomous => false,
+            };
+            let edits = asks && after != Profile::ReadOnly;
+            let limit = (self.ceiling(&i.kind) == Profile::ReadOnly).then_some(if i.kind == "chat" {
+                "healix.policy.profile"
+            } else {
+                "healix.policy.daemon_profile"
+            });
             let (answer, rx) = oneshot::channel();
             let id = new_id("qst");
             let fingerprint = sha256_hex(format!("{session}\n{id}\n{plan}").as_bytes());
-            let reply = Reply::Plan(Proposal { text: plan.into(), fingerprint, after, edits, answer });
+            let reply = Reply::Plan(Proposal { text: plan.into(), fingerprint, after, edits, asks, limit, answer });
             let q = Question { id: id.clone(), question: as_question(plan), options: vec![], reply };
             let payload = q.json();
             lock(&self.questions).insert(session.into(), q);
@@ -202,7 +213,38 @@ impl Server {
             (rx, Shown { server: self.me.clone(), session: session.into(), id })
         };
         shown(&self);
+        let away = self.step_aside(task);
         drop(self);
-        Ok(rx.await.unwrap_or(PlanAnswer::Left))
+        let answer = rx.await.unwrap_or(PlanAnswer::Left);
+        away.back().await;
+        Ok(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CreateSession, Mode, Options};
+    use healix_agent::Runtime;
+    use healix_core::{Config, Paths};
+
+    /// A task that is about to start has read its session a moment ago.
+    #[tokio::test]
+    async fn what_was_read_before_a_change_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        paths.ensure().unwrap();
+        let db = healix_storage::Db::open(&paths.database()).unwrap();
+        let rt = Runtime::new(Config::default(), paths, db).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().display().to_string();
+        let old = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap();
+        s.rt.db.exec("UPDATE sessions SET profile='read_only' WHERE id=?1", [&old.id]).unwrap();
+        assert_eq!(old.profile, Profile::Interactive);
+        assert_eq!(s.session(&old, &Value::Null).unwrap().permission(), Profile::ReadOnly);
+        s.rt.db.exec("UPDATE sessions SET profile='interactive' WHERE id=?1", [&old.id]).unwrap();
+        s.rt.sessions.set_planning(&old.id, true).unwrap();
+        let open = s.session(&old, &Value::Null).unwrap();
+        assert_eq!((open.permission(), open.permission_after()), (Profile::ReadOnly, Profile::Interactive));
     }
 }

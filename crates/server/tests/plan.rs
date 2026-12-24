@@ -6,7 +6,6 @@ use healix_core::config::Profile;
 use healix_server::{Mode, Server};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
 
 const PLAN: &str = "# Plan\n\n1. write `f.txt`\n2. read it again";
 
@@ -218,7 +217,11 @@ async fn prompts_that_wait_are_planned_too() {
     let mut p = json!({"session": c.sid, "prompt": "write now", "join": true});
     p["request_id"] = json!(request_id());
     act(&c.l, "task.submit", p).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Another session has come and gone meanwhile, so that the daemon has
+    // looked at what is queued.
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.b()})).await);
+    let o = id(&act(&c.l, "task.submit", json!({"session": other, "prompt": "hello"})).await);
+    until(&c.l, &o, &["completed"]).await;
     assert_eq!(c.question().await["id"], q["id"], "a prompt is no answer");
     act(&c.l, "plan.answer", c.answer(&q, "no")).await;
     until(&c.l, &t, &["completed"]).await;
@@ -246,12 +249,17 @@ async fn planning_and_its_plan_survive_the_end_of_the_daemon() {
     assert!(c.l.act("plan.answer", c.answer(&old, "accept_edits")).await.is_err());
     let r = until(&c.l, &t, &["completed"]).await;
     assert!(r["result"].as_str().unwrap().contains("DENIED: this session is planning"), "{r}");
-    // Leaving without another choice goes back to all of what was before.
+    // Leaving without another choice goes back to what was before, except that
+    // accepted edits end with the daemon, as always.
     let v = c.set(json!({"planning": false})).await;
     assert_eq!(
         (&v["planning"], &v["permission"], &v["accept_edits"]),
-        (&json!(false), &json!("supervised"), &json!(true))
+        (&json!(false), &json!("supervised"), &json!(false))
     );
+    // In the same daemon they are still there.
+    c.set(json!({"accept_edits": true})).await;
+    c.set(json!({"planning": true})).await;
+    assert_eq!(c.set(json!({"planning": false})).await["accept_edits"], true);
 
     // An answer holds as well.
     c.set(json!({"planning": true})).await;
@@ -341,4 +349,117 @@ async fn planning_reaches_a_task_that_runs() {
     until(&c.l, &t, &["completed"]).await;
     let all = c.history().await;
     assert!(all.contains("DENIED: this session is planning") && !c.wrote(), "{all}");
+}
+
+#[tokio::test]
+async fn a_yes_that_asks_forgets_what_was_allowed_for_the_session() {
+    let c = Case::new(|_| {}).await;
+    let t = c.submit("write").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let a = get(&c.l, "approval.list", json!({})).await[0].clone();
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "remember": true});
+    act(&c.l, "approval.resolve", p).await;
+    until(&c.l, &t, &["completed"]).await;
+    std::fs::remove_file(c.h.a().join("g.txt")).unwrap();
+    c.set(json!({"planning": true})).await;
+    let (t, q) = c.proposed().await;
+    act(&c.l, "plan.answer", c.answer(&q, "yes")).await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    assert!(!c.wrote());
+}
+
+#[tokio::test]
+async fn a_plan_that_waits_takes_no_place_from_others() {
+    let c = Case::new(|c| (c.limits.max_running_tasks, c.limits.reserved_tasks) = (1, 0)).await;
+    c.set(json!({"planning": true})).await;
+    let (t, q) = c.proposed().await;
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.b()})).await);
+    let submit = |prompt: &str| act(&c.l, "task.submit", json!({"session": other, "prompt": prompt}));
+    let o = id(&submit("hello").await);
+    until(&c.l, &o, &["completed"]).await;
+    // One that works takes the only place. The answer counts at once, and the
+    // work goes on when there is room.
+    let o = id(&submit("write").await);
+    until(&c.l, &o, &["waiting_for_approval"]).await;
+    let v = act(&c.l, "plan.answer", c.answer(&q, "accept_edits")).await;
+    assert_eq!(v["planning"], false);
+    let later = id(&act(&c.l, "task.submit", json!({"session": other, "prompt": "hello again"})).await);
+    assert_eq!(get(&c.l, "task.get", json!({"id": t})).await["state"], "waiting_for_input");
+    assert!(!c.wrote());
+    act(&c.l, "task.cancel", json!({"id": o})).await;
+    until(&c.l, &t, &["completed"]).await;
+    assert!(c.wrote());
+    until(&c.l, &later, &["completed"]).await;
+    // A cancelled one leaves nothing behind.
+    c.set(json!({"planning": true})).await;
+    let (t, _) = c.proposed().await;
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+    until(&c.l, &t, &["cancelled"]).await;
+    let o = id(&submit("hello").await);
+    until(&c.l, &o, &["completed"]).await;
+}
+
+#[tokio::test]
+async fn more_takes_control_and_less_does_not() {
+    let c = Case::planning().await;
+    act(&c.l, "session.control", json!({"session": c.sid})).await;
+    let b = link(&c.s, "b", Role::Operator).await;
+    let set = |mut p: Value| {
+        p["session"] = json!(c.sid);
+        b.act("session.update", p)
+    };
+    for more in [
+        json!({"permission": "interactive"}),
+        json!({"permission": "interactive", "accept_edits": true}),
+        json!({"accept_edits": false}),
+        json!({"planning": false}),
+    ] {
+        assert!(set(more.clone()).await.is_err(), "{more}");
+        assert_eq!(c.session().await["planning"], true);
+    }
+    set(json!({"permission": "read_only"})).await.unwrap();
+    assert!(set(json!({"permission": "interactive"})).await.is_err());
+    set(json!({"planning": true})).await.unwrap();
+    set(json!({"title": "a title"})).await.unwrap();
+    c.set(json!({"permission": "interactive", "accept_edits": true})).await;
+    assert_eq!(set(json!({"accept_edits": false})).await.unwrap()["accept_edits"], false);
+}
+
+#[tokio::test]
+async fn the_plan_is_there_when_its_event_is_long_gone() {
+    let c = Case::planning().await;
+    let (_, q) = c.proposed().await;
+    let eye = link(&c.s, "eye", Role::Observer).await;
+    for n in 0..210 {
+        c.set(json!({"title": format!("title {n}")})).await;
+    }
+    let v = get(&eye, "session.attach", json!({"session": c.sid, "tail": 200})).await;
+    assert!(v["events"].as_array().unwrap().iter().all(|e| e["kind"] != "input.requested"));
+    assert_eq!((&v["question"]["plan"]["text"], &v["question"]["id"]), (&json!(PLAN), &q["id"]));
+}
+
+#[tokio::test]
+async fn settings_that_only_read_are_named_with_the_plan() {
+    let c = Case::new(|c| (c.policy.profile, c.policy.plan) = (Profile::ReadOnly, true)).await;
+    let (t, q) = c.proposed().await;
+    assert_eq!(
+        (&q["plan"]["limited_by"], &q["plan"]["permission_after"]),
+        (&json!("healix.policy.profile"), &json!("read_only"))
+    );
+    act(&c.l, "plan.answer", c.answer(&q, "yes")).await;
+    until(&c.l, &t, &["completed"]).await;
+    assert!(!c.wrote());
+}
+
+#[tokio::test]
+async fn an_answer_does_not_show_a_key() {
+    let c = Case::planning().await;
+    let (t, q) = c.proposed().await;
+    let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+    let p = json!({"session": c.sid, "question": q["id"], "text": format!("use {key}")});
+    act(&c.l, "question.answer", p).await;
+    until(&c.l, &t, &["completed"]).await;
+    let v = get(&c.l, "session.attach", json!({"session": c.sid, "tail": 200})).await;
+    let e = v["events"].as_array().unwrap().iter().find(|e| e["kind"] == "input.resolved").unwrap().to_string();
+    assert!(e.contains("use ") && !e.contains(key), "{e}");
 }

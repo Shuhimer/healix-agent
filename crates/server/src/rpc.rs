@@ -697,7 +697,7 @@ impl Server {
                 v
             }
             "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
-            "session.update" => self.update_session(p)?,
+            "session.update" => self.update_session(conn, p)?,
             "session.history" => {
                 let i = session()?;
                 let before = p["before"].as_i64().unwrap_or(i64::MAX);
@@ -1300,7 +1300,25 @@ impl Server {
         Ok(())
     }
 
-    fn update_session(&self, p: &Value) -> Result<Value> {
+    /// Whether a change of the mode could permit more than applies now. That
+    /// takes control of the session. Anybody who may work with it can lower
+    /// what it may do, because stopping something must not have to wait.
+    fn permits_more(&self, i: &healix_agent::SessionInfo, p: &Value) -> Result<bool> {
+        let leaves = p["planning"] == false || p["accept_edits"] == false && p["permission"].is_null();
+        if p["accept_edits"] == true || i.planning && leaves {
+            return Ok(true);
+        }
+        let now = if i.planning { Profile::ReadOnly } else { i.profile };
+        Ok(match &p["permission"] {
+            Value::Null => false,
+            want => {
+                let want: Profile = serde_json::from_value(want.clone()).context("permission")?;
+                cap(want, now) != want
+            }
+        })
+    }
+
+    fn update_session(&self, conn: &Conn, p: &Value) -> Result<Value> {
         let level = !p["permission"].is_null() || p["accept_edits"].is_boolean();
         if level && p["planning"] == true {
             bail!("choose planning or a permission, not both");
@@ -1309,6 +1327,9 @@ impl Server {
         // to a plan.
         let _one = lock(&self.modes);
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        if self.permits_more(&i, p)? {
+            self.check_control(conn, &i.id)?;
+        }
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
             self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
@@ -1361,9 +1382,13 @@ impl Server {
             // Applies at once, also to a task that runs.
             let new = self.rt.sessions.get(&i.id)?;
             let fixed = self.workspace_policy(&new.workspace)? == "read_only";
-            if let Some(o) = lock(&self.open).get(&i.id) {
-                o.live().permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
-                o.live().accept_edits = false;
+            let open = lock(&self.open).get(&i.id).cloned();
+            // Another one after a restart of the session.
+            let running = lock(&self.running).get(&i.id).map(|r| r.session.clone());
+            for s in open.iter().chain(&running) {
+                let mut live = s.live();
+                live.permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
+                live.accept_edits = false;
             }
             if p["accept_edits"] == true {
                 self.adopt(&i.id)?;
@@ -1375,7 +1400,10 @@ impl Server {
         if i.planning && (level || p["planning"] == false) {
             // Another mode ends planning; without one it is as before. Only
             // now, so that nothing runs with a level that nobody chose.
-            let edits = if level { p["accept_edits"] == true } else { i.edits_before };
+            // What was accepted before is remembered by the open session, and
+            // so ends with this process.
+            let before = || lock(&self.open).get(&i.id).is_some_and(|o| o.live().accept_edits);
+            let edits = if level { p["accept_edits"] == true } else { before() };
             self.end_planning(&i.id, edits)?;
             self.close_plan(&i.id);
         }

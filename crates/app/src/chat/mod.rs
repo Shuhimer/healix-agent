@@ -4,7 +4,7 @@ mod choice;
 pub mod history;
 mod menu;
 pub mod models;
-mod plan;
+pub mod plan;
 mod rewind;
 pub(crate) mod screen;
 pub mod statusline;
@@ -255,6 +255,8 @@ struct Chat<'a> {
     /// The open approval or question as a list.
     choice: Option<Choice>,
     last_key: Option<Instant>,
+    /// The same, unless it was Enter.
+    last_text: Option<Instant>,
     /// Escape closed the list for this word.
     quiet: bool,
     /// Commands started with `!` that still run.
@@ -343,6 +345,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         menu: None,
         choice: None,
         last_key: None,
+        last_text: None,
         quiet: false,
         shells: 0,
         proposed: Default::default(),
@@ -368,6 +371,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             c.replay(&e, shown);
         }
     }
+    c.show_open_plan(&snap["events"]);
     if snap["tasks"].as_array().is_none_or(|t| t.iter().all(|t| !t["finished_at"].is_null())) {
         c.seen.calls.clear();
     }
@@ -443,6 +447,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         break o;
                     }
                     c.last_key = Some(Instant::now());
+                    c.last_text = c.last_key.filter(|_| k.code != KeyCode::Enter);
                 }
                 Some(Ok(Term::Paste(s))) => {
                     if c.choosing() && !c.approvals.is_empty() {
@@ -1254,7 +1259,7 @@ impl Chat<'_> {
         if self.choice.as_ref().is_none_or(|c| open["id"] != c.id.as_str()) {
             self.choice = match approval {
                 Some(a) => Some(Choice::approval(a, |k| self.app.lang.t(k))),
-                None => plan::choice(open, |k| self.app.lang.t(k)).or_else(|| Choice::question(open)),
+                None => plan::choice(open, self.typing(), |k| self.app.lang.t(k)).or_else(|| Choice::question(open)),
             };
         }
     }

@@ -411,6 +411,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
         "interactive" if !doc["permissions"]["defaultMode"].is_null() => {}
         "interactive" => doc["permissions"]["defaultMode"] = json!("default"),
         "autonomous" => doc["permissions"]["defaultMode"] = json!("auto"),
+        "plan" => doc["permissions"]["defaultMode"] = json!("plan"),
         // Claude Code has nothing like them. Its key would come before ours.
         p => {
             if let Some(o) = doc.get_mut("permissions").and_then(Value::as_object_mut) {
@@ -420,6 +421,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
         }
     }
     doc[settings::OWN] = own.take();
+    let plans = settings::carry_out_plans(&mut doc, &Value::Null);
     let text = serde_json::to_string_pretty(&doc)? + "\n";
     let c = settings::parse(&text, &file).map_err(|e| Exit(exit::USAGE, e.to_string()))?;
     if let Some(p) = c.validate().first() {
@@ -442,6 +444,9 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
         Some(import::missing(&doc).join("; ")).filter(|m| !m.is_empty())
     };
     let mut t = lang.tf("init.done", &[("path", &file.display().to_string()), ("program", brand::BIN_NAME)]);
+    if plans {
+        t.push_str(&format!("\n{}", lang.t("init.plans")));
+    }
     if let Some(m) = &missing {
         t.push_str(&format!("\n{}", crate::view::yellow(&lang.tf("init.missing_key", &[("problem", m)]))));
     }

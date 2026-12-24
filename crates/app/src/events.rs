@@ -1,5 +1,5 @@
 //! Turns session events into terminal text.
-use crate::markdown::{markdown, wrap};
+use crate::markdown::{markdown, whole, wrap};
 use crate::show::{self, Block, Call};
 use crate::view::{bold, clean, cyan, dim, green, red, yellow};
 use healix_client::Event;
@@ -155,7 +155,14 @@ impl Printer {
             "input.requested" if p["plan"].is_object() => {
                 let title = format!("{} {}", yellow("?"), bold(&self.lang.t("chat.plan.title")));
                 let plan = clean(p["plan"]["text"].as_str().unwrap_or(""));
-                format!("{title}\n\n{}", markdown(&plan, self.width))
+                let mut t = format!("{title}\n\n{}", whole(&plan, self.width));
+                if !crate::chat::plan::can_be_seen(p) {
+                    t.push_str(&format!("\n\n{}", wrap(&red(&self.lang.t("chat.plan.unseen")), self.width, 0)));
+                } else if let Some(k) = p["plan"]["limited_by"].as_str() {
+                    let m = self.lang.tf("chat.plan.limited", &[("setting", &clean(k))]);
+                    t.push_str(&format!("\n\n{}", wrap(&yellow(&m), self.width, 0)));
+                }
+                t
             }
             "input.resolved" if matches!(p["plan"].as_str(), Some("yes" | "accept_edits" | "no" | "left")) => {
                 let word = self.lang.t(&format!("chat.plan.was.{}", s("plan")));

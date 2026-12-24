@@ -101,7 +101,7 @@ fn import(app: &App, o: cli::Import) -> Result<i32> {
     let src = std::fs::read_to_string(&from).with_context(|| from.display().to_string())?;
     let is_old = from.extension().is_some_and(|e| e == "toml");
     let kept = if mine.exists() { Some(keep(&mine)?) } else { None };
-    let mut left = vec![];
+    let (mut left, mut plans) = (vec![], false);
     app.edit_config(|doc| {
         if is_old {
             let new = Config::convert_toml(&src, &from)?;
@@ -112,7 +112,9 @@ fn import(app: &App, o: cli::Import) -> Result<i32> {
         } else {
             let other =
                 serde_json::from_str(src.trim_start_matches('\u{feff}')).with_context(|| from.display().to_string())?;
+            let mode = doc.pointer("/permissions/defaultMode").cloned().unwrap_or_default();
             left = settings::import(doc, other);
+            plans = settings::carry_out_plans(doc, &mode);
         }
         Ok(())
     })?;
@@ -120,6 +122,9 @@ fn import(app: &App, o: cli::Import) -> Result<i32> {
         app.lang.tf("config.imported", &[("from", &from.display().to_string()), ("to", &mine.display().to_string())]);
     if let Some(k) = &kept {
         t.push_str(&format!("\n{}", app.lang.tf("config.kept", &[("path", &k.display().to_string())])));
+    }
+    if plans {
+        t.push_str(&format!("\n{}", app.lang.t("init.plans")));
     }
     if !left.is_empty() {
         t.push_str(&format!("\n{}\n  {}", app.lang.t("config.left_out"), left.join("\n  ")));

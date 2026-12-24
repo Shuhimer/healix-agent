@@ -108,6 +108,8 @@ pub struct Server {
     /// Held while what a session may do changes, and taken first.
     pub(crate) modes: Mutex<()>,
     pub(crate) planning: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Tasks that wait for a person. Taken after `running`.
+    pub(crate) slots: Mutex<crate::slots::Slots>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
     /// Commands that people run in a session with `!`.
@@ -193,6 +195,7 @@ impl Server {
             questions: Default::default(),
             modes: Default::default(),
             planning: Default::default(),
+            slots: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
             shells: Default::default(),
@@ -318,7 +321,9 @@ impl Server {
         let mut info = info.clone();
         // The caller may have read it a while ago.
         let planning = self.planning_flag(&info.id);
-        planning.store(self.rt.sessions.get(&info.id)?.planning, std::sync::atomic::Ordering::SeqCst);
+        let now = self.rt.sessions.get(&info.id)?;
+        planning.store(now.planning, std::sync::atomic::Ordering::SeqCst);
+        info.profile = now.profile;
         if let Some(m) = overrides["model"].as_str() {
             info.settings.model = Some(m.into());
         }
@@ -352,7 +357,7 @@ impl Server {
     }
 
     /// The most a session of this kind may be permitted.
-    fn ceiling(&self, kind: &str) -> Profile {
+    pub(crate) fn ceiling(&self, kind: &str) -> Profile {
         let p = &self.rt.config.policy;
         if kind == "chat" { p.profile } else { p.daemon_profile }
     }

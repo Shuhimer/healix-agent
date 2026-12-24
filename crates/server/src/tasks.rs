@@ -417,7 +417,8 @@ impl Server {
                 let slots =
                     if urgent { limits.max_running_tasks } else { limits.max_running_tasks - limits.reserved_tasks };
                 let pressure = !urgent && self.under_pressure.load(Ordering::Relaxed);
-                if running.len() >= slots || pressure || matches!(s("session_state"), "paused" | "stopped") {
+                if self.in_use(running.len()) >= slots || pressure || matches!(s("session_state"), "paused" | "stopped")
+                {
                     continue;
                 }
                 drop(running);
@@ -728,7 +729,8 @@ impl Server {
             }
             all.remove(session).context("question")?
         };
-        self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": text}));
+        let shown = text.as_deref().map(redact);
+        self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": shown}));
         match q.reply {
             Reply::Text(answer) => drop(answer.send(text)),
             // From a client that does not know plans. It never agrees.
@@ -969,8 +971,11 @@ impl Ui for HubUi {
         self.flush();
         self.emit(&s, "input.requested", payload);
         self.wait(&s, "waiting_for_input");
+        let away = s.step_aside(&self.task);
         drop(s);
-        rx.await.ok().flatten()
+        let answer = rx.await.ok().flatten();
+        away.back().await;
+        answer
     }
 
     async fn propose(&self, plan: &str) -> PlanAnswer {

@@ -85,7 +85,7 @@ fn env(script: Value, edit: impl FnOnce(&mut Config)) -> Env {
 
 impl Env {
     fn plan(&self) {
-        self.rt.sessions.set_planning(&self.s.id, Some(false)).unwrap();
+        self.rt.sessions.set_planning(&self.s.id, true).unwrap();
         self.s.live().planning.store(true, SeqCst);
     }
     async fn turn(&self, input: &str) -> TurnOutcome {

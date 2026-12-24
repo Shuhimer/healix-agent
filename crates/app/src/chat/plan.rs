@@ -3,10 +3,20 @@ use super::choice::{Choice, Reply};
 use super::{Chat, Msg};
 use crate::view::{self, bold, dim, red, yellow};
 use serde_json::{Value, json};
+use std::time::Duration;
+
+/// So long after a key somebody may still be typing.
+const MOMENT: Duration = Duration::from_secs(3);
+
+/// Whether a person sees all of the plan that they decide on.
+pub fn can_be_seen(q: &Value) -> bool {
+    q["plan"]["text"].as_str().is_some_and(|t| !t.trim().is_empty() && healix_core::text::unseen(t).is_none())
+}
 
 /// The list under a plan. Texts say what a yes leads to, which depends on
-/// what was permitted before.
-pub(super) fn choice(q: &Value, t: impl Fn(&str) -> String) -> Option<Choice> {
+/// what was permitted before. With `typing`, a key may be meant for something
+/// else that the person was about to write.
+pub(super) fn choice(q: &Value, typing: bool, t: impl Fn(&str) -> String) -> Option<Choice> {
     let plan = q["plan"].as_object()?;
     let edits = plan["can_accept_edits"] == true;
     let after = plan["permission_after"].as_str().unwrap_or("");
@@ -17,13 +27,16 @@ pub(super) fn choice(q: &Value, t: impl Fn(&str) -> String) -> Option<Choice> {
         _ if !edits => "chat.plan.yes_edits_before",
         _ => "chat.plan.yes_ask",
     };
+    if !can_be_seen(q) {
+        return Some(Choice::of(&q["id"], vec![(t("chat.plan.no"), Reply::Plan("no"))]));
+    }
     let mut rows = vec![(t(yes), Reply::Plan("yes")), (t("chat.plan.no"), Reply::Plan("no"))];
     if edits {
         rows.insert(0, (t("chat.plan.yes_edits"), Reply::Plan("accept_edits")));
     }
     let mut c = Choice::of(&q["id"], rows);
-    // Enter alone never chooses what permits the most.
-    let first = if after == "autonomous" { "no" } else { "yes" };
+    // Enter alone never lets changes through that nobody is asked about.
+    let first = if typing || plan.get("asks_after") != Some(&json!(true)) { "no" } else { "yes" };
     c.at = c.rows.iter().position(|r| r.1 == Reply::Plan(first)).unwrap_or(0);
     Some(c)
 }
@@ -40,6 +53,31 @@ pub(super) fn answer(session: &str, q: &Value, answer: &str, text: &str) -> Valu
 }
 
 impl Chat<'_> {
+    /// Text was put aside for the question, or keys came a moment ago. Enter
+    /// ends what was being written, so that nothing is under way after it.
+    pub(super) fn typing(&self) -> bool {
+        self.stash.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || self.last_text.is_some_and(|t| t.elapsed() < MOMENT)
+    }
+
+    /// Of a question that was open before this terminal attached. Its event may
+    /// be too old to be among those that are shown.
+    pub(super) fn show_open_plan(&mut self, events: &Value) {
+        let Some(q) = self.question.clone().filter(|q| q["plan"].is_object()) else { return };
+        let mut all = events.as_array().into_iter().flatten();
+        if !all.any(|e| e["kind"] == "input.requested" && e["payload"]["id"] == q["id"]) {
+            self.show(&healix_client::Event {
+                seq: 0,
+                at: String::new(),
+                kind: "input.requested".into(),
+                session: self.id.clone(),
+                task: None,
+                payload: q,
+                v: 1,
+            });
+        }
+    }
+
     pub(super) fn plans(&self) -> bool {
         self.info["planning"] == true
     }
@@ -102,22 +140,31 @@ mod tests {
 
     #[test]
     fn enter_alone_never_permits_the_most() {
-        let of = |after: &str, edits: bool| {
-            let plan = json!({"permission_after": after, "can_accept_edits": edits});
-            choice(&json!({"id": "q", "plan": plan}), |k| k.into()).unwrap()
+        let of = |after: &str, edits: bool, asks: bool, typing: bool| {
+            let plan =
+                json!({"text": "do it", "permission_after": after, "can_accept_edits": edits, "asks_after": asks});
+            choice(&json!({"id": "q", "plan": plan}), typing, |k| k.into()).unwrap()
         };
         let now = |c: &Choice| c.rows[c.at].clone();
-        let mut c = of("interactive", true);
+        let mut c = of("interactive", true, true, false);
         assert_eq!(c.rows.len(), 3);
         assert_eq!(now(&c), ("chat.plan.yes_ask".into(), Reply::Plan("yes")));
         c.letter('1');
         assert_eq!(now(&c).1, Reply::Plan("accept_edits"));
         c.letter('ㅜ');
         assert_eq!(now(&c).1, Reply::Plan("no"));
-        assert_eq!(now(&of("autonomous", false)).1, Reply::Plan("no"));
-        assert_eq!(now(&of("read_only", false)).0, "chat.plan.yes_read_only");
-        assert_eq!(now(&of("interactive", false)).0, "chat.plan.yes_edits_before", "it says what it leads to");
-        assert!(choice(&json!({"id": "q", "options": ["a"]}), |k| k.into()).is_none());
+        assert_eq!(now(&of("interactive", true, true, true)).1, Reply::Plan("no"), "the key may be meant for a text");
+        assert_eq!(now(&of("autonomous", false, false, false)).1, Reply::Plan("no"));
+        let c = of("interactive", false, false, false);
+        assert_eq!((c.rows[0].0.as_str(), now(&c).1), ("chat.plan.yes_edits_before", Reply::Plan("no")));
+        assert_eq!(now(&of("read_only", false, true, false)).0, "chat.plan.yes_read_only");
+        // What cannot be seen cannot be agreed to.
+        for text in [json!(null), json!(" "), json!("a\u{202e}b"), json!("a\u{1b}]\nb")] {
+            let q = json!({"id": "q", "plan": {"text": text, "permission_after": "interactive", "asks_after": true}});
+            let c = choice(&q, false, |k| k.into()).unwrap();
+            assert_eq!(c.rows, [("chat.plan.no".to_string(), Reply::Plan("no"))]);
+        }
+        assert!(choice(&json!({"id": "q", "options": ["a"]}), false, |k| k.into()).is_none());
         assert!(is_yes(" Yes ") && is_yes("네") && !is_yes("yes, but use another name"));
     }
 }

@@ -462,7 +462,7 @@ pub struct Init {
     /// en or ko
     #[arg(long)]
     pub language: Option<String>,
-    /// read_only, interactive, supervised or autonomous
+    /// read_only, plan, interactive, supervised or autonomous
     #[arg(long)]
     pub policy: Option<String>,
     /// Take over settings of claude, opencode, pi, codex or all
