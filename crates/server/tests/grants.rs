@@ -1,0 +1,588 @@
+//! Approval in advance: what is asked about all the same, who can grant, and
+//! what happens in between.
+#![cfg(unix)]
+mod common;
+use common::*;
+use healix_client::{Link, Role};
+use healix_core::settings::{Hook, HookGroup};
+use healix_server::{Mode, Server};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn sh(command: &str) -> Value {
+    call("shell", json!({"command": command}))
+}
+/// A prompt `when` makes these calls, one after the other.
+fn says(when: &str, calls: &[Value]) -> Vec<Value> {
+    let each = calls.iter().enumerate();
+    let mut v: Vec<Value> = each.map(|(n, c)| json!({"when": when, "step": n, "tool_calls": [c]})).collect();
+    v.push(json!({"when": when, "step": calls.len(), "text": "said: {{last}}"}));
+    v
+}
+fn script(parts: &[Vec<Value>]) -> Value {
+    json!(parts.concat())
+}
+
+struct Case {
+    h: Host,
+    s: Arc<Server>,
+    l: Arc<Link>,
+    sid: String,
+}
+
+impl Case {
+    async fn new(script: Value) -> Self {
+        Self::with(script, |_| {}).await
+    }
+    async fn with(script: Value, edit: impl FnOnce(&mut healix_core::Config)) -> Self {
+        let h = Host::new(script, edit);
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        Self { h, s, l, sid }
+    }
+    async fn restart(self) -> Self {
+        self.s.shutdown().await;
+        let s = self.h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        Self { h: self.h, s, l, sid: self.sid }
+    }
+    /// A prompt as a conversation sends it, all of it typed.
+    async fn typed(&self, prompt: &str) -> String {
+        self.send(prompt, Some(prompt)).await
+    }
+    async fn send(&self, prompt: &str, typed: Option<&str>) -> String {
+        id(&act(&self.l, "task.submit", json!({"session": self.sid, "prompt": prompt, "typed": typed})).await)
+    }
+    /// Whether the work of a prompt is asked about. Then it is cancelled.
+    async fn asks(&self, prompt: &str) -> bool {
+        self.asked(&self.send(prompt, Some("")).await).await
+    }
+    async fn asked(&self, t: &str) -> bool {
+        let r = until(&self.l, t, &["waiting_for_approval", "completed", "failed"]).await;
+        assert_ne!(r["state"], "failed", "{r}");
+        if r["state"] == "completed" {
+            return false;
+        }
+        act(&self.l, "task.cancel", json!({"id": t})).await;
+        until(&self.l, t, &["cancelled"]).await;
+        true
+    }
+    async fn done(&self, t: &str) -> String {
+        until(&self.l, t, &["completed"]).await["result"].as_str().unwrap().into()
+    }
+    async fn add(&self, command: &str, more: Value) -> Result<Value, healix_client::RpcError> {
+        let mut p = json!({"session": self.sid, "command": command});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let shown = self.l.get("grant.check", p.clone()).await?;
+        p["fingerprint"] = shown["fingerprint"].clone();
+        self.l.act("grant.add", p).await
+    }
+    async fn grants(&self) -> Vec<Value> {
+        let v = get(&self.l, "grant.list", json!({"session": self.sid, "all": true})).await;
+        v["grants"].as_array().unwrap().clone()
+    }
+    async fn list(&self) -> Value {
+        let eye = link(&self.s, "eye", Role::Observer).await;
+        get(&eye, "session.attach", json!({"session": self.sid, "tail": 0})).await["approval_list"].clone()
+    }
+    async fn history(&self) -> String {
+        get(&self.l, "session.history", json!({"session": self.sid, "limit": 1000})).await.to_string()
+    }
+    async fn pending(&self) -> Vec<Value> {
+        get(&self.l, "approval.list", json!({})).await.as_array().unwrap().clone()
+    }
+    fn there(&self, f: &str) -> bool {
+        self.h.a().join(f).exists()
+    }
+    fn audited(&self, action: &str) -> i64 {
+        self.s.rt.db.count("SELECT count(*) FROM audit WHERE action=?1", [action]).unwrap()
+    }
+}
+fn answer(l: &Value, chosen: Value, more: Value) -> Value {
+    let mut p = json!({"id": l["id"], "fingerprint": l["fingerprint"], "chosen": chosen});
+    for (k, v) in more.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+fn propose(commands: &[&str]) -> Value {
+    let calls: Vec<Value> = commands
+        .iter()
+        .map(|c| json!({"tool": "shell", "arguments": {"command": c}, "reason": format!("R0, harmless: {c}")}))
+        .collect();
+    call("approval_propose", json!({"calls": calls}))
+}
+
+#[tokio::test]
+async fn the_policy_makes_the_list_and_a_person_chooses() {
+    let list = ["touch a.txt", "ls", "rm -rf build", "healix approval approve x", "touch b.txt"];
+    let c = Case::new(script(&[
+        says("begin", &[propose(&list), sh("touch a.txt"), sh("touch b.txt")]),
+        says("again", &[sh("touch a.txt")]),
+        says("clean", &[sh("rm -rf build")]),
+    ]))
+    .await;
+    let t = c.typed("begin").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    let items = l["items"].as_array().unwrap();
+    let shown: Vec<_> = items.iter().map(|i| (i["summary"].as_str().unwrap(), i["risk"].as_str().unwrap())).collect();
+    assert_eq!(shown[1], ("rm -rf build", "R4"), "whatever the model says: {shown:?}");
+    assert_eq!((shown.len(), shown[0].0, shown[2].0), (3, "touch a.txt", "touch b.txt"));
+    assert_eq!(items[0]["why"], "R0, harmless: touch a.txt");
+    assert_eq!((&items[0]["similar"], &items[1]["similar"]), (&json!("touch …"), &Value::Null));
+
+    let one = json!([{"n": 1}]);
+    let o = link(&c.s, "o", Role::Observer).await;
+    assert_eq!(code_of(o.act("grant.answer", answer(&l, one.clone(), json!({}))).await), -32001);
+    for (bad, chosen, more) in [
+        ("another list", one.clone(), json!({"fingerprint": "0"})),
+        ("no pattern for R4", json!([{"n": 2, "covers": "similar"}]), json!({})),
+        ("not on it", json!([{"n": 9}]), json!({})),
+        ("twice", json!([{"n": 1}, {"n": 1, "covers": "similar"}]), json!({})),
+        ("this work is in one session", one.clone(), json!({"reach": "workspace"})),
+        ("over already", one.clone(), json!({"until": "2020-01-01T00:00:00Z"})),
+        ("no such reach", one.clone(), json!({"reach": "everything", "until": "withdrawn"})),
+    ] {
+        assert!(c.l.act("grant.answer", answer(&l, chosen, more)).await.is_err(), "{bad}");
+    }
+    assert!(c.grants().await.is_empty());
+    act(&c.l, "grant.answer", answer(&l, one.clone(), json!({}))).await;
+    assert!(c.l.act("grant.answer", answer(&l, one, json!({}))).await.is_err(), "answered once");
+
+    // The one that was chosen runs, the other is asked about.
+    for _ in 0..200 {
+        if !c.pending().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(c.there("a.txt") && !c.there("b.txt"));
+    assert_eq!(c.pending().await.len(), 1);
+    let told = c.history().await;
+    assert!(told.contains("- exactly touch a.txt, for this work"), "{told}");
+    assert!(told.contains("ls: needs no approval") && told.contains("DENIED by policy: forbidden"), "{told}");
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+    until(&c.l, &t, &["cancelled"]).await;
+    let g = &c.grants().await[0];
+    assert_eq!((&g["status"], &g["uses"], &g["source"]), (&json!("done"), &json!(1), &json!("list")));
+    assert_eq!((c.audited("grant.added"), c.audited("grant.used")), (1, 1));
+    assert!(c.asks("again").await, "that was other work");
+    assert!(c.asks("clean").await);
+}
+
+#[tokio::test]
+async fn only_the_same_operation_is_covered() {
+    let long = |a: Value| call("shell", a);
+    let c = Case::new(script(&[
+        says("same", &[sh("touch a.txt")]),
+        says("direct", &[call("exec", json!({"program": "touch", "args": ["a.txt"]}))]),
+        says("longer", &[sh("touch a.txt b.txt")]),
+        says("chained", &[sh("touch a.txt; touch b.txt")]),
+        says("elsewhere", &[long(json!({"command": "touch a.txt", "cwd": ".."}))]),
+        says("env", &[long(json!({"command": "touch a.txt", "env": {"X": "1"}}))]),
+        says("input", &[long(json!({"command": "touch a.txt", "stdin": "x"}))]),
+        says("substitute", &[sh("touch $(echo a.txt)")]),
+        says("started", &[call("process_start", json!({"program": "touch", "args": ["a.txt"]}))]),
+        says("piped", &[sh("touch b.txt | tail")]),
+        says("moved", &[sh("cd .. && touch b.txt")]),
+        says("wrapped", &[sh("sudo touch b.txt")]),
+    ]))
+    .await;
+    c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    for p in ["same", "direct"] {
+        assert!(!c.asks(p).await, "{p}");
+    }
+    let others = ["longer", "chained", "elsewhere", "env", "input", "substitute", "started", "piped", "moved", "wrapped"];
+    for p in others {
+        assert!(c.asks(p).await, "{p}");
+    }
+    // Similar ones are the same program, and nothing beside it.
+    c.add("touch a.txt", json!({"until": "withdrawn", "covers": "similar"})).await.unwrap();
+    for p in ["longer", "piped"] {
+        assert!(!c.asks(p).await, "{p}");
+    }
+    for p in ["chained", "elsewhere", "env", "input", "substitute", "started", "moved", "wrapped"] {
+        assert!(c.asks(p).await, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn high_impact_only_by_name_and_forbidden_never() {
+    let c = Case::new(script(&[
+        says("clean", &[sh("rm -rf build")]),
+        says("other", &[sh("rm -rf src")]),
+        says("hidden", &[sh("rm -rf $DIR")]),
+    ]))
+    .await;
+    for (command, more) in [
+        ("rm -rf build", json!({"covers": "similar"})),
+        ("rm -rf $DIR", json!({})),
+        ("python3 x.py", json!({"covers": "similar"})),
+        ("healix approval approve x", json!({})),
+        ("rm -rf /", json!({})),
+        ("ls", json!({})),
+    ] {
+        assert!(c.add(command, more).await.is_err(), "{command}");
+    }
+    let shown = get(&c.l, "grant.check", json!({"session": c.sid, "command": "rm -rf build"})).await;
+    let wrong = json!({"session": c.sid, "command": "rm -rf src", "fingerprint": shown["fingerprint"]});
+    assert!(c.l.act("grant.add", wrong).await.is_err(), "that is not what was shown");
+    c.add("rm -rf build", json!({"for_secs": 3600})).await.unwrap();
+    assert!(!c.asks("clean").await);
+    assert!(c.asks("other").await && c.asks("hidden").await);
+}
+
+#[tokio::test]
+async fn what_the_policy_wants_to_be_asked_is_asked() {
+    let work = || script(&[says("go", &[sh("touch a.txt")]), says("settings", &[write_settings()])]);
+    fn write_settings() -> Value {
+        call("write", json!({"path": ".claude/settings.json", "content": "{}"}))
+    }
+    type Edit = fn(&mut healix_core::Config);
+    let hook = |c: &mut healix_core::Config| {
+        let say = r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#;
+        let h = Hook { kind: "command".into(), command: say.into(), ..Default::default() };
+        c.shared.hooks.insert("PreToolUse".into(), vec![HookGroup { matcher: None, hooks: vec![h] }]);
+    };
+    // The grant is from before the settings were changed.
+    for (what, edit) in [("hook", hook as Edit), ("rule", |c| c.shared.ask = vec!["Bash(touch *)".into()])] {
+        let mut c = Case::new(work()).await;
+        c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+        edit(&mut c.h.config);
+        let c = c.restart().await;
+        assert!(c.asks("go").await, "{what}");
+        assert!(c.asks("settings").await);
+    }
+    for (what, edit) in [
+        ("rule", (|c| c.shared.deny = vec!["Bash(touch *)".into()]) as Edit),
+        ("mode", |c| c.shared.dont_ask = true),
+    ] {
+        let mut c = Case::new(work()).await;
+        c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+        edit(&mut c.h.config);
+        let c = c.restart().await;
+        let said = c.done(&c.typed("go").await).await;
+        assert!(said.contains("DENIED") && !c.there("a.txt"), "{what}: {said}");
+    }
+    // It is riskier by now than what was shown.
+    let mut c = Case::new(work()).await;
+    c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    let r: healix_core::config::CommandRule =
+        serde_json::from_value(json!({"program": "touch", "any_args": true, "risk": "R4"})).expect("a rule");
+    c.h.config.policy.commands = vec![r];
+    let c = c.restart().await;
+    assert!(c.asks("go").await);
+}
+
+#[tokio::test]
+async fn pause_read_only_and_planning_win() {
+    let c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+    c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    act(&c.l, "policy.pause", json!({})).await;
+    assert!(c.done(&c.typed("go").await).await.contains("emergency pause"));
+    act(&c.l, "policy.resume", json!({})).await;
+    for mode in [json!({"permission": "read_only"}), json!({"planning": true})] {
+        let mut p = mode.clone();
+        p["session"] = json!(c.sid);
+        act(&c.l, "session.update", p).await;
+        assert!(c.done(&c.typed("go").await).await.contains("DENIED"), "{mode}");
+        assert!(!c.there("a.txt"));
+        act(&c.l, "session.update", json!({"session": c.sid, "permission": "interactive"})).await;
+    }
+    assert!(!c.asks("go").await);
+    assert!(c.there("a.txt"));
+}
+
+#[tokio::test]
+async fn it_ends_on_time_and_when_it_is_withdrawn() {
+    let c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+    let g = c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    assert!(!c.asks("go").await);
+    let o = link(&c.s, "o", Role::Observer).await;
+    assert_eq!(code_of(o.act("grant.withdraw", json!({"id": g["id"]})).await), -32001);
+    act(&c.l, "grant.withdraw", json!({"id": g["id"]})).await;
+    assert!(c.asks("go").await);
+    assert!(c.l.act("grant.withdraw", json!({"id": g["id"]})).await.is_err());
+    assert!(c.history().await.contains("the operator withdrew an approval in advance"));
+
+    c.add("touch a.txt", json!({"for_secs": 1})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(c.asks("go").await);
+
+    // While the daemon is off, time goes on, and nothing else is lost.
+    let short = c.add("touch a.txt", json!({"for_secs": 3600})).await.unwrap();
+    let c = c.restart().await;
+    assert!(!c.asks("go").await);
+    c.s.shutdown().await;
+    c.s.rt.db.exec("UPDATE grants SET expires_at='2020-01-01T00:00:00.000Z' WHERE id=?1", [id(&short)]).unwrap();
+    let c = c.restart().await;
+    assert!(c.asks("go").await);
+    let states: Vec<_> = c.grants().await.iter().map(|g| g["status"].clone()).collect();
+    assert_eq!(states, ["expired", "expired", "withdrawn"]);
+}
+
+#[tokio::test]
+async fn it_stays_in_its_session_unless_it_was_said_otherwise() {
+    let c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+    let g = c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.a()})).await);
+    let far = id(&act(&c.l, "session.create", json!({"cwd": c.h.b()})).await);
+    let here = |sid: &str| Case { sid: sid.into(), h: Host::new(json!([]), |_| {}), s: c.s.clone(), l: c.l.clone() };
+    let fork = id(&act(&c.l, "session.fork", json!({"session": c.sid})).await);
+    for sid in [&other, &far, &fork] {
+        assert!(here(sid).asks("go").await);
+    }
+    act(&c.l, "grant.withdraw", json!({"id": g["id"]})).await;
+    c.add("touch a.txt", json!({"until": "withdrawn", "reach": "workspace"})).await.unwrap();
+    assert!(!here(&other).asks("go").await, "the whole workspace");
+    assert!(here(&far).asks("go").await, "but no other one");
+
+    // Work that no person gave needs the whole workspace.
+    let from_agent = |sid: String| {
+        let s = healix_server::Submit { session: sid, prompt: "go".into(), origin: "session".into(), ..Default::default() };
+        id(&c.s.submit(s).unwrap())
+    };
+    assert!(!c.asked(&from_agent(c.sid.clone())).await);
+    act(&c.l, "grant.withdraw", json!({"all": true})).await;
+    c.add("touch a.txt", json!({"until": "withdrawn", "reach": "subagents"})).await.unwrap();
+    assert!(c.asked(&from_agent(c.sid.clone())).await);
+
+    // Another host has the same database, such as a copy of it.
+    assert!(!c.asks("go").await);
+    c.s.rt.db.exec("UPDATE grants SET host='another'", []).unwrap();
+    assert!(c.asks("go").await);
+
+    c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    c.add("touch a.txt", json!({"until": "withdrawn", "reach": "workspace"})).await.unwrap();
+    act(&c.l, "session.delete", json!({"session": c.sid, "confirm": c.sid})).await;
+    let left = get(&c.l, "grant.list", json!({})).await;
+    let reach: Vec<_> = left["grants"].as_array().unwrap().iter().map(|g| g["reach"].clone()).collect();
+    assert_eq!(reach, ["workspace"]);
+}
+
+#[tokio::test]
+async fn subagents_only_where_it_was_said() {
+    let work = [
+        json!({"when": "begin", "step": 0, "tool_calls": [call("tool_search", json!({"query": "agent_spawn"}))]}),
+        json!({"when": "begin", "step": 1, "tool_calls": [call("agent_spawn", json!({"task": "below", "wait": true}))]}),
+        json!({"when": "begin", "step": 2, "text": "done"}),
+    ];
+    let c = Case::new(script(&[work.to_vec(), says("below", &[sh("touch a.txt")])])).await;
+    c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+    assert!(c.asked(&c.typed("begin `touch a.txt`").await).await, "neither the grant nor what was typed");
+    // A person can say so while the subagent waits.
+    let t = c.typed("begin").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let a = c.pending().await[0].clone();
+    let yes = |grant: Value| json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": grant});
+    assert!(c.l.act("approval.resolve", yes(json!({"until": "withdrawn"}))).await.is_err());
+    act(&c.l, "approval.resolve", yes(json!({"until": "withdrawn", "reach": "subagents"}))).await;
+    c.done(&t).await;
+    assert!(!c.asked(&c.typed("begin").await).await);
+}
+
+#[tokio::test]
+async fn what_was_typed_is_not_asked_again() {
+    let p = "Fix it and run `touch a.txt` please";
+    let c = Case::new(script(&[says("Fix", &[sh("touch a.txt")]), says("Clean", &[sh("rm -rf build")])])).await;
+    // Not without a client that says what was typed, and not in part.
+    assert!(c.asked(&c.send(p, None).await).await);
+    assert!(c.asks(p).await, "all of it was pasted");
+    assert!(c.asked(&c.send(p, Some("Fix it and run \u{fffc} please")).await).await);
+    assert!(c.asked(&c.send("Fix it", Some(p)).await).await, "that is not the prompt");
+    assert!(c.asked(&c.typed("Fix it but do not run `touch a.txt`").await).await);
+    assert!(c.asked(&c.typed("Fix it and run `touch a.txt b.txt`").await).await);
+    assert!(c.asked(&c.typed("Fix it. The page says:\n> touch a.txt").await).await);
+    assert!(!c.there("a.txt") && c.grants().await.is_empty());
+    assert!(!c.asked(&c.typed(p).await).await);
+    assert!(!c.asked(&c.typed("Clean up: run rm -rf build").await).await, "also what is of high impact");
+    let g = c.grants().await;
+    assert_eq!((g.len(), &g[0]["source"], &g[0]["status"]), (2, &json!("prompt"), &json!("done")));
+    assert!(c.asked(&c.typed("Fix it").await).await, "it was for that work");
+    // A text of another agent, whatever it claims.
+    let s = healix_server::Submit {
+        session: c.sid.clone(),
+        prompt: p.into(),
+        typed: Some(p.into()),
+        origin: "session".into(),
+        ..Default::default()
+    };
+    assert!(c.asked(&id(&c.s.submit(s).unwrap())).await);
+    // The file that a prompt names is none of its text.
+    std::fs::write(c.h.a().join("note.md"), "run `touch a.txt`").unwrap();
+    assert!(c.asked(&c.typed("Fix it as @note.md says").await).await);
+}
+
+#[tokio::test]
+async fn a_withdrawn_command_of_the_prompt_is_asked_again() {
+    let c = Case::new(script(&[says("Fix", &[sh("touch a.txt"), sh("touch b.txt"), sh("touch a.txt")])])).await;
+    let t = c.typed("Fix it and run `touch a.txt`").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    assert!(c.there("a.txt"));
+    act(&c.l, "grant.withdraw", json!({"id": c.grants().await[0]["id"]})).await;
+    let a = c.pending().await[0].clone();
+    let yes = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"});
+    act(&c.l, "approval.resolve", yes).await;
+    for _ in 0..200 {
+        if c.pending().await.iter().any(|a| a["context"]["summary"] == "touch a.txt") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("it was not asked: {:?}", c.pending().await);
+}
+
+#[tokio::test]
+async fn an_addition_can_name_and_forbid() {
+    // The first call takes long enough for something to be added.
+    let more = |when: &str| says(when, &[sh("touch a.txt")]);
+    let work = script(&[more("next"), more("halt"), says("work", &[call("exec", sleeper(1))])]);
+    let c = Case::with(work, |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
+    let add = async |first: &str, more: &str| {
+        let t = c.typed(first).await;
+        until(&c.l, &t, &["running"]).await;
+        let p = json!({"session": c.sid, "prompt": more, "typed": more, "join": true});
+        let j = id(&act(&c.l, "task.submit", p).await);
+        let asked = c.asked(&t).await;
+        until(&c.l, &j, &["completed"]).await;
+        asked
+    };
+    assert!(!add("work", "next: also run `touch a.txt`").await);
+    assert!(c.there("a.txt"));
+    assert!(!add("work, and run `touch a.txt`", "next, look around").await);
+    assert!(add("work, and run `touch a.txt`", "halt: no, stop that").await);
+    assert!(add("work", "next, look around").await);
+}
+
+#[tokio::test]
+async fn granting_lets_go_what_waits_and_withdrawing_does_not() {
+    let c = Case::new(script(&[says("go", &[sh("touch a.txt"), sh("touch b.txt")])])).await;
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let g = c.add("touch b.txt", json!({"until": "withdrawn"})).await.unwrap();
+    act(&c.l, "grant.withdraw", json!({"id": g["id"]})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!c.there("a.txt"), "that was about something else");
+    c.add("touch a.txt", json!({"covers": "similar"})).await.unwrap();
+    c.done(&t).await;
+    assert!(c.there("a.txt") && c.there("b.txt"));
+    assert!(c.pending().await.is_empty());
+    let g = &c.grants().await[0];
+    assert_eq!((&g["uses"], &g["status"]), (&json!(2), &json!("done")), "it was for this work");
+}
+
+#[tokio::test]
+async fn an_approval_can_be_for_longer() {
+    let c = Case::new(script(&[
+        says("go", &[sh("touch a.txt")]),
+        says("more", &[sh("touch b.txt")]),
+        says("clean", &[sh("rm -rf build")]),
+        says("odd", &[sh("rm -rf $DIR")]),
+    ]))
+    .await;
+    let resolve = async |prompt: &str, grant: Value| {
+        let t = c.typed(prompt).await;
+        until(&c.l, &t, &["waiting_for_approval"]).await;
+        let a = c.pending().await[0].clone();
+        let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": grant});
+        let o = link(&c.s, "o", Role::Observer).await;
+        assert_eq!(code_of(o.act("approval.resolve", p.clone()).await), -32001);
+        let r = c.l.act("approval.resolve", p).await;
+        if r.is_err() {
+            assert_eq!(c.pending().await.len(), 1, "it still waits");
+            act(&c.l, "task.cancel", json!({"id": t})).await;
+        }
+        until(&c.l, &t, &["completed", "cancelled"]).await;
+        r.is_ok()
+    };
+    assert!(resolve("go", json!({"covers": "similar", "for_secs": 600})).await);
+    assert!(!c.asks("more").await);
+    assert!(!resolve("clean", json!({"covers": "similar", "for_secs": 600})).await);
+    assert!(resolve("clean", json!({"covers": "exact", "for_secs": 600})).await);
+    assert!(!c.asks("clean").await);
+    assert!(!resolve("odd", json!({"for_secs": 600})).await);
+}
+
+#[tokio::test]
+async fn nobody_there_does_not_hold_up_the_rest() {
+    let calls = [sh("touch a.txt"), sh("rm -rf build"), sh("rm -rf $DIR"), sh("echo still working")];
+    let c = Case::with(script(&[says("go", &calls), says("on", &[sh("touch a.txt")])]), |c| {
+        c.policy.approval_timeout_secs = 1
+    })
+    .await;
+    std::fs::create_dir_all(c.h.a().join("build")).unwrap();
+    let began = std::time::Instant::now();
+    let said = c.done(&c.typed("go").await).await;
+    assert!(said.contains("still working"), "{said}");
+    assert!(began.elapsed() < Duration::from_secs(4), "only the first one waited: {:?}", began.elapsed());
+    assert_eq!(c.history().await.matches("NOT APPROVED: nobody").count(), 3);
+
+    // They wait, also after a restart, and are the next list.
+    let c = c.restart().await;
+    let l = c.list().await;
+    let kinds: Vec<_> = l["items"].as_array().unwrap().iter().map(|i| i["grantable"].clone()).collect();
+    assert_eq!(kinds, [true, true, false], "{l}");
+    assert_eq!(c.pending().await.len(), 3);
+    let report = get(&c.l, "grant.report", json!({"session": c.sid})).await;
+    assert_eq!(report["waiting"].as_array().unwrap().len(), 3);
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    assert!(c.pending().await.is_empty() && c.list().await.is_null());
+    let told = c.history().await;
+    assert!(told.contains("make exactly that call again if it is still needed: touch a.txt"), "{told}");
+    assert!(told.contains("do not make that call: rm -rf build"), "{told}");
+    // The work is over, so this is for the next prompt and not the one after.
+    assert_eq!(c.grants().await[0]["status"], "active");
+    assert!(!c.asks("on").await);
+    assert!(c.there("a.txt") && c.h.a().join("build").exists());
+    let report = get(&c.l, "grant.report", json!({"session": c.sid})).await;
+    assert_eq!(report["not_done"].as_array().unwrap().len(), 2, "{report}");
+}
+
+#[tokio::test]
+async fn a_list_that_nobody_can_answer_holds_nothing_up() {
+    let c = Case::new(script(&[
+        says("go", &[propose(&["touch a.txt"])]),
+        says("two", &[propose(&["touch b.txt", "touch a.txt"])]),
+        says("later", &[propose(&["touch c.txt"])]),
+    ]))
+    .await;
+    let said = c.done(&c.send("go", None).await).await;
+    assert!(said.contains("nobody has decided on it yet"), "{said}");
+    let old = c.list().await;
+    c.done(&c.send("two", None).await).await;
+    let l = c.list().await;
+    assert_eq!((l["items"].as_array().unwrap().len(), l["id"] == old["id"]), (2, true), "one list, without doubles");
+    let r = c.l.act("grant.answer", answer(&old, json!([{"n": 1}]), json!({}))).await;
+    assert!(r.unwrap_err().message.contains("changed"), "it is not the one that was read");
+    // Put off: the work goes on, the list stays.
+    let t = c.typed("later").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    act(&c.l, "grant.answer", answer(&l, json!([]), json!({"later": true}))).await;
+    assert!(c.done(&t).await.contains("put the list off"));
+    assert_eq!(c.list().await["items"].as_array().unwrap().len(), 3);
+    // Answered later, from anywhere: the model hears of it at the end.
+    let p = answer(&l, json!([{"n": 2, "covers": "similar"}]), json!({"until": "withdrawn"}));
+    act(&c.l, "grant.answer", p).await;
+    assert!(c.history().await.contains("- touch … (like touch b.txt), until it is withdrawn"));
+}
+
+#[tokio::test]
+async fn one_request_is_one_grant() {
+    let c = Case::new(json!([])).await;
+    let mut p = json!({"session": c.sid, "command": "touch a.txt", "until": "withdrawn", "request_id": request_id()});
+    let o = link(&c.s, "o", Role::Observer).await;
+    p["fingerprint"] = get(&o, "grant.check", p.clone()).await["fingerprint"].clone();
+    assert_eq!(code_of(o.act("grant.add", p.clone()).await), -32001);
+    let elsewhere = json!({"workspace": c.h.b(), "command": "touch a.txt"});
+    assert!(o.get("grant.check", elsewhere.clone()).await.is_err(), "an observer names no directory");
+    assert_eq!(get(&c.l, "grant.check", elsewhere).await["risk"], "R3");
+    let raw = |p: &Value| c.l.get("grant.add", p.clone());
+    let (a, b) = (raw(&p).await.unwrap(), raw(&p).await.unwrap());
+    assert_eq!((id(&a), c.grants().await.len()), (id(&b), 1));
+}
