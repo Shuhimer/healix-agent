@@ -319,6 +319,28 @@ impl ProviderError {
     }
 
     /// Classify an HTTP error response.
+    /// The size of the window, if a service that refused a request names it.
+    pub fn window(&self) -> Option<usize> {
+        let Self::ContextTooLong(m) = self else { return None };
+        let m = m.to_lowercase();
+        let after = |what: &str| {
+            let rest = m[m.find(what)? + what.len()..].trim_start_matches([' ', '(', ':']);
+            let end = rest.find(|c: char| !c.is_ascii_digit() && c != ',').unwrap_or(rest.len());
+            rest[..end].replace(',', "").parse::<usize>().ok().filter(|n| *n >= 1024)
+        };
+        const SAID: [&str; 8] = [
+            "context length is", // vLLM, OpenAI
+            "context length of", // SGLang
+            "context length",
+            "context size", // llama.cpp
+            "context window of",
+            "context window is",
+            "context window",
+            "tokens >", // Claude
+        ];
+        SAID.into_iter().find_map(after)
+    }
+
     pub(crate) async fn from_response(r: reqwest::Response) -> Self {
         let status = r.status().as_u16();
         let retry_after = r
@@ -351,6 +373,7 @@ impl ProviderError {
             413 => Self::ContextTooLong(message),
             400 | 422
                 if lower.contains("context length")
+                    || lower.contains("context size")
                     || lower.contains("context window")
                     || lower.contains("maximum context")
                     || lower.contains("prompt is too long") =>
@@ -374,4 +397,26 @@ pub trait Provider: Send + Sync {
     ) -> Result<ChatResponse, ProviderError>;
     /// Models offered by the endpoint, if it can list them.
     async fn models(&self) -> Result<Vec<String>, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_may_name_its_window() {
+        let w = |m: &str| ProviderError::ContextTooLong(m.into()).window();
+        for (m, n) in [
+            ("This model's maximum context length is 32768 tokens. However, you requested 40000 tokens", Some(32768)),
+            ("request (40000 tokens) exceeds the available context size (8192 tokens), try increasing it", Some(8192)),
+            ("Input length (40000) exceeds model's maximum context length (32,768).", Some(32768)),
+            ("the model's context length of 4096 tokens", Some(4096)),
+            ("prompt is too long: 210000 tokens > 200000 maximum", Some(200_000)),
+            ("HTTP 413: request entity too large", None),
+            ("This model's maximum context length is exceeded by 4000 tokens", None),
+        ] {
+            assert_eq!(w(m), n, "{m}");
+        }
+        assert_eq!(ProviderError::Invalid("context length is 4096".into()).window(), None);
+    }
 }

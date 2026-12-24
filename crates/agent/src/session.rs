@@ -69,6 +69,10 @@ pub struct Live {
     pub images: Vec<Message>,
     /// What the current turn runs as, which decides on the model.
     pub task: String,
+    /// How the model counts.
+    pub measure: crate::context::Measure,
+    /// Calls in the latest answer, which share the room for results.
+    pub calls: usize,
     /// The prompt that is being worked on. Subagents share that of their parent.
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.

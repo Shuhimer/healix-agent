@@ -19,17 +19,57 @@ impl Ui for Quiet {
         None
     }
 }
-/// (text of the request, whether it asks for a summary)
-type Log = Arc<Mutex<Vec<(String, bool)>>>;
-
-fn text(b: &Value) -> String {
-    let mut o = b["tools"].to_string();
-    for m in b["messages"].as_array().unwrap() {
-        o += &m.to_string();
-    }
-    o
+/// What the service is like and what it is asked for.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    /// The window in the settings, and the real one.
+    said: usize,
+    real: usize,
+    output: usize,
+    instructions: usize,
+    /// Bytes for a token.
+    per: usize,
+    /// Files that the model reads in one answer, and their lines.
+    files: usize,
+    lines: usize,
+    /// It counts the room for the answer too, and names its window when it refuses.
+    exact: bool,
+    /// It would rather go on than write a summary.
+    eager: bool,
+    /// Its summaries are cut off unless it is told to be short.
+    wordy: bool,
+    /// A request that something on the way refuses.
+    blocked: usize,
+    // What has to come out.
+    share: f64,
+    apart: usize,
 }
-async fn serve(per: usize, real: usize) -> (String, Log) {
+const CASE: Case = Case {
+    said: 32_000,
+    real: 0,
+    output: 4096,
+    instructions: 0,
+    per: 4,
+    files: 1,
+    lines: 200,
+    exact: false,
+    eager: false,
+    wordy: false,
+    blocked: 0,
+    share: 0.8,
+    apart: 7,
+};
+
+struct Request {
+    text: String,
+    summary: bool,
+    refused: bool,
+    /// Whether results of tools are the latest.
+    results: bool,
+}
+type Log = Arc<Mutex<Vec<Request>>>;
+
+async fn serve(c: Case) -> (String, Log) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     let log = Log::default();
@@ -49,130 +89,155 @@ async fn serve(per: usize, real: usize) -> (String, Log) {
                     return;
                 }
             };
-            let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-            let again = last.contains("Do not go on with the work now");
-            let first = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
-            let sum = again || last.contains("Compact this conversation") || first.starts_with("You compact");
             n += 1;
-            let t = text(&body);
-            let tokens = t.len() / per;
-            let over = tokens > real;
-            // Some models would rather go on.
-            let message = if sum && (again || real != 40_000) {
-                json!({"content": "What was found so far. ".repeat(200)})
+            let all = body["messages"].as_array().unwrap();
+            let last = all.last().unwrap()["content"].to_string();
+            let again = last.contains("Do not go on with the work now") || last.contains("That was too long");
+            let extract = all[0]["content"].as_str().unwrap_or("").starts_with("You compact");
+            let summary = again || extract || last.contains("Compact this conversation");
+            let text = all.iter().fold(body["tools"].to_string(), |t, m| t + &m.to_string());
+            let tokens = text.len() / c.per;
+            let answer = if c.exact { body["max_tokens"].as_u64().unwrap() as usize } else { 0 };
+            let real = if c.real > 0 { c.real } else { c.said };
+            let refused = tokens + answer > real || n == c.blocked;
+            let calls: Vec<Value> = (0..c.files)
+                .map(|i| {
+                    let path = json!({"path": format!("f{}.txt", (n * c.files + i) % 40)}).to_string();
+                    json!({"id": format!("c{n}_{i}"), "type": "function", "function": {"name": "read", "arguments": path}})
+                })
+                .collect();
+            let message = if summary && (again || !c.eager) {
+                json!({"content": "What was found so far. ".repeat(100)})
             } else {
-                json!({"content": "Next file.", "tool_calls": [{"id": format!("c{n}"), "type": "function", "function": {"name": "read", "arguments": json!({"path": format!("f{}.txt", n % 40)}).to_string()}}]})
+                json!({"content": "Next file.", "tool_calls": calls})
             };
-            seen.lock().unwrap().push((if over { format!("OVER{t}") } else { t }, sum));
-            let (st, out) = if over {
-                (
-                    "400 Bad Request",
-                    json!({"error": {"message": "This model's maximum context length is exceeded", "code": "context_length_exceeded"}}),
-                )
+            let results = all.last().unwrap()["role"] == "tool";
+            seen.lock().unwrap().push(Request { text, summary, refused, results });
+            let (status, out) = if n == c.blocked {
+                ("413 Payload Too Large", json!({"error": "too large"}))
+            } else if refused {
+                let m = if c.exact { format!("is {real} tokens") } else { "is exceeded".into() };
+                ("400 Bad Request", json!({"error": {"message": format!("This model's maximum context length {m}")}}))
             } else {
+                let stop = if summary && c.wordy && !again { "length" } else { "stop" };
                 (
                     "200 OK",
-                    json!({"choices": [{"message": message, "finish_reason": "stop"}], "usage": {"prompt_tokens": tokens, "completion_tokens": 20}}),
+                    json!({"choices": [{"message": message, "finish_reason": stop}], "usage": {"prompt_tokens": tokens, "completion_tokens": 20}}),
                 )
             };
             let out = out.to_string();
-            let _ = s.write_all(format!("HTTP/1.1 {st}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{out}", out.len()).as_bytes()).await;
+            let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close");
+            let _ = s.write_all(format!("{head}\r\ncontent-length: {}\r\n\r\n{out}", out.len()).as_bytes()).await;
         }
     });
     (url, log)
 }
 
 struct Seen {
-    /// Share of all requests that had been read before.
-    share: f64,
-    /// Steps between two summaries.
-    apart: usize,
-    summaries: usize,
     refused: usize,
+    summaries: usize,
     /// Summaries that made the service read an extract.
     anew: usize,
 }
 
-/// `said`: the window in the settings, `real`: that of the service, `per`:
-/// bytes that it takes for a token.
-async fn work(said: usize, real: usize, instructions: usize, per: usize) -> Seen {
-    let (url, log) = serve(per, real).await;
+async fn work(c: Case) -> Seen {
+    let (url, log) = serve(c).await;
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     for i in 0..40 {
-        std::fs::write(ws.join(format!("f{i}.txt")), format!("line {i} of a file with something\n").repeat(200))
-            .unwrap();
+        let text = format!("line {i} of a file with something\n").repeat(c.lines);
+        std::fs::write(ws.join(format!("f{i}.txt")), text).unwrap();
     }
-    std::fs::write(ws.join("AGENTS.md"), "Follow the rule. ".repeat(instructions / 17)).unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "Follow the rule. ".repeat(c.instructions / 17)).unwrap();
     let text = format!(
         "[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\n\
-         supports_streaming=false\ncontext_window={said}\nmax_output_tokens=4096\n\
-         [agent]\nmax_steps=60\nmax_identical_calls=1000\nmax_turn_tokens=1000000000\n"
+         supports_streaming=false\ncontext_window={}\nmax_output_tokens={}\n\
+         [agent]\nmax_steps=60\nmax_identical_calls=1000\nmax_turn_tokens=1000000000\n",
+        c.said, c.output
     );
-    let c = Config::parse_toml(&text, &dir.path().join("c.toml")).unwrap();
+    let config = Config::parse_toml(&text, &dir.path().join("c.toml")).unwrap();
     let paths = Paths::under(&dir.path().join("home"));
     paths.ensure().unwrap();
     let db = Db::open(&paths.database()).unwrap();
-    let rt = Runtime::new(c, paths, db).unwrap();
+    let rt = Runtime::new(config, paths, db).unwrap();
     let s = rt.create_session("chat", &ws).unwrap();
     let out = rt.run_turn(&s, "read all files", Arc::new(Quiet), &CancellationToken::new()).await.unwrap();
-    assert_eq!(out.steps, 61, "it has to get to the end");
+    assert_eq!(out.steps, 61, "it has to get to the end: {c:?}");
     let log = log.lock().unwrap();
-    let mut seen = Seen { share: 0.0, apart: usize::MAX, summaries: 0, refused: 0, anew: 0 };
-    let (mut sent, mut known, mut since) = (0, 0, 0);
-    for (i, (t, sum)) in log.iter().enumerate() {
-        if t.starts_with("OVER") {
+    let mut seen = Seen { refused: 0, summaries: 0, anew: 0 };
+    let (mut sent, mut known, mut since, mut apart, mut gone) = (0, 0, 0, usize::MAX, 0);
+    for (i, r) in log.iter().enumerate() {
+        if r.refused {
             seen.refused += 1;
             continue;
         }
         // A service with enough memory has the latest requests.
-        let common = |o: &str| o.bytes().zip(t.bytes()).take_while(|(a, b)| a == b).count();
-        let best = log[..i].iter().rev().take(8).map(|o| common(&o.0)).max().unwrap_or(0);
+        let t = &r.text;
+        let common = |o: &Request| o.text.bytes().zip(t.bytes()).take_while(|(a, b)| a == b).count();
+        let best = log[..i].iter().rev().take(8).map(common).max().unwrap_or(0);
         (sent, known, since) = (sent + t.len(), known + best, since + 1);
-        if *sum {
+        if r.summary {
             if seen.summaries > 0 && since > 1 {
-                seen.apart = seen.apart.min(since);
+                apart = apart.min(since);
             }
-            seen.summaries += 1;
+            seen.summaries += usize::from(since > 1);
             seen.anew += usize::from(best * 2 < t.len());
             since = 0;
+        } else if i > 0 && log[i - 1].summary && !r.results {
+            gone += 1;
         }
     }
-    seen.share = known as f64 / sent as f64;
-    println!(
-        "{said}/{real} {instructions} {per}: {:.1}% known, {} summaries at least {} apart, {} anew, {} refused",
-        seen.share * 100.0,
+    let share = known as f64 / sent as f64;
+    let what = format!(
+        "{c:?}: {:.1}% known, {} summaries at least {apart} apart, {} anew, {} refused, results gone {gone} times",
+        share * 100.0,
         seen.summaries,
-        seen.apart,
         seen.anew,
         seen.refused
     );
+    println!("{what}");
+    assert!(share > c.share && apart >= c.apart, "{what}");
+    assert_eq!(gone, 0, "the model has not seen them yet: {what}");
+    let sum = rt.sessions.get(&s.id).unwrap().summary;
+    assert_eq!(sum.contains("What was found so far."), seen.summaries > 0, "{what}: {sum}");
+    assert!(!sum.contains("Next file."), "{sum}");
     seen
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_can_reuse_most_of_long_work() {
-    // What the settings say is right, whatever a token is.
     let cases = [
-        (128_000, 0, 4, 0.94, 20),
-        (128_000, 16_000, 3, 0.93, 15),
-        (32_000, 0, 4, 0.8, 7),
-        (32_000, 16_000, 3, 0.8, 4),
-        (40_000, 0, 4, 0.8, 7),
-        (32_000, 0, 6, 0.8, 9),
-        (16_000, 0, 4, 0.7, 3),
+        Case { said: 128_000, share: 0.94, apart: 20, ..CASE },
+        Case { said: 128_000, instructions: 16_000, per: 3, share: 0.93, apart: 15, ..CASE },
+        // Six large results at once.
+        Case { said: 128_000, files: 6, lines: 1000, share: 0.5, apart: 3, ..CASE },
+        CASE,
+        Case { instructions: 16_000, per: 3, apart: 4, ..CASE },
+        Case { per: 6, apart: 9, ..CASE },
+        Case { files: 6, lines: 1000, share: 0.5, apart: 2, ..CASE },
+        Case { eager: true, ..CASE },
+        Case { wordy: true, ..CASE },
+        Case { said: 16_000, share: 0.7, apart: 3, ..CASE },
     ];
-    let jobs = cases.map(|(w, i, p, share, apart)| (tokio::spawn(work(w, w, i, p)), (w, i, p), share, apart));
-    for (job, what, share, apart) in jobs {
-        let s = job.await.unwrap();
-        assert_eq!((s.refused, s.anew), (0, 0), "{what:?}");
-        assert!(s.share > share && s.apart >= apart, "{what:?}: {} {}", s.share, s.apart);
+    for job in cases.map(|c| (c, tokio::spawn(work(c)))) {
+        let s = job.1.await.unwrap();
+        assert_eq!((s.refused, s.anew), (0, 0), "{:?}", job.0);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_smaller_window_than_was_said_is_learned() {
-    let s = work(128_000, 32_000, 0, 4).await;
-    assert!(s.refused <= 2 && s.anew <= 1 && s.summaries > 3, "{} {} {}", s.refused, s.anew, s.summaries);
+async fn a_refusal_is_no_reason_to_begin_anew_or_to_shorten_ever_after() {
+    // Named once, the window is known.
+    let named = work(Case { said: 128_000, real: 32_768, exact: true, apart: 6, ..CASE }).await;
+    assert!(named.refused == 1 && named.anew == 0 && named.summaries > 3, "{} {}", named.refused, named.anew);
+    let large = Case { said: 128_000, real: 64_000, output: 32_000, exact: true, apart: 6, ..CASE };
+    let large = work(large).await;
+    assert!(large.refused == 1 && large.anew == 0, "{} {}", large.refused, large.anew);
+    // Not named, it is found again each time, which costs little.
+    let silent = work(Case { said: 128_000, real: 32_000, apart: 6, ..CASE }).await;
+    assert!(silent.anew == 0 && silent.refused <= 3 * silent.summaries, "{} {}", silent.refused, silent.anew);
+    // Something else refused once.
+    let once = work(Case { said: 128_000, blocked: 5, share: 0.93, apart: 20, ..CASE }).await;
+    assert!(once.refused == 1 && once.summaries <= 3, "{} {}", once.refused, once.summaries);
 }

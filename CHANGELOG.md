@@ -33,7 +33,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The selected row of the dashboard is one even bar that can be read.
 - Long work no longer ends with "does not fit the model's context window" where a
   service counts more tokens than were estimated. The estimate follows what the
-  service counts, and a window that is smaller than the settings say is noticed.
+  service counts, and a smaller window than the settings say is used if the service
+  names it.
+- What stood before a call of a tool, or was cut off, no longer counts as the
+  summary of a conversation, and results that the model has not seen yet stay.
 - A conversation is shortened less often, above all with models that have 16,000 to
   32,000 tokens, and the summary is made from what the service has in its cache.
 - The context in the status line counts the whole request. The descriptions of the

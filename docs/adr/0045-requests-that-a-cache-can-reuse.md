@@ -70,20 +70,25 @@ Long work was measured with a service that counts tokens and knows its window
 shortened every six steps, and work ended with an error where the service counted
 more tokens than were estimated. So:
 
-- The estimate is corrected with what the service counted for the last request.
-  A request that is refused as too long teaches the size of the window, if that
-  is smaller than the settings say.
+- The estimate is corrected with what the service counted for the last request of
+  the session. A smaller window than the settings say is remembered only if the
+  service names it when it refuses. Without a number the refusal counts until the
+  next answer: a proxy or another model may have been the reason, and a wrong
+  limit would shorten the conversation again and again.
 - Instructions and tools count when it is decided whether to shorten. Before, only
   the conversation did.
-- After shortening, less than half of the room is taken, so that it lasts. One
-  result takes an eighth of the room at most; the rest stands in its file.
-- The question for a summary goes on from the conversation also after a refusal:
-  without the latest messages, which stay anyway. A model that answers with calls
-  is asked once more in the same place. `/compact` asks the model of the
-  conversation.
+- After shortening, less than half of the room is taken, so that it lasts. The
+  latest results stay in any case, because the model has not seen them. Together
+  they take a quarter of the room at most; the rest stands in files.
+- The question for a summary goes on from the conversation also after a refusal,
+  if needed without the latest messages, which stay anyway. A model that answers
+  with calls, or whose summary was cut off, is asked once more in the same place.
+  `/compact` asks the model of the conversation.
 - Claude also gets a mark at the end of the request before, because it looks back
   from a mark over 20 blocks only.
 - `{session}` in a header of a provider is the id of the session. With several
   servers behind a router, each has a cache of its own.
 
 Each shortening still costs one reading of what is left, about half of the room.
+With large results in every step it comes every three steps, and a cache can serve
+only 50 to 60 % of the requests. A larger window helps there, not another rule.

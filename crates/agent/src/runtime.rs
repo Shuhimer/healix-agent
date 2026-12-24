@@ -44,8 +44,6 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
-    /// How the models count.
-    pub(crate) measures: context::Measures,
 }
 
 /// Optional programs worth telling the model about.
@@ -139,7 +137,6 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
-            measures: Default::default(),
             config,
             paths,
             db,
@@ -295,7 +292,6 @@ impl Runtime {
         let started = Instant::now();
         let cfg = &self.config.agent;
         let caps = self.router.capabilities(s.settings.model.as_deref(), task)?;
-        let model = s.settings.model.as_deref();
         let mut out = TurnOutcome {
             session: s.id.clone(),
             text: String::new(),
@@ -423,7 +419,9 @@ impl Runtime {
                     {
                         overflow += 1;
                         tracing::warn!("context overflow: {m}");
-                        self.measures.refused(model, task, estimate, caps.context_window);
+                        if !fell.load(Relaxed) {
+                            context::refused(self, s, task, &e)?;
+                        }
                         if let Some((before, after)) = context::compact(self, s, task, Some(""), cancel).await? {
                             ui.event(AgentEvent::Compacted { before, after });
                             // The pictures were not the reason, or not alone.
@@ -452,7 +450,7 @@ impl Runtime {
             // A long piece of work may come to its limits again and again.
             overflow = 0;
             if without.is_empty() && !fell.load(Relaxed) {
-                self.measures.fitted(model, task, estimate, resp.usage.input as usize);
+                context::answered(self, s, task, estimate, resp.usage.input as usize)?;
             }
             if !without.is_empty() {
                 let detail = text::fit(&redact(&refusal), 200);
@@ -620,6 +618,7 @@ impl Runtime {
         let mut looping = false;
         let mut batch: Vec<Prepared> = vec![];
         let max = self.config.agent.max_identical_calls;
+        s.live().calls = calls.len();
         for call in calls {
             let key = format!("{} {}", call.name, call.arguments);
             let n = repeats.entry(key).or_default();
@@ -949,9 +948,12 @@ impl Runtime {
         let preview: String = whole.lines().take(lines).collect::<Vec<_>>().join("\n");
         let preview = text::truncate_middle(&preview, bytes).0;
         let mut max = self.config.agent.max_result_bytes;
-        let task = s.live().task.clone();
-        if let Ok(room) = context::room(self, s.settings.model.as_deref(), &task) {
-            max = max.min(room.result());
+        let (task, calls) = {
+            let l = s.live();
+            (l.task.clone(), l.calls)
+        };
+        if let Ok(room) = context::room(self, Some(s), s.settings.model.as_deref(), &task) {
+            max = max.min(room.result(calls));
         }
         if out.text.len() > max {
             let file = self.paths.artifacts().join(format!("{exec_id}.txt"));

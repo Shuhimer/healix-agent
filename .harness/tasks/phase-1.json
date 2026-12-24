@@ -836,13 +836,15 @@
       "A test runs long work against a service that counts tokens and has a window, and measures what could be reused",
       "Work does not end because a service counts otherwise than estimated or has a smaller window than the settings say",
       "Instructions and tools count when it is decided whether to shorten",
-      "Every summary goes on from what the service has read, unless a model is named for it",
+    "A refusal that has another reason does not make the conversation shorter from then on",
+    "Results that the model has not seen are not replaced by a summary",
+      "A summary goes on from what the service has read, unless a model is named for it or it has no room there",
       "A person sees how much of the last request came from the cache"
     ],
     "status": "implemented",
     "tests": [
       "crates/agent/tests/reuse.rs::a_service_can_reuse_most_of_long_work",
-      "crates/agent/tests/reuse.rs::a_smaller_window_than_was_said_is_learned",
+      "crates/agent/tests/reuse.rs::a_refusal_is_no_reason_to_begin_anew_or_to_shorten_ever_after",
       "crates/agent/tests/cache.rs::the_whole_request_counts_for_the_room",
       "crates/providers/tests/wire.rs::a_conversation_is_kept_in_the_cache_and_a_single_question_is_not"
     ],
