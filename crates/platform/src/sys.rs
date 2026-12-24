@@ -1,5 +1,4 @@
 //! Small OS queries and lifecycle helpers.
-use healix_core::i18n::Said;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -185,7 +184,9 @@ pub fn only_root_can_change(program: &Path) -> anyhow::Result<std::path::PathBuf
         let m = p.metadata()?;
         // Also with the sticky bit: files can be added, which is enough.
         if m.uid() != 0 || m.mode() & 0o022 != 0 {
-            anyhow::bail!(Said::new("e.can_be_changed_by_others_than_root").with("path", p.display()));
+            anyhow::bail!(
+                healix_core::i18n::Said::new("e.can_be_changed_by_others_than_root").with("path", p.display())
+            );
         }
     }
     Ok(real)
