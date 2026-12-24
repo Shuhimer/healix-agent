@@ -106,8 +106,8 @@ fn hook(c: &mut Config, event: &str, h: Value) {
 fn command(c: &mut Config, event: &str, command: &str) {
     hook(c, event, json!({"type": "command", "command": command}));
 }
-/// Keeps every event in `log.txt`.
-const LOG: &str = r#"cat >> "$CLAUDE_PROJECT_DIR/log.txt"; echo >> "$CLAUDE_PROJECT_DIR/log.txt""#;
+/// Keeps every event in `log.txt`, in one write since hooks run side by side.
+const LOG: &str = r#"l=$(cat); printf '%s\n' "$l" >> "$CLAUDE_PROJECT_DIR/log.txt""#;
 
 fn write(path: &str) -> Value {
     json!({"name": "write", "arguments": {"path": path, "content": "x"}})
