@@ -55,7 +55,8 @@ pub async fn check(app: &App, online: bool) -> Value {
         "ok",
         format!(
             "{} ({})",
-            app.lang.code(),
+            // That of the output is always English in JSON.
+            app.config.language.interface().code(),
             say(if app.config.language.interface == "auto" { "from_system" } else { "configured" }, &[])
         ),
     );

@@ -244,5 +244,7 @@ fn json_output_stays_in_english() {
         // The directories of the test have Korean names.
         let shown = out(&e, args).replace("한글", "").replace("작업", "");
         assert!(!shown.chars().any(hangul), "{args:?}: {shown}");
+        // It tells which language is set.
+        assert!(!args.contains(&"doctor") || shown.contains("ko (configured)"), "{shown}");
     }
 }

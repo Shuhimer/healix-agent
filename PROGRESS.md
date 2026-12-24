@@ -33,8 +33,8 @@ planning (A-13), clipboard (A-14), steps (A-15), the rest of the Korean interfac
 `/context` (A-17), approval in advance (A-18), context and cache over long work (A-19),
 instructions and subagents of a project (A-20), hooks for work without a person (A-21).
 
-A-18 and A-21 passed in CI on Linux and Windows. Their tests did not run on macOS as they are
-now, since GitHub had no machine ([run 51610537119](https://github.com/Shuhimer/healix-agent/actions/runs/51610537119)).
+All but A-16 passed in CI on Linux, Windows and macOS, with SSH and Kubernetes
+([run 51621256890](https://github.com/Shuhimer/healix-agent/actions/runs/51621256890)).
 
 ## Proposed next
 

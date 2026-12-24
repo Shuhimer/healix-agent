@@ -90,7 +90,9 @@ impl Lang {
     }
 
     fn known_reason(self, reason: &str) -> Option<String> {
-        if let Some(rest) = reason.strip_prefix("elevated privileges; ") {
+        const FIRST: &str = "elevated privileges; ";
+        // Once: another host may send it over and over, and this calls itself.
+        if let Some(rest) = reason.strip_prefix(FIRST).filter(|r| !r.starts_with(FIRST)) {
             return Some(format!("{}; {}", self.t("reason.elevated_privileges"), self.reason(rest)));
         }
         // The names in a reason are the choice of the model. They must not make
@@ -217,11 +219,19 @@ impl std::error::Error for Said {}
 mod tests {
     use super::*;
 
+    /// A reason may come from the daemon of another host.
+    #[test]
+    fn a_reason_that_repeats_itself_does_no_harm() {
+        let long = "elevated privileges; ".repeat(100_000);
+        assert!(Lang::Ko.reason(&long).ends_with(&long[21..]));
+        assert!(Lang::Ko.reason(&format!("rm: {long}")).len() > 1_000_000);
+    }
+
     #[test]
     fn locales_have_identical_keys_and_placeholders() {
+        let hole = regex::Regex::new(r"\{\w+\}").unwrap();
         let holes = |s: &str| {
-            let mut v: Vec<_> =
-                regex::Regex::new(r"\{\w+\}").unwrap().find_iter(s).map(|m| m.as_str().to_string()).collect();
+            let mut v: Vec<_> = hole.find_iter(s).map(|m| m.as_str().to_string()).collect();
             v.sort();
             v
         };
