@@ -602,7 +602,7 @@ impl Runtime {
     pub fn tool_allowed(&self, s: &Session, tool: &str) -> bool {
         self.allowed_by(&s.settings, tool)
     }
-    pub(crate) fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
+    pub fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
         let hit =
             |l: &[String]| l.iter().any(|p| globset::Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
         self.policy.tool_available(tool)

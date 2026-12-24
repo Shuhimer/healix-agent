@@ -1031,7 +1031,8 @@ async fn instructions_further_down_are_told_once_at_the_end() {
     turn(&rt, &s, "go on").await;
     turn(&rt, &s, "go on").await;
     let v = sent();
-    for (w, n) in [("API RULE", 1), ("API MORE", 1), ("API OTHER", 1), ("V1 RULE", 1), ("WEB RULE", 1), ("Runs tests.", 1)]
+    for (w, n) in
+        [("API RULE", 1), ("API MORE", 1), ("API OTHER", 1), ("V1 RULE", 1), ("WEB RULE", 1), ("Runs tests.", 1)]
     {
         assert_eq!(count(&v, w), n, "{w}: {}", v["messages"]);
     }

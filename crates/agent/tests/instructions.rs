@@ -46,14 +46,20 @@ impl Env {
     }
 }
 fn why(files: &[File], name: &str) -> String {
-    let f = files.iter().find(|f| f.path == name || f.path.ends_with(&format!("/{name}"))).unwrap_or_else(|| panic!("{name} in {files:?}"));
+    let f = files
+        .iter()
+        .find(|f| f.path == name || f.path.ends_with(&format!("/{name}")))
+        .unwrap_or_else(|| panic!("{name} in {files:?}"));
     format!("{} {}", f.state, f.why)
 }
 
 #[test]
 fn files_name_others_a_few_deep_and_each_once() {
     let e = Env::new(&[
-        ("repo/AGENTS.md", "TOP @docs/a.md @docs/a.md `@docs/code.md`\n```\n@docs/code.md\n```\n@docs/none.md @types/node"),
+        (
+            "repo/AGENTS.md",
+            "TOP @docs/a.md @docs/a.md `@docs/code.md`\n```\n@docs/code.md\n```\n@docs/none.md @types/node",
+        ),
         ("repo/docs/a.md", "A1 @b.md, and @../AGENTS.md"),
         ("repo/docs/b.md", "B2 @c.md @a.md"),
         ("repo/docs/c.md", "C3 @d.md"),
@@ -194,7 +200,10 @@ fn from_the_root_of_the_repository_down_to_the_workspace() {
     }
     assert!(!t.contains("ABOVE") && !t.contains("BELOW") && !t.contains("See @"), "{t}");
     assert_eq!((why(&files, "CLAUDE.md"), why(&files, "api/CLAUDE.md")), ("left points".into(), "left same".into()));
-    assert!(t.contains("[api/v1/CLAUDE.local.md, private notes of the operator that stay out of the repository]"), "{t}");
+    assert!(
+        t.contains("[api/v1/CLAUDE.local.md, private notes of the operator that stay out of the repository]"),
+        "{t}"
+    );
     // Without a repository, only the directory itself.
     e.write("plain/sub/AGENTS.md", "PLAIN");
     assert!(!instructions::project(&e.rt, &e.dir.path().join("plain/sub")).0.contains("ABOVE"));
