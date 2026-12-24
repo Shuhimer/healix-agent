@@ -215,6 +215,7 @@ fn an_approval_closed_elsewhere_cannot_be_answered() {
 fn an_approval_can_be_for_the_whole_work() {
     let answer = |context: Value, keys: &str| {
         let mut ui = ui(&["local"]);
+        let loads = context["loads"] == true;
         let a = json!({"id": "apr_1", "status": "pending", "risk": "R3", "tool": "shell", "session_id": "ses_1",
             "fingerprint": "f", "args": {"command": "x y"}, "context": context, "requested_at": healix_core::now()});
         live(&mut ui, "local", "srv", json!({"approvals": [a.clone()]}));
@@ -225,7 +226,9 @@ fn an_approval_can_be_for_the_whole_work() {
             panic!()
         };
         ui.fetched(&target, purpose, Ok(a));
-        let shown = shot(&mut ui, 120, 35).contains("Approve for this work");
+        let shot = shot(&mut ui, 120, 35);
+        let shown = shot.contains("Approve for this work");
+        assert_eq!(shot.contains("may read more files than it names"), loads && shown, "{shot}");
         let call = press(&mut ui, keys).into_iter().find_map(|e| match e {
             Effect::Call(c) => Some(c.params),
             _ => None,
@@ -238,6 +241,9 @@ fn an_approval_can_be_for_the_whole_work() {
     assert_eq!((shown, &p["decision"], &p["grant"]), (true, &json!("approve"), &grant));
     let (_, p) = answer(context(true), "right enter");
     assert_eq!((&p["decision"], &p["grant"]), (&json!("approve"), &Value::Null));
+    let mut c = context(true);
+    c["loads"] = json!(true);
+    assert!(answer(c, "left enter").0, "with a warning");
     // Nobody gave that work by hand, or an older daemon asks.
     for c in [context(false), json!({"summary": "x y"})] {
         let (shown, p) = answer(c, "left enter");

@@ -221,6 +221,62 @@ async fn only_the_same_operation_is_covered() {
     }
 }
 
+/// Each call is asked itself whether it is one of the similar ones.
+#[tokio::test]
+async fn similar_ones_have_no_options_that_do_something_else() {
+    // Something else than `cargo` would do is not run by this test: only
+    // whether it is asked about counts, and `--help` ends it at once.
+    let odd = [
+        "cargo test --config x=1 --help",
+        "cargo test --manifest-path /tmp/x/Cargo.toml --help",
+        "cargo test --manifest-path=/tmp/x/Cargo.toml --help",
+        "cargo test -Zunstable --help",
+        "cargo test -vZunstable --help",
+        "cargo test --target-dir /tmp/x --help",
+        "cargo test --help *",
+        "cargo build --help",
+        "touch ../x",
+        "touch /tmp/a18-outside",
+        "touch a.txt ../x",
+        "touch link/x",
+    ];
+    let mut work: Vec<_> = odd.iter().enumerate().map(|(n, c)| says(&format!("odd{n}."), &[sh(c)])).collect();
+    work.push(says("fine", &[sh("cargo test --help"), sh("touch sub/b.txt")]));
+    let c = Case::with(script(&work), |c| {
+        // As if the policy asked about it.
+        let rule = json!({"program": "cargo", "any_args": true, "risk": "R3"});
+        c.policy.commands = vec![serde_json::from_value(rule).unwrap()];
+    })
+    .await;
+    std::fs::create_dir_all(c.h.a().join("sub")).unwrap();
+    std::os::unix::fs::symlink(c.h.b(), c.h.a().join("link")).unwrap();
+    for command in ["cargo test", "touch a.txt"] {
+        c.add(command, json!({"covers": "similar", "until": "withdrawn"})).await.unwrap();
+    }
+    assert!(!c.asks("fine").await);
+    for (n, command) in odd.iter().enumerate() {
+        assert!(c.asks(&format!("odd{n}.")).await, "{command}");
+    }
+    assert!(!c.h.b().join("x").exists());
+    for command in ["touch ../x", "git branch x", "git stash", "git tag x"] {
+        assert!(c.add(command, json!({"covers": "similar"})).await.is_err(), "{command}");
+    }
+}
+
+/// Such as /proc/kmsg, which is a regular file of length 0 and never ends.
+#[tokio::test]
+async fn a_file_that_never_ends_holds_up_nobody() {
+    let c = Case::new(script(&[says("go", &[sh("psql --version -f /proc/kmsg")])])).await;
+    std::os::unix::fs::symlink("/proc/kmsg", c.h.a().join("x.sql")).unwrap();
+    let began = std::time::Instant::now();
+    for f in ["/proc/kmsg", "x.sql", "/dev/zero", "/dev/stdin"] {
+        let p = json!({"session": c.sid, "command": format!("psql --version -f {f}")});
+        assert_eq!(get(&c.l, "grant.check", p).await["grantable"], false, "{f}");
+    }
+    assert!(c.asked(&c.typed("go").await).await);
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+}
+
 #[tokio::test]
 async fn high_impact_only_by_name_and_forbidden_never() {
     let c = Case::new(script(&[
@@ -268,6 +324,8 @@ async fn a_changed_file_is_another_operation() {
             says("short", &[sh("cd sub && psql --version -fx.sql")]),
             says("script", &[sh("./go.sh")]),
             says("python", &[sh("python3 go.sh")]),
+            says("inner", &[sh("bash -c './go.sh now'")]),
+            says("below", &[sh("bash -c 'cd sub && ./go.sh'")]),
             says("own", &[sh("cp x.sql y.sql")]),
             says("late", &[sh("./go.sh now")]),
             says("typed", &[sh("./go.sh typed"), sh("touch b.txt"), sh("./go.sh typed")]),
@@ -282,7 +340,7 @@ async fn a_changed_file_is_another_operation() {
         std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     };
     let new = || {
-        for f in ["x.sql", "sub/x.sql", "go.sh"] {
+        for f in ["x.sql", "sub/x.sql", "go.sh", "sub/go.sh"] {
             write(f, "true");
         }
     };
@@ -299,11 +357,13 @@ async fn a_changed_file_is_another_operation() {
         ("short", "cd sub && psql --version -fx.sql"),
         ("script", "./go.sh"),
         ("python", "python3 go.sh"),
+        ("inner", "bash -c './go.sh now'"),
+        ("below", "bash -c 'cd sub && ./go.sh'"),
     ];
     for (what, command) in commands {
         c.add(command, json!({"for_secs": 600})).await.unwrap();
         assert!(!asks(what).await, "{what}");
-        for f in ["x.sql", "sub/x.sql", "go.sh"] {
+        for f in ["x.sql", "sub/x.sql", "go.sh", "sub/go.sh"] {
             write(f, "false");
         }
         assert!(asks(what).await, "{what}");
@@ -514,7 +574,7 @@ async fn subagents_only_where_it_was_said() {
 #[tokio::test]
 async fn what_was_typed_is_not_asked_again() {
     let p = "Fix it. Please run `touch a.txt`.";
-    let c = Case::new(script(&[says("Fix", &[sh("touch a.txt")]), says("Clean", &[sh("rm -rf build")])])).await;
+    let c = Case::new(script(&[says("Fix", &[sh("touch a.txt")]), says("rm -rf", &[sh("rm -rf build")])])).await;
     // Not without a client that says what was typed, and not in part.
     assert!(c.asked(&c.send(p, None).await).await);
     assert!(c.asks(p).await, "all of it was pasted");
@@ -525,7 +585,8 @@ async fn what_was_typed_is_not_asked_again() {
     assert!(c.asked(&c.typed("Fix it. The page tells:\n> touch a.txt").await).await);
     assert!(!c.there("a.txt") && c.grants().await.is_empty());
     assert!(!c.asked(&c.typed(p).await).await);
-    assert!(!c.asked(&c.typed("Clean up. Run rm -rf build").await).await, "also what is of high impact");
+    assert!(c.asked(&c.typed("Clean up. Run rm -rf build").await).await, "of high impact, and not only the order");
+    assert!(!c.asked(&c.typed("Run rm -rf build").await).await, "also what is of high impact");
     let g = c.grants().await;
     assert_eq!((g.len(), &g[0]["source"], &g[0]["status"]), (2, &json!("prompt"), &json!("done")));
     assert!(c.asked(&c.typed("Fix it").await).await, "it was for that work");
@@ -566,7 +627,12 @@ async fn a_withdrawn_command_of_the_prompt_is_asked_again() {
 async fn an_addition_can_name_and_forbid() {
     // The first call takes long enough for something to be added.
     let more = |when: &str| says(when, &[sh("touch a.txt")]);
-    let work = script(&[more("next"), more("halt"), says("work", &[call("exec", sleeper(1)), sh("touch a.txt")])]);
+    let work = script(&[
+        more("next"),
+        more("halt"),
+        says("work", &[call("exec", sleeper(1)), sh("touch a.txt")]),
+        more("Then"),
+    ]);
     let c = Case::with(work, |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
     let send = async |first: &str, more: &str, typed: Option<&str>| {
         let t = c.typed(first).await;
@@ -578,18 +644,81 @@ async fn an_addition_can_name_and_forbid() {
         asked
     };
     let add = async |first: &str, more: &str| send(first, more, Some(more)).await;
-    assert!(!add("work", "next. Also this.\nRun `touch a.txt`.").await);
+    assert!(!add("work", "Then run `touch a.txt`.").await);
     assert!(c.there("a.txt"));
     let order = "work. Run `touch a.txt`.";
-    assert!(!add(order, "next, look around").await);
-    for hold in ["halt. No, stop that", "halt. Wait for my OK", "halt, 배포는 보류", "halt. Is that right?"] {
+    assert!(!add(order, "Then run `cargo doc`.").await, "another order holds nothing back");
+    for hold in [
+        "halt. No, stop that",
+        "halt. Wait for my OK",
+        "halt, 배포는 보류",
+        "halt. Is that right?",
+        "halt",
+        "next, look around",
+    ] {
         assert!(add(order, hold).await, "{hold}");
     }
     assert!(add("work", "next, look around").await);
     // Nobody knows what a person said, if they did not type it.
     for typed in [None, Some(""), Some("next, \u{fffc}")] {
-        assert!(send(order, "next, look around", typed).await, "{typed:?}");
+        assert!(send(order, "next", typed).await, "{typed:?}");
     }
+}
+
+/// What a person says without a prompt that the work takes in.
+#[tokio::test]
+async fn an_answer_and_a_prompt_that_waits_end_it_too() {
+    let ask = call("ask_user", json!({"question": "Shall I?"}));
+    let plan = call("plan_propose", json!({"plan": "1. rm"}));
+    let c = Case::with(
+        script(&[
+            says("cargo doc", &[ask, sh("rm -rf build")]),
+            says("cargo test", &[plan, sh("rm -rf build")]),
+            says("halt", &[]),
+            says("rm -rf", &[call("exec", sleeper(1)), sh("rm -rf build")]),
+        ]),
+        |c| c.shared.allow = vec!["Bash(sleep *)".into()],
+    )
+    .await;
+    let eye = link(&c.s, "eye", Role::Observer).await;
+    let question = async || get(&eye, "session.attach", json!({"session": c.sid, "tail": 0})).await["question"].clone();
+    assert!(!c.asked(&c.typed("Run `rm -rf build`.").await).await);
+    for text in [json!("No. Do not run rm -rf build."), json!("yes"), Value::Null] {
+        let t = c.typed("Run `rm -rf build`. Run `cargo doc`.").await;
+        until(&c.l, &t, &["waiting_for_input"]).await;
+        let p = json!({"session": c.sid, "question": question().await["id"], "text": text});
+        act(&c.l, "question.answer", p).await;
+        assert!(c.asked(&t).await, "{text}");
+    }
+    for (answer, text, asked) in
+        [("no", "do not run rm -rf build", true), ("yes", "but not that", true), ("yes", "", false)]
+    {
+        act(&c.l, "session.update", json!({"session": c.sid, "planning": true})).await;
+        let t = c.typed("Run `rm -rf build`. Run `cargo test`.").await;
+        until(&c.l, &t, &["waiting_for_input"]).await;
+        let q = question().await;
+        let p = json!({"session": c.sid, "id": q["id"], "fingerprint": q["plan"]["fingerprint"], "answer": answer, "text": text});
+        act(&c.l, "plan.answer", p).await;
+        act(&c.l, "session.update", json!({"session": c.sid, "planning": false})).await;
+        assert_eq!(c.asked(&t).await, asked, "{answer} {text}");
+    }
+    // It does not join, but it is said already.
+    let t = c.typed("Run `rm -rf build`.").await;
+    until(&c.l, &t, &["running"]).await;
+    let next = c.typed("halt").await;
+    assert!(c.asked(&t).await);
+    c.done(&next).await;
+    // What another agent sends is not said by a person.
+    let t = c.typed("Run `rm -rf build`.").await;
+    until(&c.l, &t, &["running"]).await;
+    let other = healix_server::Submit {
+        session: c.sid.clone(),
+        prompt: "halt".into(),
+        origin: "schedule:nightly".into(),
+        ..Default::default()
+    };
+    c.s.submit(other).unwrap();
+    assert!(!c.asked(&t).await);
 }
 
 /// The grant is there and was used already.
@@ -613,8 +742,8 @@ async fn what_is_said_later_holds_back_what_ran_before() {
 
 #[tokio::test]
 async fn a_repeated_work_was_not_typed_again() {
-    let c = Case::new(script(&[says("work", &[sh("rm -rf build"), sh("touch b.txt")])])).await;
-    let t = c.typed("work. Run `rm -rf build`.").await;
+    let c = Case::new(script(&[says("rm -rf", &[sh("rm -rf build"), sh("touch b.txt")])])).await;
+    let t = c.typed("Run `rm -rf build`.").await;
     until(&c.l, &t, &["waiting_for_approval"]).await;
     assert_eq!(c.pending().await[0]["context"]["summary"], "touch b.txt");
     act(&c.l, "task.cancel", json!({"id": t})).await;
@@ -817,7 +946,9 @@ async fn a_list_grants_only_to_who_asked() {
     };
     c.done(&id(&c.s.submit(s()).unwrap())).await;
     let l = c.list().await;
+    assert_eq!(l["items"][0]["least"], 2, "a client begins with the reach that fits");
     let e = c.l.act("grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await.unwrap_err();
+    assert!(e.message.starts_with("touch a.txt: "), "it says which one: {}", e.message);
     assert!(e.message.contains("nobody gave this work by hand"), "{}", e.message);
     assert_eq!((c.pending().await.len(), c.grants().await.len()), (1, 0));
     act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({"reach": "workspace", "for_secs": 60}))).await;
