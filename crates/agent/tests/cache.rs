@@ -228,8 +228,7 @@ async fn compacting_goes_on_from_the_conversation_and_loses_no_request() {
         turn(&rt, &s, &format!("request number {n} from me")).await;
     }
     let cancel = CancellationToken::new();
-    let window = rt.router.capabilities(None, "default").unwrap().context_window;
-    let r = context::compact(&rt, &s, "default", window, Some(""), &cancel).await.unwrap();
+    let r = context::compact(&rt, &s, "default", Some(""), &cancel).await.unwrap();
     assert!(r.is_some());
     let v = seen.lock().unwrap().clone();
     assert_eq!(v.len(), 6);
@@ -259,7 +258,7 @@ async fn a_model_chosen_for_summaries_gets_a_request_of_its_own() {
     for n in 0..5 {
         turn(&rt, &s, &format!("request {n}")).await;
     }
-    context::compact(&rt, &s, "default", 100_000, Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
     let v = seen.lock().unwrap().last().unwrap().clone();
     assert_eq!((v["model"].as_str(), v["messages"].as_array().unwrap().len()), (Some("small"), 2));
 }
@@ -379,10 +378,9 @@ async fn images_are_limited_kept_apart_and_deleted_with_the_session() {
     assert!(largest < 2000, "{largest}");
 
     // Compacting is asked with the same pictures; afterwards there is room.
-    let window = rt.router.capabilities(None, "default").unwrap().context_window;
     let before = seen.lock().unwrap().last().unwrap().clone();
     let cancel = CancellationToken::new();
-    context::compact(&rt, &s, "default", window, Some(""), &cancel).await.unwrap().unwrap();
+    context::compact(&rt, &s, "default", Some(""), &cancel).await.unwrap().unwrap();
     goes_on(&before, seen.lock().unwrap().last().unwrap(), "the question for a summary");
     let (_, notes) = person(&rt, &s, "@20.png").await;
     assert_eq!(notes, ["20.png : image/png, 21x600"]);
@@ -724,10 +722,8 @@ async fn going_back_over_a_compaction_brings_back_what_it_replaced() {
     let ws = dir.path().join("ws");
     std::fs::write(ws.join("AGENTS.md"), "Use tabs.").unwrap();
     let s = rt.create_session("chat", &ws).unwrap();
-    let window = rt.router.capabilities(None, "default").unwrap().context_window;
-    let compact = async || {
-        context::compact(&rt, &s, "default", window, Some(""), &CancellationToken::new()).await.unwrap().unwrap()
-    };
+    let compact =
+        async || context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
     let sent = || seen.lock().unwrap().last().unwrap().clone();
     turn(&rt, &s, "a1").await;
     std::fs::write(ws.join("AGENTS.md"), "Use spaces.").unwrap();
@@ -843,9 +839,8 @@ async fn going_back_with_pictures() {
         turn(&rt, &s, p).await;
     }
     let seven = sent();
-    let window = rt.router.capabilities(None, "default").unwrap().context_window;
     let cancel = CancellationToken::new();
-    context::compact(&rt, &s, "default", window, Some(""), &cancel).await.unwrap().unwrap();
+    context::compact(&rt, &s, "default", Some(""), &cancel).await.unwrap().unwrap();
     turn(&rt, &s, "eight").await;
     assert_eq!(pictures(&sent()), 0);
     go("seven");
@@ -890,6 +885,9 @@ async fn the_whole_request_counts_for_the_room() {
     // The answer came afterwards.
     let tools = u.parts.iter().find(|p| p.part == "tools").unwrap().tokens;
     assert!(n.len() == 1 && n[0] > tools + 100 && n[0].abs_diff(u.total) < 20, "{n:?} {u:?}");
-    let (room, before) = ((u.window - u.reserved) as f64, u.shorten_at - tools);
-    assert!(before as f64 > room * 0.75, "the parts before the conversation are in it: {u:?}");
+    // Instructions and tools take their share of the room, so that the whole
+    // request fits when the time comes.
+    let room = (u.window - u.reserved) as f64;
+    let share = (u.shorten_at as f64 - room * 0.75) / (tools as f64 * 0.25);
+    assert!((1.0..2.0).contains(&share) && (u.shorten_at as f64) < room, "{u:?}");
 }

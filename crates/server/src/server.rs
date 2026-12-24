@@ -53,6 +53,8 @@ pub(crate) struct Activity {
     pub activity: String,
     pub tool: String,
     pub context_tokens: Option<usize>,
+    /// Of these, what the service had in its cache.
+    pub context_cached: u64,
     pub context_window: Option<usize>,
     pub model: String,
 }

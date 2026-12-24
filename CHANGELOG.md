@@ -12,6 +12,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   over with the other settings. The context turns yellow at 70% and red at 90%.
 - `/context` shows what takes the room of the model: instructions, tools, each MCP
   server, the conversation, results and pictures, and when it is shortened.
+- `/context` tells how much of the last request came from the cache of the service.
+- `{session}` in a header of a provider stands for the session, so that a router can
+  send a conversation to the server that has it in its cache.
 - `/copy` puts the latest answer in the clipboard as it was written, `/copy 2` the one
   before, or only a block of code. Over SSH the terminal is asked to do it.
 - Ctrl+V or Alt+V attaches the picture that is in the clipboard, also in a session on
@@ -28,6 +31,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
 - The selected row of the dashboard is one even bar that can be read.
+- Long work no longer ends with "does not fit the model's context window" where a
+  service counts more tokens than were estimated. The estimate follows what the
+  service counts, and a window that is smaller than the settings say is noticed.
+- A conversation is shortened less often, above all with models that have 16,000 to
+  32,000 tokens, and the summary is made from what the service has in its cache.
 - The context in the status line counts the whole request. The descriptions of the
   tools were missing.
 - A backup of the database is one file that only its owner can read. No

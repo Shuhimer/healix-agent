@@ -217,7 +217,10 @@ Model services reuse what they have read before if a request begins the same
 way. HEALIX keeps the beginning unchanged; `/context` and `healix usage` show how
 much came from that cache. Shortening, another model and loading tools start it
 anew. A server of your own has to report the number: vLLM does with
-`--enable-prompt-tokens-details`.
+`--enable-prompt-tokens-details`. With several servers behind a router, let it choose
+by session: `"headers": {"x-session-id": "{session}"}` of the provider sends the id.
+A server with one place for a conversation (llama.cpp with `-np 1`, Ollama) loses it
+to every other request; `agent.auto_title: false` avoids those for titles.
 
 ### When the model does not answer
 

@@ -89,10 +89,20 @@ pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
     let sums = ["input_tokens", "cached_tokens", "output_tokens"].map(|k| short(n(v, k)));
     let mut last = lang.tf("context.sums", &[("in", &sums[0]), ("cached", &sums[1]), ("out", &sums[2])]);
     if let Some(l) = v["last_request_tokens"].as_u64() {
-        last = format!("{} · {last}", lang.tf("context.last_request", &[("n", &short(l as usize))]));
+        last = format!("{} · {last}", last_request(lang, l as usize, n(v, "last_request_cached")));
     }
     out.push(dim(&last));
     out.join("\n")
+}
+
+fn last_request(lang: Lang, all: usize, cached: usize) -> String {
+    let n = amount(all as f64);
+    // Many services do not tell. Then nothing is claimed.
+    if cached == 0 || all == 0 {
+        return lang.tf("context.last_request", &[("n", &n)]);
+    }
+    let p = (cached * 100 / all).min(100).to_string();
+    lang.tf("context.last_cached", &[("n", &n), ("cached", &amount(cached as f64)), ("p", &p)])
 }
 
 #[cfg(test)]
@@ -102,7 +112,7 @@ mod tests {
 
     #[test]
     fn parts_are_shown_with_their_share() {
-        let v = json!({"input_tokens": 20_000, "cached_tokens": 15_000, "output_tokens": 300, "last_request_tokens": 49_000,
+        let v = json!({"input_tokens": 20_000, "cached_tokens": 15_000, "output_tokens": 300, "last_request_tokens": 49_000, "last_request_cached": 45_000,
             "usage": {"total": 50_000, "window": 100_000, "reserved": 8000, "shorten_at": 69_000,
                 "parts": [{"part": "system", "tokens": 100}, {"part": "mcp", "tokens": 9900},
                     {"part": "messages", "tokens": 40_000}, {"part": "new\u{1b}[2J", "tokens": 0}],
@@ -113,6 +123,7 @@ mod tests {
         assert!(line("System prompt").ends_with("<1%") && line("Free").ends_with("50%"), "{s}");
         assert!(line("github").contains("12") && line("github").contains("9900"), "{s}");
         assert!(line("69k").contains("/compact"), "{s}");
+        assert!(line("Last request: 49k").contains("45k from the cache, 91%"), "{s}");
         let bar = s.lines().nth(1).unwrap();
         assert_eq!((bar.matches('█').count(), bar.matches('░').count()), (26, 24), "{s}");
         assert!(!s.contains('\u{1b}') || view::color(), "{s:?}");

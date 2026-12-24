@@ -62,3 +62,28 @@ Loading a tool still costs one full reading, so the instructions ask to load all
 at once. A changed `AGENTS.md` stands in the conversation a second time until it
 is compacted. How much came from the cache is shown as the service reports it;
 one that reports nothing shows 0.
+
+## Added for 0.1.4
+
+Long work was measured with a service that counts tokens and knows its window
+(`crates/agent/tests/reuse.rs`). With 32,000 tokens the conversation was
+shortened every six steps, and work ended with an error where the service counted
+more tokens than were estimated. So:
+
+- The estimate is corrected with what the service counted for the last request.
+  A request that is refused as too long teaches the size of the window, if that
+  is smaller than the settings say.
+- Instructions and tools count when it is decided whether to shorten. Before, only
+  the conversation did.
+- After shortening, less than half of the room is taken, so that it lasts. One
+  result takes an eighth of the room at most; the rest stands in its file.
+- The question for a summary goes on from the conversation also after a refusal:
+  without the latest messages, which stay anyway. A model that answers with calls
+  is asked once more in the same place. `/compact` asks the model of the
+  conversation.
+- Claude also gets a mark at the end of the request before, because it looks back
+  from a mark over 20 blocks only.
+- `{session}` in a header of a provider is the id of the session. With several
+  servers behind a router, each has a cache of its own.
+
+Each shortening still costs one reading of what is left, about half of the room.

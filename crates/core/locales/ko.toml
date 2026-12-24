@@ -225,6 +225,7 @@
 "context.server" = "{name} (불러온 도구 {n}개)"
 "context.shorten" = "전체가 약 {at}에 이르면 대화를 자동으로 줄입니다. 지금 줄이려면 /compact. 답변용으로 {reserved}를 비워 둡니다."
 "context.last_request" = "마지막 요청 {n}"
+"context.last_cached" = "마지막 요청 {n} (캐시에서 {cached}, {p}%)"
 "context.sums" = "세션 전체: 보냄 {in} (캐시 {cached}) · 받음 {out}"
 "context.count" = "메시지"
 "context.shortened" = "줄인 적 있음"

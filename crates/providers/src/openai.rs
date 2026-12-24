@@ -28,13 +28,13 @@ impl OpenAi {
         })
     }
 
-    pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, path: &str, owner: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{path}", self.base));
         if let Some(k) = &self.key {
             r = r.bearer_auth(k);
         }
         for (k, v) in &self.cfg.headers {
-            r = r.header(k, v);
+            r = r.header(k, v.replace(SESSION, owner));
         }
         r
     }
@@ -241,7 +241,7 @@ impl Provider for OpenAi {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let send = self.request(reqwest::Method::POST, "/chat/completions").json(&self.body(req)).send();
+        let send = self.request(reqwest::Method::POST, "/chat/completions", &req.owner).json(&self.body(req)).send();
         let resp = tokio::select! {
             r = send => r.map_err(ProviderError::from_reqwest)?,
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -275,7 +275,7 @@ impl Provider for OpenAi {
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
-        let r = self.request(reqwest::Method::GET, "/models").send().await.map_err(ProviderError::from_reqwest)?;
+        let r = self.request(reqwest::Method::GET, "/models", "").send().await.map_err(ProviderError::from_reqwest)?;
         if !r.status().is_success() {
             return Err(ProviderError::from_response(r).await);
         }

@@ -1211,6 +1211,7 @@ impl Ui for HubUi {
                     let a = a.entry(self.session.clone()).or_default();
                     *a = Activity {
                         context_tokens: Some(context_tokens),
+                        context_cached: step.cached,
                         context_window: Some(context_window),
                         model: model.clone(),
                         ..a.clone()

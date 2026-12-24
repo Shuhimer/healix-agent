@@ -822,5 +822,44 @@
     ],
     "limitations": [],
     "evidence": []
+  },
+  {
+    "id": "A-19",
+    "title": "Requests that a cache can reuse, checked over long work",
+    "description": "The person asked to check the management of the context and compacting again, because reuse of the KV cache by the service matters a lot.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "A test runs long work against a service that counts tokens and has a window, and measures what could be reused",
+      "Work does not end because a service counts otherwise than estimated or has a smaller window than the settings say",
+      "Instructions and tools count when it is decided whether to shorten",
+      "Every summary goes on from what the service has read, unless a model is named for it",
+      "A person sees how much of the last request came from the cache"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/reuse.rs::a_service_can_reuse_most_of_long_work",
+      "crates/agent/tests/reuse.rs::a_smaller_window_than_was_said_is_learned",
+      "crates/agent/tests/cache.rs::the_whole_request_counts_for_the_room",
+      "crates/providers/tests/wire.rs::a_conversation_is_kept_in_the_cache_and_a_single_question_is_not"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/context.rs",
+      "crates/agent/src/prompt.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/chat/context.rs"
+    ],
+    "limitations": [
+      "Measured by comparing bytes with a stand-in for a service. No real server (vLLM, SGLang, llama.cpp) and no real provider was asked"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify"
+    ]
   }
 ]

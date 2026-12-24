@@ -228,7 +228,7 @@ impl Provider for Responses {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let send = self.0.request(reqwest::Method::POST, "/responses").json(&self.body(req)).send();
+        let send = self.0.request(reqwest::Method::POST, "/responses", &req.owner).json(&self.body(req)).send();
         let resp = tokio::select! {
             r = send => r.map_err(ProviderError::from_reqwest)?,
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),

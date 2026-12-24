@@ -167,6 +167,9 @@ pub struct ChatRequest {
     pub images: Images,
 }
 
+/// Stands for the id of the session in a header of a provider.
+pub(crate) const SESSION: &str = "{session}";
+
 pub type Images = Arc<BTreeMap<String, String>>;
 
 impl ChatRequest {

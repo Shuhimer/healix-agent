@@ -44,6 +44,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    /// How the models count.
+    pub(crate) measures: context::Measures,
 }
 
 /// Optional programs worth telling the model about.
@@ -137,6 +139,7 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            measures: Default::default(),
             config,
             paths,
             db,
@@ -292,7 +295,7 @@ impl Runtime {
         let started = Instant::now();
         let cfg = &self.config.agent;
         let caps = self.router.capabilities(s.settings.model.as_deref(), task)?;
-        let window = caps.context_window.saturating_sub(caps.max_output_tokens as usize).max(2048);
+        let model = s.settings.model.as_deref();
         let mut out = TurnOutcome {
             session: s.id.clone(),
             text: String::new(),
@@ -336,7 +339,7 @@ impl Runtime {
             if limit.is_none() {
                 self.join(task, s, &ui, cancel).await;
             }
-            match context::compact(self, s, task, window, None, cancel).await {
+            match context::compact(self, s, task, None, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
@@ -420,9 +423,8 @@ impl Runtime {
                     {
                         overflow += 1;
                         tracing::warn!("context overflow: {m}");
-                        if let Some((before, after)) =
-                            context::compact(self, s, task, window / (1 + overflow), Some(""), cancel).await?
-                        {
+                        self.measures.refused(model, task, estimate, caps.context_window);
+                        if let Some((before, after)) = context::compact(self, s, task, Some(""), cancel).await? {
                             ui.event(AgentEvent::Compacted { before, after });
                             // The pictures were not the reason, or not alone.
                             without.clear();
@@ -447,6 +449,11 @@ impl Runtime {
                     continue;
                 }
             };
+            // A long piece of work may come to its limits again and again.
+            overflow = 0;
+            if without.is_empty() && !fell.load(Relaxed) {
+                self.measures.fitted(model, task, estimate, resp.usage.input as usize);
+            }
             if !without.is_empty() {
                 let detail = text::fit(&redact(&refusal), 200);
                 if for_good && !fell.load(Relaxed) {
@@ -941,7 +948,11 @@ impl Runtime {
         let (lines, bytes) = if is_diff { (400, 32_000) } else { (60, 6000) };
         let preview: String = whole.lines().take(lines).collect::<Vec<_>>().join("\n");
         let preview = text::truncate_middle(&preview, bytes).0;
-        let max = self.config.agent.max_result_bytes;
+        let mut max = self.config.agent.max_result_bytes;
+        let task = s.live().task.clone();
+        if let Ok(room) = context::room(self, s.settings.model.as_deref(), &task) {
+            max = max.min(room.result());
+        }
         if out.text.len() > max {
             let file = self.paths.artifacts().join(format!("{exec_id}.txt"));
             std::fs::write(&file, &out.text).with_context(|| format!("saving {}", file.display()))?;

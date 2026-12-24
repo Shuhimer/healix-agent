@@ -225,6 +225,7 @@
 "context.server" = "{name} ({n} loaded)"
 "context.shorten" = "Shortened by itself at about {at} in total, or now with /compact. {reserved} stay free for the answer."
 "context.last_request" = "Last request: {n}"
+"context.last_cached" = "Last request: {n} ({cached} from the cache, {p}%)"
 "context.sums" = "Session: {in} sent ({cached} from the cache), {out} received"
 "context.count" = "Messages"
 "context.shortened" = "Shortened"

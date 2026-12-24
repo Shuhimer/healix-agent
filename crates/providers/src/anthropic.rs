@@ -33,13 +33,13 @@ impl Anthropic {
         })
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    fn request(&self, method: reqwest::Method, path: &str, owner: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{path}", self.base)).header("anthropic-version", API_VERSION);
         if let Some(k) = &self.key {
             r = r.header("x-api-key", k);
         }
         for (k, v) in &self.cfg.headers {
-            r = r.header(k, v);
+            r = r.header(k, v.replace(SESSION, owner));
         }
         r
     }
@@ -109,13 +109,19 @@ impl Anthropic {
             }
         }
         // The service reuses what stands before a mark. One covers tools and
-        // instructions, the other the conversation so far; the next request
-        // finds the place of this one by itself.
-        if req.ongoing
-            && let Some(last) = messages.last_mut().and_then(|m| m["content"].as_array_mut()?.last_mut())
-            && last["text"] != ""
-        {
-            last["cache_control"] = json!({"type": "ephemeral"});
+        // instructions, another the conversation so far. The end of the request
+        // before is marked too, since the service looks back from a mark over a
+        // few blocks only, and an answer with many calls has more.
+        if req.ongoing {
+            let answer = messages.iter().rposition(|m| m["role"] == "assistant");
+            let ends = [answer.and_then(|i| i.checked_sub(1)), messages.len().checked_sub(1)];
+            for i in ends.into_iter().flatten() {
+                if let Some(last) = messages[i]["content"].as_array_mut().and_then(|c| c.last_mut())
+                    && last["text"] != ""
+                {
+                    last["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
         }
         let mut b = json!({
             "model": req.model,
@@ -303,7 +309,8 @@ impl Provider for Anthropic {
         let prefixes = replay::prefixes(req);
         let mut from = Self::valid_from(req, &prefixes);
         let resp = loop {
-            let send = self.request(reqwest::Method::POST, "/v1/messages").json(&self.body(req, from)).send();
+            let send =
+                self.request(reqwest::Method::POST, "/v1/messages", &req.owner).json(&self.body(req, from)).send();
             let resp = tokio::select! {
                 r = send => r.map_err(ProviderError::from_reqwest)?,
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -338,7 +345,7 @@ impl Provider for Anthropic {
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
         let r = self
-            .request(reqwest::Method::GET, "/v1/models?limit=1000")
+            .request(reqwest::Method::GET, "/v1/models?limit=1000", "")
             .send()
             .await
             .map_err(ProviderError::from_reqwest)?;

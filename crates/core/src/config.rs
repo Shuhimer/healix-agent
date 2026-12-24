@@ -376,6 +376,7 @@ pub struct ProviderConfig {
     /// The key, or where it is: `env:NAME`, `file:/path`, `command:prog args`.
     pub api_key: Option<String>,
     pub models: Vec<String>,
+    /// Sent with every request. `{session}` stands for the id of the session, so that a router can send a conversation to the server that has it in its cache.
     pub headers: BTreeMap<String, String>,
     pub context_window: usize,
     pub max_output_tokens: u32,

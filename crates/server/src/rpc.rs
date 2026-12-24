@@ -745,7 +745,7 @@ impl Server {
                 // Without a model there is no window to compare with.
                 let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
                 json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
-                    "last_request_tokens": a.context_tokens, "context_window": a.context_window, "usage": usage,
+                    "last_request_tokens": a.context_tokens, "last_request_cached": a.context_cached, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
             "session.attach" => {
@@ -915,17 +915,10 @@ impl Server {
                 self.adopt(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 self.require_quiet(&i.id)?;
-                let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
                 let open = self.session(&i, &Value::Null)?;
-                let r = healix_agent::context::compact(
-                    &self.rt,
-                    &open,
-                    "default",
-                    caps.context_window,
-                    Some(s("focus")),
-                    &self.stop,
-                )
-                .await?;
+                // The model of the conversation has all of it in its cache.
+                let kind = crate::tasks::kind(&i.preset);
+                let r = healix_agent::context::compact(&self.rt, &open, kind, Some(s("focus")), &self.stop).await?;
                 if let Some((before, after)) = r {
                     self.hub.emit(&i.id, None, "context.compacted", json!({"before": before, "after": after}));
                 }

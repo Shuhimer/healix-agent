@@ -367,15 +367,19 @@ async fn a_conversation_is_kept_in_the_cache_and_a_single_question_is_not() {
     let (url, seen) = serve(vec![one(), one()]).await;
     let mut c = cfg(ProviderKind::Anthropic, &url);
     c.supports_streaming = false;
+    c.headers.insert("x-session".into(), "s-{session}".into());
     let claude = create("claude", &c).unwrap();
     let going = ChatRequest { ongoing: true, owner: "ses_1".into(), ..tool_history() };
     for r in [&going, &tool_history()] {
         claude.chat(r, &|_| {}, &CancellationToken::new()).await.unwrap();
     }
     let v = seen.lock().unwrap().clone();
+    assert!(v[0]["head"].as_str().unwrap().to_lowercase().contains("x-session: s-ses_1"), "{}", v[0]["head"]);
     let marks = |v: &Value| v.to_string().matches("cache_control").count();
     assert_eq!(v[0]["body"]["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
-    assert_eq!((marks(&v[0]["body"]), marks(&v[1]["body"])), (2, 1), "instructions are always kept");
+    let before = v[0]["body"]["messages"][0]["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(before["cache_control"]["type"], "ephemeral", "the end of the request before");
+    assert_eq!((marks(&v[0]["body"]), marks(&v[1]["body"])), (3, 1), "instructions are always kept");
 
     let stream = || (200, "text/event-stream", sse(std::slice::from_ref(&done)));
     let (url, seen) = serve(vec![stream(), stream()]).await;
