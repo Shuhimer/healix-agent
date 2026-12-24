@@ -12,6 +12,12 @@ versions follow [Semantic Versioning](https://semver.org/).
   over with the other settings. The context turns yellow at 70% and red at 90%.
 - `/context` shows what takes the room of the model: instructions, tools, each MCP
   server, the conversation, results and pictures, and when it is shortened.
+- The steps that the agent notes for longer work stand above the input and change
+  while it works. Ctrl+T hides them, `/steps` shows all with their results. Open
+  steps come back when a session is opened again, `/rewind` brings back their
+  earlier state, and a copy of a conversation has steps of its own.
+- The dashboard shows the current step of a session, and the program of the status
+  line gets it as `healix.steps`.
 
 ### Fixed
 
@@ -33,6 +39,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A daemon that has just ended is not taken for a running one while another
   program is being started.
 - `config import` works when the other agent has no MCP servers.
+- The end of work is shown even if it cannot be stored, for example on a full disk.
+  It is stored as soon as that works again, the work is not repeated while the
+  daemon keeps running, and cancelling it still counts.
+- A task that cannot be started does not block its session until the daemon
+  restarts.
+- After a long conversation was shortened, the agent still knows every open step.
+- Secrets in steps are masked before they are stored, and in the whole document of
+  a handoff.
+- What `session_list` tells the agent about other sessions is marked as untrusted.
+- A session that was paused while its last task ended stays paused.
 
 ## [0.1.3] - 2026-12-23
 

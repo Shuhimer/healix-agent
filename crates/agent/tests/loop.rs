@@ -297,6 +297,35 @@ async fn compaction_keeps_objective_changes_failures_and_incidents() {
 }
 
 #[tokio::test]
+async fn the_record_of_the_state_has_every_open_step() {
+    let e = env(json!([{"text": "ok"}]), Approval::Once);
+    let (s, _) = e.go("objective").await;
+    let add = |id: &str, status: &str, at: usize| {
+        let at = format!("2026-01-01T00:{:02}:{:02}.000Z", at / 60, at % 60);
+        let sql = "INSERT INTO tasks(id,session_id,title,description,status,result,created_at,updated_at)
+                   VALUES(?1,?2,?1,'',?3,?4,?5,?5)";
+        e.rt.db.exec(sql, (id, &s.id, status, "r".repeat(5000), at)).unwrap();
+    };
+    let record = || {
+        let info = e.rt.sessions.get(&s.id).unwrap();
+        let t = healix_agent::context::state_record(&e.rt, &s, &info).unwrap();
+        assert!(t.len() < 60 * 400, "results are shortened");
+        t.lines().filter_map(|l| Some(l.split_once("] ")?.1.split(' ').next()?.to_string())).collect::<Vec<_>>()
+    };
+    add("first", "pending", 0);
+    (0..60).for_each(|i| add(&format!("old{i}"), "completed", i + 1));
+    add("now", "in_progress", 61);
+    add("last", "blocked", 62);
+    let seen = record();
+    // In the order in which they were noted.
+    let want = ["first".to_string()].into_iter().chain((13..60).map(|i| format!("old{i}")));
+    assert_eq!(seen, want.chain(["now".into(), "last".into()]).collect::<Vec<_>>());
+    (0..55).for_each(|i| add(&format!("open{i}"), "pending", 70 + i));
+    let seen = record();
+    assert_eq!((seen.len(), seen.iter().filter(|s| s.starts_with("old")).count()), (58, 0));
+}
+
+#[tokio::test]
 async fn compaction_works_without_a_model() {
     let e = env_with(
         json!([

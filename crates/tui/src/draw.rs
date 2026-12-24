@@ -663,6 +663,7 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
         Kind::Session => {
             add("workspace", raw("workspace"), Tone::Plain);
             add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
+            add("step", crate::model::step(&v["step"]), Tone::Plain);
             for k in ["profile", "model"] {
                 add(k, cell(k).0, Tone::Plain);
             }
@@ -891,6 +892,7 @@ fn news(f: &mut Frame, ui: &Ui, look: &Look, a: Rect) {
                 | "task.progress"
                 | "client.control"
                 | "agent.updated"
+                | "steps.changed"
                 | "monitor.updated"
                 | "schedule.updated"
         )

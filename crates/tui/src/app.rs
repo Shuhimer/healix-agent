@@ -572,7 +572,7 @@ impl Ui {
             }
             (Purpose::Older, Ok(v)) => {
                 if let Some(h) = self.hosts.iter_mut().find(|h| h.name() == target.host && h.server == target.server) {
-                    let first = h.events.front().map_or(i64::MAX, |e| e.seq);
+                    let first = h.first().unwrap_or(i64::MAX);
                     let mut old: Vec<healix_client::Event> = v
                         .as_array()
                         .into_iter()
@@ -1002,7 +1002,8 @@ impl Ui {
             Older => {
                 for h in self.hosts.iter().filter(|h| h.live() && Self::in_scope(&self.scope, &self.prefs.favorites, h))
                 {
-                    let before = h.events.front().map_or(0, |e| e.seq);
+                    // Without one, the latest there are.
+                    let before = h.first();
                     out.push(Effect::Fetch {
                         target: h.refer(Kind::Host, h.name()),
                         method: "event.query",

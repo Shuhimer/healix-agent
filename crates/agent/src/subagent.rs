@@ -80,6 +80,7 @@ impl Ui for ChildUi {
             e @ (AgentEvent::ApprovalPending { .. } | AgentEvent::FileChanged { .. } | AgentEvent::Agent { .. }) => {
                 self.parent.event(e)
             }
+            // Its steps are its own, not the list that people see.
             _ => {}
         }
     }

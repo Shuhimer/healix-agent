@@ -1,8 +1,10 @@
 use crate::policy::{Assessment, Risk};
+use crate::steps::THIS;
 use crate::tool::{Tool, ToolOutput, opt, s};
+use crate::ui::AgentEvent;
 use crate::{memory, runtime};
 use anyhow::{Context, bail};
-use healix_core::{new_id, now};
+use healix_core::{new_id, now, redact::redact};
 use healix_storage::rusqlite::params;
 use serde_json::json;
 use std::time::Duration;
@@ -12,44 +14,52 @@ pub fn tools() -> Vec<Tool> {
     let id = json!({"id": {"type": "string"}});
     vec![
         Tool::new(
-            "tasks", "task_create", "Record a step of the current work.",
+            "tasks", "task_create",
+            "Note one step of the current work. The operator sees the steps as a list. For work of three or more parts, \
+             before you begin and in the order of the work; not for small tasks. The title is a few words in the \
+             operator's language.",
             json!({"title": {"type": "string", "minLength": 1}, "description?": string}),
         )
         .core()
-        .output("JSON with the task id")
+        .in_order()
+        .output("JSON with the id of the step")
         .run(|a, c| async move {
             let id = new_id("task");
             c.rt.db.exec(
                 "INSERT INTO tasks(id,session_id,title,description,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
-                params![id, c.session.id, s(&a, "title"), s(&a, "description"), now()],
+                params![id, c.session.id, redact(s(&a, "title")), redact(s(&a, "description")), now()],
             )?;
+            c.ui.event(AgentEvent::StepsChanged);
             Ok(ToolOutput::json(&json!({"id": id, "status": "pending"})))
         }),
         Tool::new(
-            "tasks", "task_update", "Change the status or result of a task.",
+            "tasks", "task_update",
+            "Change the status or result of a step. Set `in_progress` when you begin it and `completed` as soon as it is \
+             done, so that exactly one step is in progress while you work. Set `cancelled` when it is no longer needed.",
             json!({"id": string, "status?": {"type": "string", "enum": ["pending", "in_progress", "completed", "failed", "blocked", "cancelled"]}, "result?": string}),
         )
         .core()
+        .in_order()
         .run(|a, c| async move {
             let n = c.rt.db.exec(
-                "UPDATE tasks SET status=coalesce(?3,status), result=coalesce(?4,result), updated_at=?5 WHERE id=?1 AND session_id=?2 AND rewound IS NULL",
-                params![s(&a, "id"), c.session.id, opt(&a, "status"), opt(&a, "result"), now()],
+                &format!("UPDATE tasks SET status=coalesce(?3,status), result=coalesce(?4,result), updated_at=?5 WHERE {THIS}"),
+                params![s(&a, "id"), c.session.id, opt(&a, "status"), opt(&a, "result").map(redact), now()],
             )?;
             if n == 0 {
-                bail!("no task {:?} in this session", s(&a, "id"));
+                bail!("no step {:?} in this session", s(&a, "id"));
             }
+            c.ui.event(AgentEvent::StepsChanged);
             Ok(ToolOutput::text("Updated."))
         }),
-        Tool::new("tasks", "task_get", "Show one task.", id.clone()).output("JSON").run(|a, c| async move {
+        Tool::new("tasks", "task_get", "Show one step.", id.clone()).output("JSON").run(|a, c| async move {
             let t = c.rt.db.row(
-                "SELECT id,session_id,title,description,status,result,created_at,updated_at FROM tasks
-                 WHERE id=?1 AND session_id=?2 AND rewound IS NULL",
+                &format!("SELECT id,session_id,title,description,status,result,created_at,updated_at FROM tasks WHERE {THIS}"),
                 params![s(&a, "id"), c.session.id],
             )?;
-            Ok(ToolOutput::json(&t.context("no such task")?))
+            Ok(ToolOutput::json(&t.context("no such step")?))
         }),
-        Tool::new("tasks", "task_list", "List the tasks of this session.", json!({})).core().output("JSON array").run(|_, c| async move {
-            Ok(ToolOutput::json(&c.rt.db.rows("SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at", [&c.session.id])?))
+        Tool::new("tasks", "task_list", "List the steps of this session with their ids.", json!({})).core().output("JSON array").run(|_, c| async move {
+            Ok(ToolOutput::json(&c.rt.db.rows("SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at,rowid", [&c.session.id])?))
         }),
         Tool::new(
             "agents", "agent_spawn",
