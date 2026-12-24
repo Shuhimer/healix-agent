@@ -9,6 +9,7 @@ use crate::ui::{AgentEvent, Ui};
 use anyhow::{Result, bail};
 use healix_core::{sha256_hex, text};
 use healix_platform::sys::with_deadline;
+use healix_providers::Image;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,6 +94,27 @@ fn content(p: &Path, max: usize) -> Result<(String, String, Option<String>)> {
 }
 
 impl Runtime {
+    /// Add what comes with the prompt of the task `id`: the files that it names
+    /// and the pictures that were sent along.
+    pub async fn attach_all(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        (id, prompt): (&str, &str),
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+    ) {
+        self.attach(task, s, prompt, ui, cancel).await;
+        self.attach_sent(task, s, &ui.pictures(id), ui);
+    }
+
+    /// Add pictures that did not get into the conversation because the program
+    /// ended just then. Those that wait for the next step stay as they are.
+    pub fn attach_missing(&self, task: &str, s: &Session, mut images: Vec<Image>, ui: &Arc<dyn Ui>) {
+        images.retain(|i| !s.live().images.iter().flat_map(|m| m.images()).any(|w| w.same(i)));
+        self.attach_sent(task, s, &images, ui);
+    }
+
     /// Add the files named in a person's prompt. The same rules apply as if
     /// the model read them, except that nobody is asked. `task` is what the
     /// conversation runs as.

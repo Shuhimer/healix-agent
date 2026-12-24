@@ -1,6 +1,6 @@
 //! A connection that is kept alive: it reconnects with backoff, insists on
 //! talking to the same daemon and resumes event streams where they stopped.
-use crate::client::{Client, Identity};
+use crate::client::{Client, Identity, PART};
 use crate::proto::*;
 use crate::transport::{ConnectError, Connector, ErrorKind};
 use serde_json::{Value, json};
@@ -85,6 +85,14 @@ pub enum Feed {
     /// The link gave up.
     Ended(String),
 }
+
+/// Pings in a row without an answer that end a connection.
+const MISSED: u32 = 3;
+/// The same while a long request is on its way through the buffers of the
+/// system and of SSH, where nobody sees whether it moves.
+const MISSED_IN_TRANSIT: u32 = 8;
+/// How often a long request is sent before the link gives it up.
+const LONG_TRIES: u32 = 3;
 
 pub struct Link {
     connector: Arc<dyn Connector>,
@@ -241,7 +249,7 @@ impl Link {
 
     /// Measure latency until the connection ends or stops answering.
     async fn watch(&self, c: &Arc<Client>) {
-        let mut missed = 0;
+        let (mut missed, mut taken) = (0, c.uploaded().0);
         loop {
             let t = tokio::time::Instant::now();
             let ping =
@@ -249,14 +257,18 @@ impl Link {
             let r = tokio::select! { r = ping => r, _ = self.stop.cancelled() => return, _ = c.closed() => return };
             match r {
                 Ok(Ok(_)) => {
-                    missed = 0;
+                    (missed, taken) = (0, c.uploaded().0);
                     self.set(LinkState::Connected { latency_ms: t.elapsed().as_millis() as u64 });
                 }
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    missed += 1;
+                    // A ping waits behind a long request. As long as the line
+                    // takes that, it is slow and not dead.
+                    let (parts, in_transit) = c.uploaded();
+                    missed = if parts == taken { missed + 1 } else { 0 };
+                    taken = parts;
                     self.set(LinkState::Degraded);
-                    if missed >= 3 {
+                    if missed >= if in_transit { MISSED_IN_TRANSIT } else { MISSED } {
                         return;
                     }
                 }
@@ -327,11 +339,24 @@ impl Link {
         }
     }
 
-    /// Read something. Repeated on a new connection if the old one is lost.
+    /// Read something. Repeated on a new connection if the old one is lost, a
+    /// long request only a few times: it may be what the line does not stand.
     pub async fn get(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let mut lost = 0;
         loop {
             match self.client().await?.call(method, params.clone()).await {
-                Err(e) if e.code == code::LOST => tokio::task::yield_now().await,
+                Err(e) if e.code == code::LOST => {
+                    lost += 1;
+                    if lost >= LONG_TRIES {
+                        let size = params.to_string().len();
+                        if size > PART {
+                            let mb = format!("{:.1}", size as f64 / 1e6);
+                            let m = format!("the connection was lost {lost} times while {mb} MB were being sent");
+                            return Err(RpcError { data: json!({"mb": mb}), ..RpcError::new(code::UNSENT, m) });
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
                 r => return r,
             }
         }
@@ -416,4 +441,92 @@ impl Link {
 fn backoff(attempt: u32, max: Duration) -> Duration {
     let base = Duration::from_millis(500 * (1 << attempt.saturating_sub(1).min(10))).min(max);
     base.mul_f64(rand::random_range(0.75..1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A daemon behind a line that takes so many bytes a second, and stops
+    /// for good after `dies` bytes.
+    struct Line {
+        speed: usize,
+        dies: usize,
+        opened: AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl Connector for Line {
+        async fn open(&self) -> Result<healix_platform::ipc::Stream, ConnectError> {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(PART);
+            let (speed, dies) = (self.speed, self.dies);
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(far);
+                let (mut line, mut buf, mut all) = (vec![], vec![0; speed], 0);
+                while let Ok(n @ 1..) = r.read(&mut buf).await {
+                    all += n;
+                    if all > dies {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_secs_f64(n as f64 / speed as f64)).await;
+                    line.extend_from_slice(&buf[..n]);
+                    while let Some(i) = line.iter().position(|b| *b == b'\n') {
+                        let v: Value = serde_json::from_slice(&line.drain(..=i).collect::<Vec<_>>()).unwrap();
+                        let r = if v["method"] == "hello" { json!(Hello::default()) } else { json!({"ok": true}) };
+                        w.write_all(format!("{}\n", response(&v["id"], Ok(r))).as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            Ok(Box::new(near))
+        }
+        fn transport(&self) -> &'static str {
+            "memory"
+        }
+        fn endpoint(&self) -> String {
+            String::new()
+        }
+    }
+    async fn over(speed: usize, dies: usize) -> (Arc<Line>, Arc<Link>) {
+        let line = Arc::new(Line { speed, dies, opened: Default::default() });
+        let opts = LinkOptions::new(Identity::new("test", Role::Operator));
+        (line.clone(), Link::connect(line, opts).await.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_line_carries_a_long_request_once() {
+        let (line, link) = over(4_000, usize::MAX).await;
+        let t = tokio::time::Instant::now();
+        let r = link.act("task.submit", json!({"data": "x".repeat(2_000_000)})).await;
+        assert_eq!(r.unwrap()["ok"], true);
+        assert!(t.elapsed() > Duration::from_secs(400), "{:?}", t.elapsed());
+        assert_eq!(line.opened.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_dies_is_noticed_and_a_long_request_given_up() {
+        let (line, link) = over(100_000, 500_000).await;
+        let e = link.act("task.submit", json!({"data": "x".repeat(2_000_000)})).await.unwrap_err();
+        assert_eq!((e.code, e.data["mb"].as_str()), (code::UNSENT, Some("2.0")), "{e}");
+        // The link may be up again already.
+        assert!((3..=4).contains(&line.opened.load(Ordering::Relaxed)));
+
+        // Without a long request nothing takes longer than before, also if
+        // there was one.
+        for upload in [0, 500_000] {
+            let (line, link) = over(100_000, 500 + upload).await;
+            if upload > 0 {
+                link.act("task.submit", json!({"data": "x".repeat(upload)})).await.unwrap();
+            }
+            let mut state = link.watch_state();
+            state.wait_for(|s| *s == LinkState::Degraded).await.unwrap();
+            let t = tokio::time::Instant::now();
+            while line.opened.load(Ordering::Relaxed) < 2 {
+                state.changed().await.unwrap();
+            }
+            // Two more pings, of which each may take as long as the pause before.
+            assert!(t.elapsed() <= Duration::from_secs(61), "{upload}: {:?}", t.elapsed());
+        }
+    }
 }

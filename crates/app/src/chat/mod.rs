@@ -2,6 +2,7 @@
 
 mod choice;
 mod context;
+pub(crate) mod copy;
 pub mod history;
 mod menu;
 pub mod models;
@@ -24,7 +25,8 @@ use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifi
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
-use healix_tui::editor::{Action, Editor};
+use healix_platform::clipboard::{Content, Problem, Put};
+use healix_tui::editor::{Action, Attached, Editor, Text};
 use menu::{Item, Menu};
 use screen::{Live, RawMode, Screen};
 use serde_json::{Value, json};
@@ -74,6 +76,8 @@ pub enum Outcome {
     Model,
     /// Set up another service.
     Login,
+    /// Choose what of this answer to copy.
+    Copy(String),
     /// Choose what stands under the input.
     StatusLine(String),
     Dashboard,
@@ -98,7 +102,8 @@ pub type Drafts = HashMap<String, Draft>;
 
 #[derive(Default)]
 pub struct Draft {
-    pub text: String,
+    text: Text,
+    pictures: copy::Pictures,
     /// Set if the person only looked away for a moment.
     back: Option<Back>,
 }
@@ -126,8 +131,11 @@ enum Msg {
     Refresh(Value),
     /// Names of the commands that people wrote themselves.
     Commands(Vec<(String, String, String)>),
+    /// What the clipboard has for this word in the input.
+    Clipboard(String, Result<Content, Problem>),
+    Copied(String, Result<Put, Problem>),
     /// The prompt that such a command stands for.
-    Send(String),
+    Send(String, copy::Given),
     /// An answer to an approval or question did not arrive.
     Unsent,
     /// A command started with `!` has ended.
@@ -158,6 +166,7 @@ const HELP: &[(&str, &str)] = &[
     ("/init", "chat.help.init"),
     ("/review [WHAT]", "chat.help.review"),
     ("/export [FILE]", "chat.help.export"),
+    ("/copy [N]", "chat.help.copy"),
     ("/usage", "chat.help.usage"),
     ("!COMMAND", "chat.help.shell"),
     ("/sessions", "chat.help.sessions"),
@@ -231,6 +240,7 @@ struct Chat<'a> {
     small: bool,
     /// Long texts that stand as a word in the input.
     pastes: Vec<(String, String)>,
+    pictures: copy::Pictures,
     /// The keys are listed below the input.
     keys_shown: bool,
     /// Text of the current answer that was already shown.
@@ -241,7 +251,7 @@ struct Chat<'a> {
     approvals: VecDeque<Value>,
     question: Option<Value>,
     /// What was being typed when a question or approval interrupted.
-    stash: Option<String>,
+    stash: Option<Text>,
     editor: Editor,
     chord: bool,
     asking_switch: bool,
@@ -310,12 +320,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         )
         .await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let history = std::fs::read_to_string(app.paths.history())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
     let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
+    let history = copy::history(app, &id);
     let mut c = Chat {
         app,
         link: conn.link.clone(),
@@ -330,6 +336,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         blank: false,
         small: false,
         pastes: vec![],
+        pictures: Default::default(),
         keys_shown: false,
         streamed: String::new(),
         partial: String::new(),
@@ -337,7 +344,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
-        editor: Editor::with_history(history),
+        editor: Editor::with_history(history.clone()),
         chord: false,
         asking_switch: false,
         last_interrupt: None,
@@ -365,8 +372,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     c.seen.steps = snap["steps"].is_object();
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
-        if !d.text.is_empty() {
-            c.paste(&d.text);
+        c.pictures = d.pictures;
+        if !d.text.text.is_empty() {
+            c.paste(&d.text.text);
+            c.editor.with = d.text.with;
         }
         if let Some(b) = d.back {
             shown = b.seq;
@@ -374,6 +383,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             c.steps.hidden = b.steps_hidden;
         }
     }
+    c.pictures.begin(&snap["pictures"], &history);
     if shown < 0 {
         c.banner(&snap);
     }
@@ -460,6 +470,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     } else if let Some(o) = c.key(k) {
                         break o;
                     }
+                    c.tidy();
                     c.last_key = Some(Instant::now());
                     c.last_text = c.last_key.filter(|_| k.code != KeyCode::Enter);
                 }
@@ -509,7 +520,16 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
-                Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
+                Some(Msg::Clipboard(word, r)) => c.clipboard_read(word, r),
+                Some(Msg::Copied(what, r)) => {
+                    healix_tui::clip::finish(&r);
+                    let m = healix_tui::clip::told(app.lang, &r, &what);
+                    c.print(if r.is_ok() { dim(&m) } else { yellow(&m) });
+                }
+                Some(Msg::Send(p, given)) => {
+                    c.give(given);
+                    c.send(&p, app.config.execution.while_busy == WhileBusy::Join);
+                }
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Branch(b)) => c.branch_read(b),
                 Some(Msg::Bar(r)) => c.program_ended(r),
@@ -542,8 +562,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     };
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
     c.bar.stop().await;
-    let text = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
-    let text = if text.trim().is_empty() { String::new() } else { c.unpaste(&text) };
+    c.stop_reading();
+    let mut text = c.stash.take().unwrap_or_else(|| c.editor.take());
+    text.text = if text.text.trim().is_empty() { String::new() } else { c.unpaste(&text.text) };
     let back = outcome.is_aside().then(|| Back {
         seq: c.seq,
         streamed: std::mem::take(&mut c.streamed),
@@ -552,8 +573,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         proposed: c.proposed.clone(),
         steps_hidden: c.steps.hidden,
     });
-    if !text.is_empty() || back.is_some() {
-        drafts.insert(id.clone(), Draft { text, back });
+    if !text.text.is_empty() || back.is_some() {
+        drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
     }
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
@@ -570,6 +591,7 @@ impl Outcome {
             Self::Edit(_)
                 | Self::Model
                 | Self::Login
+                | Self::Copy(_)
                 | Self::StatusLine(_)
                 | Self::Past
                 | Self::Rewind
@@ -584,20 +606,21 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
     match what {
         Outcome::Model => models::choose(app, conn, session).await,
         Outcome::Login => models::login(app, conn, session).await,
+        Outcome::Copy(answer) => copy::choose_part(app, conn, answer).await,
         Outcome::StatusLine(what) => statusline::change(app, what),
         Outcome::Edit(Edit::Prompt) => {
             // Under the whole id, which `session` need not be.
             let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match crate::pick::wait(|| ops::edit(&d.text)) {
-                Ok(Some(t)) => d.text = t.trim_end().into(),
+            match crate::pick::wait(|| ops::edit(&d.text.text)) {
+                Ok(Some(t)) => d.text.text = t.trim_end().into(),
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             }
         }
         Outcome::Edit(what) => edit(app, conn, session, what).await,
         Outcome::Past => {
-            let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match past(app) {
+            let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
+            match past(app, id) {
                 Ok(Some(t)) => d.text = t,
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
@@ -606,9 +629,9 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
         Outcome::Rewind => {
             if let Some(t) = rewind::back(app, conn, session).await
-                && let Some(d) = drafts.values_mut().find(|d| d.back.is_some())
+                && let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some())
             {
-                d.text = t;
+                d.text = copy::entered(app, id, t);
             }
         }
         _ => return false,
@@ -617,11 +640,10 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
 }
 
 /// Let the person look for an earlier prompt.
-fn past(app: &App) -> Result<Option<String>> {
-    let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
-    let mut texts: Vec<String> = vec![];
-    for t in all.lines().rev().filter_map(|l| serde_json::from_str::<String>(l).ok()) {
-        if texts.len() < 1000 && !texts.contains(&t) {
+fn past(app: &App, session: &str) -> Result<Option<Text>> {
+    let mut texts: Vec<Text> = vec![];
+    for t in copy::history(app, session).into_iter().rev() {
+        if texts.len() < 1000 && texts.iter().all(|o| o.text != t.text) {
             texts.push(t);
         }
     }
@@ -630,7 +652,7 @@ fn past(app: &App) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut items: Vec<crate::pick::Item> =
-        texts.iter().map(|t| crate::pick::Item::new(view::clean(t).replace(['\n', '\t'], " "), "")).collect();
+        texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.text).replace(['\n', '\t'], " "), "")).collect();
     let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
     Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
         crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
@@ -686,9 +708,9 @@ impl Chat<'_> {
         out.join("\n")
     }
     fn keys_text(&self, width: usize) -> String {
-        const KEYS: [&str; 14] = [
-            "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "shell", "cancel",
-            "leave", "chord", "redraw",
+        const KEYS: [&str; 15] = [
+            "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "picture", "shell",
+            "cancel", "leave", "chord", "redraw",
         ];
         let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
         let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
@@ -827,6 +849,9 @@ impl Chat<'_> {
                 _ => String::new(),
             };
             return yellow(&format!("{} {why}", self.t("chat.reconnecting")));
+        }
+        if self.is_reading() {
+            return dim(&self.t("clip.reading"));
         }
         let i = &self.info;
         // The list says what the keys do.
@@ -1016,6 +1041,7 @@ impl Chat<'_> {
                 self.info["activity"] = json!("waiting_for_model");
                 self.info["tool"] = json!("");
             }
+            "message.user" => self.others_wrote(p["text"].as_str().unwrap_or("")),
             "approval.requested" => {
                 if self.approvals.iter().all(|a| a["id"] != p["id"]) {
                     self.approvals.push_back(p.clone());
@@ -1128,7 +1154,7 @@ impl Chat<'_> {
     }
     fn unstash(&mut self) {
         if let Some(s) = self.stash.take() {
-            self.editor.set(&s);
+            self.editor.put(s);
         }
     }
 
@@ -1184,7 +1210,16 @@ impl Chat<'_> {
                 _ => {}
             }
         }
+        if copy::is_key(&k) && !self.asking_switch {
+            self.read_clipboard();
+            return None;
+        }
         if self.choosing() && self.choose(k) {
+            return None;
+        }
+        // What the clipboard has belongs to this prompt. It comes soon.
+        let newline = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        if k.code == KeyCode::Enter && !k.modifiers.intersects(newline) && self.is_incomplete() {
             return None;
         }
         // What was typed stays, a list is closed first.
@@ -1196,9 +1231,10 @@ impl Chat<'_> {
                 // Not by impatient repeating of what stopped the work.
                 let recent = self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if self.clearing() {
+                    self.stop_reading();
                     let s = self.editor.take();
                     // The arrow brings it back.
-                    self.editor.remember(&s);
+                    self.editor.remember(s);
                     self.last_clear = None;
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
@@ -1246,14 +1282,8 @@ impl Chat<'_> {
                 _ => {}
             }
         }
-        if k.code == KeyCode::Backspace && k.modifiers.is_empty() {
-            let left = &self.editor.buf[..self.editor.pos];
-            if let Some(n) = self.pastes.iter().find(|p| left.ends_with(&p.0)).map(|p| p.0.len()) {
-                let at = self.editor.pos - n;
-                self.editor.buf.replace_range(at..self.editor.pos, "");
-                self.editor.pos = at;
-                return None;
-            }
+        if self.delete_word(k) {
+            return None;
         }
         let action = self.editor.key(k);
         match k.code {
@@ -1317,7 +1347,7 @@ impl Chat<'_> {
     }
     /// Text that was on its way when an approval appeared.
     fn keep(&mut self, s: &str) {
-        self.stash.get_or_insert_default().push_str(s);
+        self.stash.get_or_insert_default().text.push_str(s);
     }
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
@@ -1342,7 +1372,7 @@ impl Chat<'_> {
             KeyCode::Char(ch) if approval && meant => c.letter(ch),
             KeyCode::Char(ch) if approval => self.keep(&ch.to_string()),
             KeyCode::Backspace if approval && !meant => {
-                self.stash.as_mut().and_then(String::pop);
+                self.stash.as_mut().and_then(|s| s.text.pop());
             }
             _ => return approval,
         }
@@ -1446,7 +1476,7 @@ impl Chat<'_> {
 
     /// Send a change and print the answer or the error when it arrives.
     fn call(&self, method: &'static str, p: Value, show: impl Fn(Value) -> Option<String> + Send + 'static) {
-        let (link, tx) = (self.link.clone(), self.tx.clone());
+        let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
         tokio::spawn(async move {
             // A change that never left is not repeated behind the person's back.
             let m = match link.act(method, p).await {
@@ -1455,7 +1485,7 @@ impl Chat<'_> {
                     let _ = tx.send(Msg::End(Outcome::Sure(method, e)));
                     None
                 }
-                Err(e) => Some(red(&view::clean(&e.message))),
+                Err(e) => Some(red(&copy::why(lang, &e))),
             };
             if let Some(m) = m {
                 let _ = tx.send(Msg::Print(m));
@@ -1489,21 +1519,26 @@ impl Chat<'_> {
 
     fn submit(&mut self, s: String) -> Option<Outcome> {
         let s = self.unpaste(s.trim());
+        let with = std::mem::take(&mut self.editor.sent);
         if self.asking_switch {
             self.asking_switch = false;
             self.unstash();
             return self.leave(Outcome::Switch(s));
         }
+        if !self.may_send(&s, &with) {
+            self.put_back(&s, with);
+            return None;
+        }
         // `/etc/hosts is wrong` is a prompt, `/model openai/x` is not.
         let first = s.split_whitespace().next().unwrap_or("");
         if first.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
-            self.save_history(&s);
+            self.save_history(&s, &with);
             return self.slash(&s[1..]);
         }
         if self.mode != "interactive" {
             let m = self.t("chat.need_control");
             self.print(yellow(&m));
-            self.paste(&s);
+            self.put_back(&s, with);
             return None;
         }
         if !self.approvals.is_empty() {
@@ -1511,6 +1546,7 @@ impl Chat<'_> {
             let m = self.t("chat.approve_help");
             self.print(yellow(&m));
             self.keep(&s);
+            self.stash.get_or_insert_default().with.extend(with);
             return None;
         }
         if let Some(q) = self.question.clone() {
@@ -1525,7 +1561,7 @@ impl Chat<'_> {
             self.call("question.answer", json!({"session": self.id, "question": q["id"], "text": text}), |_| None);
             return None;
         }
-        self.save_history(&s);
+        self.save_history(&s, &with);
         if let Some(c) = s.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty()) {
             if self.need("shell") {
                 self.shell(c);
@@ -1537,9 +1573,16 @@ impl Chat<'_> {
         None
     }
 
+    /// What cannot go now is in the input again.
+    fn put_back(&mut self, s: &str, with: Vec<Attached>) {
+        self.paste(s);
+        self.editor.with = with;
+    }
+
     /// Give a prompt to this session: to the running task, or after it.
     fn send(&self, prompt: &str, join: bool) {
         let mut p = json!({"session": self.id, "prompt": prompt});
+        self.add_pictures(&mut p, prompt);
         // An older daemon does not know how to.
         let join = join && self.running.is_some() && self.can("tasks.join");
         if join {
@@ -1571,9 +1614,10 @@ impl Chat<'_> {
         let p = json!({"session": self.id, "name": name, "arguments": args});
         let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
         let known = self.commands.iter().any(|c| c.0 == name);
+        let given = self.given();
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
-                Ok(v) => Msg::Send(v["prompt"].as_str().unwrap_or("").into()),
+                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given),
                 Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });
@@ -1625,25 +1669,29 @@ impl Chat<'_> {
     /// or in an empty one for the same directory.
     fn elsewhere(&self, prompt: &str, copy: bool) {
         let (link, tx, hint) = (self.link.clone(), self.tx.clone(), self.t("chat.elsewhere"));
-        let (me, prompt) = (self.id.clone(), prompt.to_string());
+        let lang = self.app.lang;
+        let me = self.id.clone();
+        let mut p = json!({"prompt": prompt, "background": true});
+        self.add_pictures(&mut p, prompt);
         tokio::spawn(async move {
             let work = async {
                 let v = link.act("session.fork", json!({"session": me, "history": copy})).await?;
-                let p = json!({"session": v["id"], "prompt": prompt, "background": true});
+                p["session"] = v["id"].clone();
                 link.act("task.submit", p).await?;
                 Ok::<_, healix_client::RpcError>(v)
             };
             let _ = tx.send(Msg::Print(match work.await {
                 Ok(v) => dim(&hint.replace("{session}", &view::short(&v["id"]))),
-                Err(e) => red(&view::clean(&e.message)),
+                Err(e) => red(&copy::why(lang, &e)),
             }));
         });
     }
 
-    fn save_history(&self, s: &str) {
+    fn save_history(&mut self, s: &str, with: &[Attached]) {
         use std::io::Write;
         // Entered text may hold a secret; the file keeps what is left of it.
-        let line = json!(healix_core::redact::redact(s)).to_string();
+        self.done_with(s, with);
+        let line = copy::to_line(&healix_core::redact::redact(s), &self.id, with);
         let mut o = std::fs::OpenOptions::new();
         o.create(true).append(true);
         #[cfg(unix)]
@@ -1691,8 +1739,10 @@ impl Chat<'_> {
             "queue" if !rest.is_empty() => self.send(rest, false),
             "now" if !rest.is_empty() => {
                 // First in line, then the way is cleared.
-                let p = json!({"session": me, "prompt": rest, "priority": "critical"});
+                let mut p = json!({"session": me, "prompt": rest, "priority": "critical"});
+                self.add_pictures(&mut p, rest);
                 let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
+                let lang = self.app.lang;
                 tokio::spawn(async move {
                     let work = async {
                         link.act("task.submit", p).await?;
@@ -1702,7 +1752,7 @@ impl Chat<'_> {
                         Ok::<_, healix_client::RpcError>(())
                     };
                     if let Err(e) = work.await {
-                        let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                        let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
                     }
                 });
             }
@@ -1717,7 +1767,9 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
                 let lang = self.app.lang;
-                self.call("task.submit", json!({"session": me, "prompt": rest, "background": true}), move |v| {
+                let mut p = json!({"session": me, "prompt": rest, "background": true});
+                self.add_pictures(&mut p, rest);
+                self.call("task.submit", p, move |v| {
                     let state = lang.word("dash.state", &view::cell(&v["state"]));
                     Some(dim(&format!("{} {state}", view::short(&v["id"]))))
                 });
@@ -1854,6 +1906,7 @@ impl Chat<'_> {
             }
             "statusline" | "footer" => return Some(Outcome::StatusLine(rest.into())),
             "export" => self.export(rest),
+            "copy" => self.copy_answer(rest),
             "update" => return self.leave(Outcome::Update),
             "a2a" if rest.is_empty() => {
                 let t = crate::local::a2a_list(self.app).1;
@@ -2236,6 +2289,7 @@ pub async fn session_loop(
             Outcome::Edit(_)
             | Outcome::Model
             | Outcome::Login
+            | Outcome::Copy(_)
             | Outcome::StatusLine(_)
             | Outcome::Past
             | Outcome::Rewind

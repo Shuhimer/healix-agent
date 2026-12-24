@@ -3,7 +3,7 @@ use crate::proto::*;
 use healix_platform::ipc::Stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -15,6 +15,21 @@ use tokio_util::sync::CancellationToken;
 /// server stores events.
 const SUB_BUFFER: usize = 4096;
 
+/// Longer requests are written in parts of this size, so that one can see
+/// whether a slow line still takes them.
+pub(crate) const PART: usize = 64 * 1024;
+
+/// How far the writing of long requests has come.
+#[derive(Default)]
+struct Upload {
+    /// Parts that the line has taken.
+    parts: AtomicU64,
+    /// One is being written.
+    writing: AtomicBool,
+    /// Long requests without an answer.
+    open: AtomicU64,
+}
+
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
 
 pub struct Client {
@@ -23,6 +38,7 @@ pub struct Client {
     subs: Mutex<HashMap<String, mpsc::Sender<Event>>>,
     next: AtomicU64,
     closed: CancellationToken,
+    upload: Arc<Upload>,
     pub hello: Hello,
 }
 
@@ -62,12 +78,21 @@ impl Client {
         let (out, mut rx) = mpsc::channel::<String>(256);
         let closed = CancellationToken::new();
         let done = closed.clone();
+        let upload = Arc::new(Upload::default());
+        let up = upload.clone();
         tokio::spawn(async move {
             while let Some(mut line) = tokio::select! { l = rx.recv() => l, _ = done.cancelled() => None } {
                 line.push('\n');
+                let long = line.len() > PART;
+                up.writing.store(long, Ordering::Relaxed);
                 let send = async {
-                    w.write_all(line.as_bytes()).await?;
-                    w.flush().await
+                    for part in line.as_bytes().chunks(PART) {
+                        w.write_all(part).await?;
+                        up.parts.fetch_add(long.into(), Ordering::Relaxed);
+                    }
+                    w.flush().await?;
+                    up.writing.store(false, Ordering::Relaxed);
+                    Ok::<_, std::io::Error>(())
                 };
                 if tokio::select! { r = send => r.is_err(), _ = done.cancelled() => true } {
                     break;
@@ -82,6 +107,7 @@ impl Client {
             subs: Default::default(),
             next: AtomicU64::new(1),
             closed,
+            upload,
             hello: Hello::default(),
         };
         let mut r = BufReader::new(r);
@@ -147,7 +173,18 @@ impl Client {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
-        if self.closed.is_cancelled() || self.out.send(request(id, method, &params)).await.is_err() {
+        let line = request(id, method, &params);
+        // Counts it as open until there is an answer or nobody waits any more.
+        struct Open<'a>(&'a AtomicU64, u64);
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(self.1, Ordering::Relaxed);
+            }
+        }
+        let long = u64::from(line.len() > PART);
+        self.upload.open.fetch_add(long, Ordering::Relaxed);
+        let _open = Open(&self.upload.open, long);
+        if self.closed.is_cancelled() || self.out.send(line).await.is_err() {
             lock(&self.pending).remove(&id);
             return Err(RpcError::lost());
         }
@@ -176,6 +213,13 @@ impl Client {
             return Err(e);
         }
         Ok(Subscription { id, rx })
+    }
+
+    /// How many parts of long requests the line has taken, and whether it has
+    /// all of one whose answer is still to come.
+    pub(crate) fn uploaded(&self) -> (u64, bool) {
+        let (u, r) = (&self.upload, Ordering::Relaxed);
+        (u.parts.load(r), u.open.load(r) > 0 && !u.writing.load(r))
     }
 
     pub fn is_closed(&self) -> bool {

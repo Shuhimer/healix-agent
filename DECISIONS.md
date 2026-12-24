@@ -55,4 +55,5 @@ one that replaces it.
 | 0048 | [A service with launchd](docs/adr/0048-a-service-with-launchd.md) |
 | 0049 | [Status line](docs/adr/0049-status-line.md) |
 | 0050 | [Planning before changes](docs/adr/0050-planning.md) |
+| 0051 | [The clipboard](docs/adr/0051-the-clipboard.md) |
 | 0052 | [Steps of the current work](docs/adr/0052-steps-of-the-current-work.md) |

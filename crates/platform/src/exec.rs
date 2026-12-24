@@ -131,6 +131,52 @@ impl ExecSpec {
         self.run_streaming(cancel, None).await
     }
 
+    /// Give a program bytes and take up to `max` that it writes. Without `max`
+    /// nothing is connected to its output, and what it leaves running after a
+    /// success goes on. After the time limit or `max` everything is ended.
+    pub async fn exchange(&self, input: &[u8], max: Option<usize>) -> std::io::Result<Vec<u8>> {
+        use std::io::{Error, ErrorKind};
+        let mut cmd = self.command();
+        cmd.stdin(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdout(if max.is_some() { Stdio::piped() } else { Stdio::null() });
+        let mut child = cmd.spawn()?;
+        let mut tree = Tree::attach(&child);
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let work = async {
+            let write = async {
+                // A program may end without reading everything.
+                if let Some(mut w) = stdin {
+                    let _ = w.write_all(input).await;
+                }
+            };
+            let read = async {
+                let mut out = vec![];
+                if let (Some(r), Some(max)) = (stdout, max) {
+                    r.take(max as u64 + 1).read_to_end(&mut out).await?;
+                    if out.len() > max {
+                        return Err(Error::from(ErrorKind::FileTooLarge));
+                    }
+                }
+                Ok(out)
+            };
+            let ((), out) = tokio::join!(write, read);
+            Ok((out?, child.wait().await?))
+        };
+        let r = tokio::time::timeout(self.timeout, work).await.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()));
+        match r {
+            Ok((out, status)) if status.success() => {
+                tree.release();
+                Ok(out)
+            }
+            r => {
+                tree.kill();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(TERM_GRACE, child.wait()).await;
+                Err(r.map_or_else(|e| e, |(_, s)| Error::other(format!("{}: {s}", self.program))))
+            }
+        }
+    }
+
     /// Run to completion. Output chunks are also offered to `live`; a slow
     /// consumer misses chunks rather than slowing the process down.
     pub async fn run_streaming(
@@ -524,6 +570,35 @@ mod tests {
         let o = s.run(&CancellationToken::new()).await.unwrap();
         let inherited = std::env::var(var).unwrap();
         assert!(!o.stdout.contains(&inherited) && o.stdout.contains("[값]"), "{o:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bytes_are_exchanged_within_limits() {
+        let sh = |script: &str| ExecSpec::new("sh", ["-c", script]);
+        let bytes = b"\0\xff\r\n\x1b".repeat(50_000);
+        assert_eq!(sh("cat").exchange(&bytes, Some(bytes.len())).await.unwrap(), bytes);
+        let kind = |r: std::io::Result<Vec<u8>>| r.unwrap_err().kind();
+        assert_eq!(kind(sh("cat").exchange(&bytes, Some(bytes.len() - 1)).await), std::io::ErrorKind::FileTooLarge);
+        assert!(sh("exit 1").exchange(&bytes, Some(9)).await.is_err());
+        // One that hangs is ended with all it has started.
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("alive");
+        let t = Instant::now();
+        let script = format!("(sleep 5; echo x > '{}') & sleep 30", f.display());
+        let mut hangs = sh(&script);
+        hangs.timeout = Duration::from_millis(500);
+        assert_eq!(kind(hangs.exchange(b"", Some(9)).await), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(20));
+        // What a successful one leaves behind goes on, as xclip has to.
+        let g = d.path().join("left");
+        sh(&format!("(sleep 1; echo x > '{}') &", g.display())).exchange(b"", None).await.unwrap();
+        while !g.exists() && t.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(g.exists());
+        tokio::time::sleep(Duration::from_secs(6).saturating_sub(t.elapsed())).await;
+        assert!(!f.exists());
     }
 
     #[cfg(unix)]

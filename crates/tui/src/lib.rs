@@ -1,6 +1,7 @@
 //! Dashboard over all configured daemons. It only shows and requests; every
 //! session, task and decision belongs to the daemon that owns it.
 pub mod app;
+pub mod clip;
 pub mod draw;
 pub mod editor;
 pub mod input;
@@ -20,6 +21,7 @@ use healix_client::client::Identity;
 use healix_client::{Connector, Hello, Link, LinkOptions};
 use healix_core::Lang;
 use healix_core::config::DashboardConfig;
+use healix_platform::clipboard::{Problem, Put};
 use model::{Host, Kind, Profile, Ref, Update};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -80,6 +82,8 @@ pub struct Options {
     pub color: bool,
     pub store: prefs::Store,
     pub export_dir: std::path::PathBuf,
+    /// Variables that programs for the clipboard do not get.
+    pub scrub: Vec<String>,
 }
 
 struct Slot {
@@ -97,6 +101,7 @@ impl Drop for Slot {
 enum Msg {
     Done { target: Ref, method: &'static str, text: String, result: Result<Value, String> },
     Fetched { target: Ref, purpose: Purpose, result: Result<Value, String> },
+    Copied(String, Result<Put, Problem>),
 }
 
 type Tty = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -413,12 +418,11 @@ impl Loop<'_> {
                 }
             }
             Effect::Copy(s) => {
-                // The terminal owns the clipboard, also at the other end of SSH.
-                use std::io::Write;
-                let mut o = stdout();
-                let _ = write!(o, "\x1b]52;c;{}\x07", healix_platform::shell::base64(s.as_bytes()));
-                let _ = o.flush();
-                self.ui.toast(s, false);
+                let (tx, scrub) = (self.msgs.clone(), self.opts.scrub.clone());
+                tokio::spawn(async move {
+                    let r = healix_platform::clipboard::copy(&s, &scrub).await;
+                    let _ = tx.send(Msg::Copied(s, r));
+                });
             }
             Effect::Export(s) => {
                 let f =
@@ -434,6 +438,10 @@ impl Loop<'_> {
 
     fn answer(&mut self, m: Msg) -> Vec<Effect> {
         match m {
+            Msg::Copied(what, r) => {
+                clip::finish(&r);
+                self.ui.toast(clip::told(self.ui.lang, &r, &what), r.is_err());
+            }
             Msg::Fetched { target, purpose, result } => self.ui.fetched(&target, purpose, result),
             Msg::Done { target, method, text, result } => match result {
                 Err(e) => self.ui.toast(format!("{text}: {e}"), true),

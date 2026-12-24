@@ -215,3 +215,28 @@ fn settings_that_only_read_say_what_to_change() {
     let s = t.wait("Yes, but the session stays read only");
     assert!(s.contains("the settings permit only reading") && s.contains("healix.policy.plan to true"), "{s}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_picture_goes_along_with_what_is_to_be_planned() {
+    let e = plans(json!([{"when": "", "text": "I see {{images}} of them."}]));
+    let f = e.home().join("config/settings.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    for p in v["healix"]["providers"].as_object_mut().unwrap().values_mut() {
+        p["supports_images"] = json!(true);
+    }
+    std::fs::write(&f, v.to_string()).unwrap();
+    let (clip, path) = clipboard(&e);
+    let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
+    std::fs::write(clip.join("content"), png).unwrap();
+    std::fs::write(clip.join("kind"), "picture").unwrap();
+    let t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("/plan rebuild ");
+    t.wait("/plan rebuild");
+    t.send("\x16");
+    t.wait("/plan rebuild [Image #1]");
+    t.send("\r");
+    t.wait("I see 1 of them.");
+    assert_eq!(session(&e)["planning"], true);
+}

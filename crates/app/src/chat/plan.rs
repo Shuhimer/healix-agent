@@ -1,6 +1,6 @@
 //! Planning in a conversation: beginning it, and deciding on a plan.
 use super::choice::{Choice, Reply};
-use super::{Chat, Msg};
+use super::{Chat, Msg, copy};
 use crate::view::{self, bold, dim, red, yellow};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -57,7 +57,7 @@ impl Chat<'_> {
     /// Text was put aside for the question, or keys came a moment ago. Enter
     /// ends what was being written, so that nothing is under way after it.
     pub(super) fn typing(&self) -> bool {
-        self.stash.as_ref().is_some_and(|s| !s.trim().is_empty())
+        self.stash.as_ref().is_some_and(|s| !s.text.trim().is_empty())
             || self.last_text.is_some_and(|t| t.elapsed() < MOMENT)
     }
 
@@ -93,12 +93,13 @@ impl Chat<'_> {
         if !self.need("plan") {
             return;
         }
-        let task = (!prompt.is_empty()).then(|| json!({"session": self.id, "prompt": prompt}));
-        if task.is_some() {
-            self.save_history(prompt);
-        }
+        let task = (!prompt.is_empty()).then(|| {
+            let mut p = json!({"session": self.id, "prompt": prompt});
+            self.add_pictures(&mut p, prompt);
+            p
+        });
         let told = dim(&self.t("chat.plan.begun"));
-        let (link, tx, me) = (self.link.clone(), self.tx.clone(), self.id.clone());
+        let (link, tx, me, lang) = (self.link.clone(), self.tx.clone(), self.id.clone(), self.app.lang);
         tokio::spawn(async move {
             let work = async {
                 let v = link.act("session.update", json!({"session": me, "planning": true})).await?;
@@ -111,7 +112,7 @@ impl Chat<'_> {
                 Ok::<_, healix_client::RpcError>(())
             };
             if let Err(e) = work.await {
-                let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
             }
         });
     }

@@ -52,6 +52,10 @@ pub struct Image {
 }
 
 impl Image {
+    /// Whether this is the same picture under the same name.
+    pub fn same(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.name == other.name
+    }
     /// Claude counts squares of 28 pixels after making a large picture
     /// smaller, up to 4784. OpenAI counts squares of 32 pixels, up to 2500 for
     /// most models at the detail asked for, times up to about 1.2. So this is

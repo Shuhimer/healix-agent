@@ -224,7 +224,9 @@ impl Printer {
                 let text = self.lang.tf(&key, &[("detail", &detail)]);
                 // Another version of the daemon may know more codes.
                 let note = if code.is_empty() || text == key { s("note") } else { text };
-                dim(&format!("  @{} · {note}", s("path")))
+                // A picture from the clipboard is no file.
+                let at = if s("path").starts_with("[Image #") { "" } else { "@" };
+                dim(&format!("  {at}{} · {note}", s("path")))
             }
             "notice" => {
                 let left: Vec<String> = p["left"].as_array().into_iter().flatten().map(crate::view::cell).collect();

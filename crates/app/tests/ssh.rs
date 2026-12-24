@@ -179,6 +179,25 @@ fn remote_work_over_ssh() {
     c.send("\x02d");
     assert_eq!(c.exit_code(), 0);
 
+    // The clipboard is the one here, and a picture from it gets there.
+    let (clip, path) = clipboard(&here);
+    let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
+    std::fs::write(clip.join("kind"), "picture").unwrap();
+    std::fs::write(clip.join("content"), png).unwrap();
+    let mut c = with_clipboard(&here, &path, false, &["attach", "-r", "box", "원격"]);
+    c.wait("I heard you.");
+    c.send("hello ");
+    c.send("\x16");
+    c.wait_until("the picture", |s| s.contains("› hello [Image #1]") && !s.contains("Reading the clipboard"));
+    c.line("");
+    c.wait("  [Image #1] · image/png, 8x9");
+    c.wait_until("the answer", |s| s.matches("I heard you.").count() == 2);
+    c.line("/copy");
+    c.wait("Copied: the answer");
+    wait("the copy", || std::fs::read_to_string(clip.join("content")).ok().filter(|t| t.contains("I heard you.")));
+    c.send("\x02d");
+    assert_eq!(c.exit_code(), 0);
+
     // The dashboard shows both, and says so when one is gone.
     here.daemon();
     let d = here.tui(&["dashboard"]);

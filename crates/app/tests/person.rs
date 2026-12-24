@@ -1142,6 +1142,469 @@ fn settings_that_cannot_be_read_are_not_replaced() {
     assert_eq!(std::fs::read(&f).unwrap(), odd);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_answer_is_copied_as_it_was_written() {
+    let e = Env::new();
+    let answer = "Try **this**:\n\n```sh\nls   -l | head\n  echo '한글'\n```\n\nor\n\n```py\nprint(1)\n```\n";
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Copies"},
+            {"when": "first", "text": "Just *plain*  text."}, {"when": "second", "text": answer}]),
+    );
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let content = |want: &str| {
+        wait(want, || std::fs::read_to_string(clip.join("content")).ok().filter(|c| c == want));
+    };
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.line("/copy");
+    t.wait("There is no answer yet");
+    t.line("first");
+    t.wait("Just *plain*");
+    t.line("second");
+    t.wait("print(1)");
+    t.send("\x04");
+    t.exit_code();
+
+    // On a later visit the answers come from the daemon.
+    let t = with_clipboard(&e, &path, false, &["--continue"]);
+    t.wait("print(1)");
+    t.line("/copy");
+    let s = t.wait("Copy what?");
+    assert!(s.contains("The whole answer") && s.contains("sh · lines: 2") && s.contains("py · lines: 1"), "{s}");
+    t.send("\r");
+    t.wait("Copied: the answer");
+    content(answer);
+    t.line("/copy");
+    t.wait("Copy what?");
+    t.send("\x1b[B");
+    t.wait("› ls   -l | head");
+    t.send("\r");
+    t.wait("Copied: ls   -l | head");
+    content("ls   -l | head\n  echo '한글'");
+    // Without blocks there is nothing to choose.
+    t.line("/copy 2");
+    t.wait("Copied: the answer (lines: 1)");
+    content("Just *plain*  text.");
+    t.line("/copy 3");
+    t.wait("There are only 2 answers");
+    t.line("/copy x");
+    t.wait("/copy 2 for the one before");
+    let calls = std::fs::read_to_string(clip.join("calls")).unwrap();
+    assert!(!calls.contains("plain*") && !calls.contains("head") && !calls.contains("paste"), "{calls}");
+
+    // Over SSH only the terminal can, and it does not say whether it did.
+    let t = with_clipboard(&e, &path, true, &["--continue"]);
+    t.wait("print(1)");
+    t.line("/copy 2");
+    let s = t.wait("Sent to the terminal: the answer");
+    assert!(!s.contains("Copied"), "{s}");
+    assert!(t.has_written("\x1b]52;c;SnVzdCAqcGxhaW4qICB0ZXh0Lg==\x07"));
+    assert_eq!(std::fs::read_to_string(clip.join("calls")).unwrap(), calls);
+
+    // The dashboard does it in the same way.
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let d = with_clipboard(&e, &path, false, &["dashboard", "--view", "sessions"]);
+    // Events of the session are shown before the list has it.
+    d.wait("▌");
+    d.send("y");
+    d.wait("Copied: local/ses_");
+    content(&format!("local/{id}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_picture_comes_from_the_clipboard() {
+    let e = Env::new();
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Pictures"},
+            {"when": "change", "step": 0, "delay_ms": 1000,
+             "tool_calls": [{"name": "write", "arguments": {"path": "a.txt", "content": "x"}}]},
+            {"when": "change", "step": 1, "text": "Nothing changed."},
+            {"when": "", "text": "I see {{images}} of them."}]),
+    );
+    e.daemon();
+    let commands = e.work().join(".healix/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("look.md"), "---\ndescription: Looks\n---\nLook at $1").unwrap();
+    let (clip, path) = clipboard(&e);
+    let png = |width: u8| [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+    let set = |kind: &str, content: &[u8]| {
+        std::fs::write(clip.join("content"), content).unwrap();
+        std::fs::write(clip.join("kind"), kind).unwrap();
+    };
+    let read = |t: &Tui, word: &str| {
+        t.wait_until(word, |s| s.contains(word) && !s.contains("Reading the clipboard"));
+    };
+    set("picture", &png(8));
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("what is ");
+    t.wait("› what is");
+    assert!(!clip.join("calls").exists(), "read without the key");
+    t.send("\x16");
+    read(&t, "› what is [Image #1]");
+    // Deleted as a whole, and then it does not go along.
+    t.send("\x7f");
+    t.wait_until("no picture", |s| !s.contains("[Image"));
+    t.send("\x16");
+    read(&t, "› what is [Image #2]");
+    set("picture", &png(9));
+    t.send(" and ");
+    t.wait("#2] and");
+    t.send("\x1bv");
+    read(&t, "› what is [Image #2] and [Image #3]");
+    // They stay while the person looks at something else.
+    t.send("\x12");
+    t.wait("There are no earlier prompts");
+    t.wait("› what is [Image #2] and [Image #3]");
+    t.line("?");
+    let s = t.wait("I see 2 of them.");
+    assert!(s.contains("  [Image #2] · image/png, 8x9") && s.contains("  [Image #3] · image/png, 9x9"), "{s}");
+
+    // Only prompts take one.
+    t.send("!echo ");
+    t.send("\x16");
+    read(&t, "› !echo [Image #4]");
+    t.line("");
+    t.wait("A picture can only go with a prompt");
+    t.wait("› !echo [Image #4]");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› !echo"));
+
+    // What cannot be attached is said, and the word goes.
+    let refused = |kind: &str, content: &[u8], why: &str| {
+        set(kind, content);
+        t.send("\x16");
+        t.wait(why);
+        t.wait_until("no word", |s| !s.contains("› [Image"));
+    };
+    refused("empty", b"", "The clipboard has neither a picture nor text");
+    refused("other", b"BM", "What the clipboard has cannot be attached");
+    refused("picture", b"no picture", "cannot be attached");
+    refused("picture", &png(8)[..18], "the image is damaged");
+    let mut large = png(8);
+    large.resize(3_750_001, 0);
+    refused("picture", &large, "the image is larger than 3.75 MB");
+    set("text", "두 줄의\nplain text".as_bytes());
+    t.send("say  now\x1b[D\x1b[D\x1b[D\x1b[D");
+    t.wait("› say  now");
+    t.send("\x16");
+    t.wait_until("the text", |s| s.contains("› say 두 줄의") && s.contains("plain text now"));
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› say 두"));
+
+    // A request that comes in between sets the input aside, and the picture
+    // finds its place there.
+    set("slow", &png(7));
+    t.line("change it");
+    t.wait("› change it");
+    t.send("and this ");
+    t.send("\x16");
+    t.wait("› and this [Image #");
+    t.wait("a.txt");
+    t.wait_until("the end of reading", |s| !s.contains("Reading the clipboard") && !s.contains("› and this"));
+    t.answer("n");
+    t.wait("Nothing changed.");
+    t.wait("› and this [Image #");
+    t.line("");
+    t.wait("I see 3 of them.");
+
+    // A command of one's own takes one too, also if its text has no place for it.
+    set("picture", &png(6));
+    t.send("/look x ");
+    t.send("\x16");
+    read(&t, "› /look x [Image #");
+    t.line("");
+    t.wait("› Look at x");
+    t.wait("I see 4 of them.");
+
+    // One that does not answer holds up nothing but the prompt it belongs to.
+    set("hang", b"");
+    t.send("\x16");
+    t.wait("Reading the clipboard");
+    t.send(" typed meanwhile");
+    t.wait("] typed meanwhile");
+    t.send("\r");
+    t.wait("The clipboard does not answer");
+    t.wait("›  typed meanwhile");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("›  typed"));
+    t.send("\x04");
+    t.exit_code();
+
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let all = e.json(&["session", "export", &id]).to_string();
+    assert!(all.contains("[Image #3]") && !all.contains("iVBOR"), "{all}");
+
+    let calls = std::fs::read_to_string(clip.join("calls")).unwrap();
+    let t = with_clipboard(&e, &path, true, &["--continue"]);
+    t.wait("I see 4 of them.");
+    t.send("\x16");
+    t.wait("Over SSH the clipboard is on your own computer");
+    assert_eq!(std::fs::read_to_string(clip.join("calls")).unwrap(), calls);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_what_ends_a_turn_is_copied() {
+    let e = Env::new();
+    let look = json!([{"name": "read", "arguments": {"path": "a.txt"}}]);
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Copies"},
+            {"when": "look", "step": 0, "text": "Let me look.", "tool_calls": look},
+            {"when": "look", "step": 1, "text": "Found it."},
+            {"when": "long", "step": 0, "text": "The first hal", "cut": true},
+            {"when": "long", "step": 1, "text": "f, and the second."},
+            {"when": "slow", "step": 0, "text": "On my way.", "tool_calls": look},
+            {"when": "slow", "step": 1, "delay_ms": 20000, "text": "Late."}]),
+    );
+    std::fs::write(e.work().join("a.txt"), "x").unwrap();
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let content = |want: &str| {
+        wait(want, || std::fs::read_to_string(clip.join("content")).ok().filter(|c| c == want));
+    };
+    let t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.line("look");
+    t.wait("Found it.");
+    t.line("/copy");
+    content("Found it.");
+    t.line("/copy 2");
+    t.wait("There are only 1 answers");
+    t.line("long");
+    t.wait("f, and the second.");
+    t.line("/copy");
+    content("The first half, and the second.");
+    std::fs::write(clip.join("content"), "").unwrap();
+    // What it says on the way is no answer yet.
+    t.line("slow");
+    t.wait("On my way.");
+    t.line("/copy");
+    content("The first half, and the second.");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_earlier_prompt_takes_no_other_picture_along() {
+    let e = Env::new();
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Pictures"},
+            {"when": "hello", "text": "Good day."}, {"when": "", "text": "I see {{images}} of them."}]),
+    );
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let png = |width: u8| [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+    let set = |kind: &str, content: &[u8]| {
+        std::fs::write(clip.join("content"), content).unwrap();
+        std::fs::write(clip.join("kind"), kind).unwrap();
+    };
+    let attach = |t: &Tui, word: &str| {
+        t.send("\x16");
+        t.wait_until(word, |s| s.contains(word) && !s.contains("Reading the clipboard"));
+    };
+    let up = "\x1b[A";
+    let without = "stands here without its picture";
+    set("picture", &png(8));
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("see ");
+    attach(&t, "› see [Image #1]");
+    t.line("");
+    t.wait("I see 1 of them.");
+    // In the same conversation it is the same picture, and a draft with
+    // another one waits meanwhile.
+    set("picture", &png(9));
+    t.send("then ");
+    attach(&t, "› then [Image #2]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1]").count() == 2);
+    t.send("\x1b[B");
+    t.wait("› then [Image #2]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1]").count() == 2);
+    t.line("");
+    t.wait("I see 2 of them.");
+    // Also when it was looked up in the list.
+    t.send("\x12");
+    t.wait("↑↓");
+    t.send("\r");
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1]").count() == 3);
+    t.line("");
+    let s = t.wait("I see 3 of them.");
+    assert!(s.matches("[Image #1] · image/png, 8x9").count() == 3 && !s.contains(without), "{s}");
+    t.send("\x04");
+    t.exit_code();
+
+    // In another one the same words mean nothing.
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    attach(&t, "› [Image #1]");
+    t.line("");
+    t.wait("I see 1 of them.");
+    t.send(up);
+    t.wait_until("the last prompt", |s| s.matches("› [Image #1]").count() == 2);
+    t.send(up);
+    t.wait("› see [Image #1]");
+    t.send("\r");
+    t.wait(&format!("[Image #1] {without}"));
+    t.wait("› see [Image #1]");
+    t.send(" or ");
+    attach(&t, "› see [Image #1] or [Image #2]");
+    t.send("\r");
+    t.wait_until("told again", |s| s.matches(without).count() == 2);
+    // The person may want exactly that.
+    t.send("\r");
+    let s = t.wait("I see 2 of them.");
+    assert!(s.contains("[Image #2] · image/png, 9x9"), "{s}");
+    // Brought back, it still has only the one of the two.
+    t.send(up);
+    t.wait_until("that prompt again", |s| s.matches("› see [Image #1] or [Image #2]").count() >= 2);
+    t.send("\r");
+    t.wait_until("told again", |s| s.matches(without).count() == 3);
+    t.send("\x03");
+    // Going back to before a prompt brings its picture back, too.
+    t.line("/rewind");
+    t.wait("↑↓");
+    t.send("\r");
+    t.wait("› Conversation only");
+    t.send("\r");
+    t.wait("Back to before: see [Image #1] or [Image #2]");
+    t.send("\r");
+    t.wait_until("told again", |s| s.matches(without).count() == 4);
+    t.send("\r");
+    t.wait_until("the same answer", |s| s.matches("I see 2 of them.").count() == 2);
+    t.send("\x04");
+    t.exit_code();
+
+    // The numbers go on.
+    let t = with_clipboard(&e, &path, false, &["--continue"]);
+    t.wait("I see 2 of them.");
+    attach(&t, "› [Image #3]");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› [Image #3]"));
+
+    // Nothing waits for a clipboard that nobody wants any more.
+    set("hang", b"");
+    t.send("\x16");
+    t.wait("Reading the clipboard");
+    t.send("\x03");
+    t.wait_until("the end of reading", |s| !s.contains("Reading the clipboard"));
+    t.line("hello");
+    let s = t.wait("Good day.");
+    assert!(!s.contains("does not answer"), "{s}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_that_is_changed_keeps_its_own_pictures() {
+    let e = Env::new();
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Pictures"},
+            {"when": "", "text": "I see {{images}} of them."}]),
+    );
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let set = |width: u8| {
+        let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+        std::fs::write(clip.join("content"), png).unwrap();
+        std::fs::write(clip.join("kind"), "picture").unwrap();
+    };
+    let attach = |t: &Tui, word: &str| {
+        t.send("\x16");
+        t.wait_until(word, |s| s.contains(word) && !s.contains("Reading the clipboard"));
+    };
+    let answers = |t: &Tui, n: usize| t.wait(&format!("I see {n} of them."));
+    let (up, without) = ("\x1b[A", "stands here without its picture");
+    set(1);
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("see ");
+    attach(&t, "› see [Image #1]");
+    t.line("");
+    answers(&t, 1);
+    // Its own picture and not that of the draft, whatever is changed in it.
+    set(2);
+    t.send("draft ");
+    attach(&t, "› draft [Image #2]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1]").count() == 2);
+    t.send(" more");
+    t.wait("› see [Image #1] more");
+    t.line("");
+    let s = answers(&t, 2);
+    assert_eq!(s.matches("[Image #1] · image/png, 1x9").count(), 2, "{s}");
+    assert!(!s.contains("image/png, 2x9") && !s.contains(without), "{s}");
+    // Pasting, deleting and one more picture.
+    set(3);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1] more").count() == 2);
+    t.send("\x7f\x7f\x7f\x7f");
+    t.send("\x1b[200~and\x1b[201~ ");
+    t.wait("› see [Image #1] and");
+    attach(&t, "› see [Image #1] and [Image #3]");
+    t.line("");
+    let s = answers(&t, 4);
+    assert!(s.contains("[Image #3] · image/png, 3x9") && !s.contains(without), "{s}");
+    // Cleared while an old prompt is shown, or left for the list of them: what
+    // is attached then goes along.
+    set(4);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("and [Image #3]").count() == 2);
+    t.send("\x03");
+    t.wait_until("an empty input", |s| s.matches("and [Image #3]").count() == 1);
+    attach(&t, "› [Image #4]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("and [Image #3]").count() == 2);
+    t.send("\x1b[B");
+    t.wait("› [Image #4]");
+    t.line("");
+    answers(&t, 5);
+    set(5);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› [Image #4]").count() == 2);
+    t.send("\x12");
+    t.wait("↑↓");
+    t.send("\r");
+    t.wait_until("the end of the list", |s| !s.contains("↑↓"));
+    t.send(" and ");
+    attach(&t, "› [Image #4] and [Image #5]");
+    t.line("");
+    let s = answers(&t, 7);
+    assert!(!s.contains(without), "{s}");
+    t.send("\x04");
+    t.exit_code();
+
+    // In another conversation the draft's picture does not go with it either.
+    let t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    set(6);
+    for _ in 0..5 {
+        t.send(up);
+    }
+    t.wait("› see [Image #1]");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› see"));
+    attach(&t, "› [Image #1]");
+    for _ in 0..5 {
+        t.send(up);
+    }
+    t.wait("› see [Image #1]");
+    t.send("!");
+    t.wait("› see [Image #1]!");
+    t.send("\r");
+    t.wait(&format!("[Image #1] {without}"));
+    t.send("\r");
+    answers(&t, 0);
+}
+
 /// Work with steps, slow enough to look at.
 fn script_with_steps(e: &Env, list: Value) {
     let mut all = list.as_array().unwrap().clone();

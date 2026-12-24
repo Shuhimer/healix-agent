@@ -2,12 +2,13 @@
 use crate::server::{Activity, Mode, Question, Reply, Server, lock};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use healix_agent::image::Picture;
 use healix_agent::session::Session;
 use healix_agent::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
-use healix_providers::Message;
+use healix_providers::{Image, Message};
 use healix_storage::rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -110,6 +111,21 @@ pub(crate) struct Running {
     pub ends: Option<(Instant, Stop)>,
 }
 
+/// The result of a task whose prompt became part of another one.
+fn joined_to(to: &str) -> String {
+    format!("joined task {to}")
+}
+
+/// A picture as it is sent.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SentImage {
+    /// How the prompt calls it, such as `[Image #1]`.
+    pub name: String,
+    /// The file in Base64.
+    pub data: String,
+}
+
 /// Parameters of `task.submit`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -134,6 +150,11 @@ pub struct Submit {
     /// Join the task that runs in the session at its next step. If there is
     /// none, or it ends first, this is an ordinary task.
     pub join: bool,
+    /// Pictures that go to the model with the prompt.
+    pub images: Vec<SentImage>,
+    /// Those of an earlier task, whose bytes the session has.
+    #[serde(skip)]
+    pub kept: Vec<Image>,
     #[serde(skip)]
     pub origin: String,
     #[serde(skip)]
@@ -197,6 +218,12 @@ impl Server {
         for d in &p.depends_on {
             self.task_row(d)?;
         }
+        let mut pictures = vec![];
+        for i in &p.images {
+            let data = healix_platform::shell::unbase64(&i.data).context("an image is no valid Base64")?;
+            let name = text::fit(i.name.trim(), 80);
+            pictures.push((name, Picture::new(data)?.context("only PNG, JPEG, GIF and WebP images can be sent")?));
+        }
         let norm = |t: Option<String>| t.and_then(|t| parse_time(&t)).map(fmt_time);
         let priority = p.priority.unwrap_or(if p.background { info.settings.priority } else { Priority::High });
         let title =
@@ -211,6 +238,13 @@ impl Server {
         let mut overrides = json!({"model": p.model, "max_steps": p.max_steps});
         if p.join && state == "queued" && p.model.is_none() {
             overrides["join"] = json!(true);
+        }
+        let mut images = p.kept;
+        for (name, i) in &pictures {
+            images.push(self.rt.sessions.keep_sent(&info.id, name, i)?);
+        }
+        if !images.is_empty() {
+            overrides["images"] = json!(images);
         }
         let origin = match (self.mode, p.origin.is_empty()) {
             (Mode::Standalone, _) => "standalone".to_string(),
@@ -421,6 +455,7 @@ impl Server {
             timeout_secs: t["timeout_secs"].as_u64(),
             notify: Some(t["notify"] != 0),
             model: t["overrides"]["model"].as_str().map(String::from),
+            kept: serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -626,15 +661,18 @@ impl Server {
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
             let (server, task) = (me.clone(), id.clone());
             let turn = tokio::spawn(async move {
+                let shown: Arc<dyn Ui> = u.clone();
                 if let Some((prompt, origin)) = first {
-                    let u: Arc<dyn Ui> = u.clone();
+                    let u = shown;
                     rt.admit(&s, &prompt, &u, &c).await?;
                     server.enter(&s.id, &task, &prompt, &origin, None)?;
                     // Only what a person wrote names files; text from
                     // elsewhere could name any.
                     if matches!(origin.as_str(), "operator" | "standalone") {
-                        rt.attach(kind, &s, &prompt, &u, &c).await;
+                        rt.attach_all(kind, &s, (&task, &prompt), &u, &c).await;
                     }
+                } else {
+                    rt.attach_missing(kind, &s, server.missing_images(&s.id, &task)?, &shown);
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
@@ -677,6 +715,31 @@ impl Server {
         }
     }
 
+    /// Pictures of a task, and of those that joined it, that are not in the
+    /// conversation although their prompt is: the program ended in between.
+    fn missing_images(&self, session: &str, id: &str) -> Result<Vec<Image>> {
+        let tasks = self.rt.db.rows(
+            "SELECT id FROM agent_tasks WHERE session_id=?1 AND started=1 AND json_extract(overrides,'$.images') IS NOT NULL
+             AND (id=?2 OR state='completed' AND result=?3) ORDER BY started_at, created_at, id",
+            params![session, id, joined_to(id)],
+        )?;
+        if tasks.is_empty() {
+            return Ok(vec![]);
+        }
+        // Also what was compacted: the model has seen that.
+        let history = self.rt.sessions.history(session)?;
+        let mut out = vec![];
+        for t in &tasks {
+            let t = self.task_row(t["id"].as_str().unwrap_or(""))?;
+            // The same picture may have come with an earlier prompt.
+            let since = t["overrides"]["entered"].as_i64().unwrap_or(0);
+            let there = |i: &Image| history.iter().any(|(q, m)| *q > since && m.images().iter().any(|h| h.same(i)));
+            let images: Vec<Image> = serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default();
+            out.extend(images.into_iter().filter(|i| !there(i)));
+        }
+        Ok(out)
+    }
+
     /// Put the prompt of a task into the conversation exactly once, even if the
     /// process dies right here. With `joined`, the task ends with that, as
     /// part of the one named. False if it is not waiting any more.
@@ -687,13 +750,19 @@ impl Server {
                 Some(to) => c.execute(
                     "UPDATE agent_tasks SET started=1, state='completed', result=?2, started_at=?3, finished_at=?3, updated_at=?3
                      WHERE id=?1 AND state='queued' AND started=0",
-                    params![id, format!("joined task {to}"), now()],
+                    params![id, joined_to(to), now()],
                 )?,
             };
             if n > 0 {
                 c.execute(
                     "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
                     params![session, serde_json::to_string(&Message::user(prompt))?, now()],
+                )?;
+                let seq = c.last_insert_rowid();
+                c.execute(
+                    "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
+                     WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",
+                    params![id, seq],
                 )?;
             }
             Ok(n > 0)
@@ -1057,6 +1126,10 @@ impl Ui for HubUi {
                 vec![]
             }
         }
+    }
+    fn pictures(&self, task: &str) -> Vec<Image> {
+        let t = self.server.upgrade().and_then(|s| s.task_row(task).ok()).unwrap_or_default();
+        serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default()
     }
     fn settle(&self, id: &str, refused: Option<&str>) -> bool {
         let Some(s) = self.server.upgrade() else { return false };
