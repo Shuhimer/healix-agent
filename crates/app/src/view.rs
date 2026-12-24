@@ -127,7 +127,7 @@ pub fn ago(v: &Value) -> String {
 }
 pub fn state(s: &str) -> String {
     match s {
-        "running" | "completed" | "ok" | "resolved" | "approved" | "healthy" | "connected" => green(s),
+        "running" | "completed" | "ok" | "resolved" | "approved" | "settled" | "healthy" | "connected" => green(s),
         "failed" | "interrupted" | "denied" | "critical" | "unavailable" | "firing" => red(s),
         "waiting_for_input" | "waiting_for_approval" | "pending" | "paused" | "retrying" | "recovering" | "open" => {
             yellow(s)
@@ -341,13 +341,16 @@ pub fn proposed(l: &Value) -> String {
         vec![
             cell(&i["n"]),
             cell(&i["risk"]),
-            cell(&i["summary"]),
+            format!("{}{}", cell(&i["summary"]), if i["loads"] == true { " *" } else { "" }),
             cell(&i["similar"]),
             if i["approval"].is_null() { String::new() } else { "waiting".into() },
             cell(&i["why"]),
         ]
     });
-    let t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "WHY"], &r, width());
+    let mut t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "WHY"], &r, width());
+    if l["items"].as_array().into_iter().flatten().any(|i| i["loads"] == true) {
+        t.push_str(&format!("\n{}", yellow("* reads files of its own, which are not compared; not until withdrawn")));
+    }
     format!("{}\n{t}", bold(&format!("Needs approval · list {}", short(&l["id"]))))
 }
 
@@ -381,6 +384,12 @@ pub fn operation(o: &Value, similar: bool) -> String {
     let mut s = fields(o, &[("summary", "Action"), ("risk", "Risk"), ("reason", "Reason"), ("workspace", "Directory")]);
     if similar {
         s.push_str(&format!("\n{}", yellow(&format!("covers all of: {}", cell(&o["similar"])))));
+    }
+    if o["loads"] == true {
+        s.push_str(&format!(
+            "\n{}",
+            yellow("It can read files that are not compared; it cannot hold until withdrawn.")
+        ));
     }
     s
 }

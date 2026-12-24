@@ -419,7 +419,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let g = link.act("grant.add", p).await?;
             out.put(&g, view::grant);
         }
-        GrantCmd::Choose { list, items, similar, terms: t, yes } => {
+        GrantCmd::Choose { list, items, similar, refuse, terms: t, yes } => {
             let v = link.get("grant.list", json!({})).await?;
             let is = |l: &&Value| l["id"].as_str().is_some_and(|i| i == list || list.len() >= 4 && i.ends_with(&list));
             let l = v["waiting"].as_array().into_iter().flatten().find(is);
@@ -431,7 +431,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let exact = items.iter().filter(|n| !similar.contains(n)).map(|n| json!({"n": n, "covers": "exact"}));
             let like = similar.iter().map(|n| json!({"n": n, "covers": "similar"}));
             let chosen: Vec<Value> = exact.chain(like).collect();
-            let mut p = json!({"id": l["id"], "fingerprint": l["fingerprint"], "chosen": chosen});
+            let mut p = json!({"id": l["id"], "fingerprint": l["fingerprint"], "chosen": chosen, "refused": refuse});
             terms(&mut p, t);
             let v = link.act("grant.answer", p).await?;
             out.put(&v, view::grants);

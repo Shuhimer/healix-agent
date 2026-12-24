@@ -214,6 +214,7 @@ fn grants_on_the_command_line() {
     let what: Vec<_> = l["items"].as_array().unwrap().iter().map(|i| i["summary"].as_str().unwrap()).collect();
     assert_eq!(what, ["rm -rf build", "touch b.txt"], "without what is granted already");
     assert!(!e.run(&["grant", "choose", list, "--yes", "--similar", "1"]).status.success());
+    assert!(!e.run(&["grant", "choose", list, "1", "--refuse", "1", "--yes"]).status.success());
     let v = e.json(&["grant", "choose", list, "1", "2", "--yes", "--for", "1h"]);
     assert_eq!(v["grants"].as_array().unwrap().len(), 2);
     assert_eq!(e.json(&["grant", "withdraw", "--all"])["withdrawn"].as_array().unwrap().len(), 3);

@@ -1112,7 +1112,7 @@ impl Chat<'_> {
                 }
                 // The person who just decided knows; the call follows.
                 let mine = self.decided.as_deref() == p["id"].as_str();
-                if p["status"] == "approved" {
+                if p["status"] == "approved" || p["status"] == "settled" {
                     if !mine {
                         let what = view::cell(&p["context"]["summary"]);
                         let who = view::cell(&p["decided_by"]);

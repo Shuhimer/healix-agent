@@ -30,6 +30,10 @@ struct Row {
     exact: bool,
     on: bool,
     like: bool,
+    /// Refused, not only left open.
+    no: bool,
+    /// It may read more by itself than what it names.
+    loads: bool,
 }
 
 /// What the person chooses from.
@@ -67,6 +71,8 @@ impl Row {
             similar: i["similar"].as_str().map(|s| clean(s).replace('\n', " ")),
             once,
             exact: i["grantable"] == true,
+            no: false,
+            loads: i["loads"] == true,
         }
     }
 }
@@ -80,8 +86,7 @@ impl Offer {
     /// Of the request that waits, for more than this one time.
     pub fn approval(a: &Value) -> Self {
         let c = &a["context"];
-        let mut i =
-            json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"]});
+        let mut i = json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"], "loads": c["loads"]});
         i["n"] = json!(1);
         let mut o = Self::new(&a["id"], &a["fingerprint"], vec![Row::new(&i, true)], true);
         // The person asked for it with a key.
@@ -116,20 +121,28 @@ impl Offer {
         let n = self.rows.len().max(1);
         self.at = if down { (self.at + 1) % n } else { (self.at + n - 1) % n };
     }
+    fn loads(&self) -> bool {
+        self.rows.iter().any(|r| r.on && r.loads)
+    }
+    /// The longest that can be chosen.
+    fn most(&self) -> usize {
+        if self.loads() { DAY } else { WITHDRAWN }
+    }
     /// Whether the key does something here.
     fn key(&mut self, c: char) -> bool {
         let Some(row) = self.rows.get_mut(self.at) else { return false };
         match c.to_ascii_lowercase() {
-            ' ' if !self.approval => row.on = !row.on,
+            ' ' if !self.approval => (row.on, row.no) = (!row.on, false),
+            'n' | 'ㅜ' if !self.approval => (row.on, row.no) = (false, !row.no),
             // The same keys while a Korean keyboard layout is active.
             's' | 'ㄴ' => {
                 if row.similar.is_some() {
                     row.like = !row.like || !row.exact;
-                    row.on = true;
+                    (row.on, row.no) = (true, false);
                 }
             }
             't' | 'ㅅ' => {
-                self.until = (self.until + 1) % (WITHDRAWN + 1);
+                self.until = (self.until + 1) % (self.most() + 1);
                 // This work is part of one conversation.
                 if self.reach == 2 && self.until == 0 {
                     self.until = 1;
@@ -144,6 +157,7 @@ impl Offer {
             }
             _ => return false,
         }
+        self.until = self.until.min(self.most());
         true
     }
 
@@ -163,6 +177,7 @@ impl Offer {
         }
         let chosen = self.rows.iter().filter(|r| r.on).map(|r| json!({"n": r.n, "covers": covers(r)}));
         terms["chosen"] = chosen.collect();
+        terms["refused"] = self.rows.iter().filter(|r| r.no).map(|r| r.n.clone()).collect();
         (terms["id"], terms["fingerprint"]) = (json!(self.id), self.fingerprint.clone());
         ("grant.answer", terms)
     }
@@ -173,13 +188,14 @@ impl Offer {
             let (n, all) = (self.rows.iter().filter(|r| r.on).count(), self.rows.len());
             out.push(yellow(&lang.tf("grant.title", &[("n", &n.to_string()), ("all", &all.to_string())])));
         }
-        let room = height.saturating_sub(12).clamp(3, 15);
+        let room = height.saturating_sub(16).clamp(3, 15);
         let from = self.at.saturating_sub(room / 2).min(self.rows.len().saturating_sub(room));
         for (n, r) in self.rows.iter().enumerate().skip(from).take(room) {
             let here = n == self.at;
             let mark = match (self.approval, r.on) {
                 (true, _) => "",
                 (_, true) => "[x] ",
+                _ if r.no => "[-] ",
                 _ => "[ ] ",
             };
             let what = match &r.similar {
@@ -208,6 +224,12 @@ impl Offer {
         };
         let reach = lang.t(&format!("grant.reach.{}", REACH[self.reach]));
         out.push(crate::markdown::wrap(&format!("  {}", bold(&format!("{until} · {reach}"))), width, 2));
+        if self.loads() {
+            out.push(crate::markdown::wrap(&yellow(&format!("  {}", lang.t("grant.loads"))), width, 2));
+        }
+        if !self.approval {
+            out.push(crate::markdown::wrap(&dim(&format!("  {}", lang.t("grant.rest"))), width, 2));
+        }
         let keys = if self.approval { "grant.keys_one" } else { "grant.keys" };
         out.push(crate::markdown::wrap(&dim(&format!("  {}", lang.t(keys))), width, 2));
         out.join("\n")
@@ -266,6 +288,13 @@ impl Chat<'_> {
 
     /// The list of the session is this one now, or there is none.
     pub(super) fn set_list(&mut self, l: &Value) {
+        // What was left open a moment ago is not offered again at once.
+        if l["rest"] == true {
+            self.put_off = l["fingerprint"].clone();
+            let n = l["items"].as_array().map_or(0, Vec::len).to_string();
+            let m = self.app.lang.tf("grant.waiting", &[("n", &n), ("command", "/grants")]);
+            self.print(yellow(&m));
+        }
         self.list = l.clone();
         let there: Vec<Value> = l["items"]
             .as_array()
@@ -453,6 +482,49 @@ mod tests {
             o.key('t');
             assert_ne!(o.answer().1["until"], "work");
         }
+    }
+
+    #[test]
+    fn a_no_has_a_key_of_its_own() {
+        let mut o = Offer::list(&list(), false);
+        assert_eq!(o.answer().1["refused"], json!([]), "what is not chosen is only not chosen");
+        o.key('n');
+        o.step(true);
+        o.key('ㅜ');
+        o.step(true);
+        o.key('n');
+        o.key('n');
+        let p = o.answer().1;
+        assert_eq!((&p["chosen"], &p["refused"]), (&json!([]), &json!([1, 2])));
+        o.step(false);
+        o.key(' ');
+        assert_eq!(o.answer().1["refused"], json!([1]));
+        for lang in [Lang::En, Lang::Ko] {
+            let shown = text::strip_ansi(&o.text(lang, 200, 40));
+            assert!(shown.contains("[-] R3 cargo publish") && shown.contains(&*lang.t("grant.rest")), "{shown}");
+        }
+    }
+
+    #[test]
+    fn what_reads_files_of_its_own_ends_by_itself() {
+        let mut l = list();
+        l["items"][1]["loads"] = json!(true);
+        let mut o = Offer::list(&l, false);
+        let warned = |o: &Offer| text::strip_ansi(&o.text(Lang::En, 200, 40)).contains(&*Lang::En.t("grant.loads"));
+        for _ in 0..4 {
+            o.key('t');
+        }
+        assert!(o.answer().1["until"] == "withdrawn" && !warned(&o));
+        o.step(true);
+        o.key(' ');
+        assert!(o.answer().1["for_secs"] == 86400 && warned(&o));
+        for _ in 0..5 {
+            o.key('t');
+            assert_ne!(o.answer().1["until"], "withdrawn");
+        }
+        let a = json!({"id": "a", "risk": "R4", "context": {"summary": "terraform apply", "grantable": true, "loads": true,
+            "caller": {"attended": true}}});
+        assert!(warned(&Offer::approval(&a)));
     }
 
     #[test]

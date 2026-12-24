@@ -1083,6 +1083,9 @@ pub enum GrantCmd {
         /// Numbers for which similar operations are approved too
         #[arg(long, value_delimiter = ',')]
         similar: Vec<u64>,
+        /// Numbers that are refused; what is not named goes on waiting
+        #[arg(long, value_delimiter = ',')]
+        refuse: Vec<u64>,
         #[command(flatten)]
         terms: Terms,
         /// Do not show the list and ask
