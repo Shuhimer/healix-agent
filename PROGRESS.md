@@ -29,7 +29,8 @@ the test suites did not run there.
 ## Proposed next
 
 From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
-2026-12-23. Nothing of it is decided.
+2026-12-23. The person chose 1, 2, 3 and 7 for 0.1.4 (tasks A-13 to A-16); the rest
+is not decided.
 
 1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
 2. `/copy` for the last answer or a block of code, and pictures from the clipboard.

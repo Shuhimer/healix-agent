@@ -546,5 +546,119 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "A-13",
+    "title": "Plan mode",
+    "description": "The agent looks around without changing anything, shows a plan, and works only after a yes.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "/plan and Shift+Tab start it; the line under the input shows it",
+      "While planning, the daemon denies every change, also of subagents and whatever the model says",
+      "The plan is shown whole; a person says yes, yes with edits accepted, or no with what to change",
+      "Only a person's answer to this plan ends planning; no hook, model, rule, observer or repeated request does",
+      "After the yes the mode is the one from before, or the one that was chosen, never more",
+      "Without a person nothing is approved",
+      "It survives leaving the chat, a restart of the daemon and compaction",
+      "An older daemon or client is told, not guessed"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask test"
+    ],
+    "files": [
+      "crates/agent/src",
+      "crates/server/src",
+      "crates/app/src/chat"
+    ],
+    "limitations": [],
+    "evidence": []
+  },
+  {
+    "id": "A-14",
+    "title": "Copying and pictures from the clipboard",
+    "description": "/copy puts an answer or a block of code in the clipboard, and a key attaches a picture from it.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "/copy copies the last answer as it was written, /copy N an earlier one, and offers blocks of code to choose from",
+      "It works on Linux, macOS and Windows and over SSH, and says honestly when it cannot know that it worked",
+      "A key attaches a picture from the clipboard; it is shown in the input as one word and can be removed",
+      "The limits of A-11 for pictures hold; a clipboard without a picture is said",
+      "No clipboard is read without the key"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask test"
+    ],
+    "files": [
+      "crates/platform/src",
+      "crates/app/src/chat"
+    ],
+    "limitations": [],
+    "evidence": []
+  },
+  {
+    "id": "A-15",
+    "title": "Steps of the current work",
+    "description": "The steps that the agent notes for longer work are visible with their state.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "The steps and their states stand above the input while the work goes on, and change at once",
+      "A key hides and shows them; a long list is shortened around the current step",
+      "They come back when a session is opened again, also on another computer, and follow /rewind",
+      "Nothing is shown for work without steps, and finished lists go away"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask test"
+    ],
+    "files": [
+      "crates/agent/src/tools/agent.rs",
+      "crates/app/src/chat"
+    ],
+    "limitations": [],
+    "evidence": []
+  },
+  {
+    "id": "A-16",
+    "title": "The rest of the Korean interface",
+    "description": "No English of the program itself is left where the interface is Korean.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "Tables of the chat commands and of the command line, refusals shown to people, questions of `run`, words of the dashboard",
+      "JSON output, logs, the audit and what the model reads stay as they are",
+      "A test finds texts for people that have no translation"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask test"
+    ],
+    "files": [
+      "crates/core/locales",
+      "crates/app/src",
+      "crates/tui/src"
+    ],
+    "limitations": [],
+    "evidence": []
   }
 ]
