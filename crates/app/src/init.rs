@@ -410,10 +410,14 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     match policy.as_str() {
         "interactive" if !doc["permissions"]["defaultMode"].is_null() => {}
         "interactive" => doc["permissions"]["defaultMode"] = json!("default"),
-        "read_only" => doc["permissions"]["defaultMode"] = json!("plan"),
         "autonomous" => doc["permissions"]["defaultMode"] = json!("auto"),
-        // Claude Code has nothing like it.
-        p => own["policy"] = json!({"profile": p}),
+        // Claude Code has nothing like them. Its key would come before ours.
+        p => {
+            if let Some(o) = doc.get_mut("permissions").and_then(Value::as_object_mut) {
+                o.remove("defaultMode");
+            }
+            own["policy"] = json!({"profile": p});
+        }
     }
     doc[settings::OWN] = own.take();
     let text = serde_json::to_string_pretty(&doc)? + "\n";

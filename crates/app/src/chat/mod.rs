@@ -4,6 +4,7 @@ mod choice;
 pub mod history;
 mod menu;
 pub mod models;
+mod plan;
 mod rewind;
 pub(crate) mod screen;
 pub mod statusline;
@@ -145,6 +146,7 @@ const HELP: &[(&str, &str)] = &[
     ("/undo", "chat.help.undo"),
     ("/redo", "chat.help.redo"),
     ("/rewind", "chat.help.rewind"),
+    ("/plan [TEXT]", "chat.help.plan"),
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/login", "chat.help.login"),
     ("/statusline", "chat.help.statusline"),
@@ -402,7 +404,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         let free = c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && !c.asking_switch;
         let below = match (&c.choice, &c.menu) {
             (Some(l), None) if c.choosing() => {
-                Some(l.text(&c.t(if l.is_approval() { "chat.choice.keys" } else { "chat.choice.answer_keys" }), width))
+                let keys = match l {
+                    l if l.is_plan() => "chat.plan.keys",
+                    l if l.is_approval() => "chat.choice.keys",
+                    _ => "chat.choice.answer_keys",
+                };
+                Some(l.text(&c.t(keys), width))
             }
             (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
             _ if c.keys_shown => Some(c.keys_text(width)),
@@ -1247,7 +1254,7 @@ impl Chat<'_> {
         if self.choice.as_ref().is_none_or(|c| open["id"] != c.id.as_str()) {
             self.choice = match approval {
                 Some(a) => Some(Choice::approval(a, |k| self.app.lang.t(k))),
-                None => Choice::question(open),
+                None => plan::choice(open, |k| self.app.lang.t(k)).or_else(|| Choice::question(open)),
             };
         }
     }
@@ -1262,12 +1269,14 @@ impl Chat<'_> {
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
         let Some(c) = &mut self.choice else { return false };
-        let approval = c.is_approval();
+        let (approval, plan) = (c.is_approval(), c.is_plan());
         let command = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let meant = c.meant(self.last_key);
         match k.code {
             _ if command => return false,
             KeyCode::Esc if approval => return self.reply(Reply::Deny),
+            KeyCode::Esc if plan => return self.reply(Reply::Plan("no")),
+            KeyCode::Char(ch) if plan && meant && ch.is_ascii_digit() => c.letter(ch),
             KeyCode::Up => c.step(false),
             KeyCode::Down | KeyCode::Tab => c.step(true),
             KeyCode::Enter if meant => {
@@ -1296,6 +1305,7 @@ impl Chat<'_> {
                 self.print(line);
                 ("question.answer", p)
             }
+            (Reply::Plan(a), _, Some(q)) => ("plan.answer", plan::answer(&self.id, q, a, "")),
             // Bound to the request that was shown.
             (_, Some(a), _) => {
                 self.decided = a["id"].as_str().map(String::from);
@@ -1316,7 +1326,7 @@ impl Chat<'_> {
         true
     }
 
-    /// Ask, accept edits, only read, and from the start.
+    /// Ask, accept edits, plan, and from the start.
     fn next_mode(&mut self) {
         if self.mode != "interactive" {
             let m = self.t("chat.need_control");
@@ -1324,6 +1334,10 @@ impl Chat<'_> {
             return;
         }
         let edits = self.info["accept_edits"] == true;
+        let asks = self.info["permission"] == "interactive" && !edits && self.can("accept_edits");
+        if self.can("plan") && !asks && !self.plans() && self.info["permission"] != "read_only" {
+            return self.call_mode(json!({"session": self.id, "planning": true}));
+        }
         let (permission, edits) = match self.info["permission"].as_str() {
             Some("interactive") if !edits && self.can("accept_edits") => ("interactive", true),
             Some("read_only") => ("interactive", false),
@@ -1332,8 +1346,10 @@ impl Chat<'_> {
         self.set_mode(permission, edits);
     }
     fn set_mode(&self, permission: &str, edits: bool) {
+        self.call_mode(json!({"session": self.id, "permission": permission, "accept_edits": edits}));
+    }
+    fn call_mode(&self, p: Value) {
         let (link, tx) = (self.link.clone(), self.tx.clone());
-        let p = json!({"session": self.id, "permission": permission, "accept_edits": edits});
         tokio::spawn(async move {
             let _ = tx.send(match link.act("session.update", p).await {
                 Ok(v) => Msg::Refresh(v),
@@ -1445,6 +1461,10 @@ impl Chat<'_> {
             return None;
         }
         if let Some(q) = self.question.clone() {
+            if q["plan"].is_object() {
+                self.change_plan(&q, &s);
+                return None;
+            }
             let picked =
                 s.parse::<usize>().ok().and_then(|n| q["options"].get(n.checked_sub(1)?)).and_then(Value::as_str);
             let text = picked.map_or(s.clone(), String::from);
@@ -1714,8 +1734,10 @@ impl Chat<'_> {
                 self.print(format!("{}\n{}", bold(&view::cell(&self.info["model"])), dim(&all.join("\n"))));
             }
             "model" => self.update(json!({"session": me, "model": rest})),
+            "plan" => self.plan(rest),
+            "permissions" | "permission" if rest == "plan" => self.plan(""),
             "permissions" | "permission" if rest.is_empty() => {
-                let t = format!("{} — {}", bold(&view::cell(&self.info["permission"])), self.t("chat.permissions"));
+                let t = format!("{} — {}", self.level(), self.t("chat.permissions"));
                 self.print(t);
             }
             "permissions" | "permission" if matches!(rest, "accept_edits" | "accept-edits") => {
@@ -2084,6 +2106,10 @@ async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
     let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
     for k in ["model", "profile", "permission"] {
         p[k] = old[k].clone();
+    }
+    // An older daemon does not know the word, and says nothing of it.
+    if old["planning"] == true {
+        (p["permission"], p["planning"]) = (old["permission_after"].clone(), json!(true));
     }
     // A directory; `workspace` would be the name of a configured one.
     p["cwd"] = old["workspace"].clone();

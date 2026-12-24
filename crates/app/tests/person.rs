@@ -563,10 +563,19 @@ fn modes_change_with_a_key_and_escape_stops() {
     let s = e.json(&["session", "list"]);
     assert!(s[0]["accept_edits"] == true && s[0]["permission"] == "interactive", "{s}");
     t.send("\x1b[Z");
-    t.wait("read only");
+    t.wait("planning (Shift+Tab)");
     t.wait_until("idle", |s| !s.contains("Esc interrupts"));
     std::fs::remove_file(&file).unwrap();
     t.line("메모 three");
+    t.wait("this session is planning");
+    assert!(!file.exists());
+    t.wait_until("idle", |s| !s.contains("Esc interrupts"));
+    t.send("\x1b[Z");
+    t.wait("asks before changes");
+    // Only reading stays possible, and is left with the same key.
+    t.line("/permissions read_only");
+    t.wait("read only (Shift+Tab)");
+    t.line("메모 four");
     t.wait("the read-only profile allows no changes");
     assert!(!file.exists());
     t.wait_until("idle", |s| !s.contains("Esc interrupts"));
@@ -687,7 +696,7 @@ fn read_only_holds_for_the_task_that_runs() {
     t.wait("accepts edits");
     t.line("late");
     t.wait("Esc interrupts");
-    t.send("\x1b[Z");
+    t.line("/permissions read_only");
     t.wait("read only");
     t.wait("the read-only profile allows no changes");
     assert!(!e.work().join("late.txt").exists());

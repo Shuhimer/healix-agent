@@ -170,8 +170,10 @@ impl Runtime {
             return out;
         }
         let mode = match s.permission() {
+            _ if s.planning() => "plan",
             _ if self.config.shared.dont_ask => "dontAsk",
-            Profile::ReadOnly => "plan",
+            // Nothing that changes something runs, and nobody is asked.
+            Profile::ReadOnly => "dontAsk",
             Profile::Autonomous => "auto",
             _ if self.config.policy.auto_accept_edits => "acceptEdits",
             _ => "default",

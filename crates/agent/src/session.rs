@@ -11,7 +11,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// A session that is open in this process.
 pub struct Session {
@@ -23,7 +25,7 @@ pub struct Session {
     pub depth: u8,
     pub settings: SessionPreset,
     /// Set to stop at the next safe point between steps.
-    pub pause: std::sync::atomic::AtomicBool,
+    pub pause: AtomicBool,
     /// Shared with what replaces this one when settings change meanwhile.
     pub live: Arc<Mutex<Live>>,
 }
@@ -78,6 +80,13 @@ pub struct Live {
     /// Edits of files in the workspace need no approval, as if a person had
     /// approved the first one for the session.
     pub accept_edits: bool,
+    /// While it is set, everything is judged as read-only. Subagents share it
+    /// with their parent, so that it also holds for one that runs already.
+    pub planning: Arc<AtomicBool>,
+    /// A plan that nobody was there to decide on. It is the result of the turn.
+    pub plan: Option<String>,
+    /// How long this turn has waited for people to read a plan.
+    pub waited: Duration,
 }
 
 /// One prompt and the work on it, as the unit of undoing.
@@ -98,7 +107,18 @@ impl Turn {
 impl Session {
     /// The profile that applies now.
     pub fn permission(&self) -> Profile {
+        let live = self.live();
+        if live.planning.load(Ordering::SeqCst) {
+            return Profile::ReadOnly;
+        }
+        live.permission.unwrap_or(self.profile)
+    }
+    /// The profile that applies when planning has ended.
+    pub fn permission_after(&self) -> Profile {
         self.live().permission.unwrap_or(self.profile)
+    }
+    pub fn planning(&self) -> bool {
+        self.live().planning.load(Ordering::SeqCst)
     }
     pub fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
@@ -130,6 +150,11 @@ pub struct SessionInfo {
     pub state: String,
     pub settings: SessionPreset,
     pub incident_id: Option<String>,
+    /// Nothing is changed until a person has agreed to a plan. `profile` is
+    /// the one from before.
+    pub planning: bool,
+    /// Whether edits were accepted before planning began.
+    pub edits_before: bool,
 }
 
 impl SessionInfo {
@@ -152,6 +177,7 @@ pub struct NewSession {
     pub preset: String,
     pub settings: SessionPreset,
     pub incident: Option<String>,
+    pub planning: bool,
 }
 
 fn profile_name(p: Profile) -> String {
@@ -192,11 +218,11 @@ impl Sessions {
         }
         let id = new_id("ses");
         self.db.exec(
-            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,title)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,coalesce(?7,''))",
+            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,planning,title)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,?13,coalesce(?7,''))",
             params![
                 id, n.parent, n.kind, n.workspace.to_string_lossy(), profile_name(n.profile), now(), n.name, n.description,
-                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident
+                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident, n.planning
             ],
         )?;
         self.get(&id)
@@ -222,6 +248,13 @@ impl Sessions {
         Ok(())
     }
 
+    /// Begin planning, remembering whether edits were accepted, or end it.
+    pub fn set_planning(&self, id: &str, edits_before: Option<bool>) -> Result<()> {
+        let n = edits_before.map_or(0, |e| if e { 2 } else { 1 });
+        self.db.exec("UPDATE sessions SET planning=?2 WHERE id=?1", params![id, n])?;
+        Ok(())
+    }
+
     /// Remove a session and its conversation. Audit and incident records stay.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
@@ -229,10 +262,11 @@ impl Sessions {
         Ok(())
     }
 
-    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens";
+    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning";
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
+        let planning: i64 = r.get(21)?;
         Ok(SessionInfo {
             id: r.get(0)?,
             parent_id: r.get(1)?,
@@ -255,6 +289,8 @@ impl Sessions {
             settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
             incident_id: r.get(19)?,
             cached_tokens: r.get::<_, i64>(20)? as u64,
+            planning: planning != 0,
+            edits_before: planning == 2,
         })
     }
 
@@ -423,6 +459,7 @@ impl Sessions {
             preset: s.preset.clone(),
             settings: s.settings.clone(),
             incident: None,
+            planning: s.planning,
         })?;
         if !history {
             return Ok(new);

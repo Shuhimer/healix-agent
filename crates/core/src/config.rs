@@ -548,6 +548,8 @@ pub struct PolicyConfig {
     pub restrict_reads: bool,
     /// Do not prompt for file edits inside the workspace.
     pub auto_accept_edits: bool,
+    /// New conversations begin with planning.
+    pub plan: bool,
     /// Commands an operator classifies explicitly. First match wins.
     pub commands: Vec<CommandRule>,
     /// Hosts network tools may reach (globs); empty means any public host.
@@ -567,6 +569,7 @@ defaults!(PolicyConfig {
         .to_vec(),
     restrict_reads: false,
     auto_accept_edits: false,
+    plan: false,
     commands: vec![],
     allow_hosts: vec![],
     allow_private_hosts: true,

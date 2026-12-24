@@ -152,6 +152,18 @@ impl Printer {
                 let by = self.lang.tf("chat.note.by", &[("who", &s("decided_by"))]);
                 format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval")))
             }
+            "input.requested" if p["plan"].is_object() => {
+                let title = format!("{} {}", yellow("?"), bold(&self.lang.t("chat.plan.title")));
+                let plan = clean(p["plan"]["text"].as_str().unwrap_or(""));
+                format!("{title}\n\n{}", markdown(&plan, self.width))
+            }
+            "input.resolved" if matches!(p["plan"].as_str(), Some("yes" | "accept_edits" | "no" | "left")) => {
+                let word = self.lang.t(&format!("chat.plan.was.{}", s("plan")));
+                match s("text") {
+                    t if t.is_empty() => dim(&word),
+                    t => dim(&format!("{word}: {t}")),
+                }
+            }
             "input.requested" if self.live => format!("{} {}", yellow("?"), bold(&s("question"))),
             "input.requested" => {
                 let mut t = format!("{} {}", yellow("?"), bold(&s("question")));

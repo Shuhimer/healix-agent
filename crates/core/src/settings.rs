@@ -275,7 +275,8 @@ fn apply(f: File) -> Config {
     if let Some(m) = &p.default_mode {
         c.policy.profile = match m.as_str() {
             "default" | "manual" | "acceptEdits" | "dontAsk" => Profile::Interactive,
-            "plan" => Profile::ReadOnly,
+            // What applies after planning is not said here.
+            "plan" => c.policy.profile,
             "auto" => Profile::Autonomous,
             "bypassPermissions" => {
                 notes
@@ -290,6 +291,7 @@ fn apply(f: File) -> Config {
             }
         };
         c.policy.auto_accept_edits |= m == "acceptEdits";
+        c.policy.plan |= m == "plan";
         dont_ask = m == "dontAsk";
     }
     for d in &p.additional_directories {
@@ -508,6 +510,17 @@ mod tests {
             assert!(c.shared.notes.iter().any(|n| n.contains(what)), "{what}: {:?}", c.shared.notes);
         }
         assert!(!format!("{:?}", c.shared).contains("sk-raw"));
+    }
+
+    #[test]
+    fn plan_is_a_beginning_and_no_profile() {
+        let c = read(json!({"permissions": {"defaultMode": "plan"}}));
+        assert!(c.policy.plan && c.policy.profile == Profile::Interactive);
+        // What applies after a yes is said elsewhere, and not raised by this.
+        let own = json!({"policy": {"profile": "read_only"}});
+        let c = read(json!({"permissions": {"defaultMode": "plan"}, "healix": own}));
+        assert!(c.policy.plan && c.policy.profile == Profile::ReadOnly);
+        assert!(!read(json!({"permissions": {"defaultMode": "default"}})).policy.plan);
     }
 
     #[test]

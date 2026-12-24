@@ -135,6 +135,8 @@ struct Known {
     restrictions: (Vec<String>, Vec<String>),
 }
 
+/// Why the read-only profile refuses a change.
+pub(crate) const READ_ONLY: &str = "the read-only profile allows no changes";
 pub const KV_PAUSED: &str = "emergency_pause";
 pub const KV_REMEDIATION_OFF: &str = "remediation_disabled";
 
@@ -330,7 +332,7 @@ impl PolicyEngine {
         }
         let low = risk <= Risk::R1 && a.writes.is_empty();
         if profile == Profile::ReadOnly && !low {
-            return deny("the read-only profile allows no changes".into());
+            return deny(READ_ONLY.into());
         }
         if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
             let reason = "changes the settings of an agent".into();

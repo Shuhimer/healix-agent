@@ -1,0 +1,163 @@
+//! Planning as a person sees it: `/plan`, the key, the plan and the answer.
+mod common;
+use common::*;
+use serde_json::{Value, json};
+
+const PLAN: &str = "## Steps\n\n1. create `note.txt`\n2. read it again\n\nThe last line of the plan.";
+
+fn plans(steps: Value) -> Env {
+    let e = Env::new();
+    std::fs::write(e.dir.path().join("script.json"), steps.to_string()).unwrap();
+    e.daemon();
+    e
+}
+fn propose(plan: &str) -> Value {
+    json!([{"name": "plan_propose", "arguments": {"plan": plan}}])
+}
+fn write() -> Value {
+    json!([{"name": "write", "arguments": {"path": "note.txt", "content": "hi\n"}}])
+}
+fn usual() -> Env {
+    plans(json!([
+        {"when": "make", "step": 0, "tool_calls": propose(PLAN)},
+        {"when": "make", "step": 1, "tool_calls": write()},
+        {"when": "make", "step": 2, "text": "The work has ended."},
+        {"when": "late", "step": 0, "delay_ms": 3000, "tool_calls": write()},
+        {"text": "Done."}
+    ]))
+}
+fn session(e: &Env) -> Value {
+    e.json(&["session", "list"])[0].clone()
+}
+fn idle(t: &Tui) {
+    t.wait_until("idle", |s| !s.contains("Esc interrupts"));
+}
+
+#[test]
+fn a_plan_is_read_answered_and_carried_out() {
+    let e = usual();
+    let file = e.work().join("note.txt");
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 60);
+    t.wait("asks before changes");
+    t.line("/plan");
+    t.wait("planning (Shift+Tab)");
+    t.line("/plan make a note");
+    let s = t.wait("Yes, and ask before changes");
+    assert!(s.contains("create note.txt") && s.contains("The last line of the plan."), "the whole plan: {s}");
+    assert!(
+        s.contains("› 2. Yes, and ask") && s.contains("1. Yes, and accept edits") && s.contains("3. No, keep"),
+        "{s}"
+    );
+
+    // What somebody types who means yes does not agree, and is no wish.
+    t.answer("yes");
+    t.wait("Choose from the list");
+    assert_eq!(session(&e)["planning"], true);
+    // Any other text says what should be different.
+    t.line("use another name");
+    t.wait("Not agreed, planning goes on: use another name");
+    t.wait("this session is planning");
+    idle(&t);
+    assert!(!file.exists());
+
+    // Escape is no.
+    t.line("make it");
+    t.wait("› 2. Yes, and ask");
+    t.send("\x1b");
+    t.wait_until("the end", |s| !s.contains("› 2. Yes") && !s.contains("Esc interrupts"));
+    assert!(session(&e)["planning"] == true && !file.exists());
+
+    // Yes, and each change is asked about as before.
+    t.line("make it");
+    t.wait("› 2. Yes, and ask");
+    t.answer("");
+    t.wait("The plan was agreed to");
+    t.wait("› 1. Yes");
+    t.wait("Approve?");
+    assert!(!file.exists());
+    t.send("\x1b");
+    t.wait("DENIED by the operator");
+    idle(&t);
+    t.wait("asks before changes");
+
+    // Yes, and edits are accepted, which is chosen by itself.
+    t.line("/plan make it");
+    t.wait("› 2. Yes, and ask");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    t.send("1");
+    t.wait("› 1. Yes, and accept edits");
+    t.send("\r");
+    t.wait("and edits are accepted");
+    wait("the file", || file.exists().then_some(()));
+    t.wait("accepts edits");
+    let v = session(&e);
+    assert_eq!(
+        (&v["planning"], &v["permission"], &v["accept_edits"]),
+        (&json!(false), &json!("interactive"), &json!(true))
+    );
+}
+
+#[test]
+fn the_key_starts_and_ends_planning_and_a_plan_waits_for_its_reader() {
+    let e = usual();
+    let file = e.work().join("note.txt");
+    let mut t = Tui::spawn(&e.home(), &e.work(), &[], 110, 50);
+    t.wait("asks before changes");
+    t.send("\x1b[Z");
+    t.wait("accepts edits");
+    // It reaches the task that runs.
+    t.line("late");
+    t.wait("Esc interrupts");
+    t.send("\x1b[Z");
+    t.wait("planning (Shift+Tab)");
+    t.wait("this session is planning");
+    idle(&t);
+    assert!(!file.exists());
+
+    // The person leaves with the plan open, and finds it again.
+    t.line("make a note");
+    t.wait("› 2. Yes, and ask");
+    t.send("\x04");
+    assert_eq!(t.exit_code(), 0);
+    let id = session(&e)["id"].as_str().unwrap().to_string();
+    assert_eq!(session(&e)["state"], "waiting_for_input");
+    let t = Tui::spawn(&e.home(), &e.work(), &["attach", &id], 110, 50);
+    let s = t.wait("› 2. Yes, and ask");
+    assert!(s.contains("The last line of the plan."), "{s}");
+    // Leaving with the key closes the plan and permits no more than asking.
+    t.send("\x1b[Z");
+    t.wait("Planning was ended without deciding on the plan");
+    t.wait("Approve?");
+    t.send("\x1b");
+    t.wait("DENIED by the operator");
+    t.wait("asks before changes");
+    assert!(!file.exists());
+    // Another conversation at the same place plans on.
+    idle(&t);
+    t.line("/plan");
+    t.wait("planning (Shift+Tab)");
+    t.line("/clear");
+    t.wait("New conversation");
+    t.wait("planning (Shift+Tab)");
+    t.line("/permissions");
+    t.wait("plan → interactive");
+}
+
+#[test]
+fn without_a_person_the_plan_is_what_comes_out() {
+    let e = usual();
+    let f = e.home().join("config/settings.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v["permissions"] = json!({"defaultMode": "plan"});
+    std::fs::write(&f, v.to_string()).unwrap();
+    e.ok(&["daemon", "stop"]);
+    assert_eq!(e.ok(&["run", "make a note"]).trim(), PLAN);
+    e.daemon();
+    let r = e.json(&["run", "make a note"]);
+    assert_eq!((&r["state"], &r["result"]), (&json!("completed"), &json!(PLAN)));
+    assert!(!e.work().join("note.txt").exists());
+    assert_eq!(session(&e)["planning"], true);
+    // A conversation begins with planning too.
+    let t = e.tui(&[]);
+    t.wait("planning (Shift+Tab)");
+}

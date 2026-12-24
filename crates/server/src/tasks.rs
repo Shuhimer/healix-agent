@@ -1,9 +1,9 @@
 //! Prompts as durable tasks: queueing, dispatching, running, recovery.
-use crate::server::{Activity, Mode, Question, Server, lock};
+use crate::server::{Activity, Mode, Question, Reply, Server, lock};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::session::Session;
-use healix_agent::{AgentEvent, Approval, ApprovalRequest, StopKind, TurnOutcome, Ui};
+use healix_agent::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
@@ -729,7 +729,11 @@ impl Server {
             all.remove(session).context("question")?
         };
         self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": text}));
-        let _ = q.answer.send(text);
+        match q.reply {
+            Reply::Text(answer) => drop(answer.send(text)),
+            // From a client that does not know plans. It never agrees.
+            Reply::Plan(p) => drop(p.answer.send(text.map_or(PlanAnswer::Unavailable, PlanAnswer::Declined))),
+        }
         Ok(())
     }
 }
@@ -762,7 +766,7 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
                 "executing"
             }
         }
-        "ask_user" => "waiting_for_input",
+        "ask_user" | "plan_propose" => "waiting_for_input",
         t if t.starts_with("process_") => "executing",
         t if t.starts_with("monitor_") => "monitoring",
         t if t.starts_with("incident_") || t == "remediate" => "investigating",
@@ -954,7 +958,12 @@ impl Ui for HubUi {
     async fn ask(&self, question: &str, options: &[String]) -> Option<String> {
         let s = self.server.upgrade()?;
         let (answer, rx) = tokio::sync::oneshot::channel();
-        let q = Question { id: new_id("qst"), question: question.into(), options: options.to_vec(), answer };
+        let q = Question {
+            id: new_id("qst"),
+            question: question.into(),
+            options: options.to_vec(),
+            reply: Reply::Text(answer),
+        };
         let payload = json!({"id": q.id, "question": question, "options": options});
         lock(&s.questions).insert(self.session.clone(), q);
         self.flush();
@@ -963,11 +972,24 @@ impl Ui for HubUi {
         drop(s);
         rx.await.ok().flatten()
     }
+
+    async fn propose(&self, plan: &str) -> PlanAnswer {
+        let Some(s) = self.server.upgrade() else { return PlanAnswer::Unavailable };
+        self.flush();
+        s.propose(&self.session, &self.task, plan, |s| self.wait(s, "waiting_for_input")).await.unwrap_or_else(|e| {
+            tracing::error!("showing a plan: {e:#}");
+            PlanAnswer::Unavailable
+        })
+    }
 }
 
 /// Session, question and options of an open question.
 impl Question {
     pub(crate) fn json(&self) -> Value {
-        json!({"id": self.id, "question": self.question, "options": self.options})
+        let mut v = json!({"id": self.id, "question": self.question, "options": self.options});
+        if let Reply::Plan(p) = &self.reply {
+            v["plan"] = p.json();
+        }
+        v
     }
 }

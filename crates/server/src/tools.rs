@@ -134,6 +134,7 @@ pub fn register(srv: &Arc<Server>) {
                     cwd: from.workspace.clone(),
                     kind: from.kind.clone(),
                     permission: Some(from.profile),
+                    planning: Some(from.planning),
                     model: from.settings.model.clone(),
                     // The restrictions of the caller apply to the new session too.
                     tools: (!from.settings.tools.is_empty()).then(|| from.settings.tools.clone()),

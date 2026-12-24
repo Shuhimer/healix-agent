@@ -29,4 +29,4 @@ pub use policy::{Assessment, Decision, PolicyEngine, Risk};
 pub use runtime::{Runtime, StopKind, TurnOutcome};
 pub use session::{SessionInfo, Sessions};
 pub use tool::{Registry, Tool, ToolCtx, ToolOutput};
-pub use ui::{AgentEvent, Approval, ApprovalRequest, QuietUi, Ui};
+pub use ui::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, QuietUi, Ui};

@@ -2,12 +2,13 @@
 use crate::context;
 use crate::external::External;
 use crate::mcp::Mcp;
-use crate::policy::{Decision, PolicyEngine, Risk};
+use crate::policy::{Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::session::{Live, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::tools::FILE_EDITS;
+use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
@@ -173,6 +174,7 @@ impl Runtime {
             let names = c["state"]["activated"].as_array().into_iter().flatten();
             live.activated.extend(names.filter_map(|v| v.as_str().map(String::from)));
         }
+        live.planning.store(info.planning, Relaxed);
         Ok(Arc::new(Session {
             id: info.id.clone(),
             workspace: info.workspace.clone().into(),
@@ -308,7 +310,11 @@ impl Runtime {
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
         let (mut without, mut refusal, mut for_good) = (HashSet::<i64>::new(), String::new(), false);
-        s.live().task = task.into();
+        {
+            let mut live = s.live();
+            live.task = task.into();
+            (live.plan, live.waited) = (None, Duration::ZERO);
+        }
         loop {
             if cancel.is_cancelled() {
                 self.place_images(s)?;
@@ -325,7 +331,9 @@ impl Runtime {
                 Some(StopKind::StepBudget)
             } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens || self.over_budget(s)? {
                 Some(StopKind::TokenBudget)
-            } else if started.elapsed() >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs)) {
+            } else if started.elapsed().saturating_sub(s.live().waited)
+                >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs))
+            {
                 Some(StopKind::TimeBudget)
             } else if out.stop == StopKind::Loop {
                 Some(StopKind::Loop)
@@ -545,6 +553,15 @@ impl Runtime {
             };
             // At once: the results promise them, and this process may end.
             self.place_images(s)?;
+            let plan = s.live().plan.take();
+            if let Some(plan) = plan {
+                // Nobody can decide on it here, so it is what this turn gives.
+                self.sessions.append(&s.id, &Message::assistant(&plan))?;
+                ui.event(AgentEvent::Text { delta: plan.clone() });
+                ui.event(AgentEvent::Message { text: plan.clone() });
+                out.text = plan;
+                return Ok(out);
+            }
             if looping {
                 out.stop = StopKind::Loop;
             }
@@ -602,7 +619,14 @@ impl Runtime {
         let mut looping = false;
         let mut batch: Vec<Prepared> = vec![];
         let max = self.config.agent.max_identical_calls;
+        // What was thought of together with a plan does not know the answer.
+        let mut proposed = false;
         for call in calls {
+            if proposed {
+                let m = "NOT EXECUTED: a plan was proposed before this call. Decide anew with the answer to it.";
+                batch.push(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) });
+                continue;
+            }
             let key = format!("{} {}", call.name, call.arguments);
             let n = repeats.entry(key).or_default();
             *n += 1;
@@ -617,16 +641,16 @@ impl Runtime {
             } else {
                 // Finish pending reads first if this one may prompt or change something.
                 let ctx = self.ctx(s, ui, cancel, &call);
-                let quiet = self
-                    .registry
-                    .get(&call.name, &s.workspace)
-                    .is_some_and(|t| call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates);
+                let quiet = self.registry.get(&call.name, &s.workspace).is_some_and(|t| {
+                    t.name != PROPOSE && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
+                });
                 if !quiet {
                     self.flush(s, &mut batch, ui, cancel).await?;
                 }
                 self.prepare(s, call, ui, cancel).await?
             };
-            let alone = matches!(p.outcome, Prep::Run { mutates: true, .. });
+            proposed = p.call.name == PROPOSE && matches!(p.outcome, Prep::Run { .. }) && s.planning();
+            let alone = proposed || matches!(p.outcome, Prep::Run { mutates: true, .. });
             batch.push(p);
             if alone || batch.len() >= self.config.agent.max_parallel_tools {
                 self.flush(s, &mut batch, ui, cancel).await?;
@@ -733,6 +757,7 @@ impl Runtime {
         let decision = self.policy.conclude(decision, hook, a.risk);
         let denied = match decision {
             Decision::Allow => None,
+            Decision::Deny { reason } if reason == READ_ONLY && s.planning() => Some(PLANNING_DENIED.into()),
             Decision::Deny { reason } => {
                 Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
             }
@@ -746,6 +771,12 @@ impl Runtime {
                 }
             }
         };
+        // A hook or a person may have taken their time, and planning may have
+        // begun meanwhile. What was allowed before does not count then.
+        let denied = denied.or_else(|| {
+            let now = self.policy.decide(&tool.name, &a, s.permission(), &s.workspace);
+            (s.planning() && matches!(now, Decision::Deny { .. })).then(|| PLANNING_DENIED.into())
+        });
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;

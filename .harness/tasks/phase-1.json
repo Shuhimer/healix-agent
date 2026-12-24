@@ -566,18 +566,55 @@
       "It survives leaving the chat, a restart of the daemon and compaction",
       "An older daemon or client is told, not guessed"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/plan.rs::nothing_but_an_answer_lets_a_change_through",
+      "crates/agent/tests/plan.rs::after_the_answer_the_work_begins_and_the_beginning_stays",
+      "crates/agent/tests/plan.rs::without_a_person_the_plan_is_the_result",
+      "crates/agent/tests/plan.rs::an_approval_from_before_does_not_count",
+      "crates/agent/tests/plan.rs::planning_survives_compaction_and_opening_again",
+      "crates/agent/tests/plan.rs::subagents_plan_with_their_parent_and_never_get_more",
+      "crates/agent/tests/plan.rs::reading_a_plan_takes_no_time_from_the_work",
+      "crates/agent/tests/plan.rs::hooks_are_told_the_mode",
+      "crates/server/tests/plan.rs::a_yes_goes_back_to_the_mode_from_before",
+      "crates/server/tests/plan.rs::a_no_says_what_to_change_and_planning_goes_on",
+      "crates/server/tests/plan.rs::only_the_answer_to_this_plan_by_an_operator_counts",
+      "crates/server/tests/plan.rs::of_two_answers_at_once_one_counts",
+      "crates/server/tests/plan.rs::a_changed_mode_closes_the_plan",
+      "crates/server/tests/plan.rs::a_cancelled_task_takes_its_plan_with_it",
+      "crates/server/tests/plan.rs::prompts_that_wait_are_planned_too",
+      "crates/server/tests/plan.rs::planning_and_its_plan_survive_the_end_of_the_daemon",
+      "crates/server/tests/plan.rs::work_without_a_person_only_plans",
+      "crates/server/tests/plan.rs::a_yes_never_gives_more_than_there_was",
+      "crates/server/tests/plan.rs::new_sessions_plan_if_the_settings_or_the_person_say_so",
+      "crates/server/tests/plan.rs::planning_reaches_a_task_that_runs",
+      "crates/app/tests/plan.rs::a_plan_is_read_answered_and_carried_out",
+      "crates/app/tests/plan.rs::the_key_starts_and_ends_planning_and_a_plan_waits_for_its_reader",
+      "crates/app/tests/plan.rs::without_a_person_the_plan_is_what_comes_out",
+      "crates/app/src/chat/plan.rs::enter_alone_never_permits_the_most",
+      "crates/core/src/settings.rs::plan_is_a_beginning_and_no_profile",
+      "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
+      "crates/app/tests/sessions.rs::configuration_and_diagnosis"
+    ],
     "verify": [
       "cargo xtask test"
     ],
     "files": [
-      "crates/agent/src",
-      "crates/server/src",
-      "crates/app/src/chat"
+      "crates/agent/src/tools/plan.rs",
+      "crates/server/src/plan.rs",
+      "crates/app/src/chat/plan.rs",
+      "crates/storage/src/migrations/009_planning.sql",
+      "docs/adr/0050-planning.md"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "Only tried with the scripted model: whether a real one proposes a plan by itself is not shown",
+      "Not tried against an older daemon or client; what they get is tested through the protocol",
+      "A program that ran before planning began runs on",
+      "The dashboard shows that a session waits, not the plan itself"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests; cargo xtask verify, 370 tests"
+    ]
   },
   {
     "id": "A-14",

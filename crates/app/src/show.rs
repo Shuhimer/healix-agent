@@ -26,6 +26,7 @@ fn title(tool: &str, summary: &str) -> (String, String) {
         "list_directory" => "List",
         "shell" | "exec" => "Run",
         "ask_user" => "Ask",
+        "plan_propose" => "Plan",
         t => t,
     };
     // Most summaries repeat the name of the tool.

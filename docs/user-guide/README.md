@@ -32,7 +32,18 @@ only. The line above the input shows it:
 | --- | --- |
 | asks before changes | the default |
 | accepts edits | edits of files inside the workspace need no approval, everything else asks |
-| read only | nothing is changed; good for questions and plans |
+| planning | nothing is changed until you agree to a plan |
+
+`/plan`, or `/plan` with what you want, starts planning too. The agent looks around,
+shows the whole plan and a list: yes, and edits are accepted; yes, and it asks before
+changes; no. Type what should be different to have the plan changed. Only this answer
+of yours ends planning, or Shift+Tab. After a yes the session is as permissive as
+before, not more, unless you accepted edits. The plan waits if you leave, also for the
+next day. In `healix run` and in the background nobody can agree, so the plan is
+the result.
+
+`/permissions read_only` changes nothing and proposes nothing; good for questions.
+While planning or read only, `!` commands that change something are refused too.
 
 Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
 

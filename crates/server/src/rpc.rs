@@ -47,6 +47,7 @@ pub const CAPABILITIES: &[&str] = &[
     "accept_edits",
     "providers.reload",
     "rewind",
+    "plan",
 ];
 
 /// Requests one connection may have in progress.
@@ -102,6 +103,7 @@ fn access(method: &str) -> Option<Access> {
         | "agent.cancel"
         | "approval.resolve"
         | "question.answer"
+        | "plan.answer"
         | "workspace.add"
         | "workspace.remove"
         | "process.stop"
@@ -602,7 +604,7 @@ impl Server {
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
-            "permission": info.profile, "conversation_length": self.rt.sessions.history(&info.id)?.len(),
+            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": self.rt.sessions.history(&info.id)?.len(),
         }))
     }
 
@@ -833,6 +835,7 @@ impl Server {
                 self.stop_processes(&i.id).await;
                 lock(&self.open).remove(&i.id);
                 self.rt.sessions.delete(&i.id)?;
+                lock(&self.planning).remove(&i.id);
                 self.hub.emit("", None, "session.deleted", json!({"id": i.id, "name": i.label()}));
                 json!({"deleted": i.id, "workspace_kept": i.workspace})
             }
@@ -861,6 +864,7 @@ impl Server {
                         profile: if s("profile").is_empty() { from.preset.clone() } else { s("profile").into() },
                         cwd: from.workspace.clone(),
                         permission: Some(from.profile),
+                        planning: Some(from.planning),
                         ..Default::default()
                     };
                     c.model = from.settings.model.clone();
@@ -1037,6 +1041,13 @@ impl Server {
                 self.check_control(conn, &i.id)?;
                 self.answer(&i.id, s("question"), p["text"].as_str().map(String::from))?;
                 json!({})
+            }
+
+            "plan.answer" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                self.answer_plan(&i, p, &conn.user)?;
+                self.summary(&self.rt.sessions.get(&i.id)?)?
             }
 
             "workspace.list" => json!(self.workspaces()?),
@@ -1288,6 +1299,13 @@ impl Server {
     }
 
     fn update_session(&self, p: &Value) -> Result<Value> {
+        let level = !p["permission"].is_null() || p["accept_edits"].is_boolean();
+        if level && p["planning"] == true {
+            bail!("choose planning or a permission, not both");
+        }
+        // One change of the mode after the other, and none beside an answer
+        // to a plan.
+        let _one = lock(&self.modes);
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
@@ -1334,7 +1352,10 @@ impl Server {
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
         }
-        if !p["permission"].is_null() || p["accept_edits"].is_boolean() {
+        if p["planning"] == true {
+            self.begin_planning(&i)?;
+        }
+        if level {
             // Applies at once, also to a task that runs.
             let new = self.rt.sessions.get(&i.id)?;
             let fixed = self.workspace_policy(&new.workspace)? == "read_only";
@@ -1345,9 +1366,16 @@ impl Server {
             if p["accept_edits"] == true {
                 self.adopt(&i.id)?;
                 let open = lock(&self.open).get(&i.id).cloned();
-                let open = open.map_or_else(|| self.session(&new, &Value::Null), Ok)?;
+                let open = open.map_or_else(|| self.open_session(&new, &Value::Null), Ok)?;
                 open.live().accept_edits = true;
             }
+        }
+        if i.planning && (level || p["planning"] == false) {
+            // Another mode ends planning; without one it is as before. Only
+            // now, so that nothing runs with a level that nobody chose.
+            let edits = if level { p["accept_edits"] == true } else { i.edits_before };
+            self.end_planning(&i.id, edits)?;
+            self.close_plan(&i.id);
         }
         self.changed(&i.id, "session.updated")?;
         self.summary(&self.rt.sessions.get(&i.id)?)

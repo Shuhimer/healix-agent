@@ -1,6 +1,7 @@
 //! System prompt assembly.
 use crate::runtime::Runtime;
 use crate::session::Session;
+use crate::tools::plan;
 use anyhow::Result;
 use healix_core::{Lang, brand, config::Profile};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,9 @@ pub fn prepare(rt: &Runtime, s: &Session, latest_input: &str, at: i64, all: bool
 
 const BASE: &str = "base";
 const TOOLS: &str = "tools";
+const PERMISSION: &str = "permission";
+/// How the section begins while the session plans.
+const PLANNING: &str = "\nplanning: ";
 
 fn change(key: &str, old: &str, new: &str) -> String {
     if key == TOOLS {
@@ -152,6 +156,9 @@ fn change(key: &str, old: &str, new: &str) -> String {
     if new.is_empty() {
         let title = old.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(key);
         return format!("the section \"{title}\" of your instructions no longer applies.");
+    }
+    if key == PERMISSION && old.contains(PLANNING) && !new.contains(PLANNING) {
+        return format!("planning has ended. This replaces what your instructions said before:\n{}\n", new.trim());
     }
     format!("this replaces what your instructions said before:\n{}\n", new.trim())
 }
@@ -247,6 +254,10 @@ fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(&'static str, 
             "autonomous: pre-authorized remediation actions run directly; other changes wait for approval"
         }
     };
+    let mode = match s.planning() {
+        true => plan::instructions(s.depth, rt.tool_allowed(s, plan::PROPOSE)),
+        false => mode.into(),
+    };
     let lang = &rt.config.language.conversation;
     let lang = if lang != "auto" {
         format!("the language with code {lang:?}")
@@ -263,7 +274,7 @@ fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(&'static str, 
                 "\n# Language\nReply in {lang}. Keep commands, paths, field names and other identifiers unchanged.\n"
             ),
         ),
-        ("permission", format!("\n# Permission profile\n{mode}\n")),
+        (PERMISSION, format!("\n# Permission profile\n{mode}\n")),
         ("date", format!("\n# Date\n{}\n", chrono::Local::now().format("%Y-%m-%d %Z"))),
     ]
 }

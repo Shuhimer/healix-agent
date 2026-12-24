@@ -4,6 +4,7 @@
 mod back;
 mod hub;
 mod ops;
+mod plan;
 mod rpc;
 mod server;
 mod tasks;

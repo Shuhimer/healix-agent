@@ -44,7 +44,12 @@ pub(crate) struct Question {
     pub id: String,
     pub question: String,
     pub options: Vec<String>,
-    pub answer: tokio::sync::oneshot::Sender<Option<String>>,
+    pub reply: Reply,
+}
+/// Where the answer goes.
+pub(crate) enum Reply {
+    Text(tokio::sync::oneshot::Sender<Option<String>>),
+    Plan(crate::plan::Proposal),
 }
 
 /// What a session does at the moment, as far as events tell.
@@ -100,6 +105,9 @@ pub struct Server {
     /// go back or a task is about to run. Only changed while `running` is held.
     pub(crate) reserved: Mutex<HashSet<String>>,
     pub(crate) questions: Mutex<HashMap<String, Question>>,
+    /// Held while what a session may do changes, and taken first.
+    pub(crate) modes: Mutex<()>,
+    pub(crate) planning: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
     /// Commands that people run in a session with `!`.
@@ -163,6 +171,8 @@ pub struct CreateSession {
     pub max_output_tokens: Option<u32>,
     pub instructions: Option<String>,
     pub permission: Option<Profile>,
+    /// Begin with planning. Without it and `permission`, the settings decide.
+    pub planning: Option<bool>,
     pub priority: Option<Priority>,
     pub memory: Option<MemoryScope>,
     pub tools: Option<Vec<String>>,
@@ -187,6 +197,8 @@ impl Server {
             running: Default::default(),
             reserved: Default::default(),
             questions: Default::default(),
+            modes: Default::default(),
+            planning: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
             shells: Default::default(),
@@ -303,7 +315,16 @@ impl Server {
 
     /// The session as the runtime uses it, following changed settings.
     pub(crate) fn session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
+        let _one = lock(&self.modes);
+        self.open_session(info, overrides)
+    }
+
+    /// The caller holds `modes`.
+    pub(crate) fn open_session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
         let mut info = info.clone();
+        // The caller may have read it a while ago.
+        let planning = self.planning_flag(&info.id);
+        planning.store(self.rt.sessions.get(&info.id)?.planning, std::sync::atomic::Ordering::SeqCst);
         if let Some(m) = overrides["model"].as_str() {
             info.settings.model = Some(m.into());
         }
@@ -330,6 +351,7 @@ impl Server {
                 s.live = o.live.clone();
             }
         }
+        s.live().planning = planning;
         lock(&self.open).insert(info.id.clone(), s.clone());
         Ok(s)
     }
@@ -373,6 +395,7 @@ impl Server {
         let kind = if p.kind.is_empty() { "chat" } else { &p.kind };
         let ceiling = self.ceiling(kind);
         let mut profile = settings.permission.map_or(ceiling, |x| cap(x, ceiling));
+        let asked = p.permission.is_some();
         if let Some(want) = p.permission {
             if cap(want, ceiling) != want {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
@@ -392,6 +415,7 @@ impl Server {
             preset: preset.into(),
             settings,
             incident: p.incident,
+            planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
         })?;
         self.adopt(&info.id)?;
         self.hub.emit(&info.id, None, "session.created", self.summary(&info)?);
@@ -482,7 +506,10 @@ impl Server {
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
                 json!({
                     "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
-                    "kind": s.kind, "profile": s.preset, "permission": s.profile, "accept_edits": self.accepts_edits(s), "labels": s.labels,
+                    "kind": s.kind, "profile": s.preset, "accept_edits": self.accepts_edits(s),
+                    // For a client that does not know of planning, this is what applies.
+                    "permission": if s.planning { Profile::ReadOnly } else { s.profile },
+                    "planning": s.planning, "permission_after": s.planning.then_some(s.profile), "labels": s.labels,
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
                     "model": self.model_of(s), "priority": s.settings.priority,
@@ -500,6 +527,7 @@ impl Server {
 
     fn accepts_edits(&self, s: &SessionInfo) -> bool {
         s.profile != Profile::ReadOnly
+            && !s.planning
             && (self.rt.config.policy.auto_accept_edits
                 || lock(&self.open).get(&s.id).is_some_and(|o| o.live().accept_edits))
     }

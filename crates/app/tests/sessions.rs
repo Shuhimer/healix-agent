@@ -167,9 +167,10 @@ fn configuration_and_diagnosis() {
     e.ok(&["config", "set", "permissions.allow", r#"["Bash(npm run *)"]"#]);
     let v = e.json(&["config", "show"]);
     assert_eq!(
-        (&v["healix"]["policy"]["profile"], &v["permissions"]["allow"][0]),
-        (&json!("read_only"), &json!("Bash(npm run *)"))
+        (&v["healix"]["policy"]["plan"], &v["healix"]["policy"]["profile"], &v["permissions"]["allow"][0]),
+        (&json!(true), &json!("interactive"), &json!("Bash(npm run *)"))
     );
+    assert_eq!(e.json(&["session", "create", "p"])["planning"], true);
     e.ok(&["config", "validate"]);
     assert_eq!(e.json(&["doctor", "--online"])["ok"], true);
     assert_eq!(e.json(&["provider", "test"])[0]["ok"], true);
@@ -194,6 +195,11 @@ fn configuration_and_diagnosis() {
         assert_eq!((v["model"]["provider"].as_str(), p["kind"].as_str()), (Some(provider), Some(kind)));
         assert_eq!(p["api_key"].as_str(), key);
     }
+    // Only reading is not the same as planning, which a person can end.
+    let ask = ["init", "--yes", "--force", "--provider", "openai", "--model", "m", "--policy", "read-only"];
+    e.ok(&ask);
+    let v = &e.json(&["config", "show"])["healix"]["policy"];
+    assert_eq!((&v["profile"], &v["plan"]), (&json!("read_only"), &json!(false)));
     let b = e.dir.path().join("b.db");
     e.ok(&["data", "backup", &b.to_string_lossy()]);
     e.ok(&["data", "restore", &b.to_string_lossy()]);
