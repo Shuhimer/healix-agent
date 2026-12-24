@@ -6,6 +6,7 @@ use crate::{Ops, lock, text};
 use anyhow::{Context, Result, bail};
 use healix_agent::policy::KV_REMEDIATION_OFF;
 use healix_core::config::RemediationAction;
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{fmt_time, new_id, now, text as tx};
 use healix_platform::ExecSpec;
@@ -23,8 +24,9 @@ impl Ops {
         match all.iter().find(|a| a.name == n) {
             Some(a) => Ok(Some(a)),
             None => bail!(
-                "there is no remediation action {n:?}; configured: {}",
-                all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+                Said::new("e.there_is_no_remediation_action_configured")
+                    .with("name", format!("{:?}", n))
+                    .with("configured", all.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))
             ),
         }
     }
@@ -102,7 +104,7 @@ impl Ops {
     /// Whether the resource is well, trying several times.
     async fn verified(&self, a: &RemediationAction) -> Result<(bool, String)> {
         if a.verify.is_empty() {
-            bail!("{} has no verification", a.name);
+            bail!(Said::new("e.has_no_verification").with("name", a.name.clone()));
         }
         let mut last = String::new();
         for n in 0..a.verify_attempts.max(1) {

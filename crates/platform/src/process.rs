@@ -1,6 +1,7 @@
 //! Long-running background processes started by the agent.
 use crate::exec::ExecSpec;
 use anyhow::{Result, bail};
+use healix_core::i18n::Said;
 use healix_core::text;
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -110,14 +111,14 @@ impl ProcessManager {
     pub fn status(&self, id: &str) -> Result<ProcessInfo> {
         match self.map().get(id) {
             Some(e) => Ok(e.info(id)),
-            None => bail!("no background process {id:?}"),
+            None => bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id))),
         }
     }
 
     /// Output produced after byte offset `since`, and the new offset.
     pub fn output(&self, id: &str, since: u64) -> Result<(String, u64)> {
         let map = self.map();
-        let Some(e) = map.get(id) else { bail!("no background process {id:?}") };
+        let Some(e) = map.get(id) else { bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id))) };
         let o = e.output.lock().unwrap_or_else(|e| e.into_inner());
         let start = o.total - o.buf.len() as u64;
         let skip = since.saturating_sub(start).min(o.buf.len() as u64) as usize;
@@ -133,7 +134,7 @@ impl ProcessManager {
     pub async fn write_stdin(&self, id: &str, input: &str) -> Result<()> {
         let stdin = match self.map().get(id) {
             Some(e) => e.stdin.clone(),
-            None => bail!("no background process {id:?}"),
+            None => bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id))),
         };
         match stdin.lock().await.as_mut() {
             Some(s) => Ok(s.write_all(input.as_bytes()).await?),
@@ -147,7 +148,7 @@ impl ProcessManager {
                 e.stop.cancel();
                 e.done.clone()
             }
-            None => bail!("no background process {id:?}"),
+            None => bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id))),
         };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), done.wait_for(Option::is_some)).await;
         self.status(id)

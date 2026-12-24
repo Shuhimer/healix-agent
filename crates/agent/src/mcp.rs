@@ -5,6 +5,7 @@ use crate::runtime::Runtime;
 use crate::tool::{Tool, ToolOutput, s, summarize};
 use anyhow::{Context, Result, anyhow, bail};
 use healix_core::config::{McpServerConfig, parse_risk};
+use healix_core::i18n::Said;
 use healix_core::mcp_json;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
@@ -76,7 +77,7 @@ pub fn answer(rt: &Runtime, workspace: &Path, name: &str, fingerprint: &str, yes
     let all = mcp_json::load(workspace).map_err(anyhow::Error::msg)?;
     let e = all.iter().find(|e| e.name == name).with_context(|| format!("no server {name:?} in {}", mcp_json::FILE))?;
     if e.fingerprint() != fingerprint {
-        bail!("{} has changed in the meantime; look at it again", mcp_json::FILE);
+        bail!(Said::new("e.has_changed_in_the_meantime_look_at").with("file", mcp_json::FILE));
     }
     rt.db.set(&answer_key(workspace, fingerprint), if yes { "yes" } else { "no" })
 }
@@ -158,7 +159,7 @@ impl Mcp {
                 return Ok((k, s));
             }
         }
-        bail!("no MCP server {name:?} is in use here")
+        bail!(Said::new("e.no_mcp_server_is_in_use_here").with("name", format!("{:?}", name)))
     }
 
     async fn open(&self, rt: &Runtime, cfg: &McpServerConfig, project: Option<&Path>) -> Result<Client> {
@@ -183,7 +184,8 @@ impl Mcp {
         }
         let (prog, args) = cfg.command.split_first().context("no command")?;
         // On Windows npm-style launchers are .cmd files that need their full path.
-        let exe = healix_platform::which(prog).with_context(|| format!("{prog} is not installed"))?;
+        let exe =
+            healix_platform::which(prog).with_context(|| Said::new("e.is_not_installed").with("program", prog))?;
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args(args);
         if let Some(ws) = project {
@@ -228,7 +230,7 @@ impl Mcp {
             Ok::<_, anyhow::Error>((c, tools))
         })
         .await
-        .unwrap_or_else(|_| Err(anyhow!("did not answer within {}s", limit.as_secs())));
+        .unwrap_or_else(|_| Err(anyhow!(Said::new("e.did_not_answer_within_s").with("seconds", limit.as_secs()))));
         match opened {
             Ok((c, tools)) => {
                 let c = Arc::new(c);

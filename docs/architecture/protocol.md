@@ -146,6 +146,22 @@ Observers may only read. This is decided in one place for all methods
 | -32003 | incompatible protocol |
 | -32004 | a limit is reached; try later |
 
+## Errors
+
+An error has `code`, `message` and sometimes `data`. The `message` is in English
+and is what counts. When the server refuses something with a sentence of its
+catalog, `data` also has `say`, the key of that sentence, and `args`, an object of
+strings that were put into it. This is additive: a client that does not use them
+shows the `message`.
+
+A client may word such an error in the language of its user. It takes only keys of
+the groups `e.` and `err.`, and only when the English sentence of the key, with
+these `args`, is part of the `message`. An unknown key, missing `args` or another
+wording show the `message` as it came, so a server cannot put other text in its
+place. The `args` `state` and `reason` are codes and sentences that the client
+words itself. Other fields of `data` (`controller`, `reason`, `why`, `files`) are
+as before.
+
 ## Events
 
 `event.subscribe` takes a filter (`session`, `task`, `kinds`, `exclude`) and

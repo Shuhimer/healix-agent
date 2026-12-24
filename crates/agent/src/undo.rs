@@ -575,9 +575,8 @@ async fn carry_out<T>(
             }
         }
     };
-    let later = "the files will be put back as soon as that is possible";
     if e.is::<Stalled>() {
-        return Err(e.context(format!("it was given up; {later}")));
+        return Err(e.context(Said::new("e.it_was_given_up")));
     }
     // Not by half: what was done goes back.
     let mut stuck: Vec<String> = vec![];
@@ -589,7 +588,7 @@ async fn carry_out<T>(
                     let _ = std::fs::set_permissions(&c.path, m.clone());
                 }
             }
-            Err(b) if b.is::<Stalled>() => return Err(e.context(format!("it was given up; {later}"))),
+            Err(b) if b.is::<Stalled>() => return Err(e.context(Said::new("e.it_was_given_up"))),
             Err(b) => {
                 stuck.push(c.path.clone());
                 why.push(format!("{b:#}"));

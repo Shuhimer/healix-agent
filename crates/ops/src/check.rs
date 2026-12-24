@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use healix_agent::Runtime;
+use healix_core::i18n::Said;
 use healix_core::text;
 use healix_platform::ExecSpec;
 use serde::{Deserialize, Serialize};
@@ -158,29 +159,29 @@ impl Check {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Command { command, shell, .. } if command.is_empty() == shell.is_empty() => {
-                bail!("give either command or shell")
+                bail!(Said::new("e.give_either_command_or_shell"))
             }
-            Self::Stream { command, .. } if command.is_empty() => bail!("command is empty"),
-            Self::Process { process, .. } if process.trim().is_empty() => bail!("process is empty"),
+            Self::Stream { command, .. } if command.is_empty() => bail!(Said::new("e.command_is_empty")),
+            Self::Process { process, .. } if process.trim().is_empty() => bail!(Said::new("e.process_is_empty")),
             Self::File { path } | Self::Log { path } if !path.is_absolute() => {
-                bail!("the path must be absolute: {}", path.display())
+                bail!(Said::new("e.the_path_must_be_absolute").with("path", path.display()))
             }
             Self::Http { url, .. } => {
                 let u = reqwest::Url::parse(url).with_context(|| format!("invalid URL {url:?}"))?;
                 if !matches!(u.scheme(), "http" | "https") {
-                    bail!("only http and https URLs are supported");
+                    bail!(Said::new("e.only_http_and_https_urls_are_supported"));
                 }
             }
             Self::Websocket { url, .. } if !url.starts_with("ws://") && !url.starts_with("wss://") => {
-                bail!("a WebSocket URL starts with ws:// or wss://")
+                bail!(Said::new("e.a_websocket_url_starts_with_ws_or"))
             }
             Self::Tcp { address } if address.rsplit_once(':').is_none_or(|(_, p)| p.parse::<u16>().is_err()) => {
-                bail!("the address must be HOST:PORT")
+                bail!(Said::new("e.the_address_must_be_host_port"))
             }
             Self::Resources { cpu: None, memory: None, disk: None } => {
-                bail!("give at least one limit: cpu, memory or disk")
+                bail!(Said::new("e.give_at_least_one_limit_cpu_memory"))
             }
-            Self::Agent { prompt, .. } if prompt.trim().is_empty() => bail!("prompt is empty"),
+            Self::Agent { prompt, .. } if prompt.trim().is_empty() => bail!(Said::new("e.prompt_is_empty")),
             _ => {}
         }
         Ok(())

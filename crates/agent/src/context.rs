@@ -4,6 +4,7 @@ use crate::runtime::Runtime;
 use crate::session::{Session, SessionInfo};
 use crate::ui::{QuietUi, Ui};
 use anyhow::Result;
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::text::{estimate_tokens, truncate_middle};
 use healix_providers::{ChatRequest, Message, ProviderError, StopReason, ToolSpec};
@@ -524,7 +525,9 @@ pub(crate) async fn compact_for(
         anyhow::bail!("cancelled");
     }
     match hooks.block {
-        Some(b) if why == Why::Person => anyhow::bail!("a hook does not let the conversation be compacted: {b}"),
+        Some(b) if why == Why::Person => {
+            anyhow::bail!(Said::new("e.a_hook_does_not_let_the_conversation").with("why", b))
+        }
         Some(_) if why == Why::Full => return Ok(None),
         // Without it the work would end here.
         _ => {}

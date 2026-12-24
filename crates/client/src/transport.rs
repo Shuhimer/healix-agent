@@ -266,8 +266,9 @@ impl Remote {
         if !out.status.success() {
             return Err(fail(String::from_utf8_lossy(&out.stderr).trim().to_string()));
         }
-        let v: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| ConnectError::new(ErrorKind::Incompatible, format!("unexpected kubectl output: {e}")))?;
+        let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+            ConnectError::said(ErrorKind::Incompatible, Said::new("e.unexpected_kubectl_output").with("error", e))
+        })?;
         let running: Vec<&Value> = v["items"]
             .as_array()
             .into_iter()
@@ -455,7 +456,10 @@ pub async fn spawn_bridge(argv: &[String], limit: Duration) -> Result<Stream, Co
     let tree = Tree::attach(&child);
     let errors = Arc::new(Mutex::new(String::new()));
     let (Some(out), Some(input), Some(mut err)) = (child.stdout.take(), child.stdin.take(), child.stderr.take()) else {
-        return Err(ConnectError::new(ErrorKind::Config, "the transport program has no standard streams"));
+        return Err(ConnectError::said(
+            ErrorKind::Config,
+            Said::new("e.the_transport_program_has_no_standard_streams"),
+        ));
     };
     let sink = errors.clone();
     let reader = tokio::spawn(async move {

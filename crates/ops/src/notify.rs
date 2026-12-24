@@ -2,6 +2,7 @@
 use crate::{Ops, text};
 use anyhow::{Context, Result, bail};
 use healix_core::config::{ChannelConfig, ChannelKind, parse_severity};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::secret::resolve;
 use healix_core::{Lang, brand, fmt_time, new_id, now, text as tx};
@@ -152,11 +153,18 @@ impl Ops {
     }
 
     pub async fn test_channel(&self, name: &str) -> Result<Value> {
-        let c =
-            self.rt.config.notifications.channels.get(name).with_context(|| format!("there is no channel {name:?}"))?;
+        let c = self
+            .rt
+            .config
+            .notifications
+            .channels
+            .get(name)
+            .with_context(|| Said::new("e.there_is_no_channel").with("name", format!("{:?}", name)))?;
         let l = self.lang(c);
         let n = json!({"id": new_id("ntf"), "severity": "P4", "title": l.t("notify.test"), "body": l.t("notify.test_body"), "created_at": now()});
-        tokio::time::timeout(Duration::from_secs(30), self.send(c, &n)).await.context("no answer within 30s")??;
+        tokio::time::timeout(Duration::from_secs(30), self.send(c, &n))
+            .await
+            .context(Said::new("e.no_answer_within_30s"))??;
         Ok(json!({"channel": name, "delivered": true}))
     }
 

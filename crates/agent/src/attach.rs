@@ -7,6 +7,7 @@ use crate::session::Session;
 use crate::tools::files::load;
 use crate::ui::{AgentEvent, Ui};
 use anyhow::{Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{sha256_hex, text};
 use healix_platform::sys::with_deadline;
 use healix_providers::Image;
@@ -73,7 +74,7 @@ fn content(p: &Path, max: usize) -> Result<(String, String, Option<String>)> {
         return Ok((names.join("\n"), format!("{} entries", names.len()), None));
     }
     if !p.is_file() {
-        bail!("it is no ordinary file");
+        bail!(Said::new("e.it_is_no_ordinary_file"));
     }
     let body = load(p)?;
     let total = body.lines().count();

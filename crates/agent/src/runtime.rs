@@ -13,6 +13,7 @@ use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
+use healix_core::i18n::Said;
 use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
 use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo};
 use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
@@ -254,7 +255,7 @@ impl Runtime {
         let busy = s.live().busy.clone();
         let _turn = tokio::select! {
             t = busy.lock() => t,
-            _ = cancel.cancelled() => anyhow::bail!("cancelled before it began"),
+            _ = cancel.cancelled() => anyhow::bail!(Said::new("e.cancelled_before_it_began")),
         };
         self.sessions.repair(&s.id)?;
         self.admit(s, input, &ui, cancel).await?;
@@ -300,7 +301,7 @@ impl Runtime {
         if !input.is_empty() {
             let o = self.hooks(s, "UserPromptSubmit", "", None, json!({"prompt": input}), ui, cancel).await;
             if let Some(why) = o.block {
-                anyhow::bail!("a hook refused this prompt: {}", redact(&why));
+                anyhow::bail!(Said::new("e.a_hook_refused_this_prompt").with("why", redact(&why)));
             }
             context.extend(o.context);
         }

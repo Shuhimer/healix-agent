@@ -68,12 +68,13 @@ fn registered_command(line: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 pub fn account(name: Option<&str>) -> Result<(PathBuf, u32)> {
     let name = name.unwrap_or(ROOT);
-    let u = nix::unistd::User::from_name(name)?.with_context(|| format!("there is no account {name}"))?;
+    let u =
+        nix::unistd::User::from_name(name)?.with_context(|| Said::new("e.there_is_no_account").with("name", name))?;
     Ok((u.dir, u.uid.as_raw()))
 }
 #[cfg(not(unix))]
 pub fn account(_: Option<&str>) -> Result<(PathBuf, u32)> {
-    bail!("accounts have no fixed directory here")
+    bail!(Said::new("e.accounts_have_no_fixed_directory_here"))
 }
 
 /// A machine-wide service runs as root, or decides what an account does. So
@@ -172,7 +173,7 @@ mod imp {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .context("HOME is not set")?;
+            .context(Said::new("e.home_is_not_set"))?;
         Ok(base.join("systemd/user").join(unit_name()))
     }
 
@@ -280,7 +281,7 @@ mod imp {
     const LAUNCHCTL: &str = "/bin/launchctl";
 
     fn home() -> Result<PathBuf> {
-        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).context("HOME is not set")
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).context(Said::new("e.home_is_not_set"))
     }
 
     fn place(system: bool) -> Result<Launchd> {

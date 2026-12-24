@@ -3,6 +3,7 @@
 use crate::service::{InstallOptions, Registered};
 use anyhow::{Result, bail};
 use healix_core::brand;
+use healix_core::i18n::Said;
 use std::path::Path;
 
 /// Agents of a session without a desktop must say so, or launchd refuses them
@@ -287,7 +288,11 @@ mod control {
                         bail!("launchctl bootout {target}: status {code}: {text}");
                     }
                     if Instant::now() > end {
-                        bail!("the service did not stop within {}s: {text}", self.limit.as_secs());
+                        bail!(
+                            Said::new("e.the_service_did_not_stop_within_s")
+                                .with("seconds", self.limit.as_secs())
+                                .with("detail", text)
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -351,7 +356,12 @@ mod control {
                 if j.ended() || begin.elapsed() > self.limit {
                     let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                     let last = log.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("nothing");
-                    bail!("the service does not stay up ({}); {} says: {last}", j.describe(), self.log.display());
+                    bail!(
+                        Said::new("e.the_service_does_not_stay_up_says")
+                            .with("job", j.describe())
+                            .with("log", self.log.display())
+                            .with("last", last)
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -423,7 +433,7 @@ mod control {
 
         fn must_exist(&self) -> Result<()> {
             if !self.installed() && self.loaded()?.is_none() {
-                bail!("the service is not installed ({})", self.plist.display());
+                bail!(Said::new("e.the_service_is_not_installed").with("plist", self.plist.display()));
             }
             Ok(())
         }
