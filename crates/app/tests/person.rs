@@ -1012,10 +1012,13 @@ fn a_person_chooses_what_stands_under_the_input() {
     std::fs::create_dir(e.work().join(".git")).unwrap();
     std::fs::write(e.work().join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
     let f = e.home().join("config/settings.json");
-    let items = || -> Value {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
-        v["healix"]["status_line"]["items"].clone()
+    // Windows may refuse to read a file at the moment it is replaced.
+    let items = || -> Option<Value> {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).unwrap();
+        Some(v["healix"]["status_line"]["items"].clone())
     };
+    // The choice is shown just before it is written.
+    let saved = |want: Value| common::wait(&format!("the items {want}"), || (items()? == want).then_some(()));
     let t = e.tui(&[]);
     t.wait("git:feature/x");
     t.line("/statusline");
@@ -1024,7 +1027,7 @@ fn a_person_chooses_what_stands_under_the_input() {
     t.send(" \r");
     t.wait("What stands under the input state, model");
     t.wait("git:feature/x");
-    assert_eq!(items(), json!(["state", "model", "branch", "context", "work", "hints"]));
+    saved(json!(["state", "model", "branch", "context", "work", "hints"]));
     let last = |s: String| s.trim_end().lines().last().unwrap_or("").to_string();
     assert!(!last(t.screen()).contains("(Shift+Tab)"), "{}", t.screen());
     // Less is asked now, which no choice hides.
@@ -1037,10 +1040,10 @@ fn a_person_chooses_what_stands_under_the_input() {
     t.wait("[x] state");
     t.send("\x1b[B\x1b[D\r");
     t.wait("What stands under the input model, state");
-    assert_eq!(items(), json!(["model", "state", "branch", "context", "work", "hints"]));
+    saved(json!(["model", "state", "branch", "context", "work", "hints"]));
     t.line("/statusline default");
     t.wait("as it was at first");
-    assert_eq!(items(), Value::Null);
+    saved(Value::Null);
     let o = e.run(&["config", "set", "status_line.items", r#"["cost"]"#]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("there is no \"cost\""));
 }
