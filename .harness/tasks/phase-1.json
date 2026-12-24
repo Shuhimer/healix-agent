@@ -628,7 +628,9 @@
       "crates/core/src/text.rs::emptiness_that_hides_what_stands_before_it_is_found",
       "crates/server/src/slots.rs::a_task_with_two_questions_is_one_task",
       "crates/agent/tests/cache.rs::planning_only_adds_to_the_end",
-      "crates/server/tests/plan.rs::planning_and_a_restart_leave_the_tools_as_they_were"
+      "crates/server/tests/plan.rs::planning_and_a_restart_leave_the_tools_as_they_were",
+      "crates/server/tests/plan.rs::a_session_that_another_process_uses_is_not_opened_for_its_subagent",
+      "crates/agent/tests/loop.rs::turns_of_one_session_come_one_after_the_other"
     ],
     "verify": [
       "cargo xtask test"
@@ -645,8 +647,7 @@
       "Only tried with the scripted model: whether a real one proposes a plan by itself is not shown",
       "Not tried against an older daemon or client; what they get is tested through the protocol",
       "A program that ran before planning began runs on",
-      "The dashboard shows that a session waits, not the plan itself",
-      "A subagent that gets a message from its session while a task runs in its own conversation is not kept from it"
+      "The dashboard shows that a session waits, not the plan itself"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-24: the listed tests; on the state merged with A-14, A-15 and A-17 cargo xtask verify and lint for x86_64-pc-windows-gnu"

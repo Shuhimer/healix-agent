@@ -300,7 +300,11 @@ impl Server {
 
     /// In standalone mode, a session must be claimed before it is used.
     pub(crate) fn adopt(&self, id: &str) -> Result<()> {
-        if self.mode == Mode::Daemon || lock(&self.owned).contains(id) {
+        if self.mode == Mode::Daemon { Ok(()) } else { self.keep(id) }
+    }
+    /// Claim a session until this process ends.
+    fn keep(&self, id: &str) -> Result<()> {
+        if lock(&self.owned).contains(id) {
             return Ok(());
         }
         if !self.claim(id)? {
@@ -357,11 +361,19 @@ impl Server {
         }
         let gone = || format!("the session that started subagent {} is gone, so nothing more runs in it", i.label());
         let id = i.parent_id.as_deref().with_context(gone)?;
-        if let Some(s) = self.opened(id) {
+        let ours = lock(&self.owned).contains(id) || lock(&self.running).contains_key(id);
+        if let Some(s) = self.opened(id).filter(|_| ours) {
             return Ok(Some(s));
         }
         // By its whole id: a part or a name could be another session.
         let up = self.rt.sessions.get(id).ok().filter(|p| p.id == id).with_context(gone)?;
+        if let Some(s) = self.rt.subagents.session(id) {
+            // It may be at work. What limits it has to be ours all the same.
+            self.above(&up)?;
+            return Ok(Some(s));
+        }
+        // Another process may work with it, and change what it may do.
+        self.keep(id)?;
         self.open_session(&up, &Value::Null).map(Some)
     }
 
