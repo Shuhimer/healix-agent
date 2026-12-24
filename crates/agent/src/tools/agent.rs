@@ -183,6 +183,8 @@ pub fn tools() -> Vec<Tool> {
             let id = c.rt.db.request_approval(
                 &c.session.id, c.session.incident.as_deref(), &t.name, &a["arguments"], &x.risk.to_string(), &fp, s(&a, "reason"), ttl,
             )?;
+            let context = json!({"summary": healix_core::redact::redact(&x.summary), "caller": crate::grants::Caller::of(&c.session)});
+            c.rt.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", [&id, &context.to_string()])?;
             c.ui.event(crate::ui::AgentEvent::ApprovalPending {
                 id: id.clone(), tool: t.name.clone(), summary: x.summary, risk: x.risk.to_string(), reason: s(&a, "reason").into(),
             });

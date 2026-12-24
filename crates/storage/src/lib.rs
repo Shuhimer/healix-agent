@@ -156,25 +156,9 @@ impl Db {
 
     // ---- audit ----
 
-    /// Append a hash-chained record. Secrets are redacted here so no caller
-    /// can forget to.
+    /// Append a hash-chained record.
     pub fn audit(&self, actor: &str, action: &str, target: &str, detail: &Value) -> Result<()> {
-        let detail = redact::redact_json(detail).to_string();
-        let target = redact::redact(target);
-        self.tx(|c| {
-            let prev: String = c
-                .query_row("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
-                .optional()?
-                .or(c.query_row("SELECT value FROM kv WHERE key='audit_anchor'", [], |r| r.get(0)).optional()?)
-                .unwrap_or_default();
-            let at = now();
-            let hash = audit_hash(&prev, &at, actor, action, &target, &detail);
-            c.execute(
-                "INSERT INTO audit(at,actor,action,target,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![at, actor, action, target, detail, prev, hash],
-            )?;
-            Ok(())
-        })
+        self.tx(|c| audit_in(c, actor, action, target, detail))
     }
 
     /// Recompute the chain; returns the number of records or the first bad one.
@@ -245,15 +229,7 @@ impl Db {
     /// Decide a pending approval. Returns false if it is not pending any more.
     pub fn decide_approval(&self, id: &str, approve: bool, by: &str) -> Result<bool> {
         self.expire_approvals()?;
-        let status = if approve { "approved" } else { "denied" };
-        let n = self.exec(
-            "UPDATE approvals SET status=?2, decided_at=?3, decided_by=?4 WHERE id=?1 AND status='pending'",
-            params![id, status, now(), by],
-        )?;
-        if n > 0 {
-            self.audit(by, &format!("approval.{status}"), id, &Value::Null)?;
-        }
-        Ok(n > 0)
+        self.tx(|c| decide_in(c, id, if approve { "approved" } else { "denied" }, by))
     }
 
     /// Like [`decide_approval`](Self::decide_approval), also covering similar
@@ -268,15 +244,34 @@ impl Db {
         self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
     }
 
-    /// Use up an approval for exactly this action. Each approval authorizes a
-    /// single execution, even if several processes race for it.
-    pub fn consume_approval(&self, fingerprint: &str) -> Result<bool> {
+    /// Use up the answer to this request. Each approval authorizes a single
+    /// execution, even if several processes race for it.
+    pub fn use_approval(&self, id: &str) -> Result<bool> {
+        Ok(self.exec("UPDATE approvals SET status='used' WHERE id=?1 AND status='approved'", [id])? > 0)
+    }
+
+    /// Use up an answer that came when nobody waited for it any more: for
+    /// exactly this action, by the same kind of caller, in the work that ran in
+    /// that session or began next.
+    pub fn use_late_approval(&self, fingerprint: &str, session: &str, attended: bool, task: &str) -> Result<bool> {
         let n = self.exec(
             "UPDATE approvals SET status='used' WHERE id=(SELECT id FROM approvals
-             WHERE fingerprint=?1 AND status='approved' AND expires_at>?2 ORDER BY decided_at LIMIT 1)",
-            params![fingerprint, now()],
+             WHERE fingerprint=?1 AND status='approved' AND expires_at>?2 AND task_id=?3
+             AND json_extract(context,'$.caller.session')=?4 AND json_extract(context,'$.caller.attended')=?5
+             ORDER BY decided_at LIMIT 1)",
+            params![fingerprint, now(), task, session, attended],
         )?;
         Ok(n > 0)
+    }
+
+    /// This work begins: it is the one that late answers are for.
+    pub fn begin_approved(&self, session: &str, attended: bool, task: &str) -> Result<()> {
+        self.exec(
+            "UPDATE approvals SET task_id=?3 WHERE task_id='' AND status='approved'
+             AND json_extract(context,'$.caller.session')=?1 AND json_extract(context,'$.caller.attended')=?2",
+            params![session, attended, task],
+        )?;
+        Ok(())
     }
 
     fn expire_approvals(&self) -> Result<()> {
@@ -547,6 +542,44 @@ fn check_file(path: &Path) -> Result<usize> {
     Ok(v as usize)
 }
 
+/// Append a record to the audit within a transaction. Secrets are redacted here
+/// so no caller can forget to.
+pub fn audit_in(c: &Connection, actor: &str, action: &str, target: &str, detail: &Value) -> Result<()> {
+    let detail = redact::redact_json(detail).to_string();
+    let target = redact::redact(target);
+    let prev: String = c
+        .query_row("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+        .optional()?
+        .or(c.query_row("SELECT value FROM kv WHERE key='audit_anchor'", [], |r| r.get(0)).optional()?)
+        .unwrap_or_default();
+    let at = now();
+    let hash = audit_hash(&prev, &at, actor, action, &target, &detail);
+    c.execute(
+        "INSERT INTO audit(at,actor,action,target,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![at, actor, action, target, detail, prev, hash],
+    )?;
+    Ok(())
+}
+
+/// Close a pending request as `approved`, `denied`, or `settled` by a grant,
+/// which leaves no answer of its own to use. An approval is for the work that
+/// runs in the session now, or else the next one (''), and a day at most.
+pub fn decide_in(c: &Connection, id: &str, status: &str, by: &str) -> Result<bool> {
+    let day = fmt_time(chrono::Utc::now() + chrono::Duration::hours(24));
+    let n = c.execute(
+        "UPDATE approvals SET status=?2, decided_at=?3, decided_by=?4, expires_at=min(expires_at,?5),
+         task_id=COALESCE((SELECT t.id FROM agent_tasks t WHERE t.started=1
+           AND t.session_id=COALESCE(json_extract(context,'$.caller.session'), approvals.session_id)
+           AND t.state NOT IN ('completed','failed','cancelled') ORDER BY t.started_at DESC LIMIT 1), '')
+         WHERE id=?1 AND status='pending' AND expires_at>?3",
+        params![id, status, now(), by, day],
+    )?;
+    if n > 0 {
+        audit_in(c, by, &format!("approval.{status}"), id, &Value::Null)?;
+    }
+    Ok(n > 0)
+}
+
 fn audit_hash(prev: &str, at: &str, actor: &str, action: &str, target: &str, detail: &str) -> String {
     sha256_hex(json!([prev, at, actor, action, target, detail]).to_string())
 }
@@ -786,15 +819,52 @@ mod tests {
             db.request_approval("s", None, "shell", &json!({}), "R3", "fp", "", Duration::from_millis(ttl)).unwrap()
         };
         let id = ask(60_000);
-        assert!(!db.consume_approval("fp").unwrap());
+        assert!(!db.use_approval(&id).unwrap());
         assert!(db.decide_approval(&id, true, "op").unwrap());
         assert!(!db.decide_approval(&id, false, "op").unwrap());
-        assert!(db.consume_approval("fp").unwrap());
-        assert!(!db.consume_approval("fp").unwrap());
+        assert!(db.use_approval(&id).unwrap());
+        assert!(!db.use_approval(&id).unwrap());
         let id = ask(0);
         std::thread::sleep(Duration::from_millis(3));
         assert_eq!(db.approval_status(&id).unwrap(), "expired");
         assert!(!db.decide_approval(&id, true, "op").unwrap());
+    }
+
+    #[test]
+    fn a_late_approval_is_for_one_work_of_one_session() {
+        let db = Db::memory().unwrap();
+        let ask = || {
+            let week = Duration::from_secs(7 * 86400);
+            let id = db.request_approval("below", None, "shell", &json!({}), "R3", "fp", "", week).unwrap();
+            let c = json!({"caller": {"session": "s", "attended": true}}).to_string();
+            db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, c]).unwrap();
+            assert!(db.decide_approval(&id, true, "op").unwrap());
+            id
+        };
+        let late = |fp: &str, s: &str, attended: bool, t: &str| db.use_late_approval(fp, s, attended, t).unwrap();
+        let id = ask();
+        assert!(!late("fp", "s", true, "t1"), "no work has begun since");
+        db.begin_approved("other", true, "t0").unwrap();
+        db.begin_approved("s", false, "t0").unwrap();
+        db.begin_approved("s", true, "t1").unwrap();
+        db.begin_approved("s", true, "t2").unwrap();
+        for (fp, s, attended, t) in
+            [("fp", "s", true, "t2"), ("fp", "s", false, "t1"), ("fp", "other", true, "t1"), ("other", "s", true, "t1")]
+        {
+            assert!(!late(fp, s, attended, t), "{fp} {s} {attended} {t}");
+        }
+        assert!(late("fp", "s", true, "t1") && !late("fp", "s", true, "t1") && !db.use_approval(&id).unwrap());
+        let id = ask();
+        db.begin_approved("s", true, "t1").unwrap();
+        let until = db.row("SELECT expires_at FROM approvals WHERE id=?1", [&id]).unwrap().unwrap();
+        let day = fmt_time(chrono::Utc::now() + chrono::Duration::hours(24));
+        assert!(until["expires_at"].as_str().unwrap() <= day.as_str(), "a day, not a week");
+        db.exec("UPDATE approvals SET expires_at='2020-01-01T00:00:00.000Z'", []).unwrap();
+        assert!(!late("fp", "s", true, "t1"));
+        // What a grant has settled is no answer to use.
+        let id = db.request_approval("s", None, "shell", &json!({}), "R3", "fp", "", Duration::from_secs(9)).unwrap();
+        assert!(db.tx(|c| decide_in(c, &id, "settled", "op")).unwrap());
+        assert!(!db.use_approval(&id).unwrap() && !db.decide_approval(&id, true, "op").unwrap());
     }
 
     #[test]

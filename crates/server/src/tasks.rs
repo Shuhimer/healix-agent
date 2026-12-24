@@ -647,6 +647,7 @@ impl Server {
         if turn.attended {
             healix_agent::grants::begin(&self.rt.db, &info.id, &id)?;
         }
+        self.rt.db.begin_approved(&info.id, turn.attended, &id)?;
         session.live().turn = Some(turn);
         let cancel = CancellationToken::new();
         let reason = Arc::new(Mutex::new(None));

@@ -110,6 +110,14 @@ pub struct TurnOutcome {
     pub model: String,
 }
 
+/// What an operator said about a call.
+enum Answer {
+    Yes,
+    /// There is a grant for it now, which is looked at when the call starts.
+    Granted,
+    No(String),
+}
+
 struct Prepared {
     call: ToolCall,
     outcome: Prep,
@@ -815,7 +823,14 @@ impl Runtime {
                     granted = !always && self.granted(&ctx, &op, &call.arguments)?.is_some();
                     match granted {
                         true => None,
-                        false => self.ask_operator(&ctx, &tool, &call.arguments, &op, always, scope).await?,
+                        false => match self.ask_operator(&ctx, &tool, &call.arguments, &op, always, scope).await? {
+                            Answer::Yes => None,
+                            Answer::Granted => {
+                                granted = true;
+                                None
+                            }
+                            Answer::No(why) => Some(why),
+                        },
                     }
                 }
             }
@@ -854,7 +869,7 @@ impl Runtime {
         }
     }
 
-    /// Obtain an operator's decision. `None` means approved.
+    /// Obtain an operator's decision.
     async fn ask_operator(
         &self,
         ctx: &ToolCtx,
@@ -863,11 +878,13 @@ impl Runtime {
         op: &Op,
         always: bool,
         scope: Option<String>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Answer> {
         let (risk, summary, reason) = (op.risk, op.summary.as_str(), op.reason.as_str());
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
-        if self.db.consume_approval(&fp)? {
-            return Ok(None);
+        let caller = crate::grants::Caller::of(&ctx.session);
+        let task = caller.task.as_deref().unwrap_or("");
+        if self.db.use_late_approval(&fp, &caller.session, caller.attended, task)? {
+            return Ok(Answer::Yes);
         }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
         let id = self.db.request_approval(
@@ -898,7 +915,7 @@ impl Runtime {
         };
         let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
             "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some(),
-            "operation": (!always).then_some(op), "caller": crate::grants::Caller::of(&ctx.session),
+            "operation": (!always).then_some(op), "caller": caller,
             "grantable": !always && op.grantable(), "similar": op.similar().filter(|_| !always)});
         self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
         let me = healix_platform::sys::username();
@@ -914,12 +931,14 @@ impl Runtime {
                     ctx.session.live().allowed.insert(sc);
                 }
                 self.db.decide_approval(&id, true, &me)?;
-                self.db.consume_approval(&fp)?;
-                return Ok(None);
+                self.db.use_approval(&id)?;
+                return Ok(Answer::Yes);
             }
             Approval::Deny => {
                 self.db.decide_approval(&id, false, &me)?;
-                return Ok(Some("DENIED by the operator. Ask what they would prefer instead of retrying.".into()));
+                return Ok(Answer::No(
+                    "DENIED by the operator. Ask what they would prefer instead of retrying.".into(),
+                ));
             }
             Approval::Unavailable => {}
         }
@@ -931,7 +950,7 @@ impl Runtime {
             reason: reason.into(),
         });
         if ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(SeqCst)) {
-            return Ok(Some(self.defer(ctx, &id, op, always, false)?));
+            return Ok(Answer::No(self.defer(ctx, &id, op, always, false)?));
         }
         // Wait for a decision made elsewhere, e.g. `approval approve`.
         loop {
@@ -939,21 +958,22 @@ impl Runtime {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 _ = ctx.cancel.cancelled() => {
                     self.db.decide_approval(&id, false, "cancelled")?;
-                    return Ok(Some("NOT EXECUTED: cancelled while waiting for approval.".into()));
+                    return Ok(Answer::No("NOT EXECUTED: cancelled while waiting for approval.".into()));
                 }
             }
             match self.db.approval_status(&id)?.as_str() {
                 "pending" => {}
-                "approved" if self.db.consume_approval(&fp)? => {
+                "approved" if self.db.use_approval(&id)? => {
                     if self.db.count("SELECT remember FROM approvals WHERE id=?1", [&id])? != 0
                         && let Some(sc) = scope
                     {
                         ctx.session.live().allowed.insert(sc);
                     }
-                    return Ok(None);
+                    return Ok(Answer::Yes);
                 }
-                "denied" => return Ok(Some("DENIED by the operator.".into())),
-                _ => return Ok(Some(self.defer(ctx, &id, op, always, true)?)),
+                "settled" => return Ok(Answer::Granted),
+                "denied" => return Ok(Answer::No("DENIED by the operator.".into())),
+                _ => return Ok(Answer::No(self.defer(ctx, &id, op, always, true)?)),
             }
         }
     }

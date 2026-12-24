@@ -95,6 +95,15 @@ impl Case {
     async fn pending(&self) -> Vec<Value> {
         get(&self.l, "approval.list", json!({})).await.as_array().unwrap().clone()
     }
+    /// How many requests are in this state.
+    fn states(&self, state: &str) -> i64 {
+        self.s.rt.db.count("SELECT count(*) FROM approvals WHERE status=?1", [state]).unwrap()
+    }
+    /// Work that asks and gets no answer, so that its requests are on the list.
+    async fn unanswered(&self, prompt: &str) -> Value {
+        self.done(&self.typed(prompt).await).await;
+        self.list().await
+    }
     fn there(&self, f: &str) -> bool {
         self.h.a().join(f).exists()
     }
@@ -582,9 +591,24 @@ async fn nobody_there_does_not_hold_up_the_rest() {
     let report = get(&c.l, "grant.report", json!({"session": c.sid})).await;
     assert_eq!(report["waiting"].as_array().unwrap().len(), 3);
     act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    // What was not chosen is not decided by that.
+    assert_eq!((c.pending().await.len(), c.states("approved")), (2, 0), "and no answer of its own is left");
+    let rest = c.list().await;
+    let numbers: Vec<_> = rest["items"].as_array().unwrap().iter().map(|i| i["n"].clone()).collect();
+    assert_eq!(
+        (numbers, &rest["id"], rest["fingerprint"] == l["fingerprint"]),
+        (vec![json!(2), json!(3)], &l["id"], false)
+    );
+    let told = c.history().await;
+    assert!(told.contains("make that call again if it is still needed: touch a.txt"), "{told}");
+    assert!(told.contains("Still waiting for a decision:\\n- rm -rf build"), "{told}");
+    assert!(!told.contains("do not make that call"), "{told}");
+    for (bad, more) in [("chosen too", json!({"refused": [2]})), ("not on it", json!({"refused": [1]}))] {
+        assert!(c.l.act("grant.answer", answer(&rest, json!([{"n": 2}]), more)).await.is_err(), "{bad}");
+    }
+    act(&c.l, "grant.answer", answer(&rest, json!([]), json!({"refused": [2, 3]}))).await;
     assert!(c.pending().await.is_empty() && c.list().await.is_null());
     let told = c.history().await;
-    assert!(told.contains("make exactly that call again if it is still needed: touch a.txt"), "{told}");
     assert!(told.contains("do not make that call: rm -rf build"), "{told}");
     // The work is over, so this is for the next prompt and not the one after.
     assert_eq!(c.grants().await[0]["status"], "active");
@@ -592,6 +616,107 @@ async fn nobody_there_does_not_hold_up_the_rest() {
     assert!(c.there("a.txt") && c.h.a().join("build").exists());
     let report = get(&c.l, "grant.report", json!({"session": c.sid})).await;
     assert_eq!(report["not_done"].as_array().unwrap().len(), 2, "{report}");
+}
+
+#[tokio::test]
+async fn a_grant_leaves_no_other_answer_behind() {
+    let work = script(&[says("go", &[sh("touch a.txt")]), says("more", &[sh("touch b.txt")]), says("idle", &[])]);
+    let c = Case::with(work, |c| c.policy.approval_timeout_secs = 1).await;
+    // Chosen on the list, and withdrawn before it was used.
+    let l = c.unanswered("go").await;
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    assert_eq!((c.states("settled"), c.states("approved")), (1, 0));
+    act(&c.l, "grant.withdraw", json!({"all": true, "session": c.sid})).await;
+    assert!(c.asks("go").await);
+    // Covered by a grant for something similar, and its time is over.
+    c.unanswered("more").await;
+    c.add("touch c.txt", json!({"for_secs": 1, "covers": "similar"})).await.unwrap();
+    assert!(c.pending().await.is_empty());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(c.asks("more").await && !c.there("b.txt"));
+    // For the request alone.
+    c.unanswered("more").await;
+    let a = c.pending().await[0].clone();
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": {"until": "work"}});
+    act(&c.l, "approval.resolve", p.clone()).await;
+    assert!(c.l.act("approval.resolve", p).await.is_err());
+    c.done(&c.typed("idle").await).await;
+    assert!(c.asks("more").await, "that work is over");
+    assert_eq!((c.states("approved"), c.audited("grant.used")), (0, 0));
+    // The decision and the grant are one: without the one there is not the other.
+    let n = c.grants().await.len();
+    c.unanswered("more").await;
+    let a = c.pending().await[0].clone();
+    let p =
+        |grant: Value| json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": grant});
+    assert!(c.l.act("approval.resolve", p(json!({"reach": "everything"}))).await.is_err());
+    assert_eq!((c.pending().await.len(), c.grants().await.len()), (1, n));
+    c.s.rt.db.exec("UPDATE approvals SET expires_at='2020-01-01T00:00:00.000Z' WHERE status='pending'", []).unwrap();
+    assert!(c.l.act("approval.resolve", p(json!({}))).await.is_err());
+    assert_eq!(c.grants().await.len(), n);
+}
+
+#[tokio::test]
+async fn a_late_yes_is_for_the_next_work_of_that_session() {
+    let work = script(&[says("go", &[sh("touch a.txt")]), says("idle", &[])]);
+    let c = Case::with(work, |c| c.policy.approval_timeout_secs = 1).await;
+    let yes = async || {
+        c.unanswered("go").await;
+        let a = c.pending().await[0].clone();
+        let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"});
+        act(&c.l, "approval.resolve", p).await;
+        assert_eq!(c.states("approved"), 1);
+    };
+    let drop = || c.s.rt.db.exec("UPDATE approvals SET status='used' WHERE status='approved'", []).unwrap();
+    let submit = |session: &str, origin: &str| {
+        let s = healix_server::Submit {
+            session: session.into(),
+            prompt: "go".into(),
+            origin: origin.into(),
+            ..Default::default()
+        };
+        id(&c.s.submit(s).unwrap())
+    };
+    yes().await;
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.a()})).await);
+    for t in [submit(&other, ""), submit(&other, "schedule:nightly"), submit(&c.sid, "schedule:nightly")] {
+        assert!(c.asked(&t).await);
+    }
+    assert!(!c.there("a.txt"));
+    assert!(!c.asks("go").await, "the next one");
+    std::fs::remove_file(c.h.a().join("a.txt")).unwrap();
+    assert!(c.asks("go").await, "one time");
+    // The next work did something else.
+    yes().await;
+    c.done(&c.typed("idle").await).await;
+    assert!(c.asks("go").await);
+    drop();
+    // The request stays open for a week, an answer to it holds for a day.
+    yes().await;
+    let until = c.s.rt.db.row("SELECT expires_at FROM approvals WHERE status='approved'", []).unwrap().unwrap();
+    let day = healix_core::fmt_time(chrono::Utc::now() + chrono::Duration::hours(24));
+    assert!(until["expires_at"].as_str().unwrap() <= day.as_str());
+    c.s.rt.db.exec("UPDATE approvals SET expires_at='2020-01-01T00:00:00.000Z' WHERE status='approved'", []).unwrap();
+    assert!(c.asks("go").await && !c.there("a.txt"));
+}
+
+#[tokio::test]
+async fn a_list_grants_only_to_who_asked() {
+    let work = script(&[says("go", &[sh("touch a.txt")])]);
+    let c = Case::with(work, |c| c.policy.approval_timeout_secs = 1).await;
+    let s = || healix_server::Submit {
+        session: c.sid.clone(),
+        prompt: "go".into(),
+        origin: "schedule:nightly".into(),
+        ..Default::default()
+    };
+    c.done(&id(&c.s.submit(s()).unwrap())).await;
+    let l = c.list().await;
+    let e = c.l.act("grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await.unwrap_err();
+    assert!(e.message.contains("nobody gave this work by hand"), "{}", e.message);
+    assert_eq!((c.pending().await.len(), c.grants().await.len()), (1, 0));
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({"reach": "workspace", "for_secs": 60}))).await;
+    assert!(!c.asked(&id(&c.s.submit(s()).unwrap())).await);
 }
 
 #[tokio::test]

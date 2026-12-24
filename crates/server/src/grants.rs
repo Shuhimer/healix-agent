@@ -6,6 +6,7 @@ use healix_agent::grants::{self, Caller, New, Op, Until};
 use healix_agent::session::Session;
 use healix_agent::{QuietUi, ToolCtx};
 use healix_core::fmt_time;
+use healix_storage::decide_in;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -16,6 +17,21 @@ use std::sync::atomic::Ordering;
 struct Terms {
     until: Until,
     reach: String,
+}
+impl Terms {
+    fn new<'a>(&'a self, c: (&'a str, &'a str), covers: &'a str, source: &'a str, by: &'a str) -> New<'a> {
+        New { session: c.0, workspace: c.1, reach: &self.reach, covers, until: self.until.clone(), source, by }
+    }
+    /// Whether it would cover who asked.
+    fn suits(&self, who: &Caller) -> Result<()> {
+        if who.subagent && self.reach == "session" {
+            bail!("a subagent asked for this; let the approval reach subagents");
+        }
+        if !who.attended && self.reach != "workspace" {
+            bail!("nobody gave this work by hand; let the approval reach the workspace, with a time");
+        }
+        Ok(())
+    }
 }
 
 impl Server {
@@ -40,12 +56,6 @@ impl Server {
             (Some(t), _) => Until::At(t.into()),
         };
         Ok(Terms { until, reach: p["reach"].as_str().unwrap_or("session").into() })
-    }
-
-    fn grant(&self, op: &Op, c: (&str, &str), covers: &str, t: &Terms, source: &str, by: &str) -> Result<Value> {
-        let (session, workspace) = c;
-        let n = New { session, workspace, reach: &t.reach, covers, until: t.until.clone(), source, by };
-        grants::add(&self.rt.db, &self.rt.host.hostname, op, n)
     }
 
     /// Somebody is there again, so requests of running work wait for an answer.
@@ -80,11 +90,11 @@ impl Server {
             ) else {
                 continue;
             };
-            let Some(g) = grants::find(&self.rt.db, &self.rt.host.hostname, &who, &op)? else { continue };
             let id = a["id"].as_str().unwrap_or_default();
-            if self.rt.db.decide_approval(id, true, by)? && grants::take(&self.rt.db, &g)? {
-                let detail = json!({"approval": id, "summary": op.summary, "risk": op.risk});
-                self.rt.db.audit(&format!("user:{by}"), "grant.used", &g, &detail)?;
+            // The call that waits uses the grant when it starts.
+            if grants::find(&self.rt.db, &self.rt.host.hostname, &who, &op)?.is_some()
+                && self.rt.db.tx(|c| decide_in(c, id, "settled", by))?
+            {
                 self.resolved_approval(id)?;
             }
         }
@@ -100,10 +110,12 @@ impl Server {
         self.answered(session);
         if a["context"]["deferred"] == true {
             let what = a["context"]["summary"].as_str().unwrap_or("");
-            let said = if a["status"] == "approved" {
-                "approved one execution of what waited; make exactly that call again if it is still needed"
-            } else {
-                "did not approve what waited; do not make that call"
+            let said = match a["status"].as_str() {
+                Some("approved") => {
+                    "approved one execution of what waited, for this work; make exactly that call again if it is still needed"
+                }
+                Some("settled") => "approved in advance what waited; make that call again if it is still needed",
+                _ => "did not approve what waited; do not make that call",
             };
             self.tell_grants(session, &format!("the operator {said}: {what}"));
         }
@@ -186,7 +198,9 @@ impl Server {
         if session.is_empty() && t.reach != "workspace" {
             bail!("without a session the reach must be workspace");
         }
-        let g = self.grant(&op, (&session, &workspace), p["covers"].as_str().unwrap_or("exact"), &t, "command", by)?;
+        let covers = p["covers"].as_str().unwrap_or("exact");
+        let new = t.new((&session, &workspace), covers, "command", by);
+        let g = grants::add(&self.rt.db, &self.rt.host.hostname, &op, new)?;
         self.settle_waiting(by)?;
         self.grants_changed(&session);
         if !session.is_empty() {
@@ -287,75 +301,133 @@ impl Server {
         {
             bail!("the time must be in the future");
         }
-        let n = db.exec(
-            "UPDATE grant_lists SET status='answered', answered_at=?3, answered_by=?4 WHERE id=?1 AND status='open' AND fingerprint=?2",
-            params![id, p["fingerprint"].as_str(), healix_core::now(), by],
-        )?;
-        if n == 0 {
-            bail!(gone);
-        }
-        let (mut made, mut said) = (vec![], vec![]);
-        for (_, op, covers) in &chosen {
-            // The others are only approved this one time, below.
-            if let Some(covers) = covers {
-                let g = self.grant(op, (&session, &workspace), covers, &t, "list", by)?;
-                said.push(describe(&g));
-                made.push(g);
+        let mut refused = vec![];
+        for n in p["refused"].as_array().into_iter().flatten() {
+            let i = items.iter().find(|i| i["n"] == *n).context("this list has no such operation")?;
+            if chosen.iter().any(|(c, _, _)| c["n"] == *n) || refused.contains(&i) {
+                bail!("an operation was chosen twice");
             }
+            refused.push(i);
         }
-        // What waited is decided with it.
         let waited = |i: &Value| i["approval"].as_str().map(String::from);
-        for i in &items {
-            let Some(a) = waited(i) else { continue };
-            let yes = chosen.iter().any(|(c, _, _)| c["n"] == i["n"]);
-            if db.decide_approval(&a, yes, by)? {
-                self.resolved_approval(&a)?;
+        // Who asked for what waits, so that the grant is for them.
+        let mut asked = vec![];
+        for (i, _, covers) in &chosen {
+            let who = match waited(i) {
+                Some(a) => serde_json::from_value::<Caller>(self.approval(&a)?["context"]["caller"].clone()).ok(),
+                None => None,
+            };
+            if let (Some(w), Some(_)) = (&who, covers) {
+                t.suits(w)?;
             }
+            asked.push(who);
         }
-        let not: Vec<String> = items
+        // What waits and was not decided goes on waiting.
+        let open: Vec<&Value> = items
             .iter()
-            .filter(|i| waited(i).is_none() && !chosen.iter().any(|(c, _, _)| c["n"] == i["n"]))
-            .filter_map(|i| i["op"]["summary"].as_str().map(|s| format!("- {s}")))
+            .filter(|i| waited(i).is_some() && !refused.contains(i) && !chosen.iter().any(|(c, _, _)| c["n"] == i["n"]))
             .collect();
-        let mut text = match said.is_empty() {
-            true => "The operator approved nothing in advance.".to_string(),
-            false => format!("The operator approved in advance:\n{}", said.join("\n")),
+        let left = json!(open).to_string();
+        let host = &self.rt.host.hostname;
+        // All of it, or nothing.
+        let (made, decided) = db.tx(|c| {
+            let n = c.execute(
+                "UPDATE grant_lists SET status=?3, items=CASE ?3 WHEN 'open' THEN ?4 ELSE items END, fingerprint=?5, answered_at=?6, answered_by=?7
+                 WHERE id=?1 AND status='open' AND fingerprint=?2",
+                params![
+                    id, p["fingerprint"].as_str(), if open.is_empty() { "answered" } else { "open" }, left,
+                    grants::fingerprint_of(id, &left), healix_core::now(), by
+                ],
+            )?;
+            if n == 0 {
+                bail!(gone);
+            }
+            let (mut made, mut decided) = (vec![], vec![]);
+            for ((i, op, covers), who) in chosen.iter().zip(&asked) {
+                if let Some(covers) = covers {
+                    let place = who.as_ref().map_or(&workspace, |w| &w.workspace);
+                    made.push(grants::add_in(c, host, op, t.new((&session, place), covers, "list", by))?);
+                }
+                // Without a grant, only this one call is approved.
+                decided.extend(waited(i).map(|a| (a, if covers.is_some() { "settled" } else { "approved" })));
+            }
+            decided.extend(refused.iter().filter_map(|i| waited(i)).map(|a| (a, "denied")));
+            for (a, how) in &decided {
+                if !decide_in(c, a, how, by)? {
+                    bail!(gone);
+                }
+            }
+            Ok((made, decided))
+        })?;
+        let made: Vec<Value> = made.iter().map(|id| grants::get(db, id)).collect::<Result<_>>()?;
+        for (a, _) in &decided {
+            self.resolved_approval(a)?;
+        }
+        let what = |v: Vec<&Value>| -> String {
+            v.iter().filter_map(|i| i["op"]["summary"].as_str().map(|s| format!("\n- {s}"))).collect()
         };
-        if !not.is_empty() {
-            text.push_str(&format!(
-                "\nNot approved in advance, so it is asked about when you call it:\n{}",
-                not.join("\n")
-            ));
+        let mut text = match made.is_empty() {
+            true => "The operator approved nothing in advance.".to_string(),
+            false => format!(
+                "The operator approved in advance:\n{}",
+                made.iter().map(describe).collect::<Vec<_>>().join("\n")
+            ),
+        };
+        let not = what(
+            items
+                .iter()
+                .filter(|i| {
+                    waited(i).is_none() && !refused.contains(i) && !chosen.iter().any(|(c, _, _)| c["n"] == i["n"])
+                })
+                .collect(),
+        );
+        let no = what(refused.iter().copied().filter(|i| waited(i).is_none()).collect());
+        for (about, which) in [
+            ("Not approved in advance, so it is asked about when you call it:", &not),
+            ("The operator does not want these, so do not call them:", &no),
+            ("Still waiting for a decision:", &what(open.clone())),
+        ] {
+            if !which.is_empty() {
+                text.push_str(&format!("\n{about}{which}"));
+            }
         }
         let asked = self.opened(&session).is_some_and(|s| s.live().proposing.as_deref() == Some(id));
         db.exec("UPDATE grant_lists SET answer=?2 WHERE id=?1", params![id, text])?;
-        if !asked && (!said.is_empty() || !not.is_empty()) {
+        if !asked && !(made.is_empty() && not.is_empty() && no.is_empty()) {
             self.tell_grants(&session, &text);
         }
         self.settle_waiting(by)?;
         self.answered(&session);
         self.hub.emit(&session, None, "grants.answered", json!({"id": id, "granted": made.len()}));
+        // The rest of it, for those who show it.
+        let mut rest = self.approval_list(&session)?;
+        if !rest.is_null() {
+            rest["rest"] = json!(true);
+            self.hub.emit(&session, None, "grants.proposed", rest);
+        }
         self.grants_changed(&session);
         Ok(json!({"grants": made}))
     }
 
-    /// Approve what waits, and as much more as the person chose with it.
-    pub(crate) fn grant_from_approval(&self, a: &Value, p: &Value, by: &str) -> Result<Value> {
+    /// Approve what waits, and as much more as the person chose with it. False
+    /// if it does not wait any more.
+    pub(crate) fn grant_from_approval(&self, a: &Value, p: &Value, by: &str) -> Result<bool> {
         let c = &a["context"];
         let op: Op =
             serde_json::from_value(c["operation"].clone()).ok().context("this can only be approved each time")?;
         let who: Caller = serde_json::from_value(c["caller"].clone())?;
         let t = self.terms(p, &who.session, who.task.as_deref())?;
-        if who.subagent && t.reach == "session" {
-            bail!("a subagent asked for this; let the approval reach subagents");
-        }
-        if !who.attended && t.reach != "workspace" {
-            bail!("nobody gave this work by hand; let the approval reach the workspace, with a time");
-        }
-        let covers = p["covers"].as_str().unwrap_or("exact");
-        let g = self.grant(&op, (&who.session, &who.workspace), covers, &t, "approval", by)?;
+        t.suits(&who)?;
+        let new = t.new((&who.session, &who.workspace), p["covers"].as_str().unwrap_or("exact"), "approval", by);
+        let done = self.rt.db.tx(|c| {
+            let waits = decide_in(c, a["id"].as_str().unwrap_or(""), "settled", by)?;
+            if waits {
+                grants::add_in(c, &self.rt.host.hostname, &op, new)?;
+            }
+            Ok(waits)
+        })?;
         self.grants_changed(&who.session);
-        Ok(g)
+        Ok(done)
     }
 
     /// What ran because of grants, what waits for a decision, and what was not

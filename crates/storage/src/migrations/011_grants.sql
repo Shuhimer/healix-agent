@@ -40,3 +40,7 @@ CREATE TABLE grant_lists(
 CREATE UNIQUE INDEX one_open_list ON grant_lists(session_id) WHERE status='open';
 
 ALTER TABLE tool_executions ADD COLUMN grant_id TEXT;
+
+-- The work that an approval is for if it came when nobody waited for it any
+-- more, '' before that has begun.
+ALTER TABLE approvals ADD COLUMN task_id TEXT;

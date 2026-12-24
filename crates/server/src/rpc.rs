@@ -500,10 +500,9 @@ impl Server {
             Some("deny") => false,
             _ => bail!("decision must be approve or deny"),
         };
-        if yes && p["grant"].is_object() {
-            self.grant_from_approval(&a, &p["grant"], &conn.user)?;
-        }
-        let done = if yes && p["remember"] == true {
+        let done = if yes && p["grant"].is_object() {
+            self.grant_from_approval(&a, &p["grant"], &conn.user)?
+        } else if yes && p["remember"] == true {
             if a["context"]["rememberable"] != true {
                 bail!("this action can only be approved once at a time");
             }

@@ -257,6 +257,10 @@ pub struct New<'a> {
 
 /// Store a grant. The caller has made sure that a person wants it.
 pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
+    get(db, &db.tx(|c| add_in(c, host, op, n))?)
+}
+/// Together with what else has to be stored with it.
+pub fn add_in(c: &rusqlite::Connection, host: &str, op: &Op, n: New) -> Result<String> {
     if !REACH.contains(&n.reach) {
         bail!("reach must be session, subagents or workspace");
     }
@@ -279,7 +283,7 @@ pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
         Until::Withdrawn => (None, None),
     };
     let id = new_id("grt");
-    db.exec(
+    c.execute(
         "INSERT INTO grants(id,session_id,workspace,host,reach,task_id,tool,covers,fingerprint,operation,risk,summary,source,granted_by,created_at,expires_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
@@ -287,11 +291,11 @@ pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
             op.risk.to_string(), op.summary, n.source, n.by, now(), expires
         ],
     )?;
-    let g = get(db, &id)?;
+    let until = task.as_ref().map_or(expires.as_deref().unwrap_or("withdrawn"), |_| "work");
     let detail =
-        json!({"summary": op.summary, "covers": n.covers, "reach": n.reach, "until": g["until"], "source": n.source});
-    db.audit(&format!("user:{}", n.by), "grant.added", &id, &detail)?;
-    Ok(g)
+        json!({"summary": op.summary, "covers": n.covers, "reach": n.reach, "until": until, "source": n.source});
+    healix_storage::audit_in(c, &format!("user:{}", n.by), "grant.added", &id, &detail)?;
+    Ok(id)
 }
 
 fn public(mut g: Value) -> Value {
@@ -390,6 +394,11 @@ pub fn take(db: &Db, id: &str) -> Result<bool> {
 
 // ---- lists to choose from ----
 
+/// Names what a list held when it was shown.
+pub fn fingerprint_of(id: &str, items: &str) -> String {
+    sha256_hex(format!("{id}\n{items}").as_bytes())
+}
+
 /// Put operations on the open list of a session, or begin one.
 pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Result<Value> {
     let id = db.tx(|c| {
@@ -421,7 +430,7 @@ pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Res
         c.execute(
             "INSERT INTO grant_lists(id,session_id,task_id,items,fingerprint,created_at) VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id, items=excluded.items, fingerprint=excluded.fingerprint, answer=NULL",
-            params![id, session, task, items, sha256_hex(format!("{id}\n{items}").as_bytes()), now()],
+            params![id, session, task, items, fingerprint_of(&id, &items), now()],
         )?;
         Ok(id)
     })?;
