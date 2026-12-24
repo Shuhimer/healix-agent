@@ -21,6 +21,12 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
   that the model notes for itself (`task_create`) stay possible.
 - A subagent never exceeds what applies to the session above it at that moment, however
   deep it is and however that level changed. A session reaches only its own subagents.
+  This also holds for a prompt that a person or a schedule gives to the session of a
+  subagent, for a copy of it, and after a restart of the daemon. If the session above is
+  deleted, nothing runs there any more.
+- An open session has one state in the process. A restart clears what was allowed in it
+  and does not replace it, because a running task and subagents look at it.
+- With `auto_accept_edits`, `interactive` ranks above `supervised`, which still asks.
 - Subagents share the state of their parent. One that starts meanwhile is read-only for
   good, because nobody has agreed to what it was told to do. One from before may
   do again what it could when planning ends.
@@ -36,7 +42,9 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
   is not shown; the model is told which one and where. Joiners are fine inside emoji and
   between letters of scripts that need them. The terminal shows what stands behind the
   marks of a block of code, links as they are, and stars that may belong to a path. If
-  it does not have the text, or not such a text, it offers no yes.
+  it does not have the text, or not such a text, it offers no yes. The same goes for more
+  than five empty lines in a row or a hundred spaces, which would push the beginning off
+  the screen. How many lines the plan has stands above the list.
 - Yes goes back to the profile from before. Accepting edits is a separate yes, offered
   only where it is more than what was permitted. The list starts at the yes that asks
   before changes. It starts at no if a yes permits edits without asking, or if somebody was
@@ -47,10 +55,13 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
 - Work that nobody follows (`run`, background, schedules) gets no answer. Its plan is its
   result, and the session plans on.
 - `defaultMode: "plan"` begins new conversations with planning. The profile after it
-  is that of `healix.policy.profile`. Without that key it is `read_only`, because `plan`
-  alone used to mean just that, and an update must not loosen what somebody has set.
+  is that of `healix.policy.profile` if `healix.policy.plan` is `true`. Otherwise it is
+  `read_only`, whatever the profile says, because up to 0.1.3 the mode was stronger than the
+  profile, and an update must not loosen what somebody has set. That key is new, so no older
+  file has it. A new version number of the file would not tell more, because editing one
+  key does not say what was meant by the others.
   A yes then changes nothing, and the person is told which setting to add. `init` and
-  `config import` write both when the person chooses planning now.
+  `config import` write the key when the person chooses planning now.
 - Whoever changes the mode to more than applies needs control of the session, as for
   an answer. Any operator may lower it, because stopping something must not have to wait.
 - A task that waits for a person takes no place from others. After the answer it waits
@@ -75,7 +86,10 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
 
 Settings that `init --policy read-only` wrote before 0.1.4 have only
 `defaultMode: "plan"`. Conversations now begin with planning there, and still change
-nothing. `init` writes `healix.policy.profile` now.
+nothing. For `read-only` `init` writes `healix.policy.profile` now.
+
+0.1.3 refuses a file with `healix.policy.plan` and names the key. That is better than reading it:
+it would take the mode for one that never changes anything.
 
 A program that already ran when planning began runs on.
 

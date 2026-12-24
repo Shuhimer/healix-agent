@@ -271,6 +271,11 @@ mod tests {
         ] {
             assert_eq!(shown(t), all);
         }
+        // Marks that leave an empty row count as empty lines.
+        for l in ["", "#", "# ", "|", "||", "> ", "` `", "** **", "- ", "\u{a0}", "\u{3000}"] {
+            let t = format!("1. drop it\n{}2. fix it", format!("{l}\n").repeat(3000));
+            assert_eq!(text::gap(&t), Some(2), "{l:?}");
+        }
         // Too wide for columns: every head and every cell is still there.
         let t = format!("| first | {} |\n|--|--|\n| cell | |\n| a | b | c |", "long ".repeat(12));
         let s = shown(&t);

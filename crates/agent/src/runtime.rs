@@ -651,7 +651,10 @@ impl Runtime {
                 // Finish pending reads first if this one may prompt or change something.
                 let ctx = self.ctx(s, ui, cancel, &call);
                 let quiet = self.registry.get(&call.name, &s.workspace).is_some_and(|t| {
-                    t.name != PROPOSE && t.name != ASK && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
+                    t.name != PROPOSE
+                        && t.name != ASK
+                        && call.arguments.is_object()
+                        && !t.assessment(&call.arguments, &ctx).mutates
                 });
                 if !quiet {
                     self.flush(s, &mut batch, ui, cancel).await?;

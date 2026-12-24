@@ -125,7 +125,7 @@ Shift+Tab으로 이 세션의 모드를 바로 바꿉니다. 현재 모드는 �
 없으므로 계획이 결과가 됩니다.
 
 모든 대화를 계획으로 시작하려면 설정에서 `permissions.defaultMode`를 `plan`으로,
-`healix.policy.profile`을 `interactive`로 지정하세요. `plan`만 있으면 이전 버전처럼 읽기만
+`healix.policy.plan`을 `true`로 지정하세요. 앞의 설정만 있으면 이전 버전처럼 읽기만
 허용하므로, 동의해도 아무것도 바뀌지 않습니다.
 
 `/permissions read_only`는 아무것도 바꾸지 않고 계획도 제안하지 않습니다. 질문에 좋습니다.

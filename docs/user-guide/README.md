@@ -43,7 +43,7 @@ next day. In `healix run` and in the background nobody can agree, so the plan is
 the result.
 
 To begin every conversation with planning, set `permissions.defaultMode` to `plan` and
-`healix.policy.profile` to `interactive`. With `plan` alone a yes changes nothing, as in
+`healix.policy.plan` to `true`. With the first alone a yes changes nothing, as in
 earlier versions; see [permission modes](configuration.md#permission-modes).
 
 `/permissions read_only` changes nothing and proposes nothing; good for questions.

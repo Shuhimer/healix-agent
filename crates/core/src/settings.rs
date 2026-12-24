@@ -551,7 +551,10 @@ mod tests {
         for profile in ["interactive", "supervised", "autonomous"] {
             for own in [json!({"profile": profile}), json!({"profile": profile, "plan": false})] {
                 let c = with(own);
-                assert!(c.policy.plan && c.policy.profile == Profile::ReadOnly && c.shared.notes.len() == 1, "{profile}");
+                assert!(
+                    c.policy.plan && c.policy.profile == Profile::ReadOnly && c.shared.notes.len() == 1,
+                    "{profile}"
+                );
             }
             let c = with(json!({"profile": profile, "plan": true}));
             assert!(c.policy.plan && c.policy.profile != Profile::ReadOnly && c.shared.notes.is_empty(), "{profile}");

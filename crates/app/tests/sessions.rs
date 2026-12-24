@@ -173,8 +173,13 @@ fn configuration_and_diagnosis() {
     let v = e.json(&["session", "create", "p"]);
     assert_eq!((&v["planning"], &v["permission_after"]), (&json!(true), &json!("read_only")), "no more than before");
     for told in [e.ok(&["config", "validate"]), e.json(&["doctor"]).to_string()] {
-        assert!(told.contains("healix.policy.profile"), "{told}");
+        assert!(told.contains("healix.policy.plan"), "{told}");
     }
+    // Nor with a profile from before, which this mode overrode.
+    e.ok(&["config", "set", "healix.policy.profile", "autonomous"]);
+    assert_eq!(e.json(&["config", "show"])["healix"]["policy"]["profile"], "read_only");
+    e.ok(&["config", "set", "healix.policy.plan", "true"]);
+    assert_eq!(e.json(&["config", "show"])["healix"]["policy"]["profile"], "autonomous");
     e.ok(&["config", "validate"]);
     assert_eq!(e.json(&["doctor", "--online"])["ok"], true);
     assert_eq!(e.json(&["provider", "test"])[0]["ok"], true);
@@ -239,7 +244,7 @@ fn settings_are_taken_over_from_claude_code_and_from_before() {
     assert!(e.ok(&import).contains("begin with planning"));
     assert_eq!((&policy()["plan"], &policy()["profile"]), (&json!(true), &json!("interactive")));
     // It was here already and may mean that nothing is ever changed.
-    e.ok(&["config", "set", "healix.policy.profile", "null"]);
+    e.ok(&["config", "set", "healix.policy.plan", "null"]);
     assert_eq!(policy()["profile"], "read_only");
     assert!(!e.ok(&import).contains("begin with planning"));
     assert_eq!(policy()["profile"], "read_only");

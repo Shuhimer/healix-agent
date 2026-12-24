@@ -158,9 +158,18 @@ mod tests {
         assert_eq!(now(&of("autonomous", false, false, false)).1, Reply::Plan("no"));
         let c = of("interactive", false, false, false);
         assert_eq!((c.rows[0].0.as_str(), now(&c).1), ("chat.plan.yes_edits_before", Reply::Plan("no")));
+        // Edits are asked about by a rule, which accepting them does not change.
+        let c = of("interactive", false, true, false);
+        assert_eq!(now(&c), ("chat.plan.yes_ask".into(), Reply::Plan("yes")));
         assert_eq!(now(&of("read_only", false, true, false)).0, "chat.plan.yes_read_only");
         // What cannot be seen cannot be agreed to.
-        for text in [json!(null), json!(" "), json!("a\u{202e}b"), json!("a\u{1b}]\nb"), json!(format!("a{}b", "\n".repeat(3000)))] {
+        for text in [
+            json!(null),
+            json!(" "),
+            json!("a\u{202e}b"),
+            json!("a\u{1b}]\nb"),
+            json!(format!("a{}b", "\n".repeat(3000))),
+        ] {
             let q = json!({"id": "q", "plan": {"text": text, "permission_after": "interactive", "asks_after": true}});
             let c = choice(&q, false, |k| k.into()).unwrap();
             assert_eq!(c.rows, [("chat.plan.no".to_string(), Reply::Plan("no"))]);

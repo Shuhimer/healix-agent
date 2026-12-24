@@ -65,21 +65,25 @@ without one would be less safe than what the file asks for.
 | --- | --- |
 | `default` | `interactive`: asks before changes |
 | `acceptEdits` | the same, but edits in the workspace do not ask |
-| `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies; without that key it is `read_only`, so that a yes changes nothing. |
+| `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies, if `healix.policy.plan` is `true`; without that key it is `read_only`, so that a yes changes nothing. |
 | `auto` | `autonomous`: bounded changes in the workspace run, more asks |
 | `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
 | `dontAsk` | what would ask is refused |
 
 For a session that never changes anything, set `healix.policy.profile` to `read_only`
-and leave `defaultMode` out. Until 0.1.3 `plan` meant that, so `plan` alone still
-permits no changes. To have plans carried out, write both:
+and leave `defaultMode` out. Up to 0.1.3 `plan` meant that, whatever the profile was. A
+file from then still permits no changes. To have plans carried out, say so:
 
 ```json
-{"permissions": {"defaultMode": "plan"}, "healix": {"policy": {"profile": "interactive"}}}
+{"permissions": {"defaultMode": "plan"}, "healix": {"policy": {"plan": true}}}
 ```
 
 `healix init --policy plan` and `healix config import` do that. `healix doctor` and
-`healix config validate` say when the profile is missing.
+`healix config validate` say when the key is missing. HEALIX 0.1.3 does not know it and
+refuses such a file with its name; remove the key before you go back to that version.
+
+With `acceptEdits` the profile `interactive` edits without asking, so it permits more than
+`supervised`.
 
 ### Permission rules
 

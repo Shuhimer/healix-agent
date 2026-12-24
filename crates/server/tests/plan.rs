@@ -676,3 +676,15 @@ async fn rules_that_allow_edits_count_for_what_a_yes_leads_to() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_report_is_not_written_while_planning() {
+    let report = call("report_generate", json!({"kind": "daily"}));
+    let c = Case::with(json!([{"when": "go", "step": 0, "tool_calls": [report]}, {"text": "said: {{last}}"}]), |_| {})
+        .await;
+    let r = done(&c, &c.sid, "go").await;
+    assert!(!r["result"].as_str().unwrap().contains("DENIED"), "{r}");
+    c.set(json!({"planning": true})).await;
+    let r = done(&c, &c.sid, "go").await;
+    assert!(r["result"].as_str().unwrap().contains("DENIED: this session is planning"), "{r}");
+}

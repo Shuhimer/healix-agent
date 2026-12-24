@@ -584,8 +584,7 @@ impl Server {
     fn accepts_edits(&self, s: &SessionInfo) -> bool {
         s.profile != Profile::ReadOnly
             && !s.planning
-            && (self.rt.config.policy.auto_accept_edits
-                || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
+            && (self.rt.config.policy.auto_accept_edits || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
     }
 
     fn model_of(&self, s: &SessionInfo) -> Option<String> {

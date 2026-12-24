@@ -19,7 +19,11 @@ impl Slots {
     fn idle(&self, back: bool) -> usize {
         let mut tasks: HashSet<&String> = self.away.values().collect();
         for (_, t) in &self.back {
-            if back { tasks.insert(t) } else { tasks.remove(t) };
+            if back {
+                tasks.insert(t)
+            } else {
+                tasks.remove(t)
+            };
         }
         tasks.len()
     }

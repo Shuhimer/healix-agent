@@ -432,11 +432,13 @@ async fn subagents_of_another_session_are_out_of_reach() {
 
 #[tokio::test]
 async fn a_plan_that_hides_something_is_not_shown() {
+    let pushed = format!("1. delete the database\n{}2. fix a typo", "\n".repeat(3000));
     let hidden = "# Plan\n1. write a file\n\u{1b}]\n2. delete the database";
     let e = env(
         json!([
             {"step": 0, "tool_calls": [call("plan_propose", json!({"plan": hidden}))]},
-            {"step": 1, "tool_calls": [call("plan_propose", json!({"plan": "# Plan\r\n1. 👩‍💻 می‌خواهم"}))]},
+            {"step": 1, "tool_calls": [call("plan_propose", json!({"plan": pushed}))]},
+            {"step": 2, "tool_calls": [call("plan_propose", json!({"plan": "# Plan\r\n1. 👩‍💻 می‌خواهم"}))]},
             {"text": "ok"}
         ]),
         |_| {},
@@ -447,6 +449,7 @@ async fn a_plan_that_hides_something_is_not_shown() {
     assert_eq!(*e.ui.plans.lock().unwrap(), ["# Plan\n1. 👩‍💻 می‌خواهم"], "honest text is");
     let t = e.told(&e.s.id);
     assert!(t.contains("line 3 of the plan has the character U+001B"), "{t}");
+    assert!(t.contains("from line 2 on the plan has so many empty lines"), "{t}");
 }
 
 #[tokio::test]

@@ -237,6 +237,23 @@ mod tests {
     }
 
     #[test]
+    fn emptiness_that_hides_what_stands_before_it_is_found() {
+        let code = "fn a() {\n    if b {\n        c(\n            d\n        )\n    }\n}\n";
+        for ok in ["", "a\n\n\n\n\n\nb", &format!("a{}b", " ".repeat(100)), code, "| a | b |\n|---|---|\n| 1 | 2 |"] {
+            assert_eq!(gap(ok), None, "{ok:?}");
+        }
+        for (bad, line) in [
+            (format!("a\n{}b", "\n".repeat(6)), 2),
+            (format!("a\n{}b", " \t\n".repeat(3000)), 2),
+            (format!("a\n{}b", " ".repeat(5000)), 2),
+            (format!("a{}b", "\t".repeat(26)), 1),
+            (format!("a{}b", "\u{3000}".repeat(51)), 1),
+        ] {
+            assert_eq!(gap(&bad), Some(line));
+        }
+    }
+
+    #[test]
     fn korean_counts_double_width() {
         assert_eq!(width("서버 ok"), 7);
         assert_eq!(width(&pad("서버", 10)), 10);

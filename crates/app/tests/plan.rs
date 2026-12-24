@@ -43,6 +43,8 @@ fn a_plan_is_read_answered_and_carried_out() {
     t.wait("planning (Shift+Tab)");
     t.line("/plan make a note");
     let s = t.wait("Yes, and ask before changes");
+    let (_, after) = s.split_once("The last line of the plan.").unwrap();
+    assert!(after.contains(&format!("The plan above has {} lines.", PLAN.lines().count())), "{s}");
     assert!(s.contains("create note.txt") && s.contains("The last line of the plan."), "the whole plan: {s}");
     assert!(
         s.contains("› 2. Yes, and ask") && s.contains("1. Yes, and accept edits") && s.contains("3. No, keep"),
@@ -149,7 +151,7 @@ fn without_a_person_the_plan_is_what_comes_out() {
     let f = e.home().join("config/settings.json");
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     v["permissions"] = json!({"defaultMode": "plan"});
-    // Without the profile the settings permit only reading, as they always did.
+    // Without the other key the settings permit only reading, as they always did.
     std::fs::write(&f, v.to_string()).unwrap();
     e.ok(&["daemon", "stop"]);
     assert_eq!(e.ok(&["run", "make a note"]).trim(), PLAN);
@@ -211,5 +213,5 @@ fn settings_that_only_read_say_what_to_change() {
     t.wait("planning (Shift+Tab)");
     t.line("make a note");
     let s = t.wait("Yes, but the session stays read only");
-    assert!(s.contains("the settings permit only reading") && s.contains("healix.policy.profile"), "{s}");
+    assert!(s.contains("the settings permit only reading") && s.contains("healix.policy.plan to true"), "{s}");
 }
