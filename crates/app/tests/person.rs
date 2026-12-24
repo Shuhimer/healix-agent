@@ -261,7 +261,9 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     let joined = t.replace("\n  │ ", "");
     assert!(joined.contains("API_KEY=$(touch${IFS}PWNED) true xxx"), "{t}");
     assert!(joined.contains(r"\u{1b}[2K\u{d} [400 spaces] ; tail-of-it"), "{t}");
-    assert!(t.lines().all(|l| !l.starts_with("  │") || l.chars().count() <= 100), "{t}");
+    // A console of Windows has a width of its own here, others count as 100.
+    let most = if cfg!(windows) { 200 } else { 100 };
+    assert!(t.lines().all(|l| !l.starts_with("  │") || l.chars().count() <= most), "{t}");
     assert!(joined.contains("Not everything that this runs can be found") && joined.contains("X-Key"), "{t}");
     settings("echo two");
     e.ok(&["hooks", "forbid"]);
@@ -591,7 +593,8 @@ fn the_first_start_sets_up_from_lists() {
     t.send("compat");
     t.wait("› OpenAI-compatible");
     t.send("\r");
-    t.wait("Ollama");
+    // The list before this one names Ollama as well.
+    t.wait("Where is it?");
     t.send("another");
     t.wait("› Another address");
     t.send("\r");

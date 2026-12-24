@@ -586,7 +586,8 @@ mod tests {
             ("node tools/check", "tools/check.js"),
             ("node ./tools/web", "tools/web/index.js"),
             ("cd a && cd b && ./c.sh", "a/b/c.sh"),
-            (r"sh my\ dir/x.sh", "my dir/x.sh"),
+            // There it separates directories.
+            (if cfg!(windows) { "sh 'my dir/x.sh'" } else { r"sh my\ dir/x.sh" }, "my dir/x.sh"),
             ("sh all/*.sh", "all/one.sh"),
             ("node .", "index.js"),
             ("sh \"$(git rev-parse --show-toplevel)/top.sh\"", "top.sh"),
@@ -638,7 +639,10 @@ mod tests {
         put(&ws.join("a.sh"), "x");
         let at = Places::of(ws);
         let all = |command: &str| runs(&Hook { command: command.into(), ..Default::default() }, &at).1;
-        assert!(all("sh ./a.sh") && all("sh \"$CLAUDE_PROJECT_DIR\"/a.sh"));
+        // The shells of Windows have rules that are not read, so all are in doubt.
+        for c in ["sh ./a.sh", "sh \"$CLAUDE_PROJECT_DIR\"/a.sh"] {
+            assert_eq!(all(c), !cfg!(windows), "{c}");
+        }
         for c in ["echo hi", "sh a.sh && sh $X", "sh a.sh; `cat b`", "/opt/x/check.sh"] {
             assert!(!all(c), "{c}");
         }

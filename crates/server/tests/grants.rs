@@ -1243,3 +1243,68 @@ async fn a_call_that_comes_again_waits_no_longer_than_the_first() {
     assert_eq!(open(&c).await, (1, 1, 0));
     assert!(!c.there("one"));
 }
+
+#[tokio::test]
+async fn a_late_yes_does_not_answer_a_hook_that_asks_by_now() {
+    let work = script(&[says("go", &[sh("touch a.txt")])]);
+    let mut c = Case::with(work, |c| c.policy.approval_timeout_secs = 1).await;
+    let yes = async |c: &Case| {
+        let a = c.pending().await[0].clone();
+        let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"});
+        act(&c.l, "approval.resolve", p).await;
+    };
+    c.unanswered("go").await;
+    yes(&c).await;
+    hooks(&mut c.h.config, &[("PreToolUse", verdict("PreToolUse", json!({"permissionDecision": "ask"})))]);
+    let c = c.restart().await;
+    c.unanswered("go").await;
+    assert!(!c.there("a.txt"), "nobody has seen what the hook asks");
+    yes(&c).await;
+    c.done(&c.typed("go").await).await;
+    assert!(c.there("a.txt"));
+}
+
+#[tokio::test]
+async fn what_runs_without_an_answer_leaves_no_request() {
+    for hook in [true, false] {
+        let work = script(&[says("work", &[sh("touch a.txt")])]);
+        let mut c = Case::with(work, |c| c.policy.approval_timeout_secs = 1).await;
+        c.unanswered("work").await;
+        let old = c.pending().await[0].clone();
+        let c = if hook {
+            let allow = verdict("PermissionRequest", json!({"decision": {"behavior": "allow"}}));
+            hooks(&mut c.h.config, &[("PermissionRequest", allow)]);
+            c.restart().await
+        } else {
+            c
+        };
+        // An order makes its grant when the call comes.
+        c.done(&c.typed(if hook { "work" } else { "work. Run `touch a.txt`." }).await).await;
+        assert!(
+            c.there("a.txt") && c.pending().await.is_empty() && c.list().await.is_null(),
+            "{hook} {}",
+            c.history().await
+        );
+        let p = json!({"id": old["id"], "fingerprint": old["fingerprint"], "decision": "approve"});
+        assert!(c.l.act("approval.resolve", p).await.is_err(), "{hook}: that would be one more run");
+        assert_eq!((c.states("approved"), c.states("denied")), (0, 0));
+        let r = get(&c.l, "grant.report", json!({"session": c.sid})).await;
+        assert_eq!((&r["waiting"], &r["not_done"]), (&json!([]), &json!([])), "{hook}");
+    }
+}
+
+/// The request outlives the wait of its call, so nobody is refused in between.
+#[tokio::test]
+async fn an_answer_counts_until_the_call_has_given_up() {
+    let c = Case::with(script(&[says("go", &[sh("touch a.txt")])]), |c| c.policy.approval_timeout_secs = 1).await;
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let a = c.pending().await[0].clone();
+    let left = |a: &Value, from: &str| {
+        let at = |k: &str| healix_core::parse_time(a[k].as_str().unwrap()).unwrap();
+        (at("expires_at") - at(from)).num_seconds()
+    };
+    assert!(left(&a, "requested_at") > 20, "{a}");
+    c.done(&t).await;
+    assert_eq!((c.states("expired"), c.pending().await.len()), (0, 1));
+}

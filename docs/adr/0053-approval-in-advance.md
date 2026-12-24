@@ -117,6 +117,8 @@ a late answer to this very request, `PermissionRequest` hooks, a person.
   yes to such a question counts only if the reason to ask is the same.
 - A call with a grant leaves no question, so `PermissionRequest` hooks are not run for it. The
   answer of such a hook is for one call. It makes no grant and is no answer of a person.
+- If a call runs while a request for it is still open from before, whether a hook allowed it, a grant or the
+  policy, the request is withdrawn. A later yes would let it run once more.
 - When a granted call starts, it is also looked at whether an allowed guard before it has
   changed. The guard is not run a second time.
 - A decision about the hooks is no answer to a call that asked because of them. A call that waits is
@@ -184,6 +186,8 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | Somebody decides about the hooks while a call asks because of them | judged again; not refused, not on the list |
 | The same after the request was put off | withdrawn, and the model may make the call again |
 | A late yes, but by now a hook wants to be asked | asked |
+| A hook or a grant lets a call run that was put off before | its request ends |
+| An answer at the end of the limit, before the call has noticed it | counts |
 | The session is deleted | its grants and lists end; those of the workspace stay |
 
 ## Not chosen

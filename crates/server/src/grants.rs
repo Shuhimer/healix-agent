@@ -495,7 +495,7 @@ impl Server {
              FROM approvals a WHERE requested_at>=?1 AND status IN ('pending','denied','expired')
              AND (json_extract(context,'$.withdrawn') IS NULL OR json_extract(context,'$.deferred')=1 AND NOT EXISTS (
                SELECT 1 FROM tool_executions e WHERE e.session_id=a.session_id AND e.tool=a.tool AND e.status<>'denied'
-               AND e.summary=json_extract(a.context,'$.summary') AND e.started_at>=a.decided_at))
+               AND e.summary=json_extract(a.context,'$.summary') AND COALESCE(e.finished_at,e.started_at)>=a.decided_at))
              ORDER BY requested_at DESC LIMIT 1000",
             [since],
         )?;
