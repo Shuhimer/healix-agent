@@ -247,6 +247,106 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
     Ok(0)
 }
 
+pub fn hooks_list(l: Lang, v: &Value) -> String {
+    let (theirs, mut own): (Vec<Value>, Vec<Value>) =
+        v["hooks"].as_array().into_iter().flatten().cloned().partition(|h| h["source"] == "project");
+    for h in &mut own {
+        let state = format!("hooks.state.{}", view::cell(&h["state"]));
+        h["state"] = json!(l.t(&state));
+        if h["async"] == true {
+            h["runs"] = json!(format!("{} (async)", h["runs"].as_str().unwrap_or("")));
+        }
+    }
+    let mut t = String::new();
+    if !own.is_empty() || theirs.is_empty() {
+        t = view::list(
+            &json!(own),
+            &[("event", "EVENT"), ("matcher", "MATCHER"), ("source", "FROM"), ("state", "STATE"), ("runs", "RUNS")],
+        );
+    }
+    for h in &own {
+        hook_warnings(l, h, &mut t);
+    }
+    for h in &theirs {
+        if !t.is_empty() {
+            t.push_str("\n\n");
+        }
+        hook_in_full(l, h, &mut t);
+    }
+    for n in v["unused"].as_array().into_iter().flatten() {
+        t.push_str(&view::dim(&format!("\n{}", view::cell(n))));
+    }
+    let p = &v["project"];
+    for f in p["files"].as_array().into_iter().flatten() {
+        t.push_str(&view::dim(&format!("\n{}", l.tf("hooks.file", &[("file", &view::cell(f))]))));
+    }
+    if let Some(e) = p["problem"].as_str() {
+        t.push_str(&view::yellow(&format!("\n{}", l.tf("hooks.problem", &[("why", &view::clean(e))]))));
+    } else if matches!(p["state"].as_str(), Some("unapproved" | "changed")) {
+        t.push_str(&view::yellow(&format!("\n{}", l.t(&format!("hooks.waiting.{}", view::cell(&p["state"]))))));
+    }
+    if p["guard"] == true {
+        t.push_str(&view::yellow(&format!("\n{}", l.t("hooks.guard"))));
+    }
+    t
+}
+
+fn hook_warnings(l: Lang, h: &Value, t: &mut String) {
+    for w in h["warnings"].as_array().into_iter().flatten() {
+        let names = view::cell(&h["kept_back"]);
+        let text =
+            l.tf(&format!("hooks.warn.{}", view::cell(w)), &[("event", &view::cell(&h["event"])), ("names", &names)]);
+        t.push_str(&view::yellow(&format!("\n  ! {text}")));
+    }
+}
+
+/// A hook of a project, of which a person has to see all.
+fn hook_in_full(l: Lang, h: &Value, t: &mut String) {
+    let text = |v: &Value| match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        v => v.as_str().unwrap_or("").to_string(),
+    };
+    let state = l.t(&format!("hooks.state.{}", view::cell(&h["state"])));
+    let aside = if h["async"] == true { " · async" } else { "" };
+    t.push_str(&format!("{} · {state}{aside}", view::bold(&view::cell(&h["event"]))));
+    t.push_str(&view::block(&text(&h["runs"]), view::width()));
+    for k in ["matcher", "if", "variables", "headers", "file"] {
+        let v = text(&h[k]);
+        if !v.is_empty() {
+            t.push_str(&format!("\n  {}", l.t(&format!("hooks.field.{k}"))));
+            t.push_str(&view::block(&v, view::width()));
+        }
+    }
+    hook_warnings(l, h, t);
+}
+
+async fn hooks(link: &Link, cmd: HooksCmd, out: &Out<'_>) -> Result<i32> {
+    let l = out.lang;
+    let v = link.get("hooks.list", out.place.clone()).await?;
+    let (allow, yes) = match cmd {
+        HooksCmd::List => {
+            out.put(&v, |v| hooks_list(l, v));
+            return Ok(0);
+        }
+        HooksCmd::Allow { yes } => (true, yes),
+        HooksCmd::Forbid => (false, true),
+    };
+    let p = &v["project"];
+    if p.is_null() {
+        bail!("{}", l.t("hooks.none"));
+    }
+    let theirs: Vec<&Value> =
+        v["hooks"].as_array().into_iter().flatten().filter(|h| h["source"] == "project").collect();
+    let q = format!("{}\n{}", hooks_list(l, &json!({"hooks": theirs, "project": p})), l.t("hooks.ask"));
+    if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
+        bail!(Exit(exit::USAGE, "not allowed; confirm, or use --yes".into()));
+    }
+    let p = json!({"fingerprint": p["fingerprint"], "allow": allow});
+    let v = link.act("hooks.decide", merge(out.place.clone(), p)).await?;
+    out.done(&v, &l.t(if allow { "hooks.allowed" } else { "hooks.refused" }));
+    Ok(0)
+}
+
 /// Let a person change a text in their editor. `None` if it stays the same.
 pub fn edit(text: &str) -> Result<Option<String>> {
     let set = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.trim().is_empty()));
@@ -970,6 +1070,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             MemoryCmd::Delete { id } => act!("memory.delete", json!({"id": id}), "deleted"),
         },
         Op::Mcp { cmd } => return mcp(link, cmd, out).await,
+        Op::Hooks { cmd } => return hooks(link, cmd.unwrap_or(HooksCmd::List), out).await,
         Op::Commands => get!("command.list", out.place.clone(), commands),
         Op::Tools => get!("tool.list", json!({}), |v| view::list(
             v,

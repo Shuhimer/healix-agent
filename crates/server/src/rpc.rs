@@ -43,6 +43,7 @@ pub const CAPABILITIES: &[&str] = &[
     "undo",
     "shell",
     "mcp",
+    "hooks",
     "models",
     "files",
     "accept_edits",
@@ -81,8 +82,10 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find"
-        | "grant.list" | "grant.check" | "grant.report" | "instruction.list" | "agent.definitions" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list" | "model.list"
+        | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list" | "agent.definitions" => {
+            Read
+        }
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -149,6 +152,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.rewind"
         | "session.shell"
         | "mcp.decide"
+        | "hooks.decide"
         | "mcp.test"
         | "instruction.decide"
         | "provider.reload" => Write,
@@ -853,6 +857,9 @@ impl Server {
                 self.set_state(&i.id, "stopped")?;
                 self.interrupt_session(&i.id, &conn.user);
                 self.stop_processes(&i.id).await;
+                if let Some(s) = self.opened(&i.id) {
+                    self.session_ended(&s, "other", "stop");
+                }
                 self.summary(&self.rt.sessions.get(&i.id)?)?
             }
             "session.archive" | "session.restore" => {
@@ -862,6 +869,9 @@ impl Server {
                     self.require_quiet(&i.id)?;
                 }
                 self.rt.sessions.archive(&i.id, archive)?;
+                if let Some(s) = self.opened(&i.id).filter(|_| archive) {
+                    self.session_ended(&s, "other", "archive");
+                }
                 self.changed(&i.id, "session.updated")?;
                 self.summary(&self.rt.sessions.get(&i.id)?)?
             }
@@ -872,9 +882,12 @@ impl Server {
                 }
                 self.require_quiet(&i.id)?;
                 self.stop_processes(&i.id).await;
-                lock(&self.open).remove(&i.id);
+                let open = lock(&self.open).remove(&i.id);
                 self.rt.sessions.delete(&i.id)?;
                 healix_agent::grants::forget(&self.rt.db, &i.id, &conn.user)?;
+                if let Some(s) = open {
+                    self.session_ended(&s, "other", "delete");
+                }
                 lock(&self.planning).remove(&i.id);
                 self.hub.emit("", None, "session.deleted", json!({"id": i.id, "name": i.label()}));
                 json!({"deleted": i.id, "workspace_kept": i.workspace})
@@ -1171,6 +1184,22 @@ impl Server {
                 let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
                 self.rt.db.audit(&format!("user:{}", conn.user), "mcp.decide", s("name"), &what)?;
                 json!({"name": s("name"), "allow": yes})
+            }
+            "hooks.list" => healix_agent::project_hooks::status(&self.rt, &place()?).await,
+            // Whether the hooks in the settings of a project may run.
+            "hooks.decide" => {
+                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let (rt, dir, user) = (self.rt.clone(), place()?, conn.user.clone());
+                let ws = dir.clone();
+                let fingerprint = s("fingerprint").to_string();
+                let answer = move || {
+                    healix_agent::project_hooks::answer(&rt, &dir, &fingerprint, yes, &user)?;
+                    healix_agent::grants::without_reason(&rt.db)
+                };
+                let over =
+                    aside(healix_agent::project_hooks::WAITING, "decide hooks", &ws, answer).await.context(LATE)??;
+                self.withdraw_questions(&over)?;
+                json!({"allow": yes})
             }
 
             // Files with instructions, and why others are not taken in.

@@ -1008,7 +1008,197 @@ async fn the_whole_request_counts_for_the_room() {
     assert!((1.0..2.0).contains(&share) && (u.shorten_at as f64) < room, "{u:?}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn what_hooks_add_stands_at_the_end() {
+    let (url, seen) = serve(|b| {
+        let said = b["messages"].as_array().unwrap().iter().rev().filter_map(|m| m["content"].as_str());
+        match said.into_iter().find(|t| !t.starts_with("[System notice")) {
+            Some("look") => call("list_directory", json!({})),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = json!({"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "echo started $$"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "date +%N"},
+            {"type": "command", "async": true, "command": "echo beside $$"}]}],
+        "PostToolUse": [{"hooks": [{"type": "command", "command": "echo formatted >&2; exit 2"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "grep -q '\"stop_hook_active\":false' && { echo more >&2; exit 2; }; exit 0"}]}],
+        "PreCompact": [{"hooks": [{"type": "command", "command": "echo keep the ports"}]}]
+    }});
+    let mut c = Config::parse_toml(
+        &format!("[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\nsupports_streaming=false\n"),
+        &dir.path().join("c.toml"),
+    )
+    .unwrap();
+    c.shared = healix_core::settings::parse(&hooks.to_string(), &dir.path().join("settings.json")).unwrap().shared;
+    let paths = Paths::under(&dir.path().join("home"));
+    paths.ensure().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = Db::open(&paths.database()).unwrap();
+    let rt = Runtime::new(c, paths, db).unwrap();
+    let s = rt.create_session("chat", &ws).unwrap();
+    for t in ["look", "one", "look", "two", "three"] {
+        turn(&rt, &s, t).await;
+    }
+    context::compact(&rt, &s, "default", Some("names"), &CancellationToken::new()).await.unwrap().unwrap();
+    let v = seen.lock().unwrap().clone();
+    assert!(v.len() > 10, "with the rounds that a hook asked for");
+    for w in v.windows(2) {
+        goes_on(&w[0], &w[1], "with hooks");
+    }
+    let q = last(v.last().unwrap())["content"].as_str().unwrap().to_string();
+    assert!(q.find("Compact this").unwrap() < q.find("keep the ports").unwrap(), "{q}");
+    let all = v.last().unwrap().to_string();
+    assert!(all.contains("started") && all.contains("formatted") && all.contains("beside"), "{all}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hooks_and_instructions_are_told_together() {
+    let (url, seen) = serve(|b| {
+        let all = b["messages"].as_array().unwrap();
+        let asked = all.iter().rposition(|m| m["role"] == "user" && m["content"].to_string().contains("open "));
+        let done = asked.is_some_and(|n| all[n..].iter().any(|m| m["role"] == "tool"));
+        match last(b)["content"].as_str().unwrap_or("") {
+            t if t.contains("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ if asked.is_some() && !done => call("read", json!({"path": "api/x.txt"})),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "x").unwrap();
+    let print = "printf 'formatted\n# Instructions for files in api/\n' >&2; exit 2";
+    let hooks = json!({"hooks": {
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "date +%N"}]}],
+        "PostToolUse": [{"hooks": [{"type": "command", "command": print}]}]
+    }});
+    let mut c = Config::parse_toml(
+        &format!("[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\nsupports_streaming=false\n"),
+        &dir.path().join("c.toml"),
+    )
+    .unwrap();
+    c.shared = healix_core::settings::parse(&hooks.to_string(), &dir.path().join("settings.json")).unwrap().shared;
+    let paths = Paths::under(&dir.path().join("home"));
+    paths.ensure().unwrap();
+    let db = Db::open(&paths.database()).unwrap();
+    let rt = Runtime::new(c, paths, db).unwrap();
+    let s = rt.create_session("chat", &ws).unwrap();
+    for t in ["hello", "open it", "open it", "one"] {
+        turn(&rt, &s, t).await;
+    }
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "hooks and instructions"));
+    // The result, what the hook says about it, and then the rules.
+    let all = v.last().unwrap()["messages"].to_string();
+    let first = |w: &str| all.find(w).unwrap_or_else(|| panic!("{w}: {all}"));
+    assert!(first("tool_call_id") < first("formatted") && first("formatted") < first("API RULE"), "{all}");
+    assert_eq!((all.matches("API RULE").count(), all.matches("formatted").count()), (1, 2), "{all}");
+    // What the hook printed does not count for the rules.
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    let from = seen.lock().unwrap().len();
+    for t in ["two", "open it"] {
+        turn(&rt, &s, t).await;
+    }
+    let v = seen.lock().unwrap()[from..].to_vec();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "after compacting"));
+    assert_eq!(v.last().unwrap()["messages"].to_string().matches("API RULE").count(), 1);
+}
+
 /// What the conversation of `v` says, without the instructions at its beginning.
+/// A result, what a hook says about it, rules of the directory, and what a
+/// person approved or withdrew meanwhile.
+#[cfg(unix)]
+#[tokio::test]
+async fn everything_that_is_told_stands_at_the_end() {
+    use healix_agent::grants::{self, Caller, New, Until};
+    /// Withdraws a grant when it is used, and tells it as the daemon does.
+    struct Withdraws(Arc<Runtime>, Arc<session::Session>);
+    #[async_trait]
+    impl Ui for Withdraws {
+        fn event(&self, e: AgentEvent) {
+            if let AgentEvent::Granted { grant, .. } = e {
+                grants::withdraw(&self.0.db, &grant, "me").unwrap();
+                self.1.live().inbox.push("the operator withdrew it".into());
+            }
+        }
+        async fn approve(&self, _: &ApprovalRequest) -> Approval {
+            Approval::Deny
+        }
+        async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+            None
+        }
+    }
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("") {
+        t if t.contains("approved in advance") => {
+            let mut a = call("read", json!({"path": "api/x.txt"}));
+            let b = call("exec", json!({"program": "unknown-tool"}));
+            a["tool_calls"].as_array_mut().unwrap().push(b["tool_calls"][0].clone());
+            a
+        }
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "the text").unwrap();
+    let say = |t: &str| json!([{"hooks": [{"type": "command", "command": format!("echo {t} >&2; exit 2")}]}]);
+    let stop = "grep -q '\"stop_hook_active\":false' && { echo one more >&2; exit 2; }; exit 0";
+    let hooks = json!({"hooks": {"PostToolUse": say("formatted"), "PostToolUseFailure": say("noticed"),
+        "Stop": [{"hooks": [{"type": "command", "command": stop}]}]}});
+    let mut c = Config::parse_toml(
+        &format!("[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\nsupports_streaming=false\n"),
+        &dir.path().join("c.toml"),
+    )
+    .unwrap();
+    c.shared = healix_core::settings::parse(&hooks.to_string(), &dir.path().join("settings.json")).unwrap().shared;
+    let paths = Paths::under(&dir.path().join("home"));
+    paths.ensure().unwrap();
+    let db = Db::open(&paths.database()).unwrap();
+    let rt = Runtime::new(c, paths, db).unwrap();
+    let s = rt.create_session("chat", &ws).unwrap();
+    turn(&rt, &s, "hello").await;
+    let ctx = healix_agent::tool::ToolCtx {
+        rt: rt.clone(),
+        session: s.clone(),
+        ui: Arc::new(Quiet),
+        cancel: CancellationToken::new(),
+        call_id: "c".into(),
+    };
+    let op = grants::look_at(&ctx, "exec", &json!({"program": "unknown-tool"})).await.unwrap();
+    let c = Caller::of(&s);
+    let (session, workspace) = (c.session.as_str(), c.workspace.as_str());
+    let until = Until::Withdrawn;
+    let n = New { session, workspace, reach: "session", covers: "exact", until, source: "list", by: "me" };
+    let g = grants::add(&rt.db, &rt.host.hostname, &op, n).unwrap();
+    s.live().inbox.push("the operator approved in advance: unknown-tool".into());
+    let ui = Arc::new(Withdraws(rt.clone(), s.clone()));
+    rt.run_turn(&s, "go", ui, &CancellationToken::new()).await.unwrap();
+    turn(&rt, &s, "bye").await;
+    let v = seen.lock().unwrap().clone();
+    for w in v.windows(2) {
+        assert_eq!(goes_on(&w[0], &w[1], "all of it"), 0, "no tool comes or goes");
+    }
+    let all = v.last().unwrap()["messages"].to_string();
+    let order = ["approved in advance", "the text", "formatted", "noticed", "API RULE", "one more"];
+    let at: Vec<_> = order.iter().map(|w| all.rfind(w).unwrap_or_else(|| panic!("{w}: {all}"))).collect();
+    assert!(at.is_sorted(), "{at:?} {all}");
+    assert!(all.find("withdrew it").unwrap() > at[3], "{all}");
+    for w in ["the text", "formatted", "noticed", "API RULE", "withdrew it", "approved in advance"] {
+        assert_eq!(all.matches(w).count(), 1, "{w}: {all}");
+    }
+    assert_eq!(grants::get(&rt.db, g["id"].as_str().unwrap()).unwrap()["uses"], 1);
+}
+
 fn said(v: &Value) -> String {
     v["messages"].as_array().unwrap()[1..].iter().map(Value::to_string).collect()
 }
@@ -1390,8 +1580,7 @@ async fn calls_that_touch_no_file_say_nothing_about_a_disk() {
     assert_eq!((count(), all().matches("API RULE").count()), (2, 1), "it is over, once: {}", all());
 }
 
-/// Every look at the rules of a project opens a pipe that nobody writes to.
-#[cfg(unix)]
+/// Every look at the rules of a project waits for a disk that is gone.
 #[tokio::test]
 async fn a_dead_project_keeps_neither_the_person_nor_other_projects_waiting() {
     let (url, seen) = serve(|_| json!({"content": "ok"})).await;
@@ -1416,8 +1605,13 @@ async fn a_dead_project_keeps_neither_the_person_nor_other_projects_waiting() {
     let first = || seen.lock().unwrap().last().unwrap()["messages"][0].to_string();
     let mine = ["MY RULE", "MY NOTES", "my-agent"];
     let (dead, well) = (dir.path().join("dead"), dir.path().join("well"));
-    let pipe = dead.join(".git");
-    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    static BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let gone = |ws: &Path| {
+        while ws.ends_with("dead") && !BACK.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert!(rt.policy.looking.set(gone).is_ok());
     for n in 0..4 {
         let s = rt.create_session("chat", &dead).unwrap();
         turn(&rt, &s, "hello").await;
@@ -1434,6 +1628,5 @@ async fn a_dead_project_keeps_neither_the_person_nor_other_projects_waiting() {
         assert!(!first().contains("# Files that do not answer"), "{n}: {}", first());
     }
     // Let the calls end that still wait.
-    std::fs::rename(&pipe, dead.join("pipe")).unwrap();
-    let _ = std::fs::OpenOptions::new().read(true).write(true).open(dead.join("pipe"));
+    BACK.store(true, SeqCst);
 }

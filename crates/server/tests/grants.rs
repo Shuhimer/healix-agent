@@ -20,6 +20,15 @@ fn says(when: &str, calls: &[Value]) -> Vec<Value> {
     v.push(json!({"when": when, "step": calls.len(), "text": "said: {{last}}"}));
     v
 }
+/// A call that waits until the test opens the gate.
+fn gate() -> Value {
+    call("read", json!({"path": "gate"}))
+}
+fn gated(c: &mut healix_core::Config) {
+    let wait = "while [ ! -e gate ]; do sleep 0.02; done; rm gate";
+    let h = Hook { kind: "command".into(), command: wait.into(), ..Default::default() };
+    c.shared.hooks.insert("PreToolUse".into(), vec![HookGroup { matcher: Some("Read".into()), hooks: vec![h] }]);
+}
 fn script(parts: &[Vec<Value>]) -> Value {
     json!(parts.concat())
 }
@@ -63,7 +72,10 @@ impl Case {
         let r = until(&self.l, t, &["waiting_for_approval", "completed", "failed"]).await;
         assert_ne!(r["state"], "failed", "{r}");
         if r["state"] == "completed" {
-            return false;
+            // It may have been put off already.
+            let e =
+                get(&self.l, "event.query", json!({"filter": {"session": self.sid, "kinds": ["approval.requested"]}}));
+            return e.await.as_array().unwrap().iter().any(|e| e["task"] == t);
         }
         act(&self.l, "task.cancel", json!({"id": t})).await;
         until(&self.l, t, &["cancelled"]).await;
@@ -103,6 +115,9 @@ impl Case {
     async fn unanswered(&self, prompt: &str) -> Value {
         self.done(&self.typed(prompt).await).await;
         self.list().await
+    }
+    fn open_gate(&self) {
+        std::fs::write(self.h.a().join("gate"), "").unwrap();
     }
     fn there(&self, f: &str) -> bool {
         self.h.a().join(f).exists()
@@ -625,20 +640,16 @@ async fn a_withdrawn_command_of_the_prompt_is_asked_again() {
 
 #[tokio::test]
 async fn an_addition_can_name_and_forbid() {
-    // The first call takes long enough for something to be added.
+    // The first call waits until something is added.
     let more = |when: &str| says(when, &[sh("touch a.txt")]);
-    let work = script(&[
-        more("next"),
-        more("halt"),
-        says("work", &[call("exec", sleeper(1)), sh("touch a.txt")]),
-        more("Then"),
-    ]);
-    let c = Case::with(work, |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
+    let work = script(&[more("next"), more("halt"), says("work", &[gate(), sh("touch a.txt")]), more("Then")]);
+    let c = Case::with(work, gated).await;
     let send = async |first: &str, more: &str, typed: Option<&str>| {
         let t = c.typed(first).await;
         until(&c.l, &t, &["running"]).await;
         let p = json!({"session": c.sid, "prompt": more, "typed": typed, "join": true});
         let j = id(&act(&c.l, "task.submit", p).await);
+        c.open_gate();
         let asked = c.asked(&t).await;
         until(&c.l, &j, &["completed"]).await;
         asked
@@ -673,15 +684,16 @@ async fn an_answer_and_a_prompt_that_waits_end_it_too() {
     let c = Case::with(
         script(&[
             says("cargo doc", &[ask, sh("rm -rf build")]),
-            says("cargo test", &[plan, sh("rm -rf build")]),
+            says("cargo test", &[plan, gate(), sh("rm -rf build")]),
             says("halt", &[]),
-            says("rm -rf", &[call("exec", sleeper(1)), sh("rm -rf build")]),
+            says("rm -rf", &[gate(), sh("rm -rf build")]),
         ]),
-        |c| c.shared.allow = vec!["Bash(sleep *)".into()],
+        gated,
     )
     .await;
     let eye = link(&c.s, "eye", Role::Observer).await;
     let question = async || get(&eye, "session.attach", json!({"session": c.sid, "tail": 0})).await["question"].clone();
+    c.open_gate();
     assert!(!c.asked(&c.typed("Run `rm -rf build`.").await).await);
     for text in [json!("No. Do not run rm -rf build."), json!("yes"), Value::Null] {
         let t = c.typed("Run `rm -rf build`. Run `cargo doc`.").await;
@@ -700,12 +712,14 @@ async fn an_answer_and_a_prompt_that_waits_end_it_too() {
         let p = json!({"session": c.sid, "id": q["id"], "fingerprint": q["plan"]["fingerprint"], "answer": answer, "text": text});
         act(&c.l, "plan.answer", p).await;
         act(&c.l, "session.update", json!({"session": c.sid, "planning": false})).await;
+        c.open_gate();
         assert_eq!(c.asked(&t).await, asked, "{answer} {text}");
     }
     // It does not join, but it is said already.
     let t = c.typed("Run `rm -rf build`.").await;
     until(&c.l, &t, &["running"]).await;
     let next = c.typed("halt").await;
+    c.open_gate();
     assert!(c.asked(&t).await);
     c.done(&next).await;
     // What another agent sends is not said by a person.
@@ -718,15 +732,17 @@ async fn an_answer_and_a_prompt_that_waits_end_it_too() {
         ..Default::default()
     };
     c.s.submit(other).unwrap();
+    c.open_gate();
     assert!(!c.asked(&t).await);
 }
 
 /// The grant is there and was used already.
 #[tokio::test]
 async fn what_is_said_later_holds_back_what_ran_before() {
-    let calls = [sh("touch a.txt"), call("exec", sleeper(1)), sh("touch a.txt")];
-    let c = Case::with(script(&[says("work", &calls)]), |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
+    let calls = [sh("touch a.txt"), gate(), sh("touch a.txt")];
+    let c = Case::with(script(&[says("work", &calls)]), gated).await;
     let order = "work. Run `touch a.txt`.";
+    c.open_gate();
     assert!(!c.asked(&c.typed(order).await).await);
     let t = c.typed(order).await;
     for _ in 0..200 {
@@ -737,6 +753,7 @@ async fn what_is_said_later_holds_back_what_ran_before() {
     }
     let add = "work: do not publish yet";
     act(&c.l, "task.submit", json!({"session": c.sid, "prompt": add, "typed": add, "join": true})).await;
+    c.open_gate();
     assert!(c.asked(&t).await);
 }
 
@@ -1023,4 +1040,206 @@ async fn a_plan_can_bring_its_list() {
     c.done(&t).await;
     assert!(c.there("a.txt"));
     assert!(c.history().await.contains("The operator agreed to this plan"));
+}
+
+/// Hooks of the operator, each with a command.
+fn hooks(c: &mut healix_core::Config, all: &[(&str, String)]) {
+    for (event, command) in all {
+        let h = Hook { kind: "command".into(), command: command.clone(), ..Default::default() };
+        c.shared.hooks.insert((*event).into(), vec![HookGroup { matcher: None, hooks: vec![h] }]);
+    }
+}
+fn verdict(event: &str, what: Value) -> String {
+    let mut o = json!({"hookEventName": event});
+    for (k, v) in what.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    format!("echo x >> {event}; echo '{}'", json!({"hookSpecificOutput": o}))
+}
+
+#[tokio::test]
+async fn hooks_before_a_grant_and_answers_after_it() {
+    let begin = async |all: &[(&str, String)], grant: bool| {
+        let mut c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+        if grant {
+            c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
+        }
+        hooks(&mut c.h.config, all);
+        c.restart().await
+    };
+    let yes = || ("PermissionRequest", verdict("PermissionRequest", json!({"decision": {"behavior": "allow"}})));
+    let guard = |d: &str| ("PreToolUse", verdict("PreToolUse", json!({"permissionDecision": d})));
+    let count = |c: &Case, f: &str| std::fs::read_to_string(c.h.a().join(f)).unwrap_or_default().lines().count();
+
+    // A guard that says no or fails stands above the grant, and nobody is asked.
+    for g in [guard("deny"), ("PreToolUse", "exit 1".into())] {
+        let c = begin(&[g, yes()], true).await;
+        c.done(&c.typed("go").await).await;
+        assert!(!c.there("a.txt") && c.audited("grant.used") == 0 && count(&c, "PermissionRequest") == 0);
+    }
+    // What a guard wants to be asked is for a person: neither the grant nor
+    // another hook answers it.
+    let c = begin(&[guard("ask"), yes()], true).await;
+    assert!(c.asks("go").await);
+    assert_eq!((c.there("a.txt"), c.audited("grant.used")), (false, 0));
+    // With a grant there is no question left.
+    let c = begin(&[("PreToolUse", "true".into()), yes()], true).await;
+    c.done(&c.send("go", Some("")).await).await;
+    assert_eq!((c.there("a.txt"), c.audited("grant.used"), count(&c, "PermissionRequest")), (true, 1, 0));
+    // The answer of a hook is for one call and leaves nothing.
+    let c = begin(&[yes()], false).await;
+    for n in 1..=2 {
+        c.done(&c.send("go", Some("")).await).await;
+        assert_eq!((c.there("a.txt"), count(&c, "PermissionRequest")), (true, n));
+    }
+    assert!(c.grants().await.is_empty() && c.list().await.is_null() && c.states("approved") == 0);
+}
+
+/// A project whose hook before calls was allowed.
+async fn guarded(script: Value, timeout: u64) -> Case {
+    let c = Case::with(script, |c| {
+        c.policy.approval_timeout_secs = timeout;
+        c.policy.auto_accept_edits = true;
+    })
+    .await;
+    guard(&c, "exit 0");
+    decide(&c, true).await;
+    c
+}
+fn guard(c: &Case, command: &str) {
+    let hooks =
+        json!({"hooks": {"PreToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": command}]}]}});
+    std::fs::create_dir_all(c.h.a().join(".claude")).unwrap();
+    std::fs::write(c.h.a().join(".claude/settings.json"), hooks.to_string()).unwrap();
+}
+async fn decide(c: &Case, allow: bool) {
+    let v = get(&c.l, "hooks.list", json!({"session": c.sid})).await;
+    let p = json!({"session": c.sid, "fingerprint": v["project"]["fingerprint"], "allow": allow});
+    act(&c.l, "hooks.decide", p).await;
+}
+fn write(path: &str) -> Value {
+    call("write", json!({"path": path, "content": "x"}))
+}
+
+#[tokio::test]
+async fn a_decision_about_hooks_is_no_answer_to_a_call() {
+    let c = guarded(script(&[says("go", &[write("one"), sh("touch two")])]), 60).await;
+    guard(&c, "exit 0; true");
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let first = c.pending().await[0].clone();
+    assert!(first["reason"].as_str().unwrap().contains("a hook that you allowed"), "{first}");
+    decide(&c, true).await;
+    // The call is judged again and made. The next question waits as the first
+    // one did, because nobody has left one unanswered.
+    let next = loop {
+        match c.pending().await.first() {
+            Some(a) if a["id"] != first["id"] => break a.clone(),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    assert!(c.there("one") && next["context"]["deferred"].is_null() && c.list().await.is_null(), "{next}");
+    assert_eq!((c.states("denied"), c.audited("approval.withdrawn")), (0, 1));
+    let r = get(&c.l, "grant.report", json!({"session": c.sid})).await;
+    assert_eq!(r["not_done"], json!([]), "it was made");
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+}
+
+#[tokio::test]
+async fn a_decision_about_hooks_takes_back_what_was_put_off() {
+    let work = script(&[says("go", &[write("one"), sh("touch two")]), says("again", &[write("one")])]);
+    let c = guarded(work.clone(), 1).await;
+    guard(&c, "exit 0; true");
+    let l = c.unanswered("go").await;
+    assert_eq!(l["items"].as_array().unwrap().len(), 2, "{l}");
+    assert_eq!((&l["items"][0]["grantable"], &l["items"][1]["grantable"]), (&json!(false), &json!(true)));
+    decide(&c, true).await;
+    // Only the question that is left is on the list, and nothing was refused.
+    let l = c.list().await;
+    let left: Vec<_> = l["items"].as_array().unwrap().iter().map(|i| i["summary"].as_str().unwrap()).collect();
+    assert_eq!((left, c.states("denied"), c.pending().await.len()), (vec!["touch two"], 0, 1));
+    let told = c.history().await;
+    assert_eq!(told.matches("neither approved nor refused").count(), 1, "{told}");
+    assert!(!told.contains("did not approve what waited"), "{told}");
+    let status = async || {
+        let r = get(&c.l, "grant.report", json!({"session": c.sid})).await;
+        r["not_done"].as_array().unwrap().iter().map(|a| a["status"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(status().await, ["withdrawn"]);
+    c.done(&c.typed("again").await).await;
+    assert!(c.there("one") && status().await.is_empty(), "made by now");
+    let e = get(&c.l, "event.query", json!({"filter": {"session": c.sid}})).await;
+    let n = |k: &str| e.as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
+    assert_eq!((n("approval.requested"), n("approval.resolved")), (2, 1));
+
+    // Without such a decision a late yes is for exactly that question.
+    let c = guarded(work, 1).await;
+    guard(&c, "exit 0; true");
+    let l = c.unanswered("go").await;
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    assert!(c.grants().await.is_empty(), "only this one call");
+    c.done(&c.typed("again").await).await;
+    assert!(c.there("one"));
+    std::fs::remove_file(c.h.a().join("one")).unwrap();
+    assert!(c.asked(&c.typed("again").await).await);
+}
+
+/// The request of the first time is still open when the call comes again.
+#[tokio::test]
+async fn a_call_that_comes_again_waits_no_longer_than_the_first() {
+    let work = || script(&[says("go", &[sh("touch a.txt")])]);
+    let nightly = |c: &Case| {
+        let s = healix_server::Submit {
+            session: c.sid.clone(),
+            prompt: "go".into(),
+            origin: "schedule:nightly".into(),
+            ..Default::default()
+        };
+        id(&c.s.submit(s).unwrap())
+    };
+    let open = async |c: &Case| {
+        let l = c.list().await;
+        (c.pending().await.len(), l["items"].as_array().unwrap().len(), c.states("denied"))
+    };
+    for person in [true, false] {
+        let c = Case::with(work(), |c| c.policy.approval_timeout_secs = 1).await;
+        for _ in 0..3 {
+            let t = if person { c.typed("go").await } else { nightly(&c) };
+            assert!(c.done(&t).await.contains("NOT APPROVED: nobody"));
+            assert_eq!(open(&c).await, (1, 1, 0), "one request, whoever asks");
+        }
+        let said = c.history().await;
+        // Only somebody who may be there is waited for again. The answer
+        // repeats what the call gave.
+        assert_eq!(said.matches("nobody is there to decide").count(), if person { 0 } else { 4 }, "{said}");
+    }
+
+    // Whoever stops their work does not refuse what other work has left open.
+    let c = Case::with(work(), |c| c.policy.approval_timeout_secs = 3).await;
+    c.done(&nightly(&c)).await;
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+    until(&c.l, &t, &["cancelled"]).await;
+    assert_eq!(open(&c).await, (1, 1, 0));
+    let a = &c.pending().await[0]["context"];
+    assert_eq!((&a["deferred"], &a["caller"]["attended"]), (&json!(true), &json!(false)));
+    // Of its own it takes back what it asked.
+    let c = Case::new(work()).await;
+    assert!(c.asks("go").await);
+    assert_eq!((c.pending().await.len(), c.states("denied")), (0, 1));
+
+    // Judged again after a decision about the hooks, it waits as long again.
+    let c = guarded(script(&[says("go", &[write("one")])]), 2).await;
+    guard(&c, "exit 0; true");
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let ask = r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#;
+    guard(&c, ask);
+    decide(&c, true).await;
+    for t in [t, c.typed("go").await] {
+        assert!(c.done(&t).await.contains("NOT APPROVED"));
+    }
+    assert_eq!(open(&c).await, (1, 1, 0));
+    assert!(!c.there("one"));
 }

@@ -168,6 +168,9 @@ pub struct PolicyEngine {
     rules: Mutex<HashMap<PathBuf, Known>>,
     /// The person's rules for files that are in no workspace.
     own: Rules,
+    /// Before each look at the rules of a workspace. Only tests wait here, as
+    /// for a disk that is gone.
+    pub looking: std::sync::OnceLock<fn(&Path)>,
 }
 
 fn quotable(r: &Rules, p: &Path) -> bool {
@@ -208,6 +211,7 @@ impl PolicyEngine {
             db,
             rules: Default::default(),
             own,
+            looking: Default::default(),
         })
     }
 
@@ -215,6 +219,9 @@ impl PolicyEngine {
     /// while this process runs but not take any back, because the agent works
     /// where these files are.
     fn rules(&self, workspace: &Path) -> Arc<Result<Rules, String>> {
+        if let Some(wait) = self.looking.get() {
+            wait(workspace);
+        }
         let files = rules::project_files(workspace);
         let stamp: Vec<_> =
             files.iter().map(|f| f.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect();
@@ -229,7 +236,7 @@ impl PolicyEngine {
             let mut r = Rules::new(&self.config.shared, workspace)?;
             r.add(&earlier.0, &earlier.1, workspace)?;
             for f in &files {
-                match std::fs::read_to_string(f) {
+                match rules::read_small(f) {
                     Ok(s) => r.restrict(&s, workspace).map_err(|e| format!("{}: {e}", f.display()))?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(format!("{}: {e}", f.display())),
@@ -394,6 +401,10 @@ impl PolicyEngine {
         }
         if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
             let reason = "changes the settings of an agent".into();
+            return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+        }
+        if crate::project_hooks::touches(&self.db, workspace, a) {
+            let reason = "changes what a hook runs".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
         if let Some(r) = rules.asks(tool, a) {

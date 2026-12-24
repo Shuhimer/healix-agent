@@ -358,6 +358,17 @@ healix report weekly --format html
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
 starts an agent session on the incident. More in [operations](../operations/README.md).
 
+### Hooks
+
+Programs of yours, or addresses, can hear when an approval waits, when work in the
+background ends or a monitor finds something, and one can answer approvals for you.
+`/hooks` lists them. If the project you work in brings hooks along, they do not run
+before you have seen them with `/hooks` and said `/hooks allow`; after a change you
+are asked again, and what has not changed goes on. Without your yes work goes on without them, but calls that an allowed
+hook looked at ask you once it has changed. A hook before calls (`PreToolUse`) that ends
+with anything but 0 forbids the call; in Claude Code only 2 does. See
+[hooks](configuration.md#hooks).
+
 ## Looking at changes and taking them back
 
 | | |

@@ -2,7 +2,7 @@
 //! come yet. The policy decides first. A grant only stands in for an answer.
 use crate::aside::{LIMIT, aside};
 use crate::policy::{Assessment, Decision, Risk, normalize};
-use crate::runtime::{Runtime, fingerprint};
+use crate::runtime::{Answer, Runtime, fingerprint};
 use crate::session::Session;
 use crate::tool::{Tool, ToolCtx, opt};
 use crate::tools::FILE_EDITS;
@@ -11,6 +11,7 @@ use crate::ui::AgentEvent;
 use anyhow::{Result, bail};
 use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex};
 use healix_platform::shell::ShellKind;
+use healix_providers::ToolCall;
 use healix_storage::Db;
 use healix_storage::rusqlite::{self, params};
 use serde::{Deserialize, Serialize};
@@ -545,7 +546,7 @@ pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Res
                 old["op"] = i["op"].take();
                 // It waits now, and was only expected before.
                 if !i["approval"].is_null() {
-                    old["approval"] = i["approval"].take();
+                    (old["approval"], old["once"]) = (i["approval"].take(), i["once"].take());
                 }
             } else if items.len() < MAX_ITEMS {
                 n += 1;
@@ -580,6 +581,32 @@ pub fn open_list(db: &Db, session: &str) -> Result<Option<Value>> {
     }
     l["items"] = json!(items);
     Ok(Some(l))
+}
+
+/// How many calls of a piece of work wait for a person while it goes on
+/// without them.
+pub fn left_open(db: &Db, session: &str, task: Option<&str>) -> Result<i64> {
+    db.count(
+        "SELECT count(*) FROM approvals WHERE status='pending' AND json_extract(context,'$.deferred')=1
+         AND json_extract(context,'$.caller.session')=?1 AND json_extract(context,'$.caller.task') IS ?2",
+        params![session, task],
+    )
+}
+
+/// Requests that wait only because an allowed hook did not run, after somebody
+/// has decided about the hooks. Nobody waits for them any more.
+pub fn without_reason(db: &Db) -> Result<Vec<String>> {
+    let rows = db.rows(
+        "SELECT id, context FROM approvals WHERE status='pending' AND json_extract(context,'$.deferred')=1
+         AND json_extract(context,'$.lost') IS NOT NULL",
+        [],
+    )?;
+    let over = |a: &Value| {
+        let c = &a["context"];
+        let (ws, lost) = (c["workspace"].as_str()?, c["lost"].as_str()?);
+        crate::project_hooks::decided_since(db, Path::new(ws), lost).then(|| a["id"].as_str().map(String::from))?
+    };
+    Ok(rows.iter().filter_map(over).collect())
 }
 
 /// A list as people see it.
@@ -703,13 +730,27 @@ impl Runtime {
     ) -> Result<Option<String>> {
         let s = &ctx.session;
         let a = tool.assessment(args, ctx);
-        let no = |why: &str| Ok(Some(format!("NOT EXECUTED: {why}. Go on with work that needs no approval.")));
+        let no = |why: &str| {
+            let call =
+                ToolCall { id: ctx.call_id.clone(), name: tool.name.clone(), arguments: args.clone(), invalid: None };
+            let mut input = crate::hooks::tool_input(&call);
+            input["reason"] = json!(why);
+            self.tell_hooks(Some(s), "PermissionDenied", &tool.name, Some(&a), input);
+            Ok(Some(format!("NOT EXECUTED: {why}. Go on with work that needs no approval.")))
+        };
         let op = match self.judge(s, tool, &a) {
             Decision::Allow => return Ok(None),
             Decision::Deny { reason } => return no(&reason),
             Decision::Ask { always: true, .. } => return no("this has to be asked about each time now"),
             Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason).await,
         };
+        // A guard may have changed since it looked at the call.
+        if self.guard_lost(ctx, &tool.name, &a).await {
+            return no("a hook that has to look at it has changed, so it has to be asked about");
+        }
+        if ctx.cancel.is_cancelled() {
+            return no("cancelled by the operator");
+        }
         let grant = match self.covered(ctx, &Caller::of(s), &op, args)? {
             Some(g) if take(&self.db, &g)? => g,
             _ => return no("the approval in advance for it has ended"),
@@ -729,26 +770,34 @@ impl Runtime {
     }
 
     /// Nobody answered: the request stays open and goes on the list of the
-    /// session, and the work goes on without it.
-    pub(crate) fn defer(&self, ctx: &ToolCtx, id: &str, op: &Op, once: bool, first: bool) -> Result<String> {
+    /// session, and the work goes on without it. `None` if it is answered.
+    pub(crate) fn defer(&self, ctx: &ToolCtx, id: &str, op: &Op, once: bool, first: bool) -> Result<Option<Answer>> {
         let until = fmt_time(chrono::Utc::now() + chrono::Duration::days(OPEN_DAYS));
-        self.db.exec(
+        let open = self.db.exec(
             "UPDATE approvals SET status='pending', expires_at=?2, context=json_set(context,'$.deferred',json('true'))
              WHERE id=?1 AND status IN ('pending','expired')",
             params![id, until],
         )?;
+        if open == 0 {
+            return Ok(None);
+        }
         let c = Caller::of(&ctx.session);
         if let Some(t) = &ctx.session.live().turn {
             t.unanswered.store(true, Ordering::SeqCst);
         }
         let item = json!({"op": op, "approval": id, "once": once || !op.grantable(), "why": "", "least": c.least()});
         let list = offer(&self.db, &c.session, c.task.as_deref(), vec![item])?;
-        ctx.ui.event(AgentEvent::Proposed { list: list["id"].as_str().unwrap_or("").into(), waits: false });
-        Ok(format!(
+        ctx.ui.event(AgentEvent::Proposed {
+            list: list["id"].as_str().unwrap_or("").into(),
+            waits: false,
+            news: vec![],
+        });
+        let why = format!(
             "NOT APPROVED: nobody {} request {id}. It stays open and stands on the list of the operator, and you are told \
              when they have decided. Continue with work that needs no approval and report what is waiting.",
             if first { "has decided on" } else { "is there to decide on" }
-        ))
+        );
+        Ok(Some(Answer::Later { id: id.into(), why }))
     }
 
     /// Work out what of the calls that the model expects needs approval, and
@@ -788,6 +837,12 @@ impl Runtime {
                 }
                 Decision::Ask { risk, reason, .. } => (risk, reason),
             };
+            if self.guard_lost(ctx, &tool.name, &a).await {
+                said.push(format!(
+                    "- {about}: is asked about when it is called: a hook that has to look at it has changed"
+                ));
+                continue;
+            }
             let op = Op::of(ctx, &tool, args, &a, risk, &reason).await;
             if !op.grantable() {
                 said.push(format!("- {about}: can only be approved when it is called: {reason}"));
@@ -806,14 +861,20 @@ impl Runtime {
         if items.is_empty() {
             return Ok(format!("Nothing was put on the list.\n{}", said.join("\n")));
         }
+        let before = open_list(&self.db, &c.session)?.unwrap_or_default();
         let list = offer(&self.db, &c.session, c.task.as_deref(), items)?;
+        let numbers = |l: &Value| -> Vec<u64> {
+            l["items"].as_array().into_iter().flatten().filter_map(|i| i["n"].as_u64()).collect()
+        };
+        let known = numbers(&before);
+        let news = numbers(&list).into_iter().filter(|n| !known.contains(n)).collect();
         let id = list["id"].as_str().unwrap_or("").to_string();
         let unanswered = ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(Ordering::SeqCst));
         let waits = !unanswered && followed(&self.db, &c)?;
         if waits {
             ctx.session.live().proposing = Some(id.clone());
         }
-        ctx.ui.event(AgentEvent::Proposed { list: id.clone(), waits });
+        ctx.ui.event(AgentEvent::Proposed { list: id.clone(), waits, news });
         let answer = if waits { self.wait_for_list(ctx, &id).await } else { Ok(None) };
         ctx.session.live().proposing = None;
         said.insert(0, match answer? {
@@ -1050,6 +1111,31 @@ mod tests {
         assert!(start().await.unwrap().contains("read-only"));
         s.live().planning.store(false, Ordering::SeqCst);
         assert_eq!(start().await, None);
-        assert_eq!(rt.db.count("SELECT count(*) FROM audit WHERE action='grant.used'", []).unwrap(), 3);
+        // A guard that a person allowed is another one by now.
+        let hooks = |command: &str| {
+            let h = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}});
+            std::fs::create_dir_all(s.workspace.join(".claude")).unwrap();
+            std::fs::write(s.workspace.join(".claude/settings.json"), h.to_string()).unwrap();
+        };
+        let decide = || {
+            let p = crate::project_hooks::load(&s.workspace);
+            crate::project_hooks::answer(&rt, &s.workspace, &p.fingerprint, true, "me").unwrap();
+        };
+        hooks("echo");
+        decide();
+        assert_eq!(start().await, None);
+        hooks("echo changed");
+        assert!(start().await.unwrap().contains("a hook that has to look at it"));
+        let call = json!({"tool": "exec", "arguments": {"program": "other-tool"}});
+        let said = rt.propose_calls(&ctx, &[call]).await.unwrap();
+        assert!(
+            said.contains("asked about when it is called") && open_list(&rt.db, &s.id).unwrap().is_none(),
+            "{said}"
+        );
+        decide();
+        assert_eq!(start().await, None);
+        ctx.cancel.cancel();
+        assert!(start().await.unwrap().contains("cancelled"));
+        assert_eq!(rt.db.count("SELECT count(*) FROM audit WHERE action='grant.used'", []).unwrap(), 5);
     }
 }

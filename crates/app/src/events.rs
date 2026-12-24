@@ -164,11 +164,13 @@ impl Printer {
                 format!("{} {}", yellow(&asked), one_line(&p["context"]["summary"]))
             }
             "approval.resolved" => {
-                let status = s("status");
+                let withdrawn = p["context"]["withdrawn"] == true;
+                let status = if withdrawn { "withdrawn".into() } else { s("status") };
                 let word = self.lang.word("dash.state", &status);
                 let status = crate::view::state(&status).replace(&status, &word);
-                let by = self.lang.tf("chat.note.by", &[("who", &s("decided_by"))]);
-                format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval")))
+                let who = s("decided_by");
+                let by = if who.is_empty() { who } else { self.lang.tf("chat.note.by", &[("who", &who)]) };
+                format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval"))).trim_end().into()
             }
             "grants.proposed" if self.live => return None,
             "grants.proposed" => {
@@ -243,6 +245,11 @@ impl Printer {
                 let left: Vec<String> = p["left"].as_array().into_iter().flatten().map(crate::view::cell).collect();
                 yellow(&match s("code").as_str() {
                     "unsettled" => self.lang.tf("undo.unsettled", &[("why", &s("why"))]),
+                    "hooks" => {
+                        let why = self.lang.t(&format!("hooks.state.{}", s("state")));
+                        let t = self.lang.tf("hooks.unused", &[("why", &why), ("events", &s("events"))]);
+                        if p["guard"] == true { format!("{t} {}", self.lang.t("hooks.guard")) } else { t }
+                    }
                     "restored" if left.is_empty() => self.lang.t("undo.restored"),
                     "restored" => self.lang.tf("undo.restored_left", &[("files", &left.join(", "))]),
                     _ => s("message"),

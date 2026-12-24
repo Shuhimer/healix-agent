@@ -2,12 +2,14 @@
 use crate::prompt;
 use crate::runtime::Runtime;
 use crate::session::{Session, SessionInfo};
+use crate::ui::{QuietUi, Ui};
 use anyhow::Result;
+use healix_core::redact::redact;
 use healix_core::text::{estimate_tokens, truncate_middle};
 use healix_providers::{ChatRequest, Message, ProviderError, StopReason, ToolSpec};
 use healix_storage::rusqlite::params;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -455,6 +457,28 @@ pub async fn compact(
     focus: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Option<(usize, usize)>> {
+    let why = if focus.is_some() { Why::Person } else { Why::Full };
+    compact_for(rt, s, task, focus, why, &(Arc::new(QuietUi) as Arc<dyn Ui>), cancel).await
+}
+
+/// Why a conversation is shortened.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Why {
+    Person,
+    Full,
+    /// The service refused it as it is, so nothing works before that.
+    Refused,
+}
+
+pub(crate) async fn compact_for(
+    rt: &Runtime,
+    s: &Session,
+    task: &str,
+    focus: Option<&str>,
+    why: Why,
+    ui: &Arc<dyn Ui>,
+    cancel: &CancellationToken,
+) -> Result<Option<(usize, usize)>> {
     let info = rt.sessions.get(&s.id)?;
     let mut msgs = rt.sessions.active(&s.id)?;
     let model = s.settings.model.as_deref();
@@ -493,6 +517,26 @@ pub async fn compact(
     if at == 0 {
         return Ok(None);
     }
+    let trigger = if why == Why::Person { "manual" } else { "auto" };
+    let input = json!({"trigger": trigger, "custom_instructions": focus.filter(|f| !f.trim().is_empty())});
+    let hooks = rt.hooks(s, "PreCompact", trigger, None, input, ui, cancel).await;
+    if cancel.is_cancelled() {
+        anyhow::bail!("cancelled");
+    }
+    match hooks.block {
+        Some(b) if why == Why::Person => anyhow::bail!("a hook does not let the conversation be compacted: {b}"),
+        Some(_) if why == Why::Full => return Ok(None),
+        // Without it the work would end here.
+        _ => {}
+    }
+    // For the end of the question, so that everything before stays as it was.
+    let wishes = match hooks.context.is_empty() {
+        true => String::new(),
+        false => {
+            let text = truncate_middle(&redact(&hooks.context.join("\n")), 10_000).0;
+            format!("\n\nHooks say what matters for the summary:\n{}", crate::prompt::untrusted("hook", &text))
+        }
+    };
     let old = &msgs[..at];
     let size = (limit / 8).clamp(512, 8192);
     // Models that think first need room for that, too.
@@ -511,7 +555,7 @@ pub async fn compact(
         let all = tokens(&assemble(&info, &msgs[..n]), true) + fixed;
         // The answer is shorter here than in the work, so more fits before it.
         let short = room.all.saturating_sub((max_output_tokens as f64 / room.rate) as usize);
-        all + 500 <= if room.refused == 0 { short.max(room.window) } else { room.window }
+        all + 500 + estimate_tokens(&wishes) <= if room.refused == 0 { short.max(room.window) } else { room.window }
     };
     // If the latest messages are too much, what comes before them has still
     // been read, and only that is to be replaced.
@@ -527,7 +571,7 @@ pub async fn compact(
         messages.push(Message::user(format!(
             "Compact this conversation now. Your answer takes the place of {stay}. {KEEP} Use at most {words} words. The \
              original objective, what the user wrote, the tasks, changed files and failed operations are recorded \
-             separately. Do not call tools.{}",
+             separately. Do not call tools.{}{wishes}",
             focused(focus)
         )));
         let mut req = ChatRequest {
@@ -575,7 +619,7 @@ pub async fn compact(
                 "You compact the history of an operations agent. {KEEP} Use at most {words} words.{}",
                 focused(focus)
             ),
-            messages: vec![Message::user(text)],
+            messages: vec![Message::user(text + &wishes)],
             max_output_tokens: Some(max_output_tokens),
             model_override: s.settings.model.clone().filter(|_| !own),
             priority: s.settings.priority,
@@ -610,7 +654,7 @@ pub async fn compact(
         Some(f) => f.carried(&msgs[at..]),
         None => rt.sessions.stored_frame(&s.id)?.and_then(|f| f.carried(&msgs[at..])),
     };
-    rt.sessions.compact(&s.id, last, seen, &healix_core::redact::redact(&summary), next)?;
+    rt.sessions.compact(&s.id, last, seen, &redact(&summary), next)?;
     rt.sessions.shorten(&s.id, &short)?;
     for (seq, m) in short {
         msgs.iter_mut().filter(|x| x.0 == seq).for_each(|x| x.1 = m.clone());
@@ -618,10 +662,12 @@ pub async fn compact(
     s.live().frame = None;
     let after = estimate_tokens(&summary) + msgs[at..].iter().map(|m| m.1.estimate_tokens()).sum::<usize>();
     audit(rt, s, before, after)?;
+    let input = json!({"trigger": trigger, "compact_summary": redact(&summary)});
+    rt.tell_hooks(Some(s), "PostCompact", trigger, None, input);
     Ok(Some((before, after)))
 }
 fn audit(rt: &Runtime, s: &Session, before: usize, after: usize) -> Result<()> {
-    let sizes = serde_json::json!({"before": before, "after": after});
+    let sizes = json!({"before": before, "after": after});
     rt.db.audit(&format!("agent:{}", s.id), "session.compact", &s.id, &sizes)
 }
 

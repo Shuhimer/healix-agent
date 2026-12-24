@@ -3,7 +3,7 @@
 use healix_core::{brand, text};
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -90,7 +90,7 @@ impl ExecSpec {
         std::env::vars_os().map(|(k, _)| k).filter(|k| self.is_scrubbed(k)).collect()
     }
 
-    pub(crate) fn is_scrubbed(&self, name: &OsString) -> bool {
+    pub fn is_scrubbed(&self, name: &OsStr) -> bool {
         let n = name.to_string_lossy().to_uppercase();
         self.scrub.iter().any(|p| wildcard(&p.to_uppercase(), &n))
     }

@@ -199,7 +199,7 @@ fn spellings(p: &Path) -> Vec<String> {
 
 /// The command inside others that only change how it runs. `any` also looks
 /// through those that change more than that.
-fn unwrap(c: &[String], any: bool) -> Option<&[String]> {
+pub(crate) fn unwrap(c: &[String], any: bool) -> Option<&[String]> {
     let (first, rest) = c.split_first()?;
     if any && is_assignment(first) {
         return Some(rest);
@@ -341,14 +341,36 @@ pub fn matches_rule(rule: &str, tool: &str, a: &Assessment, workspace: &Path) ->
 /// The settings files that apply to a workspace. A linked worktree also has
 /// those of the repository it belongs to.
 pub fn project_files(workspace: &Path) -> Vec<PathBuf> {
+    roots(workspace).iter().flat_map(|r| PROJECT_FILES.map(|f| r.join(f))).collect()
+}
+
+/// The workspace, and the main repository if it is a linked worktree.
+pub fn roots(workspace: &Path) -> Vec<PathBuf> {
     let mut roots = vec![workspace.to_path_buf()];
-    let main = std::fs::read_to_string(workspace.join(".git")).ok().and_then(|s| {
+    let main = read_small(&workspace.join(".git")).ok().and_then(|s| {
         let dir = workspace.join(s.strip_prefix("gitdir:")?.trim());
         // <main>/.git/worktrees/<name>
         dir.ancestors().nth(3).map(Path::to_path_buf)
     });
     roots.extend(main);
-    roots.iter().flat_map(|r| PROJECT_FILES.map(|f| r.join(f))).collect()
+    roots
+}
+
+/// A settings file of a project. Anybody may have put anything there, such as
+/// a link to a device that never ends.
+pub fn read_small(f: &Path) -> std::io::Result<String> {
+    const MAX: u64 = 1 << 20;
+    let check = |m: std::fs::Metadata| match m.len() {
+        _ if !m.is_file() => Err(std::io::Error::other("this is no regular file")),
+        n if n > MAX => Err(std::io::Error::other("the file is larger than 1 MiB")),
+        _ => Ok(()),
+    };
+    check(f.metadata()?)?;
+    let file = std::fs::File::open(f)?;
+    check(file.metadata()?)?;
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, MAX + 1), &mut out)?;
+    Ok(out)
 }
 
 /// Whether this is a settings file of some project.

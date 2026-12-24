@@ -178,13 +178,7 @@ impl Mcp {
                 v.set_sensitive(true);
                 t.custom_headers.insert(HeaderName::from_bytes(k.as_bytes())?, v);
             }
-            // Headers may hold credentials, so they never go to another host.
-            let same_host = reqwest::redirect::Policy::custom(|a| {
-                let first = a.previous().first().map(|u| (u.scheme().to_string(), u.host_str().map(String::from)));
-                let next = Some((a.url().scheme().to_string(), a.url().host_str().map(String::from)));
-                if a.previous().len() < 5 && first == next { a.follow() } else { a.stop() }
-            });
-            let http = healix_providers::http_client().redirect(same_host).build()?;
+            let http = healix_providers::http_client().redirect(healix_providers::stay_on_host()).build()?;
             return Ok(().serve(StreamableHttpClientTransport::with_client(http, t)).await?);
         }
         let (prog, args) = cfg.command.split_first().context("no command")?;

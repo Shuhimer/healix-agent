@@ -38,6 +38,10 @@ pub enum AgentEvent {
         diff: bool,
         duration_ms: u64,
     },
+    /// Nobody needs to decide on it any more; the call is judged again.
+    ApprovalWithdrawn {
+        id: String,
+    },
     ApprovalPending {
         id: String,
         tool: String,
@@ -50,6 +54,8 @@ pub enum AgentEvent {
     Proposed {
         list: String,
         waits: bool,
+        /// The numbers of those that nobody was told of yet.
+        news: Vec<u64>,
     },
     /// A call was not asked about, because of this grant.
     Granted {
@@ -73,6 +79,14 @@ pub enum AgentEvent {
     },
     Notice {
         message: String,
+    },
+    /// Hooks in the settings of the project do not run, because nobody has
+    /// allowed them, or not as they are now.
+    HooksUnused {
+        state: String,
+        events: String,
+        /// A person had allowed one that looks at calls. Those now ask.
+        guard: bool,
     },
     /// A file that the person named with `@` went to the model.
     Attached {

@@ -81,6 +81,9 @@ pub struct Live {
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
     pub greeted: bool,
+    /// Why hooks of the project do not run, as far as the person has heard of
+    /// it: the state, whether calls ask because of it, and the last decision.
+    pub hooks_told: HashSet<(crate::project_hooks::State, bool, String)>,
     /// What was said about descriptions of subagents.
     pub remarks: HashSet<String>,
     /// Changes the profile while a task runs.

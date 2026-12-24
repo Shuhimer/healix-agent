@@ -116,7 +116,8 @@ real limit.
 ### Files in a project
 
 From `.claude/settings.json`, `.claude/settings.local.json` and the same names
-in `.healix/`, only `deny` and `ask` are used. Anybody who can change a
+in `.healix/`, only `deny` and `ask` are used, and hooks if you
+allow them (see [below](#hooks-of-a-project)). Anybody who can change a
 repository could write them, so they can make things stricter, never looser.
 New rules apply at once; removed ones after a restart. If such a file is not
 valid JSON, nothing runs until it is repaired. The agent always asks before it
@@ -144,8 +145,9 @@ than the session that started it, whatever its file says. The rule
 
 ### Hooks
 
-Programs of yours at certain points, called as Claude Code calls them: the
-event as JSON on standard input, exit status 2 or a JSON answer to object.
+Programs and addresses that hear of certain points of the work, called as Claude
+Code calls them: the event as JSON on standard input, exit status 2 or a JSON
+answer to object. `/hooks` and `healix hooks` list them with their state.
 
 | Event | Can |
 | --- | --- |
@@ -153,7 +155,15 @@ event as JSON on standard input, exit status 2 or a JSON answer to object.
 | `UserPromptSubmit` | refuse the prompt, add context |
 | `PreToolUse` | refuse, ask, allow (like an `allow` rule), add context |
 | `PostToolUse`, `PostToolUseFailure` | tell the model what is wrong, add context |
-| `Stop` | make the model go on, at most three times in a turn |
+| `Stop`, `SubagentStop` | make the model go on, at most three times in a turn |
+| `PermissionRequest` | answer instead of a person, as far as an `allow` rule could |
+| `PermissionDenied` | hear that the policy refused a call, or that nobody decided in time |
+| `Notification` | hear that something needs you or has ended, see below |
+| `SubagentStart` | add context for the subagent |
+| `PreCompact` | refuse to shorten the conversation, or say what matters |
+| `PostCompact` | hear the summary |
+| `StopFailure` | hear that the model could not answer, with the kind of `error` |
+| `SessionEnd` | hear that a session was stopped, archived, deleted or left |
 
 ```json
 {
@@ -168,10 +178,92 @@ event as JSON on standard input, exit status 2 or a JSON answer to object.
 }
 ```
 
-`matcher`, `if`, `timeout` and `args` work; tools have Claude Code's names. Only
-hooks of the type `command` in your own file run, never those of a project.
+`matcher`, `if`, `timeout`, `args` and `async` work; tools have Claude Code's names.
 A `PreToolUse` hook that does not answer in time or cannot be started refuses
-the call. Changing the call (`updatedInput`) is not supported and refuses it.
+the call. So does a command that ends with any status but 0: 2 forbids, and everything
+else, such as 1 or 127, is a guard that failed. Claude Code lets the call go on for other
+codes than 2, so end such a hook with 0 if nothing is wrong. `config import` and `doctor`
+remind you of it. Changing the call (`updatedInput`) is not supported and refuses it.
+A hook with `"async": true` runs beside the work and decides nothing; what it adds
+comes with a later request.
+
+#### When nobody is there
+
+`Notification` has these types, which `matcher` can choose:
+
+| Type | When |
+| --- | --- |
+| `permission_prompt` | an approval waits |
+| `agent_needs_input` | a question or a plan waits, or a task was interrupted |
+| `agent_completed` | work that nobody follows has ended, well or not |
+| `monitor`, `incident`, `schedule`, `report`, `message` | what the daemon would send to your [channels](#notifications), also if you have none |
+
+Nothing waits for these hooks. Work of schedules and monitors fires all events too.
+An approval can be answered by a program:
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|incident",
+        "hooks": [{
+          "type": "http",
+          "url": "https://chat.example/hook",
+          "headers": { "Authorization": "Bearer $CHAT_TOKEN" },
+          "allowedEnvVars": ["CHAT_TOKEN"]
+        }]
+      }
+    ],
+    "PermissionRequest": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "~/bin/may-run" }] }
+    ]
+  }
+}
+```
+
+`may-run` answers `{"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+"decision": {"behavior": "allow"}}}` or `"deny"` with a `message`. Everything else leaves
+the decision to you. `deny` rules, `ask` rules, R4, planning and the emergency pause stay
+as they are. `healix audit` names the hook that answered.
+
+#### Over HTTP
+
+`"type": "http"` sends the event as a POST to `url`. An empty answer means nothing to
+object; otherwise it is the same JSON. `$NAME` in a header is filled in only if
+`allowedEnvVars` names the variable. Redirects to other hosts are not followed. The
+event contains the input of tools as it is, so choose the address with care. An address
+with a user, a password or a backslash is refused; `/hooks` warns if a variable
+would go to another computer without encryption.
+
+#### Hooks of a project
+
+Hooks in the settings files of a project run only after you have allowed them for
+this directory:
+
+```sh
+healix hooks            # all that they run, and which files count
+healix hooks allow      # or forbid; in a conversation /hooks allow
+```
+
+Your yes counts for exactly these hooks, for the files of the project that their
+commands run and for everything in `.claude/hooks`, `.healix/hooks` and a directory for
+hooks that a script is in. A hook that is new or has changed does not run until you decide
+again; the others go on. A new file in a directory for hooks concerns every hook with a script there.
+Not noticed is a change of files that a script loads from elsewhere, or that tools load by
+themselves, such as `.npmrc`, `.yarnrc.yml` or `node_modules`; so read what runs.
+The list warns if a command is more than simple calls of scripts by their path, such as
+`sh "$CLAUDE_PROJECT_DIR"/check.sh`, because then not all that it runs may be compared. That
+includes `npm run`, `make` and `cd`. You can always say no. The files may have 4 MiB together. The agent asks before it
+writes to any of these places, also with edits accepted.
+
+Hooks of a project can forbid, ask and add text, but never allow. As long as you have
+never allowed them, work goes on without them, and you are told once in a session.
+`healix doctor` tells it too. If you had allowed a `PreToolUse` hook and it has changed
+since, the calls that it looked at ask you until you decide again; without a person they
+wait as approvals, and are judged again once somebody has decided about the hooks. Variables that programs do not inherit (`scrub_env`) and keys of models
+are not given to HTTP hooks of a project, and such a hook is not sent.
+`disableAllHooks` in your own file switches them off as well.
 
 ### Status line
 

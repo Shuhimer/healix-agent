@@ -123,9 +123,10 @@ impl Frame {
         for d in self.below() {
             let key = format!("{BELOW}{d}");
             let text = self.last(&key);
-            // No text of a project has such a line.
+            // No text of a project has such a line, but what a program says can.
             let title = format!("# {}", title_below(&d));
-            let there = |m: &Message| m.is_notice() && m.text().lines().any(|l| l == title);
+            let ours = |m: &Message| m.is_notice() && !m.text().contains("<untrusted");
+            let there = |m: &Message| ours(m) && m.text().lines().any(|l| l == title);
             match self.told.iter().rev().find(|t| t.key == key) {
                 Some(t) if kept.iter().any(|(_, m)| there(m)) => out.told.push(t.clone()),
                 _ if text.is_empty() => {}
@@ -650,5 +651,17 @@ mod tests {
         assert_eq!(old.known("date"), UNSURE);
         let again: Frame = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert_eq!(again, old);
+    }
+
+    /// A program, such as a hook, can print what the program itself would say.
+    #[test]
+    fn instructions_are_kept_whatever_a_program_prints() {
+        let (key, text) = (format!("{BELOW}api"), section(&title_below("api"), "RULE"));
+        let f = Frame { told: vec![Told { after: 1, key: key.clone(), text: text.clone() }], ..Default::default() };
+        let theirs = Message::notice(&untrusted("hook", &text));
+        let next = f.carried(&[(2, theirs.clone())]).unwrap();
+        assert_eq!((next.known(&key), next.told.len()), (&*text, 0), "in the next beginning");
+        let ours = Message::notice(&change(&key, "", &text));
+        assert_eq!(f.carried(&[(1, ours), (2, theirs)]).unwrap().told.len(), 1, "still in the conversation");
     }
 }

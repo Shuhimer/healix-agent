@@ -206,9 +206,44 @@ pub fn unseen(s: &str) -> Option<(usize, char)> {
     None
 }
 
+/// The same text with what a person would not see made visible, for deciding
+/// about it. Line breaks stay and are marked.
+pub fn visible(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    let mut buf = [0; 4];
+    while let Some(c) = it.next() {
+        let mut n = 1;
+        while matches!(c, ' ' | '\n') && it.next_if_eq(&c).is_some() {
+            n += 1;
+        }
+        match c {
+            ' ' if n > 8 => out.push_str(&format!(" [{n} spaces] ")),
+            ' ' => out.extend(std::iter::repeat_n(' ', n)),
+            '\n' if n > 2 => out.push_str(&format!("⏎ [{n} line breaks]\n")),
+            '\n' => out.extend(std::iter::repeat_n("⏎\n", n)),
+            '\t' => out.push_str("\\t"),
+            c if (c.is_whitespace() && c != ' ') || unseen(c.encode_utf8(&mut buf)).is_some() => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_nobody_sees_is_made_visible() {
+        assert_eq!(visible("a\u{1b}[2K\rb\u{202e}c\td"), r"a\u{1b}[2K\u{d}b\u{202e}c\td");
+        assert_eq!(
+            visible(&format!("a{}b\nc\n\n\n\nd 한글", " ".repeat(300))),
+            "a [300 spaces] b⏎\nc⏎ [4 line breaks]\nd 한글"
+        );
+    }
 
     #[test]
     fn what_nobody_sees_is_found() {

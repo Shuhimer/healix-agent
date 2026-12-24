@@ -1,5 +1,5 @@
 //! The agent loop.
-use crate::context;
+use crate::context::{self, Why};
 use crate::external::External;
 use crate::grants::Op;
 use crate::mcp::Mcp;
@@ -46,6 +46,9 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    pub(crate) beside: crate::hooks::Beside,
+    pub(crate) hashes: Arc<crate::project_hooks::Hashes>,
+    pub(crate) me: std::sync::Weak<Runtime>,
     /// Who owns a file. Only tests say something else than the system.
     pub owner: std::sync::OnceLock<fn(&Path) -> Option<u32>>,
 }
@@ -113,11 +116,18 @@ pub struct TurnOutcome {
 }
 
 /// What an operator said about a call.
-enum Answer {
+pub(crate) enum Answer {
     Yes,
     /// There is a grant for it now, which is looked at when the call starts.
     Granted,
     No(String),
+    /// Nobody has decided, and the request stays open.
+    Later {
+        id: String,
+        why: String,
+    },
+    /// The reason to ask may be gone.
+    Again,
 }
 
 struct Prepared {
@@ -129,12 +139,16 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+const CANCELLED: &str = "NOT EXECUTED: cancelled by the operator.";
+const REFUSED: &str = "DENIED by policy";
+pub const HOOKS_DECIDED: &str = "somebody decided about the hooks";
+
 /// What the model hears of a call that the policy denied.
 fn refusal(reason: &str, s: &Session) -> String {
     if reason == READ_ONLY && s.planning() {
         return PLANNING_DENIED.into();
     }
-    format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way.")
+    format!("{REFUSED}: {reason}. Do not try to achieve the same effect another way.")
 }
 
 /// What the model is told after an answer that the output limit has cut. What it
@@ -158,12 +172,15 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            beside: Default::default(),
+            hashes: Default::default(),
+            me: Default::default(),
             config,
             paths,
             db,
         };
         tools::register(&rt.registry);
-        Ok(Arc::new(rt))
+        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
     }
 
     /// Apply the operator's execution limits to a command.
@@ -251,6 +268,9 @@ impl Runtime {
         self.mcp.connect_all(self, &s.workspace).await;
         crate::a2a::offer(self);
         let r = self.run_loop(task, s, ui, cancel).await;
+        if let Err(e) = &r {
+            self.tell_failure(s, e);
+        }
         if !matches!(&r, Ok(o) if o.stop == StopKind::Paused) {
             self.checkpoint(s, "idle", 0)?;
         }
@@ -271,6 +291,11 @@ impl Runtime {
             let source = if self.sessions.active(&s.id)?.is_empty() { "startup" } else { "resume" };
             let o = self.hooks(s, "SessionStart", source, None, json!({"source": source}), ui, cancel).await;
             context.extend(o.context);
+            if s.depth > 0 {
+                let role =
+                    self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+                context.extend(self.hooks(s, "SubagentStart", &role, None, json!({}), ui, cancel).await.context);
+            }
         }
         if !input.is_empty() {
             let o = self.hooks(s, "UserPromptSubmit", "", None, json!({"prompt": input}), ui, cancel).await;
@@ -377,7 +402,7 @@ impl Runtime {
             if limit.is_none() {
                 self.join(task, s, &ui, cancel).await;
             }
-            match context::compact(self, s, task, None, cancel).await {
+            match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
@@ -460,7 +485,7 @@ impl Runtime {
                         // With what is known now it may fit as it is.
                         let new = context::refused(self, s, task, &e, fell.load(Relaxed))?;
                         let force = (!new).then_some("");
-                        let done = context::compact(self, s, task, force, cancel).await?;
+                        let done = context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await?;
                         if done.is_none() && new {
                             continue;
                         }
@@ -567,11 +592,15 @@ impl Runtime {
                 }
                 if resp.stop == StopReason::Refusal && out.text.is_empty() {
                     out.text = "The model declined to answer.".into();
-                } else if held < 3 && s.depth == 0 {
-                    let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text});
-                    if let Some(why) = self.hooks(s, "Stop", "", None, input, &ui, cancel).await.block {
+                } else if held < 3 {
+                    let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
+                    let role =
+                        self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+                    let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
+                    let o = self.hooks(s, event, &role, None, input, &ui, cancel).await;
+                    if let Some(why) = o.block {
                         held += 1;
-                        let m = format!("a hook of the operator does not let this turn end yet:\n{why}");
+                        let m = format!("a hook does not let this turn end yet:\n{why}");
                         self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
                         continue;
                     }
@@ -603,6 +632,12 @@ impl Runtime {
                 out.stop = StopKind::Loop;
             }
         }
+    }
+
+    /// What this work went on without. A hook that wants it done cannot have it.
+    fn left_open(&self, s: &Session) -> i64 {
+        let c = crate::grants::Caller::of(s);
+        crate::grants::left_open(&self.db, &c.session, c.task.as_deref()).unwrap_or_default()
     }
 
     /// Store the pictures that wait. Only after all results of a response.
@@ -748,7 +783,7 @@ impl Runtime {
             Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) })
         };
         if cancel.is_cancelled() {
-            return fail(call, "NOT EXECUTED: cancelled by the operator.".into());
+            return fail(call, CANCELLED.into());
         }
         let Some(tool) = self.registry.get(&call.name, &s.workspace) else {
             let near: Vec<String> =
@@ -794,44 +829,54 @@ impl Runtime {
         };
         // Asked anew each time, because the answer may change meanwhile.
         let judge = || self.judge(s, &tool, &a);
-        let decision = if self.tool_allowed(s, &tool.name) {
-            judge()
-        } else {
-            Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
-        };
-        // Nothing is asked about what the policy forbids in any case.
-        let hook = if matches!(decision, Decision::Deny { .. }) {
-            None
-        } else {
-            let input = crate::hooks::tool_input(&call);
-            self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await.verdict
-        };
-        let decision = self.policy.conclude(decision, hook, a.risk);
-        let mut granted = false;
-        let denied = match decision {
-            Decision::Allow => None,
-            Decision::Deny { reason } => Some(refusal(&reason, s)),
-            Decision::Ask { risk, reason, always } => {
-                let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason).await;
-                let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
-                let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
-                if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
-                    None
-                } else {
-                    granted = !always && self.granted(&ctx, &op, &call.arguments)?.is_some();
-                    match granted {
-                        true => None,
-                        false => match self.ask_operator(&ctx, &tool, &call.arguments, &op, always, scope).await? {
-                            Answer::Yes => None,
-                            Answer::Granted => {
-                                granted = true;
-                                None
-                            }
-                            Answer::No(why) => Some(why),
-                        },
+        let (mut by_hook, mut granted);
+        let mut waits = None;
+        let denied = loop {
+            granted = false;
+            let decision = if self.tool_allowed(s, &tool.name) {
+                judge()
+            } else {
+                Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
+            };
+            // Nothing is asked about what the policy forbids in any case.
+            let (hook, lost) = if matches!(decision, Decision::Deny { .. }) {
+                (None, None)
+            } else {
+                let input = crate::hooks::tool_input(&call);
+                let o = self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await;
+                (o.verdict, o.lost)
+            };
+            by_hook = matches!(hook, Some(crate::policy::HookVerdict::Deny(_)));
+            break match self.policy.conclude(decision, hook, a.risk) {
+                Decision::Allow => None,
+                Decision::Deny { reason } => Some(refusal(&reason, s)),
+                Decision::Ask { risk, reason, always } => {
+                    let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
+                    let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
+                    if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
+                        break None;
+                    }
+                    let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason).await;
+                    // What a hook or a rule wants to be asked is not answered in advance.
+                    if !always && self.granted(&ctx, &op, &call.arguments)?.is_some() {
+                        granted = true;
+                        break None;
+                    }
+                    match self.ask_operator(&ctx, &tool, &call.arguments, &a, &op, always, scope, lost).await? {
+                        Answer::Yes => None,
+                        Answer::Granted => {
+                            granted = true;
+                            None
+                        }
+                        Answer::No(why) => Some(why),
+                        Answer::Later { id, why } => {
+                            waits = Some(id);
+                            Some(why)
+                        }
+                        Answer::Again => continue,
                     }
                 }
-            }
+            };
         };
         // A hook or a person may have taken their time, and planning or a lower
         // level may have begun meanwhile. What was allowed before does not
@@ -840,9 +885,21 @@ impl Runtime {
             Decision::Deny { reason } => Some(refusal(&reason, s)),
             _ => None,
         });
+        // Hooks that were interrupted have not said that it may run.
+        let denied = denied.or_else(|| cancel.is_cancelled().then(|| CANCELLED.into()));
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;
+            // Not what a person or a hook has just decided themselves.
+            if why.starts_with("NOT APPROVED") || why.starts_with(REFUSED) && !by_hook {
+                let mut input = crate::hooks::tool_input(&call);
+                input["reason"] = json!(why);
+                // It is still open for a person.
+                if let Some(id) = waits {
+                    input["approval_id"] = json!(id);
+                }
+                self.tell_hooks(Some(s), "PermissionDenied", &tool.name, Some(&a), input);
+            }
             return fail(call, why);
         }
         // Written before the call runs, so that a crash leaves evidence of it.
@@ -867,24 +924,41 @@ impl Runtime {
         }
     }
 
-    /// Obtain an operator's decision.
+    /// Obtain an operator's decision. `lost`: it is only asked because an allowed
+    /// hook does not run, since that decision about the hooks.
+    #[allow(clippy::too_many_arguments)]
     async fn ask_operator(
         &self,
         ctx: &ToolCtx,
         tool: &Tool,
         args: &Value,
+        a: &Assessment,
         op: &Op,
         always: bool,
         scope: Option<String>,
+        lost: Option<String>,
     ) -> Result<Answer> {
         let (risk, summary, reason) = (op.risk, op.summary.as_str(), op.reason.as_str());
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
         let caller = crate::grants::Caller::of(&ctx.session);
         let task = caller.task.as_deref().unwrap_or("");
-        if self.db.use_late_approval(&fp, &caller.session, caller.attended, task, op.files())? {
+        // Whoever said yes later has not seen another reason to ask.
+        let same = always.then_some(reason);
+        if self.db.use_late_approval(&fp, &caller.session, caller.attended, task, op.files(), same)? {
             return Ok(Answer::Yes);
         }
+        let ask = Decision::Ask { risk, reason: reason.into(), always };
+        match self.hooks_answer(ctx, &tool.name, args, a, ask).await? {
+            Some(Decision::Allow) => return Ok(Answer::Yes),
+            Some(Decision::Deny { reason }) => return Ok(Answer::No(format!("DENIED by a hook: {reason}"))),
+            _ => {}
+        }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
+        // The same call again while its request is still open.
+        let open = "SELECT reason, context FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending' AND expires_at>?3";
+        let before = self.db.row(open, [ctx.session.id.as_str(), &fp, &now()])?;
+        let known = before.as_ref().is_some_and(|b| b["reason"] == reason);
+        let put_off = before.filter(|b| b["context"]["deferred"] == true);
         let id = self.db.request_approval(
             &ctx.session.id,
             ctx.session.incident.as_deref(),
@@ -913,13 +987,24 @@ impl Runtime {
         };
         let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
             "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some(),
-            "operation": (!always).then_some(op), "caller": caller,
+            "operation": (!always).then_some(op), "caller": caller, "lost": lost, "known": known,
             "grantable": !always && op.grantable(), "loads": op.loads, "files": op.files(), "similar": op.similar().filter(|_| !always)});
         self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
+        // What earlier work has left open stays so if this one is cancelled.
+        let cancelled = || -> Result<Answer> {
+            match &put_off {
+                Some(b) => drop(self.db.exec(
+                    "UPDATE approvals SET reason=?2, context=?3 WHERE id=?1 AND status='pending'",
+                    params![id, b["reason"].as_str(), b["context"].to_string()],
+                )?),
+                None => drop(self.db.decide_approval(&id, false, "cancelled")?),
+            }
+            Ok(Answer::No("NOT EXECUTED: cancelled while waiting for approval.".into()))
+        };
         let me = healix_platform::sys::username();
         let answer = tokio::select! {
             a = ctx.ui.approve(&req) => a,
-            _ = ctx.cancel.cancelled() => Approval::Deny,
+            _ = ctx.cancel.cancelled() => return cancelled(),
         };
         match answer {
             Approval::Once | Approval::Session => {
@@ -947,20 +1032,33 @@ impl Runtime {
             risk: risk.to_string(),
             reason: reason.into(),
         });
-        if ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(SeqCst)) {
-            return Ok(Answer::No(self.defer(ctx, &id, op, always, false)?));
+        let unanswered = ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(SeqCst));
+        if (unanswered || put_off.is_some() && !caller.attended)
+            && let Some(later) = self.defer(ctx, &id, op, always, false)?
+        {
+            return Ok(later);
         }
+        // The request may stay open for longer than this call waits.
+        let until = Instant::now() + ttl;
         // Wait for a decision made elsewhere, e.g. `approval approve`.
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                _ = ctx.cancel.cancelled() => {
-                    self.db.decide_approval(&id, false, "cancelled")?;
-                    return Ok(Answer::No("NOT EXECUTED: cancelled while waiting for approval.".into()));
-                }
+                _ = ctx.cancel.cancelled() => return cancelled(),
             }
             match self.db.approval_status(&id)?.as_str() {
-                "pending" => {}
+                // Before anything else is made of it: the reason to ask may be gone.
+                "pending" | "expired"
+                    if lost
+                        .as_ref()
+                        .is_some_and(|l| crate::project_hooks::decided_since(&self.db, &ctx.session.workspace, l)) =>
+                {
+                    if self.db.withdraw_approval(&id, HOOKS_DECIDED)? {
+                        ctx.ui.event(AgentEvent::ApprovalWithdrawn { id });
+                        return Ok(Answer::Again);
+                    }
+                }
+                "pending" if Instant::now() < until => {}
                 "approved" if self.db.use_approval(&id)? => {
                     if self.db.count("SELECT remember FROM approvals WHERE id=?1", [&id])? != 0
                         && let Some(sc) = scope
@@ -971,7 +1069,14 @@ impl Runtime {
                 }
                 "settled" => return Ok(Answer::Granted),
                 "denied" => return Ok(Answer::No("DENIED by the operator.".into())),
-                _ => return Ok(Answer::No(self.defer(ctx, &id, op, always, true)?)),
+                // The same call elsewhere has used the answer up.
+                "used" => return Ok(Answer::Again),
+                _ => {
+                    // Unless somebody has answered at this moment.
+                    if let Some(later) = self.defer(ctx, &id, op, always, true)? {
+                        return Ok(later);
+                    }
+                }
             }
         }
     }
@@ -1111,15 +1216,13 @@ impl Runtime {
             out.text = prompt::untrusted(&tool.name, &out.text);
         }
         let event = if out.is_error { "PostToolUseFailure" } else { "PostToolUse" };
-        if self.config.shared.hooks.contains_key(event) {
-            let a = tool.assessment(&call.arguments, &self.ctx(s, ui, cancel, call));
-            let mut input = crate::hooks::tool_input(call);
-            input[if out.is_error { "error" } else { "tool_response" }] = json!(out.text);
-            let o = self.hooks(s, event, &tool.name, Some(&a), input, ui, cancel).await;
-            for t in o.block.iter().chain(&o.context) {
-                out.text.push('\n');
-                out.text.push_str(&prompt::untrusted("hook", &redact(t)));
-            }
+        let a = tool.assessment(&call.arguments, &self.ctx(s, ui, cancel, call));
+        let mut input = crate::hooks::tool_input(call);
+        input[if out.is_error { "error" } else { "tool_response" }] = json!(out.text);
+        let o = self.hooks(s, event, &tool.name, Some(&a), input, ui, cancel).await;
+        for t in o.block.iter().chain(&o.context) {
+            out.text.push('\n');
+            out.text.push_str(&prompt::untrusted("hook", &redact(t)));
         }
         Ok(out)
     }
@@ -1169,6 +1272,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
+        self.beside.shutdown().await;
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
     }

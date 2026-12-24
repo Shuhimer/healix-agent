@@ -55,6 +55,18 @@ pub fn redact(text: &str) -> String {
     out
 }
 
+/// Mask only values that are known to be secret, and only where that hides
+/// nothing that a shell would act on. Also whether anything was masked.
+pub fn known(text: &str) -> (String, bool) {
+    let harmless = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.+=~".contains(c));
+    let mut out = text.to_string();
+    for secret in KNOWN.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| harmless(s)) {
+        out = out.replace(secret.as_str(), MASK);
+    }
+    let masked = out != text;
+    (out, masked)
+}
+
 /// Redact every string inside a JSON value.
 pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;

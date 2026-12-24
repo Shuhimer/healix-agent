@@ -115,9 +115,7 @@ impl Server {
     }
     /// Announce operations that somebody can approve in advance. What waits as
     /// a request of its own was announced as that.
-    pub(crate) fn list_waiting(&self, session: &str, l: &Value) {
-        let new: Vec<&Value> =
-            l["items"].as_array().into_iter().flatten().filter(|i| i["approval"].is_null()).collect();
+    pub(crate) fn list_waiting(&self, session: &str, l: &Value, new: &[&Value]) {
         let (Some(o), Some(first)) = (self.ops.get(), new.first()) else { return };
         let info = self.rt.sessions.get(session).ok();
         let more = if new.len() > 1 { format!(" (+{})", new.len() - 1) } else { String::new() };

@@ -58,6 +58,18 @@ pub fn load(workspace: &Path) -> Result<Vec<Entry>, String> {
     }
 }
 
+/// The same value for the same content, whatever the order of its keys.
+pub fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let m: BTreeMap<_, _> = o.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
+            Value::Object(m.into_iter().collect::<Map<_, _>>())
+        }
+        Value::Array(a) => a.iter().map(sorted).collect(),
+        v => v.clone(),
+    }
+}
+
 /// Fill in `${NAME}` and `${NAME:-default}`.
 fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
@@ -79,16 +91,6 @@ fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, Strin
 impl Entry {
     /// The same for the same content, whatever the order of its keys.
     pub fn fingerprint(&self) -> String {
-        fn sorted(v: &Value) -> Value {
-            match v {
-                Value::Object(o) => {
-                    let m: BTreeMap<_, _> = o.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
-                    Value::Object(m.into_iter().collect::<Map<_, _>>())
-                }
-                Value::Array(a) => a.iter().map(sorted).collect(),
-                v => v.clone(),
-            }
-        }
         crate::sha256_hex(json!([self.name, sorted(&self.raw)]).to_string())
     }
 

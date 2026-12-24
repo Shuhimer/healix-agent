@@ -64,6 +64,8 @@ pub struct Ops {
     outbox: Notify,
     /// When each service was last investigated.
     investigated: Mutex<HashMap<String, Instant>>,
+    /// What hooks have heard lately, by its key.
+    told: Mutex<HashMap<String, Instant>>,
     stop: CancellationToken,
     /// Whether this process runs the engines.
     active: AtomicBool,
@@ -87,6 +89,7 @@ impl Ops {
             changed: Notify::new(),
             outbox: Notify::new(),
             investigated: Default::default(),
+            told: Default::default(),
             stop,
             active: Default::default(),
         });

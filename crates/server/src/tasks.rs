@@ -365,8 +365,42 @@ impl Server {
             if t["notify"] == true && self.mode == Mode::Daemon {
                 self.task_ended(&t);
             }
+            self.tell_end_to_hooks(&session, &t, state);
         }
         Ok(())
+    }
+
+    /// Hooks hear of the end of work that nobody follows, as after a schedule.
+    fn tell_end_to_hooks(&self, session: &str, t: &Value, state: &str) {
+        let followed = matches!(t["origin"].as_str(), Some("operator" | "standalone"));
+        // Whoever gave this work may have left it.
+        let open = healix_agent::grants::left_open(&self.rt.db, session, t["id"].as_str()).unwrap_or_default();
+        let alone = t["background"] == true || t["notify"] == true || !followed || open > 0;
+        let kind = match state {
+            "interrupted" => "agent_needs_input",
+            "completed" | "failed" if alone => "agent_completed",
+            _ => return,
+        };
+        let title = t["title"].as_str().unwrap_or("");
+        let end = if state == "completed" { &t["result"] } else { &t["error"] };
+        let message = format!("{state}: {title}\n{}", text::truncate_middle(end.as_str().unwrap_or(""), 1500).0);
+        let input = json!({"message": message, "title": title, "task_id": t["id"], "waiting_approvals": open});
+        self.tell_hooks(session, "Notification", kind, input);
+    }
+
+    /// Tell hooks of something in a session. The caller may hold any lock, so
+    /// this only begins here.
+    fn tell_hooks(&self, session: &str, event: &'static str, kind: &'static str, mut input: Value) {
+        let (Some(me), Ok(on)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else { return };
+        input["notification_type"] = json!(kind);
+        let session = session.to_string();
+        on.spawn(async move {
+            let known = me.opened(&session);
+            let s = known.or_else(|| me.rt.sessions.get(&session).and_then(|i| me.session(&i, &Value::Null)).ok());
+            if let Some(s) = s {
+                me.rt.tell_hooks(Some(&s), event, kind, None, input);
+            }
+        });
     }
 
     // ---- operator actions ----
@@ -1246,24 +1280,53 @@ impl Ui for HubUi {
             AgentEvent::ApprovalPending { id, .. } => {
                 if let Ok(a) = s.approval(&id) {
                     self.emit(&s, "approval.requested", a.clone());
-                    s.approval_waiting(&a);
+                    // The same call again is no other request.
+                    if a["context"]["known"] != true {
+                        s.approval_waiting(&a);
+                        let message = format!("approval needed: {}", a["context"]["summary"].as_str().unwrap_or(""));
+                        let input = json!({"message": message, "approval_id": id, "tool_name": a["tool"],
+                            "risk": a["risk"], "reason": a["reason"]});
+                        s.tell_hooks(&self.session, "Notification", "permission_prompt", input);
+                    }
                 }
                 self.wait(&s, "waiting_for_approval");
             }
-            AgentEvent::Proposed { waits, .. } => {
+            AgentEvent::Proposed { waits, news, .. } => {
                 let l = s.approval_list(&self.session).unwrap_or_default();
                 if l.is_null() {
                     return;
                 }
                 self.emit(&s, "grants.proposed", l.clone());
+                let new: Vec<&Value> = l["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| i["n"].as_u64().is_some_and(|n| news.contains(&n)))
+                    .collect();
+                if let Some(first) = new.first() {
+                    let what: Vec<Value> = new
+                        .iter()
+                        .map(|i| json!({"summary": i["summary"], "risk": i["risk"], "reason": i["why"]}))
+                        .collect();
+                    let more = if new.len() > 1 { format!(" (+{})", new.len() - 1) } else { String::new() };
+                    let message = format!("approval in advance: {}{more}", first["summary"].as_str().unwrap_or(""));
+                    let input = json!({"message": message, "list_id": l["id"], "operations": what});
+                    s.tell_hooks(&self.session, "Notification", "permission_prompt", input);
+                }
                 if waits {
                     self.wait(&s, "waiting_for_approval");
                 } else {
-                    s.list_waiting(&self.session, &l);
+                    s.list_waiting(&self.session, &l, &new);
                 }
             }
             AgentEvent::Granted { grant, summary, source } => {
                 self.emit(&s, "grant.used", json!({"grant": grant, "summary": summary, "source": source}));
+            }
+            AgentEvent::ApprovalWithdrawn { id } => {
+                if let Ok(a) = s.approval(&id) {
+                    self.emit(&s, "approval.resolved", a);
+                }
+                self.wait(&s, "running");
             }
             AgentEvent::Usage { model, input, output, step, context_tokens, context_window } => {
                 {
@@ -1281,6 +1344,11 @@ impl Ui for HubUi {
             }
             AgentEvent::Compacted { before, after } => {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
+            }
+            AgentEvent::HooksUnused { state, events, guard } => {
+                let message = format!("hooks of this project do not run ({state}): {events}");
+                let p = json!({"code": "hooks", "message": message, "state": state, "events": events, "guard": guard});
+                self.emit(&s, "notice", p);
             }
             AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),
             AgentEvent::Attached { path, note, code, detail } => {
@@ -1311,6 +1379,7 @@ impl Ui for HubUi {
         self.flush();
         self.emit(&s, "input.requested", payload);
         self.wait(&s, "waiting_for_input");
+        s.tell_hooks(&self.session, "Notification", "agent_needs_input", json!({"message": question}));
         let away = s.step_aside(&self.task);
         drop(s);
         let answer = rx.await.ok().flatten();
@@ -1321,7 +1390,12 @@ impl Ui for HubUi {
     async fn propose(&self, plan: &str) -> PlanAnswer {
         let Some(s) = self.server.upgrade() else { return PlanAnswer::Unavailable };
         self.flush();
-        s.propose(&self.session, &self.task, plan, |s| self.wait(s, "waiting_for_input")).await.unwrap_or_else(|e| {
+        let shown = |s: &Server| {
+            self.wait(s, "waiting_for_input");
+            let input = json!({"message": "a plan waits for an answer"});
+            s.tell_hooks(&self.session, "Notification", "agent_needs_input", input);
+        };
+        s.propose(&self.session, &self.task, plan, shown).await.unwrap_or_else(|e| {
             tracing::error!("showing a plan: {e:#}");
             PlanAnswer::Unavailable
         })

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use url::Url;
 
 /// The key with the settings of this program.
 pub const OWN: &str = "healix";
@@ -22,6 +23,9 @@ pub struct Shared {
     #[serde(skip)]
     pub env: BTreeMap<String, String>,
     pub hooks: BTreeMap<String, Vec<HookGroup>>,
+    /// `disableAllHooks`, which also counts for those of a project.
+    #[serde(skip)]
+    pub hooks_off: bool,
     /// A program whose output is shown under the input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusCommand>,
@@ -52,15 +56,116 @@ pub struct HookGroup {
 pub struct Hook {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    /// Of the type `http`: where the event is sent.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// The only variables that `headers` may refer to.
+    #[serde(rename = "allowedEnvVars", skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
+    /// Runs beside the work and decides nothing.
+    #[serde(rename = "async", skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
     /// Seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     /// A permission rule; the hook only runs for calls that it matches.
     #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
     pub only_if: Option<String>,
+}
+
+impl Hook {
+    /// Why it cannot be used.
+    pub fn problem(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "command" if !self.command.trim().is_empty() => None,
+            "http" => self.address().err(),
+            "command" => Some("a hook of the type command needs a command".into()),
+            k => Some(format!("only hooks of the types command and http are supported, not {k:?}")),
+        }
+    }
+
+    /// Where a hook of the type `http` sends the event, as the request reads it.
+    /// What people and programs could read in different ways is refused.
+    pub fn address(&self) -> Result<Url, String> {
+        let odd = |c: char| c == '\\' || c.is_control() || c.is_whitespace();
+        if self.url.contains(odd) || crate::text::unseen(&self.url).is_some() {
+            return Err("the url of a hook contains a character that does not belong there".into());
+        }
+        let u = Url::parse(&self.url).map_err(|e| format!("the url of a hook cannot be read: {e}"))?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none_or(str::is_empty) {
+            return Err("a hook of the type http needs an http(s) url".into());
+        }
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err("the url of a hook may not contain a user or password; use headers".into());
+        }
+        Ok(u)
+    }
+
+    /// Whether it sends the value of a variable where others can read along.
+    pub fn sends_in_the_clear(&self) -> bool {
+        let Ok(u) = self.address() else { return false };
+        let here = match u.host() {
+            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+            Some(url::Host::Ipv4(a)) => a.is_loopback(),
+            Some(url::Host::Ipv6(a)) => a.is_loopback(),
+            None => false,
+        };
+        self.kind == "http" && u.scheme() == "http" && !here && self.headers.values().any(|v| v.contains('$'))
+    }
+
+    /// What it does, for people and records: without credentials, which an
+    /// address may contain in any of its parts.
+    pub fn runs(&self) -> String {
+        if self.kind == "http" {
+            return crate::redact::redact(&self.sends_to().0);
+        }
+        let args = self.args.iter().flatten().map(String::as_str);
+        crate::redact::redact(&std::iter::once(self.command.as_str()).chain(args).collect::<Vec<_>>().join(" "))
+    }
+
+    /// The address without what may be a credential, and whether that is less
+    /// than all of it.
+    fn sends_to(&self) -> (String, bool) {
+        let Ok(u) = self.address() else { return ("POST ?".into(), true) };
+        let long = |p: &&str| p.len() > 15;
+        let masked = u.query().is_some() || u.fragment().is_some() || u.path().split('/').any(|p| long(&p));
+        let path: Vec<&str> = u.path().split('/').map(|p| if long(&p) { "…" } else { p }).collect();
+        let port = u.port().map_or(String::new(), |p| format!(":{p}"));
+        (format!("POST {}://{}{port}{}", u.scheme(), u.host_str().unwrap_or("?"), path.join("/")), masked)
+    }
+
+    /// All that it does, for a person who decides about it, and whether
+    /// something had to be left out. Nothing that a shell would act on is.
+    pub fn in_full(&self) -> (String, bool) {
+        if self.kind == "http" {
+            return self.sends_to();
+        }
+        let plain = |a: &String| !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c));
+        let mut all = self.command.clone();
+        for a in self.args.iter().flatten() {
+            all.push(' ');
+            all.push_str(&if plain(a) { a.clone() } else { format!("{a:?}") });
+        }
+        crate::redact::known(&all)
+    }
+
+    /// As in the file, without what is nobody's business.
+    pub fn shown(&self) -> Value {
+        let mut v = json!(self);
+        if self.kind == "http" {
+            v["url"] = json!(self.runs().trim_start_matches("POST "));
+            for h in v["headers"].as_object_mut().into_iter().flat_map(Map::values_mut) {
+                *h = json!("[REDACTED]");
+            }
+        }
+        v
+    }
 }
 
 /// `statusLine`: gets facts about the conversation as JSON and prints lines.
@@ -89,8 +194,47 @@ impl StatusCommand {
     }
 }
 
-pub const HOOK_EVENTS: [&str; 6] =
-    ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"];
+pub const HOOK_EVENTS: [&str; 15] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PermissionDenied",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "StopFailure",
+    "PreCompact",
+    "PostCompact",
+    "SessionEnd",
+];
+
+/// Drop what cannot run, and say so. What concerns a guard goes to `problems`,
+/// because one that never runs must not go unnoticed.
+fn usable(hooks: &mut BTreeMap<String, Vec<HookGroup>>, notes: &mut Vec<String>, problems: &mut Vec<String>) {
+    hooks.retain(|e, groups| {
+        if !HOOK_EVENTS.contains(&e.as_str()) {
+            notes.push(format!("hooks.{e} has no effect here"));
+            return false;
+        }
+        for h in groups.iter_mut() {
+            h.hooks.retain(|h| {
+                let why = h.problem().map(|p| format!("hooks.{e}: {p}"));
+                let ok = why.is_none();
+                if e == "PreToolUse" {
+                    problems.extend(why)
+                } else {
+                    notes.extend(why)
+                }
+                ok
+            });
+        }
+        true
+    });
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -328,24 +472,7 @@ fn apply(f: File) -> Config {
         s.filter(|_| !f.disable_all_hooks)
     });
     let mut hooks = if f.disable_all_hooks { BTreeMap::new() } else { f.hooks };
-    hooks.retain(|e, groups| {
-        if !HOOK_EVENTS.contains(&e.as_str()) {
-            notes.push(format!("hooks.{e} has no effect here"));
-            return false;
-        }
-        for g in groups.iter_mut() {
-            g.hooks.retain(|h| {
-                let ok = h.kind == "command" && !h.command.is_empty();
-                if !ok {
-                    let m = format!("hooks.{e}: only hooks of the type command are supported, not {:?}", h.kind);
-                    // A guard that never runs must not go unnoticed.
-                    if e == "PreToolUse" { problems.push(m) } else { notes.push(m) }
-                }
-                ok
-            });
-        }
-        true
-    });
+    usable(&mut hooks, &mut notes, &mut problems);
     c.shared = Shared {
         allow: p.allow,
         ask: p.ask,
@@ -353,6 +480,7 @@ fn apply(f: File) -> Config {
         dont_ask,
         env,
         hooks,
+        hooks_off: f.disable_all_hooks,
         status_line,
         notes,
         problems,
@@ -388,6 +516,30 @@ pub fn project_rules(src: &str) -> Result<(Vec<String>, Vec<String>), String> {
     let p: P = serde_json::from_str(if src.trim().is_empty() { "{}" } else { src }).map_err(|e| e.to_string())?;
     p.permissions.deny.iter().chain(&p.permissions.ask).try_for_each(|r| split_rule(r).map(drop))?;
     Ok((p.permissions.deny, p.permissions.ask))
+}
+
+/// Hooks that one settings file of a project proposes.
+#[derive(Debug, Default)]
+pub struct ProjectHooks {
+    pub hooks: BTreeMap<String, Vec<HookGroup>>,
+    /// As in the file, also what is not used.
+    pub raw: Value,
+    pub off: bool,
+    pub notes: Vec<String>,
+}
+
+pub fn project_hooks(src: &str) -> Result<ProjectHooks, String> {
+    let src = src.trim_start_matches('\u{feff}');
+    let all: Value = serde_json::from_str(if src.trim().is_empty() { "{}" } else { src }).map_err(|e| e.to_string())?;
+    let mut p = ProjectHooks { off: all["disableAllHooks"] == true, raw: all["hooks"].clone(), ..Default::default() };
+    if !p.raw.is_null() {
+        p.hooks = serde_json::from_value(p.raw.clone()).map_err(|e| format!("hooks: {e}"))?;
+    }
+    let mut problems = vec![];
+    usable(&mut p.hooks, &mut p.notes, &mut problems);
+    p.notes.extend(problems);
+    p.hooks.retain(|_, g| g.iter().any(|g| !g.hooks.is_empty()));
+    Ok(p)
 }
 
 /// The complete path of a key as people write it: `policy.profile` is short
@@ -506,7 +658,7 @@ mod tests {
             "permissions": {"allow": ["Bash(npm run *)"], "ask": ["Bash(git push *)"], "deny": ["Read(./.env)"],
                 "defaultMode": "acceptEdits", "additionalDirectories": [docs, "../x"], "disableAutoMode": "disable"},
             "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh", "timeout": 5}]}],
-                "Notification": [{"hooks": []}]},
+                "FileChanged": [{"hooks": []}]},
             "statusLine": {"type": "command", "command": "y"},
             "healix": {"providers": {"claude": {"kind": "anthropic", "api_key": "env:K"}}},
         }));
@@ -535,7 +687,7 @@ mod tests {
             let s = read(json!({"statusLine": v})).shared.status_line.unwrap();
             assert_eq!((s.padding, s.refresh_interval), want);
         }
-        for what in ["ANTHROPIC_API_KEY", "../x", "hooks.Notification", "permissions.disableAutoMode"] {
+        for what in ["ANTHROPIC_API_KEY", "../x", "hooks.FileChanged", "permissions.disableAutoMode"] {
             assert!(c.shared.notes.iter().any(|n| n.contains(what)), "{what}: {:?}", c.shared.notes);
         }
         assert!(!format!("{:?}", c.shared).contains("sk-raw"));
@@ -591,6 +743,99 @@ mod tests {
         ] {
             assert_eq!(read(v.clone()).validate().len(), 1, "{v}");
         }
+    }
+
+    #[test]
+    fn hooks_over_http_show_no_credentials() {
+        let h = |url: &str| Hook { kind: "http".into(), url: url.into(), ..Default::default() };
+        for (url, want) in [
+            ("https://h.example:8443/a/b?key=v#x", "POST https://h.example:8443/a/b"),
+            ("http://2130706433/x", "POST http://127.0.0.1/x"),
+            (
+                "https://hooks.example/services/T0001/abcdefghijklmnopqrstuvwx",
+                "POST https://hooks.example/services/T0001/…",
+            ),
+            ("http://127.0.0.1:9?token=v", "POST http://127.0.0.1:9/"),
+        ] {
+            assert_eq!(h(url).runs(), want);
+        }
+        let v = json!({"hooks": {"Stop": [{"hooks": [{"type": "http", "url": "https://h.example/x?k=hush", "async": true,
+            "headers": {"X-Key": "literal-value", "Authorization": "Bearer $T"}, "allowedEnvVars": ["T"]}]}]}});
+        let c = read(v);
+        assert!(c.validate().is_empty());
+        let h = &c.shared.hooks["Stop"][0].hooks[0];
+        assert!(h.aside && h.env_vars == ["T"] && h.headers["Authorization"] == "Bearer $T");
+        let t = h.shown().to_string();
+        assert!(!t.contains("literal-value") && !t.contains("hush") && t.contains("allowedEnvVars"), "{t}");
+    }
+
+    #[test]
+    fn an_address_that_can_be_misread_is_refused() {
+        let h = |url: &str| Hook { kind: "http".into(), url: url.into(), ..Default::default() };
+        for url in [
+            r"http://127.0.0.1:9\@trusted.example/hook",
+            r"http:\\h.example/x",
+            "https://trusted.example@evil.example/",
+            "https://me:pw123@h.example/",
+            "https://h.example/a\nb",
+            "https://h.example/\u{202e}a",
+            " https://h.example/",
+            "https://",
+            "https://h.example:99999/",
+            "file:///etc/passwd",
+        ] {
+            assert!(h(url).problem().is_some(), "{url}");
+            assert!(!h(url).runs().contains("example") && !h(url).runs().contains("pw123"), "{url}");
+        }
+        assert!(h("https://h.example/hook").problem().is_none());
+    }
+
+    #[test]
+    fn a_header_in_the_clear_is_noticed() {
+        let h = |url: &str, v: &str| Hook {
+            kind: "http".into(),
+            url: url.into(),
+            headers: [("X-Key".to_string(), v.to_string())].into(),
+            ..Default::default()
+        };
+        assert!(h("http://h.example/", "$KEY").sends_in_the_clear());
+        for (u, v) in [
+            ("https://h.example/", "$KEY"),
+            ("http://127.1.2.3/", "$KEY"),
+            ("http://[::1]:8/", "$KEY"),
+            ("http://localhost/", "$KEY"),
+            ("http://h.example/", "x"),
+        ] {
+            assert!(!h(u, v).sends_in_the_clear(), "{u}");
+        }
+    }
+
+    #[test]
+    fn who_decides_sees_all_of_a_command() {
+        let c = |command: &str, args: Option<&[&str]>| {
+            let args = args.map(|a| a.iter().map(|a| a.to_string()).collect());
+            Hook { kind: "command".into(), command: command.into(), args, ..Default::default() }.in_full()
+        };
+        let sly = "API_KEY=$(touch${IFS}PWNED) true";
+        assert_eq!(c(sly, None), (sly.into(), false));
+        assert_eq!(c("node", Some(&["a b", "", "c"])), (r#"node "a b" "" c"#.into(), false));
+        crate::redact::register("known-value-77");
+        assert_eq!(c("x known-value-77", None), ("x [REDACTED]".into(), true));
+        crate::redact::register("$(known-value-78)");
+        assert_eq!(c("x $(known-value-78)", None), ("x $(known-value-78)".into(), false));
+    }
+
+    #[test]
+    fn hooks_of_a_project_are_read_by_themselves() {
+        let p = project_hooks(
+            &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x"}, {"type": "prompt"}]}], "Odd": []}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!((p.hooks.len(), p.hooks["Stop"][0].hooks.len(), p.notes.len(), p.off), (1, 1, 2, false));
+        assert!(project_hooks("").unwrap().hooks.is_empty() && project_hooks("{").is_err());
+        assert!(project_hooks(r#"{"hooks": {"Stop": 1}}"#).is_err());
+        assert!(project_hooks(r#"{"disableAllHooks": true}"#).unwrap().off);
     }
 
     #[test]

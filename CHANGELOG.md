@@ -33,6 +33,14 @@ versions follow [Semantic Versioning](https://semver.org/).
   a command names changes, you are asked again. If nobody answers, the rest of
   the work goes on and the open requests are the next list. `/grants` and `healix grant` list,
   add and withdraw, and `healix grant report` tells what ran, what waits and what was not done.
+- Hooks in the settings of a project run after you have allowed them for that directory:
+  `/hooks` and `healix hooks` show them, `allow` and `forbid` decide. A change of the hooks
+  or of a script that they run asks again for these, and the others go on. They can forbid and ask, never allow. If an
+  allowed hook before calls has changed, the calls that it looked at ask you.
+- Hooks for work without a person: `Notification`, `PermissionRequest`, `PermissionDenied`,
+  `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionEnd` and `StopFailure`.
+  One of yours can answer an approval, as far as an `allow` rule could.
+- Hooks can be an HTTP request (`type: "http"`) or run beside the work (`async`).
 - Files with instructions take in others with `@path`, as in Claude Code. They are
   read from the root of the repository down to the workspace, and those of
   directories further down when a file there is first read or changed.
@@ -50,6 +58,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - A request that nobody answers stays open for a week. Before, it ended after 15 minutes. The
   work goes on without it as before, and later requests of the same work do not wait.
+- A `PreToolUse` command that ends with anything but 0 forbids the call, as a guard that
+  failed. Before, and in Claude Code, only 2 did. `config import` and `doctor` say so.
+- The address of an HTTP hook is refused if it has a user, a password or a backslash.
+- A settings file of a project has at most 1 MiB and is a regular file.
 - `permissions.defaultMode: "plan"` still permits no changes by itself. To have plans
   carried out, set `healix.policy.plan` to `true`; `init --policy plan` and `config import`
   do that. 0.1.3 refuses a file with that key.
@@ -70,6 +82,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Keys in an answer to a question are masked in the events.
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
+- Keys pressed while the input comes back after a list or the editor are not lost.
 - The selected row of the dashboard is one even bar that can be read.
 - Long work no longer ends with "does not fit the model's context window" where a
   service counts more tokens than were estimated. The estimate follows what the

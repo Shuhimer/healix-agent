@@ -51,6 +51,8 @@ pub struct Offer {
     reach: usize,
     /// Less would not cover who asked.
     least: usize,
+    /// Reach and time as the person set them, whatever the choice needs.
+    set: (usize, usize),
     arm: Arm,
     pub sent: bool,
 }
@@ -118,6 +120,7 @@ impl Offer {
             until: 0,
             reach: 0,
             least: 0,
+            set: (0, 0),
             arm: Arm::default(),
             sent: false,
         }
@@ -125,7 +128,7 @@ impl Offer {
     /// Reach and time that cover who asked for what is chosen.
     fn fit(&mut self) {
         self.least = self.rows.iter().filter(|r| r.on).map(|r| r.least).max().unwrap_or(self.least);
-        self.reach = self.reach.max(self.least);
+        (self.reach, self.until) = (self.set.0.max(self.least), self.set.1);
         if self.reach == 2 && self.until == 0 {
             self.until = 1;
         }
@@ -164,12 +167,17 @@ impl Offer {
                 if self.reach == 2 && self.until == 0 {
                     self.until = 1;
                 }
+                self.set.1 = self.until;
             }
             'w' | 'ㅈ' => {
+                let before = self.reach;
                 self.reach = (self.reach + 1) % REACH.len();
                 self.reach = self.reach.max(self.least);
                 if self.reach == 2 && self.until == 0 {
                     self.until = DAY;
+                }
+                if self.reach != before {
+                    self.set = (self.reach, self.until);
                 }
             }
             _ => return false,
@@ -544,7 +552,12 @@ mod tests {
             (&p["reach"], &p["until"], p["chosen"].as_array().unwrap().len()),
             (&json!("session"), &json!("work"), 1)
         );
+        // Without it, the others get no more than before.
         o.step(true);
+        o.key(' ');
+        assert_eq!(o.answer().1["reach"], "workspace");
+        o.key(' ');
+        assert_eq!(o.answer().1, p);
         o.key(' ');
         for _ in 0..4 {
             let p = o.answer().1;

@@ -122,6 +122,28 @@ impl Server {
         Ok(a)
     }
 
+    /// Somebody has decided about the hooks that these were asked for. That is
+    /// no answer to them, so the call is judged again if it comes again.
+    pub(crate) fn withdraw_questions(&self, ids: &[String]) -> Result<()> {
+        for id in ids {
+            if !self.rt.db.withdraw_approval(id, healix_agent::runtime::HOOKS_DECIDED)? {
+                continue;
+            }
+            let a = self.approval(id)?;
+            let session = a["session"].as_str().unwrap_or("");
+            self.hub.emit(session, None, "approval.resolved", a.clone());
+            let what = a["context"]["summary"].as_str().unwrap_or("");
+            self.tell_grants(
+                session,
+                &format!(
+                    "the hooks of this project were decided about, so nobody has to answer for what waited. It was neither \
+                     approved nor refused; make that call again if it is still needed: {what}"
+                ),
+            );
+        }
+        Ok(())
+    }
+
     /// The open list of a session, as an event or an answer shows it.
     pub(crate) fn approval_list(&self, session: &str) -> Result<Value> {
         Ok(grants::open_list(&self.rt.db, session)?.map_or(Value::Null, |l| grants::shown(&l)))
@@ -452,11 +474,17 @@ impl Server {
             [since],
         )?;
         ran.retain(&mine);
-        // Those that have expired meanwhile are told as such.
+        // Those that have expired meanwhile are told as such. A question that was
+        // withdrawn is judged again at once, unless the work had gone on.
         let _ = db.approval_status("");
         let mut asked = db.rows(
-            "SELECT id, session_id, tool, risk, status, reason, json_extract(context,'$.summary') AS summary, requested_at, decided_by
-             FROM approvals WHERE requested_at>=?1 AND status IN ('pending','denied','expired') ORDER BY requested_at DESC LIMIT 1000",
+            "SELECT id, session_id, tool, risk, reason, json_extract(context,'$.summary') AS summary, requested_at, decided_by,
+               CASE WHEN json_extract(context,'$.withdrawn')=1 THEN 'withdrawn' ELSE status END AS status
+             FROM approvals a WHERE requested_at>=?1 AND status IN ('pending','denied','expired')
+             AND (json_extract(context,'$.withdrawn') IS NULL OR json_extract(context,'$.deferred')=1 AND NOT EXISTS (
+               SELECT 1 FROM tool_executions e WHERE e.session_id=a.session_id AND e.tool=a.tool AND e.status<>'denied'
+               AND e.summary=json_extract(a.context,'$.summary') AND e.started_at>=a.decided_at))
+             ORDER BY requested_at DESC LIMIT 1000",
             [since],
         )?;
         asked.retain(&mine);

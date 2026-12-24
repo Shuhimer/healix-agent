@@ -203,7 +203,10 @@ impl Db {
         let open = "SELECT id FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending' LIMIT 1";
         if let Some(r) = self.row(open, [session, fingerprint])? {
             let id = r["id"].as_str().unwrap_or_default().to_string();
-            self.exec("UPDATE approvals SET expires_at=max(expires_at,?2) WHERE id=?1", [&id, &expires])?;
+            self.exec(
+                "UPDATE approvals SET expires_at=max(expires_at,?2), reason=?3 WHERE id=?1",
+                [&id, &expires, reason],
+            )?;
             return Ok(id);
         }
         let id = new_id("apr");
@@ -239,6 +242,20 @@ impl Db {
         self.decide_approval(id, true, by)
     }
 
+    /// End a request that does not need an answer any more, which is no
+    /// refusal. Returns false if somebody has given one.
+    pub fn withdraw_approval(&self, id: &str, why: &str) -> Result<bool> {
+        let n = self.exec(
+            "UPDATE approvals SET status='expired', decided_at=?2, context=json_set(context,'$.withdrawn',json('true'))
+             WHERE id=?1 AND status IN ('pending','expired')",
+            params![id, now()],
+        )?;
+        if n > 0 {
+            self.audit("system", "approval.withdrawn", id, &serde_json::json!({ "why": why }))?;
+        }
+        Ok(n > 0)
+    }
+
     pub fn approval_status(&self, id: &str) -> Result<String> {
         self.expire_approvals()?;
         self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
@@ -252,7 +269,7 @@ impl Db {
 
     /// Use up an answer that came when nobody waited for it any more: for
     /// exactly this action with the same files, by the same kind of caller, in the work that ran in
-    /// that session or began next.
+    /// that session or began next. With a `reason` only if it was asked for that.
     pub fn use_late_approval(
         &self,
         fingerprint: &str,
@@ -260,13 +277,14 @@ impl Db {
         attended: bool,
         task: &str,
         files: Option<&str>,
+        reason: Option<&str>,
     ) -> Result<bool> {
         let n = self.exec(
             "UPDATE approvals SET status='used' WHERE id=(SELECT id FROM approvals
              WHERE fingerprint=?1 AND status='approved' AND expires_at>?2 AND task_id=?3
              AND json_extract(context,'$.caller.session')=?4 AND json_extract(context,'$.caller.attended')=?5
-             AND json_extract(context,'$.files')=?6 ORDER BY decided_at LIMIT 1)",
-            params![fingerprint, now(), task, session, attended, files],
+             AND json_extract(context,'$.files')=?6 AND (?7 IS NULL OR reason=?7) ORDER BY decided_at LIMIT 1)",
+            params![fingerprint, now(), task, session, attended, files, reason],
         )?;
         Ok(n > 0)
     }
@@ -848,8 +866,9 @@ mod tests {
             assert!(db.decide_approval(&id, true, "op").unwrap());
             id
         };
-        let late =
-            |fp: &str, s: &str, attended: bool, t: &str| db.use_late_approval(fp, s, attended, t, Some("f")).unwrap();
+        let late = |fp: &str, s: &str, attended: bool, t: &str| {
+            db.use_late_approval(fp, s, attended, t, Some("f"), None).unwrap()
+        };
         let id = ask();
         assert!(!late("fp", "s", true, "t1"), "no work has begun since");
         db.begin_approved("other", true, "t0").unwrap();
@@ -862,8 +881,10 @@ mod tests {
             assert!(!late(fp, s, attended, t), "{fp} {s} {attended} {t}");
         }
         for files in [Some("changed"), None] {
-            assert!(!db.use_late_approval("fp", "s", true, "t1", files).unwrap(), "{files:?}");
+            assert!(!db.use_late_approval("fp", "s", true, "t1", files, None).unwrap(), "{files:?}");
         }
+        let other = Some("a hook asks");
+        assert!(!db.use_late_approval("fp", "s", true, "t1", Some("f"), other).unwrap(), "that was not asked");
         assert!(late("fp", "s", true, "t1") && !late("fp", "s", true, "t1") && !db.use_approval(&id).unwrap());
         let id = ask();
         db.begin_approved("s", true, "t1").unwrap();

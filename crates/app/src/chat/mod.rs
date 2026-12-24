@@ -199,6 +199,8 @@ const HELP: &[(&str, &str)] = &[
     ("/commands", "chat.help.commands"),
     ("/mcp", "chat.help.mcp"),
     ("/mcp approve|deny NAME", "chat.help.mcp_decide"),
+    ("/hooks", "chat.help.hooks"),
+    ("/hooks allow|forbid", "chat.help.hooks_decide"),
     ("/a2a", "chat.help.a2a"),
     ("/update", "chat.help.update"),
     ("/approvals", "chat.help.approvals"),
@@ -302,6 +304,8 @@ struct Chat<'a> {
 
 /// Name and fingerprint. An answer counts for what the person has seen.
 type Proposed = Arc<std::sync::Mutex<HashMap<String, Value>>>;
+/// Its key for the hooks of the project; no server can have this name.
+const HOOKS: &str = "/hooks";
 /// Before the name of a file, which could be that of a server.
 const FILE: &str = "file ";
 
@@ -878,6 +882,17 @@ impl Chat<'_> {
                         .map(|c| (view::cell(&c["name"]), view::cell(&c["description"]), view::cell(&c["hint"])))
                         .collect(),
                 ));
+            });
+        }
+        if self.can("hooks") && self.mode == "interactive" {
+            let (link, me, tx, l) = (link.clone(), me.clone(), tx.clone(), self.app.lang);
+            tokio::spawn(async move {
+                let v = link.get("hooks.list", me).await.unwrap_or_default();
+                if let Some(state @ ("unapproved" | "changed")) = v["project"]["state"].as_str() {
+                    let guard = if v["project"]["guard"] == true { l.t("hooks.guard") } else { String::new() };
+                    let text = format!("{} {guard}", l.t(&format!("hooks.chat.{state}")));
+                    let _ = tx.send(Msg::Print(yellow(text.trim())));
+                }
             });
         }
         if self.can("instructions") && self.mode == "interactive" {
@@ -2028,6 +2043,7 @@ impl Chat<'_> {
                 self.print(t);
             }
             "mcp" => self.mcp(rest, line),
+            "hooks" => self.hooks(rest, line),
             "skills" => self.query("skill.list", json!({"session": me}), |v| {
                 view::list(
                     &v["skills"],
@@ -2108,6 +2124,37 @@ impl Chat<'_> {
                 self.print(yellow(&m));
             }
             _ => self.words("mcp", line),
+        }
+    }
+
+    fn hooks(&mut self, rest: &str, line: &str) {
+        if !self.need("hooks") {
+            return;
+        }
+        let l = self.app.lang;
+        match rest {
+            "" | "list" => {
+                let seen = self.proposed.clone();
+                self.query("hooks.list", json!({"session": self.id}), move |v| {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(HOOKS.into(), v["project"].clone());
+                    ops::hooks_list(l, &v)
+                });
+            }
+            "allow" | "forbid" => {
+                let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(HOOKS).cloned();
+                let allow = rest == "allow";
+                // A no needs no look.
+                let Some(seen) = seen.or((!allow).then(|| json!({}))) else {
+                    return self.print(yellow(&l.t("hooks.look_first")));
+                };
+                if seen.is_null() && allow {
+                    return self.print(yellow(&l.t("hooks.none")));
+                }
+                let done = l.t(if allow { "hooks.allowed" } else { "hooks.refused" });
+                let p = json!({"session": self.id, "fingerprint": seen["fingerprint"], "allow": allow});
+                self.call("hooks.decide", p, move |_| Some(dim(&done)));
+            }
+            _ => self.words("hooks", line),
         }
     }
 
@@ -2368,10 +2415,15 @@ pub async fn session_loop(
     new: NewSession,
 ) -> Result<Conn> {
     let mut drafts = Drafts::new();
+    let mut raw = None;
     loop {
         let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
+        drop(raw.take());
         entry = Entry::default();
         if aside(app, &conn, &session, &outcome, &mut drafts).await {
+            // What is typed until the conversation is back belongs to it. The
+            // terminal would act on some keys itself, such as Ctrl+V.
+            raw = RawMode::enter().ok();
             continue;
         }
         let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));
