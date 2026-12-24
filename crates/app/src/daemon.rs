@@ -1,6 +1,7 @@
 //! The daemon process, its lifecycle commands and the bridge.
 use crate::cli::{DaemonCmd, ServiceCmd};
 use crate::connect::{App, Exit, exit};
+use crate::view;
 use anyhow::{Context, Result, bail};
 use healix_client::Connector;
 use healix_client::transport::{BRIDGE_READY, Local};
@@ -19,23 +20,23 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
     match cmd {
         DaemonCmd::Start => {
             if app.daemon_running().await {
-                app.say(&json!({"running": true}), "the daemon is already running");
+                app.say(&json!({"running": true}), &view::t("daemon.already"));
                 return Ok(0);
             }
             let pid = start(app, Duration::from_secs(20)).await?;
-            app.say(&json!({"started": true, "pid": pid}), &format!("daemon started (process {pid})"));
+            app.say(&json!({"started": true, "pid": pid}), &view::tf("daemon.started", &[("pid", &pid.to_string())]));
         }
         DaemonCmd::Stop => {
             stop(app).await?;
-            app.say(&json!({"stopped": true}), "daemon stopped");
+            app.say(&json!({"stopped": true}), &view::t("daemon.stopped"));
         }
         DaemonCmd::Restart => {
             let pid = restart(app).await?;
-            app.say(&json!({"started": true, "pid": pid}), &format!("daemon restarted (process {pid})"));
+            app.say(&json!({"started": true, "pid": pid}), &view::tf("daemon.restarted", &[("pid", &pid.to_string())]));
         }
         DaemonCmd::Status { alive } => {
             if !app.daemon_running().await {
-                app.say(&json!({"running": false}), "the daemon is not running");
+                app.say(&json!({"running": false}), &view::t("daemon.not_running"));
                 return Ok(exit::UNREACHABLE);
             }
             let c = app.open_daemon(app.identity("status")).await?;
@@ -81,16 +82,17 @@ pub async fn start(app: &App, limit: Duration) -> Result<u32> {
         }
         // Written only when starting fails.
         let e = std::fs::read_to_string(&log).unwrap_or_default();
-        if e.contains("error:") {
-            bail!("the daemon did not start: {}", e.trim());
+        if e.contains("error:") || e.contains(&format!("{}:", view::t("said.error"))) {
+            bail!(view::tf("err.daemon_start", &[("problem", e.trim())]));
         }
     }
-    bail!("the daemon did not answer within {}s; see {}", limit.as_secs(), app.paths.log_dir.display())
+    let (s, dir) = (limit.as_secs().to_string(), app.paths.log_dir.display().to_string());
+    bail!(view::tf("err.daemon_silent", &[("seconds", &s), ("dir", &dir)]))
 }
 
 pub async fn stop(app: &App) -> Result<()> {
     if !app.daemon_running().await {
-        bail!(Exit(exit::UNREACHABLE, "the daemon is not running".into()));
+        bail!(Exit(exit::UNREACHABLE, view::t("daemon.not_running")));
     }
     let c = app.open_daemon(app.identity("stop")).await?;
     c.link.act_now("daemon.stop", json!({})).await?;
@@ -103,7 +105,7 @@ pub async fn stop(app: &App) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    bail!("the daemon is still shutting down")
+    bail!(view::t("err.still_shutting_down"))
 }
 
 /// Starts within the last ten minutes that did not end cleanly.
@@ -121,7 +123,7 @@ fn unclean_starts(app: &App, db: &healix_storage::Db) -> Result<u32> {
 /// Serve until asked to stop. Returns the exit status.
 pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<i32> {
     let _lock = sys::FileLock::acquire(&app.paths.daemon_lock())?
-        .with_context(|| format!("another daemon already uses {}", app.paths.data_dir.display()))?;
+        .with_context(|| view::tf("err.other_daemon", &[("dir", &app.paths.data_dir.display().to_string())]))?;
     let rt = app.runtime()?;
     let d = &app.config.daemon;
     let bad = unclean_starts(app, &rt.db)?;
@@ -245,10 +247,7 @@ pub async fn stop_of(app: &App, supervised: Option<bool>) -> Result<()> {
 async fn restart(app: &App) -> Result<u32> {
     let by = supervised(app).await;
     if start_again(by, sys::is_privileged()).is_none() {
-        bail!(
-            "the daemon belongs to the service of the machine; restart it as administrator with `{0} service stop --system` and `{0} service start --system`",
-            brand::BIN_NAME
-        );
+        bail!(view::tf("err.machine_service", &[("program", brand::BIN_NAME)]));
     }
     if app.daemon_running().await {
         stop_of(app, by).await?;
@@ -262,7 +261,7 @@ async fn restart(app: &App) -> Result<u32> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    bail!("the service was started, but its daemon does not answer; see {}", app.paths.log_dir.display())
+    bail!(view::tf("err.service_silent", &[("dir", &app.paths.log_dir.display().to_string())]))
 }
 
 /// A service cannot start while a daemon that it does not run uses the same
@@ -283,11 +282,8 @@ fn no_other_daemon(app: &App, system: bool, home: Option<&Path>, account: Option
     if own.is_some() && (pid.is_none() || pid == own) {
         return Ok(());
     }
-    bail!(
-        "a daemon that this service did not start already uses {}; end it with `{} daemon stop` and try again",
-        app.paths.data_dir.display(),
-        brand::BIN_NAME
-    )
+    let dir = app.paths.data_dir.display().to_string();
+    bail!(view::tf("err.foreign_daemon", &[("dir", &dir), ("program", brand::BIN_NAME)]))
 }
 
 pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
@@ -300,7 +296,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             let with_home;
             let app = match kept.home.filter(|_| !given) {
                 Some(h) => {
-                    notes += &format!("; still with {}", h.display());
+                    notes += &view::tf("daemon.still_with", &[("home", &h.display().to_string())]);
                     with_home = App::load(crate::cli::Global { home: Some(h), ..app.global.clone() })?;
                     &with_home
                 }
@@ -308,7 +304,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             };
             let account = account.or_else(|| {
                 let a = kept.account?;
-                notes += &format!("; still as {a}");
+                notes += &view::tf("daemon.still_as", &[("account", &a)]);
                 Some(a)
             });
             app.check()?;
@@ -335,21 +331,21 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             }
             let at = service::install(&o)?;
             let v = json!({"installed": at, "home": o.home, "account": o.account});
-            app.say(&v, &format!("service installed: {at}{notes}"));
+            app.say(&v, &view::tf("daemon.installed", &[("at", &at), ("notes", &notes)]));
         }
         ServiceCmd::Uninstall { system } => {
             service::uninstall(system)?;
-            app.say(&json!({"removed": true}), "service removed; configuration and data were kept");
+            app.say(&json!({"removed": true}), &view::t("daemon.removed"));
         }
         ServiceCmd::Start { system } => {
             let r = service::registered(system);
             no_other_daemon(app, system, r.home.as_deref(), r.account.as_deref())?;
             service::start(system)?;
-            app.say(&json!({"started": true}), "service started");
+            app.say(&json!({"started": true}), &view::t("daemon.service_started"));
         }
         ServiceCmd::Stop { system } => {
             service::stop(system)?;
-            app.say(&json!({"stopped": true}), "service stopped");
+            app.say(&json!({"stopped": true}), &view::t("daemon.service_stopped"));
         }
         ServiceCmd::Status { system, daemon } => {
             let s = service::status(system)?;
@@ -365,6 +361,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
             } else {
                 "not installed"
             };
+            let state = view::screen().word("dash.state", state);
             app.say(&v, &format!("{state} ({}): {}", s.manager, s.detail));
             return Ok(if s.running { 0 } else { exit::FAILED });
         }

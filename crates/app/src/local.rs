@@ -52,7 +52,7 @@ impl App {
         let new = serde_json::to_string_pretty(&doc)? + "\n";
         let problems = settings::parse(&new, &path)?.validate();
         if let Some(p) = problems.iter().find(|p| !before.contains(p)) {
-            bail!("not changed: {p}");
+            bail!(view::tf("err.not_changed", &[("problem", p)]));
         }
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
@@ -150,8 +150,8 @@ pub fn config(app: &App, cmd: ConfigCmd) -> Result<i32> {
             let p = app.config.validate();
             let f = app.paths.config_file();
             let mut text = match (p.is_empty(), f.exists()) {
-                (true, true) => format!("{} is valid", f.display()),
-                (true, false) => format!("{} does not exist; defaults apply", f.display()),
+                (true, true) => view::tf("local.valid", &[("what", &f.display().to_string())]),
+                (true, false) => view::tf("local.defaults", &[("file", &f.display().to_string())]),
                 _ => p.join("\n"),
             };
             let notes = &app.config.shared.notes;
@@ -167,7 +167,7 @@ pub fn config(app: &App, cmd: ConfigCmd) -> Result<i32> {
             let v = serde_json::from_str(&v).unwrap_or(Value::String(v));
             app.edit_config(|doc| Ok(settings::set(doc, &full, v)?))?;
             let full = full.join(".");
-            app.say(&json!({"changed": full}), &format!("{full} changed; a running daemon uses it after a restart"));
+            app.say(&json!({"changed": full}), &view::tf("local.config_changed", &[("key", &full)]));
         }
         ConfigCmd::Import(o) => return import(app, o),
     }
@@ -190,10 +190,15 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
                 })
                 .collect();
             let v = json!(v);
+            let mut shown = v.clone();
+            for p in shown.as_array_mut().into_iter().flatten() {
+                let c = p["credential"].as_str().unwrap_or("").to_string();
+                p["credential"] = json!(app.lang.word("said", &c));
+            }
             app.say(
                 &v,
                 &view::list(
-                    &v,
+                    &shown,
                     &[
                         ("name", "NAME"),
                         ("kind", "KIND"),
@@ -241,14 +246,14 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
 /// One small streamed request with one tool.
 pub async fn test_provider(app: &App, name: &str) -> Value {
     let r = async {
-        let cfg = app.config.providers.get(name).with_context(|| format!("no provider {name:?}"))?;
+        let cfg = app.config.providers.get(name).with_context(|| view::tf("err.no_provider", &[("name", &format!("{name:?}"))]))?;
         let model = if app.config.model.provider == name {
             app.config.model.name.clone()
         } else {
             cfg.models.first().cloned().unwrap_or_default()
         };
         if model.is_empty() {
-            bail!("no model is configured for this provider");
+            bail!(view::t("err.no_model"));
         }
         let router = healix_providers::ModelRouter::new((*app.config).clone());
         let req = ChatRequest {
@@ -305,7 +310,7 @@ pub fn model(app: &App, cmd: ModelCmd) -> Result<i32> {
                 // The shorter form wins over the one below our own key.
                 Ok(settings::set(d, &["model".into()], json!(m.to_string()))?)
             })?;
-            app.say(&json!({"model": m.to_string()}), &format!("default model is now {m}"));
+            app.say(&json!({"model": m.to_string()}), &view::tf("local.default_model", &[("model", &m.to_string())]));
         }
     }
     Ok(0)
@@ -336,7 +341,7 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
         }
         SkillCmd::Show { name } => {
             let (all, _) = store.discover(&here);
-            let s = all.into_iter().find(|s| s.name == name).with_context(|| format!("no skill {name:?}"))?;
+            let s = all.into_iter().find(|s| s.name == name).with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
             let mut v = json!(s);
             v["body"] = json!(s.body);
             let head = view::fields(
@@ -355,11 +360,11 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
         }
         SkillCmd::Validate { path } => {
             let s = skills::read_file(&path)?;
-            app.say(&json!({"valid": true, "name": s.name}), &format!("{} {} is valid", s.name, s.version));
+            app.say(&json!({"valid": true, "name": s.name}), &view::tf("local.valid", &[("what", &format!("{} {}", s.name, s.version))]));
         }
         SkillCmd::Test { name } => {
             let (all, _) = store.discover(&here);
-            let s = all.into_iter().find(|s| s.name == name).with_context(|| format!("no skill {name:?}"))?;
+            let s = all.into_iter().find(|s| s.name == name).with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
             let r = healix_ops::learning::evaluate(&s).await?;
             let ok = r["passed"] == true;
             app.say(&r, &crate::ops::pretty(&r));
@@ -369,20 +374,20 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
             let s = store.install(&path)?;
             app.say(
                 &json!({"installed": s.name, "version": s.version}),
-                &format!("installed {} {}", s.name, s.version),
+                &view::tf("local.installed", &[("what", &format!("{} {}", s.name, s.version))]),
             );
         }
         SkillCmd::Enable { name } => {
             store.set_enabled(&name, true)?;
-            app.say(&json!({"enabled": name}), "enabled");
+            app.say(&json!({"enabled": name}), &view::t("said.enabled"));
         }
         SkillCmd::Disable { name } => {
             store.set_enabled(&name, false)?;
-            app.say(&json!({"disabled": name}), "disabled");
+            app.say(&json!({"disabled": name}), &view::t("said.disabled"));
         }
         SkillCmd::Rollback { name } => {
             store.rollback_installed(&name)?;
-            app.say(&json!({"rolled_back": name}), "rolled back");
+            app.say(&json!({"rolled_back": name}), &view::t("said.rolled back"));
         }
     }
     Ok(0)
@@ -468,7 +473,7 @@ fn write_remote(t: &mut Value, s: &RemoteSpec) -> Result<()> {
                     t["port"] = json!(p);
                 }
             }
-            None if target.contains('@') => bail!("{target:?} is not a valid SSH target"),
+            None if target.contains('@') => bail!(view::tf("err.ssh_target", &[("target", &format!("{target:?}"))])),
             None => {
                 let (h, p) = target.rsplit_once(':').filter(|(h, _)| !h.contains(':')).unwrap_or((target, ""));
                 t["host"] = json!(h);
@@ -481,7 +486,7 @@ fn write_remote(t: &mut Value, s: &RemoteSpec) -> Result<()> {
     if let Some(c) = &s.command {
         let (mut v, _) = healix_agent::command::split_posix(c).map_err(|e| anyhow::anyhow!(e))?;
         if v.len() != 1 {
-            bail!("--command takes one program with its arguments");
+            bail!(view::t("err.one_program"));
         }
         t["command"] = json!(v.remove(0));
     }
@@ -492,8 +497,8 @@ fn section<'a>(d: &'a mut Value, name: &str, create: bool) -> Result<&'a mut Val
     let key = [settings::OWN.to_string(), "remotes".into(), name.into()];
     let known = d[settings::OWN]["remotes"].get(name).is_some();
     match (known, create) {
-        (true, true) => bail!("remote {name:?} already exists; use `remote edit`"),
-        (false, false) => bail!("no remote {name:?}"),
+        (true, true) => bail!(view::tf("err.remote_exists", &[("name", &format!("{name:?}"))])),
+        (false, false) => bail!(view::tf("err.no_remote", &[("name", &format!("{name:?}"))])),
         (false, true) => settings::set(d, &key, json!({}))?,
         (true, false) => {}
     }
@@ -502,7 +507,7 @@ fn section<'a>(d: &'a mut Value, name: &str, create: bool) -> Result<&'a mut Val
 
 pub fn add_remote(app: &App, name: &str, spec: &RemoteSpec) -> Result<()> {
     if name.is_empty() || name == "local" || name.contains(['/', '@', ':']) || name.contains(char::is_whitespace) {
-        bail!("{name:?} cannot be used as the name of a remote");
+        bail!(view::tf("err.remote_name", &[("name", &format!("{name:?}"))]));
     }
     app.edit_config(|d| write_remote(section(d, name, true)?, spec))
 }
@@ -539,37 +544,37 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
         }
         RemoteCmd::Add { name, spec } => {
             if spec.ssh.is_none() && spec.pod.is_none() && spec.selector.is_none() && spec.command.is_none() {
-                bail!(Exit(exit::USAGE, "say where it is: --ssh, --pod, --selector or --command".into()));
+                bail!(Exit(exit::USAGE, view::t("err.say_where")));
             }
             add_remote(app, &name, &spec)?;
             app.say(
                 &json!({"added": name}),
-                &format!("remote {name} added; check it with `{} remote test {name}`", brand::BIN_NAME),
+                &view::tf("local.remote_added", &[("name", &name), ("program", brand::BIN_NAME)]),
             );
         }
         RemoteCmd::Edit { name, spec } => {
             app.edit_config(|d| write_remote(section(d, &name, false)?, &spec))?;
-            app.say(&json!({"changed": name}), "changed");
+            app.say(&json!({"changed": name}), &view::t("said.changed"));
         }
         RemoteCmd::Remove { name } => {
             remove_remote(app, &name)?;
-            app.say(&json!({"removed": name}), "removed; nothing on the remote host was changed");
+            app.say(&json!({"removed": name}), &view::t("local.remote_removed"));
         }
         RemoteCmd::Enable { name } | RemoteCmd::Disable { name } if !app.config.remotes.contains_key(&name) => {
-            bail!("no remote {name:?}")
+            bail!(view::tf("err.no_remote", &[("name", &format!("{name:?}"))]))
         }
         RemoteCmd::Enable { name } => {
             enable_remote(app, &name, true)?;
-            app.say(&json!({"enabled": name}), "enabled");
+            app.say(&json!({"enabled": name}), &view::t("said.enabled"));
         }
         RemoteCmd::Disable { name } => {
             enable_remote(app, &name, false)?;
-            app.say(&json!({"disabled": name}), "disabled");
+            app.say(&json!({"disabled": name}), &view::t("said.disabled"));
         }
         RemoteCmd::Trust { name } => {
             app.remote(&name)?;
             app.remember(&name, None)?;
-            app.say(&json!({"trusted": name}), "the next daemon found under this name will be remembered");
+            app.say(&json!({"trusted": name}), &view::t("local.trusted"));
         }
         RemoteCmd::Test { name } => {
             let start = Instant::now();
@@ -585,7 +590,7 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
                 &v,
                 &format!(
                     "{}\n{}",
-                    view::green("connected"),
+                    view::green(&view::t("local.connected")),
                     view::fields(
                         &v,
                         &[
@@ -634,17 +639,17 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
                 ))
             });
             app.db()?.backup(&p)?;
-            app.say(&json!({"backup": p}), &format!("backup written to {}", p.display()));
+            app.say(&json!({"backup": p}), &view::tf("local.backup", &[("path", &p.display().to_string())]));
         }
         DataCmd::Restore { path } => {
             let _lock = healix_platform::sys::FileLock::acquire(&app.paths.daemon_lock())?;
             if _lock.is_none() || Local::new(&app.paths).open().await.is_ok() {
-                bail!("stop the daemon first");
+                bail!(view::t("err.stop_daemon"));
             }
             let kept = Db::restore(&app.paths.database(), &path)?;
             app.say(
                 &json!({"restored": path, "previous": kept}),
-                &format!("restored; the previous database is {}", kept.display()),
+                &view::tf("local.restored", &[("path", &kept.display().to_string())]),
             );
         }
         DataCmd::Check => {
@@ -654,8 +659,11 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
             let ok = problems.is_empty() && audit.is_ok();
             let v = json!({"ok": ok, "database": problems, "audit_records": audit.ok(), "audit_broken_at": audit.err(), "schema": db.schema_version()?});
             let text = match (&problems[..], audit) {
-                ([], Ok(n)) => format!("database and {n} audit records are intact"),
-                (_, Err(seq)) => format!("audit log was altered at record {seq}; {} database problems", problems.len()),
+                ([], Ok(n)) => view::tf("local.intact", &[("n", &n.to_string())]),
+                (_, Err(seq)) => view::tf(
+                    "local.altered",
+                    &[("record", &seq.to_string()), ("n", &problems.len().to_string())],
+                ),
                 _ => problems.join("\n"),
             };
             app.say(&v, &text);
@@ -664,7 +672,7 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
         DataCmd::Export { path } => {
             let v = healix_core::redact::redact_json(&app.db()?.export()?);
             healix_core::paths::write_private(&path, &serde_json::to_vec_pretty(&v)?)?;
-            app.say(&json!({"path": path}), &format!("written to {}", path.display()));
+            app.say(&json!({"path": path}), &view::tf("ops.written", &[("path", &path.display().to_string())]));
         }
         DataCmd::Prune => {
             let s = &app.config.storage;
@@ -685,7 +693,7 @@ fn no_secret(name: &str, value: &str, project: bool) -> Result<()> {
         let how = if project { "${VARIABLE}" } else { "env:VARIABLE, file:PATH or command:PROGRAM" };
         bail!(Exit(
             exit::USAGE,
-            format!("{name} looks like a secret, which is not written to a file; say where it is: {how}")
+            view::tf("err.secret", &[("name", name), ("how", how)])
         ));
     }
     Ok(())
@@ -693,7 +701,7 @@ fn no_secret(name: &str, value: &str, project: bool) -> Result<()> {
 
 fn may_change() -> Result<()> {
     if crate::update::by_agent() {
-        bail!("the agent may not change what it can reach");
+        bail!(view::t("err.agent_reach"));
     }
     Ok(())
 }
@@ -715,13 +723,13 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
         McpCmd::Add { name, target, scope, env, header, token, risk } => {
             let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
             if name.is_empty() || name.len() > 40 || name.contains("__") || !name.chars().all(ok) {
-                bail!(Exit(exit::USAGE, "use letters, digits, - and _ for the name".into()));
+                bail!(Exit(exit::USAGE, view::t("err.name_chars")));
             }
             let web = target[0].starts_with("https://") || target[0].starts_with("http://");
             if web && (target.len() > 1 || !env.is_empty()) || !web && (!header.is_empty() || token.is_some()) {
                 bail!(Exit(
                     exit::USAGE,
-                    "an address takes --header and --token, a program takes arguments and --env".into()
+                    view::t("err.address_or_program")
                 ));
             }
             let project = scope == Scope::Project;
@@ -733,7 +741,7 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
             };
             if project {
                 if token.is_some() {
-                    bail!(Exit(exit::USAGE, "in a project use --header 'Authorization=Bearer ${VARIABLE}'".into()));
+                    bail!(Exit(exit::USAGE, view::t("err.project_token")));
                 }
                 let server = if web {
                     json!({"type": "http", "url": target[0], "headers": map(&header)})
@@ -760,10 +768,8 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
                 .await;
                 conn.close().await;
                 r?;
-                let t = format!(
-                    "added to {}; others are asked before it is used. Check it with `{program} mcp test {name}`",
-                    file.display()
-                );
+                let at = file.display().to_string();
+                let t = view::tf("local.mcp_shared", &[("file", &at), ("program", program), ("name", &name)]);
                 return Ok((json!({"added": name, "file": file}), t));
             }
             let mut s = json!({"risk": risk});
@@ -786,18 +792,18 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
             })?;
             Ok((
                 json!({"added": name}),
-                format!("added; used from the next prompt. Check it with `{program} mcp test {name}`"),
+                view::tf("local.mcp_added", &[("program", program), ("name", &name)]),
             ))
         }
         McpCmd::Remove { name, scope: Scope::Project } => {
             change(&name, None)?;
-            Ok((json!({"removed": name}), "removed".into()))
+            Ok((json!({"removed": name}), view::t("said.removed")))
         }
         McpCmd::Remove { name, .. } => {
             remove_entry(app, "mcp", &name)?;
-            Ok((json!({"removed": name}), "removed".into()))
+            Ok((json!({"removed": name}), view::t("said.removed")))
         }
-        _ => bail!("nothing to change"),
+        _ => bail!(view::t("err.nothing_to_change")),
     }
 }
 
@@ -805,7 +811,10 @@ fn remove_entry(app: &App, part: &str, name: &str) -> Result<()> {
     app.edit_config(|d| {
         let all = d[settings::OWN][part].as_object_mut();
         all.and_then(|o| o.shift_remove(name))
-            .with_context(|| format!("there is no {name:?} in {}.{part}", settings::OWN))?;
+            .with_context(|| {
+                let at = format!("{}.{part}", settings::OWN);
+                view::tf("err.no_entry", &[("name", &format!("{name:?}")), ("part", &at)])
+            })?;
         Ok(())
     })
 }
@@ -828,7 +837,10 @@ pub fn a2a_list(app: &App) -> (Value, String) {
 pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
     let stop = tokio_util::sync::CancellationToken::new();
     let get =
-        |name: &str| app.config.a2a.get(name).cloned().with_context(|| format!("no agent {name:?} is registered"));
+        |name: &str| {
+            let none = || view::tf("err.no_agent", &[("name", &format!("{name:?}"))]);
+            app.config.a2a.get(name).cloned().with_context(none)
+        };
     let show = |c: &a2a::Card| {
         let v = c.json();
         let mut t = format!(
@@ -876,12 +888,12 @@ pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
                 Ok(())
             })?;
             match a2a::card(&app.config, &c, &stop).await {
-                Ok(card) => app.say(&json!({"added": name, "card": card.json()}), &format!("added\n{}", show(&card))),
+                Ok(card) => app.say(&json!({"added": name, "card": card.json()}), &format!("{}\n{}", view::t("local.added"), show(&card))),
                 Err(e) => {
                     let m = view::clean(&format!("{e:#}"));
                     app.say(
                         &json!({"added": name, "problem": m}),
-                        &view::yellow(&format!("added, but it does not answer yet: {m}")),
+                        &view::yellow(&view::tf("local.added_silent", &[("problem", &m)])),
                     );
                 }
             }
@@ -889,7 +901,7 @@ pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
         A2aCmd::Remove { name } => {
             may_change()?;
             remove_entry(app, "a2a", &name)?;
-            app.say(&json!({"removed": name}), "removed");
+            app.say(&json!({"removed": name}), &view::t("said.removed"));
         }
         A2aCmd::Show { name } => {
             let c = a2a::card(&app.config, &get(&name)?, &stop).await?;

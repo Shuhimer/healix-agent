@@ -2,7 +2,7 @@
 use crate::cli::Import;
 use crate::connect::{App, Exit, exit};
 use crate::pick::{Item, Picked, pick};
-use crate::view::{bold, clean, dim, yellow};
+use crate::view::{self, bold, clean, dim, yellow};
 use anyhow::{Context, Result, bail};
 use healix_agent::{agents, instructions, skills};
 use healix_core::foreign::{self, Found, IDS, Left, Places};
@@ -24,10 +24,10 @@ pub fn discover() -> Vec<Found> {
 pub fn named(found: Vec<Found>, names: &[String]) -> Result<Vec<Found>> {
     let all = names.iter().any(|n| n == "all");
     if let Some(n) = names.iter().find(|n| *n != "all" && !IDS.contains(&n.as_str())) {
-        bail!(Exit(exit::USAGE, format!("unknown agent {n:?}; use {} or all", IDS.join(", "))));
+        bail!(Exit(exit::USAGE, view::tf("err.unknown_agent", &[("name", &format!("{n:?}")), ("all", &IDS.join(", "))])));
     }
     if let Some(n) = names.iter().find(|n| *n != "all" && !found.iter().any(|f| f.id == **n)) {
-        bail!("no settings of {n} were found here");
+        bail!(view::tf("err.no_agent_settings", &[("name", n)]));
     }
     Ok(found.into_iter().filter(|f| all || names.iter().any(|n| n == f.id)).collect())
 }
@@ -285,7 +285,7 @@ pub fn command(app: &App, o: &Import) -> Result<i32> {
         f
     } else {
         let names: Vec<&str> = found.iter().map(|f| f.id).collect();
-        bail!(Exit(exit::USAGE, format!("say what to take over with --from: {} or all", names.join(", "))));
+        bail!(Exit(exit::USAGE, lang.tf("err.say_from", &[("all", &names.join(", "))])));
     };
     let refs: Vec<&Found> = found.iter().collect();
     let mut left: Vec<Left> = found.iter().flat_map(|f| f.left.clone()).collect();

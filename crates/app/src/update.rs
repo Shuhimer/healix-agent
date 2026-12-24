@@ -83,7 +83,7 @@ impl Npm {
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output();
-        let o = tokio::time::timeout(Duration::from_secs(70), run).await.context("npm does not answer")??;
+        let o = tokio::time::timeout(Duration::from_secs(70), run).await.map_err(|_| anyhow::anyhow!(view::t("err.npm_silent")))??;
         let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !o.status.success() || parse(&v).is_none() {
             bail!("npm: {}", healix_core::text::fit(String::from_utf8_lossy(&o.stderr).trim(), 500));
@@ -159,9 +159,9 @@ fn mode(app: &App) -> (UpdateMode, String) {
     }
     let m = app.config.updates.mode;
     match Npm::here() {
-        None => (UpdateMode::Off, "not installed with npm".into()),
+        None => (UpdateMode::Off, view::t("update.not_from_npm")),
         Some(n) if !n.global && matches!(m, UpdateMode::Auto | UpdateMode::Ask) => {
-            (UpdateMode::Notify, "the installation cannot be changed by this account".into())
+            (UpdateMode::Notify, view::t("update.no_right"))
         }
         Some(_) => (m, format!("{}.updates.mode", healix_core::settings::OWN)),
     }
@@ -171,7 +171,11 @@ fn mode(app: &App) -> (UpdateMode, String) {
 pub fn status(app: &App) -> String {
     let (m, why) = mode(app);
     let s = state(app);
-    let found = if newer(&s.latest, brand::VERSION) { format!("; {} is available", s.latest) } else { String::new() };
+    let found = if newer(&s.latest, brand::VERSION) {
+        view::tf("update.available_suffix", &[("version", &s.latest)])
+    } else {
+        String::new()
+    };
     format!("{} ({why}){found}", json!(m).as_str().unwrap_or(""))
 }
 
@@ -277,7 +281,7 @@ async fn install(app: &App, v: &str, then: Vec<String>) -> Result<bool> {
 /// `/update` in a conversation: install and come back to it.
 pub async fn from_chat(app: &App, kind: &Kind, session: &str) -> Result<bool> {
     if switch(app, "DISABLE_UPDATES") {
-        bail!("updates are switched off by DISABLE_UPDATES");
+        bail!(view::t("err.updates_off"));
     }
     let args = [("version", brand::VERSION)];
     let npm = Npm::here().with_context(|| app.lang.tf("update.not_npm", &args))?;
@@ -350,10 +354,10 @@ fn end(app: &App) {
 /// `healix update`
 pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     if by_agent() {
-        bail!("the agent may not replace the program it runs in");
+        bail!(view::t("err.agent_update"));
     }
     if switch(app, "DISABLE_UPDATES") {
-        bail!("updates are switched off by DISABLE_UPDATES");
+        bail!(view::t("err.updates_off"));
     }
     let Some(npm) = Npm::here() else {
         bail!(Exit(exit::USAGE, app.lang.tf("update.not_npm", &[("version", brand::VERSION)])));

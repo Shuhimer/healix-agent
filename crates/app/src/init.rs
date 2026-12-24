@@ -72,7 +72,7 @@ fn set(var: &str) -> bool {
 async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
     let t = |k: &str| lang.t(k);
     loop {
-        let mut items: Vec<Item> = PRESETS[..2].iter().map(|p| Item::new(p.title, p.url)).collect();
+        let mut items: Vec<Item> = PRESETS[..2].iter().map(|p| Item::new(lang.word("said", p.title), p.url)).collect();
         items.push(Item::new(t("init.compatible"), t("init.compatible_detail")));
         let Picked::These(i) = wait(|| pick(&t("init.provider"), &t("init.keys"), &mut items, 0, false))? else {
             return Ok(None);
@@ -82,7 +82,7 @@ async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
         if url.is_empty() {
             // Those with an address first, the other one last.
             let all: Vec<&Preset> = PRESETS[3..].iter().chain([&PRESETS[2]]).collect();
-            let mut items: Vec<Item> = all.iter().map(|p| Item::new(p.title, p.url)).collect();
+            let mut items: Vec<Item> = all.iter().map(|p| Item::new(lang.word("said", p.title), p.url)).collect();
             let Picked::These(i) = wait(|| pick(&t("init.where"), &t("init.keys"), &mut items, 0, false))? else {
                 continue;
             };
@@ -99,7 +99,7 @@ async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
         let title = if preset.url.is_empty() {
             p["base_url"].as_str().unwrap_or(preset.title).to_string()
         } else {
-            preset.title.into()
+            lang.word("said", preset.title)
         };
         if let Some((provider, model)) = connect(lang, &title, p, preset.var, o).await? {
             return Ok(Some(Chosen { name: preset.name.into(), provider, model }));
@@ -177,8 +177,8 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             let cfg: ProviderConfig = serde_json::from_value(p.clone())?;
             let limit = std::time::Duration::from_secs(15);
             let c = healix_providers::create("setup", &cfg)?;
-            let v = tokio::time::timeout(limit, c.models()).await.map_err(|_| anyhow::anyhow!("no answer"))??;
-            anyhow::ensure!(!v.is_empty(), "it names no models");
+            let v = tokio::time::timeout(limit, c.models()).await.map_err(|_| anyhow::anyhow!(lang.t("init.no_answer")))??;
+            anyhow::ensure!(!v.is_empty(), lang.t("init.names_none"));
             anyhow::Ok(v)
         }
         .await;
@@ -306,18 +306,14 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     if file.exists() && !o.force {
         bail!(Exit(
             exit::USAGE,
-            format!(
-                "{} already exists; change it with `{} config set`, or replace it with --force",
-                file.display(),
-                brand::BIN_NAME
-            )
+            app.lang.tf("err.config_exists", &[("file", &file.display().to_string()), ("program", brand::BIN_NAME)])
         ));
     }
     let interactive = !o.yes && App::interactive();
     if !interactive && !o.yes && o.provider.is_none() && o.import.is_empty() {
         bail!(Exit(
             exit::USAGE,
-            "nobody can answer questions here; use --yes with --provider and the other options".into()
+            app.lang.t("err.init_quiet")
         ));
     }
     let mut found =
@@ -329,7 +325,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     }
     let language = o.language.clone().unwrap_or_else(|| "en".into());
     if Lang::parse(&language).is_none() {
-        bail!(Exit(exit::USAGE, format!("language must be en or ko, not {language:?}")));
+        bail!(Exit(exit::USAGE, app.lang.tf("err.language", &[("value", &format!("{language:?}"))])));
     }
     let lang = Lang::resolve(&language, "en");
     if interactive && o.import.is_empty() && !found.is_empty() {
@@ -353,13 +349,14 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
         Some(name) => {
             let Some(p) = PRESETS.iter().find(|p| p.name == name) else {
                 let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
-                bail!(Exit(exit::USAGE, format!("unknown provider {name:?}; use {} or none", names.join(", "))));
+                let (name, all) = (format!("{name:?}"), names.join(", "));
+                bail!(Exit(exit::USAGE, lang.tf("err.unknown_provider", &[("name", &name), ("all", &all)])));
             };
             let url = o.base_url.clone().unwrap_or_else(|| p.url.into());
             if url.is_empty() {
                 bail!(Exit(
                     exit::USAGE,
-                    format!("say where {name} is with --base-url, such as http://localhost:8000/v1")
+                    lang.tf("err.say_base_url", &[("name", name)])
                 ));
             }
             let mut t = json!({"kind": p.kind, "base_url": url,
@@ -371,7 +368,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
                 }
             } else {
                 let Some(model) = o.model.clone() else {
-                    bail!(Exit(exit::USAGE, format!("say which model of {name} to use with --model")));
+                    bail!(Exit(exit::USAGE, lang.tf("err.say_model", &[("name", name)])));
                 };
                 let key = o.api_key.clone().or_else(|| (!p.var.is_empty()).then(|| format!("env:{}", p.var)));
                 if let Some(k) = &key {

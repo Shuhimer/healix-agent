@@ -1,5 +1,7 @@
 //! Text output: tables, details, relative times. Everything that came from a
 //! server is stripped of terminal control sequences first.
+use healix_core::i18n::Said;
+pub use healix_core::i18n::screen;
 use healix_core::{parse_time, text};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +36,30 @@ pub fn cyan(s: &str) -> String {
     paint("36", s)
 }
 
+/// A text of ours in the language of the screen.
+pub fn t(key: &str) -> String {
+    screen().t(key)
+}
+pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
+    screen().tf(key, args)
+}
+/// A label of ours.
+pub fn screen_word(label: &str) -> String {
+    screen().word("label", label)
+}
+/// An error as people are told of it.
+pub fn error(e: &anyhow::Error) -> String {
+    let all = format!("{e:#}");
+    let lang = screen();
+    if let Some(said) = e.downcast_ref::<Said>() {
+        return all.replace(&said.to_string(), &said.text(lang));
+    }
+    match e.downcast_ref::<healix_client::RpcError>() {
+        Some(r) => all.replace(&r.message, &r.text(lang)),
+        None => all,
+    }
+}
+
 /// Make external text safe to print. Newlines and tabs stay.
 pub fn clean(s: &str) -> String {
     text::strip_ansi(s).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
@@ -43,7 +69,7 @@ pub fn cell(v: &Value) -> String {
     let s = match v {
         Value::Null => return "-".into(),
         Value::String(s) => clean(s),
-        Value::Bool(b) => (if *b { "yes" } else { "no" }).into(),
+        Value::Bool(b) => screen().word("said", if *b { "yes" } else { "no" }),
         Value::Array(a) => a.iter().map(cell).collect::<Vec<_>>().join(", "),
         v => v.to_string(),
     };
@@ -81,9 +107,10 @@ pub fn width() -> usize {
 /// terminal is too narrow.
 pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
     if rows.is_empty() {
-        return dim("(none)");
+        return dim(&t("said.none"));
     }
-    let mut w: Vec<usize> = head.iter().map(|h| h.len()).collect();
+    let head: Vec<String> = head.iter().map(|h| screen().word("col", h)).collect();
+    let mut w: Vec<usize> = head.iter().map(|h| text::width(h)).collect();
     for r in rows {
         for (i, c) in r.iter().enumerate() {
             w[i] = w[i].max(text::width(&text::strip_ansi(c)));
@@ -106,7 +133,7 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
         }
         s
     };
-    let mut out = dim(&line(&head.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+    let mut out = dim(&line(&head));
     for r in rows {
         out.push('\n');
         out.push_str(&line(r));
@@ -116,6 +143,7 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
 
 /// `key  value` lines for the given fields that are present.
 pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
+    let keys: Vec<(&str, String)> = keys.iter().map(|(k, l)| (*k, screen().word("label", l))).collect();
     let w = keys.iter().map(|(_, l)| healix_core::text::width(l)).max().unwrap_or(0);
     keys.iter()
         .filter(|(k, _)| !v[*k].is_null() && v[*k] != "" && !v[*k].as_array().is_some_and(|a| a.is_empty()))
@@ -145,10 +173,12 @@ pub fn secs(n: i64) -> String {
 pub fn ago(v: &Value) -> String {
     let Some(t) = v.as_str().and_then(parse_time) else { return "-".into() };
     let s = (chrono::Utc::now() - t).num_seconds();
-    if s < -1 { format!("in {}", secs(-s)) } else { format!("{} ago", secs(s)) }
+    if s < -1 { tf("said.in", &[("time", &secs(-s))]) } else { tf("said.ago", &[("time", &secs(s))]) }
 }
+/// A state of the protocol, in its colour.
 pub fn state(s: &str) -> String {
-    match s {
+    let word = screen().word("dash.state", s);
+    let s = match s {
         "running" | "completed" | "ok" | "resolved" | "approved" | "settled" | "healthy" | "connected" => green(s),
         "failed" | "interrupted" | "denied" | "critical" | "unavailable" | "firing" => red(s),
         "waiting_for_input" | "waiting_for_approval" | "pending" | "paused" | "retrying" | "recovering" | "open" => {
@@ -156,7 +186,8 @@ pub fn state(s: &str) -> String {
         }
         "archived" | "stopped" | "cancelled" | "disabled" => dim(s),
         _ => s.into(),
-    }
+    };
+    if word == text::strip_ansi(&s) { s } else { s.replace(&text::strip_ansi(&s), &word) }
 }
 pub fn severity(s: &str) -> String {
     match s {
@@ -244,11 +275,11 @@ pub fn task(t: &Value) -> String {
     );
     for (k, l) in [("prompt", "Prompt"), ("result", "Result"), ("error", "Error")] {
         if let Some(x) = t[k].as_str().filter(|x| !x.is_empty()) {
-            s.push_str(&format!("\n\n{}\n{}", bold(l), clean(x)));
+            s.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", l)), clean(x)));
         }
     }
     if let Some(c) = t["children"].as_array().filter(|c| !c.is_empty()) {
-        s.push_str(&format!("\n\n{}", bold("Subtasks")));
+        s.push_str(&format!("\n\n{}", bold(&screen().word("label", "Subtasks"))));
         for c in c {
             s.push_str(&format!(
                 "\n{}  {}  {}",
@@ -294,10 +325,10 @@ pub fn session(s: &Value) -> String {
         ],
     );
     if let Some(t) = s["recent_tasks"].as_array().filter(|t| !t.is_empty()) {
-        out.push_str(&format!("\n\n{}\n{}", bold("Recent tasks"), tasks(&Value::Array(t.clone()))));
+        out.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", "Recent tasks")), tasks(&Value::Array(t.clone()))));
     }
     if let Some(t) = s["steps"].as_array().filter(|t| !t.is_empty()) {
-        out.push_str(&format!("\n\n{}", bold("Plan")));
+        out.push_str(&format!("\n\n{}", bold(&screen().word("label", "Plan"))));
         for t in t {
             out.push_str(&format!("\n{}  {}", state(t["status"].as_str().unwrap_or("")), cell(&t["title"])));
         }
@@ -328,8 +359,8 @@ fn covers(g: &Value) -> String {
 }
 fn until(g: &Value) -> String {
     match g["until"].as_str() {
-        Some("work") => "work ends".into(),
-        Some("withdrawn") | None => "withdrawn".into(),
+        Some("work") => t("said.work ends"),
+        Some("withdrawn") | None => t("said.withdrawn"),
         _ => ago(&g["until"]),
     }
 }
@@ -344,8 +375,8 @@ pub fn grants(v: &Value) -> String {
             covers(g),
             until(g),
             match g["reach"].as_str() {
-                Some("workspace") => "directory".into(),
-                Some("subagents") => format!("{} + agents", cell(&g["session_name"])),
+                Some("workspace") => t("said.directory"),
+                Some("subagents") => tf("said.with_agents", &[("session", &cell(&g["session_name"]))]),
                 _ => cell(&g["session_name"]),
             },
             cell(&g["source"]),
@@ -365,15 +396,15 @@ pub fn proposed(l: &Value) -> String {
             cell(&i["risk"]),
             format!("{}{}", cell(&i["summary"]), if i["loads"] == true { " *" } else { "" }),
             cell(&i["similar"]),
-            if i["approval"].is_null() { String::new() } else { "waiting".into() },
-            cell(&i["why"]),
+            if i["approval"].is_null() { String::new() } else { t("said.waiting") },
+            screen().reason(&cell(&i["why"])),
         ]
     });
     let mut t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "WHY"], &r, width());
     if l["items"].as_array().into_iter().flatten().any(|i| i["loads"] == true) {
-        t.push_str(&format!("\n{}", yellow("* reads files of its own, which are not compared; not until withdrawn")));
+        t.push_str(&format!("\n{}", yellow(&screen().t("grant.loads_note"))));
     }
-    format!("{}\n{t}", bold(&format!("Needs approval · list {}", short(&l["id"]))))
+    format!("{}\n{t}", bold(&tf("grant.list_title", &[("id", &short(&l["id"]))])))
 }
 
 pub fn grant(g: &Value) -> String {
@@ -405,12 +436,12 @@ pub fn grant(g: &Value) -> String {
 pub fn operation(o: &Value, similar: bool) -> String {
     let mut s = fields(o, &[("summary", "Action"), ("risk", "Risk"), ("reason", "Reason"), ("workspace", "Directory")]);
     if similar {
-        s.push_str(&format!("\n{}", yellow(&format!("covers all of: {}", cell(&o["similar"])))));
+        s.push_str(&format!("\n{}", yellow(&tf("grant.covers_all", &[("similar", &cell(&o["similar"]))]))));
     }
     if o["loads"] == true {
         s.push_str(&format!(
             "\n{}",
-            yellow("It can read files that are not compared; it cannot hold until withdrawn.")
+            yellow(&t("grant.loads"))
         ));
     }
     s
@@ -430,7 +461,7 @@ pub fn grant_report(v: &Value) -> String {
         let n = list.as_array().map_or(0, Vec::len);
         format!(
             "{}\n{}",
-            bold(&format!("{title}: {n}")),
+            bold(&format!("{}: {n}", screen().word("said", title))),
             table(&["RISK", "STATUS", "ACTION", "WHEN", last], &r, width())
         )
     };
@@ -511,12 +542,17 @@ pub fn daemon(v: &Value) -> String {
     );
     if !r.is_null() {
         s.push_str(&format!(
-            "\n{}  CPU {}%  memory {}%  disk {}%  own memory {} MB",
-            dim("Resources"),
-            cell(&r["host"]["cpu_percent"]),
-            cell(&r["host"]["memory_percent"]),
-            cell(&r["host"]["disk_percent"]),
-            cell(&r["daemon"]["rss_mb"])
+            "\n{}  {}",
+            dim(&screen().word("label", "Resources")),
+            tf(
+                "said.resources",
+                &[
+                    ("cpu", &cell(&r["host"]["cpu_percent"])),
+                    ("memory", &cell(&r["host"]["memory_percent"])),
+                    ("disk", &cell(&r["host"]["disk_percent"])),
+                    ("own", &cell(&r["daemon"]["rss_mb"])),
+                ]
+            )
         ));
     }
     s

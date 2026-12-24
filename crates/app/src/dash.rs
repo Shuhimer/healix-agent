@@ -28,23 +28,24 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
     if !App::interactive() {
         anyhow::bail!(Exit(
             exit::USAGE,
-            "the dashboard needs a terminal; use `status`, `tasks` or `--json` in scripts".into()
+            app.lang.t("err.dash_terminal")
         ));
     }
     let c = &app.config.dashboard;
     if !c.enabled {
-        anyhow::bail!(Exit(exit::USAGE, "the dashboard is disabled by healix.dashboard.enabled".into()));
+        anyhow::bail!(Exit(exit::USAGE, app.lang.t("err.dash_disabled")));
     }
     let view = match &o.view {
         Some(v) => Some(View::parse(v).ok_or_else(|| {
-            Exit(exit::USAGE, format!("there is no view {v:?}; use one of {}", healix_core::config::VIEWS.join(", ")))
+            let (v, all) = (format!("{v:?}"), healix_core::config::VIEWS.join(", "));
+            Exit(exit::USAGE, app.lang.tf("err.no_view", &[("view", &v), ("views", &all)]))
         })?),
         None => None,
     };
     if let Some(g) = &o.group
         && !c.groups.iter().any(|x| x.name == *g)
     {
-        anyhow::bail!(Exit(exit::USAGE, format!("there is no group {g:?} in healix.dashboard.groups")));
+        anyhow::bail!(Exit(exit::USAGE, app.lang.tf("err.no_group", &[("group", &format!("{g:?}"))])));
     }
     app.paths.ensure()?;
     let shell = Host { app, choice: o.clone(), me: app.identity("dashboard"), drafts: Default::default() };

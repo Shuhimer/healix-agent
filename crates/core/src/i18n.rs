@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -169,6 +170,44 @@ impl Lang {
         out + rest
     }
 }
+
+/// The language of this process, for what is printed far from the settings.
+/// Only the program that a person runs sets it; the daemon stays English.
+static SCREEN: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_screen(lang: Lang) {
+    SCREEN.store(u8::from(lang == Lang::Ko), Ordering::Relaxed);
+}
+pub fn screen() -> Lang {
+    if SCREEN.load(Ordering::Relaxed) == 0 { Lang::En } else { Lang::Ko }
+}
+
+/// An error for a person: English as it is, and the key and values from which
+/// a client can say it in another language.
+#[derive(Debug, Clone)]
+pub struct Said {
+    pub key: &'static str,
+    pub args: Vec<(&'static str, String)>,
+}
+impl Said {
+    pub fn new(key: &'static str) -> Self {
+        Self { key, args: vec![] }
+    }
+    pub fn with(mut self, name: &'static str, value: impl ToString) -> Self {
+        self.args.push((name, value.to_string()));
+        self
+    }
+    pub fn text(&self, lang: Lang) -> String {
+        let args: Vec<(&str, &str)> = self.args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        lang.tf(self.key, &args)
+    }
+}
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+impl std::error::Error for Said {}
 
 #[cfg(test)]
 mod tests {

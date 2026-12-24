@@ -2,6 +2,8 @@
 //!
 //! The first request on a connection is `hello`. Events arrive as `event`
 //! notifications for each subscription. See `docs/architecture/protocol.md`.
+use healix_core::Lang;
+use healix_core::i18n::Said;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -120,11 +122,39 @@ impl RpcError {
         Self::new(code::LOST, "the connection was lost before the server answered")
     }
 }
+impl RpcError {
+    /// One that people are told in their own language.
+    pub fn said(code: i32, said: Said) -> Self {
+        let mut e = Self::from(anyhow::Error::new(said));
+        e.code = code;
+        e
+    }
+    /// The message in this language. One without a key, or one that is not
+    /// known here, stays as it is.
+    pub fn text(&self, lang: Lang) -> String {
+        let key = self.data["say"].as_str().unwrap_or("");
+        let found = lang.t(key);
+        if lang == Lang::En || key.is_empty() || found == key {
+            return self.message.clone();
+        }
+        let args: Vec<(&str, &str)> =
+            self.data["args"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?))).collect();
+        lang.tf(key, &args)
+    }
+}
+
 impl From<anyhow::Error> for RpcError {
     fn from(e: anyhow::Error) -> Self {
         match e.downcast::<RpcError>() {
             Ok(e) => e,
-            Err(e) => Self::new(code::FAILED, format!("{e:#}")),
+            Err(e) => {
+                let data = e.downcast_ref::<Said>().map_or(Value::Null, |s| {
+                    let args: serde_json::Map<String, Value> =
+                        s.args.iter().map(|(k, v)| (k.to_string(), v.clone().into())).collect();
+                    serde_json::json!({"say": s.key, "args": args})
+                });
+                Self { code: code::FAILED, message: format!("{e:#}"), data }
+            }
         }
     }
 }

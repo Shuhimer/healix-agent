@@ -28,7 +28,7 @@ impl Out<'_> {
         }
     }
     fn done(&self, v: &Value, text: &str) {
-        self.put(v, |_| text.into());
+        self.put(v, |_| self.lang.word("said", text));
     }
 }
 
@@ -58,7 +58,7 @@ pub fn commands(v: &Value) -> String {
 pub fn changes(v: &Value, most: usize) -> String {
     let mut out = vec![];
     for f in v.as_array().into_iter().flatten() {
-        let since = if f["changed_since"] == true { view::yellow(" (changed since)") } else { String::new() };
+        let since = if f["changed_since"] == true { view::yellow(&format!(" {}", view::t("ops.changed_since"))) } else { String::new() };
         out.push(format!("{} {}{since}", view::cell(&f["state"]), view::bold(&view::cell(&f["path"]))));
         for l in view::clean(f["diff"].as_str().unwrap_or("")).lines() {
             out.push(match l.as_bytes().first() {
@@ -70,12 +70,12 @@ pub fn changes(v: &Value, most: usize) -> String {
         }
     }
     if out.is_empty() {
-        return "(no changes by the agent)".into();
+        return view::t("ops.no_changes");
     }
     if out.len() > most {
         let more = out.len() - most;
         out.truncate(most);
-        out.push(view::dim(&format!("… {more} more lines")));
+        out.push(view::dim(&view::tf("ops.more_lines", &[("n", &more.to_string())])));
     }
     out.join("\n")
 }
@@ -100,7 +100,7 @@ pub fn mcp_list(v: &Value) -> String {
     );
     for s in v.as_array().into_iter().flatten().filter(|s| s["state"] == "unapproved") {
         let n = view::cell(&s["server"]);
-        t.push_str(&view::yellow(&format!("\n{n} is proposed by this project and not used until `mcp approve {n}`")));
+        t.push_str(&view::yellow(&format!("\n{}", view::tf("ops.mcp_proposed", &[("name", &n)]))));
     }
     t
 }
@@ -191,10 +191,10 @@ async fn decide_file(link: &Link, path: &str, allow: bool, yes: bool, out: &Out<
     let mut all = v.as_array().into_iter().flatten().filter(|f| !f["fingerprint"].is_null());
     let f = all
         .find(|f| f["path"] == path || f["target"] == path)
-        .with_context(|| format!("no file with instructions names {path:?} outside the project; see `memory files`"))?;
+        .with_context(|| out.lang.tf("err.no_outside_file", &[("path", &format!("{path:?}"))]))?;
     let q = [("path", &*view::cell(&f["path"])), ("target", &*view::cell(&f["target"]))];
     if allow && !yes && !out.confirm.is_some_and(|ask| ask(&out.lang.tf("files.ask", &q))) {
-        bail!(Exit(exit::USAGE, "not allowed; confirm, or use --yes".into()));
+        bail!(Exit(exit::USAGE, out.lang.t("err.not_allowed_yes")));
     }
     let p = json!({"fingerprint": f["fingerprint"], "allow": allow});
     let v = link.act("instruction.decide", merge(out.place.clone(), p)).await?;
@@ -207,7 +207,7 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
     let find = async |name: &str| -> Result<Value> {
         let v = list().await?;
         let mut all = v.as_array().cloned().unwrap_or_default().into_iter();
-        all.find(|s| s["server"] == name).with_context(|| format!("no MCP server {name:?} here; see `mcp list`"))
+        all.find(|s| s["server"] == name).with_context(|| view::tf("err.no_mcp", &[("name", &format!("{name:?}"))]))
     };
     match cmd {
         McpCmd::List => out.put(&list().await?, mcp_list),
@@ -230,19 +230,20 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
             };
             let v = find(&name).await?;
             if v["fingerprint"].is_null() {
-                bail!("{name} is a server of your own settings; there is nothing to decide");
+                bail!(view::tf("err.own_mcp", &[("name", &name)]));
             }
             let entry = view::clean(&serde_json::to_string_pretty(&v["entry"]).unwrap_or_default());
-            let q =
-                format!("{entry}\nThis comes from the project. Let {} use it here?", healix_core::brand::DISPLAY_NAME);
+            let from = out.lang.tf("ops.mcp_ask", &[("program", healix_core::brand::DISPLAY_NAME)]);
+            let q = format!("{entry}\n{from}");
             if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
-                bail!(Exit(exit::USAGE, "not approved; confirm, or use --yes".into()));
+                bail!(Exit(exit::USAGE, out.lang.t("err.not_approved_yes")));
             }
             let p = json!({"name": name, "fingerprint": v["fingerprint"], "allow": allow});
             let v = link.act("mcp.decide", merge(out.place.clone(), p)).await?;
-            out.done(&v, if allow { "approved; used from the next prompt" } else { "refused" });
+            let done = if allow { out.lang.t("ops.mcp_approved") } else { "refused".into() };
+            out.done(&v, &done);
         }
-        McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!("servers are added and removed on this machine only"),
+        McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!(view::t("err.mcp_local_only")),
     }
     Ok(0)
 }
@@ -339,7 +340,7 @@ async fn hooks(link: &Link, cmd: HooksCmd, out: &Out<'_>) -> Result<i32> {
         v["hooks"].as_array().into_iter().flatten().filter(|h| h["source"] == "project").collect();
     let q = format!("{}\n{}", hooks_list(l, &json!({"hooks": theirs, "project": p})), l.t("hooks.ask"));
     if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
-        bail!(Exit(exit::USAGE, "not allowed; confirm, or use --yes".into()));
+        bail!(Exit(exit::USAGE, out.lang.t("err.not_allowed_yes")));
     }
     let p = json!({"fingerprint": p["fingerprint"], "allow": allow});
     let v = link.act("hooks.decide", merge(out.place.clone(), p)).await?;
@@ -366,9 +367,9 @@ pub fn edit(text: &str) -> Result<Option<String>> {
     let r = std::process::Command::new(&words[0]).args(&words[1..]).arg(&file).status();
     let new = std::fs::read_to_string(&file);
     let _ = std::fs::remove_file(&file);
-    let r = r.with_context(|| format!("the editor {editor} does not start; set EDITOR"))?;
+    let r = r.with_context(|| view::tf("err.editor", &[("editor", &editor)]))?;
     if !r.success() {
-        bail!("the editor ended with an error; nothing was changed");
+        bail!(view::t("err.editor_failed"));
     }
     let new = new?.replace("\r\n", "\n");
     Ok((new.trim() != text.trim()).then_some(new))
@@ -397,7 +398,7 @@ pub async fn edit_memory(link: &Link, id: &str) -> Result<Value> {
 }
 
 fn changed(v: &Value) -> String {
-    if v.is_null() { "nothing changed" } else { "saved" }.into()
+    view::t(if v.is_null() { "chat.unchanged" } else { "chat.saved" })
 }
 
 /// Directories are resolved here for the local host and sent as they are to a
@@ -481,7 +482,7 @@ fn monitor_spec(name: &str, a: &MonitorSpecArgs) -> Result<Value> {
     } else if let Some(p) = &a.prompt {
         json!({"type": "agent", "prompt": p})
     } else {
-        bail!(Exit(exit::USAGE, "say what to check, e.g. --http URL, --command PROGRAM or --resources".into()));
+        bail!(Exit(exit::USAGE, view::t("err.say_check")));
     };
     let on = a.on_event.map(|e| format!("{e:?}").to_lowercase());
     Ok(obj(&[
@@ -511,7 +512,7 @@ fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
     } else if let Some(t) = &a.at {
         json!({"at": t})
     } else {
-        bail!(Exit(exit::USAGE, "say when: --cron, --every or --at".into()));
+        bail!(Exit(exit::USAGE, view::t("err.say_when")));
     };
     let what = if let Some(p) = &a.prompt {
         obj(&[("type", json!("prompt")), ("prompt", json!(p)), ("session", json!(a.session)), ("cwd", json!(a.cwd))])
@@ -520,7 +521,7 @@ fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
     } else if let Some(n) = &a.action {
         json!({"type": "remediation", "action": n})
     } else {
-        bail!(Exit(exit::USAGE, "say what to do: --prompt, --report or --action".into()));
+        bail!(Exit(exit::USAGE, view::t("err.say_what")));
     };
     Ok(obj(&[
         ("name", json!(name)),
@@ -537,11 +538,11 @@ fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
 pub async fn decide(link: &Link, id: &str, approve: bool, remember: bool, yes: bool, out: &Out<'_>) -> Result<Value> {
     let a = link.get("approval.get", json!({"id": id})).await?;
     if approve && !yes {
-        (out.write)(&view::approval(&a, healix_core::Lang::En));
+        (out.write)(&view::approval(&a, out.lang));
         match out.confirm {
-            Some(ask) if ask("Approve exactly this action?") => {}
-            Some(_) => bail!(Exit(exit::DECLINED, "not approved; the request is still open".into())),
-            None => bail!(Exit(exit::USAGE, "nobody can confirm here; add --yes after reviewing the request".into())),
+            Some(ask) if ask(&out.lang.t("approval.ask_exact")) => {}
+            Some(_) => bail!(Exit(exit::DECLINED, out.lang.t("err.still_open"))),
+            None => bail!(Exit(exit::USAGE, out.lang.t("err.confirm_request"))),
         }
     }
     let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if approve { "approve" } else { "deny" }, "remember": remember});
@@ -553,8 +554,8 @@ fn sure(q: &str, yes: bool, out: &Out<'_>) -> Result<()> {
     match out.confirm {
         _ if yes => Ok(()),
         Some(ask) if ask(q) => Ok(()),
-        Some(_) => bail!(Exit(exit::DECLINED, "nothing was approved".into())),
-        None => bail!(Exit(exit::USAGE, "nobody can confirm here; add --yes after reviewing it".into())),
+        Some(_) => bail!(Exit(exit::DECLINED, out.lang.t("err.nothing_approved"))),
+        None => bail!(Exit(exit::USAGE, out.lang.t("err.confirm_it"))),
     }
 }
 
@@ -581,7 +582,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let v = link.get("grant.list", json!({"all": true})).await?;
             let is = |g: &&Value| g["id"].as_str().is_some_and(|i| i == id || id.len() >= 4 && i.ends_with(&id));
             let mut found = v["grants"].as_array().into_iter().chain(v["waiting"].as_array()).flatten().filter(is);
-            let (Some(g), None) = (found.next(), found.next()) else { bail!("no single grant {id:?}") };
+            let (Some(g), None) = (found.next(), found.next()) else { bail!(out.lang.tf("err.no_single_grant", &[("id", &format!("{id:?}"))])) };
             out.put(g, |g| if g["items"].is_array() { view::proposed(g) } else { view::grant(g) });
         }
         GrantCmd::Add { session, workspace, terms: t, similar, yes, command } => {
@@ -599,20 +600,20 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
                     p["workspace"] = json!(d);
                     p["reach"] = json!("workspace");
                     if t.time.is_none() && t.until.is_none() && !t.until_withdrawn {
-                        bail!(Exit(exit::USAGE, "say how long: --for 8h, --until TIME or --until-withdrawn".into()));
+                        bail!(Exit(exit::USAGE, out.lang.t("err.say_how_long")));
                     }
                 }
-                _ => bail!(Exit(exit::USAGE, "name a --session or a --workspace".into())),
+                _ => bail!(Exit(exit::USAGE, out.lang.t("err.name_reach"))),
             }
             terms(&mut p, t);
             let shown = link.get("grant.check", p.clone()).await?;
             if similar && shown["similar"].is_null() {
-                bail!("there are no similar commands that can be approved together");
+                bail!(out.lang.t("err.no_similar"));
             }
             // In a conversation the person has just typed it.
             if !yes && out.place["session"].is_null() {
                 (out.write)(&view::operation(&shown, similar));
-                sure("Approve this in advance?", false, out)?;
+                sure(&out.lang.t("grant.ask_advance"), false, out)?;
             }
             p["fingerprint"] = shown["fingerprint"].clone();
             let g = link.act("grant.add", p).await?;
@@ -622,10 +623,11 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let v = link.get("grant.list", json!({})).await?;
             let is = |l: &&Value| l["id"].as_str().is_some_and(|i| i == list || list.len() >= 4 && i.ends_with(&list));
             let l = v["waiting"].as_array().into_iter().flatten().find(is);
-            let l = l.with_context(|| format!("no open list {list:?}"))?;
+            let l = l.with_context(|| out.lang.tf("err.no_list", &[("list", &format!("{list:?}"))]))?;
             if !yes {
                 (out.write)(&view::proposed(l));
-                sure(&format!("Approve {} of these?", items.len().max(similar.len())), false, out)?;
+                let n = items.len().max(similar.len()).to_string();
+                sure(&out.lang.tf("grant.ask_many", &[("n", &n)]), false, out)?;
             }
             let exact = items.iter().filter(|n| !similar.contains(n)).map(|n| json!({"n": n, "covers": "exact"}));
             let like = similar.iter().map(|n| json!({"n": n, "covers": "similar"}));
@@ -638,7 +640,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
         GrantCmd::Withdraw { id, all, session } => {
             let v = link.act("grant.withdraw", json!({"id": id, "all": all, "session": here(session)})).await?;
             let n = v["withdrawn"].as_array().map_or(0, Vec::len);
-            out.done(&v, &format!("withdrawn: {n}"));
+            out.put(&v, |_| out.lang.tf("ops.withdrawn", &[("n", &n.to_string())]));
         }
         GrantCmd::Report { session, since } => {
             let v = link.get("grant.report", json!({"session": here(session), "since": since})).await?;
@@ -686,8 +688,8 @@ async fn follow(link: &Arc<Link>, filter: Filter, after: i64, out: &Out<'_>, unt
                     return Ok(task_exit(&e.payload));
                 }
             }
-            Feed::Interrupted(m) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
-            Feed::Resumed => eprintln!("{}", view::dim("reconnected")),
+            Feed::Interrupted(m) => eprintln!("{}", view::dim(&out.lang.tf("ops.lost", &[("why", &m)]))),
+            Feed::Resumed => eprintln!("{}", view::dim(&out.lang.t("said.reconnected"))),
             Feed::Ended(m) => bail!(Exit(exit::UNREACHABLE, m)),
         }
     }
@@ -735,7 +737,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         Op::Approval { cmd } => match cmd {
             ApprovalCmd::List { all } => get!("approval.list", json!({"all": all}), view::approvals),
             ApprovalCmd::Show { id } => {
-                get!("approval.get", json!({"id": id}), |a| view::approval(a, healix_core::Lang::En))
+                get!("approval.get", json!({"id": id}), |a| view::approval(a, out.lang))
             }
             ApprovalCmd::Approve { id, remember, yes } => {
                 let v = decide(link, &id, true, remember, yes, out).await?;
@@ -844,7 +846,8 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 )
             }),
             MonitorCmd::Add { name, spec } => {
-                act!("monitor.create", json!({"spec": monitor_spec(&name, &spec)?}), &format!("monitor {name} added"))
+                let v = link.act("monitor.create", json!({"spec": monitor_spec(&name, &spec)?})).await?;
+                out.put(&v, |_| out.lang.tf("ops.monitor_added", &[("name", &name)]));
             }
             MonitorCmd::Show { name } => get!("monitor.get", json!({"name": name}), pretty),
             MonitorCmd::Enable { name } => act!("monitor.enable", json!({"name": name}), "enabled"),
@@ -890,7 +893,9 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             }),
             ScheduleCmd::Add { name, spec } => {
                 let v = link.act("schedule.create", json!({"spec": schedule_spec(&name, &spec)?})).await?;
-                out.put(&v, |v| format!("schedule {name} added; next run {}", view::cell(&v["next_run"])));
+                out.put(&v, |v| {
+                    out.lang.tf("ops.schedule_added", &[("name", &name), ("next", &view::cell(&v["next_run"]))])
+                });
             }
             ScheduleCmd::Remove { name } => act!("schedule.remove", json!({"name": name}), "removed"),
             ScheduleCmd::Enable { name } => act!("schedule.enable", json!({"name": name}), "enabled"),
@@ -930,7 +935,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 IncidentCmd::Show { id } => get!("incident.get", json!({"id": id}), incident),
                 IncidentCmd::Create { title, severity, service, description } => {
                     let v = link.act("incident.create", json!({"title": title, "severity": severity, "service": service, "description": description})).await?;
-                    out.put(&v, |v| format!("incident {} opened", view::short(&v["id"])));
+                    out.put(&v, |v| out.lang.tf("ops.incident_opened", &[("id", &view::short(&v["id"]))]));
                 }
                 IncidentCmd::Acknowledge { id } => act!("incident.acknowledge", json!({"id": id}), "acknowledged"),
                 IncidentCmd::Resolve { id, note, cause, false_positive } => {
@@ -970,7 +975,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 LearningCmd::List => get!("learning.list", json!({}), |v| {
                     format!(
                         "{}\n{}\n\n{}\n{}\n\n{}\n{}",
-                        view::bold("Skill versions"),
+                        view::bold(&out.lang.word("label", "Skill versions")),
                         view::list(
                             &v["skills"],
                             &[
@@ -983,12 +988,12 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                                 ("failures", "FAILED")
                             ]
                         ),
-                        view::bold("Proposals"),
+                        view::bold(&out.lang.word("label", "Proposals")),
                         view::list(
                             &v["proposals"],
                             &[("id", "ID"), ("kind", "KIND"), ("status", "STATUS"), ("title", "TITLE")]
                         ),
-                        view::bold("Experiences"),
+                        view::bold(&out.lang.word("label", "Experiences")),
                         view::list(
                             &v["experiences"],
                             &[
@@ -1059,11 +1064,11 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             )),
             MemoryCmd::Add { text } => {
                 let v = link.act("memory.save", json!({"content": text.join(" ")})).await?;
-                out.put(&v, |v| format!("saved as {}", view::cell(&v["id"])));
+                out.put(&v, |v| out.lang.tf("ops.saved_as", &[("id", &view::cell(&v["id"]))]));
             }
             MemoryCmd::Edit { id } => {
                 if out.confirm.is_none() {
-                    bail!("an editor needs the terminal; in a conversation use /memory edit");
+                    bail!(out.lang.t("err.editor_memory"));
                 }
                 out.put(&edit_memory(link, &id).await?, changed);
             }
@@ -1215,16 +1220,21 @@ fn incident(v: &Value) -> String {
         ],
     );
     if let Some(h) = v["hypotheses"].as_array().filter(|h| !h.is_empty()) {
-        s.push_str(&format!("\n\n{}", view::bold("Hypotheses (not verified)")));
+        s.push_str(&format!("\n\n{}", view::bold(&view::screen_word("Hypotheses (not verified)"))));
         for h in h {
-            s.push_str(&format!("\n- {} (confidence {})", view::cell(&h["text"]), view::cell(&h["confidence"])));
+            let q = view::tf("ops.confidence", &[("n", &view::cell(&h["confidence"]))]);
+            s.push_str(&format!("\n- {} ({q})", view::cell(&h["text"])));
         }
     }
-    s.push_str(&format!("\n\n{}", view::bold("Timeline")));
+    s.push_str(&format!("\n\n{}", view::bold(&view::screen_word("Timeline"))));
     for t in v["timeline"].as_array().into_iter().flatten() {
         s.push_str(&format!("\n{}  {}  {}", view::cell(&t["at"]), view::cell(&t["actor"]), view::cell(&t["message"])));
     }
     s
+}
+
+fn created(lang: Lang, v: &Value) -> String {
+    lang.tf("ops.session_created", &[("name", &view::cell(&v["name"])), ("id", &view::short(&v["id"]))])
 }
 
 async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) -> Result<i32> {
@@ -1249,7 +1259,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 ("token_budget", json!(token_budget)),
             ]);
             let v = link.act("session.create", merge(p, new_session(&new, local)?)).await?;
-            out.put(&v, |v| format!("session {} created ({})", view::cell(&v["name"]), view::short(&v["id"])));
+            out.put(&v, |v| created(out.lang, v));
         }
         SessionCmd::Show { session } => {
             let v = link.get("session.get", json!({"session": session})).await?;
@@ -1296,7 +1306,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         SessionCmd::Summary { session, edit, set } => {
             if edit {
                 if out.confirm.is_none() {
-                    bail!("an editor needs the terminal; in a conversation use /compact edit");
+                    bail!(out.lang.t("err.editor_summary"));
                 }
                 out.put(&edit_summary(link, &session).await?, changed);
             } else if let Some(f) = set {
@@ -1310,7 +1320,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             } else {
                 let v = link.get("session.summary", json!({"session": session})).await?;
                 out.put(&v, |v| match v["summary"].as_str() {
-                    Some("") | None => "(nothing was shortened yet)".into(),
+                    Some("") | None => out.lang.t("ops.not_shortened"),
                     Some(t) => view::clean(t),
                 });
             }
@@ -1319,15 +1329,16 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             let v = link.act("session.compact", json!({"session": session, "focus": focus.join(" ")})).await?;
             out.put(&v, |v| {
                 if v["compacted"] == true {
-                    format!("context shortened from about {} to {} tokens", v["before"], v["after"])
+                    let (before, after) = (v["before"].to_string(), v["after"].to_string());
+                    out.lang.tf("chat.note.compacted", &[("before", &before), ("after", &after)])
                 } else {
-                    "nothing to shorten".into()
+                    out.lang.t("chat.note.nothing_to_shorten")
                 }
             });
         }
         SessionCmd::Fork { session, name, empty } => {
             let v = link.act("session.fork", json!({"session": session, "name": name, "history": !empty})).await?;
-            out.put(&v, |v| format!("session {} created ({})", view::cell(&v["name"]), view::short(&v["id"])));
+            out.put(&v, |v| created(out.lang, v));
         }
         SessionCmd::Handoff { session, to, name, profile, prompt, note, preview } => {
             let p = obj(&[
@@ -1344,11 +1355,8 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 if preview {
                     view::clean(v["handoff"].as_str().unwrap_or(""))
                 } else {
-                    format!(
-                        "handed off to {} ({})",
-                        view::cell(&v["session"]["name"]),
-                        view::short(&v["session"]["id"])
-                    )
+                    let (name, id) = (view::cell(&v["session"]["name"]), view::short(&v["session"]["id"]));
+                    out.lang.tf("ops.handed_off", &[("name", &name), ("id", &id)])
                 }
             });
         }
@@ -1358,7 +1366,8 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             match output {
                 Some(f) => {
                     healix_core::paths::write_private(&f, t.as_bytes()).with_context(|| f.display().to_string())?;
-                    out.done(&json!({"path": f}), &format!("written to {}", f.display()));
+                    let path = f.display().to_string();
+                    out.put(&json!({"path": f}), |_| out.lang.tf("ops.written", &[("path", &path)]));
                 }
                 None => (out.write)(&t),
             }
@@ -1369,7 +1378,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         }
         SessionCmd::Undo { session, leave_files: true, .. } => {
             let v = link.act("session.leave_files", json!({"session": session})).await?;
-            out.put(&v, |v| format!("left as they are:\n{}", undone(v)));
+            out.put(&v, |v| format!("{}\n{}", out.lang.t("ops.left_alone"), undone(v)));
         }
         SessionCmd::Undo { session, force, .. } => {
             let mut p = json!({"session": session, "discard": force});
@@ -1381,9 +1390,9 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 if e.data["reason"] != "outside" {
                     return Err(e.into());
                 }
-                let q = format!("{}\nGo back anyway? `session redo` brings this back.", view::clean(&e.message));
+                let q = format!("{}\n{}", view::clean(&e.text(out.lang)), out.lang.t("ops.go_back_anyway"));
                 if !out.confirm.is_some_and(|ask| ask(&q)) {
-                    bail!(Exit(exit::USAGE, format!("{}\nconfirm, or use --force", e.message)));
+                    bail!(Exit(exit::USAGE, format!("{}\n{}", e.text(out.lang), out.lang.t("err.force"))));
                 }
                 p["discard"] = e.data["files"].clone();
             };
@@ -1399,14 +1408,16 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         }
         SessionCmd::Delete { session, yes } => {
             let v = link.get("session.get", json!({"session": session})).await?;
-            let q = format!(
-                "Delete session {} ({}) and its conversation? Files in {} stay.",
-                view::cell(&v["name"]),
-                view::cell(&v["id"]),
-                view::cell(&v["workspace"])
+            let q = out.lang.tf(
+                "ops.delete_ask",
+                &[
+                    ("name", &view::cell(&v["name"])),
+                    ("id", &view::cell(&v["id"])),
+                    ("dir", &view::cell(&v["workspace"])),
+                ],
             );
             if !yes && !out.confirm.is_some_and(|ask| ask(&q)) {
-                bail!(Exit(exit::USAGE, "not deleted; confirm, or use --yes".into()));
+                bail!(Exit(exit::USAGE, out.lang.t("err.not_deleted")));
             }
             let v = link.act("session.delete", json!({"session": v["id"], "confirm": v["id"]})).await?;
             out.done(&v, "deleted");
@@ -1455,11 +1466,13 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
             let p = json!({"session": session, "prompt": prompt.join(" "), "background": true});
             let v = link.act("task.submit", merge(p, task_params(&opts))).await?;
             out.put(&v, |v| {
-                format!(
-                    "task {} {} in session {}",
-                    view::short(&v["id"]),
-                    view::cell(&v["state"]),
-                    view::cell(&v["session_name"])
+                out.lang.tf(
+                    "ops.task_in",
+                    &[
+                        ("id", &view::short(&v["id"])),
+                        ("state", &out.lang.word("dash.state", &view::cell(&v["state"]))),
+                        ("session", &view::cell(&v["session_name"])),
+                    ],
                 )
             });
         }
@@ -1498,14 +1511,15 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Retry { id } => {
             let v = link.act("task.retry", json!({"id": id})).await?;
-            out.put(&v, |v| format!("submitted again as {}", view::short(&v["id"])));
+            out.put(&v, |v| out.lang.tf("ops.resubmitted", &[("id", &view::short(&v["id"]))]));
         }
         TaskCmd::Wait { id, timeout } => {
             let v = wait_task(link, &id, timeout).await?;
             out.put(&v, |v| {
                 let r = view::clean(v["result"].as_str().unwrap_or(""));
                 if r.is_empty() {
-                    format!("{} {}", view::cell(&v["state"]), view::clean(v["error"].as_str().unwrap_or("")))
+                    let state = out.lang.word("dash.state", &view::cell(&v["state"]));
+                    format!("{state} {}", view::clean(v["error"].as_str().unwrap_or("")))
                 } else {
                     r
                 }
@@ -1559,7 +1573,8 @@ async fn report(link: &Arc<Link>, r: Report, out: &Out<'_>) -> Result<i32> {
     match r.output {
         Some(f) => {
             std::fs::write(&f, text).with_context(|| f.display().to_string())?;
-            out.done(&json!({"path": f, "id": v["id"]}), &format!("written to {}", f.display()));
+            let path = f.display().to_string();
+            out.put(&json!({"path": f, "id": v["id"]}), |_| out.lang.tf("ops.written", &[("path", &path)]));
         }
         None => (out.write)(&view::clean(&text)),
     }

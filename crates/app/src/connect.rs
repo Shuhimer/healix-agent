@@ -1,5 +1,6 @@
 //! Finding or creating the session server a command talks to.
 use crate::cli::Global;
+use crate::view;
 use anyhow::{Context, Result, bail};
 use healix_agent::Runtime;
 use healix_client::client::Identity;
@@ -94,13 +95,15 @@ impl App {
             c => c?,
         };
         let lang = config.language.interface();
+        healix_core::i18n::set_screen(lang);
         Ok(Self { global, paths, config: Arc::new(config), lang })
     }
 
     pub fn check(&self) -> Result<()> {
         let problems = self.config.validate();
         if !problems.is_empty() {
-            bail!("{} has problems:\n  {}", self.paths.config_file().display(), problems.join("\n  "));
+            let file = self.paths.config_file().display().to_string();
+            bail!(view::tf("err.config_problems", &[("file", &file), ("problems", &problems.join("\n  "))]));
         }
         Ok(())
     }
@@ -150,7 +153,8 @@ impl App {
         }
         Remote::parse_ssh(name).with_context(|| {
             let known: Vec<&String> = self.config.remotes.keys().collect();
-            format!("no remote {name:?}; configured: {known:?}. Add one with `{} remote add`", brand::BIN_NAME)
+            let (name, known) = (format!("{name:?}"), format!("{known:?}"));
+            view::tf("err.no_remote_known", &[("name", &name), ("known", &known), ("program", brand::BIN_NAME)])
         })
     }
 
@@ -164,7 +168,7 @@ impl App {
         let link = Link::connect(c, o).await.map_err(|e| {
             let hint = match e.kind {
                 ErrorKind::Identity => {
-                    format!("\nIf the daemon was replaced on purpose: {} remote trust {name}", brand::BIN_NAME)
+                    format!("\n{}", view::tf("err.trust_hint", &[("program", brand::BIN_NAME), ("name", name)]))
                 }
                 _ => String::new(),
             };
@@ -227,7 +231,7 @@ impl App {
             return self.open_daemon(me).await;
         }
         if e.default_mode == "daemon" {
-            let m = format!("the daemon is not running; start it with `{} daemon start`", brand::BIN_NAME);
+            let m = view::tf("err.daemon_not_running_start", &[("program", brand::BIN_NAME)]);
             bail!(Exit(exit::UNREACHABLE, m));
         }
         self.open_standalone(me).await

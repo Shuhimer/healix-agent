@@ -73,7 +73,8 @@ fn start() -> i32 {
         if json {
             println!("{}", serde_json::json!({"error": m, "code": code}));
         } else {
-            let _ = writeln!(std::io::stderr(), "error: {m}");
+            let m = view::clean(&healix_core::redact::redact(&view::error(&e)));
+            let _ = writeln!(std::io::stderr(), "{}: {m}", view::t("said.error"));
         }
         code
     })

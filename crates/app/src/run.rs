@@ -13,7 +13,7 @@ use std::io::{IsTerminal, Read, Write};
 
 pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     if s.resume.is_some() && !App::interactive() {
-        anyhow::bail!("`resume` needs a terminal; use `run --session NAME` in scripts");
+        anyhow::bail!(app.lang.t("err.resume_terminal"));
     }
     if !App::interactive() {
         // `echo prompt | healix` behaves like `healix run -`.
@@ -137,8 +137,8 @@ async fn follow(app: &App, conn: &Conn, id: &str, a: &Attach) -> Result<i32> {
         tokio::select! {
             f = feed.recv() => match f {
                 Some(Feed::Event(e)) => if !show(&e) { return Ok(0) },
-                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
-                Some(Feed::Resumed) => eprintln!("{}", view::dim("reconnected")),
+                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&app.lang.tf("ops.lost", &[("why", &m)]))),
+                Some(Feed::Resumed) => eprintln!("{}", view::dim(&app.lang.t("said.reconnected"))),
                 Some(Feed::Ended(m)) => bail!(Exit(exit::UNREACHABLE, m)),
                 None => return Ok(0),
             },
@@ -153,20 +153,20 @@ pub async fn run(app: &App, r: Run) -> Result<i32> {
     let piped = !std::io::stdin().is_terminal();
     if prompt == "-" || prompt.is_empty() {
         if !piped && prompt.is_empty() {
-            bail!(Exit(exit::USAGE, "no prompt was given".into()));
+            bail!(Exit(exit::USAGE, app.lang.t("err.no_prompt")));
         }
         prompt.clear();
         std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut prompt)?;
     }
     if prompt.trim().is_empty() {
-        bail!(Exit(exit::USAGE, "the prompt is empty".into()));
+        bail!(Exit(exit::USAGE, app.lang.t("e.prompt_empty")));
     }
     let conn = app.open("run").await?;
     if r.background && conn.kind == Kind::Standalone {
         conn.close().await;
         bail!(Exit(
             exit::UNREACHABLE,
-            format!("background work needs the daemon; start it with `{} daemon start`", brand::BIN_NAME)
+            app.lang.tf("err.background", &[("program", brand::BIN_NAME)])
         ));
     }
     let out = execute(app, &conn, &r, &prompt).await;
@@ -200,11 +200,13 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     if r.background {
         app.say(
             &t,
-            &format!(
-                "task {} runs in session {} ({})",
-                view::short(&t["id"]),
-                view::cell(&t["session_name"]),
-                view::short(&json!(id))
+            &app.lang.tf(
+                "run.task_runs",
+                &[
+                    ("id", &view::short(&t["id"])),
+                    ("session", &view::cell(&t["session_name"])),
+                    ("session_id", &view::short(&json!(id))),
+                ],
             ),
         );
         return Ok(0);
@@ -241,10 +243,10 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
                     let over = matches!(e.payload["state"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted" | "paused"));
                     if over && e.kind.starts_with("task.") { break e.payload; }
                 }
-                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&format!("connection lost ({m}); reconnecting"))),
+                Some(Feed::Interrupted(m)) => eprintln!("{}", view::dim(&app.lang.tf("ops.lost", &[("why", &m)]))),
                 Some(Feed::Resumed) => {}
                 Some(Feed::Ended(m)) => bail!(Exit(exit::UNREACHABLE, m)),
-                None => bail!(Exit(exit::UNREACHABLE, "the connection was closed".into())),
+                None => bail!(Exit(exit::UNREACHABLE, app.lang.t("err.closed"))),
             },
             _ = healix_platform::sys::shutdown_signal() => {
                 if stopping { return Ok(exit::INTERRUPTED); }
@@ -275,28 +277,25 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
 /// Returns whether the action was declined.
 async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool, lang: healix_core::Lang) -> Result<bool> {
     if !tty && r.wait_approvals {
-        eprintln!("waiting for approval {} from another client", view::short(&a["id"]));
+        eprintln!("{}", lang.tf("run.waiting_approval", &[("id", &view::short(&a["id"]))]));
         return Ok(false);
     }
     let mut yes = false;
     if tty {
         let (what, about) = crate::show::request(a, 0, lang);
         eprintln!("{what}\n{about}\n");
-        yes = question("Approve exactly this action? [y/N]")
+        yes = question(&format!("{} [y/N]", lang.t("approval.ask_exact")))
             .await
             .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes" | "예" | "네"));
     } else {
         eprintln!(
             "{}",
-            view::yellow(&format!(
-                "declined, because nobody can approve here: {}",
-                view::cell(&a["context"]["summary"])
-            ))
+            view::yellow(&lang.tf("run.declined", &[("action", &view::cell(&a["context"]["summary"]))]))
         );
     }
     let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if yes { "approve" } else { "deny" }});
     if let Err(e) = conn.link.act("approval.resolve", p).await {
-        eprintln!("{}", view::clean(&e.message));
+        eprintln!("{}", view::clean(&e.text(lang)));
     }
     Ok(!yes)
 }
