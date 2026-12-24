@@ -456,6 +456,10 @@ impl Sessions {
                    WHERE m.session_id=?2)",
                 params![s.id, new.id],
             )?;
+            // Work that goes on in the original is not that of the copy.
+            if !busy {
+                crate::steps::copy(c, &s.id, &new.id)?;
+            }
             // With the same tools the copy begins like the original, so the
             // service can go on from what it has in its cache.
             c.execute(

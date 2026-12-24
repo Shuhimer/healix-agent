@@ -261,9 +261,15 @@ impl Host {
         self.event_count += 1;
     }
 
+    /// The number of the first event that is kept. Those that could not be
+    /// stored have none.
+    pub fn first(&self) -> Option<i64> {
+        self.events.iter().map(|e| e.seq).find(|s| *s > 0)
+    }
+
     /// Put earlier events, oldest first, in front of the known ones.
     pub fn older(&mut self, list: Vec<Event>) {
-        let first = self.events.iter().map(|e| e.seq).find(|s| *s > 0).unwrap_or(i64::MAX);
+        let first = self.first().unwrap_or(i64::MAX);
         for e in list
             .into_iter()
             .rev()
@@ -329,6 +335,12 @@ impl Host {
                     s["activity"] = if on { p["activity"].clone() } else { json!("waiting_for_model") };
                 }
             }
+            ("steps", "changed") => {
+                if let Some(s) = self.session(&sid) {
+                    let counts = json!({"done": p["done"], "total": p["total"], "current": p["current"]});
+                    s["step"] = if p["total"].as_u64().unwrap_or(0) > 0 { counts } else { Value::Null };
+                }
+            }
             ("usage", _) => {
                 if let Some(s) = self.session(&sid) {
                     let parts = [("input_tokens", "input"), ("output_tokens", "output"), ("cached_tokens", "cached")];
@@ -373,6 +385,9 @@ fn row(e: &Event) -> Row {
 
 /// One line about an event.
 fn describe(kind: &str, p: &Value) -> String {
+    if kind == "steps.changed" {
+        return step(p);
+    }
     let name = ["title", "name", "tool", "role", "message", "question", "text", "summary"]
         .iter()
         .map(|k| str(p, k))
@@ -390,6 +405,16 @@ fn describe(kind: &str, p: &Value) -> String {
         (n, x) if x.is_empty() || x == n => n,
         (n, x) if n.is_empty() => x,
         (n, x) => format!("{n}: {x}"),
+    }
+}
+
+/// `2/5 change the parser`, or nothing.
+pub fn step(v: &Value) -> String {
+    match (v["done"].as_u64(), v["total"].as_u64()) {
+        (Some(done), Some(total)) if total > 0 => {
+            text::fit(format!("{done}/{total} {}", clean(str(v, "current"))).trim(), 200)
+        }
+        _ => String::new(),
     }
 }
 

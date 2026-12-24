@@ -401,10 +401,14 @@ impl Link {
                         loop {
                             let e = tokio::select! { e = sub.next() => e, _ = tx.closed() => None };
                             let Some(e) = e else { break };
-                            if e.seq <= after {
-                                continue;
+                            // Without a number it could not be stored, and
+                            // comes only once.
+                            if e.seq > 0 {
+                                if e.seq <= after {
+                                    continue;
+                                }
+                                after = e.seq;
                             }
-                            after = e.seq;
                             if tx.send(Feed::Event(e)).await.is_err() {
                                 break;
                             }

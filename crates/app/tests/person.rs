@@ -1595,3 +1595,159 @@ fn a_prompt_that_is_changed_keeps_its_own_pictures() {
     t.send("\r");
     answers(&t, 0);
 }
+
+/// Work with steps, slow enough to look at.
+fn script_with_steps(e: &Env, list: Value) {
+    let mut all = list.as_array().unwrap().clone();
+    let common: Vec<Value> = serde_json::from_str(common::SCRIPT).unwrap();
+    all.extend(common);
+    std::fs::write(e.dir.path().join("script.json"), json!(all).to_string()).unwrap();
+}
+fn step(id: usize, status: &str, result: &str) -> Value {
+    let id = format!("{{{{id {id}}}}}");
+    json!({"name": "task_update", "arguments": {"id": id, "status": status, "result": result}})
+}
+
+#[test]
+fn the_steps_of_the_work_stand_above_the_input() {
+    let e = Env::new();
+    // The model answers when everything was looked at.
+    let release = |name: &str| std::fs::write(e.dir.path().join(name), "").unwrap();
+    let titles = ["read the module", "한글 parser \u{1b}[2J바꾸기", "c", "d", "e", "f", "g", "h", "last one"];
+    let new: Vec<Value> = titles.iter().map(|t| json!({"name": "task_create", "arguments": {"title": t}})).collect();
+    script_with_steps(
+        &e,
+        json!([
+            {"when": "big job", "step": 0, "tool_calls": new},
+            {"when": "big job", "step": 1, "tool_calls": [step(1, "completed", "it has two parts"), step(2, "in_progress", "")]},
+            {"when": "big job", "step": 2, "until": "half", "text": "Half of it is done."},
+            {"when": "the rest", "step": 0, "tool_calls": (2..10).map(|i| step(i, "completed", "")).collect::<Vec<_>>()},
+            {"when": "the rest", "step": 1, "until": "all", "text": "All of it is done."}
+        ]),
+    );
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("Ask for something");
+    t.line("hello there");
+    assert!(!t.wait("I heard you.").contains("✓"), "nothing about steps");
+    t.line("big job");
+    let s = t.wait("▸ 한글 parser 바꾸기");
+    let rows: Vec<&str> = s.lines().collect();
+    let at = |what: &str| rows.iter().rposition(|r| r.contains(what)).unwrap_or_else(|| panic!("no {what} in {s}"));
+    assert!(
+        at("✓ read the module") < at("▸ 한글") && at("▸ 한글") < at("· c") && at("· f") < at("… 3 more · 1/9 done")
+    );
+    assert!(at("… 3 more") < at("Esc interrupts") && at("Esc interrupts") < at("Ask for something"), "{s}");
+    assert!(!s.contains("last one") && !s.contains("task_create") && s.contains("Shift+Tab"), "{s}");
+    // Little room goes to the input and the mode.
+    t.resize(60, 9);
+    t.wait_until("fewer steps", |s| s.contains("▸ 한글") && !s.contains("· d") && s.contains("Shift+Tab"));
+    t.resize(60, 7);
+    t.wait_until("no steps", |s| !s.contains("▸ 한글") && s.contains("Shift+Tab"));
+    t.resize(100, 30);
+    t.wait("▸ 한글");
+    t.send("half a sentence\x14");
+    t.wait_until("hidden", |s| {
+        s.contains("Steps are hidden") && !s.contains("▸ 한글") && s.contains("› half a sentence")
+    });
+    release("half");
+    t.wait("Half of it is done.");
+    t.send("\x14");
+    // They are not done, so they stay, also for who opens the session again.
+    t.wait("▸ 한글");
+    t.send("\x03");
+    t.line("/steps");
+    let s = t.wait("it has two parts");
+    assert!(s.contains("· last one"), "{s}");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let other = Tui::spawn(&e.home(), &e.work(), &["attach", &id], 100, 40);
+    let s = other.wait("▸ 한글 parser 바꾸기");
+    assert!(s.contains("✓ read the module") && s.contains("1/9 done"), "{s}");
+    assert!(s.contains("Half of it is done.") && !s.contains("task_"), "{s}");
+
+    t.wait("Ask for something");
+    t.line("the rest");
+    for t in [&t, &other] {
+        t.wait("✓ last one");
+    }
+    release("all");
+    for t in [&t, &other] {
+        let s = t.wait("8 of 8 steps done");
+        assert!(s.contains("All of it is done."), "{s}");
+        t.wait_until("the list is gone", |s| !s.contains("✓ last one"));
+    }
+    // Work without steps shows none again.
+    t.line("hello again");
+    let s = other.wait_until("an answer", |s| s.matches("I heard you.").count() > 1);
+    assert_eq!(s.matches("steps done").count(), 1, "{s}");
+}
+
+#[test]
+fn hidden_steps_stay_hidden_and_going_back_brings_steps_back() {
+    let e = Env::new();
+    script_with_steps(
+        &e,
+        json!([
+            {"when": "part one", "step": 0, "tool_calls": [{"name": "task_create", "arguments": {"title": "alpha"}},
+                {"name": "task_create", "arguments": {"title": "beta"}}]},
+            {"when": "part one", "step": 1, "tool_calls": [step(1, "in_progress", "")]},
+            {"when": "part two", "step": 0, "tool_calls": [step(1, "completed", ""), step(2, "in_progress", "")]},
+            {"when": "part", "text": "So far."}
+        ]),
+    );
+    e.daemon();
+    let t = e.tui(&[]);
+    let input = |t: &Tui| t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    input(&t);
+    t.line("part one");
+    t.wait("▸ alpha");
+    t.wait("So far.");
+    input(&t);
+    t.line("part two");
+    t.wait("▸ beta");
+    input(&t);
+    t.line("/rewind");
+    t.wait("Go back to just before which prompt?");
+    t.send("\r");
+    t.wait("› Conversation only");
+    t.send("\r");
+    t.wait("Back to before: part two");
+    let s = t.wait_until("the state before", |s| s.contains("▸ alpha") && s.contains("· beta"));
+    assert!(!s.contains("▸ beta"), "{s}");
+    // Looking at something else for a moment is the same visit.
+    t.send("\x03\x14");
+    t.wait("Steps are hidden");
+    t.send("\x12");
+    t.wait("part two");
+    t.wait("type to filter");
+    t.send("\x1b");
+    let s = t.wait_until("the input", |s| !s.contains("type to filter") && s.contains("Ask for something"));
+    assert!(!s.contains("▸ alpha"), "{s}");
+    t.line("/clear");
+    t.wait_until("an empty conversation", |s| s.contains("Ask for something") && !s.contains("So far."));
+    t.line("/steps");
+    t.wait("No steps were noted");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_program_of_the_status_line_is_told_the_steps() {
+    let e = Env::new();
+    script_with_steps(
+        &e,
+        json!([
+            {"when": "job", "step": 0, "tool_calls": [{"name": "task_create", "arguments": {"title": "alpha"}},
+                {"name": "task_create", "arguments": {"title": "beta"}}]},
+            {"when": "job", "step": 1, "tool_calls": [step(1, "completed", "")]},
+            {"when": "job", "text": "So far."}
+        ]),
+    );
+    let script = e.dir.path().join("line.sh");
+    std::fs::write(&script, "grep -o '\"steps\":{[^}]*}' || echo no steps yet").unwrap();
+    let t = e.tui(&[]);
+    t.wait("/help lists commands");
+    t.line(&format!("/statusline command sh '{}'", script.display()));
+    t.wait("no steps yet");
+    t.line("job");
+    t.wait(r#""steps":{"done":1,"total":2,"current":"beta"}"#);
+}

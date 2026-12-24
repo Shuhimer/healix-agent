@@ -6,6 +6,7 @@ mod hub;
 mod ops;
 mod rpc;
 mod server;
+mod steps;
 mod tasks;
 mod tools;
 mod workspace;

@@ -9,6 +9,7 @@ pub mod models;
 mod rewind;
 pub(crate) mod screen;
 pub mod statusline;
+mod steps;
 
 use crate::cli::{NewSession, Op, Slash};
 use crate::connect::{App, Conn, Kind};
@@ -112,6 +113,7 @@ struct Back {
     partial: String,
     md: Markdown,
     proposed: Proposed,
+    steps_hidden: bool,
 }
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
@@ -139,6 +141,8 @@ enum Msg {
     Ran,
     /// The program of the status line has ended.
     Bar(Result<String, String>),
+    /// How the running task stands after the connection was lost.
+    Task(Value),
     /// The branch that is checked out, for the status line.
     Branch(Option<String>),
 }
@@ -177,6 +181,7 @@ const HELP: &[(&str, &str)] = &[
     ("/side PROMPT", "chat.help.side"),
     ("/background PROMPT", "chat.help.background"),
     ("/tasks", "chat.help.tasks"),
+    ("/steps", "chat.help.steps"),
     ("/foreground [TASK]", "chat.help.foreground"),
     ("/cancel", "chat.help.cancel"),
     ("/pause", "chat.help.pause"),
@@ -271,6 +276,7 @@ struct Chat<'a> {
     /// Servers of the project as they were shown, by name.
     proposed: Proposed,
     bar: StatusLine,
+    steps: steps::Steps,
 }
 
 /// Name and fingerprint. An answer counts for what the person has seen.
@@ -305,7 +311,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         .link
         .get(
             "session.attach",
-            json!({"session": session, "mode": mode, "takeover": entry.takeover, "or_readonly": true,
+            json!({"session": session, "mode": mode, "takeover": entry.takeover, "or_readonly": true, "without_steps": true,
                 "tail": if entry.tail == 0 { 200 } else { entry.tail }, "since": entry.since}),
         )
         .await?;
@@ -353,8 +359,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         shells: 0,
         proposed: Default::default(),
         bar: StatusLine::new(app),
+        steps: Default::default(),
         id: id.clone(),
     };
+    c.steps.set(&snap["steps"]);
+    // The events of the snapshot do not tell of steps.
+    c.seen.steps = snap["steps"].is_object();
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
         c.pictures = d.pictures;
@@ -365,6 +375,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         if let Some(b) = d.back {
             shown = b.seq;
             (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
+            c.steps.hidden = b.steps_hidden;
         }
     }
     c.pictures.begin(&snap["pictures"], &history);
@@ -420,11 +431,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             _ => Some(c.footer(width)),
         };
         let below = below.unwrap_or_default();
+        let steps = |room| c.steps.rows(room, app.lang);
         let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
         screen.draw(
             &std::mem::take(&mut c.finished).join("\n"),
             Some(&Live {
                 partial: &partial,
+                steps: c.steps_shown().then_some(&steps),
                 status: &status,
                 label: &label,
                 input: &c.editor.buf,
@@ -473,7 +486,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                             if c.finished.len() > 200 { break; }
                         }
                     }
-                    Some(Feed::Interrupted(_)) | Some(Feed::Resumed) => {}
+                    Some(Feed::Interrupted(_)) => {}
+                    Some(Feed::Resumed) => c.look_again(),
                     Some(Feed::Ended(m)) => break Outcome::Ended(m),
                     None => break Outcome::Ended("the connection was closed".into()),
                 }
@@ -507,6 +521,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Branch(b)) => c.branch_read(b),
                 Some(Msg::Bar(r)) => c.program_ended(r),
+                Some(Msg::Task(t)) => c.task_is(t),
                 Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
             },
@@ -544,6 +559,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         partial: std::mem::take(&mut c.partial),
         md: std::mem::take(&mut c.md),
         proposed: c.proposed.clone(),
+        steps_hidden: c.steps.hidden,
     });
     if !text.text.is_empty() || back.is_some() {
         drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
@@ -680,9 +696,9 @@ impl Chat<'_> {
         out.join("\n")
     }
     fn keys_text(&self, width: usize) -> String {
-        const KEYS: [&str; 14] = [
-            "slash", "newline", "esc", "mode", "expand", "past", "history", "editor", "picture", "shell", "cancel",
-            "leave", "chord", "redraw",
+        const KEYS: [&str; 15] = [
+            "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "picture", "shell",
+            "cancel", "leave", "chord", "redraw",
         ];
         let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
         let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
@@ -917,6 +933,31 @@ impl Chat<'_> {
         }
     }
 
+    /// The end of the work may have been told while nobody was connected, and
+    /// not be stored. Everything stored comes by itself, and gets a moment to.
+    fn look_again(&self) {
+        let Some((id, _)) = self.running.clone() else { return };
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(t) = link.get("task.get", json!({"id": id})).await {
+                let _ = tx.send(Msg::Task(t));
+            }
+        });
+    }
+    fn task_is(&mut self, t: Value) {
+        let kind = match t["state"].as_str() {
+            Some("completed") => "task.completed",
+            Some("failed" | "interrupted") => "task.failed",
+            Some("cancelled") => "task.progress",
+            _ => return,
+        };
+        if self.running.as_ref().is_some_and(|(id, _)| t["id"] == id.as_str()) {
+            let (at, session) = (healix_core::now(), self.id.clone());
+            self.event(&healix_client::Event { seq: 0, at, kind: kind.into(), session, task: None, payload: t, v: 1 });
+        }
+    }
+
     fn event(&mut self, e: &healix_client::Event) {
         let p = &e.payload;
         let id = p["id"].as_str().unwrap_or("");
@@ -975,6 +1016,7 @@ impl Chat<'_> {
                 }
                 return;
             }
+            "steps.changed" => self.steps.set(p),
             "usage" => {
                 self.info["context_tokens"] = p["context_tokens"].clone();
                 self.info["context_window"] = p["context_window"].clone();
@@ -1067,6 +1109,7 @@ impl Chat<'_> {
                             self.print(t);
                         }
                         self.streamed.clear();
+                        self.end_steps(p["state"] == "completed");
                         self.unstash();
                     }
                     _ => {}
@@ -1143,6 +1186,10 @@ impl Chat<'_> {
             match k.code {
                 KeyCode::Char('o') => {
                     self.expand();
+                    return None;
+                }
+                KeyCode::Char('t') => {
+                    self.toggle_steps();
                     return None;
                 }
                 // They put a text into the input, which a request has emptied.
@@ -1710,6 +1757,7 @@ impl Chat<'_> {
                 }
             }
             "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
+            "steps" if rest.is_empty() => self.print_steps(),
             "cancel" => match (rest, self.running.is_some()) {
                 ("", _) => self.call("session.interrupt", json!({"session": me}), {
                     let none = self.t("chat.note.none");

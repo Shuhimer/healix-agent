@@ -510,3 +510,42 @@ fn the_korean_interface_shows_no_words_of_the_protocol() {
         assert!(s.contains(&start), "{lang:?}: {s}");
     }
 }
+
+#[test]
+fn the_current_step_stands_in_the_details_of_a_session() {
+    let mut ui = ui(&["local"]);
+    let mut s = session("ses_1", "backend", "running");
+    s["step"] = json!({"done": 1, "total": 3, "current": "read\u{1b}[2J the module"});
+    live(&mut ui, "local", "srv_l", json!({"sessions": [s]}));
+    press(&mut ui, "3");
+    let seen = shot(&mut ui, 160, 45);
+    assert!(seen.contains("Current step") && seen.contains("1/3 read the module"), "{seen}");
+    let told = |p: Value| event(5, "steps.changed", "ses_1", p);
+    ui.update("local", told(json!({"list": [], "done": 2, "total": 3, "current": "change the parser"})));
+    ui.refresh(true);
+    assert!(shot(&mut ui, 160, 45).contains("2/3 change the parser"));
+    ui.update("local", told(json!({"list": [], "done": 0, "total": 0, "current": null})));
+    ui.refresh(true);
+    assert!(!shot(&mut ui, 160, 45).contains("Current step"));
+}
+
+#[test]
+fn older_events_are_those_before_the_first_with_a_number() {
+    let mut ui = ui(&["local"]);
+    live(&mut ui, "local", "srv_l", json!({"sessions": [session("ses_1", "backend", "running")]}));
+    let ask = |ui: &mut Ui| {
+        let e = ui.act(healix_tui::keys::Action::Older);
+        let Some(Effect::Fetch { target, purpose, params, .. }) = e.into_iter().next() else { panic!("nothing asked") };
+        (target, purpose, params["before"].clone())
+    };
+    // One that could not be stored comes first.
+    ui.update("local", event(0, "task.completed", "ses_1", json!({"id": "t"})));
+    assert_eq!(ask(&mut ui).2, Value::Null);
+    ui.update("local", event(7, "task.created", "ses_1", json!({"id": "t"})));
+    let (target, purpose, before) = ask(&mut ui);
+    assert_eq!(before, 7);
+    let old = |seq: i64| json!({"seq": seq, "at": healix_core::now(), "kind": "task.created", "session": "ses_1", "payload": {}});
+    ui.fetched(&target, purpose, Ok(json!([old(5), old(6), old(7)])));
+    let seen: Vec<i64> = ui.host("local").unwrap().events.iter().map(|e| e.seq).collect();
+    assert_eq!(seen, [5, 6, 0, 7]);
+}

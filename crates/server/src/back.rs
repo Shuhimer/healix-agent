@@ -180,6 +180,7 @@ impl Server {
         last: Option<i64>,
     ) -> Result<Value> {
         let open = self.session(i, &Value::Null)?;
+        let steps = self.steps_or_none(&i.id);
         let (method, seq) = match order.what {
             What::Undo => ("session.undo", None),
             What::Redo => ("session.redo", None),
@@ -263,6 +264,7 @@ impl Server {
             e["prompt"] = json!(text::fit(&prompt.replace(char::is_control, " "), 80));
             e["by"] = json!(order.by);
             self.hub.emit(&i.id, None, "context.rewound", e);
+            self.tell_new_steps(&i.id, &steps);
         }
         self.changed(&i.id, "session.updated")?;
         Ok(v)

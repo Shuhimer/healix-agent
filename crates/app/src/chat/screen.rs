@@ -49,6 +49,9 @@ pub struct Screen {
 pub struct Live<'a> {
     /// Incomplete last line of streaming text.
     pub partial: &'a str,
+    /// Rows about the steps of the work, at most as many as it is told. They
+    /// get only the room that everything else leaves.
+    pub steps: Option<&'a (dyn Fn(usize) -> Vec<String> + Sync)>,
     pub status: &'a str,
     pub label: &'a str,
     pub input: &'a str,
@@ -104,6 +107,7 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     if framed {
         rows.push(String::new());
     }
+    let steps_at = rows.len();
     if !l.status.is_empty() {
         rows.push(text_row(l.status, width));
     }
@@ -136,6 +140,14 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     }
     // A long input scrolls within the live area, keeping the cursor visible.
     let mut max = height.saturating_sub(1).max(1);
+    if let Some(steps) = l.steps
+        && height >= 8
+    {
+        let room = max.saturating_sub(rows.len()).min(height / 3);
+        let steps: Vec<String> = steps(room).iter().take(room).map(|s| text_row(s, width)).collect();
+        cur += steps.len();
+        rows.splice(steps_at..steps_at, steps);
+    }
     if rows.len() > max {
         let last = if l.keep_last && !l.below.is_empty() && max > 2 { rows.pop() } else { None };
         max -= usize::from(last.is_some());
@@ -227,6 +239,43 @@ mod tests {
         let (rows, cur, col) = layout(&l, 6, 20);
         assert_eq!((&rows[1..], cur, col), (&["st", "──────", "› ask", "──────", "keys"].map(String::from)[..], 3, 2));
         assert_eq!(layout(&l, 6, 8).0.len(), 3, "a small terminal has no room for lines");
+    }
+
+    #[test]
+    fn steps_take_only_the_room_that_is_left() {
+        let steps = |room: usize| (0..room.min(7)).map(|i| format!("한글 단계 {i} of the work")).collect();
+        let l = Live {
+            partial: "text",
+            steps: Some(&steps),
+            status: "st",
+            label: "› ",
+            input: "ab",
+            pos: 2,
+            framed: true,
+            below: "own\nmode",
+            keep_last: true,
+            ..Default::default()
+        };
+        let (rows, cur, col) = layout(&l, 20, 40);
+        assert_eq!(rows.len(), 15);
+        assert_eq!(
+            (&rows[..2], rows[9].as_str(), rows[11].as_str()),
+            (&["text".into(), String::new()][..], "st", "› ab")
+        );
+        assert_eq!((cur, col), (11, 4), "the cursor stays in the input");
+        assert!(rows.iter().all(|r| text::width(&text::strip_ansi(r)) <= 20), "{rows:?}");
+        for (height, input) in
+            [(24, "ab"), (14, "ab"), (12, "ab"), (9, "ab"), (6, "ab"), (4, "ab"), (14, "a\nb\nc\nd\ne\nf\ng\nh")]
+        {
+            let l = Live { input, pos: input.len(), ..l };
+            let (with, cur, _) = layout(&l, 20, height);
+            let (without, at, _) = layout(&Live { steps: None, ..l }, 20, height);
+            assert!(with.len() < height, "{height}: {with:?}");
+            assert_eq!(with.last().unwrap(), "mode");
+            assert_eq!(with[usize::from(cur)], without[usize::from(at)], "{height}");
+            // Nothing else gives way to them.
+            assert!(without.iter().all(|r| with.contains(r)), "{height}: {with:?}");
+        }
     }
 
     #[test]

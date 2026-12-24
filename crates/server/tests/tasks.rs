@@ -1,7 +1,7 @@
 //! Task queueing, approvals, questions, limits and crash recovery.
 mod common;
 use common::*;
-use healix_client::Role;
+use healix_client::{Filter, Role};
 use healix_core::config::{CommandRule, Profile};
 use healix_server::{Mode, Server};
 use serde_json::{Value, json};
@@ -532,4 +532,129 @@ async fn numbers_of_pictures_are_known_to_whoever_comes_later() {
     // Also after the person went back to before it.
     s.rt.db.exec("DELETE FROM messages", []).unwrap();
     assert_eq!(last().await, 4);
+}
+
+/// A database that refuses something, as when the disk is full.
+fn refuse(h: &Host, when: &str) -> healix_storage::Db {
+    let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+    db.exec(&format!("CREATE TRIGGER refuse BEFORE {when} BEGIN SELECT RAISE(ABORT,'full'); END"), []).unwrap();
+    db
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_marked_does_not_keep_its_session() {
+    let h = Host::new(json!([{"text": "done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let db = refuse(&h, "UPDATE ON agent_tasks WHEN new.state='running'");
+    let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await);
+    let t = until(&l, &t, &["failed"]).await;
+    assert!(t["error"].as_str().unwrap().contains("full"), "{t}");
+    db.exec("DROP TRIGGER refuse", []).unwrap();
+    let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await);
+    until(&l, &t, &["completed"]).await;
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_end_of_work_is_told_even_if_it_cannot_be_stored() {
+    let h = Host::new(json!([{"text": "done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let f = Filter { session: ses.clone(), kinds: vec!["task.".into()], ..Default::default() };
+    let mut feed = l.feed(f, 0);
+    let db = refuse(&h, "INSERT ON session_events WHEN new.kind='task.completed'");
+    let mut next = async || match tokio::time::timeout(Duration::from_secs(30), feed.recv()).await {
+        Ok(Some(healix_client::Feed::Event(e))) => (e.kind, e.seq > 0),
+        f => panic!("no event: {f:?}"),
+    };
+    let one = |k: &str, stored: bool| (k.to_string(), stored);
+    act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await;
+    for want in [one("task.created", true), one("task.started", true), one("task.completed", false)] {
+        assert_eq!(next().await, want);
+    }
+    // It goes on from the same place, and nothing comes twice.
+    db.exec("DROP TRIGGER refuse", []).unwrap();
+    act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await;
+    for want in [one("task.created", true), one("task.started", true), one("task.completed", true)] {
+        assert_eq!(next().await, want);
+    }
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_end_that_cannot_be_stored_is_told_and_stored_later() {
+    for mode in [Mode::Daemon, Mode::Standalone] {
+        let h = Host::new(json!([{"text": "the answer"}]), |_| {});
+        let s = h.start(mode).await;
+        let l = link(&s, "me", Role::Operator).await;
+        let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let f = Filter { session: ses.clone(), kinds: vec!["task.".into()], ..Default::default() };
+        let mut feed = l.feed(f, 0);
+        let mut next = async || match tokio::time::timeout(Duration::from_secs(30), feed.recv()).await {
+            Ok(Some(healix_client::Feed::Event(e))) => e,
+            f => panic!("no event: {f:?}"),
+        };
+        let db = refuse(&h, "UPDATE ON agent_tasks WHEN new.state='completed'");
+        let one = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await);
+        assert_eq!((next().await.kind.as_str(), next().await.kind.as_str()), ("task.created", "task.started"));
+        let e = next().await;
+        assert_eq!((e.kind.as_str(), e.seq), ("task.completed", 0));
+        assert_eq!((&e.payload["result"], &e.payload["state"]), (&json!("the answer"), &json!("completed")));
+        // Everybody who asks hears the same, and nobody can change it.
+        let t = get(&l, "task.get", json!({"id": one})).await;
+        assert_eq!((&t["state"], &t["result"]), (&json!("completed"), &json!("the answer")));
+        let other = link(&s, "other", Role::Observer).await;
+        let v = get(&other, "session.attach", json!({"session": ses, "mode": "read_only"})).await;
+        assert_eq!(v["tasks"], json!([]));
+        assert!(l.act("task.cancel", json!({"id": one})).await.is_err());
+        let raw = || db.row("SELECT state,attempt FROM agent_tasks WHERE id=?1", [&one]).unwrap().unwrap();
+        assert_eq!(raw()["state"], "running", "not stored");
+        let two = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await);
+        assert_eq!(next().await.kind, "task.created");
+
+        db.exec("DROP TRIGGER refuse", []).unwrap();
+        let e = next().await;
+        assert_eq!((e.kind.as_str(), &e.payload["id"], e.seq > 0), ("task.completed", &json!(one), true));
+        assert_eq!(raw(), json!({"state": "completed", "attempt": 1}), "and not run again");
+        until(&l, &two, &["completed"]).await;
+        assert_eq!(db.count("SELECT count(*) FROM messages WHERE role='assistant'", []).unwrap(), 2);
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn who_cancels_is_heard_while_the_outcome_cannot_be_stored() {
+    for (what, refused) in
+        [("task.cancel", true), ("session.interrupt", true), ("session.stop", true), ("task.cancel", false)]
+    {
+        let h = Host::new(json!([{"error": "auth"}]), |_| {});
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "me", Role::Operator).await;
+        let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+        if refused {
+            refuse(&h, "UPDATE ON agent_tasks WHEN new.state IN ('retrying','cancelled')");
+        }
+        let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "x", "max_attempts": 3})).await);
+        until(&l, &t, &["retrying"]).await;
+        let p = if what == "task.cancel" { json!({"id": t}) } else { json!({"session": ses}) };
+        act(&l, what, p).await;
+        until(&l, &t, &["cancelled"]).await;
+        let raw = || db.row("SELECT state,attempt,not_before FROM agent_tasks WHERE id=?1", [&t]).unwrap().unwrap();
+        if refused {
+            assert_eq!(raw()["state"], "running", "{what}: not stored");
+            db.exec("DROP TRIGGER refuse", []).unwrap();
+        }
+        while get(&l, "daemon.info", json!({})).await["running_tasks"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!((&raw()["state"], &raw()["attempt"]), (&json!("cancelled"), &json!(1)), "{what}");
+        assert!(!refused || raw()["not_before"].is_null(), "{what}");
+        let state = get(&l, "session.get", json!({"session": ses})).await["state"].clone();
+        assert_eq!(state, if what == "session.stop" { "stopped" } else { "idle" }, "{what}");
+        s.shutdown().await;
+    }
 }

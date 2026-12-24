@@ -30,6 +30,11 @@ pub struct Printer {
     pub small: bool,
     /// What the person refused: tool and summary.
     refused: Option<(String, String)>,
+    /// The daemon tells of steps, so that calls about them need no words.
+    pub steps: bool,
+    /// The end of a task that was told before it could be stored. It comes
+    /// again then.
+    told: Option<(Value, Value)>,
     output: HashMap<String, (String, usize)>,
 }
 /// Results that are kept to be shown on request.
@@ -55,6 +60,16 @@ impl Printer {
     }
     pub fn event(&mut self, e: &Event) -> Option<String> {
         let p = &e.payload;
+        self.steps |= e.kind == "steps.changed";
+        if e.kind.starts_with("task.") {
+            let end = Some((p["id"].clone(), p["state"].clone()));
+            if e.seq == 0 {
+                self.told = end;
+            } else if self.told.is_some() && self.told == end {
+                self.told = None;
+                return None;
+            }
+        }
         let s = |k: &str| clean(p[k].as_str().unwrap_or(""));
         Some(match e.kind.as_str() {
             "message.user" => {
@@ -109,6 +124,9 @@ impl Printer {
                 let ok = e.kind == "tool.completed";
                 let at = self.calls.iter().position(|c| p["call_id"] == c.id.as_str());
                 let call = at.map(|i| self.calls.remove(i));
+                if ok && self.live && self.steps && matches!(p["tool"].as_str(), Some("task_create" | "task_update")) {
+                    return None;
+                }
                 let asked = self.refused.take().filter(|_| call.is_none());
                 let Block { text: block, full, small } =
                     show::finished(call.as_ref(), asked, p, ok, self.width, self.lang);
@@ -234,6 +252,10 @@ impl Printer {
                 }
                 _ => return None,
             },
+            "steps.changed" if self.all => {
+                let current = clean(p["current"].as_str()?).replace(['\n', '\t'], " ");
+                format!("{} {} {}/{} {current}", dim(&e.at), e.kind, p["done"], p["total"])
+            }
             _ if self.all => {
                 let what = ["message", "title", "name", "summary", "path"]
                     .iter()
@@ -268,6 +290,25 @@ mod tests {
         e.payload = json!({"call_id": "c", "chunk": format!("글\u{1b}[2J\n{}", "x\n".repeat(50))});
         let t = p.event(&e).unwrap();
         assert!(t.contains("한글") && !t.contains('\u{1b}') && t.lines().count() == OUTPUT_LINES + 1);
+        e.kind = "steps.changed".into();
+        e.payload = json!({"list": [], "done": 1, "total": 3, "current": "a\nb"});
+        assert!(p.event(&e).is_none());
+        assert!(Printer::new(true).event(&e).unwrap().ends_with("steps.changed 1/3 a b"));
+        // Their calls stand in the list already, but not what went wrong.
+        let mut live = Printer::live(80);
+        let mut done = Event { kind: "tool.completed".into(), ..e.clone() };
+        done.payload = json!({"call_id": "x", "tool": "task_update", "ok": true, "preview": "Updated."});
+        assert!(live.event(&done).is_some(), "an older daemon sends no list");
+        assert!(live.event(&e).is_none() && live.event(&done).is_none());
+        done.kind = "tool.failed".into();
+        assert!(live.event(&done).is_some());
+        e.kind = "task.failed".into();
+        e.payload = json!({"id": "t", "state": "failed", "error": "full"});
+        e.seq = 0;
+        assert!(live.event(&e).is_some());
+        e.seq = 9;
+        assert!(live.event(&e).is_none(), "the same, stored later");
+        assert!(live.event(&e).is_some());
         e.kind = "future.kind".into();
         assert!(p.event(&e).is_none());
     }

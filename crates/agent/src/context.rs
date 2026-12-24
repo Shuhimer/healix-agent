@@ -172,13 +172,24 @@ pub fn state_record(rt: &Runtime, s: &Session, info: &SessionInfo) -> Result<Str
         }
     };
     let t = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    // Everything that is open, and as many of the latest that ended as fit.
+    let ended = crate::steps::ENDED;
     section(
         "Tasks",
         rt.db.rows(
-            "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at LIMIT 50",
+            &format!(
+                "WITH all_steps AS (SELECT rowid n,* FROM tasks WHERE session_id=?1 AND rewound IS NULL)
+                 SELECT id,title,status,result FROM all_steps WHERE status NOT IN ({ended}) OR n IN (
+                   SELECT n FROM all_steps WHERE status IN ({ended}) ORDER BY updated_at DESC, n DESC
+                   LIMIT max(0, 50-(SELECT count(*) FROM all_steps WHERE status NOT IN ({ended}))))
+                 ORDER BY created_at,n"
+            ),
             [&s.id],
         )?,
-        &|r| format!("[{}] {} ({}) {}", t(r, "status"), t(r, "title"), t(r, "id"), t(r, "result")),
+        &|r| {
+            let result = healix_core::text::fit(&t(r, "result"), 300);
+            format!("[{}] {} ({}) {result}", t(r, "status"), t(r, "title"), t(r, "id"))
+        },
     );
     section(
         "Pending approvals",

@@ -31,7 +31,9 @@ pub fn register(srv: &Arc<Server>) {
                 let srv = up(&w);
                 async move {
                     let srv = srv?;
-                    Ok(ToolOutput::json(&srv.summaries(&srv.sessions(false)?)?))
+                    // Titles and steps are words of other sessions.
+                    let all = srv.summaries(&srv.sessions(false)?)?;
+                    Ok(ToolOutput::external(serde_json::to_string_pretty(&all)?))
                 }
             }),
     );

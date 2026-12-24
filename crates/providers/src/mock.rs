@@ -10,7 +10,11 @@
 //!
 //! `when` lists substrings of the latest user text separated by `|`, `system` those of the
 //! system prompt, and `step` the number of assistant messages since that user
-//! text. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model, `cut` the output limit.
+//! text. In arguments, `{{id 2}}` is the `id` in the JSON of the second result
+//! that has one. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model,
+//! `cut` the output limit.
+//! With `until` the model answers when a file of that name is beside the script, so that a
+//! test decides how long it takes.
 use crate::types::*;
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -40,6 +44,7 @@ struct Rule {
     /// The answer ends at the output limit.
     #[serde(default)]
     cut: bool,
+    until: Option<String>,
     #[serde(skip)]
     failures: AtomicU32,
 }
@@ -103,8 +108,15 @@ impl Provider for Mock {
             .iter()
             .find(|r| matches(&r.when, user) && matches(&r.system, &req.system) && r.step.is_none_or(|s| s == step));
         if let Some(r) = rule {
+            let gate = r.until.as_ref().zip(self.cfg.script.as_ref()).map(|(name, s)| s.with_file_name(name));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+                while gate.as_ref().is_some_and(|g| !g.exists()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(r.delay_ms)) => {}
+                () = answer => {}
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             }
             if let Some(e) = &r.error
@@ -137,6 +149,17 @@ impl Provider for Mock {
         for word in text.split_inclusive(' ') {
             sink(StreamEvent::Text(word.into()));
         }
+        let ids: Vec<String> = req
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::Tool { .. }))
+            .filter_map(|m| Some(serde_json::from_str::<serde_json::Value>(m.text()).ok()?["id"].as_str()?.to_string()))
+            .collect();
+        let fill = |v: &serde_json::Value| -> serde_json::Value {
+            let named = |n: usize| format!("{{{{id {n}}}}}");
+            let text = ids.iter().enumerate().fold(v.to_string(), |t, (i, id)| t.replace(&named(i + 1), id));
+            serde_json::from_str(&text).unwrap_or_default()
+        };
         let tool_calls: Vec<ToolCall> = rule
             .map(|r| r.tool_calls.as_slice())
             .unwrap_or_default()
@@ -148,7 +171,7 @@ impl Provider for Mock {
                 match &c.arguments {
                     // A string stands for literally that (possibly invalid) JSON.
                     serde_json::Value::String(raw) => ToolCall::parse(id, c.name.clone(), raw),
-                    v => ToolCall { id, name: c.name.clone(), arguments: v.clone(), invalid: None },
+                    v => ToolCall { id, name: c.name.clone(), arguments: fill(v), invalid: None },
                 }
             })
             .collect();

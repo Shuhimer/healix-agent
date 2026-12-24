@@ -16,6 +16,12 @@ versions follow [Semantic Versioning](https://semver.org/).
   before, or only a block of code. Over SSH the terminal is asked to do it.
 - Ctrl+V or Alt+V attaches the picture that is in the clipboard, also in a session on
   another host.
+- The steps that the agent notes for longer work stand above the input and change
+  while it works. Ctrl+T hides them, `/steps` shows all with their results. Open
+  steps come back when a session is opened again, `/rewind` brings back their
+  earlier state, and a copy of a conversation has steps of its own.
+- The dashboard shows the current step of a session, and the program of the status
+  line gets it as `healix.steps`.
 
 ### Fixed
 
@@ -41,6 +47,16 @@ versions follow [Semantic Versioning](https://semver.org/).
   default settings, and no longer claims success where it cannot know.
 - A long request on a slow line is no longer taken for a dead connection and sent
   again without end.
+- The end of work is shown even if it cannot be stored, for example on a full disk.
+  It is stored as soon as that works again, the work is not repeated while the
+  daemon keeps running, and cancelling it still counts.
+- A task that cannot be started does not block its session until the daemon
+  restarts.
+- After a long conversation was shortened, the agent still knows every open step.
+- Secrets in steps are masked before they are stored, and in the whole document of
+  a handoff.
+- What `session_list` tells the agent about other sessions is marked as untrusted.
+- A session that was paused while its last task ended stays paused.
 
 ## [0.1.3] - 2026-12-23
 

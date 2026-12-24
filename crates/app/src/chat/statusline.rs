@@ -325,6 +325,9 @@ impl Chat<'_> {
         if let Some(b) = &self.bar.branch.name {
             v["healix"]["branch"] = json!(b);
         }
+        if let Some(s) = self.step_facts() {
+            v["healix"]["steps"] = s;
+        }
         if let Kind::Remote(r) = &self.kind {
             v["remote"] = json!({ "name": r });
         }
