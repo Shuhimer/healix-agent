@@ -715,3 +715,27 @@ async fn a_cancelled_plan_on_a_full_disk_keeps_no_place_and_no_question() {
     until(&c.l, &next, &["completed"]).await;
     assert!(c.session().await["planning"] == true && !c.wrote());
 }
+
+#[tokio::test]
+async fn planning_and_a_restart_leave_the_tools_as_they_were() {
+    let load = call("tool_search", json!({"query": "memory_search"}));
+    let c = Case::with(json!([{"when": "load", "step": 0, "tool_calls": [load]}, {"text": "ok"}]), |_| {}).await;
+    let tools = async || {
+        let v = get(&c.l, "session.context", json!({"session": c.sid})).await;
+        v["usage"]["parts"].as_array().unwrap().iter().find(|p| p["part"] == "tools").unwrap()["tokens"].clone()
+    };
+    done(&c, &c.sid, "hello").await;
+    let before = tools().await;
+    done(&c, &c.sid, "load").await;
+    let loaded = tools().await;
+    assert_ne!(before, loaded);
+    c.set(json!({"planning": true})).await;
+    done(&c, &c.sid, "hello").await;
+    assert_eq!(tools().await, loaded);
+    act(&c.l, "session.restart", json!({"session": c.sid})).await;
+    done(&c, &c.sid, "hello").await;
+    assert_eq!((tools().await, &c.session().await["planning"]), (loaded.clone(), &json!(true)));
+    c.set(json!({"planning": false})).await;
+    done(&c, &c.sid, "hello").await;
+    assert_eq!(tools().await, loaded);
+}

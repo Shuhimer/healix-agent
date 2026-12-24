@@ -326,14 +326,15 @@ impl Server {
         open.or_else(|| self.rt.subagents.session(id))
     }
 
-    /// Of a restart: loaded tools and what was allowed for the session. The
-    /// session stays the same, because a task and subagents may work with it.
+    /// Of a restart: what was allowed for the session. The session stays the
+    /// same, because a task and subagents may work with it. So do its loaded
+    /// tools: they permit nothing, and without them the next request would not
+    /// begin like the one before.
     pub(crate) fn forget_choices(&self, id: &str) -> Result<()> {
         let _one = lock(&self.modes);
         if let Some(s) = self.opened(id) {
             let mut live = s.live();
             live.allowed.clear();
-            live.activated = Default::default();
             live.accept_edits = false;
         }
         self.rt.subagents.forget(&self.rt.sessions.below(id)?, None);

@@ -564,7 +564,8 @@
       "After the yes the mode is the one from before, or the one that was chosen, never more",
       "Without a person nothing is approved",
       "It survives leaving the chat, a restart of the daemon and compaction",
-      "An older daemon or client is told, not guessed"
+      "An older daemon or client is told, not guessed",
+      "Beginning and ending it only adds to the end of a request, so that the service can reuse its cache"
     ],
     "status": "implemented",
     "tests": [
@@ -624,7 +625,9 @@
       "crates/server/tests/plan.rs::a_report_is_not_written_while_planning",
       "crates/server/tests/plan.rs::a_cancelled_plan_on_a_full_disk_keeps_no_place_and_no_question",
       "crates/core/src/text.rs::emptiness_that_hides_what_stands_before_it_is_found",
-      "crates/server/src/slots.rs::a_task_with_two_questions_is_one_task"
+      "crates/server/src/slots.rs::a_task_with_two_questions_is_one_task",
+      "crates/agent/tests/cache.rs::planning_only_adds_to_the_end",
+      "crates/server/tests/plan.rs::planning_and_a_restart_leave_the_tools_as_they_were"
     ],
     "verify": [
       "cargo xtask test"

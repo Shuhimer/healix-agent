@@ -6,6 +6,7 @@ use healix_core::{Config, Paths, config::Profile};
 use healix_storage::Db;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -206,6 +207,83 @@ async fn every_request_begins_like_the_one_before() {
     assert_eq!((shown(&chat[chat.len() - 1]), shown(&copied[0])), (2, 2), "still there, and in the copy");
     let used = rt.sessions.get(&info.id).unwrap();
     assert_eq!(used.cached_tokens, 7 * chat.len() as u64, "counted as the service reports it");
+}
+
+/// Agrees to every plan, as the daemon does it for a person.
+struct Agrees(Arc<session::Session>);
+#[async_trait]
+impl Ui for Agrees {
+    fn event(&self, _: AgentEvent) {}
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        Approval::Once
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+    async fn propose(&self, _: &str) -> PlanAnswer {
+        self.0.live().planning.store(false, SeqCst);
+        PlanAnswer::Agreed
+    }
+}
+
+#[tokio::test]
+async fn planning_only_adds_to_the_end() {
+    fn all(b: &Value) -> String {
+        b["messages"].to_string()
+    }
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("") {
+        "load" => call("tool_search", json!({"query": "memory_search"})),
+        "propose" => call("plan_propose", json!({"plan": "1. write a file"})),
+        // The changed permission is told after the answer.
+        _ if all(b).contains("The operator agreed to this plan") && !all(b).contains("c_write") => {
+            call("write", json!({"path": "f.txt", "content": "x"}))
+        }
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &dir.path().join("ws")).unwrap();
+    let plan = |rt: &Arc<Runtime>, s: &session::Session, on: bool| {
+        rt.sessions.set_planning(&s.id, on).unwrap();
+        s.live().planning.store(on, SeqCst);
+    };
+    turn(&rt, &s, "load").await;
+    turn(&rt, &s, "before").await;
+    let first = seen.lock().unwrap().len();
+    let names = seen.lock().unwrap()[0]["tools"].to_string();
+    assert!(names.contains("plan_propose"), "it is there before it is needed");
+    plan(&rt, &s, true);
+    turn(&rt, &s, "look around").await;
+    // Agreed in the middle of a turn, and carried out in it.
+    rt.run_turn(&s, "propose", Arc::new(Agrees(s.clone())), &CancellationToken::new()).await.unwrap();
+    rt.sessions.set_planning(&s.id, false).unwrap();
+    assert!(dir.path().join("ws/f.txt").exists());
+    turn(&rt, &s, "after the plan").await;
+    // Left without a plan.
+    plan(&rt, &s, true);
+    turn(&rt, &s, "look again").await;
+    plan(&rt, &s, false);
+    turn(&rt, &s, "after planning").await;
+    // The program ends while the session plans.
+    plan(&rt, &s, true);
+    turn(&rt, &s, "once more").await;
+    let id = s.id.clone();
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    assert!(s.planning());
+    turn(&rt, &s, "still planning").await;
+    plan(&rt, &s, false);
+    turn(&rt, &s, "the end").await;
+
+    let v = seen.lock().unwrap().clone();
+    for w in v[first - 1..].windows(2) {
+        assert_eq!(goes_on(&w[0], &w[1], "planning"), 0, "no tool comes or goes");
+    }
+    // Told once for each time that it began.
+    let all = v.last().unwrap()["messages"].to_string();
+    assert_eq!(all.matches("planning: every change is denied").count(), 3, "{all}");
 }
 
 #[tokio::test]

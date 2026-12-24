@@ -25,7 +25,8 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
   subagent, for a copy of it, and after a restart of the daemon. If the session above is
   deleted, nothing runs there any more.
 - An open session has one state in the process. A restart clears what was allowed in it
-  and does not replace it, because a running task and subagents look at it.
+  and does not replace it, because a running task and subagents look at it. Loaded tools
+  stay: they permit nothing, and the next request has to begin like the last one.
 - With `auto_accept_edits`, `interactive` ranks above `supervised`, which still asks.
 - Subagents share the state of their parent. One that starts meanwhile is read-only for
   good, because nobody has agreed to what it was told to do. One from before may
@@ -33,7 +34,9 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
 - The model proposes with `plan_propose`. The tool is always in the list and is refused
   when the session does not plan, because a list that changes would make the whole request
   new for the cache ([ADR 45](0045-requests-that-a-cache-can-reuse.md)). That planning
-  has begun or ended is told as a change of the section about the permission.
+  has begun or ended is told at the end of the conversation, as a change of the section
+  about the permission. The instructions and the tools that were sent before stay as they
+  were, byte for byte.
 - The tool changes nothing. Only the daemon ends planning, for `plan.answer` or for
   a changed mode, both from an operator. `plan.answer` names the plan by id and
   fingerprint. An answer and a changed mode come one after the other; what comes second
