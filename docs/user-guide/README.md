@@ -49,12 +49,37 @@ images and 15 MB; `/compact` makes room. Of an animation Claude sees the first
 picture and OpenAI takes none. Passwords in a screenshot are not recognised: they
 go to the service.
 
+Ctrl+V attaches the picture that is in the clipboard, such as a screenshot. Many
+terminals on Windows keep Ctrl+V for pasting text; Alt+V does the same there. In the
+input it is one word, `[Image #1]`: delete the word and the picture does not go
+along. Text in the clipboard is inserted as text. The clipboard is read only when
+you press the key. This also works in a session on another host that runs this
+version. A prompt that you bring back with the arrows has its pictures as long as
+this conversation is open; if a picture is missing, HEALIX says so before it sends the
+prompt. It does not work if you started HEALIX in an SSH session, because then the
+clipboard is on the other side; copy the file there and write its `@path`. Linux
+needs `wl-clipboard` or `xclip`. The pictures of one prompt may have 11 MB together.
+
 Not every model takes images. For a provider of the kind `openai_compatible` set
 `supports_images` to `true` if yours does ([configuration](configuration.md)). If
 a service refuses an image, a line says so, and the conversation goes on without it.
 
 The daemon reads what `@` names. In a session on another host that is a file on
-that host, not on your computer; copy an image there first.
+that host, not on your computer; copy an image there first, or attach it from the
+clipboard.
+
+### Copying
+
+`/copy` puts the latest answer into the clipboard as the agent wrote it, in Markdown
+and without the line breaks of the terminal. `/copy 2` takes the one before. If the
+answer has blocks of code, a list asks whether you want all of it or one block.
+
+On a desktop the system takes the text (on Linux with `wl-copy`, `xclip` or `xsel`).
+Over SSH, or without these programs, HEALIX asks your terminal, which has to
+support this (OSC 52). No terminal says whether it did, so the message is "sent to
+the terminal" and not "copied". Up to about 75 KB can go this way. In tmux 3.2 or
+newer it works unless `set-clipboard` is `off`; for older versions set it to `on`.
+`/export` writes a file instead.
 
 `/login` adds a model service or replaces its key without leaving the
 conversation, `/model` switches between models.
@@ -82,6 +107,7 @@ conversation, `/model` switches between models.
 | Ctrl+T | shows or hides the steps of the work |
 | Ctrl+R | search earlier prompts |
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
+| Ctrl+V, Alt+V | attach the picture that is in the clipboard |
 | Alt+Enter, Ctrl+J, `\` and Enter | a new line |
 | Ctrl+D | leave |
 | Ctrl+B, then S N P C O | another session, next, previous, new, dashboard |

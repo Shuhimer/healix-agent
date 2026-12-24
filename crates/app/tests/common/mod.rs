@@ -118,6 +118,8 @@ pub fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 /// A terminal with the program in it.
 pub struct Tui {
     parser: Arc<Mutex<vt100::Parser>>,
+    /// All that the program has written.
+    raw: Arc<Mutex<Vec<u8>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -151,12 +153,14 @@ impl Tui {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 2000)));
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let (p, w) = (parser.clone(), writer.clone());
+        let raw = Arc::new(Mutex::new(vec![]));
+        let (p, w, all) = (parser.clone(), writer.clone(), raw.clone());
         std::thread::spawn(move || {
             let mut b = [0; 8192];
             while let Ok(n) = reader.read(&mut b)
                 && n > 0
             {
+                all.lock().unwrap().extend_from_slice(&b[..n]);
                 p.lock().unwrap().process(&b[..n]);
                 // ConPTY asks where the cursor is before it shows anything.
                 if b[..n].windows(4).any(|w| w == b"\x1b[6n") {
@@ -164,10 +168,13 @@ impl Tui {
                 }
             }
         });
-        Self { parser, writer, master: pair.master, child }
+        Self { parser, raw, writer, master: pair.master, child }
     }
     pub fn screen(&self) -> String {
         self.parser.lock().unwrap().screen().contents()
+    }
+    pub fn has_written(&self, bytes: &str) -> bool {
+        self.raw.lock().unwrap().windows(bytes.len()).any(|w| w == bytes.as_bytes())
     }
     pub fn wait(&self, text: &str) -> String {
         self.wait_until(text, |s| s.contains(text))
@@ -234,4 +241,51 @@ impl Drop for Tui {
 }
 fn nz(n: u16) -> std::num::NonZeroU16 {
     n.try_into().unwrap()
+}
+
+/// Programs for the clipboard of Linux and macOS that keep it in files:
+/// `kind` and `content`, and in `calls` what they were started with.
+#[cfg(unix)]
+pub fn clipboard(e: &Env) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let d = e.dir.path().join("clip");
+    std::fs::create_dir_all(d.join("bin")).unwrap();
+    let copy = r#"cat > "$D/content.new"; mv "$D/content.new" "$D/content""#;
+    let paste = r#"k=$(cat "$D/kind"); [ "$k" = hang ] && sleep 30; [ "$k" = slow ] && sleep 2 && k=picture"#;
+    let wayland = r#"
+        if [ "$1" = --list-types ]; then
+            case $k in picture) echo image/png;; text) echo text/plain;; other) echo image/bmp;; *) exit 1;; esac
+        else cat "$D/content"; fi"#;
+    let mac = r#"printf '%s ' "$k"; case $k in picture|text) base64 < "$D/content" | tr -d '\n';; esac; echo"#;
+    let scripts = [
+        ("wl-copy", copy.to_string()),
+        ("pbcopy", copy.to_string()),
+        ("wl-paste", format!("{paste}\n{wayland}")),
+        ("osascript", format!("{paste}\n{mac}")),
+    ];
+    for (name, body) in scripts {
+        let p = d.join("bin").join(name);
+        let at = d.display();
+        let script = format!("#!/bin/sh\nD='{at}'\necho \"{name} $*\" >> \"$D/calls\"\n{body}\n");
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = PATH.get().cloned().unwrap_or_else(|| std::env::var("PATH").unwrap());
+    let path = format!("{}:{path}", d.join("bin").display());
+    (d, path)
+}
+
+/// A terminal on the desktop, or on a computer that was reached with SSH.
+#[cfg(unix)]
+pub fn with_clipboard(e: &Env, path: &str, ssh: bool, args: &[&str]) -> Tui {
+    Tui::spawn_with(&e.home(), &e.work(), args, 110, 45, |c| {
+        for v in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY", "DISPLAY"] {
+            c.env_remove(v);
+        }
+        c.env("PATH", path);
+        c.env("WAYLAND_DISPLAY", "wayland-test");
+        if ssh {
+            c.env("SSH_TTY", "/dev/pts/9");
+        }
+    })
 }

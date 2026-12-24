@@ -40,6 +40,11 @@ task takes it over between two steps, in one transaction with the message; if it
 ends earlier the prompt runs as an ordinary task. So it is neither lost nor used
 twice.
 
+`task.submit` takes `images` (capability `images`): a list of `name`, the word that
+stands for the picture in the prompt, and `data`, the file in Base64. The server
+checks them before it stores the task, and keeps the bytes with the session. A
+request has at most 16 MB.
+
 `mcp.decide` carries the `fingerprint` of the entry that the person saw, and
 fails if the file has changed. `session.shell` is a command that a person typed:
 it is not asked about, but what the policy forbids stays forbidden. Its output

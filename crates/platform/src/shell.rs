@@ -133,6 +133,34 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// The bytes that [`base64`] made this text from. Nothing if it is no such text.
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    let end = s.iter().rposition(|b| *b != b'=').map_or(0, |i| i + 1);
+    if !s.len().is_multiple_of(4) || s.len() - end > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut n, mut bits) = (0u32, 0);
+    for b in &s[..end] {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        n = n << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +169,12 @@ mod tests {
     fn base64_matches_known_vectors() {
         for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
             assert_eq!(base64(i.as_bytes()), o);
+            assert_eq!(unbase64(o).unwrap(), i.as_bytes());
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(unbase64(&base64(&all)).unwrap(), all);
+        for bad in ["Zg", "Zg=", "Z===", "Zm9v\n", "Zm=v", "한"] {
+            assert_eq!(unbase64(bad), None, "{bad:?}");
         }
     }
 

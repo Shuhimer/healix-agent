@@ -62,6 +62,7 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
             cache_file: Some(app.paths.cache_dir.join("dashboard.json")),
         },
         export_dir: app.paths.artifacts(),
+        scrub: chat::copy::scrub(app),
     };
     healix_tui::run(&shell, opts).await?;
     Ok(0)
@@ -170,6 +171,7 @@ impl Shell for Host<'_> {
                 Outcome::Edit(_)
                 | Outcome::Model
                 | Outcome::Login
+                | Outcome::Copy(_)
                 | Outcome::StatusLine(_)
                 | Outcome::Past
                 | Outcome::Rewind

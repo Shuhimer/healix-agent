@@ -1,5 +1,6 @@
 //! Operating system abstraction. Everything that differs between Linux, macOS
 //! and Windows is behind this crate.
+pub mod clipboard;
 pub mod exec;
 pub mod host;
 pub mod ipc;
