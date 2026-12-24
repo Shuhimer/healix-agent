@@ -229,7 +229,8 @@ fn a_picture_goes_along_with_what_is_to_be_planned() {
     let (clip, path) = clipboard(&e);
     let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
     std::fs::write(clip.join("content"), png).unwrap();
-    std::fs::write(clip.join("kind"), "picture").unwrap();
+    // Enter comes before the picture is there.
+    std::fs::write(clip.join("kind"), "slow").unwrap();
     let t = with_clipboard(&e, &path, false, &[]);
     t.wait("/help lists commands");
     t.send("/plan rebuild ");

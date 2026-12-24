@@ -1,6 +1,7 @@
 //! How much of its work a service can reuse over a long piece of work.
 use async_trait::async_trait;
 use healix_agent::*;
+use healix_core::config::SessionPreset;
 use healix_core::{Config, Paths};
 use healix_storage::Db;
 use serde_json::{Value, json};
@@ -26,6 +27,8 @@ struct Case {
     said: usize,
     real: usize,
     output: usize,
+    /// Tokens of an answer that the session allows, 0 for no such limit.
+    preset: u32,
     instructions: usize,
     /// Bytes for a token.
     per: usize,
@@ -48,6 +51,7 @@ const CASE: Case = Case {
     said: 32_000,
     real: 0,
     output: 4096,
+    preset: 0,
     instructions: 0,
     per: 4,
     files: 1,
@@ -139,6 +143,8 @@ struct Seen {
     summaries: usize,
     /// Summaries that made the service read an extract.
     anew: usize,
+    /// Results that were made shorter and are still there.
+    short: usize,
 }
 
 async fn work(c: Case) -> Seen {
@@ -147,7 +153,7 @@ async fn work(c: Case) -> Seen {
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     for i in 0..40 {
-        let text = format!("line {i} of a file with something\n").repeat(c.lines);
+        let text = format!("line {i} of [Full output, things\n").repeat(c.lines);
         std::fs::write(ws.join(format!("f{i}.txt")), text).unwrap();
     }
     std::fs::write(ws.join("AGENTS.md"), "Follow the rule. ".repeat(c.instructions / 17)).unwrap();
@@ -162,11 +168,16 @@ async fn work(c: Case) -> Seen {
     paths.ensure().unwrap();
     let db = Db::open(&paths.database()).unwrap();
     let rt = Runtime::new(config, paths, db).unwrap();
-    let s = rt.create_session("chat", &ws).unwrap();
+    let mut s = rt.create_session("chat", &ws).unwrap();
+    if c.preset > 0 {
+        let limits = SessionPreset { max_output_tokens: Some(c.preset), ..Default::default() };
+        rt.sessions.update_settings(&s.id, &limits).unwrap();
+        s = rt.open(&rt.sessions.get(&s.id).unwrap()).unwrap();
+    }
     let out = rt.run_turn(&s, "read all files", Arc::new(Quiet), &CancellationToken::new()).await.unwrap();
     assert_eq!(out.steps, 61, "it has to get to the end: {c:?}");
     let log = log.lock().unwrap();
-    let mut seen = Seen { refused: 0, summaries: 0, anew: 0 };
+    let mut seen = Seen { refused: 0, summaries: 0, anew: 0, short: 0 };
     let (mut sent, mut known, mut since, mut apart, mut gone) = (0, 0, 0, usize::MAX, 0);
     for (i, r) in log.iter().enumerate() {
         if r.refused {
@@ -187,6 +198,16 @@ async fn work(c: Case) -> Seen {
             since = 0;
         } else if i > 0 && log[i - 1].summary && !r.results {
             gone += 1;
+        }
+    }
+    let history = rt.sessions.history(&s.id).unwrap();
+    for (seq, m) in rt.sessions.active(&s.id).unwrap() {
+        let whole = history.iter().find(|h| h.0 == seq).unwrap().1.text();
+        if m.text().len() < whole.len() {
+            // The model finds the rest, and so does a person.
+            let file = m.text().rsplit_once(" bytes: ").unwrap().1.split_once(". Use read").unwrap().0;
+            assert_eq!(std::fs::read_to_string(file).unwrap(), whole);
+            seen.short += 1;
         }
     }
     let share = known as f64 / sent as f64;
@@ -219,6 +240,9 @@ async fn a_service_can_reuse_most_of_long_work() {
         Case { files: 6, lines: 1000, share: 0.5, apart: 2, ..CASE },
         Case { eager: true, ..CASE },
         Case { wordy: true, ..CASE },
+        // A session with shorter answers than the model could give.
+        Case { said: 16_000, output: 8192, preset: 2000, exact: true, share: 0.7, apart: 3, ..CASE },
+        Case { output: 16_000, preset: 2000, exact: true, ..CASE },
         Case { said: 16_000, share: 0.7, apart: 3, ..CASE },
     ];
     for job in cases.map(|c| (c, tokio::spawn(work(c)))) {
@@ -248,9 +272,11 @@ async fn a_refusal_is_no_reason_to_begin_anew_or_to_shorten_ever_after() {
         six,
         Case { said: 16_000, real: 0, files: 20, ..six },
     ];
+    let mut short = 0;
     for job in many.map(|c| tokio::spawn(work(c))) {
-        job.await.unwrap();
+        short += job.await.unwrap().short;
     }
+    assert!(short > 0);
     // Something else refused once.
     let once = work(Case { said: 128_000, blocked: 5, share: 0.93, apart: 20, ..CASE }).await;
     assert!(once.refused == 1 && once.summaries <= 3, "{} {}", once.refused, once.summaries);

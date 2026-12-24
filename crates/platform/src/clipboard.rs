@@ -231,7 +231,7 @@ fn text(b: &[u8]) -> Result<Content, Problem> {
     if s.is_empty() { Err(Problem::Empty) } else { Ok(Content::Text(s.into())) }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn long(e: std::io::Error) -> Problem {
     if e.kind() == ErrorKind::FileTooLarge { Problem::Long } else { e.into() }
 }
@@ -646,12 +646,12 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             // TIFF only, as some programs offer it.
-            let script = "ObjC.import('AppKit');
+            const SCRIPT: &str = "ObjC.import('AppKit');
                 const map = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
                     null, 2, 2, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
                 const b = $.NSPasteboard.generalPasteboard; b.clearContents;
                 if (!b.setDataForType(map.TIFFRepresentation, 'public.tiff')) throw 'not set';";
-            let mut set = spec(("osascript", &["-l", "JavaScript", "-e", script]), &[]);
+            let mut set = spec(("osascript", &["-l", "JavaScript", "-e", SCRIPT]), &[]);
             // The first start on a machine can be slow.
             set.timeout = Duration::from_secs(60);
             set.exchange(b"", None).await.unwrap();

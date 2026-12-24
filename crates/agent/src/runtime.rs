@@ -228,6 +228,11 @@ impl Runtime {
         // Fail before recording anything if no model can answer.
         let model = s.settings.model.as_deref();
         self.router.resolve_for(model, task)?;
+        let busy = s.live().busy.clone();
+        let _turn = tokio::select! {
+            t = busy.lock() => t,
+            _ = cancel.cancelled() => anyhow::bail!("cancelled before it began"),
+        };
         self.sessions.repair(&s.id)?;
         self.admit(s, input, &ui, cancel).await?;
         if !input.is_empty() {
@@ -332,6 +337,7 @@ impl Runtime {
         };
         let mut repeats: HashMap<String, u32> = HashMap::new();
         let (mut overflow, mut continued, mut held) = (0, 0, 0);
+        context::begin(s);
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
         let (mut without, mut refusal, mut for_good) = (HashSet::<i64>::new(), String::new(), false);

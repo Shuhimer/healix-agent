@@ -75,6 +75,8 @@ pub struct Live {
     pub measure: crate::context::Measure,
     /// Calls in the latest answer, which share the room for results.
     pub calls: usize,
+    /// Held during a turn: two at once would mix up the conversation.
+    pub busy: Arc<tokio::sync::Mutex<()>>,
     /// The prompt that is being worked on. Subagents share that of their parent.
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
@@ -376,17 +378,17 @@ impl Sessions {
 
     /// Messages in model context, oldest first, with their sequence numbers.
     pub fn active(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        self.load(id, "AND active=1")
+        self.load(id, "coalesce(short,body)", "AND active=1")
     }
     /// The complete conversation, including compacted parts, but not what a
     /// person has gone back over.
     pub fn history(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        self.load(id, "")
+        self.load(id, "body", "")
     }
-    fn load(&self, id: &str, filter: &str) -> Result<Vec<(i64, Message)>> {
+    fn load(&self, id: &str, body: &str, filter: &str) -> Result<Vec<(i64, Message)>> {
         let rows: Vec<(i64, String)> = self.db.with(|c| {
             c.prepare(&format!(
-                "SELECT seq,body FROM messages WHERE session_id=?1 AND rewound IS NULL {filter} ORDER BY seq"
+                "SELECT seq,{body} FROM messages WHERE session_id=?1 AND rewound IS NULL {filter} ORDER BY seq"
             ))?
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()
@@ -467,12 +469,18 @@ impl Sessions {
         })
     }
 
-    /// Put a shorter form of these messages in their place.
+    /// A message as it was stored first.
+    pub fn whole(&self, seq: i64) -> Result<Message> {
+        let body: String =
+            self.db.with(|c| c.query_row("SELECT body FROM messages WHERE seq=?1", [seq], |r| r.get(0)))?;
+        Ok(serde_json::from_str(&body)?)
+    }
+    /// What the model gets to see of these messages from now on.
     pub fn shorten(&self, id: &str, msgs: &[(i64, Message)]) -> Result<()> {
         for (seq, m) in msgs {
             let body = serde_json::to_string(m)?;
             self.db.exec(
-                "UPDATE messages SET body=?3 WHERE session_id=?1 AND seq=?2 AND active=1",
+                "UPDATE messages SET short=?3 WHERE session_id=?1 AND seq=?2 AND active=1",
                 params![id, seq, body],
             )?;
         }
@@ -508,8 +516,8 @@ impl Sessions {
         };
         self.db.tx(|c| {
             c.execute(
-                "INSERT INTO messages(session_id,role,body,active,created_at)
-                 SELECT ?2,role,body,active,created_at FROM messages
+                "INSERT INTO messages(session_id,role,body,short,active,created_at)
+                 SELECT ?2,role,body,short,active,created_at FROM messages
                  WHERE session_id=?1 AND seq<?3 AND rewound IS NULL ORDER BY seq",
                 params![s.id, new.id, end],
             )?;

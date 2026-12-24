@@ -602,6 +602,38 @@ async fn subagents_of_before_find_their_limit_after_a_restart_of_the_daemon() {
 }
 
 #[tokio::test]
+async fn a_session_that_another_process_uses_is_not_opened_for_its_subagent() {
+    let (c, child) = with_subagent().await;
+    let h = c.h;
+    c.s.shutdown().await;
+    for mode in [Mode::Standalone, Mode::Daemon] {
+        let one = h.start(Mode::Standalone).await;
+        let a = link(&one, "a", Role::Operator).await;
+        get(&a, "session.attach", json!({"session": c.sid, "mode": "interactive"})).await;
+        act(&a, "session.update", json!({"session": c.sid, "permission": "read_only"})).await;
+        let two = h.start(mode).await;
+        let b = link(&two, "b", Role::Operator).await;
+        let prompt = json!({"session": child, "prompt": "write"});
+        let e = b.act("task.submit", prompt.clone()).await.unwrap_err();
+        assert!(e.message.contains("in use"), "{}", e.message);
+        one.shutdown().await;
+        // And then with what applies by now.
+        let t = act(&b, "task.submit", prompt).await;
+        until(&b, &id(&t), &["completed"]).await;
+        assert!(!h.a().join("g.txt").exists());
+        // It stays ours when it has worked.
+        let t = act(&b, "task.submit", json!({"session": c.sid, "prompt": "hello"})).await;
+        until(&b, &id(&t), &["completed"]).await;
+        let three = h.start(Mode::Standalone).await;
+        let l = link(&three, "c", Role::Operator).await;
+        let e = l.get("session.attach", json!({"session": c.sid, "mode": "interactive"})).await.unwrap_err();
+        assert!(e.message.contains("in use"), "{}", e.message);
+        three.shutdown().await;
+        two.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn questions_of_one_answer_come_one_after_the_other() {
     let ask = |q: &str| call("ask_user", json!({"question": q}));
     let c = Case::with(

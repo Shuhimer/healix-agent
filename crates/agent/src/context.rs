@@ -79,6 +79,11 @@ pub(crate) fn answered(rt: &Runtime, s: &Session, task: &str, estimate: usize, c
     s.live().measure = m;
     Ok(())
 }
+/// A new turn begins. What only counts until the next answer may be old.
+pub(crate) fn begin(s: &Session) {
+    let m = &mut s.live().measure;
+    (m.refused, m.unnamed, m.other) = (0, 0, None);
+}
 /// A request was refused as too long. Only a number that the service names is
 /// remembered: the reason can also be a proxy. `fell`: it was another model.
 /// Whether something new is known.
@@ -244,8 +249,8 @@ pub fn usage(rt: &Runtime, info: &SessionInfo, live: Option<&Session>, task: &st
     })
 }
 
-/// Results of tools that together take more than `budget`, shorter. Their
-/// messages stay, and all of the text in a file.
+/// Results of tools that together take more than `budget`, as the model sees
+/// them from now on: shorter, with the file that has all of the text.
 fn shortened(rt: &Runtime, msgs: &[(i64, Message)], budget: usize) -> Result<Vec<(i64, Message)>> {
     let results = msgs.iter().filter(|(_, m)| matches!(m, Message::Tool { .. })).count();
     if results == 0 || msgs.iter().map(|m| m.1.estimate_tokens()).sum::<usize>() <= budget * 4 / 3 {
@@ -253,23 +258,22 @@ fn shortened(rt: &Runtime, msgs: &[(i64, Message)], budget: usize) -> Result<Vec
     }
     let each = (budget * 4 / results).max(400);
     let mut out = vec![];
-    for (seq, m) in msgs {
-        let Message::Tool { call_id, name, content, is_error } = m else { continue };
-        if content.len() <= each + 200 {
+    for (seq, m) in msgs.iter().filter(|(_, m)| m.text().len() > each) {
+        if !matches!(m, Message::Tool { .. }) {
             continue;
         }
-        let mut text = truncate_middle(content, each).0;
-        if !content.contains("[Full output, ") {
-            let file = rt.paths.artifacts().join(format!("result-{seq}.txt"));
-            std::fs::write(&file, content)?;
-            text += &format!(
-                "\n[Full output, {} bytes: {}. Use read or grep on that file.]",
-                content.len(),
-                file.display()
-            );
+        let mut whole = rt.sessions.whole(*seq)?;
+        let Message::Tool { content, .. } = &mut whole else { continue };
+        let file = rt.paths.artifacts().join(format!("result-{seq}.txt"));
+        let note =
+            format!("\n[Full output, {} bytes: {}. Use read or grep on that file.]", content.len(), file.display());
+        let short = truncate_middle(content, each).0 + &note;
+        if short.len() >= m.text().len() {
+            continue;
         }
-        let (call_id, name) = (call_id.clone(), name.clone());
-        out.push((*seq, Message::Tool { call_id, name, content: text, is_error: *is_error }));
+        std::fs::write(&file, &content)?;
+        *content = short;
+        out.push((*seq, whole));
     }
     Ok(out)
 }
@@ -535,7 +539,9 @@ pub(crate) async fn compact_for(
     let old = &msgs[..at];
     let size = (limit / 8).clamp(512, 8192);
     // Models that think first need room for that, too.
-    let most = rt.router.capabilities(model, task)?.max_output_tokens;
+    // The room counts on the limit of this session.
+    let most = room.output.or(s.settings.max_output_tokens).unwrap_or(u32::MAX);
+    let most = most.min(rt.router.capabilities(model, task)?.max_output_tokens);
     let max_output_tokens = most.min(size as u32 + 8192);
     // In some languages a word takes several tokens.
     let words = size.min(most as usize) / 3;

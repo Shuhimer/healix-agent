@@ -18,7 +18,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `/copy` puts the latest answer in the clipboard as it was written, `/copy 2` the one
   before, or only a block of code. Over SSH the terminal is asked to do it.
 - Ctrl+V or Alt+V attaches the picture that is in the clipboard, also in a session on
-  another host.
+  another host. Enter pressed before the picture is there sends the prompt with it.
 - The steps that the agent notes for longer work stand above the input and change
   while it works. Ctrl+T hides them, `/steps` shows all with their results. Open
   steps come back when a session is opened again, `/rewind` brings back their
