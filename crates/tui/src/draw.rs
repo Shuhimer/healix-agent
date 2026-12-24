@@ -487,6 +487,9 @@ fn table(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
                 "memory_history" if host.live() => (look.spark(&host.memory, (*w).into()), Tone::Busy),
                 k => rows::cell(host, l.kind, &v, k),
             };
+            if c.key == "detail" && l.kind == Kind::Event {
+                s = told(ui.lang, str(&v, "kind"), &s);
+            }
             if c.key == "name" && tree {
                 let kind = if l.kind == Kind::Session {
                     String::new()
@@ -880,6 +883,15 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     if out.is_empty() { vec![String::new()] } else { out }
 }
 
+/// The line about an event, with the state at its end in the person's words.
+fn told(lang: healix_core::Lang, kind: &str, text: &str) -> String {
+    let of_a_state = ["task.", "session.", "agent."].iter().any(|k| kind.starts_with(k));
+    match text.rsplit_once(": ").filter(|_| of_a_state) {
+        Some((name, state)) => format!("{name}: {}", lang.word("dash.state", state)),
+        None => text.to_string(),
+    }
+}
+
 /// Latest events of the chosen hosts.
 fn news(f: &mut Frame, ui: &Ui, look: &Look, a: Rect) {
     let b = look.block(ui.t("dash.activity"), false);
@@ -913,7 +925,8 @@ fn news(f: &mut Frame, ui: &Ui, look: &Look, a: Rect) {
         } else {
             format!("{}/{}", h.name(), rows::session_name(h, &e.session))
         };
-        let s = format!("{at} {}  {}  {}", text::pad(&text::fit(&who, 24), 24), e.kind, e.text);
+        let line = told(ui.lang, &e.kind, &e.text);
+        let s = format!("{at} {}  {}  {line}", text::pad(&text::fit(&who, 24), 24), e.kind);
         let bad = e.kind.ends_with(".failed") || e.severity == "P0" || e.severity == "P1";
         put(
             f.buffer_mut(),

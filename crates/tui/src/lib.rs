@@ -352,10 +352,11 @@ impl Loop<'_> {
                 Err(m) => self.ui.toast(m, true),
                 Ok(link) => {
                     let tx = self.msgs.clone();
+                    let lang = self.ui.lang;
                     tokio::spawn(async move {
                         // Not repeated on a later connection: by then the
                         // situation may be another one.
-                        let result = link.act_now(c.method, c.params).await.map_err(|e| e.message);
+                        let result = link.act_now(c.method, c.params).await.map_err(|e| e.text(lang));
                         let _ = tx.send(Msg::Done { target: c.target, method: c.method, text: c.done, result });
                     });
                 }
@@ -365,9 +366,10 @@ impl Loop<'_> {
                 Err(_) => {}
                 Ok(link) => {
                     let tx = self.msgs.clone();
+                    let lang = self.ui.lang;
                     tokio::spawn(async move {
                         let r = tokio::time::timeout(Duration::from_secs(30), link.get(method, params)).await;
-                        let result = r.map_or_else(|_| Err("no answer".into()), |r| r.map_err(|e| e.message));
+                        let result = r.map_or_else(|_| Err(lang.t("dash.no_answer")), |r| r.map_err(|e| e.text(lang)));
                         let _ = tx.send(Msg::Fetched { target, purpose, result });
                     });
                 }
@@ -528,7 +530,7 @@ impl Loop<'_> {
                     match link.act("session.create", json!({"name": name, "cwd": cwd})).await {
                         Ok(v) => Some(Ref { id: model::str(&v, "id").into(), ..target.clone() }),
                         Err(e) => {
-                            self.ui.toast(e.message, true);
+                            self.ui.toast(e.text(self.ui.lang), true);
                             None
                         }
                     }
@@ -556,7 +558,7 @@ impl Loop<'_> {
         };
         let h: &Host = self.ui.host(host).ok_or_else(|| s.to_string())?;
         let r = h.refer(Kind::Session, name);
-        let v = self.link(&r)?.get("session.get", json!({"session": name})).await.map_err(|e| e.message)?;
+        let v = self.link(&r)?.get("session.get", json!({"session": name})).await.map_err(|e| e.text(self.ui.lang))?;
         Ok(Ref { id: model::str(&v, "id").into(), ..r })
     }
 }

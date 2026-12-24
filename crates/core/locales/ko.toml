@@ -2081,3 +2081,4 @@
 "e.the_agent_has_changed_no_files_here" = "여기서 에이전트가 바꾼 파일 중 되돌릴 것이 없습니다"
 "e.nothing_was_undone" = "되돌린 것이 없습니다"
 "said.or" = "또는"
+"dash.no_answer" = "응답이 없습니다"

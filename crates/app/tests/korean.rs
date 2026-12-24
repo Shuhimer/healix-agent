@@ -213,3 +213,18 @@ fn a_conversation_is_in_korean() {
         }
     }
 }
+
+#[test]
+fn the_dashboard_is_in_korean() {
+    let e = Env::with(KOREAN);
+    e.daemon();
+    out(&e, &["run", "hi"]);
+    let t = Tui::spawn(&e.home(), &e.work(), &["dashboard"], 80, 40);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    korean("overview", &t.screen());
+    for key in ["2", "3", "4", "5", "6", "7", "8", "?", "\x1b", "3", " ", "n", "\x1b", ":"] {
+        t.send(key);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        korean(&format!("key {key:?}"), &t.screen());
+    }
+}
