@@ -2,6 +2,7 @@
 //! terminal, so every behaviour can be tested.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use healix_core::text;
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, PartialEq)]
@@ -17,36 +18,63 @@ pub enum Action {
     Clear,
 }
 
+/// Something that a word in a text stands for.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Attached {
+    pub word: String,
+    /// What it is, for whoever keeps the content.
+    pub id: String,
+}
+
+/// A text and what belongs to it. The same word can mean something else in
+/// another text, so the two are only ever moved together.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Text {
+    pub text: String,
+    pub with: Vec<Attached>,
+}
+impl From<&str> for Text {
+    fn from(s: &str) -> Self {
+        Self { text: s.into(), with: vec![] }
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub buf: String,
     pub pos: usize,
-    history: Vec<String>,
+    /// What belongs to `buf`.
+    pub with: Vec<Attached>,
+    /// What belonged to the text that was submitted last.
+    pub sent: Vec<Attached>,
+    history: Vec<Text>,
     /// Index in history while browsing, and what was typed before.
-    browse: Option<(usize, String)>,
+    browse: Option<(usize, Text)>,
 }
 
 impl Editor {
-    pub fn with_history(history: Vec<String>) -> Self {
+    pub fn with_history(history: Vec<Text>) -> Self {
         Self { history, ..Default::default() }
     }
-    /// Which entry of the history is shown. What is new comes after the last.
-    pub fn at(&self) -> usize {
-        self.browse.as_ref().map_or(self.history.len(), |b| b.0)
-    }
     /// What was being written before an entry of the history was shown.
-    pub fn draft(&mut self) -> Option<&mut String> {
+    pub fn draft(&mut self) -> Option<&mut Text> {
         self.browse.as_mut().map(|b| &mut b.1)
     }
     pub fn set(&mut self, s: &str) {
-        self.buf = s.into();
-        self.pos = s.len();
+        self.put(s.into());
+    }
+    pub fn put(&mut self, t: Text) {
+        self.show(t);
         self.browse = None;
     }
-    pub fn take(&mut self) -> String {
+    fn show(&mut self, t: Text) {
+        (self.buf, self.with) = (t.text, t.with);
+        self.pos = self.buf.len();
+    }
+    pub fn take(&mut self) -> Text {
         self.pos = 0;
         self.browse = None;
-        std::mem::take(&mut self.buf)
+        Text { text: std::mem::take(&mut self.buf), with: std::mem::take(&mut self.with) }
     }
     pub fn insert(&mut self, s: &str) {
         let s: String = s
@@ -58,9 +86,10 @@ impl Editor {
         self.buf.insert_str(self.pos, &s);
         self.pos += s.len();
     }
-    pub fn remember(&mut self, s: &str) {
-        if self.history.last().is_none_or(|l| l != s) {
-            self.history.push(s.into());
+    pub fn remember(&mut self, t: Text) {
+        match self.history.last_mut() {
+            Some(l) if l.text == t.text => *l = t,
+            _ => self.history.push(t),
         }
     }
 
@@ -113,13 +142,17 @@ impl Editor {
             self.pos = at;
             return;
         }
-        let i = self.at();
+        let i = self.browse.as_ref().map_or(self.history.len(), |b| b.0);
         let n = if up { i.checked_sub(1) } else { Some(i + 1) };
         let Some(n) = n.filter(|n| *n <= self.history.len()) else { return };
-        let draft = self.browse.take().map_or_else(|| self.buf.clone(), |b| b.1);
-        self.buf = self.history.get(n).cloned().unwrap_or_else(|| draft.clone());
-        self.pos = self.buf.len();
-        self.browse = (n < self.history.len()).then_some((n, draft));
+        let draft = self.browse.take().map_or_else(|| self.take(), |b| b.1);
+        match self.history.get(n).cloned() {
+            Some(t) => {
+                self.show(t);
+                self.browse = Some((n, draft));
+            }
+            None => self.show(draft),
+        }
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Action {
@@ -136,9 +169,10 @@ impl Editor {
                     self.buf.remove(self.pos);
                     self.insert("\n");
                 } else if !self.buf.trim().is_empty() {
-                    let s = self.take();
-                    self.remember(&s);
-                    return Action::Submit(s);
+                    let t = self.take();
+                    self.sent = t.with.clone();
+                    self.remember(t.clone());
+                    return Action::Submit(t.text);
                 }
             }
             KeyCode::Char('j') if ctrl => self.insert("\n"),
@@ -250,6 +284,44 @@ mod tests {
         assert_eq!(e.buf, "a\nbcd\n", "the draft returns");
         assert_eq!(press(&mut e, KeyCode::Enter, N), Action::Submit("a\nbcd\n".into()));
         assert_eq!(press(&mut e, KeyCode::Enter, N), Action::None);
+    }
+
+    #[test]
+    fn what_belongs_to_a_text_goes_where_it_goes() {
+        let text =
+            |s: &str, id: &str| Text { text: s.into(), with: vec![Attached { word: "[1]".into(), id: id.into() }] };
+        let new = || {
+            let mut e = Editor::with_history(vec!["plain [1]".into(), text("old [1]", "a")]);
+            e.put(text("draft [1]", "b"));
+            press(&mut e, KeyCode::Up, N);
+            assert_eq!(e.with[0].id, "a");
+            e
+        };
+        let mut e = new();
+        press(&mut e, KeyCode::Up, N);
+        assert!(e.with.is_empty(), "the same word without anything");
+        press(&mut e, KeyCode::Down, N);
+        press(&mut e, KeyCode::Down, N);
+        assert_eq!(e.take(), text("draft [1]", "b"));
+        // Whatever is done to it, it stays the text that was brought back.
+        for (code, m) in [(KeyCode::Char('!'), N), (KeyCode::Home, N), (KeyCode::Char('j'), C), (KeyCode::Char('w'), C)]
+        {
+            let mut e = new();
+            press(&mut e, code, m);
+            assert_eq!(e.with[0].id, "a", "{code:?}");
+            typed(&mut e, "x");
+            let Action::Submit(s) = press(&mut e, KeyCode::Enter, N) else { panic!("{code:?}") };
+            assert_eq!(e.sent[0].id, "a");
+            assert!(e.with.is_empty() && e.buf.is_empty());
+            press(&mut e, KeyCode::Up, N);
+            assert_eq!((&e.buf, e.with[0].id.as_str()), (&s, "a"));
+        }
+        // Nothing of it is left in what comes after.
+        let mut e = new();
+        e.take();
+        typed(&mut e, "y");
+        press(&mut e, KeyCode::Enter, N);
+        assert!(e.sent.is_empty());
     }
 
     #[test]

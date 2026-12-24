@@ -1491,3 +1491,107 @@ fn an_earlier_prompt_takes_no_other_picture_along() {
     let s = t.wait("Good day.");
     assert!(!s.contains("does not answer"), "{s}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_prompt_that_is_changed_keeps_its_own_pictures() {
+    let e = Env::new();
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Pictures"},
+            {"when": "", "text": "I see {{images}} of them."}]),
+    );
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let set = |width: u8| {
+        let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+        std::fs::write(clip.join("content"), png).unwrap();
+        std::fs::write(clip.join("kind"), "picture").unwrap();
+    };
+    let attach = |t: &Tui, word: &str| {
+        t.send("\x16");
+        t.wait_until(word, |s| s.contains(word) && !s.contains("Reading the clipboard"));
+    };
+    let answers = |t: &Tui, n: usize| t.wait(&format!("I see {n} of them."));
+    let (up, without) = ("\x1b[A", "stands here without its picture");
+    set(1);
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("see ");
+    attach(&t, "› see [Image #1]");
+    t.line("");
+    answers(&t, 1);
+    // Its own picture and not that of the draft, whatever is changed in it.
+    set(2);
+    t.send("draft ");
+    attach(&t, "› draft [Image #2]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1]").count() == 2);
+    t.send(" more");
+    t.wait("› see [Image #1] more");
+    t.line("");
+    let s = answers(&t, 2);
+    assert_eq!(s.matches("[Image #1] · image/png, 1x9").count(), 2, "{s}");
+    assert!(!s.contains("image/png, 2x9") && !s.contains(without), "{s}");
+    // Pasting, deleting and one more picture.
+    set(3);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› see [Image #1] more").count() == 2);
+    t.send("\x7f\x7f\x7f\x7f");
+    t.send("\x1b[200~and\x1b[201~ ");
+    t.wait("› see [Image #1] and");
+    attach(&t, "› see [Image #1] and [Image #3]");
+    t.line("");
+    let s = answers(&t, 4);
+    assert!(s.contains("[Image #3] · image/png, 3x9") && !s.contains(without), "{s}");
+    // Cleared while an old prompt is shown, or left for the list of them: what
+    // is attached then goes along.
+    set(4);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("and [Image #3]").count() == 2);
+    t.send("\x03");
+    t.wait_until("an empty input", |s| s.matches("and [Image #3]").count() == 1);
+    attach(&t, "› [Image #4]");
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("and [Image #3]").count() == 2);
+    t.send("\x1b[B");
+    t.wait("› [Image #4]");
+    t.line("");
+    answers(&t, 5);
+    set(5);
+    t.send(up);
+    t.wait_until("the prompt again", |s| s.matches("› [Image #4]").count() == 2);
+    t.send("\x12");
+    t.wait("↑↓");
+    t.send("\r");
+    t.wait_until("the end of the list", |s| !s.contains("↑↓"));
+    t.send(" and ");
+    attach(&t, "› [Image #4] and [Image #5]");
+    t.line("");
+    let s = answers(&t, 7);
+    assert!(!s.contains(without), "{s}");
+    t.send("\x04");
+    t.exit_code();
+
+    // In another conversation the draft's picture does not go with it either.
+    let t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    set(6);
+    for _ in 0..5 {
+        t.send(up);
+    }
+    t.wait("› see [Image #1]");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› see"));
+    attach(&t, "› [Image #1]");
+    for _ in 0..5 {
+        t.send(up);
+    }
+    t.wait("› see [Image #1]");
+    t.send("!");
+    t.wait("› see [Image #1]!");
+    t.send("\r");
+    t.wait(&format!("[Image #1] {without}"));
+    t.send("\r");
+    answers(&t, 0);
+}

@@ -24,7 +24,7 @@ use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
 use healix_platform::clipboard::{Content, Problem, Put};
-use healix_tui::editor::{Action, Editor};
+use healix_tui::editor::{Action, Attached, Editor, Text};
 use menu::{Item, Menu};
 use screen::{Live, RawMode, Screen};
 use serde_json::{Value, json};
@@ -100,7 +100,7 @@ pub type Drafts = HashMap<String, Draft>;
 
 #[derive(Default)]
 pub struct Draft {
-    pub text: String,
+    text: Text,
     pictures: copy::Pictures,
     /// Set if the person only looked away for a moment.
     back: Option<Back>,
@@ -244,7 +244,7 @@ struct Chat<'a> {
     approvals: VecDeque<Value>,
     question: Option<Value>,
     /// What was being typed when a question or approval interrupted.
-    stash: Option<String>,
+    stash: Option<Text>,
     editor: Editor,
     chord: bool,
     asking_switch: bool,
@@ -334,7 +334,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
-        editor: Editor::with_history(history.iter().map(|h| h.0.clone()).collect()),
+        editor: Editor::with_history(history.clone()),
         chord: false,
         asking_switch: false,
         last_interrupt: None,
@@ -358,8 +358,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
         c.pictures = d.pictures;
-        if !d.text.is_empty() {
-            c.paste(&d.text);
+        if !d.text.text.is_empty() {
+            c.paste(&d.text.text);
+            c.editor.with = d.text.with;
         }
         if let Some(b) = d.back {
             shown = b.seq;
@@ -445,7 +446,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     } else if let Some(o) = c.key(k) {
                         break o;
                     }
-                    c.read_only_for_a_word();
+                    c.tidy();
                     c.last_key = Some(Instant::now());
                 }
                 Some(Ok(Term::Paste(s))) => {
@@ -535,8 +536,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
     c.bar.stop().await;
     c.stop_reading();
-    let text = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
-    let text = if text.trim().is_empty() { String::new() } else { c.unpaste(&text) };
+    let mut text = c.stash.take().unwrap_or_else(|| c.editor.take());
+    text.text = if text.text.trim().is_empty() { String::new() } else { c.unpaste(&text.text) };
     let back = outcome.is_aside().then(|| Back {
         seq: c.seq,
         streamed: std::mem::take(&mut c.streamed),
@@ -544,7 +545,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         md: std::mem::take(&mut c.md),
         proposed: c.proposed.clone(),
     });
-    if !text.is_empty() || back.is_some() {
+    if !text.text.is_empty() || back.is_some() {
         drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
     }
     if !matches!(outcome, Outcome::Ended(_)) {
@@ -582,8 +583,8 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Edit(Edit::Prompt) => {
             // Under the whole id, which `session` need not be.
             let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match crate::pick::wait(|| ops::edit(&d.text)) {
-                Ok(Some(t)) => d.text = t.trim_end().into(),
+            match crate::pick::wait(|| ops::edit(&d.text.text)) {
+                Ok(Some(t)) => d.text.text = t.trim_end().into(),
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             }
@@ -592,10 +593,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Past => {
             let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
             match past(app, id) {
-                Ok(Some((t, words))) => {
-                    d.pictures.recall(&words);
-                    d.text = t;
-                }
+                Ok(Some(t)) => d.text = t,
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             }
@@ -605,8 +603,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
             if let Some(t) = rewind::back(app, conn, session).await
                 && let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some())
             {
-                d.pictures.recall(&copy::words_of(app, id, &t));
-                d.text = t;
+                d.text = copy::entered(app, id, t);
             }
         }
         _ => return false,
@@ -615,10 +612,10 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
 }
 
 /// Let the person look for an earlier prompt.
-fn past(app: &App, session: &str) -> Result<Option<copy::Entry>> {
-    let mut texts: Vec<copy::Entry> = vec![];
+fn past(app: &App, session: &str) -> Result<Option<Text>> {
+    let mut texts: Vec<Text> = vec![];
     for t in copy::history(app, session).into_iter().rev() {
-        if texts.len() < 1000 && texts.iter().all(|o| o.0 != t.0) {
+        if texts.len() < 1000 && texts.iter().all(|o| o.text != t.text) {
             texts.push(t);
         }
     }
@@ -627,7 +624,7 @@ fn past(app: &App, session: &str) -> Result<Option<copy::Entry>> {
         return Ok(None);
     }
     let mut items: Vec<crate::pick::Item> =
-        texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.0).replace(['\n', '\t'], " "), "")).collect();
+        texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.text).replace(['\n', '\t'], " "), "")).collect();
     let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
     Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
         crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
@@ -1102,7 +1099,7 @@ impl Chat<'_> {
     }
     fn unstash(&mut self) {
         if let Some(s) = self.stash.take() {
-            self.editor.set(&s);
+            self.editor.put(s);
         }
     }
 
@@ -1162,7 +1159,8 @@ impl Chat<'_> {
             return None;
         }
         // What the clipboard has belongs to this prompt. It comes soon.
-        if k.code == KeyCode::Enter && k.modifiers.is_empty() && self.is_incomplete() {
+        let newline = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        if k.code == KeyCode::Enter && !k.modifiers.intersects(newline) && self.is_incomplete() {
             return None;
         }
         // What was typed stays, a list is closed first.
@@ -1177,8 +1175,7 @@ impl Chat<'_> {
                     self.stop_reading();
                     let s = self.editor.take();
                     // The arrow brings it back.
-                    self.editor.remember(&s);
-                    self.done_with(&s);
+                    self.editor.remember(s);
                     self.last_clear = None;
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
@@ -1229,11 +1226,7 @@ impl Chat<'_> {
         if self.delete_word(k) {
             return None;
         }
-        let before = self.editor.at();
         let action = self.editor.key(k);
-        if action == Action::None {
-            self.turned_page(before);
-        }
         match k.code {
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.suggest(),
             KeyCode::Tab => {}
@@ -1295,7 +1288,7 @@ impl Chat<'_> {
     }
     /// Text that was on its way when an approval appeared.
     fn keep(&mut self, s: &str) {
-        self.stash.get_or_insert_default().push_str(s);
+        self.stash.get_or_insert_default().text.push_str(s);
     }
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
@@ -1318,7 +1311,7 @@ impl Chat<'_> {
             KeyCode::Char(ch) if approval && meant => c.letter(ch),
             KeyCode::Char(ch) if approval => self.keep(&ch.to_string()),
             KeyCode::Backspace if approval && !meant => {
-                self.stash.as_mut().and_then(String::pop);
+                self.stash.as_mut().and_then(|s| s.text.pop());
             }
             _ => return approval,
         }
@@ -1458,25 +1451,26 @@ impl Chat<'_> {
 
     fn submit(&mut self, s: String) -> Option<Outcome> {
         let s = self.unpaste(s.trim());
+        let with = std::mem::take(&mut self.editor.sent);
         if self.asking_switch {
             self.asking_switch = false;
             self.unstash();
             return self.leave(Outcome::Switch(s));
         }
-        if !self.may_send(&s) {
-            self.paste(&s);
+        if !self.may_send(&s, &with) {
+            self.put_back(&s, with);
             return None;
         }
         // `/etc/hosts is wrong` is a prompt, `/model openai/x` is not.
         let first = s.split_whitespace().next().unwrap_or("");
         if first.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
-            self.save_history(&s);
+            self.save_history(&s, &with);
             return self.slash(&s[1..]);
         }
         if self.mode != "interactive" {
             let m = self.t("chat.need_control");
             self.print(yellow(&m));
-            self.paste(&s);
+            self.put_back(&s, with);
             return None;
         }
         if !self.approvals.is_empty() {
@@ -1484,6 +1478,7 @@ impl Chat<'_> {
             let m = self.t("chat.approve_help");
             self.print(yellow(&m));
             self.keep(&s);
+            self.stash.get_or_insert_default().with.extend(with);
             return None;
         }
         if let Some(q) = self.question.clone() {
@@ -1494,7 +1489,7 @@ impl Chat<'_> {
             self.call("question.answer", json!({"session": self.id, "question": q["id"], "text": text}), |_| None);
             return None;
         }
-        self.save_history(&s);
+        self.save_history(&s, &with);
         if let Some(c) = s.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty()) {
             if self.need("shell") {
                 self.shell(c);
@@ -1504,6 +1499,12 @@ impl Chat<'_> {
         let join = self.app.config.execution.while_busy == WhileBusy::Join;
         self.send(&s, join);
         None
+    }
+
+    /// What cannot go now is in the input again.
+    fn put_back(&mut self, s: &str, with: Vec<Attached>) {
+        self.paste(s);
+        self.editor.with = with;
     }
 
     /// Give a prompt to this session: to the running task, or after it.
@@ -1614,11 +1615,11 @@ impl Chat<'_> {
         });
     }
 
-    fn save_history(&mut self, s: &str) {
+    fn save_history(&mut self, s: &str, with: &[Attached]) {
         use std::io::Write;
         // Entered text may hold a secret; the file keeps what is left of it.
-        self.done_with(s);
-        let line = self.line(&healix_core::redact::redact(s));
+        self.done_with(s, with);
+        let line = copy::to_line(&healix_core::redact::redact(s), &self.id, with);
         let mut o = std::fs::OpenOptions::new();
         o.create(true).append(true);
         #[cfg(unix)]

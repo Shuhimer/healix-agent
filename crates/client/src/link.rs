@@ -257,7 +257,7 @@ impl Link {
             let r = tokio::select! { r = ping => r, _ = self.stop.cancelled() => return, _ = c.closed() => return };
             match r {
                 Ok(Ok(_)) => {
-                    missed = 0;
+                    (missed, taken) = (0, c.uploaded().0);
                     self.set(LinkState::Connected { latency_ms: t.elapsed().as_millis() as u64 });
                 }
                 Ok(Err(_)) => return,
@@ -508,15 +508,21 @@ mod tests {
         // The link may be up again already.
         assert!((3..=4).contains(&line.opened.load(Ordering::Relaxed)));
 
-        // Without a long request nothing takes longer than before.
-        let (line, link) = over(100_000, 400).await;
-        let mut state = link.watch_state();
-        state.wait_for(|s| *s == LinkState::Degraded).await.unwrap();
-        let t = tokio::time::Instant::now();
-        while line.opened.load(Ordering::Relaxed) < 2 {
-            state.changed().await.unwrap();
+        // Without a long request nothing takes longer than before, also if
+        // there was one.
+        for upload in [0, 500_000] {
+            let (line, link) = over(100_000, 500 + upload).await;
+            if upload > 0 {
+                link.act("task.submit", json!({"data": "x".repeat(upload)})).await.unwrap();
+            }
+            let mut state = link.watch_state();
+            state.wait_for(|s| *s == LinkState::Degraded).await.unwrap();
+            let t = tokio::time::Instant::now();
+            while line.opened.load(Ordering::Relaxed) < 2 {
+                state.changed().await.unwrap();
+            }
+            // Two more pings, of which each may take as long as the pause before.
+            assert!(t.elapsed() <= Duration::from_secs(61), "{upload}: {:?}", t.elapsed());
         }
-        // Two more pings, of which each may take as long as the pause before.
-        assert!(t.elapsed() <= Duration::from_secs(61), "{:?}", t.elapsed());
     }
 }

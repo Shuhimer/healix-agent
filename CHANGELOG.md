@@ -12,6 +12,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   over with the other settings. The context turns yellow at 70% and red at 90%.
 - `/context` shows what takes the room of the model: instructions, tools, each MCP
   server, the conversation, results and pictures, and when it is shortened.
+- `/copy` puts the latest answer in the clipboard as it was written, `/copy 2` the one
+  before, or only a block of code. Over SSH the terminal is asked to do it.
+- Ctrl+V or Alt+V attaches the picture that is in the clipboard, also in a session on
+  another host.
 
 ### Fixed
 
@@ -33,6 +37,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A daemon that has just ended is not taken for a running one while another
   program is being started.
 - `config import` works when the other agent has no MCP servers.
+- Copying in the dashboard uses the clipboard of the system, works in tmux with its
+  default settings, and no longer claims success where it cannot know.
+- A long request on a slow line is no longer taken for a dead connection and sent
+  again without end.
 
 ## [0.1.3] - 2026-12-23
 

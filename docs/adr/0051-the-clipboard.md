@@ -38,12 +38,15 @@ Pictures:
 - A word such as `[Image #1]` takes the place in the input at once, so that what is
   typed meanwhile stands behind it. Enter waits until the content is there. If it
   is text, that is inserted; if there is none, the word goes and a message says why.
-- A word belongs to the text it was put into. Numbers go on for as long as the
-  conversation does, also in later visits, and the history of prompts notes in which
-  conversation a prompt with pictures was written. Taken from the history again, a
-  prompt has its pictures if it was written in this visit, and none otherwise. Before
-  a prompt goes with a word that has no picture, the person is told once; Enter
-  again sends it, since such a word can also just speak of an earlier picture.
+- A word belongs to the text it was put into. The input, a draft, a prompt set aside
+  and each prompt in the history carry what their words mean, and are only moved
+  together with it. The meaning is the beginning of the picture's hash, which the
+  history of prompts notes with the conversation. So a prompt that is brought back,
+  and changed or not, has its own pictures if this terminal still holds them, and
+  none otherwise. Numbers go on for as long as the conversation does, also in later
+  visits; if two terminals use the same one, the hash tells them apart. Before a
+  prompt goes with a word that has no picture, the person is told once; Enter again
+  sends it, since such a word can also just speak of an earlier picture.
 - A picture is preferred if there is also text. The key is for pictures, and the
   terminal's own key pastes text. If Finder has a file, its path is inserted.
 - The bytes go with `task.submit`, not as a path. A daemon on another host cannot read

@@ -925,4 +925,4 @@
 "clip.slow" = "The clipboard does not answer. Try again, or write @path"
 "clip.failed" = "The clipboard cannot be used: {detail}"
 "clip.unattached" = "{picture} stands here without its picture. Attach that again with Ctrl+V, or press Enter once more to send the text as it is"
-"clip.unsent" = "The connection was lost several times while {mb} MB were being sent. Look whether the prompt has arrived before you send it again; a smaller picture may help"
+"clip.unsent" = "The connection was lost several times while {mb} MB were being sent. Look whether the prompt has arrived before you send it again"

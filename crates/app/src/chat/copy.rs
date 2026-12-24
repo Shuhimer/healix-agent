@@ -15,8 +15,8 @@ use healix_platform::clipboard::{self, Content, Problem};
 use healix_platform::shell::base64;
 use healix_providers::Message;
 use healix_tui::clip;
+use healix_tui::editor::{Attached, Text};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Bytes of the pictures of one prompt. In Base64 a request takes a little
@@ -25,32 +25,23 @@ const TOGETHER: usize = 11_000_000;
 /// Messages in one answer of the daemon. Results of tools may be long.
 const PAGE: usize = 50;
 
-/// Bytes of pictures that were sent and are kept for prompts that are taken
-/// from the history again.
+/// Bytes of pictures that are kept for prompts that are taken from the history
+/// again.
 const KEPT: usize = 4 * TOGETHER;
 
 /// The word for a picture, and its bytes.
 pub type Given = Vec<(String, Arc<Vec<u8>>)>;
 
-/// Pictures that stand as a word in the input. A word belongs to the text that
-/// it was put into: the same word can stand in a prompt of another
-/// conversation, where it means another picture. Within a conversation no
-/// number is used twice.
+/// The content of pictures. What a word in a text means is kept with that text
+/// ([`Text`]), under the beginning of the hash. Without one it is still being
+/// read.
 #[derive(Default)]
 pub struct Pictures {
-    /// Of the text that is in the input.
-    list: Given,
-    /// Of what was being written before the history was looked at.
-    draft: Given,
-    /// An entry of the history is in the input.
-    away: bool,
+    /// Used last at the end.
+    kept: Vec<(String, Arc<Vec<u8>>)>,
     /// Of what was sent last.
     out: Given,
-    /// Of all that was written here before, the latest at the end.
-    sent: Given,
-    /// The words for pictures in entries of the history that were written in
-    /// this conversation. A word without one is not among them.
-    ours: HashMap<usize, Vec<String>>,
+    /// The highest number that was used in this conversation.
     last: usize,
     /// The word whose content is still being read.
     reading: Option<(String, tokio::task::JoinHandle<()>)>,
@@ -60,71 +51,76 @@ pub struct Pictures {
 
 impl Pictures {
     /// Start with what the daemon knows and with the history as it is now.
-    pub fn begin(&mut self, last: &Value, history: &[Entry]) {
+    pub fn begin(&mut self, last: &Value, history: &[Text]) {
         self.seen(last.as_u64().unwrap_or(0) as usize);
-        self.ours.clear();
-        for (i, (_, words)) in history.iter().enumerate().filter(|(_, e)| !e.1.is_empty()) {
-            self.seen(words.iter().flat_map(|w| image_numbers(w)).max().unwrap_or(0));
-            self.ours.insert(i, words.clone());
+        for a in history.iter().flat_map(|t| &t.with) {
+            self.seen(image_numbers(&a.word).max().unwrap_or(0));
         }
     }
     /// A number that somebody has used.
     fn seen(&mut self, n: usize) {
         self.last = self.last.max(n);
     }
-    /// The input has this text now, which was written before.
-    /// These words in it had a picture.
-    pub fn recall(&mut self, words: &[String]) {
-        self.list = self.sent.iter().filter(|p| words.contains(&p.0)).cloned().collect();
-    }
-    /// The text in the input is done with, and is an entry of the history.
-    fn done(&mut self, s: &str, entry: usize) {
-        self.out = self.list.iter().filter(|p| s.contains(&p.0)).cloned().collect();
-        self.sent.retain(|p| self.list.iter().all(|l| l.0 != p.0));
-        self.sent.append(&mut self.list);
-        while self.sent.iter().map(|p| p.1.len()).sum::<usize>() > KEPT {
-            self.sent.remove(0);
+    /// Keep a picture, or note that it is used again.
+    fn keep(&mut self, id: String, b: Arc<Vec<u8>>) {
+        self.kept.retain(|k| k.0 != id);
+        self.kept.push((id, b));
+        while self.kept.iter().map(|k| k.1.len()).sum::<usize>() > KEPT {
+            self.kept.remove(0);
         }
-        self.draft.clear();
-        self.away = false;
+    }
+    /// The pictures that words in this text stand for.
+    fn of(&self, s: &str, with: &[Attached]) -> Given {
+        let bytes = |a: &Attached| self.kept.iter().find(|k| k.0 == a.id).map(|k| (a.word.clone(), k.1.clone()));
+        with.iter().filter(|a| s.contains(&a.word)).filter_map(bytes).collect()
+    }
+    /// A text goes to where it was meant for.
+    fn done(&mut self, s: &str, with: &[Attached]) {
+        self.out = self.of(s, with);
+        for a in with {
+            if let Some(k) = self.kept.iter().find(|k| k.0 == a.id).cloned() {
+                self.keep(k.0, k.1);
+            }
+        }
         self.told.clear();
-        self.ours.insert(entry, self.out.iter().map(|p| p.0.clone()).collect());
         self.seen(image_numbers(s).max().unwrap_or(0));
     }
+}
+
+fn weight(g: &Given) -> usize {
+    g.iter().map(|p| p.1.len()).sum()
 }
 
 fn word(n: usize) -> String {
     format!("{IMAGE}{n}]")
 }
 
-/// Entered text of earlier times, with the words in it that stand for a picture
-/// of this conversation.
-pub type Entry = (String, Vec<String>);
-
-/// Only for texts with pictures the file says where they were written.
-pub fn history(app: &App, session: &str) -> Vec<Entry> {
+/// Entered text of earlier times. For texts with pictures the file says where
+/// they were written and which ones they were.
+pub fn history(app: &App, session: &str) -> Vec<Text> {
     let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
-    let entry = |l: &str| match serde_json::from_str(l).ok()? {
-        Value::String(s) => Some((s, vec![])),
-        v => {
-            let ours = v["session"] == session;
-            let words = if ours { serde_json::from_value(v["images"].clone()).unwrap_or_default() } else { vec![] };
-            Some((v["text"].as_str()?.to_string(), words))
-        }
+    all.lines().filter_map(|l| from_line(l, session)).collect()
+}
+fn from_line(l: &str, session: &str) -> Option<Text> {
+    let v = match serde_json::from_str(l).ok()? {
+        Value::String(s) => return Some(s.as_str().into()),
+        v => v,
     };
-    all.lines().filter_map(entry).collect()
+    let ours = v["session"] == session;
+    let with = if ours { serde_json::from_value(v["images"].clone()).unwrap_or_default() } else { vec![] };
+    Some(Text { text: v["text"].as_str()?.into(), with })
 }
-
-/// The words for pictures in a prompt of this conversation, which may have been
-/// sent with a command.
-pub fn words_of(app: &App, session: &str, prompt: &str) -> Vec<String> {
-    let same = |e: &Entry| e.0 == prompt || e.0.starts_with('/') && e.0.ends_with(prompt);
-    history(app, session).into_iter().rev().find(same).map(|e| e.1).unwrap_or_default()
-}
-
 /// A line of that file.
-fn history_line(s: &str, session: &str, words: &[String]) -> String {
-    if words.is_empty() { json!(s) } else { json!({"text": s, "session": session, "images": words}) }.to_string()
+pub fn to_line(s: &str, session: &str, with: &[Attached]) -> String {
+    let with: Vec<&Attached> = with.iter().filter(|a| s.contains(&a.word)).collect();
+    if with.is_empty() { json!(s) } else { json!({"text": s, "session": session, "images": with}) }.to_string()
+}
+
+/// A prompt of this conversation as it was entered, perhaps with a command.
+pub fn entered(app: &App, session: &str, prompt: String) -> Text {
+    let same = |t: &Text| t.text == prompt || t.text.starts_with('/') && t.text.ends_with(&prompt);
+    let with = history(app, session).into_iter().rev().find(same).map(|t| t.with).unwrap_or_default();
+    Text { text: prompt, with }
 }
 
 /// Why a request failed.
@@ -171,37 +167,19 @@ impl Chat<'_> {
     }
     /// The text in the input waits for the clipboard.
     pub(super) fn is_incomplete(&self) -> bool {
-        self.pictures.reading.as_ref().is_some_and(|r| self.editor.buf.contains(&r.0))
+        self.editor.with.iter().any(|a| a.id.is_empty() && self.editor.buf.contains(&a.word))
     }
-    /// Stop if the word for it is gone from the input.
-    pub(super) fn read_only_for_a_word(&mut self) {
-        let Some((w, _)) = &self.pictures.reading else { return };
-        if !self.is_incomplete() && !self.stash.as_ref().is_some_and(|s| s.contains(w)) {
+    /// Forget what no word stands for any more, and stop reading if it was that.
+    pub(super) fn tidy(&mut self) {
+        let text = self.unpaste(&self.editor.buf);
+        self.editor.with.retain(|a| text.contains(&a.word));
+        if let Some(s) = &mut self.stash {
+            s.with.retain(|a| s.text.contains(&a.word));
+        }
+        let mut open = self.editor.with.iter().chain(self.stash.iter().flat_map(|s| &s.with));
+        if self.is_reading() && !open.any(|a| a.id.is_empty()) {
             self.stop_reading();
         }
-    }
-
-    /// The history may have put another text into the input, which had its
-    /// entry `before`.
-    pub(super) fn turned_page(&mut self, before: usize) {
-        let at = self.editor.at();
-        if at == before {
-            return;
-        }
-        let was_away = std::mem::replace(&mut self.pictures.away, self.editor.draft().is_some());
-        let Some(draft) = self.editor.draft() else {
-            self.pictures.list = std::mem::take(&mut self.pictures.draft);
-            return;
-        };
-        if !was_away {
-            if let Some((w, work)) = self.pictures.reading.take() {
-                work.abort();
-                *draft = draft.replace(&w, "");
-            }
-            self.pictures.draft = std::mem::take(&mut self.pictures.list);
-        }
-        let words = self.pictures.ours.get(&at).cloned().unwrap_or_default();
-        self.pictures.recall(&words);
     }
 
     /// The key: read the clipboard. A word holds the place meanwhile.
@@ -221,6 +199,7 @@ impl Chat<'_> {
         p.last += 1;
         let name = word(p.last);
         self.editor.insert(&name);
+        self.editor.with.push(Attached { word: name.clone(), id: String::new() });
         self.menu = None;
         let (tx, scrub, w) = (self.tx.clone(), scrub(self.app), name.clone());
         let work = tokio::spawn(async move {
@@ -242,8 +221,19 @@ impl Chat<'_> {
                 Ok(Some(_)) if !self.can("images") => {
                     lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)])
                 }
-                Ok(Some(_)) if self.weight(&self.editor.buf) + b.len() > TOGETHER => lang.t("clip.together"),
-                Ok(Some(_)) => return self.pictures.list.push((name, Arc::new(b))),
+                Ok(Some(_)) => {
+                    let stash = self.stash.as_mut().map(|s| (&s.text, &mut s.with));
+                    let here = Some((&self.editor.buf, &mut self.editor.with));
+                    let open = |a: &Attached| a.word == name && a.id.is_empty();
+                    let place = here.into_iter().chain(stash).find(|p| p.1.iter().any(open));
+                    let Some((text, with)) = place else { return };
+                    if weight(&self.pictures.of(text, with)) + b.len() <= TOGETHER {
+                        let id = healix_core::sha256_hex(&b)[..16].to_string();
+                        with.iter_mut().filter(|a| open(a)).for_each(|a| a.id = id.clone());
+                        return self.pictures.keep(id, Arc::new(b));
+                    }
+                    lang.t("clip.together")
+                }
                 Ok(None) => clip::problem(lang, &Problem::Kind),
                 Err(p) => lang.tf(&format!("image.{}", p.code()), &[("detail", p.detail())]),
             },
@@ -254,9 +244,13 @@ impl Chat<'_> {
         self.print(yellow(&view::clean(&problem)));
     }
 
-    /// Put a text in place of a word, as if it had been pasted there.
+    /// Put a text in place of the word that is being read for, as if it had been
+    /// pasted there.
     fn swap(&mut self, name: &str, with: &str) {
-        if let Some(at) = self.editor.buf.find(name) {
+        let open = |a: &Attached| a.word == name && a.id.is_empty();
+        if self.editor.with.iter().any(open) {
+            self.editor.with.retain(|a| !open(a));
+            let Some(at) = self.editor.buf.find(name) else { return };
             let (cursor, end) = (self.editor.pos, at + name.len());
             self.editor.buf.replace_range(at..end, "");
             self.editor.pos = at;
@@ -268,9 +262,14 @@ impl Chat<'_> {
             } else {
                 self.editor.pos += cursor - end;
             }
-        } else if let Some(s) = &mut self.stash {
-            // A request came in between and took the input.
-            *s = s.replace(name, &view::clean(with));
+            return;
+        }
+        // A request came in between and took the input, or the history is shown.
+        for t in self.stash.iter_mut().chain(self.editor.draft()) {
+            if t.with.iter().any(open) {
+                t.with.retain(|a| !open(a));
+                t.text = t.text.replace(name, &view::clean(with));
+            }
         }
     }
 
@@ -288,43 +287,23 @@ impl Chat<'_> {
             return false;
         }
         let (left, right) = self.editor.buf.split_at(self.editor.pos);
-        let p = &self.pictures;
-        let mut words =
-            (self.pastes.iter().map(|w| &w.0)).chain(p.list.iter().map(|w| &w.0)).chain(p.reading.iter().map(|w| &w.0));
+        let mut words = self.pastes.iter().map(|w| &w.0).chain(self.editor.with.iter().map(|a| &a.word));
         let back = k.code == KeyCode::Backspace;
         let found = words.find(|w| if back { left.ends_with(w.as_str()) } else { right.starts_with(w.as_str()) });
         let Some(name) = found.cloned() else { return false };
         let at = if back { self.editor.pos - name.len() } else { self.editor.pos };
         self.editor.buf.replace_range(at..at + name.len(), "");
         self.editor.pos = at;
-        // Unless it is there a second time.
-        if !self.editor.buf.contains(&name) {
-            self.pictures.list.retain(|p| p.0 != name);
-            if self.pictures.reading.as_ref().is_some_and(|r| r.0 == name) {
-                self.stop_reading();
-            }
-        }
         true
     }
 
-    /// The text in the input goes to where it was meant for, or was cleared.
-    /// The history has it as its last entry.
-    pub(super) fn done_with(&mut self, s: &str) {
-        let entry = self.editor.at().saturating_sub(1);
-        self.pictures.done(s, entry);
-    }
-    /// What was just sent, for the file.
-    pub(super) fn line(&self, s: &str) -> String {
-        let words: Vec<String> = self.pictures.out.iter().map(|p| p.0.clone()).collect();
-        history_line(s, &self.id, &words)
+    pub(super) fn done_with(&mut self, s: &str, with: &[Attached]) {
+        self.pictures.done(s, with);
     }
     pub(super) fn others_wrote(&mut self, s: &str) {
         self.pictures.seen(image_numbers(s).max().unwrap_or(0));
     }
 
-    fn pictures_in(&self, s: &str) -> impl Iterator<Item = &(String, Arc<Vec<u8>>)> {
-        self.pictures.list.iter().filter(move |p| s.contains(&p.0))
-    }
     /// Pictures of the command that is being sent, for the prompt that it
     /// stands for.
     pub(super) fn given(&self) -> Given {
@@ -333,17 +312,14 @@ impl Chat<'_> {
     pub(super) fn give(&mut self, g: Given) {
         self.pictures.out = g;
     }
-    fn weight(&self, s: &str) -> usize {
-        self.pictures_in(s).map(|p| p.1.len()).sum()
-    }
-
     /// Whether the pictures in a text can go where it goes, saying so if not.
-    pub(super) fn may_send(&mut self, s: &str) -> bool {
-        let n = self.weight(s);
+    pub(super) fn may_send(&mut self, s: &str, with: &[Attached]) -> bool {
+        let given = self.pictures.of(s, with);
+        let n = weight(&given);
         let own = |c: &str| self.commands.iter().any(|w| w.0 == c);
         let key = match () {
             _ if self.question.is_none() && takes_pictures(s, own) && self.pictures.told != s => {
-                match image_numbers(s).map(word).find(|w| self.pictures.list.iter().all(|p| p.0 != *w)) {
+                match image_numbers(s).map(word).find(|w| given.iter().all(|p| p.0 != *w)) {
                     Some(w) => {
                         self.pictures.told = s.into();
                         let m = self.app.lang.tf("clip.unattached", &[("picture", &w)]);
@@ -602,28 +578,26 @@ mod tests {
 
     #[test]
     fn a_word_means_the_picture_it_was_written_with() {
+        let with = |n: usize, id: &str| Attached { word: word(n), id: id.into() };
+        let line = to_line("see [Image #2]", "s", &[with(2, "a"), with(3, "b")]);
+        assert_eq!(from_line(&line, "s").unwrap(), Text { text: "see [Image #2]".into(), with: vec![with(2, "a")] });
+        assert_eq!(from_line(&line, "other").unwrap(), "see [Image #2]".into());
+        assert_eq!(to_line("b [Image #1]", "s", &[]), "\"b [Image #1]\"");
+
         let mut p = Pictures::default();
-        let history = [("see [Image #7]".to_string(), vec![]), ("see [Image #2]".into(), vec![word(2)])];
-        p.begin(&json!(1), &history);
+        p.begin(&json!(1), &["see [Image #7]".into(), from_line(&line, "s").unwrap()]);
         assert_eq!(p.last, 2, "numbers of other conversations do not count");
-        p.list = vec![(word(3), Arc::new(vec![3])), (word(4), Arc::new(vec![4]))];
-        p.done("see [Image #3]", 2);
         let words = |g: &Given| g.iter().map(|g| g.0.clone()).collect::<Vec<_>>();
-        assert_eq!((words(&p.out), words(&p.list)), (vec![word(3)], vec![]));
-        p.recall(&[word(3)]);
-        assert_eq!(words(&p.list), [word(3)]);
-        // The same text from another conversation, sent as it was.
-        p.list.clear();
-        p.done("see [Image #3]", 3);
-        assert_eq!((&p.ours[&2], &p.ours[&3]), (&vec![word(3)], &vec![]));
-        // Not without end.
-        for n in 5..12 {
-            p.list = vec![(word(n), Arc::new(vec![0; TOGETHER]))];
-            p.done("", n);
+        p.keep("a".into(), Arc::new(vec![1]));
+        assert_eq!(words(&p.of("see [Image #2]", &[with(2, "a")])), [word(2)]);
+        // Another terminal has used the number, too.
+        assert!(p.of("see [Image #2]", &[with(2, "c")]).is_empty());
+        // Not without end, and the one that is used again stays.
+        for n in 0..5 {
+            p.keep(n.to_string(), Arc::new(vec![0; TOGETHER - 1]));
+            p.done("[Image #2]", &[with(2, "a")]);
         }
-        assert_eq!(words(&p.sent), [word(8), word(9), word(10), word(11)]);
-        let l = history_line("a [Image #1]", "s", &[word(1)]);
-        assert_eq!(l, json!({"text": "a [Image #1]", "session": "s", "images": [word(1)]}).to_string());
-        assert_eq!(history_line("b [Image #1]", "s", &[]), "\"b [Image #1]\"");
+        let ids: Vec<&str> = p.kept.iter().map(|k| k.0.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3", "4", "a"]);
     }
 }
