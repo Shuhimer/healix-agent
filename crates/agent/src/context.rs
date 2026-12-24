@@ -45,8 +45,18 @@ pub struct Measure {
     rate: f64,
     /// The window that the service has named, if it is smaller than was set.
     window: Option<usize>,
-    /// Requests refused as too long since the last answer.
+    /// Since the last answer: how many requests were refused as too long, how
+    /// many of them without a new number, and the window that a model named
+    /// which stood in for this one.
     refused: usize,
+    unnamed: u32,
+    other: Option<usize>,
+}
+
+impl Measure {
+    fn window(&self) -> usize {
+        [self.window, self.other].into_iter().flatten().fold(self.of.1, usize::min)
+    }
 }
 
 fn measure(rt: &Runtime, s: Option<&Session>, model: Option<&str>, task: &str) -> Result<Measure> {
@@ -54,11 +64,11 @@ fn measure(rt: &Runtime, s: Option<&Session>, model: Option<&str>, task: &str) -
     let known = s.map(|s| s.live().measure.clone()).filter(|m| m.of == of);
     Ok(known.unwrap_or(Measure { of, ..Default::default() }))
 }
-/// The model of the session, not one that stood in for it, has answered.
-/// `counted` is the size of the request as it says, if it does.
+/// `counted` is the size of the request as the model says, 0 if it does not or
+/// another one has answered.
 pub(crate) fn answered(rt: &Runtime, s: &Session, task: &str, estimate: usize, counted: usize) -> Result<()> {
     let mut m = measure(rt, Some(s), s.settings.model.as_deref(), task)?;
-    m.refused = 0;
+    (m.refused, m.unnamed, m.other) = (0, 0, None);
     let rate = counted as f64 / estimate.max(1) as f64;
     // Anything else is not the size of the whole request.
     if (0.4..=4.0).contains(&rate) {
@@ -68,15 +78,19 @@ pub(crate) fn answered(rt: &Runtime, s: &Session, task: &str, estimate: usize, c
     Ok(())
 }
 /// A request was refused as too long. Only a number that the service names is
-/// remembered: the reason can also be a proxy, or another model.
-pub(crate) fn refused(rt: &Runtime, s: &Session, task: &str, e: &ProviderError) -> Result<()> {
+/// remembered: the reason can also be a proxy. `fell`: it was another model.
+/// Whether something new is known.
+pub(crate) fn refused(rt: &Runtime, s: &Session, task: &str, e: &ProviderError, fell: bool) -> Result<bool> {
     let mut m = measure(rt, Some(s), s.settings.model.as_deref(), task)?;
-    match e.window().filter(|w| *w < m.window.unwrap_or(m.of.1)) {
+    m.refused += 1;
+    match e.window().filter(|w| *w < m.window()) {
+        Some(w) if fell => m.other = Some(w),
         Some(w) => m.window = Some(w),
-        None => m.refused += 1,
+        None => m.unnamed += 1,
     }
+    let new = m.unnamed == 0;
     s.live().measure = m;
-    Ok(())
+    Ok(new)
 }
 
 /// The room of a model, in tokens as they are estimated here.
@@ -86,16 +100,20 @@ pub(crate) struct Room {
     /// Without it.
     window: usize,
     rate: f64,
+    /// Tokens of an answer, if it has to be shorter than the settings say.
+    pub(crate) output: Option<u32>,
     refused: usize,
 }
 pub(crate) fn room(rt: &Runtime, s: Option<&Session>, model: Option<&str>, task: &str) -> Result<Room> {
     let caps = rt.router.capabilities(model, task)?;
     let m = measure(rt, s, model, task)?;
     let rate = if m.rate > 0.0 { m.rate } else { 1.0 };
-    let all = m.window.unwrap_or(caps.context_window);
+    let all = m.window();
+    let output = s.and_then(|s| s.settings.max_output_tokens).unwrap_or(caps.max_output_tokens);
+    let short = (all < caps.context_window && output as usize > all / 4).then_some(all as u32 / 4);
     let here = |n: usize| (n as f64 / rate) as usize;
-    let window = (all.saturating_sub(caps.max_output_tokens as usize) / (1 + m.refused)).max(2048);
-    Ok(Room { all: here(all), window: here(window), rate, refused: m.refused })
+    let window = (all.saturating_sub(short.unwrap_or(output) as usize) >> m.unnamed.min(8)).max(2048);
+    Ok(Room { all: here(all), window: here(window), rate, output: short, refused: m.refused })
 }
 impl Room {
     /// What the conversation may take beside instructions and tools before it
@@ -222,6 +240,36 @@ pub fn usage(rt: &Runtime, info: &SessionInfo, live: Option<&Session>, task: &st
         reserved: caps.max_output_tokens as usize,
         shorten_at: counted(shorten_at),
     })
+}
+
+/// Results of tools that together take more than `budget`, shorter. Their
+/// messages stay, and all of the text in a file.
+fn shortened(rt: &Runtime, msgs: &[(i64, Message)], budget: usize) -> Result<Vec<(i64, Message)>> {
+    let results = msgs.iter().filter(|(_, m)| matches!(m, Message::Tool { .. })).count();
+    if results == 0 || msgs.iter().map(|m| m.1.estimate_tokens()).sum::<usize>() <= budget * 4 / 3 {
+        return Ok(vec![]);
+    }
+    let each = (budget * 4 / results).max(400);
+    let mut out = vec![];
+    for (seq, m) in msgs {
+        let Message::Tool { call_id, name, content, is_error } = m else { continue };
+        if content.len() <= each + 200 {
+            continue;
+        }
+        let mut text = truncate_middle(content, each).0;
+        if !content.contains("[Full output, ") {
+            let file = rt.paths.artifacts().join(format!("result-{seq}.txt"));
+            std::fs::write(&file, content)?;
+            text += &format!(
+                "\n[Full output, {} bytes: {}. Use read or grep on that file.]",
+                content.len(),
+                file.display()
+            );
+        }
+        let (call_id, name) = (call_id.clone(), name.clone());
+        out.push((*seq, Message::Tool { call_id, name, content: text, is_error: *is_error }));
+    }
+    Ok(out)
 }
 
 /// First index to keep verbatim. Never separates a tool call from its result.
@@ -425,7 +473,18 @@ pub async fn compact(
     let keep = if force { rt.config.agent.keep_recent.min(4) } else { rt.config.agent.keep_recent };
     // Whatever follows has to be read anew, and the less stays, the longer it
     // takes until the next time. So this and the summary stay below half.
-    let at = cut_point(&msgs, keep, limit * 3 / 10, room.refused < 2);
+    let mut at = cut_point(&msgs, keep, limit * 3 / 10, true);
+    let short = shortened(rt, &msgs[at..], limit * 3 / 10)?;
+    if at == 0 && !short.is_empty() {
+        rt.sessions.shorten(&s.id, &short)?;
+        let after = tokens(&assemble(&info, &rt.sessions.active(&s.id)?), true);
+        audit(rt, s, before, after)?;
+        return Ok(Some((before, after)));
+    }
+    if at == 0 && room.refused > 0 {
+        // Nothing else is left to be given up.
+        at = cut_point(&msgs, 0, 0, false);
+    }
     if at == 0 {
         return Ok(None);
     }
@@ -541,15 +600,18 @@ pub async fn compact(
     let summary = format!("{record}\n## Summary\n{}", truncate_middle(&narrative, size * 5).0);
     let seen = msgs[msgs.len() - 1].0;
     rt.sessions.compact(&s.id, last, seen, &healix_core::redact::redact(&summary))?;
+    rt.sessions.shorten(&s.id, &short)?;
+    for (seq, m) in short {
+        msgs.iter_mut().filter(|x| x.0 == seq).for_each(|x| x.1 = m.clone());
+    }
     s.live().frame = None;
     let after = estimate_tokens(&summary) + msgs[at..].iter().map(|m| m.1.estimate_tokens()).sum::<usize>();
-    rt.db.audit(
-        &format!("agent:{}", s.id),
-        "session.compact",
-        &s.id,
-        &serde_json::json!({"before": before, "after": after}),
-    )?;
+    audit(rt, s, before, after)?;
     Ok(Some((before, after)))
+}
+fn audit(rt: &Runtime, s: &Session, before: usize, after: usize) -> Result<()> {
+    let sizes = serde_json::json!({"before": before, "after": after});
+    rt.db.audit(&format!("agent:{}", s.id), "session.compact", &s.id, &sizes)
 }
 
 pub const RECALL: &str = "conversation_search";

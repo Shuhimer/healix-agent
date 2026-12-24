@@ -396,13 +396,14 @@ impl Runtime {
             let estimate = context::tokens(&messages, caps.images)
                 + text::estimate_tokens(&system)
                 + tools.iter().map(context::tool_tokens).sum::<usize>();
+            let room = context::room(self, Some(s), s.settings.model.as_deref(), task)?;
             let req = ChatRequest {
                 images: self.sessions.images(&s.id, &messages)?,
                 system,
                 tools,
                 messages,
                 ongoing: true,
-                max_output_tokens: s.settings.max_output_tokens,
+                max_output_tokens: room.output.or(s.settings.max_output_tokens),
                 temperature: s.settings.temperature,
                 model_override: s.settings.model.clone(),
                 priority: s.settings.priority,
@@ -434,15 +435,19 @@ impl Runtime {
                     let ours = caps.images && !fell.load(Relaxed) && e.may_be_images();
                     let (fresh, older) = if ours { suspects(&active) } else { Default::default() };
                     if fresh.is_empty()
-                        && overflow < 2
+                        && overflow < 4
                         && let ProviderError::ContextTooLong(m) = &e
                     {
                         overflow += 1;
                         tracing::warn!("context overflow: {m}");
-                        if !fell.load(Relaxed) {
-                            context::refused(self, s, task, &e)?;
+                        // With what is known now it may fit as it is.
+                        let new = context::refused(self, s, task, &e, fell.load(Relaxed))?;
+                        let force = (!new).then_some("");
+                        let done = context::compact(self, s, task, force, cancel).await?;
+                        if done.is_none() && new {
+                            continue;
                         }
-                        if let Some((before, after)) = context::compact(self, s, task, Some(""), cancel).await? {
+                        if let Some((before, after)) = done {
                             ui.event(AgentEvent::Compacted { before, after });
                             // The pictures were not the reason, or not alone.
                             without.clear();
@@ -469,9 +474,8 @@ impl Runtime {
             };
             // A long piece of work may come to its limits again and again.
             overflow = 0;
-            if without.is_empty() && !fell.load(Relaxed) {
-                context::answered(self, s, task, estimate, resp.usage.input as usize)?;
-            }
+            let whole = without.is_empty() && !fell.load(Relaxed);
+            context::answered(self, s, task, estimate, if whole { resp.usage.input as usize } else { 0 })?;
             if !without.is_empty() {
                 let detail = text::fit(&redact(&refusal), 200);
                 if for_good && !fell.load(Relaxed) {
