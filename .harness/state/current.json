@@ -1,10 +1,10 @@
 {
   "updated": "2026-12-24",
   "phase": 6,
-  "task": "A-13",
+  "task": "A-16",
   "known_issues": [
     "chrono and chrono-tz are unmaintained (task P-03)",
-    "Tables such as /sessions and /tasks, refusals and the questions of the run command are in English with a Korean interface"
+    "With a Korean interface some causes stay English: errors of the operating system, git and MCP servers, and lists of problems in hooks and subagents"
   ],
   "failed_tests": [],
   "platforms": {
@@ -21,5 +21,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.4 has a fixed scope, chosen by the person on 2026-12-24: A-13 to A-21 and what is under Unreleased in CHANGELOG.md; later ideas go to the version after it. plan mode (A-13), clipboard (A-14) and steps (A-15) are built in parallel, then the rest of the Korean interface (A-16) and approval in advance (A-18). `/context` (A-17) is done. Then merge, verify, CI and the version. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
+  "next_action": "Everything in the fixed scope of 0.1.4 (A-13 to A-21) is built. All but A-16 are in main. Next: CI of A-16 and merge, then ask the person whether to prepare version 0.1.4 (version number, changelog, Release workflow started by them). Hooks (A-21) and approval in advance (A-18) had no macOS machine in CI yet: see that the suites run there before the release. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
 }

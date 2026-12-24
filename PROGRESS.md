@@ -26,15 +26,20 @@ From [CI run 51368646723](.harness/evidence/2026-12-23-ci-51368646723.md).
 The archive and npm package for macOS x86_64 were also installed and used in CI;
 the test suites did not run there.
 
+## 0.1.4, not released
+
+The person fixed its scope on 2026-12-24: tasks A-13 to A-21. All are built and reviewed:
+planning (A-13), clipboard (A-14), steps (A-15), the rest of the Korean interface (A-16),
+`/context` (A-17), approval in advance (A-18), context and cache over long work (A-19),
+instructions and subagents of a project (A-20), hooks for work without a person (A-21).
+
+A-18 and A-21 passed in CI on Linux and Windows. Their tests did not run on macOS as they are
+now, since GitHub had no machine ([run 51610537119](https://github.com/Shuhimer/healix-agent/actions/runs/51610537119)).
+
 ## Proposed next
 
 From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
-2026-12-23. The person chose 1, 2, 3 and 7 for 0.1.4 (tasks A-13 to A-16); the rest
-is not decided. They added the parts of `/context` (A-17, done) and approval in
-advance for work that goes on while nobody is there (A-18), and asked to check the
-context and the cache over long work (A-19). On
-2026-12-24 they added what a project already has for other agents, instructions
-and subagents (A-20), and hooks for work without a person (A-21). All of this is 0.1.4.
+2026-12-23. 1, 2, 3 and 7 are in 0.1.4; the rest is not decided.
 
 1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
 2. `/copy` for the last answer or a block of code, and pictures from the clipboard.
