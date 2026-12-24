@@ -688,3 +688,30 @@ async fn a_report_is_not_written_while_planning() {
     let r = done(&c, &c.sid, "go").await;
     assert!(r["result"].as_str().unwrap().contains("DENIED: this session is planning"), "{r}");
 }
+
+#[tokio::test]
+async fn a_cancelled_plan_on_a_full_disk_keeps_no_place_and_no_question() {
+    let c = Case::new(|c| (c.limits.max_running_tasks, c.limits.reserved_tasks) = (1, 0)).await;
+    c.set(json!({"planning": true})).await;
+    let (t, q) = c.proposed().await;
+    let db = healix_storage::Db::open(&c.h.paths().database()).unwrap();
+    let full = "CREATE TRIGGER refuse BEFORE UPDATE ON agent_tasks WHEN new.state='cancelled'
+                BEGIN SELECT RAISE(ABORT,'full'); END";
+    db.exec(full, []).unwrap();
+    act(&c.l, "session.interrupt", json!({"session": c.sid})).await;
+    until(&c.l, &t, &["cancelled"]).await;
+    assert!(c.question().await.is_null());
+    assert!(c.l.act("plan.answer", c.answer(&q, "yes")).await.is_err(), "nobody waits for it");
+    // Until the end is stored the task holds its session, and so its place.
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.b()})).await);
+    let next = c.submit("hello").await;
+    let o = id(&act(&c.l, "task.submit", json!({"session": other, "prompt": "hello"})).await);
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    for t in [&next, &o] {
+        assert_eq!(get(&c.l, "task.get", json!({"id": t})).await["state"], "queued");
+    }
+    db.exec("DROP TRIGGER refuse", []).unwrap();
+    until(&c.l, &o, &["completed"]).await;
+    until(&c.l, &next, &["completed"]).await;
+    assert!(c.session().await["planning"] == true && !c.wrote());
+}

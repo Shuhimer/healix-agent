@@ -354,3 +354,17 @@ async fn titles_come_from_the_model_until_a_person_chooses_one() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     title("my own words").await;
 }
+
+#[tokio::test]
+async fn the_room_of_a_session_is_told_before_its_first_prompt() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Observer).await;
+    let o = link(&s, "b", Role::Operator).await;
+    let sid = id(&act(&o, "session.create", json!({"cwd": h.a()})).await);
+    let v = get(&l, "session.context", json!({"session": sid})).await;
+    let parts = v["usage"]["parts"].as_array().unwrap();
+    assert!(parts.iter().any(|p| p["part"] == "tools" && p["tokens"].as_u64() > Some(100)), "{v}");
+    assert!(v["usage"]["total"].as_u64() > Some(200) && v["usage"]["window"].as_u64() > Some(0), "{v}");
+    assert_eq!((&v["messages"], &v["last_request_tokens"]), (&json!(0), &Value::Null), "{v}");
+}

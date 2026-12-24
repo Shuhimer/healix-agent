@@ -42,6 +42,7 @@ pub fn tool() -> Tool {
         json!({"plan": {"type": "string", "minLength": 1, "description": "The whole plan in Markdown"}}),
     )
     .core()
+    .in_order()
     .timeout(WAIT_SECS)
     .output("what the operator decided")
     // It changes nothing. What the answer allows is decided for each call.

@@ -532,10 +532,13 @@ impl Server {
         }
         let (hub, out, batch) = (self.hub.clone(), conn.out.clone(), self.rt.config.limits.event_batch.clamp(1, 5000));
         let server_stop = self.stop.clone();
+        // From the moment of the answer on; these cannot be read later.
+        let mut lost = hub.lost(&filter);
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {
                 tip.borrow_and_update();
+                lost.look();
                 let events = match hub.after(&filter, after, batch) {
                     Ok(v) => v,
                     Err(e) => {
@@ -544,8 +547,10 @@ impl Server {
                     }
                 };
                 let full = events.len() == batch;
-                for e in events {
-                    after = e.seq;
+                for e in lost.among(events, full) {
+                    if e.seq > 0 {
+                        after = e.seq;
+                    }
                     let line = proto::notification(&id, &e);
                     let sent = tokio::select! { r = out.send(line) => r.is_ok(), _ = stop.cancelled() => false };
                     if !sent {
@@ -593,14 +598,17 @@ impl Server {
         let seq = self.hub.tip()?;
         let n = p["tail"].as_u64().unwrap_or(200).min(5000) as usize;
         let filter = Filter { session: info.id.clone(), ..Default::default() };
+        let (since, most) = (p["since"].as_str(), if n == 0 { 5000 } else { n });
         let events = if n == 0 && p["since"].is_null() {
             vec![]
+        } else if p["without_steps"] == true {
+            self.hub.conversation(&filter, seq, since, most)?
         } else {
-            self.hub.latest(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
+            self.hub.latest(&filter, seq, since, most)?
         };
         Ok(json!({
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
-            "tasks": self.tasks(&info.id, "active", 50)?,
+            "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
@@ -688,10 +696,10 @@ impl Server {
                 v["settings"] = healix_core::redact::redact_json(&json!(i.settings));
                 v["objective"] = json!(i.objective);
                 v["summary"] = json!(i.summary);
-                v["steps"] = json!(self.rt.db.rows(
-                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at",
+                v["steps"] = healix_core::redact::redact_json(&json!(self.rt.db.rows(
+                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at,rowid",
                     [&i.id]
-                )?);
+                )?));
                 v["recent_tasks"] = json!(self.tasks(&i.id, "", 20)?);
                 v["attached"] = json!(self.clients(&i.id));
                 v
@@ -723,11 +731,14 @@ impl Server {
                 let i = session()?;
                 let a = lock(&self.activity).get(&i.id).cloned().unwrap_or_default();
                 let active = self.rt.sessions.active(&i.id)?;
-                let caps = self.rt.router.capabilities(i.settings.model.as_deref(), crate::tasks::kind(&i.preset));
-                let images = caps.is_ok_and(|c| c.images);
+                let kind = if i.kind == "subagent" { "subagent" } else { crate::tasks::kind(&i.preset) };
+                let images = self.rt.router.capabilities(i.settings.model.as_deref(), kind).is_ok_and(|c| c.images);
                 let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active), images);
+                let open = self.opened(&i.id);
+                // Without a model there is no window to compare with.
+                let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
                 json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
-                    "last_request_tokens": a.context_tokens, "context_window": a.context_window,
+                    "last_request_tokens": a.context_tokens, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
             "session.attach" => {
@@ -878,9 +889,7 @@ impl Server {
                 self.adopt(&to.id)?;
                 let prompt = s("prompt");
                 let task = if prompt.is_empty() {
-                    self.rt
-                        .sessions
-                        .append(&to.id, &healix_providers::Message::user(healix_core::redact::redact(&doc)))?;
+                    self.rt.sessions.append(&to.id, &healix_providers::Message::user(&doc))?;
                     self.hub.emit(&to.id, None, "message.user", json!({"text": doc, "origin": "handoff"}));
                     Value::Null
                 } else {

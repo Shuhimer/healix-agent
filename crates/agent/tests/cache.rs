@@ -52,7 +52,7 @@ async fn serve(answer: fn(&Value) -> Value) -> (String, Seen) {
                 None => "400 Bad Request".into(),
             };
             let out = json!({"error": message["error"], "choices": [{"message": message, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 7}}})
+                "usage": {"prompt_tokens": if body.to_string().contains("uncounted") { 0 } else { 10 }, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 7}}})
             .to_string();
             log.lock().unwrap().push(body);
             let head = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: close");
@@ -108,7 +108,7 @@ async fn person(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> (T
     (o, notes)
 }
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>);
+struct Notes(Mutex<Vec<String>>, Mutex<Vec<usize>>);
 #[async_trait]
 impl Ui for Notes {
     fn event(&self, e: AgentEvent) {
@@ -117,6 +117,7 @@ impl Ui for Notes {
                 self.0.lock().unwrap().push(format!("{path} {code}: {note}"));
             }
             AgentEvent::Compacted { .. } => self.0.lock().unwrap().push("compacted".into()),
+            AgentEvent::Usage { context_tokens: n, .. } => self.1.lock().unwrap().push(n),
             _ => {}
         }
     }
@@ -869,4 +870,26 @@ async fn a_branch_of_what_was_shortened_without_a_summary_knows_its_limit() {
     let copy = rt.open(&copy).unwrap();
     let e = rewind::conversation(&rt, &copy, point(&rt, &copy.id, "two")).unwrap_err().to_string();
     assert!(e.contains("choose a later prompt"), "{e}");
+}
+
+#[tokio::test]
+async fn the_whole_request_counts_for_the_room() {
+    let (url, _) = serve(|_| json!({"content": "ok"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let used = async |prompt: &str| {
+        let s = rt.create_session("chat", dir.path()).unwrap();
+        let ui = Arc::new(Notes::default());
+        rt.run_turn(&s, prompt, ui.clone(), &CancellationToken::new()).await.unwrap();
+        let n = ui.1.lock().unwrap().clone();
+        let u = context::usage(&rt, &rt.sessions.get(&s.id).unwrap(), Some(&s), "default").unwrap();
+        (n, u)
+    };
+    assert_eq!(used("hello").await.0, [10], "as the service counted");
+    let (n, u) = used("uncounted").await;
+    // The answer came afterwards.
+    let tools = u.parts.iter().find(|p| p.part == "tools").unwrap().tokens;
+    assert!(n.len() == 1 && n[0] > tools + 100 && n[0].abs_diff(u.total) < 20, "{n:?} {u:?}");
+    let (room, before) = ((u.window - u.reserved) as f64, u.shorten_at - tools);
+    assert!(before as f64 > room * 0.75, "the parts before the conversation are in it: {u:?}");
 }

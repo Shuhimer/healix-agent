@@ -165,6 +165,52 @@ async fn a_server_registered_during_the_work_is_there_with_the_next_prompt() {
 }
 
 #[tokio::test]
+async fn what_takes_the_room_is_told_by_its_parts() {
+    let (base, _) = serve(mcp).await;
+    let e = env(use_tool("tool_search", json!({"query": "finder look"})));
+    std::fs::write(e.ws("a").join("AGENTS.md"), "Use tabs. ".repeat(100)).unwrap();
+    let c = McpServerConfig { url: format!("{base}/mcp"), ..Default::default() };
+    e.register(|v| v["mcp"]["finder"] = json!(c));
+    let s = e.rt.create_session("chat", &e.ws("a")).unwrap();
+    let look = |live: bool| {
+        let info = e.rt.sessions.get(&s.id).unwrap();
+        let u = context::usage(&e.rt, &info, live.then_some(&*s), "chat").unwrap();
+        assert_eq!(u.total, u.parts.iter().map(|p| p.tokens).sum::<usize>());
+        json!(u)
+    };
+    let part = |u: &Value, n: &str| {
+        let p = u["parts"].as_array().unwrap().iter().find(|p| p["part"] == n).cloned();
+        p.map_or(0, |p| p["tokens"].as_u64().unwrap())
+    };
+    // Before the first prompt, and without beginning the conversation.
+    let new = look(true);
+    assert!(part(&new, "system") > 100 && part(&new, "tools") > 100, "{new}");
+    assert!((250..400).contains(&part(&new, "instructions")), "{new}");
+    assert_eq!((part(&new, "messages"), part(&new, "mcp")), (0, 0), "{new}");
+    assert!(e.rt.sessions.frame(&s.id).unwrap().is_none());
+
+    // Looking is no use of a skill that belongs to the session.
+    let text = "---\nname: tidy\ndescription: Tidies.\n---\nTidy up.\n".to_string() + &"Well. ".repeat(100);
+    let sql = "INSERT INTO skill_versions(name,version,state,origin,content,checksum,created_at,updated_at) VALUES('tidy',1,'active','t',?1,'','','')";
+    e.rt.db.exec(sql, [&text]).unwrap();
+    let mut info = e.rt.sessions.get(&s.id).unwrap();
+    info.settings.skills = vec!["tidy".into()];
+    let with = json!(context::usage(&e.rt, &info, None, "chat").unwrap());
+    assert!(part(&with, "skills") > 150, "{with}");
+    assert_eq!(e.rt.db.count("SELECT uses FROM skill_versions", []).unwrap(), 0);
+
+    e.rt.run_turn(&s, "go", e.ui.clone(), &CancellationToken::new()).await.unwrap();
+    let u = look(true);
+    assert_eq!((&u["mcp"][0]["server"], &u["mcp"][0]["tools"]), (&json!("finder"), &json!(1)), "{u}");
+    assert_eq!(Some(part(&u, "mcp")), u["mcp"][0]["tokens"].as_u64());
+    assert!(part(&u, "results") > 0 && part(&u, "messages") > 0, "{u}");
+    // Only the heading of the list of those that can be loaded is new.
+    assert!(part(&u, "tools").abs_diff(part(&new, "tools")) < 16 && part(&u, "mcp") > 30, "{new}\n{u}");
+    // The same when the session is not open.
+    assert_eq!(look(false), u);
+}
+
+#[tokio::test]
 async fn servers_of_a_project_wait_for_a_person_and_stay_in_the_project() {
     let (base, seen) = serve(mcp).await;
     let e = env(use_tool("mcp__shared__look", json!({"q": "y"})));

@@ -94,6 +94,7 @@ conversation, `/model` switches between models.
 | Esc | interrupts the work; twice clears the input (↑ brings it back), or in an empty input goes back to an earlier prompt |
 | Shift+Tab | what happens without a question |
 | Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
+| Ctrl+T | shows or hides the steps of the work |
 | Ctrl+R | search earlier prompts |
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
 | Alt+Enter, Ctrl+J, `\` and Enter | a new line |
@@ -108,6 +109,30 @@ A program that is running is not interrupted by text; the agent reads it when
 the program ends. `healix config set execution.while_busy queue` makes Enter
 wait for the end of the task instead. `/branch` leaves out a step that is still
 unfinished. Both sessions work on the same files.
+
+### Steps
+
+For longer work the agent notes its steps. They stand above the input and change
+while it works:
+
+```text
+  ✓ read the module
+  ▸ change the parser
+  · add tests
+  … 3 more · 1/6 done
+```
+
+`✓` is done, `▸` is what the agent does now, `·` comes later, `✗` has failed, `‖`
+waits for something and `–` was dropped. A long list is shortened around the
+current step, more so in a low terminal. Ctrl+T hides and shows it.
+
+When the work ends and nothing is open, the list goes and one line about it stays.
+Steps that are still open stay, also when you open the session again or from
+another computer; tell the agent to go on or to drop them. `/rewind` brings back the steps
+as they were then. `/steps` shows all of them with their results.
+
+These are notes of the agent about one piece of work. `/tasks` lists something else:
+the prompts that the daemon runs or keeps waiting.
 
 ### Status line
 
@@ -170,6 +195,12 @@ from outside. The full conversation stays stored: `healix session export`.
 Your own messages are kept word for word as far as there is room, with the tasks
 and changes. The agent can look up the original text of everything else, so you
 can refer to it.
+
+`/context` shows what takes the room of the model: the system prompt, instruction
+files, skills, tools, the tools of each MCP server, the conversation, results of
+tools and pictures, and from when the conversation is shortened by itself. The parts
+are estimates; the last request is as the service counted it, if it does. Tools of
+MCP servers take only their names until the model loads them.
 
 Model services reuse what they have read before if a request begins the same
 way. HEALIX keeps the beginning unchanged; `/context` and `healix usage` show how

@@ -181,7 +181,7 @@ jq -r '"\(.model.display_name) in \(.workspace.current_dir) \(.context_window.us
 | `context_window` | `used_percentage` and `remaining_percentage` (`null` before the first answer), `context_window_size`, `total_input_tokens`, `total_output_tokens` |
 | `cost` | only `total_duration_ms` |
 | `remote` | `name`, if the session is on another computer |
-| `healix` | `permission`, `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens` |
+| `healix` | `permission`, `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens`; `steps` with `done`, `total` and `current`, if there are any |
 
 Other fields of Claude Code are missing or `null`, above all `cost.total_cost_usd`:
 prices are not known here. Colors are kept, everything else that controls a

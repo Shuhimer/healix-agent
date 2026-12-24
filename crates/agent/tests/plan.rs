@@ -461,6 +461,33 @@ async fn what_changes_something_is_denied_whatever_its_risk() {
     e.plan();
     e.turn("go").await;
     assert_eq!((count("memories"), count("tasks")), (0, 1), "steps of the investigation are its own");
+    let info = e.rt.sessions.get(&e.s.id).unwrap();
+    let c = healix_agent::tool::ToolCtx {
+        rt: e.rt.clone(),
+        session: e.s.clone(),
+        ui: e.ui.clone(),
+        cancel: CancellationToken::new(),
+        call_id: "c".into(),
+    };
+    let id = e.rt.db.row("SELECT id FROM tasks", []).unwrap().unwrap()["id"].clone();
+    let update = e.rt.registry.get("task_update", &e.s.workspace).unwrap();
+    let args = json!({"id": id, "status": "completed"});
+    let assessed = update.assessment(&args, &c);
+    let decided = e.rt.policy.decide_planning("task_update", &assessed, &e.s.workspace);
+    assert_eq!(decided, healix_agent::policy::Decision::Allow);
+
+    // What is said about planning takes room, and `/context` counts it.
+    let system = |frame: &healix_agent::prompt::Frame| {
+        e.s.live().frame = Some(Arc::new(frame.clone()));
+        let u = healix_agent::context::usage(&e.rt, &info, Some(&e.s), "default").unwrap();
+        u.parts.iter().find(|p| p.part == "system").unwrap().tokens
+    };
+    let frame = e.s.live().frame.clone().unwrap();
+    assert!(frame.system().contains("planning: every change is denied"));
+    let mut without = json!(*frame);
+    without["sections"].as_array_mut().unwrap().retain(|s| s[0] != "permission");
+    let without = serde_json::from_value(without).unwrap();
+    assert!(system(&frame) > system(&without) + 50);
     // It is still what `read_only` permits.
     e.s.live().planning.store(false, SeqCst);
     e.s.live().permission = Some(Profile::ReadOnly);

@@ -10,12 +10,44 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The line under the input can be chosen with `/statusline`, and shows the git
   branch. The program of Claude Code's `statusLine` works here too and is taken
   over with the other settings. The context turns yellow at 70% and red at 90%.
+- `/context` shows what takes the room of the model: instructions, tools, each MCP
+  server, the conversation, results and pictures, and when it is shortened.
+- The steps that the agent notes for longer work stand above the input and change
+  while it works. Ctrl+T hides them, `/steps` shows all with their results. Open
+  steps come back when a session is opened again, `/rewind` brings back their
+  earlier state, and a copy of a conversation has steps of its own.
+- Planning: with `/plan` or Shift+Tab nothing is changed until you agree to a plan. The
+  agent looks around, shows the whole plan, and works after your yes with the
+  permissions from before, or with edits accepted if you choose that.
+  `permissions.defaultMode: "plan"` begins every conversation like that.
+- The dashboard shows the current step of a session, and the program of the status
+  line gets it as `healix.steps`.
+
+### Changed
+
+- `permissions.defaultMode: "plan"` still permits no changes by itself. To have plans
+  carried out, set `healix.policy.plan` to `true`; `init --policy plan` and `config import`
+  do that. 0.1.3 refuses a file with that key.
+- Permitting a session more takes control of it. Any operator can still permit less.
+- With `acceptEdits`, `interactive` counts as more than `supervised`: work that the daemon
+  starts by itself cannot be raised to it.
+- A task that waits for an answer takes no place from other tasks.
+- Hooks and the program of the status line are told the mode `plan` only while planning,
+  and `dontAsk` for a session that only reads.
 
 ### Fixed
 
+- A subagent never does more than the session that started it may do at that moment, also
+  after a restart of the session or of the daemon and for prompts sent to it directly.
+  Other sessions cannot reach it.
+- `session restart` also applies to a task that runs, and forgets what was allowed.
+- Two questions in one answer of the agent are asked one after the other. The first was lost.
+- Keys in an answer to a question are masked in the events.
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
 - The selected row of the dashboard is one even bar that can be read.
+- The context in the status line counts the whole request. The descriptions of the
+  tools were missing.
 - A backup of the database is one file that only its owner can read. No
   `.partial-shm` and `.partial-wal` stay beside the database, and those that
   0.1.3 left are removed.
@@ -29,6 +61,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A daemon that has just ended is not taken for a running one while another
   program is being started.
 - `config import` works when the other agent has no MCP servers.
+- The end of work is shown even if it cannot be stored, for example on a full disk.
+  It is stored as soon as that works again, the work is not repeated while the
+  daemon keeps running, and cancelling it still counts.
+- A task that cannot be started does not block its session until the daemon
+  restarts.
+- After a long conversation was shortened, the agent still knows every open step.
+- Secrets in steps are masked before they are stored, and in the whole document of
+  a handoff.
+- What `session_list` tells the agent about other sessions is marked as untrusted.
+- A session that was paused while its last task ended stays paused.
 
 ## [0.1.3] - 2026-12-23
 

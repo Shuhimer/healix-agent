@@ -98,6 +98,9 @@ pub struct Tool {
     pub base_risk: Risk,
     /// Sent with every request instead of on demand.
     pub core: bool,
+    /// Calls in one answer run one after another, although they change nothing
+    /// outside.
+    pub in_order: bool,
     pub timeout: Duration,
     /// Exists only for sessions in this directory.
     pub workspace: Option<PathBuf>,
@@ -127,6 +130,7 @@ impl Tool {
             output: "text",
             base_risk: Risk::R0,
             core: false,
+            in_order: false,
             timeout: Duration::from_secs(120),
             workspace: None,
             assess: None,
@@ -152,6 +156,10 @@ impl Tool {
     }
     pub fn core(mut self) -> Self {
         self.core = true;
+        self
+    }
+    pub fn in_order(mut self) -> Self {
+        self.in_order = true;
         self
     }
     pub fn timeout(mut self, secs: u64) -> Self {

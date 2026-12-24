@@ -76,6 +76,8 @@ pub enum AgentEvent {
     FileChanged {
         path: String,
     },
+    /// The steps that the agent notes for its work are others than before.
+    StepsChanged,
     /// A subagent started, progressed or ended.
     Agent {
         status: crate::subagent::AgentStatus,

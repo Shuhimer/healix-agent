@@ -613,7 +613,18 @@
       "crates/core/src/settings.rs::who_chooses_planning_wants_plans_carried_out",
       "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
       "crates/app/tests/sessions.rs::configuration_and_diagnosis",
-      "crates/app/tests/sessions.rs::settings_are_taken_over_from_claude_code_and_from_before"
+      "crates/app/tests/sessions.rs::settings_are_taken_over_from_claude_code_and_from_before",
+      "crates/server/tests/plan.rs::a_subagent_started_after_a_restart_of_its_session_follows_it",
+      "crates/server/tests/plan.rs::a_restart_forgets_what_was_allowed",
+      "crates/server/tests/plan.rs::a_prompt_for_a_subagent_does_not_step_over_its_session",
+      "crates/server/tests/plan.rs::subagents_of_before_find_their_limit_after_a_restart_of_the_daemon",
+      "crates/server/tests/plan.rs::questions_of_one_answer_come_one_after_the_other",
+      "crates/server/tests/plan.rs::accepted_edits_of_the_settings_make_interactive_more_than_supervised",
+      "crates/server/tests/plan.rs::rules_that_allow_edits_count_for_what_a_yes_leads_to",
+      "crates/server/tests/plan.rs::a_report_is_not_written_while_planning",
+      "crates/server/tests/plan.rs::a_cancelled_plan_on_a_full_disk_keeps_no_place_and_no_question",
+      "crates/core/src/text.rs::emptiness_that_hides_what_stands_before_it_is_found",
+      "crates/server/src/slots.rs::a_task_with_two_questions_is_one_task"
     ],
     "verify": [
       "cargo xtask test"
@@ -630,10 +641,11 @@
       "Only tried with the scripted model: whether a real one proposes a plan by itself is not shown",
       "Not tried against an older daemon or client; what they get is tested through the protocol",
       "A program that ran before planning began runs on",
-      "The dashboard shows that a session waits, not the plan itself"
+      "The dashboard shows that a session waits, not the plan itself",
+      "A subagent that gets a message from its session while a task runs in its own conversation is not kept from it"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: the listed tests; cargo xtask verify, 388 tests"
+      "Local Linux x86_64 container, 2026-12-24: the listed tests; on the state merged with A-15 and A-17 cargo xtask verify and lint for x86_64-pc-windows-gnu"
     ]
   },
   {
@@ -679,17 +691,59 @@
       "They come back when a session is opened again, also on another computer, and follow /rewind",
       "Nothing is shown for work without steps, and finished lists go away"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/steps.rs::steps_reach_everybody_and_follow_the_work",
+      "crates/server/tests/steps.rs::steps_survive_a_restart_and_shortening",
+      "crates/server/tests/steps.rs::a_copy_goes_on_with_steps_of_its_own",
+      "crates/server/tests/steps.rs::steps_of_a_subagent_are_its_own",
+      "crates/server/tests/steps.rs::work_that_was_stopped_or_got_an_addition_keeps_its_list",
+      "crates/server/tests/steps.rs::a_long_list_keeps_its_order_and_a_title_its_place",
+      "crates/app/src/chat/steps.rs::a_long_list_is_shortened_around_the_current_step",
+      "crates/app/src/chat/steps.rs::a_finished_list_belongs_to_work_that_runs",
+      "crates/app/src/chat/steps.rs::titles_and_results_of_the_model_cannot_move_the_cursor",
+      "crates/app/src/chat/screen.rs::steps_take_only_the_room_that_is_left",
+      "crates/app/tests/person.rs::the_steps_of_the_work_stand_above_the_input",
+      "crates/app/tests/person.rs::hidden_steps_stay_hidden_and_going_back_brings_steps_back",
+      "crates/app/tests/person.rs::the_program_of_the_status_line_is_told_the_steps",
+      "crates/tui/tests/dashboard.rs::the_current_step_stands_in_the_details_of_a_session",
+      "crates/server/tests/steps.rs::many_steps_leave_the_conversation_in_view",
+      "crates/server/tests/steps.rs::words_of_others_and_secrets_stay_what_they_are",
+      "crates/server/src/hub.rs::steps_do_not_push_the_conversation_out",
+      "crates/server/src/hub.rs::what_cannot_be_stored_is_told_in_its_place",
+      "crates/server/tests/tasks.rs::a_task_that_cannot_be_marked_does_not_keep_its_session",
+      "crates/server/tests/tasks.rs::the_end_of_work_is_told_even_if_it_cannot_be_stored",
+      "crates/agent/tests/loop.rs::the_record_of_the_state_has_every_open_step",
+      "crates/server/tests/tasks.rs::an_end_that_cannot_be_stored_is_told_and_stored_later",
+      "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again",
+      "crates/tui/tests/dashboard.rs::older_events_are_those_before_the_first_with_a_number",
+      "crates/server/tests/tasks.rs::who_cancels_is_heard_while_the_outcome_cannot_be_stored"
+    ],
     "verify": [
+      "cargo test -p healix-server --test steps",
+      "cargo test -p healix --test person",
       "cargo xtask test"
     ],
     "files": [
+      "crates/agent/src/steps.rs",
       "crates/agent/src/tools/agent.rs",
-      "crates/app/src/chat"
+      "crates/server/src/steps.rs",
+      "crates/app/src/chat/steps.rs",
+      "crates/app/src/chat/screen.rs",
+      "docs/adr/0052-steps-of-the-current-work.md",
+      "crates/server/src/hub.rs",
+      "crates/agent/src/context.rs"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "Only tried with the scripted model: whether real models note steps as the instructions ask is not known",
+      "An older client or daemon, and a session on another computer, were not tried; the client test covers a missing list",
+      "After an interruption the next prompt counts only the steps that were left",
+      "If the end of a task can never be stored, a daemon that starts again takes it for interrupted and resumes it",
+      "Looking again at the running task after a lost connection has no test of its own"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (375 tests), lint for x86_64-pc-windows-gnu"
+    ]
   },
   {
     "id": "A-16",
@@ -714,6 +768,81 @@
       "crates/core/locales",
       "crates/app/src",
       "crates/tui/src"
+    ],
+    "limitations": [],
+    "evidence": []
+  },
+  {
+    "id": "A-17",
+    "title": "What takes the room of the model",
+    "description": "`/context` shows the parts of a request, not only sums.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "System prompt, instruction files, skills, tools, tools of each MCP server, summary, conversation, results, pictures and what is free, with their share",
+      "When the conversation is shortened by itself is shown",
+      "Works before the first prompt, for sessions that are not open, and with an older daemon; it changes nothing",
+      "The status line counts the whole request, tools included"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/external.rs::what_takes_the_room_is_told_by_its_parts",
+      "crates/agent/tests/cache.rs::the_whole_request_counts_for_the_room",
+      "crates/server/tests/sessions.rs::the_room_of_a_session_is_told_before_its_first_prompt",
+      "crates/app/src/chat/context.rs::parts_are_shown_with_their_share"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/context.rs",
+      "crates/agent/src/prompt.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/chat/context.rs"
+    ],
+    "limitations": [
+      "The parts are estimates from the length of the text",
+      "A real model service was not asked"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests, cargo xtask verify, lint for x86_64-pc-windows-gnu before the last corrections, and a look at the screen with a local server"
+    ]
+  },
+  {
+    "id": "A-18",
+    "title": "Approval in advance",
+    "description": "Work goes on for days while nobody is there, because a person approved kinds of operations before. Asked for by the person, who cannot know beforehand which commands will be needed: the agent works out the list from the prompt, the person chooses from it. Today 'always' covers one session only, a script only word for word, and nothing of high impact (R4), and after 15 minutes without an answer the call is not made.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "From a prompt (or a plan) the agent proposes a list of the operations that it will need approval for, each with its reason; risk and what it covers are worked out by the policy, not taken from the model",
+      "The person chooses from the list with the keys, and how long it holds: this work, a time, or until withdrawn; high impact (R4) is never chosen beforehand, and Enter alone never grants the most",
+      "A command that the person wrote in the prompt themselves is not asked about again for that work. The daemon finds it word for word in what the person typed, never by what the model claims; pasted text, files, results and a sentence that forbids it do not count and go to the list instead. The person sees which ones were taken so",
+      "High impact (R4) can be granted only for named commands that are completely analyzed, never for a whole tool; what is forbidden (R5), denied paths and deny rules stay denied; ask rules, answers of hooks and changes of an agent's settings still ask",
+      "What was not on the list and needs approval while nobody answers does not hold up the rest of the work; it is collected and proposed as the next list",
+      "The approval list during work offers the same: this command or similar ones, and for how long",
+      "A command and a view list, add and withdraw grants; withdrawing works at once",
+      "Only a person as an operator can grant: not the model, a tool, a hook, a project's files, a child process or an observer",
+      "Grants survive a restart of the daemon and hold for schedules, monitors and subagents where the person says so; the emergency pause, read only and planning win over them",
+      "Every use is in the audit with its grant; the person sees afterwards what ran by a grant and what waited or was not done"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/storage/src/migrations",
+      "crates/server/src/rpc.rs",
+      "crates/app/src"
     ],
     "limitations": [],
     "evidence": []
