@@ -224,7 +224,8 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
             let v = link.act("mcp.test", merge(out.place.clone(), json!({"name": name}))).await?;
             out.put(&v, |v| {
                 let t: Vec<String> = v["tools"].as_array().into_iter().flatten().map(view::cell).collect();
-                format!("{} {} tools: {}", view::green("✓"), t.len(), t.join(", "))
+                let said = view::tf("ops.mcp_tools", &[("n", &t.len().to_string()), ("tools", &t.join(", "))]);
+                format!("{} {said}", view::green("✓"))
             });
         }
         McpCmd::Approve { .. } | McpCmd::Deny { .. } => {
@@ -1162,7 +1163,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 ..Default::default()
             };
             let v = link.get("event.query", json!({"filter": f, "since": a.since, "limit": a.limit})).await?;
-            let mut p = Printer::new(true);
+            let mut p = Printer::new(true).speaking(out.lang);
             let mut last = 0;
             for e in v.as_array().into_iter().flatten() {
                 last = e["seq"].as_i64().unwrap_or(0);
@@ -1238,7 +1239,12 @@ fn incident(v: &Value) -> String {
     }
     s.push_str(&format!("\n\n{}", view::bold(&view::screen_word("Timeline"))));
     for t in v["timeline"].as_array().into_iter().flatten() {
-        s.push_str(&format!("\n{}  {}  {}", view::cell(&t["at"]), view::cell(&t["actor"]), view::cell(&t["message"])));
+        s.push_str(&format!(
+            "\n{}  {}  {}",
+            view::cell(&t["at"]),
+            view::cell(&t["actor"]),
+            view::screen().word("cell", &view::cell(&t["message"]))
+        ));
     }
     s
 }

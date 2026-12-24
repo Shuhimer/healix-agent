@@ -288,9 +288,9 @@ impl Server {
             .row("SELECT * FROM grant_lists WHERE id=?1", [id])?
             .with_context(|| Said::new("e.no_list").with("id", format!("{:?}", id)))?;
         let session = row["session_id"].as_str().unwrap_or("").to_string();
-        let gone = "this list was changed or answered meanwhile; look at it again";
+        let gone = || Said::new("e.this_list_was_changed");
         let l = grants::open_list(db, &session)?.filter(|l| l["id"] == id && l["fingerprint"] == p["fingerprint"]);
-        let l = l.context(gone)?;
+        let l = l.with_context(gone)?;
         if p["later"] == true {
             // It stays, but whoever waits for it goes on.
             db.exec(
@@ -375,7 +375,7 @@ impl Server {
                 ],
             )?;
             if n == 0 {
-                bail!(gone);
+                bail!(gone());
             }
             let (mut made, mut decided) = (vec![], vec![]);
             for ((i, op, covers), who) in chosen.iter().zip(&asked) {
@@ -389,7 +389,7 @@ impl Server {
             decided.extend(refused.iter().filter_map(|i| waited(i)).map(|a| (a, "denied")));
             for (a, how) in &decided {
                 if !decide_in(c, a, how, by)? {
-                    bail!(gone);
+                    bail!(gone());
                 }
             }
             Ok((made, decided))

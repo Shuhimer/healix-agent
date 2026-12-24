@@ -465,8 +465,8 @@ impl Server {
                 self.mark(id, "paused", "")?
             }
             s => {
-                let m = format!("a task that is {s} cannot be paused");
-                return Err(RpcError::new(code::FAILED, m).into());
+                let said = Said::new("e.a_task_that_is_cannot_be_paused").with("state", s);
+                return Err(RpcError::said(code::FAILED, said).into());
             }
         }
         self.task(id)

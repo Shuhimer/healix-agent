@@ -496,8 +496,13 @@ pub async fn spawn_bridge(argv: &[String], limit: Duration) -> Result<Stream, Co
         let _ = tokio::time::timeout(Duration::from_secs(1), reader).await;
         let e = text::strip_ansi(errors.lock().unwrap_or_else(|e| e.into_inner()).trim());
         let last: Vec<&str> = e.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
-        let m = if last.is_empty() { format!("{} ended without connecting", argv[0]) } else { last.join(" ") };
-        Err(ConnectError::new(classify(&e), healix_core::redact::redact(&m)))
+        Err(match last.is_empty() {
+            true => ConnectError::said(
+                classify(&e),
+                Said::new("e.ended_without_connecting").with("program", argv[0].clone()),
+            ),
+            false => ConnectError::new(classify(&e), healix_core::redact::redact(&last.join(" "))),
+        })
     };
     match tokio::time::timeout(limit, wait).await {
         Ok(Ok(())) => Ok(Box::new(stream)),

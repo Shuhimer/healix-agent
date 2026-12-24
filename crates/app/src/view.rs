@@ -169,7 +169,11 @@ pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
     keys.iter()
         .filter(|(k, _)| !v[*k].is_null() && v[*k] != "" && !v[*k].as_array().is_some_and(|a| a.is_empty()))
         .map(|(k, l)| {
-            let x = if *k == "state" || *k == "status" {
+            let x = if matches!(*k, "reach" | "source" | "scope") {
+                screen().word("cell", &cell(&v[*k]))
+            } else if *k == "when" {
+                when(&cell(&v[*k]))
+            } else if *k == "state" || *k == "status" {
                 screen().word("dash.state", &cell(&v[*k]))
             } else if k.ends_with("_at") || *k == "at" {
                 format!("{} ({})", cell(&v[*k]), ago(&v[*k]))
@@ -411,7 +415,7 @@ pub fn grants(v: &Value) -> String {
                 Some("subagents") => tf("said.with_agents", &[("session", &cell(&g["session_name"]))]),
                 _ => cell(&g["session_name"]),
             },
-            cell(&g["source"]),
+            screen().word("cell", &cell(&g["source"])),
             cell(&g["uses"]),
         ]
     });
@@ -595,13 +599,25 @@ pub fn daemon(v: &Value) -> String {
     s
 }
 
+/// When a schedule runs, which the daemon writes as `every 60s` or `at TIME`.
+fn when(s: &str) -> String {
+    let secs = s.strip_prefix("every ").and_then(|s| s.strip_suffix('s'));
+    match (secs, s.strip_prefix("at ")) {
+        (Some(n), _) => tf("cell.every", &[("seconds", n)]),
+        (_, Some(at)) => tf("cell.at", &[("time", at)]),
+        _ => s.to_string(),
+    }
+}
+
 /// A table of the listed keys, for simple lists.
 pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
     let r = rows(v, |x| {
         cols.iter()
             .map(|(k, _)| match *k {
                 "id" => short(&x[*k]),
-                "state" | "status" => state(x[*k].as_str().unwrap_or("-")),
+                "state" | "status" | "health" => state(x[*k].as_str().unwrap_or("-")),
+                "scope" | "source" | "covers" | "reach" => screen().word("cell", &cell(&x[*k])),
+                "when" => when(&cell(&x[*k])),
                 "severity" => severity(x[*k].as_str().unwrap_or("-")),
                 k if k.ends_with("_at") || k == "at" || k == "next_run" || k == "last_run" => ago(&x[k]),
                 "interval_secs" => x[*k].as_u64().map_or("-".into(), |n| format!("{n}s")),

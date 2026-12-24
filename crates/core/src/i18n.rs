@@ -197,6 +197,10 @@ impl Said {
         self.args.push((name, value.to_string()));
         self
     }
+    /// The first thing that was put into it.
+    pub fn arg(&self) -> String {
+        self.args.first().map(|a| a.1.clone()).unwrap_or_default()
+    }
     pub fn text(&self, lang: Lang) -> String {
         let args: Vec<(&str, &str)> = self.args.iter().map(|(k, v)| (*k, v.as_str())).collect();
         lang.tf(self.key, &args)

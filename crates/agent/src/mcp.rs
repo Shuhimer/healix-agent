@@ -252,8 +252,19 @@ impl Mcp {
             Err(e) => {
                 s.failures += 1;
                 s.retry_at = Some(Instant::now() + Duration::from_secs(2u64.pow(s.failures.min(8))));
-                s.error = Some(healix_core::redact::redact(&format!("{e:#}")));
-                bail!("MCP server {name}: {}", s.error.as_deref().unwrap_or(""))
+                let error = healix_core::redact::redact(&format!("{e:#}"));
+                s.error = Some(error.clone());
+                // The two faults that a person can correct have their own words.
+                let said = match e.downcast_ref::<Said>().map(|q| (q.key, q.arg())) {
+                    Some(("e.is_not_installed", program)) => {
+                        Said::new("e.mcp_not_installed").with("name", name).with("program", program)
+                    }
+                    Some(("e.did_not_answer_within_s", seconds)) => {
+                        Said::new("e.mcp_no_answer").with("name", name).with("seconds", seconds)
+                    }
+                    _ => Said::new("e.mcp_server").with("name", name).with("error", error),
+                };
+                bail!(said)
             }
         }
     }

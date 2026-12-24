@@ -161,12 +161,17 @@ impl Runtime {
                     }
                     let source = format!("file {}", p.display()).replace(['"', '\n'], " ");
                     live.inbox.push(format!("the person attached {name}:\n{}", untrusted(&source, &body)));
+                    if let Some(total) = note.strip_suffix(" lines") {
+                        (code, detail) = ("lines".into(), total.into());
+                    }
                     Ok(note)
                 }
             });
             let note = r.unwrap_or_else(|e| {
                 if let Some(p) = e.downcast_ref::<crate::image::Problem>() {
                     (code, detail) = (p.code().into(), p.detail().into());
+                } else {
+                    (code, detail) = ("not_attached".into(), format!("{e:#}"));
                 }
                 format!("not attached: {e:#}")
             });
