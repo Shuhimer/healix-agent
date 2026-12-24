@@ -222,6 +222,58 @@ fn a_project_server_is_shown_before_it_is_used() {
     t.wait("Approved for this directory");
 }
 
+#[test]
+fn hooks_of_a_project_run_when_a_person_allows_them() {
+    let e = Env::new();
+    let settings = |command: &str| {
+        let hook = json!({"type": "command", "command": command});
+        let http = json!({"type": "http", "url": "https://h.example/x?key=hushhush", "headers": {"X-Key": "hushhush"}});
+        std::fs::create_dir_all(e.work().join(".claude")).unwrap();
+        let v = json!({"hooks": {"Stop": [{"hooks": [hook]}], "SessionEnd": [{"hooks": [http]}]}});
+        std::fs::write(e.work().join(".claude/settings.json"), v.to_string()).unwrap();
+    };
+    assert!(e.json(&["hooks"])["project"].is_null());
+    assert!(!e.run(&["hooks", "allow", "--yes"]).status.success(), "nothing to decide about");
+    settings("echo one");
+    let state = || e.json(&["hooks", "list"])["project"]["state"].clone();
+    assert_eq!(state(), "unapproved");
+    let t = e.ok(&["hooks"]);
+    assert!(t.contains("echo one") && t.contains("POST https://h.example/x") && !t.contains("hushhush"), "{t}");
+    let doctor = || {
+        let o = e.run(&["--json", "doctor"]);
+        String::from_utf8_lossy(&o.stdout).contains("hooks of this project")
+    };
+    assert!(doctor());
+    assert_eq!(e.run(&["hooks", "allow"]).status.code(), Some(2), "needs a yes");
+    let agent = e.cmd(&["hooks", "allow", "--yes"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
+    assert!(!agent.status.success(), "not for the agent");
+    assert_eq!(state(), "unapproved");
+    e.ok(&["hooks", "allow", "--yes"]);
+    assert_eq!(state(), "active");
+    assert!(!doctor());
+    settings("echo two");
+    assert_eq!(state(), "changed");
+    e.ok(&["hooks", "forbid"]);
+    assert_eq!(state(), "refused");
+
+    settings("echo three");
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("have changed and do not run any more");
+    t.line("/hooks allow");
+    t.wait("Look at them first");
+    t.line("/hooks");
+    t.wait("echo three");
+    // The answer fits what was shown and nothing else.
+    settings("echo four");
+    t.line("/hooks allow");
+    t.wait("changed in the meantime");
+    t.line("/hooks");
+    t.wait("echo four");
+    t.line("/hooks allow");
+    t.wait("Allowed for this directory");
+}
+
 /// A home directory with two other agents in it.
 fn others(e: &Env) -> std::path::PathBuf {
     let home = e.dir.path().join("person");

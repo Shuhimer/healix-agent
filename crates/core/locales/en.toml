@@ -815,6 +815,7 @@
 "reason.something_will_no_longer_be_watched" = "something will no longer be watched"
 "reason.runs_unattended" = "runs unattended"
 "reason.approved_by_the_operator_in_the_configuration" = "approved by the operator in the configuration"
+"reason.a_hook_runs_this_file" = "a hook runs this file"
 "reason.changes_the_settings_of_an_agent" = "changes the settings of an agent"
 "reason.acts_on_files" = "{option} acts on files"
 "reason.changes_the_journal" = "{option} changes the journal"

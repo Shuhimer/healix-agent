@@ -969,3 +969,51 @@ async fn the_whole_request_counts_for_the_room() {
     let share = (u.shorten_at as f64 - room * 0.75) / (tools as f64 * 0.25);
     assert!((1.0..2.0).contains(&share) && (u.shorten_at as f64) < room, "{u:?}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_hooks_add_stands_at_the_end() {
+    let (url, seen) = serve(|b| {
+        let said = b["messages"].as_array().unwrap().iter().rev().filter_map(|m| m["content"].as_str());
+        match said.into_iter().find(|t| !t.starts_with("[System notice")) {
+            Some("look") => call("list_directory", json!({})),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = json!({"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "echo started $$"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "date +%N"},
+            {"type": "command", "async": true, "command": "echo beside $$"}]}],
+        "PostToolUse": [{"hooks": [{"type": "command", "command": "echo formatted >&2; exit 2"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "grep -q '\"stop_hook_active\":false' && { echo more >&2; exit 2; }; exit 0"}]}],
+        "PreCompact": [{"hooks": [{"type": "command", "command": "echo keep the ports"}]}]
+    }});
+    let mut c = Config::parse_toml(
+        &format!("[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\nsupports_streaming=false\n"),
+        &dir.path().join("c.toml"),
+    )
+    .unwrap();
+    c.shared = healix_core::settings::parse(&hooks.to_string(), &dir.path().join("settings.json")).unwrap().shared;
+    let paths = Paths::under(&dir.path().join("home"));
+    paths.ensure().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let db = Db::open(&paths.database()).unwrap();
+    let rt = Runtime::new(c, paths, db).unwrap();
+    let s = rt.create_session("chat", &ws).unwrap();
+    for t in ["look", "one", "look", "two", "three"] {
+        turn(&rt, &s, t).await;
+    }
+    context::compact(&rt, &s, "default", Some("names"), &CancellationToken::new()).await.unwrap().unwrap();
+    let v = seen.lock().unwrap().clone();
+    assert!(v.len() > 10, "with the rounds that a hook asked for");
+    for w in v.windows(2) {
+        goes_on(&w[0], &w[1], "with hooks");
+    }
+    let q = last(v.last().unwrap())["content"].as_str().unwrap().to_string();
+    assert!(q.find("Compact this").unwrap() < q.find("keep the ports").unwrap(), "{q}");
+    let all = v.last().unwrap().to_string();
+    assert!(all.contains("started") && all.contains("formatted") && all.contains("beside"), "{all}");
+}

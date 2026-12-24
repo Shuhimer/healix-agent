@@ -166,7 +166,7 @@ fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> 
     let guard = event == "PreToolUse";
     // Of a project it is data, also where it stands among words of ours.
     let quoted = |why: String| {
-        let why = truncate_middle(&why, MAX_TEXT).0;
+        let why = redact(&truncate_middle(&why, MAX_TEXT).0);
         if c.project { format!("a hook of the project says: {:?}", fit(&why, 1000)) } else { why }
     };
     let deny = |out: &mut Outcome, why: String| {
@@ -196,7 +196,7 @@ fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> 
     let text = text.trim();
     if !text.starts_with('{') {
         if matches!(event, "SessionStart" | "UserPromptSubmit" | "PreCompact") && !text.is_empty() {
-            out.context.push(truncate_middle(text, MAX_TEXT).0);
+            out.context.push(redact(&truncate_middle(text, MAX_TEXT).0));
         }
         return None;
     }
@@ -210,7 +210,7 @@ fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> 
         }
     };
     let own = &v["hookSpecificOutput"];
-    out.context.extend(own["additionalContext"].as_str().map(|t| truncate_middle(t, MAX_TEXT).0));
+    out.context.extend(own["additionalContext"].as_str().map(|t| redact(&truncate_middle(t, MAX_TEXT).0)));
     let s = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
     let given = s(&own["permissionDecisionReason"]).or(s(&v["reason"])).or(s(&v["stopReason"]));
     let reason = given.map_or_else(|| format!("decision of the hook {hook}"), quoted);
