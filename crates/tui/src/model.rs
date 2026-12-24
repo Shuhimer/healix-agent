@@ -261,9 +261,15 @@ impl Host {
         self.event_count += 1;
     }
 
+    /// The number of the first event that is kept. Those that could not be
+    /// stored have none.
+    pub fn first(&self) -> Option<i64> {
+        self.events.iter().map(|e| e.seq).find(|s| *s > 0)
+    }
+
     /// Put earlier events, oldest first, in front of the known ones.
     pub fn older(&mut self, list: Vec<Event>) {
-        let first = self.events.iter().map(|e| e.seq).find(|s| *s > 0).unwrap_or(i64::MAX);
+        let first = self.first().unwrap_or(i64::MAX);
         for e in list
             .into_iter()
             .rev()
