@@ -593,7 +593,8 @@ fn the_first_start_sets_up_from_lists() {
     t.send("compat");
     t.wait("› OpenAI-compatible");
     t.send("\r");
-    t.wait("Ollama");
+    // The list before this one names Ollama as well.
+    t.wait("Where is it?");
     t.send("another");
     t.wait("› Another address");
     t.send("\r");
