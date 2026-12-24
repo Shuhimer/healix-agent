@@ -26,6 +26,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `db restore` also takes what a crash left in the `-wal` file of a backup.
 - Settings that cannot be read, for example in another encoding, are not replaced
   by a command that changes one of them.
+- A daemon that has just ended is not taken for a running one while another
+  program is being started.
 - `config import` works when the other agent has no MCP servers.
 
 ## [0.1.3] - 2026-12-23

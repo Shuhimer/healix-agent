@@ -392,7 +392,7 @@ pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Resul
 }
 
 /// Exclusive lock held for the life of the value.
-pub struct FileLock(#[allow(dead_code)] std::fs::File);
+pub struct FileLock(std::fs::File);
 
 impl FileLock {
     /// `None` if another process holds the lock.
@@ -412,7 +412,21 @@ impl FileLock {
 impl FileLock {
     /// Whether another process holds it. Creates nothing.
     pub fn held(path: &Path) -> bool {
-        std::fs::File::open(path).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        std::fs::File::open(path).is_ok_and(|f| match f.try_lock() {
+            Ok(()) => {
+                drop(Self(f));
+                false
+            }
+            Err(e) => matches!(e, std::fs::TryLockError::WouldBlock),
+        })
+    }
+}
+
+/// Closing the file is not enough: a program that another thread is starting
+/// has a copy of it for a moment, and with it the lock.
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -485,6 +499,12 @@ mod tests {
         drop(a);
         assert!(!FileLock::held(&p) && !FileLock::held(&d.path().join("none")));
         assert!(FileLock::acquire(&p).unwrap().is_some());
+        // A copy, as a program that is being started has it, holds nothing.
+        let a = FileLock::acquire(&p).unwrap().unwrap();
+        let copy = a.0.try_clone().unwrap();
+        drop(a);
+        assert!(!FileLock::held(&p));
+        drop(copy);
     }
 
     #[test]
