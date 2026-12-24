@@ -145,7 +145,7 @@ pub async fn check(app: &App, online: bool) -> Value {
             };
             r.add("configuration", "hooks of this project", "warn", why);
         }
-        let own = app.config.shared.hooks.iter().map(|(e, g)| (e, g));
+        let own = app.config.shared.hooks.iter();
         let mut all = own.chain(p.hooks.iter().map(|(_, e, g)| (e, g)));
         if all.any(|(e, g)| e == "PreToolUse" && g.iter().flat_map(|g| &g.hooks).any(|h| h.kind == "command")) {
             r.add("configuration", "hooks before calls", "info", GUARDS);

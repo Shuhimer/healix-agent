@@ -268,15 +268,14 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     assert_eq!(state(), "refused");
 
     // Guards are stricter here than where such settings come from.
-    let f = e.work().join("claude.json");
     let guard = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "~/bin/check"}]}]}});
-    std::fs::write(&f, guard.to_string()).unwrap();
-    let t = e.ok(&["config", "import", f.to_str().unwrap(), "--dry-run"]);
-    assert!(t.contains("PreToolUse · ~/bin/check") && t.contains("in Claude Code only 2 does"), "{t}");
     let doctor_says = |what: &str| String::from_utf8_lossy(&e.run(&["--json", "doctor"]).stdout).contains(what);
     assert!(!doctor_says("in Claude Code only 2 does"));
     std::fs::write(e.work().join(".claude/settings.json"), guard.to_string()).unwrap();
     assert!(doctor_says("in Claude Code only 2 does"));
+    let f = e.dir.path().join("claude.json");
+    std::fs::write(&f, guard.to_string()).unwrap();
+    assert!(e.ok(&["config", "import", f.to_str().unwrap()]).contains("in Claude Code only 2 does"));
 
     settings("echo three");
     e.daemon();
@@ -303,6 +302,7 @@ fn others(e: &Env) -> std::path::PathBuf {
         (
             ".claude/settings.json",
             r#"{"permissions": {"allow": ["Bash(npm run *)"], "deny": ["Read(./.env)"]},
+            "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "~/bin/check"}]}]},
             "env": {"ANTHROPIC_API_KEY": "SECRETVALUE1"}}"#,
         ),
         (
@@ -349,6 +349,7 @@ fn settings_of_other_agents_are_taken_over() {
     assert_eq!(run(&["config", "import", "--from", "codex"]).0, 1);
     let (code, t) = run(&["config", "import", "--from", "all", "--dry-run"]);
     assert!(code == 0 && t.contains("touch started") && t.contains("allow Bash(npm run *)"), "{t}");
+    assert!(t.contains("PreToolUse · ~/bin/check") && t.contains("in Claude Code only 2 does"), "{t}");
     assert_eq!(settings(), before, "only a look");
 
     assert_eq!(run(&["config", "import", "--from", "all"]).0, 0);

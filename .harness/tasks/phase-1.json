@@ -1055,7 +1055,8 @@
       "Windows gives no time of change that programs cannot set, so files of hooks are hashed for each event there; this was only compiled"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)"
+      "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)",
+      "After the review, on the same machine: the findings each have a test; cargo xtask verify with 498 tests, and the lint for Windows again (compiled only)"
     ]
   }
 ]

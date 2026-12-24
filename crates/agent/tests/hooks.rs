@@ -414,11 +414,12 @@ async fn an_address_hears_events_and_no_secret_is_told() {
     assert!(sent.contains("x-other: []") && !sent.contains("hush-value-2"), "only what is named: {sent}");
     assert!(sent.contains(r#""hook_event_name":"PreToolUse""#) && sent.contains(r#""tool_name":"Write""#));
     assert!(o.text.contains("you sent") && !e.ws().join("aaa").exists());
+    let shown = project_hooks::status(&e.rt, &e.ws()).await;
     let all = format!(
         "{:?} {:?} {} {:?}",
         e.ui.events.lock().unwrap(),
         e.rt.sessions.history(&s.id).unwrap(),
-        project_hooks::status(&e.rt, &e.ws()).await,
+        shown,
         e.rt.db.rows("SELECT * FROM audit", []).unwrap()
     );
     assert!(!all.contains("hush-value"), "{all}");
