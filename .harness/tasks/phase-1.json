@@ -678,10 +678,10 @@
     ],
     "status": "implemented",
     "tests": [
-      "crates/agent/tests/external.rs: what_takes_the_room_is_told_by_its_parts",
-      "crates/agent/tests/cache.rs: the_whole_request_counts_for_the_room",
-      "crates/server/tests/sessions.rs: the_room_of_a_session_is_told_before_its_first_prompt",
-      "crates/app/src/chat/context.rs"
+      "crates/agent/tests/external.rs::what_takes_the_room_is_told_by_its_parts",
+      "crates/agent/tests/cache.rs::the_whole_request_counts_for_the_room",
+      "crates/server/tests/sessions.rs::the_room_of_a_session_is_told_before_its_first_prompt",
+      "crates/app/src/chat/context.rs::parts_are_shown_with_their_share"
     ],
     "verify": [
       "cargo xtask verify"
