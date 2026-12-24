@@ -591,8 +591,8 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Past => {
             let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
             match past(app, id) {
-                Ok(Some((t, ours))) => {
-                    d.pictures.recall(&t, ours);
+                Ok(Some((t, words))) => {
+                    d.pictures.recall(&words);
                     d.text = t;
                 }
                 Ok(None) => {}
@@ -602,9 +602,9 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
         Outcome::Rewind => {
             if let Some(t) = rewind::back(app, conn, session).await
-                && let Some(d) = drafts.values_mut().find(|d| d.back.is_some())
+                && let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some())
             {
-                d.pictures.recall(&t, true);
+                d.pictures.recall(&copy::words_of(app, id, &t));
                 d.text = t;
             }
         }
@@ -614,8 +614,8 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
 }
 
 /// Let the person look for an earlier prompt.
-fn past(app: &App, session: &str) -> Result<Option<(String, bool)>> {
-    let mut texts: Vec<(String, bool)> = vec![];
+fn past(app: &App, session: &str) -> Result<Option<copy::Entry>> {
+    let mut texts: Vec<copy::Entry> = vec![];
     for t in copy::history(app, session).into_iter().rev() {
         if texts.len() < 1000 && texts.iter().all(|o| o.0 != t.0) {
             texts.push(t);
@@ -1616,7 +1616,8 @@ impl Chat<'_> {
     fn save_history(&mut self, s: &str) {
         use std::io::Write;
         // Entered text may hold a secret; the file keeps what is left of it.
-        let line = copy::history_line(&healix_core::redact::redact(s), &self.id);
+        self.done_with(s);
+        let line = self.line(&healix_core::redact::redact(s));
         let mut o = std::fs::OpenOptions::new();
         o.create(true).append(true);
         #[cfg(unix)]
@@ -1624,7 +1625,6 @@ impl Chat<'_> {
         if let Ok(mut f) = o.open(self.app.paths.history()) {
             let _ = writeln!(f, "{line}");
         }
-        self.done_with(s);
     }
 
     fn slash(&mut self, line: &str) -> Option<Outcome> {

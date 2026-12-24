@@ -16,7 +16,7 @@ use healix_platform::shell::base64;
 use healix_providers::Message;
 use healix_tui::clip;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Bytes of the pictures of one prompt. In Base64 a request takes a little
@@ -48,8 +48,9 @@ pub struct Pictures {
     out: Given,
     /// Of all that was written here before, the latest at the end.
     sent: Given,
-    /// Entries of the history that were written in this conversation.
-    ours: HashSet<usize>,
+    /// The words for pictures in entries of the history that were written in
+    /// this conversation. A word without one is not among them.
+    ours: HashMap<usize, Vec<String>>,
     last: usize,
     /// The word whose content is still being read.
     reading: Option<(String, tokio::task::JoinHandle<()>)>,
@@ -59,12 +60,12 @@ pub struct Pictures {
 
 impl Pictures {
     /// Start with what the daemon knows and with the history as it is now.
-    pub fn begin(&mut self, last: &Value, history: &[(String, bool)]) {
+    pub fn begin(&mut self, last: &Value, history: &[Entry]) {
         self.seen(last.as_u64().unwrap_or(0) as usize);
         self.ours.clear();
-        for (i, (s, _)) in history.iter().enumerate().filter(|(_, h)| h.1) {
-            self.ours.insert(i);
-            self.last = image_numbers(s).chain([self.last]).max().unwrap_or(0);
+        for (i, (_, words)) in history.iter().enumerate().filter(|(_, e)| !e.1.is_empty()) {
+            self.seen(words.iter().flat_map(|w| image_numbers(w)).max().unwrap_or(0));
+            self.ours.insert(i, words.clone());
         }
     }
     /// A number that somebody has used.
@@ -72,8 +73,9 @@ impl Pictures {
         self.last = self.last.max(n);
     }
     /// The input has this text now, which was written before.
-    pub fn recall(&mut self, s: &str, ours: bool) {
-        self.list = self.sent.iter().filter(|p| ours && s.contains(&p.0)).cloned().collect();
+    /// These words in it had a picture.
+    pub fn recall(&mut self, words: &[String]) {
+        self.list = self.sent.iter().filter(|p| words.contains(&p.0)).cloned().collect();
     }
     /// The text in the input is done with, and is an entry of the history.
     fn done(&mut self, s: &str, entry: usize) {
@@ -86,8 +88,8 @@ impl Pictures {
         self.draft.clear();
         self.away = false;
         self.told.clear();
-        self.ours.insert(entry);
-        self.last = image_numbers(s).chain([self.last]).max().unwrap_or(0);
+        self.ours.insert(entry, self.out.iter().map(|p| p.0.clone()).collect());
+        self.seen(image_numbers(s).max().unwrap_or(0));
     }
 }
 
@@ -95,21 +97,34 @@ fn word(n: usize) -> String {
     format!("{IMAGE}{n}]")
 }
 
-/// Entered text of earlier times, and whether this conversation has it. Only
-/// for texts with pictures the file says where they were written.
-pub fn history(app: &App, session: &str) -> Vec<(String, bool)> {
+/// Entered text of earlier times, with the words in it that stand for a picture
+/// of this conversation.
+pub type Entry = (String, Vec<String>);
+
+/// Only for texts with pictures the file says where they were written.
+pub fn history(app: &App, session: &str) -> Vec<Entry> {
     let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
     let entry = |l: &str| match serde_json::from_str(l).ok()? {
-        Value::String(s) => Some((s, false)),
-        v => Some((v["text"].as_str()?.to_string(), v["session"] == session)),
+        Value::String(s) => Some((s, vec![])),
+        v => {
+            let words = Some(&v["images"]).filter(|_| v["session"] == session);
+            let words = words.and_then(|w| serde_json::from_value(w.clone()).ok());
+            Some((v["text"].as_str()?.to_string(), words.unwrap_or_default()))
+        }
     };
     all.lines().filter_map(entry).collect()
 }
 
+/// The words for pictures in a prompt of this conversation, which may have been
+/// sent with a command.
+pub fn words_of(app: &App, session: &str, prompt: &str) -> Vec<String> {
+    let same = |e: &Entry| e.0 == prompt || e.0.starts_with('/') && e.0.ends_with(prompt);
+    history(app, session).into_iter().rev().find(same).map(|e| e.1).unwrap_or_default()
+}
+
 /// A line of that file.
-pub fn history_line(s: &str, session: &str) -> String {
-    let pictures = image_numbers(s).next().is_some();
-    if pictures { json!({"text": s, "session": session}) } else { json!(s) }.to_string()
+fn history_line(s: &str, session: &str, words: &[String]) -> String {
+    if words.is_empty() { json!(s) } else { json!({"text": s, "session": session, "images": words}) }.to_string()
 }
 
 /// Why a request failed.
@@ -185,8 +200,8 @@ impl Chat<'_> {
             }
             self.pictures.draft = std::mem::take(&mut self.pictures.list);
         }
-        let ours = self.pictures.ours.contains(&at);
-        self.pictures.recall(&self.editor.buf, ours);
+        let words = self.pictures.ours.get(&at).cloned().unwrap_or_default();
+        self.pictures.recall(&words);
     }
 
     /// The key: read the clipboard. A word holds the place meanwhile.
@@ -297,6 +312,11 @@ impl Chat<'_> {
     pub(super) fn done_with(&mut self, s: &str) {
         let entry = self.editor.at().saturating_sub(1);
         self.pictures.done(s, entry);
+    }
+    /// What was just sent, for the file.
+    pub(super) fn line(&self, s: &str) -> String {
+        let words: Vec<String> = self.pictures.out.iter().map(|p| p.0.clone()).collect();
+        history_line(s, &self.id, &words)
     }
     pub(super) fn others_wrote(&mut self, s: &str) {
         self.pictures.seen(image_numbers(s).max().unwrap_or(0));
@@ -583,27 +603,27 @@ mod tests {
     #[test]
     fn a_word_means_the_picture_it_was_written_with() {
         let mut p = Pictures::default();
-        let history = [("see [Image #7]".to_string(), false), ("see [Image #2]".into(), true)];
+        let history = [("see [Image #7]".to_string(), vec![]), ("see [Image #2]".into(), vec![word(2)])];
         p.begin(&json!(1), &history);
         assert_eq!(p.last, 2, "numbers of other conversations do not count");
         p.list = vec![(word(3), Arc::new(vec![3])), (word(4), Arc::new(vec![4]))];
         p.done("see [Image #3]", 2);
         let words = |g: &Given| g.iter().map(|g| g.0.clone()).collect::<Vec<_>>();
         assert_eq!((words(&p.out), words(&p.list)), (vec![word(3)], vec![]));
-        p.recall("see [Image #3]", true);
+        p.recall(&[word(3)]);
         assert_eq!(words(&p.list), [word(3)]);
-        p.recall("see [Image #3]", false);
-        assert!(p.list.is_empty(), "the same text of another conversation");
+        // The same text from another conversation, sent as it was.
+        p.list.clear();
+        p.done("see [Image #3]", 3);
+        assert_eq!((&p.ours[&2], &p.ours[&3]), (&vec![word(3)], &vec![]));
         // Not without end.
         for n in 5..12 {
             p.list = vec![(word(n), Arc::new(vec![0; TOGETHER]))];
             p.done("", n);
         }
         assert_eq!(words(&p.sent), [word(8), word(9), word(10), word(11)]);
-        let l = history_line("a [Image #1]", "s");
-        assert_eq!(
-            (history_line("b", "s"), l),
-            ("\"b\"".into(), json!({"text": "a [Image #1]", "session": "s"}).to_string())
-        );
+        let l = history_line("a [Image #1]", "s", &[word(1)]);
+        assert_eq!(l, json!({"text": "a [Image #1]", "session": "s", "images": [word(1)]}).to_string());
+        assert_eq!(history_line("b [Image #1]", "s", &[]), "\"b [Image #1]\"");
     }
 }

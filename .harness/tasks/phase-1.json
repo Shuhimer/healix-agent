@@ -611,7 +611,15 @@
       "crates/server/tests/tasks.rs::an_interruption_neither_loses_nor_repeats_a_picture",
       "crates/app/tests/person.rs::an_answer_is_copied_as_it_was_written",
       "crates/app/tests/person.rs::a_picture_comes_from_the_clipboard",
-      "crates/app/tests/ssh.rs::remote_work_over_ssh"
+      "crates/app/tests/ssh.rs::remote_work_over_ssh",
+      "crates/app/src/chat/copy.rs::answers_are_what_ends_a_turn",
+      "crates/app/src/chat/copy.rs::a_word_means_the_picture_it_was_written_with",
+      "crates/app/tests/person.rs::only_what_ends_a_turn_is_copied",
+      "crates/app/tests/person.rs::an_earlier_prompt_takes_no_other_picture_along",
+      "crates/server/tests/tasks.rs::numbers_of_pictures_are_known_to_whoever_comes_later",
+      "crates/client/src/link.rs::a_slow_line_carries_a_long_request_once",
+      "crates/client/src/link.rs::a_line_that_dies_is_noticed_and_a_long_request_given_up",
+      "crates/client/src/proto.rs::a_slow_frame_is_not_a_silent_line"
     ],
     "verify": [
       "cargo xtask test",
@@ -625,17 +633,19 @@
       "crates/tui/src/clip.rs",
       "crates/app/src/chat/copy.rs",
       "crates/agent/src/image.rs",
-      "crates/server/src/tasks.rs"
+      "crates/server/src/tasks.rs",
+      "crates/client/src/link.rs"
     ],
     "limitations": [
       "macOS has not been tried: the script for osascript has never run. the_clipboard_of_the_system tries it, and Windows, on the CI machines; it has not run there yet",
       "The Windows part ran under Wine, not on Windows. Whether terminals there pass on Alt+V was not tried",
       "No terminal emulator was seen to obey OSC 52, and the way through GNU screen was not tried; the tests look at the bytes",
       "A bitmap (image/bmp) on Linux, as WSL may offer, is not converted; a file copied in the Windows Explorer is not taken",
-      "The terminal tests run with replaced programs, and only on Unix"
+      "The terminal tests run with replaced programs, and only on Unix",
+      "A slow line is simulated in memory with a clock that is moved on; pictures were not sent over a slow network"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: cargo test --workspace, and cargo xtask test-remote with a real OpenSSH server",
+      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify, and cargo xtask test-remote with a real OpenSSH server, both also after the changes that followed the review",
       "The same place, by hand: text and a PNG through real xclip (Xvfb) and wl-clipboard (headless sway), text through xsel, and copying in tmux 3.4 with its default settings into its buffer",
       "Wine 9.0, 2026-12-24: the tests of crates/platform/src/clipboard.rs built for x86_64-pc-windows-gnu, with text, a bitmap made into PNG, and PNG"
     ]

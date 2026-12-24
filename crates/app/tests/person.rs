@@ -1454,6 +1454,21 @@ fn an_earlier_prompt_takes_no_other_picture_along() {
     t.send("\r");
     let s = t.wait("I see 2 of them.");
     assert!(s.contains("[Image #2] · image/png, 9x9"), "{s}");
+    // Brought back, it still has only the one of the two.
+    t.send(up);
+    t.wait_until("that prompt again", |s| s.matches("› see [Image #1] or [Image #2]").count() >= 2);
+    t.send("\r");
+    t.wait_until("told again", |s| s.matches(without).count() == 3);
+    t.send("\x03");
+    // Going back to before a prompt brings its picture back, too.
+    t.line("/rewind");
+    t.wait("↑↓");
+    t.send("\r");
+    t.wait("Back to before: see [Image #1] or [Image #2]");
+    t.send("\r");
+    t.wait_until("told again", |s| s.matches(without).count() == 4);
+    t.send("\r");
+    t.wait_until("the same answer", |s| s.matches("I see 2 of them.").count() == 2);
     t.send("\x04");
     t.exit_code();
 
