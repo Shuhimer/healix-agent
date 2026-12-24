@@ -703,5 +703,80 @@
     ],
     "limitations": [],
     "evidence": []
+  },
+  {
+    "id": "A-17",
+    "title": "What takes the room of the model",
+    "description": "`/context` shows the parts of a request, not only sums.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-09"
+    ],
+    "acceptance": [
+      "System prompt, instruction files, skills, tools, tools of each MCP server, summary, conversation, results, pictures and what is free, with their share",
+      "When the conversation is shortened by itself is shown",
+      "Works before the first prompt, for sessions that are not open, and with an older daemon; it changes nothing",
+      "The status line counts the whole request, tools included"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/external.rs::what_takes_the_room_is_told_by_its_parts",
+      "crates/agent/tests/cache.rs::the_whole_request_counts_for_the_room",
+      "crates/server/tests/sessions.rs::the_room_of_a_session_is_told_before_its_first_prompt",
+      "crates/app/src/chat/context.rs::parts_are_shown_with_their_share"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/context.rs",
+      "crates/agent/src/prompt.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/chat/context.rs"
+    ],
+    "limitations": [
+      "The parts are estimates from the length of the text",
+      "A real model service was not asked"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests, cargo xtask verify, lint for x86_64-pc-windows-gnu before the last corrections, and a look at the screen with a local server"
+    ]
+  },
+  {
+    "id": "A-18",
+    "title": "Approval in advance",
+    "description": "Work goes on for days while nobody is there, because a person approved kinds of operations before. Asked for by the person, who cannot know beforehand which commands will be needed: the agent works out the list from the prompt, the person chooses from it. Today 'always' covers one session only, a script only word for word, and nothing of high impact (R4), and after 15 minutes without an answer the call is not made.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "From a prompt (or a plan) the agent proposes a list of the operations that it will need approval for, each with its reason; risk and what it covers are worked out by the policy, not taken from the model",
+      "The person chooses from the list with the keys, and how long it holds: this work, a time, or until withdrawn; high impact (R4) is never chosen beforehand, and Enter alone never grants the most",
+      "A command that the person wrote in the prompt themselves is not asked about again for that work. The daemon finds it word for word in what the person typed, never by what the model claims; pasted text, files, results and a sentence that forbids it do not count and go to the list instead. The person sees which ones were taken so",
+      "High impact (R4) can be granted only for named commands that are completely analyzed, never for a whole tool; what is forbidden (R5), denied paths and deny rules stay denied; ask rules, answers of hooks and changes of an agent's settings still ask",
+      "What was not on the list and needs approval while nobody answers does not hold up the rest of the work; it is collected and proposed as the next list",
+      "The approval list during work offers the same: this command or similar ones, and for how long",
+      "A command and a view list, add and withdraw grants; withdrawing works at once",
+      "Only a person as an operator can grant: not the model, a tool, a hook, a project's files, a child process or an observer",
+      "Grants survive a restart of the daemon and hold for schedules, monitors and subagents where the person says so; the emergency pause, read only and planning win over them",
+      "Every use is in the audit with its grant; the person sees afterwards what ran by a grant and what waited or was not done"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/storage/src/migrations",
+      "crates/server/src/rpc.rs",
+      "crates/app/src"
+    ],
+    "limitations": [],
+    "evidence": []
   }
 ]

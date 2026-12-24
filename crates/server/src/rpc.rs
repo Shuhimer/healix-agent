@@ -730,11 +730,14 @@ impl Server {
                 let i = session()?;
                 let a = lock(&self.activity).get(&i.id).cloned().unwrap_or_default();
                 let active = self.rt.sessions.active(&i.id)?;
-                let caps = self.rt.router.capabilities(i.settings.model.as_deref(), crate::tasks::kind(&i.preset));
-                let images = caps.is_ok_and(|c| c.images);
+                let kind = if i.kind == "subagent" { "subagent" } else { crate::tasks::kind(&i.preset) };
+                let images = self.rt.router.capabilities(i.settings.model.as_deref(), kind).is_ok_and(|c| c.images);
                 let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active), images);
+                let open = lock(&self.open).get(&i.id).cloned();
+                // Without a model there is no window to compare with.
+                let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
                 json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
-                    "last_request_tokens": a.context_tokens, "context_window": a.context_window,
+                    "last_request_tokens": a.context_tokens, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
             "session.attach" => {

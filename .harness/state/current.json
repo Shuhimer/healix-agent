@@ -21,5 +21,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.4: plan mode (A-13), clipboard (A-14) and steps (A-15) are built in parallel, then the rest of the Korean interface (A-16). Then merge, verify, CI and the version. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
+  "next_action": "0.1.4 has a fixed scope, chosen by the person on 2026-12-24: A-13 to A-18 and what is under Unreleased in CHANGELOG.md; later ideas go to the version after it. plan mode (A-13), clipboard (A-14) and steps (A-15) are built in parallel, then the rest of the Korean interface (A-16) and approval in advance (A-18). `/context` (A-17) is done. Then merge, verify, CI and the version. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
 }

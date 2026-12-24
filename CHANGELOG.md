@@ -10,12 +10,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The line under the input can be chosen with `/statusline`, and shows the git
   branch. The program of Claude Code's `statusLine` works here too and is taken
   over with the other settings. The context turns yellow at 70% and red at 90%.
+- `/context` shows what takes the room of the model: instructions, tools, each MCP
+  server, the conversation, results and pictures, and when it is shortened.
 
 ### Fixed
 
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
 - The selected row of the dashboard is one even bar that can be read.
+- The context in the status line counts the whole request. The descriptions of the
+  tools were missing.
 - A backup of the database is one file that only its owner can read. No
   `.partial-shm` and `.partial-wal` stay beside the database, and those that
   0.1.3 left are removed.
