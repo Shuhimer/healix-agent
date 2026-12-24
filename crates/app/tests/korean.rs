@@ -24,6 +24,9 @@ const NAMES: &[&str] = &[
     "ask me",
 ];
 
+/// Programs that `doctor` finds. Which ones depends on the machine.
+const PROGRAMS: &[&str] = &["bash", "sh", "zsh", "pwsh", "powershell", "cmd"];
+
 fn hangul(c: char) -> bool {
     matches!(c, '\u{ac00}'..='\u{d7a3}' | '\u{3130}'..='\u{318f}')
 }
@@ -40,7 +43,7 @@ fn words_in_a_row(line: &str) -> usize {
     let (mut most, mut row) = (0, 0);
     for w in parts.join(" · ").split(' ') {
         let w = w.trim_matches(|c: char| "()[]:;,.?!'\"".contains(c));
-        let word = w.len() > 1 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'');
+        let word = w.len() > 1 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'') && !PROGRAMS.contains(&w);
         row = if word { row + 1 } else { 0 };
         most = most.max(row);
     }

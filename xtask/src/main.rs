@@ -183,9 +183,8 @@ fn main() -> Result<()> {
             }
         }
         Cmd::TestE2e => {
-            for t in ["sessions", "person", "dashboard", "operations"] {
-                tests(&app(t))?;
-            }
+            // All of them, so that a new file is not forgotten in CI.
+            tests(&["-p", "healix", "--tests"])?;
         }
         Cmd::TestSessions => {
             tests(&["-p", "healix-server", "--test", "sessions", "--test", "person", "--test", "plan"])?;
