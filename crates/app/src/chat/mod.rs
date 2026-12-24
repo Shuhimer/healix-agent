@@ -2162,7 +2162,11 @@ impl Chat<'_> {
     fn words(&mut self, cmd: &str, line: &str) {
         let words =
             healix_agent::command::split_posix(line).ok().and_then(|(mut v, _)| (v.len() == 1).then(|| v.remove(0)));
-        match Slash::try_parse_from(words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect())) {
+        let words = words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect());
+        let parsed = crate::help::localized(<Slash as clap::CommandFactory>::command())
+            .try_get_matches_from(words)
+            .and_then(|mut m| <Slash as clap::FromArgMatches>::from_arg_matches_mut(&mut m));
+        match parsed {
             Ok(s) => self.op(s.op),
             Err(e) => {
                 let unknown =
@@ -2170,8 +2174,11 @@ impl Chat<'_> {
                 if unknown && self.custom(cmd, line[cmd.len()..].trim()) {
                     return;
                 }
-                let t =
-                    if unknown { self.app.lang.tf("chat.unknown_command", &[("command", cmd)]) } else { e.to_string() };
+                let t = if unknown {
+                    self.app.lang.tf("chat.unknown_command", &[("command", cmd)])
+                } else {
+                    crate::help::refusal(&e).unwrap_or_else(|| e.to_string())
+                };
                 self.print(yellow(t.trim_end()));
             }
         }

@@ -73,6 +73,14 @@ pub struct Known {
     pub last_connected: String,
 }
 
+/// The language of the screen as the settings in this directory ask for it, or
+/// as the system does where they cannot be read.
+pub fn language(home: Option<std::path::PathBuf>) -> Lang {
+    let paths = home.map_or_else(|| Paths::discover().ok(), |h| Some(Paths::under(&h)));
+    let config = paths.and_then(|p| Config::load(&p.config_file()).ok());
+    config.map_or_else(|| Lang::resolve("auto", "en"), |c| c.language.interface())
+}
+
 /// The daemon keeps 80 characters. A long host name must not push out what the
 /// client is.
 fn client_name(who: &str, host: &str, purpose: &str) -> String {

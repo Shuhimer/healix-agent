@@ -291,7 +291,7 @@ pub enum HooksCmd {
 
 /// `NAME=VALUE` or, as headers are written, `NAME: VALUE`.
 fn pair(s: &str) -> Result<(String, String), String> {
-    let at = s.find(['=', ':']).filter(|i| *i > 0).ok_or("expected NAME=VALUE")?;
+    let at = s.find(['=', ':']).filter(|i| *i > 0).ok_or_else(|| crate::view::t("err.name_value"))?;
     Ok((s[..at].trim().into(), s[at + 1..].trim().into()))
 }
 
@@ -1529,22 +1529,22 @@ pub enum MemoryCmd {
 /// `90`, `30s`, `5m`, `2h`, `1d`.
 pub fn duration(s: &str) -> Result<u64, String> {
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = n.parse().map_err(|_| format!("{s:?} is not a duration such as 30s, 5m, 2h or 1d"))?;
+    let n: u64 = n.parse().map_err(|_| crate::view::tf("err.duration", &[("value", &format!("{s:?}"))]))?;
     let f = match unit {
         "" | "s" => 1,
         "m" => 60,
         "h" => 3600,
         "d" => 86400,
-        _ => return Err(format!("unknown unit in {s:?}; use s, m, h or d")),
+        _ => return Err(crate::view::tf("err.duration_unit", &[("value", &format!("{s:?}"))])),
     };
-    n.checked_mul(f).filter(|n| *n < 1 << 40).ok_or_else(|| "too long".into())
+    n.checked_mul(f).filter(|n| *n < 1 << 40).ok_or_else(|| crate::view::t("err.too_long"))
 }
 fn time(s: &str, sign: i64) -> Result<String, String> {
     if let Some(t) = healix_core::parse_time(s) {
         return Ok(healix_core::fmt_time(t));
     }
     let d =
-        duration(s).map_err(|_| format!("{s:?} is neither a time such as 2030-01-31T09:00:00+09:00 nor a duration"))?;
+        duration(s).map_err(|_| crate::view::tf("err.moment", &[("value", &format!("{s:?}"))]))?;
     Ok(healix_core::fmt_time(chrono::Utc::now() + chrono::Duration::seconds(sign * d as i64)))
 }
 pub fn moment(s: &str) -> Result<String, String> {

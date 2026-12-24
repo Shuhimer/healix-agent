@@ -5,6 +5,7 @@ mod daemon;
 mod dash;
 mod doctor;
 mod events;
+mod help;
 mod import;
 mod init;
 mod local;
@@ -17,7 +18,7 @@ mod update;
 mod view;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, Cmd, ConfigCmd, Op};
 use connect::{App, Exit, exit};
 use healix_core::brand;
@@ -43,7 +44,16 @@ fn main() {
 fn start() -> i32 {
     #[cfg(windows)]
     windows_console();
-    let cli = Cli::parse();
+    let cli = match parse() {
+        Ok(c) => c,
+        Err(e) => match help::refusal(&e) {
+            Some(m) => {
+                let _ = writeln!(std::io::stderr(), "{}: {}", view::t("said.error"), view::clean(&m));
+                return exit::USAGE;
+            }
+            None => e.exit(),
+        },
+    };
     let color = !cli.global.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
     view::set_color(color);
     let json = cli.global.json;
@@ -78,6 +88,31 @@ fn start() -> i32 {
         }
         code
     })
+}
+
+/// The command line, worded in the language that the settings ask for.
+fn parse() -> Result<Cli, clap::Error> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    healix_core::i18n::set_screen(connect::language(home_of(&args)));
+    let mut matches = help::localized(Cli::command()).try_get_matches_from(args)?;
+    Cli::from_arg_matches_mut(&mut matches)
+}
+
+/// `--home`, before the command line has been read.
+fn home_of(args: &[std::ffi::OsString]) -> Option<std::path::PathBuf> {
+    let mut all = args.iter();
+    while let Some(a) = all.next() {
+        if a == "--" {
+            break;
+        }
+        if a == "--home" {
+            return all.next().map(Into::into);
+        }
+        if let Some(v) = a.to_str().and_then(|a| a.strip_prefix("--home=")) {
+            return Some(v.into());
+        }
+    }
+    None
 }
 
 /// Let older consoles show UTF-8 and colors.
