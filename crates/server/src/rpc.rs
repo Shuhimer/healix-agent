@@ -1074,9 +1074,9 @@ impl Server {
             }
             "grant.check" => {
                 place()?;
-                self.check_grant(p)?
+                self.check_grant(p).await?
             }
-            "grant.add" => self.add_grant(p, &conn.user)?,
+            "grant.add" => self.add_grant(p, &conn.user).await?,
             "grant.withdraw" => self.withdraw_grants(p, &conn.user)?,
             "grant.answer" => self.answer_list(p, &conn.user)?,
             "grant.report" => {

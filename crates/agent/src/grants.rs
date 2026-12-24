@@ -1,5 +1,6 @@
 //! Approval in advance: what a person has decided about calls that have not
 //! come yet. The policy decides first. A grant only stands in for an answer.
+use crate::aside::{LIMIT, aside};
 use crate::policy::{Assessment, Decision, Risk, normalize};
 use crate::runtime::{Runtime, fingerprint};
 use crate::session::Session;
@@ -14,7 +15,9 @@ use healix_storage::Db;
 use healix_storage::rusqlite::{self, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// How long a request stays open that nobody answered.
@@ -38,9 +41,8 @@ pub struct Op {
     fingerprint: String,
     /// Of the command, the shell and the directory, without a time limit.
     line: Option<String>,
-    /// Of the first word of the command, the first two and so on.
-    lead: Vec<String>,
-    /// How many of them similar commands share, and how that is shown.
+    /// How many words similar commands share, and which. Only for those that
+    /// are one of them themselves.
     prefix: Option<(usize, String)>,
     scope: Option<String>,
     /// The analysis knows all that it does.
@@ -87,14 +89,23 @@ type Similar = (&'static str, &'static [&'static str], &'static [&'static str]);
 const SIMILAR: &[Similar] = &[
     ("touch", &[], &[]),
     ("mkdir", &[], &[]),
-    ("git", &["add", "branch", "commit", "stash", "switch", "tag"], &[]),
-    ("cargo", &["add", "build", "check", "clippy", "doc", "fmt", "test"], &["--config", "--manifest-path", "-C", "-Z"]),
+    ("git", &["add", "commit", "switch"], &[]),
+    (
+        "cargo",
+        &["build", "check", "clippy", "doc", "fmt", "test"],
+        &["--config", "--manifest-path", "--target-dir", "--artifact-dir", "--out-dir", "-C", "-Z"],
+    ),
 ];
 
-/// How many words similar commands begin with.
+/// How many words similar commands begin with, if this is one of them.
 fn prefix(argv: &[String]) -> Option<usize> {
     let (_, subs, not) = SIMILAR.iter().find(|s| argv.first().is_some_and(|a| a == s.0))?;
-    if argv.iter().any(|w| not.iter().any(|n| w.starts_with(n))) {
+    // Short options can stand together, as in `-vZ`.
+    let other = |w: &str, n: &str| match n.strip_prefix('-').filter(|n| n.len() == 1) {
+        Some(short) => w.starts_with('-') && !w.starts_with("--") && w.contains(short),
+        None => w.starts_with(n),
+    };
+    if argv.iter().any(|w| not.iter().any(|n| other(w, n))) {
         return None;
     }
     match subs.is_empty() {
@@ -123,25 +134,30 @@ fn expands(script: &str, posix: bool) -> bool {
     })
 }
 
-/// What is in the files that a command names, for one that may run them. Nothing
-/// if that cannot be known.
-fn contents(ctx: &ToolCtx, a: &Assessment, cwd: &Path, all: bool) -> Option<String> {
+/// The files that a command may name, also within a script that it is given.
+fn named_files(ctx: &ToolCtx, a: &Assessment, cwd: &Path, all: bool) -> BTreeSet<PathBuf> {
     let ws = &ctx.session.workspace;
     let (mut bases, mut here) = (vec![cwd.to_path_buf(), ws.clone()], cwd.to_path_buf());
     let mut words: Vec<&str> = vec![];
     for (_, c) in &a.commands {
         let Some((first, rest)) = c.split_first() else { continue };
         words.push(first);
-        if let ("cd" | "pushd", Some(d)) = (first.as_str(), rest.last()) {
-            here = crate::tool::resolve(&here, d);
-            bases.push(here.clone());
-        }
         if all || !DATA.contains(&first.as_str()) {
             words.extend(rest.iter().map(String::as_str));
         }
+        // As in `bash -c 'cd sub && ./x.sh now'`
+        let apart = |c: char| c.is_whitespace() || "\"';&|()<>`".contains(c);
+        let parts: Vec<&str> =
+            rest.iter().filter(|w| w.contains(char::is_whitespace)).flat_map(|w| w.split(apart)).collect();
+        let parts: Vec<&str> = parts.into_iter().filter(|w| !w.is_empty()).collect();
+        let own: Vec<&str> = c.iter().map(String::as_str).collect();
+        for w in own.windows(2).chain(parts.windows(2)).filter(|w| ["cd", "pushd"].contains(&w[0])) {
+            here = crate::tool::resolve(&here, w[1]);
+            bases.push(here.clone());
+        }
+        words.extend(parts);
     }
-    let mut paths: std::collections::BTreeSet<_> =
-        if all { a.mentions.iter().cloned().collect() } else { Default::default() };
+    let mut paths: BTreeSet<_> = if all { a.mentions.iter().cloned().collect() } else { Default::default() };
     for w in words {
         let value = w.split_once('=').map(|w| w.1);
         // Such as -fx.sql and -d @x.json
@@ -151,25 +167,47 @@ fn contents(ctx: &ToolCtx, a: &Assessment, cwd: &Path, all: bool) -> Option<Stri
             paths.extend(bases.iter().filter(|_| !w.is_empty()).map(|b| crate::tool::resolve(b, w)));
         }
     }
+    paths
+}
+
+/// What is in these files, or nothing if that cannot be known. It can take as
+/// long as a disk does not answer.
+fn contents(paths: BTreeSet<PathBuf>) -> Option<String> {
+    let special = |p: &Path| ["/proc", "/sys", "/dev"].iter().any(|d| p.starts_with(d));
     let mut out = vec![];
     for p in paths {
-        let Ok(m) = std::fs::metadata(&p) else { continue };
-        let name = p.to_string_lossy().into_owned();
-        if m.is_file() {
-            let body = if m.len() <= MAX_FILE { std::fs::read(&p).ok()? } else { return None };
-            out.push((name, sha256_hex(body)));
-        } else if !m.is_dir() {
-            if !p.starts_with("/dev") {
-                return None;
+        let real = normalize(&p);
+        // Reading from these can wait for ever, take something away, or never end.
+        if special(&p) || special(&real) {
+            if p == Path::new("/dev/null") {
+                continue;
             }
-            out.push((name, String::new()));
+            return None;
         }
+        let m = match std::fs::metadata(&real) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+            Err(_) => continue,
+        };
+        if m.is_dir() {
+            continue;
+        }
+        if !m.is_file() || m.len() > MAX_FILE {
+            return None;
+        }
+        // The size that is told need not be what comes.
+        let mut body = vec![];
+        std::fs::File::open(&real).ok()?.take(MAX_FILE + 1).read_to_end(&mut body).ok()?;
+        if body.len() as u64 > MAX_FILE {
+            return None;
+        }
+        out.push((p.to_string_lossy().into_owned(), sha256_hex(body)));
     }
     Some(sha256_hex(json!(out).to_string()))
 }
 
 impl Op {
-    pub fn of(ctx: &ToolCtx, tool: &Tool, args: &Value, a: &Assessment, risk: Risk, reason: &str) -> Self {
+    pub async fn of(ctx: &ToolCtx, tool: &Tool, args: &Value, a: &Assessment, risk: Risk, reason: &str) -> Self {
         let ws = &ctx.session.workspace;
         let runs = matches!(tool.name.as_str(), "exec" | "shell" | "process_start" | "terminal");
         let empty = |k: &str| match &args[k] {
@@ -186,7 +224,10 @@ impl Op {
         let named = risk < Risk::R4 || !script.is_some_and(|s| expands(s, posix));
         let certain = bare && a.analyzed && !a.commands.is_empty() && !hidden && named;
         let files = match runs && risk >= Risk::R3 {
-            true => contents(ctx, a, &cwd, risk >= Risk::R4 || hidden),
+            true => {
+                let paths = named_files(ctx, a, &cwd, risk >= Risk::R4 || hidden);
+                aside(LIMIT, "compare", ws, move || contents(paths)).await.flatten()
+            }
             false => Some(String::new()),
         };
         let plain_one = |c: &[String]| c.first().is_some_and(|p| [DATA, PLAIN].iter().any(|l| l.contains(&p.as_str())));
@@ -203,25 +244,31 @@ impl Op {
         });
         // Others beside it only read, such as `| tail`, and give it nothing.
         let mut similar = None;
+        // The paths of `touch` and `mkdir`.
+        let inside = |c: &[String]| {
+            DATA.iter().all(|d| c.first().is_none_or(|f| f != d))
+                || c[1..]
+                    .iter()
+                    .filter(|w| !w.starts_with('-'))
+                    .all(|w| normalize(&crate::tool::resolve(&cwd, w)).starts_with(normalize(ws)))
+        };
         if certain
             && risk <= Risk::R3
+            && !script.is_some_and(|s| expands(s, posix))
             && cwd.starts_with(normalize(ws))
             && let Some(((_, first), others)) = a.commands.split_first()
             && others.iter().all(|(r, c)| {
                 *r <= Risk::R1 && !matches!(c.first().map(String::as_str), Some("cd" | "pushd" | "popd" | "chdir"))
             })
         {
-            similar = Some(first);
+            similar = Some(first).filter(|c| inside(c));
         }
-        let lead =
-            similar.into_iter().flat_map(|c| (1..=c.len().min(3)).map(|n| sha256_hex(json!(c[..n]).to_string())));
         let prefix = similar.and_then(|c| prefix(c).map(|n| (n, format!("{} …", c[..n].join(" ")))));
         let whole = a.scope.as_deref() == Some(FILE_EDITS) && risk > Risk::R2;
         Self {
             tool: if runs && matches!(tool.name.as_str(), "exec" | "shell") { "run".into() } else { tool.name.clone() },
             fingerprint: fingerprint(&tool.name, args, ws),
             line,
-            lead: lead.collect(),
             prefix,
             // The answer "always" does not cover high impact either.
             scope: a.scope.clone().filter(|_| !runs && !whole && risk <= Risk::R3),
@@ -256,9 +303,9 @@ impl Op {
                     && self.files == g.files
                     && (self.fingerprint == g.fingerprint || self.line.is_some() && self.line == g.line)
             }
-            "similar" => match &g.prefix {
-                Some((n, _)) => self.lead.get(n - 1).is_some_and(|l| g.lead.get(n - 1) == Some(l)),
-                None => self.scope.is_some() && self.scope == g.scope,
+            "similar" => match (&self.prefix, &g.prefix) {
+                (None, None) => self.scope.is_some() && self.scope == g.scope,
+                (own, theirs) => own == theirs,
             },
             _ => false,
         }
@@ -290,6 +337,17 @@ impl Caller {
             attended: turn.as_ref().is_some_and(|t| t.attended),
             task: turn.map(|t| t.id),
             subagent: s.depth > 0,
+        }
+    }
+}
+
+impl Caller {
+    /// The least of [`REACH`] that covers who asks.
+    pub fn least(&self) -> usize {
+        match (self.attended, self.subagent) {
+            (false, _) => 2,
+            (_, true) => 1,
+            _ => 0,
         }
     }
 }
@@ -346,7 +404,7 @@ pub fn add_in(c: &rusqlite::Connection, host: &str, op: &Op, n: New) -> Result<S
             _ => bail!("the time must be in the future"),
         },
         Until::Withdrawn if op.loads => {
-            bail!("{} can read files that are not compared; choose this work or a time", op.summary)
+            bail!("{}: it can read files that are not compared, so choose this work or a time", op.summary)
         }
         Until::Withdrawn => (None, None),
     };
@@ -528,7 +586,7 @@ pub fn open_list(db: &Db, session: &str) -> Result<Option<Value>> {
 pub fn shown(l: &Value) -> Value {
     let items = l["items"].as_array().into_iter().flatten().map(|i| {
         let mut v = serde_json::from_value::<Op>(i["op"].clone()).map_or(Value::Null, |o| o.json());
-        for k in ["n", "why", "approval"] {
+        for k in ["n", "why", "approval", "least"] {
             v[k] = i[k].clone();
         }
         // Only this one call can be approved.
@@ -552,17 +610,22 @@ fn followed(db: &Db, c: &Caller) -> Result<bool> {
         )? > 0)
 }
 
-/// All that people said for a piece of work, also what it has not taken in yet.
-/// Nothing if a part of that was not typed.
+/// All that people said for a piece of work, the prompt first, also what it has
+/// not taken in yet. Nothing if a part of that was not typed, if something was
+/// answered, or if another prompt waits behind it.
 fn typed_for(db: &Db, session: &str, task: &str) -> Result<Option<Vec<String>>> {
     let rows = db.rows(
-        "SELECT prompt, json_extract(overrides,'$.typed') AS typed FROM agent_tasks
+        "SELECT prompt, json_extract(overrides,'$.typed') AS typed,
+           started=0 AND json_extract(overrides,'$.join') IS NOT 1 OR json_extract(overrides,'$.answered') IS 1 AS more
+         FROM agent_tasks
          WHERE id=?1 OR started=1 AND result='joined task '||?1
-           OR session_id=?2 AND started=0 AND state='queued' AND json_extract(overrides,'$.join')=1",
+           OR session_id=?2 AND started=0 AND state IN ('queued','scheduled','waiting_for_dependency')
+             AND origin IN ('operator','standalone')
+         ORDER BY id<>?1, created_at, id",
         [task, session],
     )?;
-    let all = rows.iter().map(|r| r["typed"].as_str().filter(|t| r["prompt"] == **t).map(String::from));
-    Ok(all.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()))
+    let one = |r: &Value| r["typed"].as_str().filter(|t| r["prompt"] == **t && r["more"] == 0).map(String::from);
+    Ok(rows.iter().map(one).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()))
 }
 
 impl Runtime {
@@ -631,7 +694,13 @@ impl Runtime {
 
     /// Right before a call with a grant begins: everything may have changed
     /// since it was looked at. Says why it must not run.
-    pub(crate) fn start_granted(&self, ctx: &ToolCtx, tool: &Tool, args: &Value, exec: &str) -> Result<Option<String>> {
+    pub(crate) async fn start_granted(
+        &self,
+        ctx: &ToolCtx,
+        tool: &Tool,
+        args: &Value,
+        exec: &str,
+    ) -> Result<Option<String>> {
         let s = &ctx.session;
         let a = tool.assessment(args, ctx);
         let no = |why: &str| Ok(Some(format!("NOT EXECUTED: {why}. Go on with work that needs no approval.")));
@@ -639,7 +708,7 @@ impl Runtime {
             Decision::Allow => return Ok(None),
             Decision::Deny { reason } => return no(&reason),
             Decision::Ask { always: true, .. } => return no("this has to be asked about each time now"),
-            Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason),
+            Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason).await,
         };
         let grant = match self.covered(ctx, &Caller::of(s), &op, args)? {
             Some(g) if take(&self.db, &g)? => g,
@@ -672,7 +741,7 @@ impl Runtime {
         if let Some(t) = &ctx.session.live().turn {
             t.unanswered.store(true, Ordering::SeqCst);
         }
-        let item = json!({"op": op, "approval": id, "once": once || !op.grantable(), "why": ""});
+        let item = json!({"op": op, "approval": id, "once": once || !op.grantable(), "why": "", "least": c.least()});
         let list = offer(&self.db, &c.session, c.task.as_deref(), vec![item])?;
         ctx.ui.event(AgentEvent::Proposed { list: list["id"].as_str().unwrap_or("").into(), waits: false });
         Ok(format!(
@@ -719,7 +788,7 @@ impl Runtime {
                 }
                 Decision::Ask { risk, reason, .. } => (risk, reason),
             };
-            let op = Op::of(ctx, &tool, args, &a, risk, &reason);
+            let op = Op::of(ctx, &tool, args, &a, risk, &reason).await;
             if !op.grantable() {
                 said.push(format!("- {about}: can only be approved when it is called: {reason}"));
             } else if healix_core::text::unseen(&op.summary).is_some() {
@@ -730,7 +799,7 @@ impl Runtime {
                 let why = healix_core::redact::redact(call["reason"].as_str().unwrap_or(""));
                 let why = healix_core::text::strip_ansi(&why).replace(char::is_control, " ");
                 items.push(
-                    json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false}),
+                    json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false, "least": c.least()}),
                 );
             }
         }
@@ -786,7 +855,7 @@ impl Runtime {
 
 /// What the policy says about a call that a person thinks of, as if it came
 /// from this session after planning.
-pub fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
+pub async fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
     let (rt, s) = (&ctx.rt, &ctx.session);
     let Some(tool) = rt.registry.get(name, &s.workspace) else { bail!("there is no tool {name:?}") };
     if let Err(e) = tool.validate(args) {
@@ -800,7 +869,7 @@ pub fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
         Decision::Allow => bail!("{} needs no approval", healix_core::redact::redact(&a.summary)),
         Decision::Deny { reason } => bail!("denied by policy: {reason}"),
         Decision::Ask { always: true, reason, .. } => bail!("this is asked about each time: {reason}"),
-        Decision::Ask { risk, reason, .. } => Ok(Op::of(ctx, &tool, args, &a, risk, &reason)),
+        Decision::Ask { risk, reason, .. } => Ok(Op::of(ctx, &tool, args, &a, risk, &reason).await),
     }
 }
 
@@ -829,6 +898,13 @@ mod tests {
             ("cargo run", None),
             ("cargo", None),
             ("git commit -m x", Some(2)),
+            ("cargo test -Zunstable", None),
+            ("cargo test -vZunstable", None),
+            ("cargo build --manifest-path=/tmp/x/Cargo.toml", None),
+            ("cargo add x --git y", None),
+            ("git branch -D x", None),
+            ("git stash drop", None),
+            ("git tag -d x", None),
             ("git -C /other push", None),
             ("git push --receive-pack=x", None),
             ("touch a", Some(1)),
@@ -902,6 +978,28 @@ mod tests {
         assert!(expands("del '*'", false) && expands("del %X%", false) && !expands("del C:\\x", false));
     }
 
+    #[test]
+    fn only_what_can_be_read_to_its_end_is_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x");
+        std::fs::write(&f, "a").unwrap();
+        let of = |p: &Path| contents([p.to_path_buf()].into());
+        let a = of(&f).unwrap();
+        std::fs::write(&f, "b").unwrap();
+        assert_ne!(of(&f).unwrap(), a);
+        assert_eq!(of(&dir.path().join("gone")), of(dir.path()), "neither has contents");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("/proc/kmsg", &link).unwrap();
+            let up = dir.path().join("../".repeat(20)).join("proc/kmsg");
+            for p in ["/proc/kmsg", "/proc/self/environ", "/sys/kernel/notes", "/dev/zero", "/dev/stdin"] {
+                assert_eq!(of(Path::new(p)), None, "{p}");
+            }
+            assert!(of(&link).is_none() && of(&up).is_none() && of(Path::new("/dev/null")).is_some());
+        }
+    }
+
     /// Between the look at a grant and the start of the call.
     #[tokio::test]
     async fn what_ended_a_moment_ago_does_not_run() {
@@ -916,7 +1014,7 @@ mod tests {
         let ctx = ToolCtx { rt: rt.clone(), session: s.clone(), ui: Arc::new(QuietUi), cancel, call_id: "c".into() };
         let args = json!({"program": "unknown-tool", "args": ["x"]});
         let tool = rt.registry.get("exec", &s.workspace).unwrap();
-        let op = look_at(&ctx, "exec", &args).unwrap();
+        let op = look_at(&ctx, "exec", &args).await.unwrap();
         let give = |until: Until| {
             let c = Caller::of(&s);
             let n = New {
@@ -932,26 +1030,26 @@ mod tests {
             assert!(rt.granted(&ctx, &op, &args).unwrap().is_some());
             g["id"].as_str().unwrap().to_string()
         };
-        let start = || rt.start_granted(&ctx, &tool, &args, "exe").unwrap();
+        let start = async || rt.start_granted(&ctx, &tool, &args, "exe").await.unwrap();
 
         let g = give(Until::Withdrawn);
-        assert_eq!(start(), None);
+        assert_eq!(start().await, None);
         assert!(withdraw(&rt.db, &g, "me").unwrap() && !withdraw(&rt.db, &g, "me").unwrap());
-        assert!(start().unwrap().contains("has ended") && !take(&rt.db, &g).unwrap());
+        assert!(start().await.unwrap().contains("has ended") && !take(&rt.db, &g).unwrap());
 
         let g = give(Until::At(fmt_time(chrono::Utc::now() + chrono::Duration::hours(1))));
         rt.db.exec("UPDATE grants SET expires_at='2020-01-01T00:00:00.000Z' WHERE id=?1", [&g]).unwrap();
-        assert!(start().is_some() && !take(&rt.db, &g).unwrap());
+        assert!(start().await.is_some() && !take(&rt.db, &g).unwrap());
 
         give(Until::Work(Some("tsk_1".into())));
-        assert_eq!(start(), None);
+        assert_eq!(start().await, None);
         rt.db.set(crate::policy::KV_PAUSED, "now").unwrap();
-        assert!(start().unwrap().contains("emergency pause"));
+        assert!(start().await.unwrap().contains("emergency pause"));
         rt.db.unset(crate::policy::KV_PAUSED).unwrap();
         s.live().planning.store(true, Ordering::SeqCst);
-        assert!(start().unwrap().contains("read-only"));
+        assert!(start().await.unwrap().contains("read-only"));
         s.live().planning.store(false, Ordering::SeqCst);
-        assert_eq!(start(), None);
+        assert_eq!(start().await, None);
         assert_eq!(rt.db.count("SELECT count(*) FROM audit WHERE action='grant.used'", []).unwrap(), 3);
     }
 }

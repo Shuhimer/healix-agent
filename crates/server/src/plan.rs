@@ -150,6 +150,9 @@ impl Server {
             if agreed == Some(true) && !x.edits {
                 bail!("accepting edits cannot be chosen in this session");
             }
+            if agreed.is_none() || p["text"].as_str().is_some_and(|t| !t.trim().is_empty()) {
+                self.answered_in_work(&i.id)?;
+            }
             all.remove(&i.id)
         };
         let Some(Question { id, reply: Reply::Plan(x), .. }) = q else { bail!("this plan is no longer open") };

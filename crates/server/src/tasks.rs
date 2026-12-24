@@ -1029,6 +1029,13 @@ impl Server {
         a.tool = tool.into();
     }
 
+    /// A person said something for the running work that is in no prompt of it.
+    pub(crate) fn answered_in_work(&self, session: &str) -> Result<()> {
+        let sql = "UPDATE agent_tasks SET overrides=json_set(overrides,'$.answered',json('true')) WHERE session_id=?1 AND state IN";
+        self.rt.db.exec(&format!("{sql} ({LIVE})"), [session])?;
+        Ok(())
+    }
+
     /// Give the answer of an operator, or `None` to decline.
     pub fn answer(&self, session: &str, question: &str, text: Option<String>) -> Result<()> {
         let q = {
@@ -1037,6 +1044,8 @@ impl Server {
                 Some(q) if q.id == question || question.is_empty() => {}
                 _ => bail!("this question is no longer open"),
             }
+            // Before the work hears of it.
+            self.answered_in_work(session)?;
             all.remove(session).context("question")?
         };
         let shown = text.as_deref().map(redact);

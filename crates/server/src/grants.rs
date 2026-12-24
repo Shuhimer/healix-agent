@@ -25,10 +25,10 @@ impl Terms {
     /// Whether it would cover who asked.
     fn suits(&self, who: &Caller) -> Result<()> {
         if who.subagent && self.reach == "session" {
-            bail!("a subagent asked for this; let the approval reach subagents");
+            bail!("a subagent asked for this, so let the approval reach subagents");
         }
         if !who.attended && self.reach != "workspace" {
-            bail!("nobody gave this work by hand; let the approval reach the workspace, with a time");
+            bail!("nobody gave this work by hand, so let the approval reach the workspace, with a time");
         }
         Ok(())
     }
@@ -149,7 +149,7 @@ impl Server {
     }
 
     /// The operation that a person names, for a session or for a directory.
-    fn named(&self, p: &Value) -> Result<(Op, String, String)> {
+    async fn named(&self, p: &Value) -> Result<(Op, String, String)> {
         let me = self.me.upgrade().context("shutting down")?;
         let session = if p["session"].is_string() {
             let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
@@ -175,22 +175,24 @@ impl Server {
             call_id: String::new(),
         };
         let op = match p["command"].as_str() {
-            Some(c) if !c.trim().is_empty() => grants::look_at(&ctx, "shell", &json!({"command": c.trim()}))?,
-            _ => grants::look_at(&ctx, p["tool"].as_str().context("name a command or a tool")?, &p["arguments"])?,
+            Some(c) if !c.trim().is_empty() => grants::look_at(&ctx, "shell", &json!({"command": c.trim()})).await?,
+            _ => {
+                grants::look_at(&ctx, p["tool"].as_str().context("name a command or a tool")?, &p["arguments"]).await?
+            }
         };
         Ok((op, session.id.clone(), grants::place(&session.workspace)))
     }
 
     /// What a grant would cover, before anybody decides on it.
-    pub(crate) fn check_grant(&self, p: &Value) -> Result<Value> {
-        let (op, session, workspace) = self.named(p)?;
+    pub(crate) async fn check_grant(&self, p: &Value) -> Result<Value> {
+        let (op, session, workspace) = self.named(p).await?;
         let mut v = op.json();
         (v["fingerprint"], v["session"], v["workspace"]) = (json!(grants::mark(&op)), json!(session), json!(workspace));
         Ok(v)
     }
 
-    pub(crate) fn add_grant(&self, p: &Value, by: &str) -> Result<Value> {
-        let (op, session, workspace) = self.named(p)?;
+    pub(crate) async fn add_grant(&self, p: &Value, by: &str) -> Result<Value> {
+        let (op, session, workspace) = self.named(p).await?;
         if p["fingerprint"] != grants::mark(&op).as_str() {
             bail!("this is not the operation that was shown; look at it again");
         }
@@ -312,13 +314,13 @@ impl Server {
         let waited = |i: &Value| i["approval"].as_str().map(String::from);
         // Who asked for what waits, so that the grant is for them.
         let mut asked = vec![];
-        for (i, _, covers) in &chosen {
+        for (i, op, covers) in &chosen {
             let who = match waited(i) {
                 Some(a) => serde_json::from_value::<Caller>(self.approval(&a)?["context"]["caller"].clone()).ok(),
                 None => None,
             };
             if let (Some(w), Some(_)) = (&who, covers) {
-                t.suits(w)?;
+                t.suits(w).with_context(|| op.summary.clone()).map_err(|e| anyhow::anyhow!("{e:#}"))?;
             }
             asked.push(who);
         }

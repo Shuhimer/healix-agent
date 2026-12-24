@@ -34,6 +34,8 @@ struct Row {
     no: bool,
     /// It may read more by itself than what it names.
     loads: bool,
+    /// Less reach would not cover who asked.
+    least: usize,
 }
 
 /// What the person chooses from.
@@ -73,6 +75,7 @@ impl Row {
             exact: i["grantable"] == true,
             no: false,
             loads: i["loads"] == true,
+            least: i["least"].as_u64().map_or(0, |n| (n as usize).min(REACH.len() - 1)),
         }
     }
 }
@@ -80,8 +83,13 @@ impl Row {
 impl Offer {
     /// With `typing`, Enter may be meant for something else.
     pub fn list(l: &Value, typing: bool) -> Self {
-        let rows = l["items"].as_array().into_iter().flatten().map(|i| Row::new(i, !typing)).collect();
-        Self::new(&l["id"], &l["fingerprint"], rows, false)
+        let mut rows: Vec<Row> = l["items"].as_array().into_iter().flatten().map(|i| Row::new(i, !typing)).collect();
+        // More reach for one of them would be more for all.
+        let least = rows.iter().map(|r| r.least).min().unwrap_or(0);
+        rows.iter_mut().for_each(|r| r.on &= r.least == least);
+        let mut o = Self::new(&l["id"], &l["fingerprint"], rows, false);
+        o.fit();
+        o
     }
     /// Of the request that waits, for more than this one time.
     pub fn approval(a: &Value) -> Self {
@@ -113,6 +121,15 @@ impl Offer {
             arm: Arm::default(),
             sent: false,
         }
+    }
+    /// Reach and time that cover who asked for what is chosen.
+    fn fit(&mut self) {
+        self.least = self.rows.iter().filter(|r| r.on).map(|r| r.least).max().unwrap_or(self.least);
+        self.reach = self.reach.max(self.least);
+        if self.reach == 2 && self.until == 0 {
+            self.until = 1;
+        }
+        self.until = self.until.min(self.most());
     }
     fn is(&self, open: &Value) -> bool {
         open["id"] == self.id.as_str() && open["fingerprint"] == self.fingerprint
@@ -157,7 +174,11 @@ impl Offer {
             }
             _ => return false,
         }
-        self.until = self.until.min(self.most());
+        if self.approval {
+            self.until = self.until.min(self.most());
+        } else {
+            self.fit();
+        }
         true
     }
 
@@ -410,10 +431,10 @@ impl Chat<'_> {
         self.print(dim(&m));
     }
     fn decide_grants(&self, method: &'static str, p: Value) {
-        let (link, tx) = (self.link.clone(), self.tx.clone());
+        let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
         tokio::spawn(async move {
             if let Err(e) = link.act(method, p).await {
-                let _ = tx.send(Msg::Print(red(&clean(&e.message))));
+                let _ = tx.send(Msg::Print(red(&lang.reason(&clean(&e.message)))));
                 let _ = tx.send(Msg::Unsent);
             }
         });
@@ -502,6 +523,48 @@ mod tests {
         for lang in [Lang::En, Lang::Ko] {
             let shown = text::strip_ansi(&o.text(lang, 200, 40));
             assert!(shown.contains("[-] R3 cargo publish") && shown.contains(&*lang.t("grant.rest")), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_a_schedule_begins_with_what_fits() {
+        let item =
+            |n: u64, least: u64| json!({"n": n, "summary": "x", "risk": "R3", "grantable": true, "least": least});
+        let of = |items: Value| Offer::list(&json!({"id": "l", "fingerprint": "f", "items": items}), false);
+        let p = of(json!([item(1, 2)])).answer().1;
+        assert_eq!(
+            (&p["reach"], &p["for_secs"], p["chosen"].as_array().unwrap().len()),
+            (&json!("workspace"), &json!(3600), 1)
+        );
+        // Beside work of a person it is not chosen beforehand, because more
+        // reach would count for all of it.
+        let mut o = of(json!([item(1, 0), item(2, 2), item(3, 1)]));
+        let p = o.answer().1;
+        assert_eq!(
+            (&p["reach"], &p["until"], p["chosen"].as_array().unwrap().len()),
+            (&json!("session"), &json!("work"), 1)
+        );
+        o.step(true);
+        o.key(' ');
+        for _ in 0..4 {
+            let p = o.answer().1;
+            assert!(p["reach"] == "workspace" && p["for_secs"].is_u64(), "{p}");
+            o.key('w');
+        }
+        assert_eq!(of(json!([item(3, 1)])).answer().1["reach"], "subagents");
+    }
+
+    #[test]
+    fn what_the_server_refuses_is_told_in_the_language() {
+        for m in [
+            "x: a subagent asked for this, so let the approval reach subagents",
+            "nobody gave this work by hand, so let the approval reach the workspace, with a time",
+            "terraform apply: it can read files that are not compared, so choose this work or a time",
+            "this list was changed or answered meanwhile; look at it again",
+            "this work is part of one session; choose a time",
+            "the time must be in the future",
+        ] {
+            assert_eq!(Lang::detect(&Lang::Ko.reason(m)), Lang::Ko, "{m}");
         }
     }
 

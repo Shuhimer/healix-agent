@@ -1208,6 +1208,10 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
         let text = if v[k].is_null() { s(c, k) } else { s(v, k) };
         add(k, if k == "reason" { ui.lang.reason(&text) } else { text }, Tone::Plain);
     }
+    // It can be approved for the whole work here too.
+    if c["loads"] == true && crate::app::for_this_work(v).is_some() {
+        add("files", ui.t("grant.loads"), Tone::Warn);
+    }
     let args = match &v["args"] {
         Value::String(a) => serde_json::from_str::<Value>(a).unwrap_or_else(|_| v["args"].clone()),
         a => a.clone(),

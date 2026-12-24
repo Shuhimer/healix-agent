@@ -812,7 +812,7 @@ impl Runtime {
             Decision::Allow => None,
             Decision::Deny { reason } => Some(refusal(&reason, s)),
             Decision::Ask { risk, reason, always } => {
-                let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason);
+                let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason).await;
                 let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
                 let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
                 if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
@@ -988,8 +988,9 @@ impl Runtime {
                 Prep::Answer(o) => o,
                 Prep::Run { tool, exec_id, summary, granted, .. } => {
                     if granted
-                        && let Some(why) =
-                            self.start_granted(&self.ctx(s, ui, cancel, &p.call), &tool, &p.call.arguments, &exec_id)?
+                        && let Some(why) = self
+                            .start_granted(&self.ctx(s, ui, cancel, &p.call), &tool, &p.call.arguments, &exec_id)
+                            .await?
                     {
                         let sql = "UPDATE tool_executions SET status='denied', finished_at=?2 WHERE id=?1";
                         self.db.exec(sql, params![exec_id, now()])?;
