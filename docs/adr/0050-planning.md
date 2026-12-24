@@ -16,6 +16,11 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
   was, so there is nothing to restore after a yes.
 - It is looked at again right before a call runs. An approval from before planning, a
   hook or an allow rule does not help.
+- What changes or leaves something is denied also where `read_only` permits it: stopping
+  a process, a memory, a schedule, a monitor, an incident, a message to somebody. The steps
+  that the model notes for itself (`task_create`) stay possible.
+- A subagent never exceeds what applies to the session above it at that moment, however
+  deep it is and however that level changed. A session reaches only its own subagents.
 - Subagents share the state of their parent. One that starts meanwhile is read-only for
   good, because nobody has agreed to what it was told to do. One from before may
   do again what it could when planning ends.
@@ -27,15 +32,29 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
   a changed mode, both from an operator. `plan.answer` names the plan by id and
   fingerprint. An answer and a changed mode come one after the other; what comes second
   finds the plan closed. The new state is stored before the model hears of it.
+- A plan with a character that would not be seen, or that rearranges the text around it,
+  is not shown; the model is told which one and where. Joiners are fine inside emoji and
+  between letters of scripts that need them. The terminal shows what stands behind the
+  marks of a block of code, links as they are, and stars that may belong to a path. If
+  it does not have the text, or not such a text, it offers no yes.
 - Yes goes back to the profile from before. Accepting edits is a separate yes, offered
   only where it is more than what was permitted. The list starts at the yes that asks
-  before changes, and at no if the profile is `autonomous`.
+  before changes. It starts at no if a yes permits edits without asking, or if somebody was
+  typing when the plan came.
+- A yes that asks forgets that edits were allowed for the session.
 - Calls in the same answer of the model after a plan do not run. They were made without
   knowing the answer.
 - Work that nobody follows (`run`, background, schedules) gets no answer. Its plan is its
   result, and the session plans on.
 - `defaultMode: "plan"` begins new conversations with planning. The profile after it
-  is that of `healix.policy.profile`. Sessions that the daemon starts by itself keep
+  is that of `healix.policy.profile`. Without that key it is `read_only`, because `plan`
+  alone used to mean just that, and an update must not loosen what somebody has set.
+  A yes then changes nothing, and the person is told which setting to add. `init` and
+  `config import` write both when the person chooses planning now.
+- Whoever changes the mode to more than applies needs control of the session, as for
+  an answer. Any operator may lower it, because stopping something must not have to wait.
+- A task that waits for a person takes no place from others. After the answer it waits
+  for a place, before those that are queued. Sessions that the daemon starts by itself keep
   their profile.
 - An older client is told `read_only`, which is what applies, and sees the plan as a
   question. Its answer never agrees; it says what should be different. A newer client
@@ -54,14 +73,14 @@ profile and say so. `permissions.defaultMode: "plan"` meant that profile.
 
 ## Consequences
 
-Settings with `defaultMode: "plan"`, also those that `init --policy read-only` wrote
-before 0.1.4, now lead to planning, and a person can agree to changes. For what must
-never change something, set `healix.policy.profile` to `read_only`; `init` writes that now.
+Settings that `init --policy read-only` wrote before 0.1.4 have only
+`defaultMode: "plan"`. Conversations now begin with planning there, and still change
+nothing. `init` writes `healix.policy.profile` now.
 
 A program that already ran when planning began runs on.
 
 Hooks and the program of the status line get `plan` only while planning, and `dontAsk`
 for `read_only`.
 
-What a session accepted is in memory, as before. Agreeing with accepted edits and
+What a session accepted is in memory, as before, also while it plans. Agreeing with accepted edits and
 restarting the daemon leads to a session that asks.

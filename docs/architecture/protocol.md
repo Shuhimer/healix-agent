@@ -63,7 +63,9 @@ ends that and leaves the files as they are.
 `session.update` with `planning` begins or ends planning (capability `plan`); a
 `permission` ends it as well. Meanwhile a session says `planning`, `permission` is
 `read_only`, and `permission_after` is what applies afterwards. A plan is a question
-with `plan`: its `text`, `fingerprint`, `permission_after` and `can_accept_edits`.
+with `plan`: its `text`, `fingerprint`, `permission_after`, `can_accept_edits`,
+`asks_after` (whether edits are asked about after a yes) and `limited_by` (the setting that
+keeps a yes from having an effect). What permits more needs control of the session.
 `plan.answer` repeats the `id` and `fingerprint` with `answer` = `yes`, `accept_edits` or
 `no`, and `text` for what should be different. `question.answer` never agrees to a plan;
 without a text it says that nobody is there. `input.resolved` tells the answer in `plan`,

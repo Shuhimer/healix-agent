@@ -65,13 +65,21 @@ without one would be less safe than what the file asks for.
 | --- | --- |
 | `default` | `interactive`: asks before changes |
 | `acceptEdits` | the same, but edits in the workspace do not ask |
-| `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies. |
+| `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies; without that key it is `read_only`, so that a yes changes nothing. |
 | `auto` | `autonomous`: bounded changes in the workspace run, more asks |
 | `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
 | `dontAsk` | what would ask is refused |
 
 For a session that never changes anything, set `healix.policy.profile` to `read_only`
-and leave `defaultMode` out. Until 0.1.3 `plan` meant that.
+and leave `defaultMode` out. Until 0.1.3 `plan` meant that, so `plan` alone still
+permits no changes. To have plans carried out, write both:
+
+```json
+{"permissions": {"defaultMode": "plan"}, "healix": {"policy": {"profile": "interactive"}}}
+```
+
+`healix init --policy plan` and `healix config import` do that. `healix doctor` and
+`healix config validate` say when the profile is missing.
 
 ### Permission rules
 
@@ -378,7 +386,7 @@ A list of objects.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `max_sessions` | `64` |  |
-| `max_running_tasks` | `6` |  |
+| `max_running_tasks` | `6` | A task that waits for an answer to a question or a plan does not count. After the answer it waits until there is room. |
 | `reserved_tasks` | `2` | Slots only `critical` and `high` tasks may use. |
 | `max_queued_tasks` | `500` |  |
 | `max_llm_requests` | `8` | Simultaneous requests across all model providers. |
