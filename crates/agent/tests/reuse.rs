@@ -27,6 +27,8 @@ struct Case {
     real: usize,
     output: usize,
     instructions: usize,
+    /// Directories that the files are in, each with its own instructions.
+    dirs: usize,
     /// Bytes for a token.
     per: usize,
     /// Files that the model reads in one answer, and their lines.
@@ -49,6 +51,7 @@ const CASE: Case = Case {
     real: 0,
     output: 4096,
     instructions: 0,
+    dirs: 0,
     per: 4,
     files: 1,
     lines: 200,
@@ -68,6 +71,10 @@ struct Request {
     results: bool,
 }
 type Log = Arc<Mutex<Vec<Request>>>;
+
+fn place(c: Case, i: usize) -> String {
+    if c.dirs == 0 { format!("f{i}.txt") } else { format!("d{}/f{i}.txt", i % c.dirs) }
+}
 
 async fn serve(c: Case) -> (String, Log) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -102,7 +109,7 @@ async fn serve(c: Case) -> (String, Log) {
             let refused = tokens + answer > real || n == c.blocked;
             let calls: Vec<Value> = (0..c.files)
                 .map(|i| {
-                    let path = json!({"path": format!("f{}.txt", (n * c.files + i) % 40)}).to_string();
+                    let path = json!({"path": place(c, (n * c.files + i) % 40)}).to_string();
                     json!({"id": format!("c{n}_{i}"), "type": "function", "function": {"name": "read", "arguments": path}})
                 })
                 .collect();
@@ -146,9 +153,14 @@ async fn work(c: Case) -> Seen {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("ws");
     std::fs::create_dir_all(&ws).unwrap();
+    for d in 0..c.dirs {
+        std::fs::create_dir_all(ws.join(format!("d{d}"))).unwrap();
+        let text = format!("Rule of place {d}. {}", "Follow it here. ".repeat(60));
+        std::fs::write(ws.join(format!("d{d}/AGENTS.md")), text).unwrap();
+    }
     for i in 0..40 {
         let text = format!("line {i} of a file with something\n").repeat(c.lines);
-        std::fs::write(ws.join(format!("f{i}.txt")), text).unwrap();
+        std::fs::write(ws.join(place(c, i)), text).unwrap();
     }
     std::fs::write(ws.join("AGENTS.md"), "Follow the rule. ".repeat(c.instructions / 17)).unwrap();
     let text = format!(
@@ -175,6 +187,12 @@ async fn work(c: Case) -> Seen {
         }
         // A service with enough memory has the latest requests.
         let t = &r.text;
+        for d in 0..c.dirs {
+            let n = t.matches(&format!("Rule of place {d}. ")).count();
+            // Once a file of it was read, and then in every request.
+            let read = log[..i].iter().any(|o| !o.refused && o.text.contains(&format!("d{d}/f")));
+            assert!(n <= 1 && (n == 1 || !read || r.summary), "{d} is there {n} times in request {i}: {c:?}");
+        }
         let common = |o: &Request| o.text.bytes().zip(t.bytes()).take_while(|(a, b)| a == b).count();
         let best = log[..i].iter().rev().take(8).map(common).max().unwrap_or(0);
         (sent, known, since) = (sent + t.len(), known + best, since + 1);
@@ -214,6 +232,8 @@ async fn a_service_can_reuse_most_of_long_work() {
         // Six large results at once.
         Case { said: 128_000, files: 6, lines: 1000, share: 0.5, apart: 3, ..CASE },
         CASE,
+        Case { dirs: 8, share: 0.75, apart: 4, ..CASE },
+        Case { said: 128_000, dirs: 8, share: 0.93, apart: 15, ..CASE },
         Case { instructions: 16_000, per: 3, apart: 4, ..CASE },
         Case { per: 6, apart: 9, ..CASE },
         Case { files: 6, lines: 1000, share: 0.5, apart: 2, ..CASE },

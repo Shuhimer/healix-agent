@@ -969,3 +969,150 @@ async fn the_whole_request_counts_for_the_room() {
     let share = (u.shorten_at as f64 - room * 0.75) / (tools as f64 * 0.25);
     assert!((1.0..2.0).contains(&share) && (u.shorten_at as f64) < room, "{u:?}");
 }
+
+/// What the conversation of `v` says, without the instructions at its beginning.
+fn said(v: &Value) -> String {
+    v["messages"].as_array().unwrap()[1..].iter().map(Value::to_string).collect()
+}
+
+#[tokio::test]
+async fn instructions_further_down_are_told_once_at_the_end() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            Some(("new", path)) => call("write", json!({"path": path, "content": "x"})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let write = |p: &str, t: &str| {
+        std::fs::create_dir_all(ws.join(p).parent().unwrap()).unwrap();
+        std::fs::write(ws.join(p), t).unwrap();
+    };
+    for (p, t) in [
+        (".git/HEAD", ""),
+        ("AGENTS.md", "TOP RULE"),
+        ("api/AGENTS.md", "API RULE @more.md"),
+        ("api/more.md", "API MORE"),
+        ("api/x.txt", "x"),
+        ("api/v1/CLAUDE.md", "V1 RULE"),
+        ("api/v1/x.txt", "x"),
+        ("web/AGENTS.md", "WEB RULE"),
+        ("plain/x.txt", "x"),
+        (".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Looks at changes.\n---\nYou review."),
+    ] {
+        write(p, t);
+    }
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let sent = || seen.lock().unwrap().last().unwrap().clone();
+    let count = |v: &Value, w: &str| v["messages"].to_string().matches(w).count();
+
+    turn(&rt, &s, "hello").await;
+    let first = sent()["messages"][0].to_string();
+    assert!(first.contains("TOP RULE") && first.contains("- reviewer: Looks at changes."), "{first}");
+    assert!(!first.contains("API RULE"));
+    turn(&rt, &s, "open plain/x.txt").await;
+    // Told right after the result, before the model goes on.
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let v = sent();
+    assert!(last(&v).to_string().contains("V1 RULE"), "{}", said(&v));
+    assert!(said(&v).find("API RULE").unwrap() < said(&v).find("V1 RULE").unwrap(), "the nearest is last");
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "new web/new.txt").await;
+    // A definition that comes later, and rules that change or go.
+    write(".claude/agents/tester.md", "---\nname: tester\ndescription: Runs tests.\n---\nYou test.");
+    write("api/AGENTS.md", "API OTHER");
+    std::fs::remove_file(ws.join("web/AGENTS.md")).unwrap();
+    turn(&rt, &s, "go on").await;
+    turn(&rt, &s, "go on").await;
+    let v = sent();
+    for (w, n) in [("API RULE", 1), ("API MORE", 1), ("API OTHER", 1), ("V1 RULE", 1), ("WEB RULE", 1), ("Runs tests.", 1)]
+    {
+        assert_eq!(count(&v, w), n, "{w}: {}", v["messages"]);
+    }
+    assert!(said(&v).contains("no longer applies") && said(&v).contains("in web/"), "{}", said(&v));
+
+    // After a restart, and in a copy.
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    let id = s.id.clone();
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let chat = seen.lock().unwrap().clone();
+    for w in chat.windows(2) {
+        assert_eq!(goes_on(&w[0], &w[1], "conversation"), 0);
+    }
+    let copy = rt.open(&copy).unwrap();
+    turn(&rt, &copy, "open api/x.txt").await;
+    goes_on(&chat[chat.len() - 3], &sent(), "copy");
+    assert_eq!(count(&sent(), "API OTHER"), 1);
+
+    // Compacted: what was told is not in the conversation any more, but known.
+    for n in 0..6 {
+        turn(&rt, &s, &format!("go on {n}")).await;
+    }
+    let cancel = CancellationToken::new();
+    context::compact(&rt, &s, "default", Some(""), &cancel).await.unwrap().unwrap();
+    // The program ends right after it.
+    drop((s, copy, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let from = seen.lock().unwrap().len();
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let v = sent();
+    let first = v["messages"][0].to_string();
+    assert!(first.contains("API OTHER") && first.contains("V1 RULE") && first.contains("Runs tests."), "{first}");
+    assert_eq!((count(&v, "API OTHER"), count(&v, "V1 RULE"), count(&v, "WEB RULE")), (1, 1, 0), "not told again");
+    let chat = seen.lock().unwrap()[from..].to_vec();
+    chat.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "after compacting"));
+    // What changes now is still told.
+    write("api/v1/CLAUDE.md", "V1 CHANGED");
+    turn(&rt, &s, "go on").await;
+    goes_on(&v, &sent(), "a change after compacting");
+    assert!(said(&sent()).contains("V1 CHANGED"));
+}
+
+#[tokio::test]
+async fn compacting_does_not_repeat_the_instructions_that_it_keeps() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "x").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    for n in 0..5 {
+        turn(&rt, &s, &format!("say {n}")).await;
+    }
+    turn(&rt, &s, "open api/x.txt").await;
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    for _ in 0..2 {
+        turn(&rt, &s, "open ./api/x.txt").await;
+        let v = seen.lock().unwrap().last().unwrap().clone();
+        assert!(v["messages"].to_string().contains("THE SUMMARY"));
+        assert_eq!(v["messages"].to_string().matches("API RULE").count(), 1, "{}", v["messages"]);
+    }
+    // Before the place where it was told, it is not known, and told again.
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "open api/x.txt")).unwrap();
+    turn(&rt, &s, "say it").await;
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert_eq!(all().matches("API RULE").count(), 0, "{}", all());
+    turn(&rt, &s, "open api/x.txt").await;
+    assert_eq!(all().matches("API RULE").count(), 1, "{}", all());
+}
