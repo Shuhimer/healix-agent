@@ -19,6 +19,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A backup of the database is one file that only its owner can read. No
   `.partial-shm` and `.partial-wal` stay beside the database, and those that
   0.1.3 left are removed.
+- Two programs that open an old database at the same moment after an update do not
+  replace the backup from before the update.
+- `db restore` also takes what a crash left in the `-wal` file of a backup.
 - Settings that cannot be read, for example in another encoding, are not replaced
   by a command that changes one of them.
 - `config import` works when the other agent has no MCP servers.

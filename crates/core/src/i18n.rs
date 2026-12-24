@@ -92,16 +92,21 @@ impl Lang {
         if let Some(rest) = reason.strip_prefix("elevated privileges; ") {
             return Some(format!("{}; {}", self.t("reason.elevated_privileges"), self.reason(rest)));
         }
-        self.phrase(reason).or_else(|| {
+        // The names in a reason are the choice of the model. They must not make
+        // a warning look like something else, so the fixed end counts first.
+        self.fixed(reason)
             // `python3: not known to be read-only`
-            let named = reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.phrase(r)?)));
+            .or_else(|| reason.rsplit_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.fixed(r)?))))
+            .or_else(|| self.varying(reason))
+            .or_else(|| reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.varying(r)?))))
             // What a hook added stays after the reason.
-            named.or_else(|| reason.split_once("; ").and_then(|(a, b)| Some(format!("{}; {b}", self.known_reason(a)?))))
-        })
+            .or_else(|| {
+                let (a, b) = reason.split_once("; ").filter(|(a, _)| !a.starts_with("read-only"))?;
+                Some(format!("{}; {b}", self.known_reason(a)?))
+            })
     }
 
-    /// One phrase: a fixed one, or one with a part that varies.
-    fn phrase(self, s: &str) -> Option<String> {
+    fn fixed(self, s: &str) -> Option<String> {
         let mut key = String::from("reason.");
         for c in s.chars() {
             if c.is_ascii_alphanumeric() {
@@ -111,15 +116,18 @@ impl Lang {
             }
         }
         let key = key.trim_end_matches('_');
-        if EN.get(key).is_some_and(|v| v == s) {
-            return Some(self.t(key));
-        }
-        EN.iter().filter(|(k, _)| k.starts_with("reason.")).find_map(|(k, v)| {
+        EN.get(key).filter(|v| *v == s).map(|_| self.t(key))
+    }
+
+    /// A phrase with a part that varies, if there is no doubt which one it is.
+    fn varying(self, s: &str) -> Option<String> {
+        let mut all = EN.iter().filter(|(k, _)| k.starts_with("reason.")).filter_map(|(k, v)| {
             let (before, rest) = v.split_once('{')?;
             let (name, after) = rest.split_once('}')?;
             let value = s.strip_prefix(before)?.strip_suffix(after).filter(|v| !v.is_empty())?;
             Some(self.tf(k, &[(name, value)]))
-        })
+        });
+        all.next().filter(|_| all.next().is_none())
     }
 
     /// The short result that the daemon gives of a call, such as `10 lines`.
@@ -141,7 +149,24 @@ impl Lang {
 
     /// Translate and substitute `{name}` placeholders.
     pub fn tf(self, key: &str, args: &[(&str, &str)]) -> String {
-        args.iter().fold(self.t(key), |s, (k, v)| s.replace(&format!("{{{k}}}"), v))
+        let text = self.t(key);
+        let (mut out, mut rest) = (String::new(), text.as_str());
+        // In one pass: a value may itself contain braces.
+        while let Some((before, after)) = rest.split_once('{') {
+            out.push_str(before);
+            let hole = after.split_once('}').and_then(|(k, r)| Some((args.iter().find(|a| a.0 == k)?.1, r)));
+            match hole {
+                Some((v, r)) => {
+                    out.push_str(v);
+                    rest = r;
+                }
+                None => {
+                    out.push('{');
+                    rest = after;
+                }
+            }
+        }
+        out + rest
     }
 }
 
@@ -183,6 +208,16 @@ mod tests {
             assert!(t != s && t.contains(has) && Lang::detect(&t) == Lang::Ko, "{s}: {t}");
             assert_eq!(Lang::En.reason(s), s);
         }
+        // Names that a model could choose do not hide the warning.
+        let odd = "operator rule for ls/x is not in a system directory";
+        assert_eq!(ko(odd), odd);
+        let unknown = ko("not known to be read-only");
+        for s in ["operator rule for curl", "read-only; a: b"] {
+            assert_eq!(ko(&format!("{s}: not known to be read-only")), format!("{s}: {unknown}"));
+        }
+        assert_eq!(ko("read-only; something new"), "read-only; something new");
+        let two = Lang::En.tf("chat.note.rewound", &[("prompt", "use {n} here"), ("n", "3")]);
+        assert!(two.contains("use {n} here"), "{two}");
         for s in ["", "a reason of a newer daemon", "tool: something new; and more", "changes a file now"] {
             assert_eq!(ko(s), s);
         }

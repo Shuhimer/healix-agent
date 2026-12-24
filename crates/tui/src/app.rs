@@ -1574,7 +1574,15 @@ impl Ui {
         let mut v: Vec<(usize, usize, &(String, Pick))> = all
             .iter()
             .enumerate()
-            .filter_map(|(i, x)| Some((rows::fuzzy(&want, &x.0.to_lowercase())?, i, x)))
+            .filter_map(|(i, x)| {
+                let shown = rows::fuzzy(&want, &x.0.to_lowercase());
+                // The word of the protocol finds it in every language.
+                let state = || match &x.1 {
+                    Pick::Session(r) => rows::fuzzy(&want, &str(&self.item(r), "state")),
+                    _ => None,
+                };
+                Some((shown.or_else(state)?, i, x))
+            })
             .collect();
         v.sort_by_key(|x| (x.0, x.1));
         if want.is_empty() {

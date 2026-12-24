@@ -45,6 +45,9 @@ impl Db {
             private(path)?;
         }
         let db = Self::init(conn, path.into(), existed)?;
+        if existed {
+            db.tidy();
+        }
         Ok(db)
     }
 
@@ -113,7 +116,7 @@ impl Db {
         }
         if existed && current > 0 {
             let dest = self.path.with_extension(format!("pre-v{}.bak", MIGRATIONS.len()));
-            self.backup(&dest).context("backing up before migration")?;
+            self.backup_of(&dest, Some(current)).context("backing up before migration")?;
         }
         self.tx(|c| {
             // Another process may have migrated while this one waited for the lock.
@@ -283,45 +286,46 @@ impl Db {
     // ---- maintenance ----
 
     pub fn backup(&self, dest: &Path) -> Result<()> {
+        self.backup_of(dest, None).map(|_| ())
+    }
+
+    /// Back up, but only if the database still has this schema: another
+    /// process may have changed it, and its backup must not be replaced.
+    fn backup_of(&self, dest: &Path, schema: Option<usize>) -> Result<bool> {
+        if dest.is_dir() {
+            bail!("{} is a directory", dest.display());
+        }
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        self.remove_leftovers();
-        let tmp = dest.with_extension("partial");
-        remove_database(&tmp);
-        let copied = self.copy_to(&tmp);
-        if let Err(e) = copied {
+        remove_abandoned(dest);
+        let tmp = beside(dest, &format!(".{}{PARTIAL}", new_id("copy")));
+        let done = self.with(|c| Ok(copy(c, &tmp))).flatten().and_then(|version| {
+            if schema.is_some_and(|s| s != version) {
+                return Ok(false);
+            }
+            // Of a backup that is replaced: SQLite would apply them to the new one.
+            for f in sidecars(dest) {
+                let _ = std::fs::remove_file(f);
+            }
+            std::fs::rename(&tmp, dest).with_context(|| dest.display().to_string())?;
+            Ok(true)
+        });
+        if !matches!(done, Ok(true)) {
             remove_database(&tmp);
-            return Err(e);
         }
-        // Of a backup that is replaced: SQLite would apply them to the new one.
-        for f in sidecars(dest) {
-            let _ = std::fs::remove_file(f);
-        }
-        std::fs::rename(&tmp, dest)?;
-        Ok(())
+        done
     }
 
-    /// A checked copy of the database that is one file and only for its owner.
-    fn copy_to(&self, to: &Path) -> Result<()> {
-        // Empty is a valid database; this way its content is never open to others.
-        create_private(to)?;
-        self.with(|c| c.backup("main", to, None::<fn(rusqlite::backup::Progress)>))?;
-        // The copy is in WAL mode like its source, so that even reading it
-        // leaves files beside it. Leaving that mode moves all into the one file.
-        let c = Connection::open(to)?;
-        let mode: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
-        if mode != "delete" {
-            bail!("{} could not be made a single file ({mode})", to.display());
-        }
-        c.close().map_err(|(_, e)| e)?;
-        check_file(to)
-    }
-
-    /// 0.1.3 left the helper files of its check beside the database. Only
-    /// these exact names, and nothing that could hold data.
-    fn remove_leftovers(&self) {
+    /// What 0.1.3 left beside the database: helper files of its check, and
+    /// backups that others could read. Only exact names, and nothing that
+    /// could hold data is removed.
+    fn tidy(&self) {
         for v in 1..=latest_version() {
+            let bak = self.path.with_extension(format!("pre-v{v}.bak"));
+            if bak.is_file() {
+                let _ = private(&bak);
+            }
             let partial = self.path.with_extension(format!("pre-v{v}.partial"));
             if partial.exists() {
                 continue;
@@ -338,15 +342,22 @@ impl Db {
     /// beside it. Nothing else may have the database open.
     pub fn restore(path: &Path, from: &Path) -> Result<PathBuf> {
         check_file(from)?;
-        let stamp = now().replace([':', '.'], "-");
-        let kept = path.with_extension(format!("replaced-{stamp}.db"));
-        for ext in ["", "-wal", "-shm"] {
-            let f = PathBuf::from(format!("{}{ext}", path.display()));
-            if f.exists() {
-                std::fs::rename(&f, format!("{}{ext}", kept.display()))?;
+        // Copied by SQLite, because the newest part may be in a file beside it.
+        let tmp = beside(path, &format!(".{}{PARTIAL}", new_id("copy")));
+        let kept = path.with_extension(format!("replaced-{}.db", now().replace([':', '.'], "-")));
+        let done = Connection::open(from).map_err(Into::into).and_then(|c| copy(&c, &tmp)).and_then(|_| {
+            for ext in ["", "-wal", "-shm"] {
+                let f = beside(path, ext);
+                if f.exists() {
+                    std::fs::rename(&f, beside(&kept, ext))?;
+                }
             }
+            Ok(std::fs::rename(&tmp, path)?)
+        });
+        if done.is_err() {
+            remove_database(&tmp);
         }
-        std::fs::copy(from, path)?;
+        done?;
         Self::open(path)?;
         Ok(kept)
     }
@@ -431,11 +442,47 @@ fn create_private(path: &Path) -> Result<()> {
 
 /// The files that SQLite may put beside a database.
 fn sidecars(path: &Path) -> [PathBuf; 3] {
-    ["-wal", "-shm", "-journal"].map(|e| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(e);
-        name.into()
-    })
+    ["-wal", "-shm", "-journal"].map(|e| beside(path, e))
+}
+
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
+/// End of the name of a copy that is being written. The rest is different for
+/// each, because several processes may start at the same time.
+const PARTIAL: &str = ".partial";
+
+/// Copies for this file whose process was ended a day ago or earlier.
+fn remove_abandoned(dest: &Path) {
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else { return };
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = f.file_name();
+        let ours = file.to_str().and_then(|n| n.strip_prefix(name)?.strip_prefix(".copy_")?.strip_suffix(PARTIAL));
+        let old = || f.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if ours.is_some() && old().is_some_and(|t| t > Duration::from_secs(86_400)) {
+            remove_database(&f.path());
+        }
+    }
+}
+
+/// A checked copy of a database that is one file and only for its owner.
+/// Returns its schema.
+fn copy(from: &Connection, to: &Path) -> Result<usize> {
+    // Empty is a valid database; this way its content is never open to others.
+    create_private(to)?;
+    from.backup("main", to, None::<fn(rusqlite::backup::Progress)>)?;
+    // The copy is in WAL mode like its source, so that even reading it
+    // leaves files beside it. Leaving that mode moves all into the one file.
+    let c = Connection::open(to)?;
+    let mode: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    if mode != "delete" {
+        bail!("{} could not be made a single file ({mode})", to.display());
+    }
+    c.close().map_err(|(_, e)| e)?;
+    check_file(to)
 }
 
 fn remove_database(path: &Path) {
@@ -445,14 +492,14 @@ fn remove_database(path: &Path) {
     }
 }
 
-fn check_file(path: &Path) -> Result<()> {
+fn check_file(path: &Path) -> Result<usize> {
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let r: String = c.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).context("not a valid database")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if r != "ok" || v == 0 {
         bail!("{} is not a usable backup ({r}, schema {v})", path.display());
     }
-    Ok(())
+    Ok(v as usize)
 }
 
 fn audit_hash(prev: &str, at: &str, actor: &str, action: &str, target: &str, detail: &str) -> String {
@@ -759,12 +806,16 @@ mod tests {
         db.backup(&b).unwrap();
         db.backup(&b).unwrap();
         assert_eq!(files_in(&out), ["healix.pre-v8.bak"]);
-        let left = files_in(dir.path());
+        std::fs::write(dir.path().join("healix.pre-v7.bak"), "").unwrap();
+        Db::open(&p).unwrap();
+        let left: Vec<String> = files_in(dir.path()).into_iter().filter(|f| f != "healix.pre-v7.bak").collect();
         assert!(!left.iter().any(|f| f.starts_with("healix.pre-v8.")), "{left:?}");
         assert!(left.contains(&"healix.pre-v99.partial-shm".into()) && left.contains(&"a-shm".into()), "{left:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let old = std::fs::metadata(dir.path().join("healix.pre-v7.bak")).unwrap().permissions();
+            assert_eq!(old.mode() & 0o777, 0o600, "a backup of 0.1.3 could be read by others");
             assert_eq!(std::fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // The header says that nothing is kept beside it.
@@ -783,5 +834,60 @@ mod tests {
         db.exec("PRAGMA user_version=0", []).unwrap();
         assert!(db.backup(&out.join("x.bak")).is_err());
         assert_eq!(files_in(&out), Vec::<String>::new());
+    }
+
+    #[test]
+    fn several_can_open_an_old_database_at_once() {
+        for round in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("healix.db");
+            {
+                let c = Connection::open(&p).unwrap();
+                c.execute_batch(MIGRATIONS[0]).unwrap();
+                c.execute_batch("PRAGMA user_version=1; CREATE TABLE fill(x); PRAGMA journal_mode=WAL;").unwrap();
+                c.execute_batch(
+                    "WITH n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+                     INSERT INTO fill SELECT hex(randomblob(1000)) FROM n",
+                )
+                .unwrap();
+            }
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for i in 0..4 {
+                    let (p, start) = (&p, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        std::thread::sleep(Duration::from_millis(i * round * 5));
+                        let db = Db::open(p).unwrap_or_else(|e| panic!("round {round}, {i}: {e:#}"));
+                        assert_eq!(db.schema_version().unwrap(), latest_version());
+                    });
+                }
+            });
+            let bak = p.with_extension(format!("pre-v{}.bak", latest_version()));
+            assert_eq!(check_file(&bak).unwrap(), 1, "the backup is from before the change");
+            assert!(!files_in(dir.path()).iter().any(|f| f.contains("partial")));
+        }
+    }
+
+    #[test]
+    fn restoring_takes_what_is_only_in_the_log_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, live, from) = (dir.path().join("a.db"), dir.path().join("live.db"), dir.path().join("from.db"));
+        Db::open(&p).unwrap();
+        let db = Db::open(&live).unwrap();
+        db.exec("PRAGMA wal_autocheckpoint=0", []).ok();
+        db.set("k", "newest").unwrap();
+        // As a crash leaves them.
+        for e in ["", "-wal"] {
+            std::fs::copy(beside(&live, e), beside(&from, e)).unwrap();
+        }
+        assert!(std::fs::metadata(beside(&from, "-wal")).unwrap().len() > 0);
+        Db::restore(&p, &from).unwrap();
+        assert_eq!(Db::open(&p).unwrap().get("k").unwrap().as_deref(), Some("newest"));
+        // What cannot be replaced leaves no copy.
+        let d = dir.path().join("dir.bak");
+        std::fs::create_dir(&d).unwrap();
+        assert!(db.backup(&d).is_err());
+        assert!(!files_in(dir.path()).iter().any(|f| f.contains("partial")));
     }
 }
