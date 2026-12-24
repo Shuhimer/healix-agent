@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 /// How long after the main process exits its output pipes may stay open.
 const PIPE_GRACE: Duration = Duration::from_millis(500);
 /// Time between the polite and the forced termination signal.
-/// How long a program may take to end after it was asked to.
 const TERM_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]

@@ -115,7 +115,12 @@ impl Db {
             return Ok(());
         }
         if existed && current > 0 {
-            let dest = self.path.with_extension(format!("pre-v{}.bak", MIGRATIONS.len()));
+            let mut dest = self.path.with_extension(format!("pre-v{}.bak", MIGRATIONS.len()));
+            // One from an earlier update stays, for example when an old backup
+            // was restored since.
+            if check_file(&dest).is_ok() {
+                dest.set_extension(format!("{}.bak", now().replace([':', '.'], "-")));
+            }
             self.backup_of(&dest, Some(current)).context("backing up before migration")?;
         }
         self.tx(|c| {
@@ -295,6 +300,10 @@ impl Db {
         if dest.is_dir() {
             bail!("{} is a directory", dest.display());
         }
+        // The daemon would go on writing to a file that nobody finds any more.
+        if dest.canonicalize().is_ok_and(|d| self.path.canonicalize().is_ok_and(|p| p == d)) {
+            bail!("{} is the database itself", dest.display());
+        }
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -345,20 +354,13 @@ impl Db {
         // Copied by SQLite, because the newest part may be in a file beside it.
         let tmp = beside(path, &format!(".{}{PARTIAL}", new_id("copy")));
         let kept = path.with_extension(format!("replaced-{}.db", now().replace([':', '.'], "-")));
-        let done = Connection::open(from).map_err(Into::into).and_then(|c| copy(&c, &tmp)).and_then(|_| {
-            for ext in ["", "-wal", "-shm"] {
-                let f = beside(path, ext);
-                if f.exists() {
-                    std::fs::rename(&f, beside(&kept, ext))?;
-                }
-            }
-            Ok(std::fs::rename(&tmp, path)?)
-        });
-        if done.is_err() {
+        remove_abandoned(path);
+        let copied = Connection::open(from).map_err(Into::into).and_then(|c| copy(&c, &tmp));
+        if let Err(e) = copied.and_then(|_| replace(path, &tmp, &kept)) {
             remove_database(&tmp);
+            return Err(e);
         }
-        done?;
-        Self::open(path)?;
+        Self::open(path).with_context(|| format!("the previous database is {}", kept.display()))?;
         Ok(kept)
     }
 
@@ -443,6 +445,30 @@ fn create_private(path: &Path) -> Result<()> {
 /// The files that SQLite may put beside a database.
 fn sidecars(path: &Path) -> [PathBuf; 3] {
     ["-wal", "-shm", "-journal"].map(|e| beside(path, e))
+}
+
+/// Put `new` in the place of the database at `path`, which is kept as `kept`,
+/// or leave everything as it was.
+fn replace(path: &Path, new: &Path, kept: &Path) -> Result<()> {
+    let mut moved = vec![];
+    // The log first: without its database nothing would apply or discard it.
+    let done = ["-wal", "-shm", ""]
+        .iter()
+        .map(|e| (beside(path, e), beside(kept, e)))
+        .filter(|(from, _)| from.exists())
+        .try_for_each(|(from, to)| {
+            std::fs::rename(&from, &to)?;
+            moved.push((from, to));
+            Ok(())
+        })
+        .and_then(|()| std::fs::rename(new, path));
+    let Err(e) = done else { return Ok(()) };
+    for (from, to) in moved.iter().rev() {
+        if let Err(back) = std::fs::rename(to, from) {
+            bail!("not restored: {e}; the database is now {} and could not be moved back: {back}", to.display());
+        }
+    }
+    Err(e).with_context(|| format!("not restored, {} is unchanged", path.display()))
 }
 
 fn beside(path: &Path, end: &str) -> PathBuf {
@@ -870,6 +896,24 @@ mod tests {
     }
 
     #[test]
+    fn restoring_an_old_backup_keeps_the_one_of_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, old) = (dir.path().join("healix.db"), dir.path().join("month.db"));
+        for f in [&p, &old] {
+            let c = Connection::open(f).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.execute("INSERT INTO kv VALUES('k',?1,'')", [f.display().to_string()]).unwrap();
+            c.execute_batch("PRAGMA user_version=1").unwrap();
+        }
+        Db::open(&p).unwrap();
+        let bak = p.with_extension(format!("pre-v{}.bak", latest_version()));
+        let before = std::fs::read(&bak).unwrap();
+        Db::restore(&p, &old).unwrap();
+        assert_eq!(Db::open(&p).unwrap().get("k").unwrap().unwrap(), old.display().to_string());
+        assert!(std::fs::read(&bak).unwrap() == before);
+    }
+
+    #[test]
     fn restoring_takes_what_is_only_in_the_log_too() {
         let dir = tempfile::tempdir().unwrap();
         let (p, live, from) = (dir.path().join("a.db"), dir.path().join("live.db"), dir.path().join("from.db"));
@@ -884,6 +928,13 @@ mod tests {
         assert!(std::fs::metadata(beside(&from, "-wal")).unwrap().len() > 0);
         Db::restore(&p, &from).unwrap();
         assert_eq!(Db::open(&p).unwrap().get("k").unwrap().as_deref(), Some("newest"));
+        // A failure in the middle changes nothing.
+        let before = files_in(dir.path());
+        assert!(replace(&live, &dir.path().join("missing"), &dir.path().join("kept")).is_err());
+        assert_eq!(files_in(dir.path()), before);
+        assert!(db.backup(&live).is_err(), "it would replace itself");
+        db.set("k", "later").unwrap();
+        assert_eq!(Db::open(&live).unwrap().get("k").unwrap().as_deref(), Some("later"));
         // What cannot be replaced leaves no copy.
         let d = dir.path().join("dir.bak");
         std::fs::create_dir(&d).unwrap();

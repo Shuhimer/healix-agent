@@ -1578,7 +1578,7 @@ impl Ui {
                 let shown = rows::fuzzy(&want, &x.0.to_lowercase());
                 // The word of the protocol finds it in every language.
                 let state = || match &x.1 {
-                    Pick::Session(r) => rows::fuzzy(&want, &str(&self.item(r), "state")),
+                    Pick::Session(r) => rows::fuzzy(&want, str(&self.item(r), "state")),
                     _ => None,
                 };
                 Some((shown.or_else(state)?, i, x))
