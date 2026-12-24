@@ -74,7 +74,12 @@ impl App {
                 "defaultMode": if s.dont_ask { Some("dontAsk") } else { None }},
             // Only names: a value may be nobody's business.
             "env": s.env.keys().collect::<Vec<_>>(),
-            "hooks": s.hooks,
+            "hooks": s.hooks.iter().map(|(e, g)| {
+                let group = |g: &settings::HookGroup| {
+                    json!({"matcher": g.matcher, "hooks": g.hooks.iter().map(settings::Hook::shown).collect::<Vec<_>>()})
+                };
+                (e.clone(), g.iter().map(group).collect())
+            }).collect::<serde_json::Map<String, Value>>(),
             "statusLine": s.status_line,
             settings::OWN: own,
         })

@@ -12,6 +12,7 @@ pub mod image;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
+pub mod project_hooks;
 pub mod prompt;
 pub mod rewind;
 pub mod rules;

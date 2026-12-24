@@ -62,6 +62,12 @@ pub enum AgentEvent {
     Notice {
         message: String,
     },
+    /// Hooks in the settings of the project do not run, because nobody has
+    /// allowed them, or not as they are now.
+    HooksUnused {
+        state: String,
+        events: String,
+    },
     /// A file that the person named with `@` went to the model.
     Attached {
         path: String,

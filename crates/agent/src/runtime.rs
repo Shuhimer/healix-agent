@@ -1,8 +1,8 @@
 //! The agent loop.
-use crate::context;
+use crate::context::{self, Why};
 use crate::external::External;
 use crate::mcp::Mcp;
-use crate::policy::{Decision, PolicyEngine, READ_ONLY, Risk};
+use crate::policy::{Assessment, Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
@@ -45,6 +45,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    pub(crate) beside: crate::hooks::Beside,
+    pub(crate) me: std::sync::Weak<Runtime>,
 }
 
 /// Optional programs worth telling the model about.
@@ -118,12 +120,14 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+const REFUSED: &str = "DENIED by policy";
+
 /// What the model hears of a call that the policy denied.
 fn refusal(reason: &str, s: &Session) -> String {
     if reason == READ_ONLY && s.planning() {
         return PLANNING_DENIED.into();
     }
-    format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way.")
+    format!("{REFUSED}: {reason}. Do not try to achieve the same effect another way.")
 }
 
 /// What the model is told after an answer that the output limit has cut. What it
@@ -146,12 +150,14 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            beside: Default::default(),
+            me: Default::default(),
             config,
             paths,
             db,
         };
         tools::register(&rt.registry);
-        Ok(Arc::new(rt))
+        Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
     }
 
     /// Apply the operator's execution limits to a command.
@@ -234,6 +240,9 @@ impl Runtime {
         self.mcp.connect_all(self, &s.workspace).await;
         crate::a2a::offer(self);
         let r = self.run_loop(task, s, ui, cancel).await;
+        if let Err(e) = &r {
+            self.tell_failure(s, e);
+        }
         if !matches!(&r, Ok(o) if o.stop == StopKind::Paused) {
             self.checkpoint(s, "idle", 0)?;
         }
@@ -254,6 +263,11 @@ impl Runtime {
             let source = if self.sessions.active(&s.id)?.is_empty() { "startup" } else { "resume" };
             let o = self.hooks(s, "SessionStart", source, None, json!({"source": source}), ui, cancel).await;
             context.extend(o.context);
+            if s.depth > 0 {
+                let role =
+                    self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+                context.extend(self.hooks(s, "SubagentStart", &role, None, json!({}), ui, cancel).await.context);
+            }
         }
         if !input.is_empty() {
             let o = self.hooks(s, "UserPromptSubmit", "", None, json!({"prompt": input}), ui, cancel).await;
@@ -355,7 +369,7 @@ impl Runtime {
             if limit.is_none() {
                 self.join(task, s, &ui, cancel).await;
             }
-            match context::compact(self, s, task, None, cancel).await {
+            match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
@@ -442,7 +456,8 @@ impl Runtime {
                         if !fell.load(Relaxed) {
                             context::refused(self, s, task, &e)?;
                         }
-                        if let Some((before, after)) = context::compact(self, s, task, Some(""), cancel).await? {
+                        let shorter = context::compact_for(self, s, task, Some(""), Why::Refused, &ui, cancel).await?;
+                        if let Some((before, after)) = shorter {
                             ui.event(AgentEvent::Compacted { before, after });
                             // The pictures were not the reason, or not alone.
                             without.clear();
@@ -546,11 +561,15 @@ impl Runtime {
                 }
                 if resp.stop == StopReason::Refusal && out.text.is_empty() {
                     out.text = "The model declined to answer.".into();
-                } else if held < 3 && s.depth == 0 {
+                } else if held < 3 {
                     let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text});
-                    if let Some(why) = self.hooks(s, "Stop", "", None, input, &ui, cancel).await.block {
+                    let role =
+                        self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+                    let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
+                    let o = self.hooks(s, event, &role, None, input, &ui, cancel).await;
+                    if let Some(why) = o.block {
                         held += 1;
-                        let m = format!("a hook of the operator does not let this turn end yet:\n{why}");
+                        let m = format!("a hook does not let this turn end yet:\n{why}");
                         self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
                         continue;
                     }
@@ -788,6 +807,7 @@ impl Runtime {
             let input = crate::hooks::tool_input(&call);
             self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await.verdict
         };
+        let by_hook = matches!(hook, Some(crate::policy::HookVerdict::Deny(_)));
         let decision = self.policy.conclude(decision, hook, a.risk);
         let denied = match decision {
             Decision::Allow => None,
@@ -798,7 +818,8 @@ impl Runtime {
                 if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                     None
                 } else {
-                    self.ask_operator(&ctx, &tool, &call.arguments, risk, &summary, &reason, scope).await?
+                    let ask = Decision::Ask { risk, reason, always };
+                    self.ask_operator(&ctx, &tool, &call.arguments, &a, &summary, ask, scope).await?
                 }
             }
         };
@@ -812,6 +833,12 @@ impl Runtime {
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;
+            // Not what a person or a hook has just decided themselves.
+            if why.starts_with("NOT APPROVED") || why.starts_with(REFUSED) && !by_hook {
+                let mut input = crate::hooks::tool_input(&call);
+                input["reason"] = json!(why);
+                self.tell_hooks(Some(s), "PermissionDenied", &tool.name, Some(&a), input);
+            }
             return fail(call, why);
         }
         // Written before the call runs, so that a crash leaves evidence of it.
@@ -835,14 +862,21 @@ impl Runtime {
         ctx: &ToolCtx,
         tool: &Tool,
         args: &Value,
-        risk: Risk,
+        a: &Assessment,
         summary: &str,
-        reason: &str,
+        ask: Decision,
         scope: Option<String>,
     ) -> Result<Option<String>> {
+        let Decision::Ask { risk, reason, .. } = &ask else { return Ok(None) };
+        let (risk, reason) = (*risk, reason.clone());
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
         if self.db.consume_approval(&fp)? {
             return Ok(None);
+        }
+        match self.hooks_answer(ctx, &tool.name, args, a, ask).await? {
+            Some(Decision::Allow) => return Ok(None),
+            Some(Decision::Deny { reason }) => return Ok(Some(format!("DENIED by a hook: {reason}"))),
+            _ => {}
         }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
         let id = self.db.request_approval(
@@ -852,7 +886,7 @@ impl Runtime {
             args,
             &risk.to_string(),
             &fp,
-            reason,
+            &reason,
             ttl,
         )?;
         let req = ApprovalRequest {
@@ -860,7 +894,7 @@ impl Runtime {
             tool: tool.name.clone(),
             summary: summary.into(),
             risk: risk.to_string(),
-            reason: reason.into(),
+            reason: reason.clone(),
             args: healix_core::redact::redact_json(args),
             can_remember: scope.is_some(),
         };
@@ -901,7 +935,7 @@ impl Runtime {
             tool: tool.name.clone(),
             summary: summary.into(),
             risk: risk.to_string(),
-            reason: reason.into(),
+            reason,
         });
         // Wait for a decision made elsewhere, e.g. `approval approve`.
         loop {
@@ -1048,15 +1082,13 @@ impl Runtime {
             out.text = prompt::untrusted(&tool.name, &out.text);
         }
         let event = if out.is_error { "PostToolUseFailure" } else { "PostToolUse" };
-        if self.config.shared.hooks.contains_key(event) {
-            let a = tool.assessment(&call.arguments, &self.ctx(s, ui, cancel, call));
-            let mut input = crate::hooks::tool_input(call);
-            input[if out.is_error { "error" } else { "tool_response" }] = json!(out.text);
-            let o = self.hooks(s, event, &tool.name, Some(&a), input, ui, cancel).await;
-            for t in o.block.iter().chain(&o.context) {
-                out.text.push('\n');
-                out.text.push_str(&prompt::untrusted("hook", &redact(t)));
-            }
+        let a = tool.assessment(&call.arguments, &self.ctx(s, ui, cancel, call));
+        let mut input = crate::hooks::tool_input(call);
+        input[if out.is_error { "error" } else { "tool_response" }] = json!(out.text);
+        let o = self.hooks(s, event, &tool.name, Some(&a), input, ui, cancel).await;
+        for t in o.block.iter().chain(&o.context) {
+            out.text.push('\n');
+            out.text.push_str(&prompt::untrusted("hook", &redact(t)));
         }
         Ok(out)
     }
@@ -1106,6 +1138,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
+        self.beside.shutdown().await;
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
     }

@@ -85,7 +85,8 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
         for (e, groups) in f.shared.get("hooks").and_then(Value::as_object).into_iter().flatten() {
             let hooks = groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten();
             for h in hooks {
-                t.push_str(&line("import.hook", &format!("{e} · {}", h["command"].as_str().unwrap_or("-"))));
+                let h: healix_core::settings::Hook = serde_json::from_value(h.clone()).unwrap_or_default();
+                t.push_str(&line("import.hook", &format!("{e} · {}", h.runs())));
             }
         }
         if let Some(c) = f.shared.get("statusLine").and_then(|s| s["command"].as_str()) {

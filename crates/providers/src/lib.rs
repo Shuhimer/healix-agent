@@ -24,6 +24,16 @@ pub fn http_client() -> reqwest::ClientBuilder {
         .connect_timeout(std::time::Duration::from_secs(15))
 }
 
+/// For requests with headers that may hold credentials: they never go to
+/// another host.
+pub fn stay_on_host() -> reqwest::redirect::Policy {
+    let origin = |u: &reqwest::Url| (u.scheme().to_string(), u.host_str().map(String::from), u.port_or_known_default());
+    reqwest::redirect::Policy::custom(move |a| {
+        let same = a.previous().first().map(origin) == Some(origin(a.url()));
+        if a.previous().len() < 5 && same { a.follow() } else { a.stop() }
+    })
+}
+
 /// Choose the TLS backend for everything that uses rustls.
 pub fn ensure_tls() {
     // Fails only if a provider is already installed, which is what we want.

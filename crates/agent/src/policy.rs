@@ -357,6 +357,10 @@ impl PolicyEngine {
             let reason = "changes the settings of an agent".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
+        if a.writes.iter().any(|p| crate::project_hooks::runs_file(&self.db, workspace, p)) {
+            let reason = "a hook runs this file".into();
+            return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+        }
         if let Some(r) = rules.asks(tool, a) {
             return Decision::Ask { risk, reason: format!("the rule {r} asks for approval"), always: true };
         }

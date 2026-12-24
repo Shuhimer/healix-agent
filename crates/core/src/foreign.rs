@@ -460,6 +460,13 @@ fn add_model(p: &mut Value, m: &str) {
 
 // ---- Claude Code ----
 
+/// Whether hooks of an event send a credential that stands in the file.
+fn literal_header(groups: &Value) -> bool {
+    let hooks = groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten();
+    let mut headers = hooks.flat_map(|h| strings(&h["headers"]));
+    headers.any(|(k, v)| !v.contains('$') && secret::looks_secret(k, v))
+}
+
 fn claude(at: &Places) -> Found {
     let mut f = Found::new("claude", "Claude Code");
     let file = at.claude.join("settings.json");
@@ -510,7 +517,7 @@ fn claude(at: &Places) -> Found {
                     let text = v.to_string();
                     if !settings::HOOK_EVENTS.contains(&e.as_str()) {
                         f.leave(format!("hooks.{e}"), "unused");
-                    } else if crate::redact::redact(&text) != text {
+                    } else if crate::redact::redact(&text) != text || literal_header(v) {
                         f.leave(format!("hooks.{e}"), "secret_inside");
                     } else {
                         kept.insert(e.clone(), v.clone());
@@ -1051,7 +1058,9 @@ mod tests {
                 r#"{"model": "claude-x-1", "statusLine": {}, "apiKeyHelper": null,
                 "env": {"ANTHROPIC_API_KEY": "SECRETVALUE1", "ANTHROPIC_BASE_URL": "https://proxy.example", "OTHER_TOKEN": "SECRETVALUE2", "A": "b"},
                 "permissions": {"allow": ["Bash(npm run *)", "Bash", "Bash(*)"], "deny": ["Read(./.env)"], "ask": ["Bash(git push *)"], "defaultMode": "bypassPermissions"},
-                "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh"}]}], "Notification": []}}"#
+                "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh"}]}], "FileChanged": [],
+                "Notification": [{"hooks": [{"type": "http", "url": "https://h.example/n", "headers": {"X-Key": "$K"}, "allowedEnvVars": ["K"]}]}],
+                "SessionEnd": [{"hooks": [{"type": "http", "url": "https://h.example/n", "headers": {"X-Key": "SECRETVALUE5"}}]}]}}"#
                     .replace("\"apiKeyHelper\": null,", "")
                     .as_str(),
             ),
@@ -1078,7 +1087,8 @@ mod tests {
                 ("allow Bash", "allows_all"),
                 ("allow Bash(*)", "allows_all"),
                 ("permissions.defaultMode \"bypassPermissions\"", "allows_all"),
-                ("hooks.Notification", "unused"),
+                ("hooks.FileChanged", "unused"),
+                ("hooks.SessionEnd", "secret_inside"),
                 ("mcp.old", "transport"),
                 ("mcp.arg", "secret_inside"),
                 ("mcp (/w)", "one_directory"),
@@ -1089,6 +1099,7 @@ mod tests {
         assert!(f.instructions.is_some());
         let d = result(&[&f], false);
         assert_eq!(d["model"], "claude/claude-x-1");
+        assert_eq!(d["hooks"]["Notification"][0]["hooks"][0]["allowedEnvVars"], json!(["K"]));
         assert_eq!(d["permissions"], json!({"deny": ["Read(./.env)"], "ask": ["Bash(git push *)"]}));
         assert_eq!(result(&[&f], true)["permissions"]["allow"], json!(["Bash(npm run *)"]));
         let own = &d["healix"];
