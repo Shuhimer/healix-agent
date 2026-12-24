@@ -78,8 +78,9 @@ more tokens than were estimated. So:
 - Instructions and tools count when it is decided whether to shorten. Before, only
   the conversation did.
 - After shortening, less than half of the room is taken, so that it lasts. The
-  latest results stay in any case, because the model has not seen them. Together
-  they take a quarter of the room at most; the rest stands in files.
+  latest results stay, because the model has not seen them. Together they take a
+  quarter of the room at most. If that is still too much, they are made shorter
+  where they stand, and the whole text is in a file.
 - The question for a summary goes on from the conversation also after a refusal,
   if needed without the latest messages, which stay anyway. A model that answers
   with calls, or whose summary was cut off, is asked once more in the same place.
@@ -90,5 +91,6 @@ more tokens than were estimated. So:
   servers behind a router, each has a cache of its own.
 
 Each shortening still costs one reading of what is left, about half of the room.
-With large results in every step it comes every three steps, and a cache can serve
+With large results in every step it comes every two or three steps, with a window
+of 16,000 tokens at every step, and a cache can serve
 only 50 to 60 % of the requests. A larger window helps there, not another rule.

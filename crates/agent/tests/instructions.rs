@@ -1,0 +1,218 @@
+//! What a project has written for agents: which files are taken in and which
+//! are not.
+use healix_agent::instructions::{self, File};
+use healix_agent::*;
+use healix_core::{Config, Paths};
+use healix_storage::Db;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct Env {
+    dir: tempfile::TempDir,
+    rt: Arc<Runtime>,
+}
+impl Env {
+    fn new(files: &[(&str, &str)]) -> Self {
+        Self::with("", files)
+    }
+    fn with(settings: &str, files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let text =
+            format!("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\nscript='none'\n{settings}");
+        let c = Config::parse_toml(&text, &dir.path().join("c.toml")).unwrap();
+        let paths = Paths::under(&dir.path().join("own"));
+        paths.ensure().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
+        let rt = Runtime::new(c, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let e = Self { dir, rt };
+        files.iter().for_each(|(p, t)| e.write(p, t));
+        e
+    }
+    fn write(&self, p: &str, text: &str) {
+        let p = self.dir.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    fn ws(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+    fn project(&self) -> (String, Vec<File>) {
+        instructions::project(&self.rt, &self.ws())
+    }
+    fn allow(&self, name: &str, yes: bool) {
+        let all = instructions::overview(&self.rt, &self.ws(), std::iter::empty());
+        let f = all.iter().find(|f| f.path.contains(name)).unwrap();
+        instructions::answer(&self.rt, &self.ws(), &all, f.fingerprint.as_deref().unwrap(), yes).unwrap();
+    }
+}
+fn why(files: &[File], name: &str) -> String {
+    let f = files.iter().find(|f| f.path == name || f.path.ends_with(&format!("/{name}"))).unwrap_or_else(|| panic!("{name} in {files:?}"));
+    format!("{} {}", f.state, f.why)
+}
+
+#[test]
+fn files_name_others_a_few_deep_and_each_once() {
+    let e = Env::new(&[
+        ("repo/AGENTS.md", "TOP @docs/a.md @docs/a.md `@docs/code.md`\n```\n@docs/code.md\n```\n@docs/none.md @types/node"),
+        ("repo/docs/a.md", "A1 @b.md, and @../AGENTS.md"),
+        ("repo/docs/b.md", "B2 @c.md @a.md"),
+        ("repo/docs/c.md", "C3 @d.md"),
+        ("repo/docs/d.md", "D4 @e.md"),
+        ("repo/docs/e.md", "E5"),
+        ("repo/docs/code.md", "CODE"),
+    ]);
+    let (t, files) = e.project();
+    for (want, n) in [("TOP", 1), ("A1", 1), ("B2", 1), ("C3", 1), ("D4", 1), ("E5", 0), ("CODE", 0)] {
+        assert_eq!(t.matches(want).count(), n, "{want}: {t}");
+    }
+    assert_eq!(why(&files, "docs/e.md"), "left deep");
+    assert_eq!(why(&files, "docs/none.md"), "left missing");
+    assert!(t.contains("docs/e.md (named too many files deep)") && !t.contains("node ("), "{t}");
+    assert_eq!(files.iter().find(|f| f.path == "docs/b.md").unwrap().from.as_deref(), Some("docs/a.md"));
+}
+
+#[test]
+fn a_project_takes_nothing_in_from_outside_until_the_person_allows_it() {
+    let e = Env::new(&[
+        ("private/notes.md", "PRIVATE @more.md"),
+        ("private/more.md", "MORE"),
+        ("private/.ssh/config", "SECRET"),
+        ("repo/.ssh/id_rsa", "SECRET"),
+        ("repo/AGENTS.md", "TOP @../private/notes.md @../private/.ssh/config @.ssh/id_rsa"),
+    ]);
+    let (t, files) = e.project();
+    assert!(!t.contains("PRIVATE") && !t.contains("SECRET"), "{t}");
+    assert!(t.contains("notes.md (outside the project; the operator can allow it)"), "{t}");
+    assert_eq!(why(&files, "notes.md"), "left outside");
+    assert_eq!(why(&files, ".ssh/config"), "left protected");
+    assert_eq!(why(&files, "id_rsa"), "left protected");
+    // What may not be read cannot be allowed either.
+    assert!(files.iter().filter(|f| f.why == "protected").all(|f| f.fingerprint.is_none()));
+
+    e.allow("notes.md", false);
+    assert_eq!(why(&e.project().1, "notes.md"), "left refused");
+    e.allow("notes.md", true);
+    let (t, files) = e.project();
+    assert!(t.contains("PRIVATE") && !t.contains("MORE"), "one file was allowed, not what it names: {t}");
+    assert_eq!(why(&files, "more.md"), "left outside");
+    // For this project only.
+    e.write("other/AGENTS.md", "@../private/notes.md");
+    assert!(!instructions::project(&e.rt, &e.dir.path().join("other")).0.contains("PRIVATE"));
+    assert!(instructions::answer(&e.rt, &e.ws(), &files, "something", true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_lead_outside() {
+    let link = |a: &Path, b: &Path| std::os::unix::fs::symlink(a, b).unwrap();
+    let e = Env::new(&[("private/a.md", "ONE"), ("private/b.md", "TWO"), ("repo/AGENTS.md", "TOP @in.md @dir/b.md")]);
+    let at = |p: &str| e.dir.path().join(p);
+    link(&at("private/a.md"), &at("repo/in.md"));
+    link(&at("private"), &at("repo/dir"));
+    link(&at("private/a.md"), &at("repo/CLAUDE.md"));
+    let t = e.project().0;
+    assert!(t.contains("TOP") && !t.contains("ONE") && !t.contains("TWO"), "{t}");
+    e.allow("in.md", true);
+    let t = e.project().0;
+    assert!(t.contains("ONE") && !t.contains("TWO"), "{t}");
+    // The link leads elsewhere now, which nobody has allowed.
+    std::fs::remove_file(at("repo/in.md")).unwrap();
+    std::fs::remove_file(at("repo/CLAUDE.md")).unwrap();
+    link(&at("private/b.md"), &at("repo/in.md"));
+    assert!(!e.project().0.contains("TWO"));
+    // Something that never ends or never answers is not opened.
+    std::fs::remove_file(at("repo/in.md")).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(at("repo/in.md")).status().unwrap().success());
+    assert_eq!(why(&e.project().1, "in.md"), "left unreadable");
+    // Two names of one file.
+    std::fs::remove_file(at("repo/AGENTS.md")).unwrap();
+    e.write("repo/CLAUDE.md", "SAME");
+    link(&at("repo/CLAUDE.md"), &at("repo/AGENTS.md"));
+    assert_eq!(e.project().0.matches("SAME").count(), 1);
+}
+
+#[test]
+fn rules_of_the_policy_hold_for_what_is_taken_in() {
+    let files = [
+        ("above/repo/keep.txt", ""),
+        ("repo/AGENTS.md", "TOP @a.md @b.md"),
+        ("repo/a.md", "AAA"),
+        ("repo/b.md", "BBB"),
+        ("repo/.claude/settings.json", r#"{"permissions": {"deny": ["Read(./a.md)"], "ask": ["Read(./b.md)"]}}"#),
+    ];
+    let e = Env::new(&files);
+    let (t, files) = e.project();
+    assert!(t.contains("TOP") && !t.contains("AAA") && !t.contains("BBB"), "nobody is asked here: {t}");
+    assert_eq!((why(&files, "a.md"), why(&files, "b.md")), ("left protected".into(), "left protected".into()));
+
+    // Only the workspace may be read.
+    let e = Env::with("[policy]\nrestrict_reads=true\n", &[("repo/AGENTS.md", "ROOT"), ("repo/api/AGENTS.md", "API")]);
+    e.write("own/AGENTS.md", "MINE");
+    let ws = e.ws().join("api");
+    let t = instructions::project(&e.rt, &ws).0;
+    assert!(t.contains("API") && !t.contains("ROOT"), "{t}");
+    assert!(instructions::person(&e.rt, &ws).0.contains("MINE"));
+}
+
+#[test]
+fn the_file_of_the_person_may_name_what_it_likes() {
+    let e = Env::new(&[
+        ("private/notes.md", "PRIVATE @more.md"),
+        ("private/more.md", "MORE"),
+        ("private/.ssh/config", "SECRET"),
+        ("repo/theirs.md", "THEIRS @../private/third.md"),
+        ("private/third.md", "THIRD"),
+        ("own/AGENTS.md", "MINE @../private/notes.md @../private/.ssh/config @../repo/theirs.md"),
+    ]);
+    let (t, files) = instructions::person(&e.rt, &e.ws());
+    for want in ["MINE", "PRIVATE", "MORE", "THEIRS"] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert!(!t.contains("SECRET"), "{t}");
+    assert!(!t.contains("THIRD"), "named by a file of the project: {t}");
+    assert_eq!(why(&files, "third.md"), "left outside");
+}
+
+#[test]
+fn from_the_root_of_the_repository_down_to_the_workspace() {
+    let e = Env::new(&[
+        ("AGENTS.md", "ABOVE"),
+        ("repo/AGENTS.md", "ROOT"),
+        ("repo/CLAUDE.md", "# Rules\nSee @AGENTS.md.\n"),
+        ("repo/api/AGENTS.md", "SAME\n"),
+        ("repo/api/CLAUDE.md", "SAME"),
+        ("repo/api/v1/AGENTS.md", "FIRST"),
+        ("repo/api/v1/CLAUDE.md", "SECOND @AGENTS.md"),
+        ("repo/api/v1/CLAUDE.local.md", "LOCAL"),
+        ("repo/api/v1/below/AGENTS.md", "BELOW"),
+    ]);
+    let (t, files) = instructions::project(&e.rt, &e.ws().join("api/v1"));
+    let at: Vec<usize> = ["ROOT", "SAME", "FIRST", "SECOND", "LOCAL"].iter().map(|w| t.find(w).unwrap()).collect();
+    assert!(at.is_sorted(), "{t}");
+    for w in ["ROOT", "SAME", "FIRST"] {
+        assert_eq!(t.matches(w).count(), 1, "{t}");
+    }
+    assert!(!t.contains("ABOVE") && !t.contains("BELOW") && !t.contains("See @"), "{t}");
+    assert_eq!((why(&files, "CLAUDE.md"), why(&files, "api/CLAUDE.md")), ("left points".into(), "left same".into()));
+    assert!(t.contains("[api/v1/CLAUDE.local.md, private notes of the operator that stay out of the repository]"), "{t}");
+    // Without a repository, only the directory itself.
+    e.write("plain/sub/AGENTS.md", "PLAIN");
+    assert!(!instructions::project(&e.rt, &e.dir.path().join("plain/sub")).0.contains("ABOVE"));
+}
+
+#[test]
+fn what_is_too_much_is_cut_and_said() {
+    let big = |w: &str| format!("{w}-begin {} {w}-end", "x".repeat(40_000));
+    let e = Env::new(&[
+        ("repo/AGENTS.md", &big("root")),
+        ("repo/a/AGENTS.md", &big("a")),
+        ("repo/a/b/AGENTS.md", &big("b")),
+        ("repo/a/b/CLAUDE.md", "small"),
+    ]);
+    let (t, files) = instructions::project(&e.rt, &e.ws().join("a/b"));
+    assert!(t.len() < 34_000 && t.contains("b-begin") && t.contains("b-end") && t.contains("small"), "{}", t.len());
+    assert!(t.contains("bytes omitted"), "it is said where");
+    assert_eq!(why(&files, "a/b/AGENTS.md"), "cut ");
+    assert_eq!(why(&files, "AGENTS.md"), "left limit", "the farthest gives way");
+    assert!(t.contains("AGENTS.md (no room left)"), "{}", &t[t.len() - 200..]);
+}

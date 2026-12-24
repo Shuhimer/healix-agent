@@ -473,6 +473,18 @@ impl Sessions {
         })
     }
 
+    /// Put a shorter form of these messages in their place.
+    pub fn shorten(&self, id: &str, msgs: &[(i64, Message)]) -> Result<()> {
+        for (seq, m) in msgs {
+            let body = serde_json::to_string(m)?;
+            self.db.exec(
+                "UPDATE messages SET body=?3 WHERE session_id=?1 AND seq=?2 AND active=1",
+                params![id, seq, body],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Copy a session so that both can continue independently. Processes,
     /// approvals, locks and schedules stay with the original.
     ///
