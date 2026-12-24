@@ -166,7 +166,7 @@ fn without_a_person_the_plan_is_what_comes_out() {
 #[test]
 fn enter_for_a_text_that_was_being_written_agrees_to_nothing() {
     let e = plans(json!([
-        {"when": "make", "step": 0, "delay_ms": 2000, "tool_calls": propose(PLAN)},
+        {"when": "make", "step": 0, "delay_ms": 6000, "tool_calls": propose(PLAN)},
         {"when": "make", "step": 1, "tool_calls": write()},
         {"text": "Done."}
     ]));

@@ -348,7 +348,8 @@ async fn a_subagent_never_exceeds_what_is_above_it_now() {
     let of = |depth: u8| list.iter().find(|a| a.depth == depth).unwrap().id.clone();
     // Planning ends with a lower level, or the level changes without planning.
     for plans in [true, false] {
-        (e.remove("a"), e.remove("b"));
+        e.remove("a");
+        e.remove("b");
         if plans {
             e.plan();
         }

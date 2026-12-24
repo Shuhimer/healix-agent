@@ -633,7 +633,7 @@
       "The dashboard shows that a session waits, not the plan itself"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: the listed tests; cargo xtask verify, 370 tests"
+      "Local Linux x86_64 container, 2026-12-24: the listed tests; cargo xtask verify, 388 tests"
     ]
   },
   {
