@@ -507,12 +507,15 @@ async fn what_a_fallback_refuses_stays_for_the_first_model() {
     assert_eq!(pictures(seen.lock().unwrap().last().unwrap()), 1);
 }
 
-/// Ends the work as soon as a tool is done.
+/// Ends the work as soon as the picture was read. The other call runs at the
+/// same time and may be done before or after it.
 struct Ends(CancellationToken, Arc<session::Session>, bool);
 #[async_trait]
 impl Ui for Ends {
     fn event(&self, e: AgentEvent) {
-        if let AgentEvent::ToolFinished { .. } = e {
+        if let AgentEvent::ToolFinished { call_id, .. } = e
+            && call_id == "c_read"
+        {
             if self.2 {
                 self.1.pause.store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
