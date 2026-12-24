@@ -10,7 +10,8 @@
 //!
 //! `when` lists substrings of the latest user text separated by `|`, `system` those of the
 //! system prompt, and `step` the number of assistant messages since that user
-//! text. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model.
+//! text. In arguments, `{{id 2}}` is the `id` in the JSON of the second result
+//! that has one. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model.
 use crate::types::*;
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -134,6 +135,17 @@ impl Provider for Mock {
         for word in text.split_inclusive(' ') {
             sink(StreamEvent::Text(word.into()));
         }
+        let ids: Vec<String> = req
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::Tool { .. }))
+            .filter_map(|m| Some(serde_json::from_str::<serde_json::Value>(m.text()).ok()?["id"].as_str()?.to_string()))
+            .collect();
+        let fill = |v: &serde_json::Value| -> serde_json::Value {
+            let named = |n: usize| format!("{{{{id {n}}}}}");
+            let text = ids.iter().enumerate().fold(v.to_string(), |t, (i, id)| t.replace(&named(i + 1), id));
+            serde_json::from_str(&text).unwrap_or_default()
+        };
         let tool_calls: Vec<ToolCall> = rule
             .map(|r| r.tool_calls.as_slice())
             .unwrap_or_default()
@@ -145,7 +157,7 @@ impl Provider for Mock {
                 match &c.arguments {
                     // A string stands for literally that (possibly invalid) JSON.
                     serde_json::Value::String(raw) => ToolCall::parse(id, c.name.clone(), raw),
-                    v => ToolCall { id, name: c.name.clone(), arguments: v.clone(), invalid: None },
+                    v => ToolCall { id, name: c.name.clone(), arguments: fill(v), invalid: None },
                 }
             })
             .collect();

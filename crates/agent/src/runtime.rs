@@ -590,7 +590,8 @@ impl Runtime {
     }
 
     /// Run the calls of one model response and store a result for each, in
-    /// order. Neighbouring read-only calls run in parallel; changes run alone.
+    /// order. Neighbouring read-only calls run in parallel; changes, and calls whose
+    /// order matters, run alone.
     async fn execute(
         self: &Arc<Self>,
         s: &Arc<Session>,
@@ -617,16 +618,15 @@ impl Runtime {
             } else {
                 // Finish pending reads first if this one may prompt or change something.
                 let ctx = self.ctx(s, ui, cancel, &call);
-                let quiet = self
-                    .registry
-                    .get(&call.name, &s.workspace)
-                    .is_some_and(|t| call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates);
+                let quiet = self.registry.get(&call.name, &s.workspace).is_some_and(|t| {
+                    !t.in_order && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
+                });
                 if !quiet {
                     self.flush(s, &mut batch, ui, cancel).await?;
                 }
                 self.prepare(s, call, ui, cancel).await?
             };
-            let alone = matches!(p.outcome, Prep::Run { mutates: true, .. });
+            let alone = matches!(&p.outcome, Prep::Run { mutates, tool, .. } if *mutates || tool.in_order);
             batch.push(p);
             if alone || batch.len() >= self.config.agent.max_parallel_tools {
                 self.flush(s, &mut batch, ui, cancel).await?;

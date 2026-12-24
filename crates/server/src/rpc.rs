@@ -598,7 +598,7 @@ impl Server {
         };
         Ok(json!({
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
-            "tasks": self.tasks(&info.id, "active", 50)?,
+            "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
@@ -686,10 +686,10 @@ impl Server {
                 v["settings"] = healix_core::redact::redact_json(&json!(i.settings));
                 v["objective"] = json!(i.objective);
                 v["summary"] = json!(i.summary);
-                v["steps"] = json!(self.rt.db.rows(
-                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at",
+                v["steps"] = healix_core::redact::redact_json(&json!(self.rt.db.rows(
+                    "SELECT id,title,status,result FROM tasks WHERE session_id=?1 AND rewound IS NULL ORDER BY created_at,rowid",
                     [&i.id]
-                )?);
+                )?));
                 v["recent_tasks"] = json!(self.tasks(&i.id, "", 20)?);
                 v["attached"] = json!(self.clients(&i.id));
                 v

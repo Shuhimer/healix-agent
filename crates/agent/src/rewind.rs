@@ -118,12 +118,11 @@ impl Back {
             "UPDATE messages SET rewound=?3 WHERE session_id=?1 AND seq>=?2 AND rewound IS NULL",
             params![id, seq, t],
         )?;
-        for (table, since) in [("tasks", "created_at"), ("tool_executions", "started_at")] {
-            c.execute(
-                &format!("UPDATE {table} SET rewound=?3 WHERE session_id=?1 AND {since}>=?2 AND rewound IS NULL"),
-                params![id, at, t],
-            )?;
-        }
+        crate::steps::back_to(c, id, &at)?;
+        c.execute(
+            "UPDATE tool_executions SET rewound=?3 WHERE session_id=?1 AND started_at>=?2 AND rewound IS NULL",
+            params![id, at, t],
+        )?;
         // What was told after the point has to be told again.
         let frame: String = c.query_row("SELECT frame FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
         if let Ok(mut f) = serde_json::from_str::<Frame>(&frame) {

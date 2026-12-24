@@ -87,8 +87,15 @@ without a gap and without repetition:
 {"jsonrpc":"2.0","method":"event","params":{"sub":"s1","event":{"seq":418,"at":"2026-01-01T00:00:00Z","kind":"message.assistant","session":"2da2bdb2","payload":{},"v":1}}}
 ```
 
+`steps.changed` carries the whole list of the steps that the agent noted for its
+current work: `list` with `id`, `title` and `status`, `more` for how many of them
+were left out, `done`, `total` and `current`. An empty `list` means that there is
+none. `session.attach` has the same as `steps`, and a line of the session list has
+the counts as `step`. These are not the tasks of `task.`
+([ADR 52](../adr/0052-steps-of-the-current-work.md)).
+
 `seq` grows over all sessions of a daemon. Kinds have a prefix (`session.`,
-`task.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `input.`,
+`task.`, `steps.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `input.`,
 `monitor.`, `schedule.`, `incident.`, `remediation.`, `report.`, `policy.`,
 `client.`, `daemon.`, `workspace.`). Unknown kinds must be ignored. Text pieces
 (`message.delta`) are kept only until the message is complete.

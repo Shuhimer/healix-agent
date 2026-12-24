@@ -442,7 +442,8 @@ impl Server {
         Ok(())
     }
 
-    /// One line of the session list. Contains no conversation content.
+    /// One line of the session list. Contains no conversation content except
+    /// the titles of the session and of its current step.
     pub fn summary(&self, s: &SessionInfo) -> Result<Value> {
         Ok(self.summaries(std::slice::from_ref(s))?.remove(0))
     }
@@ -462,6 +463,7 @@ impl Server {
                 counts.entry(r["s"].as_str().unwrap_or("").into()).or_default()[i] = r["n"].as_i64().unwrap_or(0);
             }
         }
+        let mut steps = self.step_counts(one)?;
         let mut procs: HashMap<String, usize> = HashMap::new();
         for p in self.rt.procs.list().into_iter().filter(|p| p.running) {
             *procs.entry(p.owner).or_default() += 1;
@@ -489,6 +491,7 @@ impl Server {
                     "workspace": s.workspace, "parent_id": s.parent_id, "incident_id": s.incident_id,
                     "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,
                     "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
+                    "step": steps.remove(&s.id),
                     "controller": leases.get(&s.id).map(|l| l.name.clone()),
                     "context_tokens": a.context_tokens, "context_window": a.context_window,
                     "input_tokens": s.input_tokens, "output_tokens": s.output_tokens, "cached_tokens": s.cached_tokens,

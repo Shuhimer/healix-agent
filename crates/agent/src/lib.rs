@@ -18,6 +18,7 @@ pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod skills;
+pub mod steps;
 pub mod subagent;
 pub mod title;
 pub mod tool;

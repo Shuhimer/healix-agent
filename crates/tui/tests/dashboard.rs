@@ -510,3 +510,21 @@ fn the_korean_interface_shows_no_words_of_the_protocol() {
         assert!(s.contains(&start), "{lang:?}: {s}");
     }
 }
+
+#[test]
+fn the_current_step_stands_in_the_details_of_a_session() {
+    let mut ui = ui(&["local"]);
+    let mut s = session("ses_1", "backend", "running");
+    s["step"] = json!({"done": 1, "total": 3, "current": "read\u{1b}[2J the module"});
+    live(&mut ui, "local", "srv_l", json!({"sessions": [s]}));
+    press(&mut ui, "3");
+    let seen = shot(&mut ui, 160, 45);
+    assert!(seen.contains("Current step") && seen.contains("1/3 read the module"), "{seen}");
+    let told = |p: Value| event(5, "steps.changed", "ses_1", p);
+    ui.update("local", told(json!({"list": [], "done": 2, "total": 3, "current": "change the parser"})));
+    ui.refresh(true);
+    assert!(shot(&mut ui, 160, 45).contains("2/3 change the parser"));
+    ui.update("local", told(json!({"list": [], "done": 0, "total": 0, "current": null})));
+    ui.refresh(true);
+    assert!(!shot(&mut ui, 160, 45).contains("Current step"));
+}

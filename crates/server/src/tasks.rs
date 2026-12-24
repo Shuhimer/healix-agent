@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 /// States of a task that can still change by itself.
 const WAITING: &str = "'queued','scheduled','waiting_for_dependency','retrying','recovering'";
-const LIVE: &str = "'running','waiting_for_input','waiting_for_approval'";
+pub(crate) const LIVE: &str = "'running','waiting_for_input','waiting_for_approval'";
 /// Resumptions of one task after crashes, before a person has to look.
 const MAX_RECOVERIES: i64 = 3;
 /// Output of one tool call kept as events.
@@ -468,6 +468,7 @@ impl Server {
         let me = self.me.upgrade().context("shutting down")?;
         let id = t["id"].as_str().unwrap_or_default().to_string();
         let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
+        let steps = self.steps_or_none(&info.id);
         let session = self.session(&info, &t["overrides"])?;
         session.pause.store(false, Ordering::Relaxed);
         self.rt.sessions.repair(&info.id)?;
@@ -511,6 +512,8 @@ impl Server {
             },
         );
         self.mark(&id, "running", "")?;
+        // What earlier work has finished is not part of this.
+        self.tell_new_steps(&info.id, &steps);
         self.set_state(&info.id, "running")?;
         self.doing(&info.id, "waiting_for_model", "");
         let kind = kind(&info.preset);
@@ -610,6 +613,7 @@ impl Server {
         });
         lock(&self.questions).remove(session);
         self.hub.drop_deltas(session);
+        let steps = self.steps_or_none(session);
         let t = self.task_row(id)?;
         if let Ok(o) = &r {
             self.rt.db.exec(
@@ -655,6 +659,7 @@ impl Server {
             session_state = "stopped";
         }
         self.mark(id, state, &error)?;
+        self.tell_new_steps(session, &steps);
         self.set_state(session, session_state)?;
         self.changed(session, "session.updated")
     }
@@ -942,6 +947,7 @@ impl Ui for HubUi {
                 self.emit(&s, "file.attached", json!({"path": path, "note": note, "code": code, "detail": detail}));
             }
             AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
+            AgentEvent::StepsChanged => s.tell_steps(&self.session, Some(&self.task)),
             AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
         }
     }

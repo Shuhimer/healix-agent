@@ -7,6 +7,7 @@ pub mod models;
 mod rewind;
 pub(crate) mod screen;
 pub mod statusline;
+mod steps;
 
 use crate::cli::{NewSession, Op, Slash};
 use crate::connect::{App, Conn, Kind};
@@ -106,6 +107,7 @@ struct Back {
     partial: String,
     md: Markdown,
     proposed: Proposed,
+    steps_hidden: bool,
 }
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
@@ -167,6 +169,7 @@ const HELP: &[(&str, &str)] = &[
     ("/side PROMPT", "chat.help.side"),
     ("/background PROMPT", "chat.help.background"),
     ("/tasks", "chat.help.tasks"),
+    ("/steps", "chat.help.steps"),
     ("/foreground [TASK]", "chat.help.foreground"),
     ("/cancel", "chat.help.cancel"),
     ("/pause", "chat.help.pause"),
@@ -260,6 +263,7 @@ struct Chat<'a> {
     /// Servers of the project as they were shown, by name.
     proposed: Proposed,
     bar: StatusLine,
+    steps: steps::Steps,
 }
 
 /// Name and fingerprint. An answer counts for what the person has seen.
@@ -345,8 +349,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         shells: 0,
         proposed: Default::default(),
         bar: StatusLine::new(app),
+        steps: Default::default(),
         id: id.clone(),
     };
+    c.steps.set(&snap["steps"]);
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
         if !d.text.is_empty() {
@@ -355,6 +361,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         if let Some(b) = d.back {
             shown = b.seq;
             (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
+            c.steps.hidden = b.steps_hidden;
         }
     }
     if shown < 0 {
@@ -409,11 +416,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             _ => Some(c.footer(width)),
         };
         let below = below.unwrap_or_default();
+        let steps = |room| c.steps.rows(room, app.lang);
         let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
         screen.draw(
             &std::mem::take(&mut c.finished).join("\n"),
             Some(&Live {
                 partial: &partial,
+                steps: c.steps_shown().then_some(&steps),
                 status: &status,
                 label: &label,
                 input: &c.editor.buf,
@@ -522,6 +531,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         partial: std::mem::take(&mut c.partial),
         md: std::mem::take(&mut c.md),
         proposed: c.proposed.clone(),
+        steps_hidden: c.steps.hidden,
     });
     if !text.is_empty() || back.is_some() {
         drafts.insert(id.clone(), Draft { text, back });
@@ -657,9 +667,9 @@ impl Chat<'_> {
         out.join("\n")
     }
     fn keys_text(&self, width: usize) -> String {
-        const KEYS: [&str; 13] = [
-            "slash", "newline", "esc", "mode", "expand", "past", "history", "editor", "shell", "cancel", "leave",
-            "chord", "redraw",
+        const KEYS: [&str; 14] = [
+            "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "shell", "cancel",
+            "leave", "chord", "redraw",
         ];
         let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
         let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
@@ -949,6 +959,7 @@ impl Chat<'_> {
                 }
                 return;
             }
+            "steps.changed" => self.steps.set(p),
             "usage" => {
                 self.info["context_tokens"] = p["context_tokens"].clone();
                 self.info["context_window"] = p["context_window"].clone();
@@ -1040,6 +1051,7 @@ impl Chat<'_> {
                             self.print(t);
                         }
                         self.streamed.clear();
+                        self.end_steps(p["state"] == "completed");
                         self.unstash();
                     }
                     _ => {}
@@ -1116,6 +1128,10 @@ impl Chat<'_> {
             match k.code {
                 KeyCode::Char('o') => {
                     self.expand();
+                    return None;
+                }
+                KeyCode::Char('t') => {
+                    self.toggle_steps();
                     return None;
                 }
                 // They put a text into the input, which a request has emptied.
@@ -1657,6 +1673,7 @@ impl Chat<'_> {
                 }
             }
             "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
+            "steps" if rest.is_empty() => self.print_steps(),
             "cancel" => match (rest, self.running.is_some()) {
                 ("", _) => self.call("session.interrupt", json!({"session": me}), {
                     let none = self.t("chat.note.none");
