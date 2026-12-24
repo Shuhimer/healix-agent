@@ -192,8 +192,14 @@ impl Skills {
         if enabled { self.db.unset(&key) } else { self.db.set(&key, "1") }
     }
 
-    /// A skill and everything it requires, dependencies first.
+    /// A skill and everything it requires, dependencies first. Counts as use.
     pub fn load(&self, workspace: &Path, name: &str) -> Result<Vec<Skill>> {
+        let out = self.resolve(workspace, name)?;
+        let _ = self.db.exec("UPDATE skill_versions SET uses=uses+1 WHERE name=?1 AND state='active'", params![name]);
+        Ok(out)
+    }
+    /// The same without using it.
+    pub fn resolve(&self, workspace: &Path, name: &str) -> Result<Vec<Skill>> {
         fn visit(all: &[Skill], name: &str, path: &mut Vec<String>, out: &mut Vec<Skill>) -> Result<()> {
             if out.iter().any(|s| s.name == name) {
                 return Ok(());
@@ -216,7 +222,6 @@ impl Skills {
         let (all, _) = self.discover(workspace);
         let mut out = vec![];
         visit(&all, name, &mut vec![], &mut out)?;
-        let _ = self.db.exec("UPDATE skill_versions SET uses=uses+1 WHERE name=?1 AND state='active'", params![name]);
         Ok(out)
     }
 

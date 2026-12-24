@@ -531,6 +531,15 @@ impl Sessions {
     pub fn load_checkpoint(&self, id: &str) -> Result<Option<Value>> {
         self.db.row("SELECT phase,step,state,updated_at FROM checkpoints WHERE session_id=?1", [id])
     }
+    /// Tools that the model had loaded at the last checkpoint.
+    pub fn loaded(&self, id: &str) -> Result<Loaded> {
+        let mut out = Loaded::default();
+        if let Some(c) = self.load_checkpoint(id)? {
+            let names = c["state"]["activated"].as_array().into_iter().flatten();
+            out.extend(names.filter_map(|v| v.as_str().map(String::from)));
+        }
+        Ok(out)
+    }
     /// Sessions whose turn never finished.
     pub fn interrupted(&self) -> Result<Vec<SessionInfo>> {
         let sql = format!(

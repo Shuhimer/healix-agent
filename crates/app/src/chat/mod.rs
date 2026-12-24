@@ -1,6 +1,7 @@
 //! Interactive client of one session.
 
 mod choice;
+mod context;
 pub mod history;
 mod menu;
 pub mod models;
@@ -1772,21 +1773,10 @@ impl Chat<'_> {
                 }
             }
             "permissions" | "permission" => self.update(json!({"session": me, "permission": rest.replace('-', "_")})),
-            "context" => self.query("session.context", json!({"session": me}), |v| {
-                view::fields(
-                    &v,
-                    &[
-                        ("messages", "Messages"),
-                        ("compacted", "Shortened"),
-                        ("estimated_tokens", "Estimated tokens"),
-                        ("last_request_tokens", "Last request"),
-                        ("context_window", "Window"),
-                        ("input_tokens", "Total in"),
-                        ("cached_tokens", "From cache"),
-                        ("output_tokens", "Total out"),
-                    ],
-                )
-            }),
+            "context" => {
+                let (lang, cols) = (self.app.lang, crossterm::terminal::size().map_or(80, |s| usize::from(s.0)));
+                self.query("session.context", json!({"session": me}), move |v| context::show(lang, cols, &v))
+            }
             "compact" if rest == "show" => return self.slash(&format!("session summary {me}")),
             "compact" if rest == "edit" => {
                 if self.running.is_none() {

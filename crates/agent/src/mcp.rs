@@ -82,6 +82,13 @@ pub fn answer(rt: &Runtime, workspace: &Path, name: &str, fingerprint: &str, yes
 }
 
 impl Mcp {
+    /// The server that a tool belongs to. A name may itself contain `__`.
+    pub fn server_of(&self, tool: &str) -> Option<String> {
+        let rest = tool.strip_prefix("mcp__")?;
+        let ours = |n: &String| rest.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with("__"));
+        let known = self.slots().into_keys().map(|k| k.1).filter(ours).max_by_key(String::len);
+        known.or_else(|| Some(rest.split_once("__")?.0.into()))
+    }
     fn slots(&self) -> BTreeMap<Key, Arc<Slot>> {
         self.slots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
