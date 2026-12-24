@@ -50,9 +50,12 @@ command text can be evaded by a determined program that has already been
 approved, which is why the first line of defence is the account.
 
 Settings files of agents in a project (`.claude`, `.healix`) are used only as
-far as they forbid or ask, and changing them always asks. Hooks and what is
-allowed come from the operator's own file alone. Hooks run with the operator's
-rights and see the input of tools unredacted.
+far as they forbid or ask, and changing them always asks. What is allowed comes
+from the operator's own file alone. Hooks of a project run only after an operator
+allowed exactly these, with the content of the scripts that they name, and they can
+never allow anything ([ADR 55](docs/adr/0055-hooks-of-a-project-and-without-a-person.md)).
+What a script loads from elsewhere is not compared. Hooks run with the operator's
+rights and see the input of tools unredacted, also those over HTTP.
 
 Updates come from npm, only for finished versions newer than this one, and are
 installed by the launcher after the program has ended. The agent cannot start

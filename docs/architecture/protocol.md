@@ -27,6 +27,7 @@ client that expects another `server_id` must stop there. Clients look at
 | session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `points`, `rewind`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
+| hooks | `list`, `decide` |
 | model | `list`, with `online` also what the services offer |
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
@@ -50,6 +51,12 @@ fails if the file has changed. `session.shell` is a command that a person typed:
 it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
+
+`hooks.list` gives the `hooks` for a directory, each with its `source` and `state`
+(`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
+`fingerprint` of those that the project proposes and the files that count for it.
+`hooks.decide` carries that fingerprint and `allow` (capability `hooks`). An event `notice`
+with the `code` `hooks` tells that they do not run.
 
 `session.points` lists the prompts to which a conversation can go back, newest
 first, and the newest message (`last`). `session.rewind` takes the `point` of one,

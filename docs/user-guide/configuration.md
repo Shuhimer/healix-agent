@@ -116,7 +116,8 @@ real limit.
 ### Files in a project
 
 From `.claude/settings.json`, `.claude/settings.local.json` and the same names
-in `.healix/`, only `deny` and `ask` are used. Anybody who can change a
+in `.healix/`, only `deny` and `ask` are used, and hooks if you
+allow them (see [below](#hooks-of-a-project)). Anybody who can change a
 repository could write them, so they can make things stricter, never looser.
 New rules apply at once; removed ones after a restart. If such a file is not
 valid JSON, nothing runs until it is repaired. The agent always asks before it
@@ -124,8 +125,9 @@ changes one.
 
 ### Hooks
 
-Programs of yours at certain points, called as Claude Code calls them: the
-event as JSON on standard input, exit status 2 or a JSON answer to object.
+Programs and addresses that hear of certain points of the work, called as Claude
+Code calls them: the event as JSON on standard input, exit status 2 or a JSON
+answer to object. `/hooks` and `healix hooks` list them with their state.
 
 | Event | Can |
 | --- | --- |
@@ -133,7 +135,15 @@ event as JSON on standard input, exit status 2 or a JSON answer to object.
 | `UserPromptSubmit` | refuse the prompt, add context |
 | `PreToolUse` | refuse, ask, allow (like an `allow` rule), add context |
 | `PostToolUse`, `PostToolUseFailure` | tell the model what is wrong, add context |
-| `Stop` | make the model go on, at most three times in a turn |
+| `Stop`, `SubagentStop` | make the model go on, at most three times in a turn |
+| `PermissionRequest` | answer instead of a person, as far as an `allow` rule could |
+| `PermissionDenied` | hear that the policy refused a call, or that nobody decided in time |
+| `Notification` | hear that something needs you or has ended, see below |
+| `SubagentStart` | add context for the subagent |
+| `PreCompact` | refuse to shorten the conversation, or say what matters |
+| `PostCompact` | hear the summary |
+| `StopFailure` | hear that the model could not answer, with the kind of `error` |
+| `SessionEnd` | hear that a session was stopped, archived, deleted or left |
 
 ```json
 {
@@ -148,10 +158,75 @@ event as JSON on standard input, exit status 2 or a JSON answer to object.
 }
 ```
 
-`matcher`, `if`, `timeout` and `args` work; tools have Claude Code's names. Only
-hooks of the type `command` in your own file run, never those of a project.
+`matcher`, `if`, `timeout`, `args` and `async` work; tools have Claude Code's names.
 A `PreToolUse` hook that does not answer in time or cannot be started refuses
 the call. Changing the call (`updatedInput`) is not supported and refuses it.
+A hook with `"async": true` runs beside the work and decides nothing; what it adds
+comes with a later request.
+
+#### When nobody is there
+
+`Notification` has these types, which `matcher` can choose:
+
+| Type | When |
+| --- | --- |
+| `permission_prompt` | an approval waits |
+| `agent_needs_input` | a question or a plan waits, or a task was interrupted |
+| `agent_completed` | work that nobody follows has ended, well or not |
+| `monitor`, `incident`, `schedule`, `report`, `message` | what the daemon would send to your [channels](#notifications), also if you have none |
+
+Nothing waits for these hooks. Work of schedules and monitors fires all events too.
+An approval can be answered by a program:
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|incident",
+        "hooks": [{
+          "type": "http",
+          "url": "https://chat.example/hook",
+          "headers": { "Authorization": "Bearer $CHAT_TOKEN" },
+          "allowedEnvVars": ["CHAT_TOKEN"]
+        }]
+      }
+    ],
+    "PermissionRequest": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "~/bin/may-run" }] }
+    ]
+  }
+}
+```
+
+`may-run` answers `{"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+"decision": {"behavior": "allow"}}}` or `"deny"` with a `message`. Everything else leaves
+the decision to you. `deny` rules, `ask` rules, R4, planning and the emergency pause stay
+as they are. `healix audit` names the hook that answered.
+
+#### Over HTTP
+
+`"type": "http"` sends the event as a POST to `url`. An empty answer means nothing to
+object; otherwise it is the same JSON. `$NAME` in a header is filled in only if
+`allowedEnvVars` names the variable. Redirects to other hosts are not followed. The
+event contains the input of tools as it is, so choose the address with care.
+
+#### Hooks of a project
+
+Hooks in the settings files of a project run only after you have allowed them for
+this directory:
+
+```sh
+healix hooks            # what they run, and which files count
+healix hooks allow      # or forbid; in a conversation /hooks allow
+```
+
+Your yes counts for exactly these hooks and for the files of the project that their
+commands name. After any change they do not run until you decide again. Files that such a
+script loads from elsewhere are not found, so read it. Hooks of a project can forbid,
+ask and add text, but never allow. As long as they are not allowed, work goes on without
+them, and you are told once in a session. `healix doctor` tells it too.
+`disableAllHooks` in your own file switches them off as well.
 
 ### Status line
 

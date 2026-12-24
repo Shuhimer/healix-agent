@@ -366,6 +366,38 @@ healix incident list
 healix report daily
 ```
 
+## 훅
+
+특정 시점에 내 프로그램이나 HTTP 주소를 부릅니다. 형식은 Claude Code와 같습니다.
+상시 운영에는 다음 이벤트가 유용합니다.
+
+- `Notification`: 승인 대기(`permission_prompt`), 질문이나 계획 대기, 중단된
+  작업(`agent_needs_input`), 백그라운드 작업 종료(`agent_completed`),
+  감시와 장애(`monitor`, `incident`)
+- `PermissionRequest`: 사람 대신 승인에 답합니다. 허용 규칙으로 할 수 있는
+  범위까지만 가능하고, 금지 규칙, R4, 계획 모드, 긴급 정지는 그대로 적용됩니다.
+- `StopFailure`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreCompact`,
+  `PostCompact`, `PermissionDenied`
+
+`"type": "http"`이면 이벤트를 POST로 보냅니다. 헤더의 `$이름`은 `allowedEnvVars`에
+적은 변수만 채우며 값은 어디에도 표시하지 않습니다. `"async": true`이면 작업을
+기다리게 하지 않습니다.
+
+프로젝트 설정(`.claude/settings.json` 등)에 들어 있는 훅은 허용하기 전에는
+실행하지 않습니다.
+
+```sh
+healix hooks             # 무엇을 실행하는지, 어떤 파일이 포함되는지
+healix hooks allow       # 거부는 forbid, 대화에서는 /hooks allow
+```
+
+허용은 그 디렉터리의 지금 내용에만 적용됩니다. 훅이나 훅이 실행하는 스크립트가
+바뀌면 다시 결정할 때까지 실행하지 않습니다. 프로젝트의 훅은 금지하거나 물어볼
+수만 있고 허용할 수는 없습니다. 사람이 없을 때는 기다리지 않고 훅 없이 진행하며,
+세션마다 한 번 알리고 감사 기록에 남깁니다. 스크립트가 다른 곳에서 불러오는
+파일은 비교하지 못하므로 내용을 직접 확인하세요. 자세한 내용은
+[설정 안내](configuration.md#hooks)에 있습니다.
+
 ## 승인
 
 변경하기 전에 정확한 작업 내용을 보여 주고 묻습니다. `y`는 한 번, `a`는 이

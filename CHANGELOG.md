@@ -27,6 +27,13 @@ versions follow [Semantic Versioning](https://semver.org/).
   agent looks around, shows the whole plan, and works after your yes with the
   permissions from before, or with edits accepted if you choose that.
   `permissions.defaultMode: "plan"` begins every conversation like that.
+- Hooks in the settings of a project run after you have allowed them for that directory:
+  `/hooks` and `healix hooks` show them, `allow` and `forbid` decide. A change of the hooks
+  or of a script that they name asks again. They can forbid and ask, never allow.
+- Hooks for work without a person: `Notification`, `PermissionRequest`, `PermissionDenied`,
+  `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionEnd` and `StopFailure`.
+  One of yours can answer an approval, as far as an `allow` rule could.
+- Hooks can be an HTTP request (`type: "http"`) or run beside the work (`async`).
 - The dashboard shows the current step of a session, and the program of the status
   line gets it as `healix.steps`.
 
