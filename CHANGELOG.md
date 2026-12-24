@@ -57,7 +57,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - A request that nobody answers stays open for a week. Before, it ended after 15 minutes. The
-  work goes on without it as before, and later requests of the same work do not wait.
+  work goes on without it as before, and later requests of the same work do not wait. Hooks
+  hear of each request once, and at the end how many wait (`waiting_approvals`).
 - A `PreToolUse` command that ends with anything but 0 forbids the call, as a guard that
   failed. Before, and in Claude Code, only 2 did. `config import` and `doctor` say so.
 - The address of an HTTP hook is refused if it has a user, a password or a backslash.

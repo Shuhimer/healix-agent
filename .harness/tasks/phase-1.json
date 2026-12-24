@@ -933,7 +933,13 @@
       "crates/agent/src/typed.rs::whatever_else_is_said_ends_it",
       "crates/agent/src/grants.rs::only_what_can_be_read_to_its_end_is_compared",
       "crates/app/src/chat/grants.rs::a_list_of_a_schedule_begins_with_what_fits",
-      "crates/app/src/chat/grants.rs::what_the_server_refuses_is_told_in_the_language"
+      "crates/app/src/chat/grants.rs::what_the_server_refuses_is_told_in_the_language",
+      "crates/server/tests/grants.rs::hooks_before_a_grant_and_answers_after_it",
+      "crates/server/tests/grants.rs::a_decision_about_hooks_is_no_answer_to_a_call",
+      "crates/server/tests/grants.rs::a_decision_about_hooks_takes_back_what_was_put_off",
+      "crates/server/tests/grants.rs::a_call_that_comes_again_waits_no_longer_than_the_first",
+      "crates/server/tests/hooks.rs::hooks_hear_once_of_what_was_put_off",
+      "crates/agent/tests/cache.rs::everything_that_is_told_stands_at_the_end"
     ],
     "verify": [
       "cargo xtask verify"

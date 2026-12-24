@@ -458,6 +458,10 @@ healix report daily
   감시와 장애(`monitor`, `incident`)
 - `PermissionRequest`: 사람 대신 승인에 답합니다. 허용 규칙으로 할 수 있는
   범위까지만 가능하고, 금지 규칙, R4, 계획 모드, 긴급 정지는 그대로 적용됩니다.
+  미리 승인한 작업은 묻지 않으므로 이 훅도 실행되지 않습니다. `PreToolUse` 훅이
+  물어보라고 한 호출은 미리 승인했더라도 사람에게 묻습니다.
+- 승인을 기다리는 채로 작업이 계속되면 `Stop`과 작업 종료 알림의 `waiting_approvals`에
+  그 개수가 들어 있습니다.
 - `StopFailure`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreCompact`,
   `PostCompact`, `PermissionDenied`
 

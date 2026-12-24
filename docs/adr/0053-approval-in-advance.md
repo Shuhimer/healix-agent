@@ -95,7 +95,9 @@ withdrawn.
 
 **What nobody answers** does not hold up the rest. The first request of a piece of work
 waits as long as before (`approval_timeout_secs`). If nobody answered, later ones do not
-wait, until a person says something again. All of them stay open for a week and are put
+wait, until a person says something again. The same call in later work finds its request still
+open: it waits as long again if a person gave that work, and not at all otherwise. Stopping
+that work leaves the request as it was. All of them stay open for a week and are put
 on the list of the session. Whoever comes back decides on that list. What was approved
 that way is told to the model, which makes the same call again.
 
@@ -106,6 +108,25 @@ when it starts. An approval without a grant, given when nobody waits for it any 
 one execution by the same kind of caller (a person's work, or that of a schedule) in the work
 that runs in that session or else the next one, with the same files, and for a day at most.
 Only the request stays open for a week.
+
+**Hooks** ([ADR 55](0055-hooks-of-a-project-and-without-a-person.md)) stand on both sides of a grant.
+The order for a call is: the policy with planning and the pause, `PreToolUse` hooks, a grant,
+a late answer to this very request, `PermissionRequest` hooks, a person.
+
+- What a hook, an `ask` rule or a changed guard wants to be asked goes past the grant. A late
+  yes to such a question counts only if the reason to ask is the same.
+- A call with a grant leaves no question, so `PermissionRequest` hooks are not run for it. The
+  answer of such a hook is for one call. It makes no grant and is no answer of a person.
+- When a granted call starts, it is also looked at whether an allowed guard before it has
+  changed. The guard is not run a second time.
+- A decision about the hooks is no answer to a call that asked because of them. A call that waits is
+  judged again. A request that was put off is withdrawn and leaves the list, and the model hears
+  that it was neither approved nor refused. The report has it as `withdrawn` until the call is made.
+- Hooks hear of each request once, with its id, risk and reason, and of a list once with the
+  operations that are new on it. `PermissionDenied` names the request that is still open.
+  `Stop` and the end of the work have `waiting_approvals`, so that a hook does not insist on what waits
+  for a person. They still hold a turn at most three times. If requests were left open, the end is
+  told also for work that a person gave.
 
 **What is not chosen is not refused.** Enter approves what is chosen. Requests that wait go on
 waiting on the same list, and expected operations are asked about when they are called. A key
@@ -157,6 +178,12 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | A later call of a similar one has an option that makes something else of it | asked |
 | A file that is named never ends, or its disk does not answer | asked, and nobody else waits |
 | The typed grant was withdrawn, and the command comes again in the same work | asked |
+| The same call in the next work, while its request is open | waits no longer than the first, one request |
+| Work is stopped while it waits for a request that earlier work left open | the request stays |
+| A guard changes between the check and the start | does not run |
+| Somebody decides about the hooks while a call asks because of them | judged again; not refused, not on the list |
+| The same after the request was put off | withdrawn, and the model may make the call again |
+| A late yes, but by now a hook wants to be asked | asked |
 | The session is deleted | its grants and lists end; those of the workspace stay |
 
 ## Not chosen

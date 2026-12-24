@@ -82,7 +82,8 @@ decides. The answer therefore keeps the matchers and conditions of these hooks. 
 person such a call waits as an approval or is refused, as others are. Other calls and
 events go on. The notice says that calls ask. A no ends it, and so does `disableAllHooks`
 in the person's own file. When somebody decides about the hooks, such an approval is
-withdrawn and the call is judged again, by the hooks that are allowed then.
+withdrawn and the call is judged again, by the hooks that are allowed then. How this and
+approval in advance go together is in [ADR 53](0053-approval-in-advance.md).
 
 ### Events
 

@@ -225,7 +225,13 @@ An approval can be answered by a program:
 `may-run` answers `{"hookSpecificOutput": {"hookEventName": "PermissionRequest",
 "decision": {"behavior": "allow"}}}` or `"deny"` with a `message`. Everything else leaves
 the decision to you. `deny` rules, `ask` rules, R4, planning and the emergency pause stay
-as they are. `healix audit` names the hook that answered.
+as they are. `healix audit` names the hook that answered. What you approved in advance is
+no question any more, so this hook does not run for it. What a `PreToolUse` hook wants to be
+asked goes to you, also with an approval in advance.
+
+A `Notification` about a request has its `approval_id`, `tool_name`, `risk` and `reason`; one about a
+list to approve in advance has its `list_id` and the new `operations`. `Stop` and the end of a
+work have `waiting_approvals`: how many calls wait for you while the work went on without them.
 
 #### Over HTTP
 

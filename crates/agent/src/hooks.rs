@@ -181,12 +181,12 @@ fn hits(g: &HookGroup, h: &Hook, subject: &str, a: Option<&Assessment>, workspac
         }
 }
 
-/// Read what one hook said.
 /// Whether an allowed hook before this call does not run.
 fn misses(p: &Project, subject: &str, a: Option<&Assessment>, workspace: &Path) -> bool {
     p.lost.iter().any(|g| g.hooks.iter().any(|h| hits(g, h, subject, a, workspace)))
 }
 
+/// Read what one hook said.
 fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> {
     let hook = fit(&c.hook.runs(), 80);
     let guard = event == "PreToolUse";
