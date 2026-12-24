@@ -1524,7 +1524,7 @@ impl Chat<'_> {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, confirm: None, write: &write, place, lang: lang };
+            let out = Out { json: false, confirm: None, write: &write, place, lang };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&format!("{e:#}"))));
             }
