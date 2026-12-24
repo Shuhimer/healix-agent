@@ -8,7 +8,7 @@ is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-From [CI run 51368646723](.harness/evidence/2026-12-23-ci-51368646723.md).
+From [CI run 51629812849](.harness/evidence/2026-12-24-ci-51629812849.md), the code of 0.1.4.
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
@@ -26,30 +26,25 @@ From [CI run 51368646723](.harness/evidence/2026-12-23-ci-51368646723.md).
 The archive and npm package for macOS x86_64 were also installed and used in CI;
 the test suites did not run there.
 
-## 0.1.4, not released
+## 0.1.4, ready but not released
 
-The person fixed its scope on 2026-12-24: tasks A-13 to A-21. All are built and reviewed:
-planning (A-13), clipboard (A-14), steps (A-15), the rest of the Korean interface (A-16),
-`/context` (A-17), approval in advance (A-18), context and cache over long work (A-19),
-instructions and subagents of a project (A-20), hooks for work without a person (A-21).
-
-All but A-16 passed in CI on Linux, Windows and macOS, with SSH and Kubernetes
-([run 51621256890](https://github.com/Shuhimer/healix-agent/actions/runs/51621256890)).
+The person fixed its scope on 2026-12-24: planning (A-13), clipboard (A-14), steps (A-15),
+the rest of the Korean interface (A-16), `/context` (A-17), approval in advance (A-18),
+context and cache over long work (A-19), instructions and subagents of a project (A-20),
+hooks for work without a person (A-21).
 
 ## Proposed next
 
 From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
-2026-12-23. 1, 2, 3 and 7 are in 0.1.4; the rest is not decided.
+2026-12-23, without what is in 0.1.4. Nothing here is decided.
 
-1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
-2. `/copy` for the last answer or a block of code, and pictures from the clipboard.
-3. The list of steps of a longer task stays visible.
-4. Colors for light terminals; editing keys of vim.
-5. Web search; now only a known address can be read.
-6. Sign-in (OAuth) for MCP servers on the network.
-7. The rest of the Korean interface: tables, refusals, questions of `run`.
-8. Costs, with prices that the person enters.
-9. A sandbox of the operating system for commands.
+1. Colors for light terminals; editing keys of vim.
+2. Web search; now only a known address can be read.
+3. Sign-in (OAuth) for MCP servers on the network.
+4. Costs, with prices that the person enters.
+5. A sandbox of the operating system for commands.
+6. What is still English with a Korean interface: many lines of `healix events`, causes from
+   git and MCP servers, lists of problems in hooks and subagents.
 
 ## Not verified
 

@@ -5,6 +5,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-24
+
+Work goes on while nobody is there: approval in advance, and hooks. The agent plans
+before it works, uses what a project already has for other agents, and keeps
+the cache of the service over long work.
+
+Look at two things when you update: a `PreToolUse` hook that fails now forbids the
+call, and requests that nobody answered stay open for a week (see Changed).
+
 ### Added
 
 - With the interface in Korean, the help and errors of the command line, `doctor`, the
