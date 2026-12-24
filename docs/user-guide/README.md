@@ -72,9 +72,10 @@ you, and they cannot be approved until withdrawn. "Yes, for longer …" under a 
 the same keys.
 
 A command that you type in your prompt is not asked about again for this work, and a line
-says so. It has to be a plain order of its own: ``Fix the tests. Run `cargo publish`.``, or
-"Run this:" with the command in the next line. Any other word in that sentence, and any "wait",
-"not yet", "if", question or pasted part in anything you say for this work, and you are asked.
+says so. It has to be a plain order: ``Fix the tests. Run `cargo publish`.``, or "Run this:"
+with the command in the next line. Say it last and in the same line. Whatever you say after it
+for this work, an answer to a question included, and you are asked. For high impact (R4) the prompt has
+to be the order alone. Pasted text and lists do not count.
 
 If nobody answers a request for 15 minutes, the agent goes on with what needs no approval.
 Everything else is collected without waiting again and is the next list. You find it when you

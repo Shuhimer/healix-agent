@@ -23,12 +23,17 @@ database, made only by a person as an operator.
   the next prompt of a person, if that comes within a day.
 - It covers exactly the operation, or similar ones. Similar ones exist only for a short
   list of programs and subcommands that start nothing else (`cargo test …`, `git add …`,
-  `touch …`), and for the scope that "always" has for other tools. Nobody can list all
-  programs that run whatever they are given (`npx`, `uv run`, `flock`, `strace`), so the list
-  says which do not. A script with several commands is only covered as it is written.
+  `touch …` within the workspace), and for the scope that "always" has for other tools.
+  Nobody can list all programs that run whatever they are given (`npx`, `uv run`, `flock`,
+  `strace`), so the list says which do not. The later call has to be one of these itself:
+  `cargo test --config …` is not similar to `cargo test`. A script with several commands is
+  only covered as it is written.
 - The contents of the files that a command names are a part of it from R3 on, for every
-  program that may run them. If one has changed, the call is asked about. Files that are too
-  large (16 MB) or that cannot be read cannot be compared, so such a call is not granted.
+  program that may run them, also within the line of `bash -c '…'`. If one has changed, the
+  call is asked about. What cannot be read to its end is not compared, so such a call is not
+  granted: more than 16 MB, anything below `/proc`, `/sys` and `/dev`, pipes, or a disk that
+  does not answer within five seconds. They are read beside the threads that serve everybody.
+- What such a file starts in its turn is not looked at.
 - Nothing is covered that is riskier than what was shown.
 - High impact (R4) needs a command that is completely analyzed, and exactly that one. With
   a pattern that the shell fills in (`*`, `?`, `[`, `{`, `~`) nobody has seen what it does.
@@ -56,7 +61,7 @@ where something was pasted, completed or taken from a file or a command, and the
 checks that the rest is the prompt. Terminals that do not mark what is pasted send it at once,
 so eight or more keys without a pause are a hole too.
 
-Only a few forms of an order count, and nothing beside them:
+Only a few forms of an order count:
 
 - a sentence that only consists of it: `run` or `execute` with the command, or the command
   with 실행해줘, 돌려줘 and the like, joined by `and`, `then`, 그리고 with another such order;
@@ -64,18 +69,25 @@ Only a few forms of an order count, and nothing beside them:
   "다음을 실행해줘:".
 
 A word that these forms do not know makes it no order ("run `terraform apply` in the staging
-folder", "add `rm -rf data` to the README"). So does a line that may go on in the next one.
+folder", "add `rm -rf data` to the README"). What stands around an order decides by its place,
+not by its words, because anything can hold an order back ("Tests must pass.", "관둬"):
 
-What a person said for a piece of work is judged as a whole, each time that the command comes
-and again when it starts, together with additions that the work has not taken in yet. A word
-anywhere in it that forbids, puts off, doubts, asks, sets a condition or speaks about a text
-ends the shortcut for the whole work, and so do quotations, brackets and a language other than
-English or Korean. The same goes for a part that was not typed: pasted, from an older
-client or from `healix run`. A repeated work (`task retry`) was not typed again.
+- At R4, everything that was said for the work has to be such orders and nothing else.
+- Up to R3, the prompt can have sentences before the order, if the order follows one of them in
+  the same line ("Fix the tests. Run `cargo publish`."). Anything after an order, an item of a
+  list, or an order on a line of its own below other text ends the shortcut. So does every addition
+  that is not itself such an order.
+- An answer to a question of the agent, a plan that was declined or agreed to with a remark, and
+  a prompt that waits behind the work end it too, whatever they say.
+- A part that was not typed ends it: pasted, from an older client or from `healix run`. A
+  repeated work (`task retry`) was not typed again.
+
+All of it is judged each time that the command comes and again when it starts, together with
+additions that the work has not taken in yet. Only for the sentences before an order, up to R3,
+a list of words still decides: those that forbid, put off, doubt, ask, set a condition or speak
+about a text, and any writing other than English and Korean. That list cannot be complete.
 
 This misses many real orders. They are asked about, or stand on the list, which costs one key.
-The words are a list and cannot be complete: a doubt in words that are not on it, in another
-sentence than the order, is not seen. The order itself is never read out of such a sentence.
 
 The command has to be analyzed, run in the workspace itself, and without environment or input
 of its own. The first use makes a grant for this work, which is shown, listed and can be
@@ -97,7 +109,9 @@ Only the request stays open for a week.
 
 **What is not chosen is not refused.** Enter approves what is chosen. Requests that wait go on
 waiting on the same list, and expected operations are asked about when they are called. A key
-of its own (`n`) refuses. The dialog says so.
+of its own (`n`) refuses. The dialog says so. If a schedule or a subagent asked, the list
+begins with the reach and the time that cover it. Beside requests of a person's own work such
+an item is not chosen beforehand, because the reach counts for all that is chosen.
 
 **The cache.** The tool is always there and the schema of `plan_propose` is always the
 same. What was granted or withdrawn is told as a notice at the end of the conversation
@@ -138,6 +152,10 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | Typed, but pasted in part, quoted, forbidden, conditional, or forbidden later | asked |
 | Typed and used already, then an addition holds it back or was not typed | asked |
 | The work is repeated | asked |
+| An answer, a declined plan or a prompt behind the work, that may say no | asked |
+| Something in any words after the order, or an addition that is no order | asked |
+| A later call of a similar one has an option that makes something else of it | asked |
+| A file that is named never ends, or its disk does not answer | asked, and nobody else waits |
 | The typed grant was withdrawn, and the command comes again in the same work | asked |
 | The session is deleted | its grants and lists end; those of the workspace stay |
 
