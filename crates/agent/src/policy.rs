@@ -158,11 +158,21 @@ pub struct PolicyEngine {
     worktrees: PathBuf,
     db: Db,
     rules: Mutex<HashMap<PathBuf, Known>>,
+    /// The person's rules for files that are in no workspace.
+    own: Rules,
+}
+
+fn quotable(r: &Rules, p: &Path) -> bool {
+    let a = Assessment::new(Risk::R0, "").reads(p.into());
+    r.denies("read", &a).is_none() && r.asks("read", &a).is_none()
 }
 
 impl PolicyEngine {
     pub fn new(config: &Config, paths: &Paths, db: Db) -> anyhow::Result<Self> {
         Rules::new(&config.shared, Path::new("/")).map_err(|e| anyhow::anyhow!("permissions: {e}"))?;
+        // Relative patterns start in a workspace, so here in a place that has nothing.
+        let nowhere = paths.config_dir.join(".no-workspace");
+        let own = Rules::new(&config.shared, &nowhere).map_err(|e| anyhow::anyhow!("permissions: {e}"))?;
         let mut set = GlobSetBuilder::new();
         for p in &config.policy.deny_paths {
             let p = expand_home(p);
@@ -189,6 +199,7 @@ impl PolicyEngine {
             worktrees: normalize(&paths.worktrees()),
             db,
             rules: Default::default(),
+            own,
         })
     }
 
@@ -234,11 +245,15 @@ impl PolicyEngine {
     /// `own`: the person's own file names it.
     pub fn may_quote(&self, p: &Path, workspace: &Path, own: bool) -> bool {
         let inside = || self.work_places(normalize(workspace)).iter().any(|d| is_under(&normalize(p), d));
-        let a = Assessment::new(Risk::R0, "").reads(p.into());
-        let free = |r: &Rules| r.denies("read", &a).is_none() && r.asks("read", &a).is_none();
         !self.path_denied(p)
             && (own || !self.config.policy.restrict_reads || inside())
-            && self.rules(workspace).as_ref().as_ref().is_ok_and(free)
+            && self.rules(workspace).as_ref().as_ref().is_ok_and(|r| quotable(r, p))
+    }
+
+    /// The same for a file of the person that is in no project. Asks no
+    /// project, whose disk may not answer.
+    pub fn may_quote_own(&self, p: &Path) -> bool {
+        !self.path_denied(p) && quotable(&self.own, p)
     }
 
     /// The workspace and what the settings add to it.

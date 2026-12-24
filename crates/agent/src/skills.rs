@@ -135,11 +135,13 @@ pub fn read_file(path: &Path) -> Result<Skill> {
     if !about.is_file() {
         bail!("{} is not a regular file", file.display());
     }
-    let mut text = String::new();
-    std::fs::File::open(&file)?.take(MAX_SIZE + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_SIZE {
+    let mut bytes = vec![];
+    let read = std::fs::File::open(&file).and_then(|f| f.take(MAX_SIZE + 1).read_to_end(&mut bytes));
+    read.with_context(|| format!("reading {}", file.display()))?;
+    if bytes.len() as u64 > MAX_SIZE {
         bail!("{} is larger than {} KiB", file.display(), MAX_SIZE / 1024);
     }
+    let text = String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", file.display()))?;
     let dir = path.is_dir().then(|| path.file_name()).flatten().unwrap_or_default().to_string_lossy();
     parse_as(&text, &file.display().to_string(), &dir).with_context(|| file.display().to_string())
 }
@@ -335,9 +337,19 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", dir.join("dir/SKILL.md")).unwrap();
         std::fs::write(dir.join("large.md"), md("large", "") + &"x".repeat(MAX_SIZE as usize)).unwrap();
         std::fs::write(dir.join("good.md"), md("good", "")).unwrap();
+        // Wherever the limit falls in a character.
+        for n in 0..3 {
+            let t = md("ko", "") + &"x".repeat(n) + &"가".repeat(MAX_SIZE as usize / 3);
+            std::fs::write(dir.join(format!("ko{n}.md")), t).unwrap();
+        }
+        std::fs::write(dir.join("bytes.md"), b"---\n\xff").unwrap();
         let sk = Skills::new(&Paths::under(d.path()), Db::memory().unwrap());
         let (all, errors) = sk.discover(&d.path().join("ws"));
-        assert_eq!((all.len(), all[0].name.as_str(), errors.len()), (1, "good", 4), "{errors:?}");
+        assert_eq!((all.len(), all[0].name.as_str(), errors.len()), (1, "good", 8), "{errors:?}");
+        for n in 0..3 {
+            assert!(errors.iter().any(|e| e.contains(&format!("ko{n}.md is larger than"))), "{errors:?}");
+        }
+        assert!(errors.iter().any(|e| e.contains("bytes.md is not UTF-8")), "{errors:?}");
     }
 
     #[test]

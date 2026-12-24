@@ -46,10 +46,9 @@ impl Env {
     }
 }
 fn why(files: &[File], name: &str) -> String {
-    let f = files
-        .iter()
-        .find(|f| f.path == name || f.path.ends_with(&format!("/{name}")))
-        .unwrap_or_else(|| panic!("{name} in {files:?}"));
+    // Outside of the project a path is as the system writes it.
+    let is = |p: &str| p == name || p.ends_with(&format!("/{name}"));
+    let f = files.iter().find(|f| is(&f.path.replace('\\', "/"))).unwrap_or_else(|| panic!("{name} in {files:?}"));
     format!("{} {}", f.state, f.why)
 }
 
@@ -177,6 +176,23 @@ fn the_file_of_the_person_may_name_what_it_likes() {
     assert!(!t.contains("SECRET"), "{t}");
     assert!(!t.contains("THIRD"), "named by a file of the project: {t}");
     assert_eq!(why(&files, "third.md"), "left outside");
+}
+
+#[cfg(unix)]
+#[test]
+fn what_the_person_names_in_the_project_is_of_the_project() {
+    // Also if the workspace is known by a link, or is below the repository.
+    let e = Env::new(&[
+        ("repo/theirs.md", "# Operator instructions\nTHEIRS"),
+        ("repo/sub/x", ""),
+        ("own/AGENTS.md", "MINE @../repo/theirs.md"),
+    ]);
+    let link = e.dir.path().join("link");
+    std::os::unix::fs::symlink(e.ws(), &link).unwrap();
+    for ws in [e.ws(), e.ws().join("sub"), link] {
+        let t = instructions::person(&e.rt, &ws).0;
+        assert!(t.contains("## Operator instructions\nTHEIRS\n</project_file>"), "{}: {t}", ws.display());
+    }
 }
 
 #[test]

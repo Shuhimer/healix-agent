@@ -993,6 +993,10 @@
       "crates/agent/src/aside.rs::what_hangs_holds_up_nobody_and_does_not_pile_up",
       "crates/agent/tests/cache.rs::instructions_of_a_directory_are_told_when_the_disk_answers_again",
       "crates/agent/tests/cache.rs::a_project_that_does_not_answer_takes_nothing_else_along",
+      "crates/agent/tests/cache.rs::calls_that_touch_no_file_say_nothing_about_a_disk",
+      "crates/agent/tests/cache.rs::a_dead_project_keeps_neither_the_person_nor_other_projects_waiting",
+      "crates/agent/tests/instructions.rs::what_the_person_names_in_the_project_is_of_the_project",
+      "crates/agent/src/aside.rs::a_thread_that_waits_does_not_pile_them_up_either",
       "crates/agent/tests/instructions.rs::neither_a_cut_nor_hidden_characters_make_a_heading",
       "crates/agent/tests/instructions.rs::an_answer_is_always_written_down",
       "crates/agent/src/skills.rs::what_is_no_regular_file_is_not_read"

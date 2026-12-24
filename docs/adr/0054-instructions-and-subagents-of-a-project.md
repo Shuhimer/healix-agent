@@ -56,7 +56,8 @@ whose notice stays. A directory for which there is no room is told once, by name
 **Reading** happens on a thread of its own, for at most five seconds. If a mount does not answer,
 the work goes on with what is known, and the next turn tells the rest. What the person wrote and
 what the project says are read apart, and each kind by itself, so that one file that hangs does
-not take the others along. While two calls for the same hang, no more are started. That files do
+not take the others along. The person's own files are checked against the person's rules only, so a
+dead project keeps neither them nor other projects waiting. While two calls for the same hang, no more are started. That files do
 not answer is told once to the model and to the person, and again after they had answered.
 Files that were used meanwhile are kept with the beginning, so that the instructions of their
 directories are told later, also after a restart. Compacting keeps the last known text of what comes from

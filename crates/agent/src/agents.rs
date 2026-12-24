@@ -328,7 +328,11 @@ fn read_all(
             left.push(Left { file: file.clone(), why, detail: redact(&text::fit(detail, 300)) });
         };
         let real = normalize(&p);
-        if !rt.policy.may_quote(&real, workspace, within.is_none()) {
+        let free = match within {
+            Some(_) => rt.policy.may_quote(&real, workspace, false),
+            None => rt.policy.may_quote_own(&real),
+        };
+        if !free {
             leave("protected", "");
         } else if within.is_some_and(|w| !real.starts_with(w)) {
             leave("outside", &real.to_string_lossy());

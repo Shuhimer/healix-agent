@@ -190,8 +190,11 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
         }
     }
     let known = stored.as_ref().map(|f| f.below()).unwrap_or_default();
+    let was = |k: &str| stored.as_ref().map_or("", |f| f.known(k));
+    // That nothing is asked is no answer.
+    let asked = !waiting.is_empty() || all && (!known.is_empty() || !was(SILENT_BELOW).is_empty());
     let below = async {
-        if !all && waiting.is_empty() {
+        if !asked {
             return Some(vec![]);
         }
         let taken = match &stored {
@@ -215,7 +218,7 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
     };
     let files = async { if all { Some(Files::read(rt, s).await) } else { None } };
     let (below, files) = tokio::join!(below, files);
-    let mut silent = vec![(SILENT_BELOW, below.is_none())];
+    let mut silent = if asked { vec![(SILENT_BELOW, below.is_none())] } else { vec![] };
     if below.is_some() {
         waiting.clear();
     } else {
@@ -241,7 +244,6 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
             }
         }
     }
-    let was = |k: &str| stored.as_ref().map_or("", |f| f.known(k));
     if silent.iter().any(|(k, on)| *on && was(k).is_empty()) {
         let secs = aside::LIMIT.as_secs();
         say.push(format!(
@@ -502,25 +504,24 @@ impl Files {
             rt: &Arc<Runtime>,
             s: &Session,
             what: &'static str,
-            of_project: bool,
             f: fn(&Runtime, &Path) -> T,
         ) -> Option<T> {
             let (rt, ws) = (rt.clone(), s.workspace.clone());
-            let dir = if of_project { ws.clone() } else { rt.paths.config_dir.clone() };
-            aside(aside::LIMIT, what, &dir, move || f(&rt, &ws)).await
+            // Also what the person wrote may name something in the workspace.
+            aside(aside::LIMIT, what, &s.workspace, move || f(&rt, &ws)).await
         }
         let agents = rt.allowed_by(&s.settings, "agent_spawn");
-        let agents = async |of_project, f| match agents {
-            true => one(rt, s, "agents", of_project, f).await,
+        let agents = async |what, f| match agents {
+            true => one(rt, s, what, f).await,
             false => Some(Found::default()),
         };
         let (own, theirs, my_agents, their_agents, every, project) = tokio::join!(
-            one(rt, s, "skills", false, |rt, _| rt.skills.own().0),
-            one(rt, s, "skills", true, |_, ws| Skills::of_project(ws).0),
-            agents(false, agents::own),
-            agents(true, agents::of_project),
-            one(rt, s, "instructions", false, |rt, ws| instructions::person(rt, ws).0),
-            one(rt, s, "instructions", true, |rt, ws| instructions::project(rt, ws).0),
+            one(rt, s, "own skills", |rt, _| rt.skills.own().0),
+            one(rt, s, "skills", |_, ws| Skills::of_project(ws).0),
+            agents("own agents", agents::own),
+            agents("agents", agents::of_project),
+            one(rt, s, "own instructions", |rt, ws| instructions::person(rt, ws).0),
+            one(rt, s, "instructions", |rt, ws| instructions::project(rt, ws).0),
         );
         Self { skills: [own, theirs], agents: [my_agents, their_agents], every, project }
     }

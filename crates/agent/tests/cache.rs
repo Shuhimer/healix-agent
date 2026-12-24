@@ -1218,7 +1218,6 @@ async fn instructions_of_a_directory_are_told_when_the_disk_answers_again() {
     let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
     turn(&rt, &s, "hello").await;
     let disk = Dead::new(&s.workspace, &["below"]).await;
-    turn(&rt, &s, "are you there").await;
     turn(&rt, &s, "open api/x.txt").await;
     turn(&rt, &s, "open web/x.txt").await;
     turn(&rt, &s, "something else").await;
@@ -1299,7 +1298,7 @@ async fn a_project_that_does_not_answer_takes_nothing_else_along() {
 
     // A new beginning has what was known, also after two in a row and a restart.
     let more = Dead::new(&s.workspace, &["instructions", "agents", "below"]).await;
-    let person_too = Dead::new(&own, &["instructions", "skills", "agents"]).await;
+    let person_too = Dead::new(&s.workspace, &["own instructions", "own skills", "own agents"]).await;
     let id = s.id.clone();
     for n in 0..5 {
         turn(&rt, &s, &format!("say {n}")).await;
@@ -1317,4 +1316,87 @@ async fn a_project_that_does_not_answer_takes_nothing_else_along() {
     for d in [disk, more, person_too] {
         d.answers().await;
     }
+}
+
+#[tokio::test]
+async fn calls_that_touch_no_file_say_nothing_about_a_disk() {
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("").split_once(' ') {
+        Some(("open", path)) => call("read", json!({"path": path})),
+        Some(("look", for_what)) => call("glob", json!({"pattern": for_what})),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "x").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    let count = || all().matches("# Directories that do not answer").count();
+    turn(&rt, &s, "hello").await;
+    let disk = Dead::new(&s.workspace, &["below"]).await;
+    let mut said = vec![];
+    for _ in 0..4 {
+        said.extend(heard(&rt, &s, "look *.txt").await);
+    }
+    assert_eq!((count(), said.len()), (0, 0), "nothing was missing: {said:?} {}", all());
+    turn(&rt, &s, "open api/x.txt").await;
+    for _ in 0..4 {
+        said.extend(heard(&rt, &s, "look *.txt").await);
+    }
+    assert_eq!((count(), said.len()), (1, 0), "it goes on: {said:?} {}", all());
+    disk.answers().await;
+    turn(&rt, &s, "look *.txt").await;
+    turn(&rt, &s, "look *.txt").await;
+    assert_eq!((count(), all().matches("API RULE").count()), (2, 1), "it is over, once: {}", all());
+}
+
+/// Every look at the rules of a project opens a pipe that nobody writes to.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dead_project_keeps_neither_the_person_nor_other_projects_waiting() {
+    let (url, seen) = serve(|_| json!({"content": "ok"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |p: &str, t: &str| {
+        let p = dir.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    let agent = |n: &str| format!("---\nname: {n}\ndescription: about {n}\n---\nDo it.\n");
+    let rt = runtime(dir.path(), &url, "");
+    let own = rt.paths.config_dir.clone();
+    std::fs::create_dir_all(own.join("agents")).unwrap();
+    let notes = dir.path().join("notes.md");
+    std::fs::write(own.join("AGENTS.md"), format!("MY RULE @{}", notes.display())).unwrap();
+    std::fs::write(own.join("agents/a.md"), agent("my-agent")).unwrap();
+    write("notes.md", "MY NOTES");
+    for ws in ["dead", "well"] {
+        write(&format!("{ws}/AGENTS.md"), &format!("{ws} RULE"));
+        write(&format!("{ws}/.claude/agents/a.md"), &agent(&format!("{ws}-agent")));
+    }
+    let first = || seen.lock().unwrap().last().unwrap()["messages"][0].to_string();
+    let mine = ["MY RULE", "MY NOTES", "my-agent"];
+    let (dead, well) = (dir.path().join("dead"), dir.path().join("well"));
+    let pipe = dead.join(".git");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    for n in 0..4 {
+        let s = rt.create_session("chat", &dead).unwrap();
+        turn(&rt, &s, "hello").await;
+        assert!(
+            mine.iter().all(|m| first().contains(m))
+                && !["dead RULE", "dead-agent"].iter().any(|t| first().contains(t)),
+            "{n}: {}",
+            first()
+        );
+        assert!(first().contains("# Files that do not answer"), "{n}: {}", first());
+        let s = rt.create_session("chat", &well).unwrap();
+        turn(&rt, &s, "hello").await;
+        assert!(["well RULE", "well-agent"].iter().chain(&mine).all(|m| first().contains(m)), "{n}: {}", first());
+        assert!(!first().contains("# Files that do not answer"), "{n}: {}", first());
+    }
+    // Let the calls end that still wait.
+    std::fs::rename(&pipe, dead.join("pipe")).unwrap();
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(dead.join("pipe"));
 }

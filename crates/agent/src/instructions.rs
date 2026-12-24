@@ -3,6 +3,7 @@
 //!
 //! A project is data. Its files may not bring in others from outside it unless
 //! the person allowed that, and nothing brings in what may not be read.
+use crate::aside::beside;
 use crate::policy::normalize;
 use crate::runtime::Runtime;
 use anyhow::{Result, bail};
@@ -18,6 +19,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 /// In the order in which a directory gives them.
 const NAMES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", LOCAL];
@@ -141,6 +143,8 @@ struct Reader<'a> {
     /// Looked for when it is needed: what the person wrote does not wait for
     /// the disk of the project.
     root: OnceCell<PathBuf>,
+    /// Where the workspace really is, as far as its disk says so.
+    place: OnceCell<PathBuf>,
     scope: &'static str,
     left: usize,
     /// Real paths, so that each is taken in once.
@@ -154,13 +158,32 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(rt: &'a Runtime, workspace: &'a Path, scope: &'static str, left: usize) -> Self {
-        let (root, left) = (OnceCell::new(), left - REMARK);
+        let (root, place, left) = (OnceCell::new(), OnceCell::new(), left - REMARK);
         let (seen, files, out) = (vec![], vec![], String::new());
-        Self { rt, workspace, root, scope, left, seen, files, out, taken: 0, named: 0, more: 0 }
+        Self { rt, workspace, root, place, scope, left, seen, files, out, taken: 0, named: 0, more: 0 }
     }
 
     fn root(&self) -> &Path {
         self.root.get_or_init(|| root(self.rt, self.workspace))
+    }
+
+    /// Whether a file belongs to the project. What the person named elsewhere
+    /// is not kept waiting by a project that does not answer.
+    fn in_project(&self, p: &Path) -> bool {
+        if self.scope == "person" {
+            let ws = self.place.get_or_init(|| {
+                let ws = self.workspace.to_path_buf();
+                let real = beside(Duration::from_secs(1), "workspace", self.workspace, move || normalize(&ws));
+                real.unwrap_or_else(|| clean(self.workspace))
+            });
+            // Only a repository around both can have it too.
+            let shared = ws.ancestors().find(|d| p.starts_with(d)).into_iter().flat_map(Path::ancestors);
+            let mut around = shared.take_while(|d| !holds_home(d));
+            if !p.starts_with(ws) && !around.any(|d| d.join(".git").symlink_metadata().is_ok()) {
+                return false;
+            }
+        }
+        p.starts_with(self.root())
     }
 
     fn shown(&self, p: &Path) -> String {
@@ -187,13 +210,13 @@ impl<'a> Reader<'a> {
     fn take(&mut self, p: &Path, from: Option<&str>, depth: usize, within: Option<&Path>) {
         let mut f = File { scope: self.scope, from: from.map(String::from), state: "left", ..Default::default() };
         // The text decides, because asking the system may already contact it.
-        let near = || p.starts_with(&self.rt.paths.config_dir) || p.starts_with(self.root());
+        let near = || p.starts_with(&self.rt.paths.config_dir) || self.in_project(p);
         if names_host(&p.to_string_lossy()) && !near() {
             (f.path, f.why) = (self.shown(p), "host");
             return self.leave(f);
         }
         let real = normalize(p);
-        let project = !real.starts_with(&self.rt.paths.config_dir) && real.starts_with(self.root());
+        let project = !real.starts_with(&self.rt.paths.config_dir) && self.in_project(&real);
         // One of the project is known by its place there, not by a link to it.
         f.path = self.shown(&if project { real.clone() } else { clean(p) });
         if self.seen.contains(&real) {
@@ -204,7 +227,11 @@ impl<'a> Reader<'a> {
             return self.leave(f);
         }
         self.seen.push(real.clone());
-        if !self.rt.policy.may_quote(&real, self.workspace, within.is_none()) {
+        let free = match within.is_none() && !project {
+            true => self.rt.policy.may_quote_own(&real),
+            false => self.rt.policy.may_quote(&real, self.workspace, within.is_none()),
+        };
+        if !free {
             f.why = "protected";
             return self.leave(f);
         }
