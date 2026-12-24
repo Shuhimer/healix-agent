@@ -2,7 +2,7 @@
 //! and called the way Claude Code does it. Those of the operator may decide;
 //! those of a project only forbid, ask and tell, see [`crate::project_hooks`].
 use crate::policy::{Assessment, Decision, HookVerdict};
-use crate::project_hooks::{self, Limit, Project, State};
+use crate::project_hooks::{self, Project, State};
 use crate::prompt;
 use crate::rules::{claude_name, matches_rule};
 use crate::runtime::Runtime;
@@ -15,7 +15,6 @@ use healix_core::config::Profile;
 use healix_core::redact::{redact, register};
 use healix_core::settings::{Hook, HookGroup};
 use healix_core::text::{fit, truncate_middle};
-use healix_platform::sys::with_deadline;
 use healix_platform::{ExecOutput, ExecSpec};
 use healix_providers::{ProviderError, ToolCall};
 use healix_storage::rusqlite::params;
@@ -138,6 +137,13 @@ pub fn tool_input(call: &ToolCall) -> Value {
         _ => &[],
     };
     if let Some(o) = input.as_object_mut() {
+        if call.name == "agent_spawn" {
+            for (from, to) in [("task", "prompt"), ("role", "subagent_type"), ("agent", "subagent_type")] {
+                if let Some(v) = o.get(from).cloned() {
+                    o.insert(to.into(), v);
+                }
+            }
+        }
         for (from, to) in rename {
             if let Some(v) = o.shift_remove(*from) {
                 o.insert((*to).into(), v);
@@ -321,17 +327,7 @@ impl Runtime {
 
     /// The hooks of a project as its files are now, and whether they may run.
     async fn proposed(&self, workspace: &Path, event: &str, cancel: &CancellationToken) -> Option<(Project, State)> {
-        let (rt, ws, event) = (self.me.upgrade()?, workspace.to_path_buf(), event.to_string());
-        let limit = Limit::new(project_hooks::READING, cancel);
-        let look = move || project_hooks::look(&rt.db, rt.config.shared.hooks_off, &rt.hashes, &ws, &event, &limit);
-        match with_deadline(project_hooks::WAITING, cancel, look).await {
-            Ok(p) => p,
-            Err(e) => {
-                let mut p = Project::unread(e.to_string());
-                let state = p.state(self, workspace);
-                (!cancel.is_cancelled()).then_some((p, state))
-            }
-        }
+        project_hooks::soon(&self.db, self.config.shared.hooks_off, &self.hashes, workspace, Some(event), cancel).await
     }
 
     /// Say that hooks of the project do not run, and record it, once for the
@@ -559,9 +555,7 @@ impl Runtime {
     /// what they answer changes nothing. Without a session only the operator's.
     pub fn tell_hooks(&self, s: Option<&Session>, event: &str, subject: &str, a: Option<&Assessment>, input: Value) {
         let Some(rt) = self.me.upgrade() else { return };
-        if !self.config.shared.hooks.contains_key(event)
-            && !s.is_some_and(|s| crate::rules::project_files(&s.workspace).iter().any(|f| f.exists()))
-        {
+        if s.is_none() && !self.config.shared.hooks.contains_key(event) {
             return;
         }
         let input = healix_core::redact::redact_json(&self.hook_input(s, event, input)).to_string();
@@ -577,9 +571,13 @@ impl Runtime {
                 Some(ws) => rt.proposed(ws, &event, stop).await.map(|p| p.0),
                 None => None,
             };
-            // The directory of a session may be gone when it ends.
-            let ws = ws.filter(|w| w.is_dir()).unwrap_or_else(|| rt.paths.data_dir.clone());
+            let ws = ws.unwrap_or_else(|| rt.paths.data_dir.clone());
             let run = rt.concerned(&event, &subject, a.as_ref(), &ws, project);
+            if run.is_empty() {
+                return;
+            }
+            // The directory of a session may be gone when it ends.
+            let ws = if ws.is_dir() { ws } else { rt.paths.data_dir.clone() };
             let jobs = run.iter().map(|c| rt.ask_hook(c, &event, &ws, &input, stop));
             for (c, said) in run.iter().zip(futures::future::join_all(jobs).await) {
                 if let Said::Blocked(m) | Said::Failed(m) | Said::Nothing(m) = said {
@@ -656,5 +654,8 @@ mod tests {
             (v["tool_name"].as_str(), v["tool_input"]["command"].as_str()),
             (Some("Bash"), Some("git commit -m \"a b\""))
         );
+        let v = call("agent_spawn", json!({"task": "t", "agent": "reviewer", "role": "r"}));
+        assert_eq!((v["tool_name"].as_str(), v["tool_input"]["prompt"].as_str()), (Some("Agent"), Some("t")));
+        assert_eq!(v["tool_input"]["subagent_type"], "reviewer");
     }
 }

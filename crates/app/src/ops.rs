@@ -105,6 +105,103 @@ pub fn mcp_list(v: &Value) -> String {
     t
 }
 
+/// Files with instructions, what became of each and why.
+pub fn files(lang: Lang, v: &Value) -> String {
+    let all: Vec<&Value> = v.as_array().into_iter().flatten().collect();
+    if all.is_empty() {
+        return view::dim(&lang.t("files.none"));
+    }
+    let mut out = vec![lang.t("files.head")];
+    for f in all {
+        let (path, n) = (view::cell(&f["path"]), f["bytes"].as_u64().unwrap_or(0).to_string());
+        if f["why"] == "more" {
+            out.push(format!("  {} {}", view::yellow("!"), view::yellow(&lang.tf("files.more", &[("n", &n)]))));
+            continue;
+        }
+        let state = f["state"].as_str().unwrap_or("");
+        let what = match state {
+            "read" | "cut" => lang.tf(&format!("files.{state}"), &[("n", &n)]),
+            _ => {
+                let why = format!("files.why.{}", f["why"].as_str().unwrap_or(""));
+                lang.tf("files.left", &[("why", &lang.tf(&why, &[("path", &path)]))])
+            }
+        };
+        let mut about = vec![];
+        if let Some(from) = f["from"].as_str() {
+            about.push(lang.tf("files.from", &[("from", &view::clean(from))]));
+        } else if let Some(k) = f["scope"].as_str().filter(|s| *s != "project") {
+            about.push(lang.t(&format!("files.{k}")));
+        }
+        about.extend(f["target"].as_str().map(|t| format!("→ {}", view::clean(t))));
+        let about = if about.is_empty() { String::new() } else { view::dim(&format!("  ({})", about.join(", "))) };
+        let line = match state {
+            "read" => format!("  {} {path}  {}", view::green("✓"), view::dim(&what)),
+            // Nothing is missing of these.
+            _ if matches!(f["why"].as_str(), Some("same" | "points")) => format!("  - {path}  {}", view::dim(&what)),
+            _ => format!("  {} {path}  {}", view::yellow("!"), view::yellow(&what)),
+        };
+        out.push(line + &about);
+    }
+    out.join("\n")
+}
+
+/// Subagents that files describe, and the files that are not used.
+pub fn definitions(lang: Lang, v: &Value) -> String {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let (all, left) = (list(&v["agents"]), list(&v["left"]));
+    let mut out = vec![];
+    for a in &all {
+        let about = healix_core::text::fit(&view::cell(&a["description"]), 160);
+        out.push(format!("{}  {about}", view::bold(&view::cell(&a["name"]))));
+        let mut more = vec![view::cell(&a["file"])];
+        for (k, label) in [
+            ("tools", "tools"),
+            ("deny", "disallowedTools"),
+            ("uses", "model"),
+            ("mode", "permissionMode"),
+            ("skills", "skills"),
+        ] {
+            if !a[k].is_null() && a[k] != json!([]) {
+                more.push(format!("{label}: {}", view::cell(&a[k])));
+            }
+        }
+        out.push(view::dim(&format!("  {}", more.join(" · "))));
+        for n in list(&a["notes"]) {
+            let key = format!("agents.note.{}", n["why"].as_str().unwrap_or(""));
+            out.push(format!("  {}", view::yellow(&lang.tf(&key, &[("what", &view::cell(&n["what"]))]))));
+        }
+    }
+    if all.is_empty() {
+        out.push(view::dim(&lang.t("agents.none")));
+    }
+    if !left.is_empty() {
+        out.push(lang.t("agents.left"));
+    }
+    for l in left {
+        let why = lang.t(&format!("agents.why.{}", l["why"].as_str().unwrap_or("")));
+        let detail = l["detail"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" ({})", view::clean(d)));
+        out.push(format!("  {}: {}", view::cell(&l["file"]), view::yellow(&(why + &detail.unwrap_or_default()))));
+    }
+    out.join("\n")
+}
+
+/// Decide about a file outside the project, by the name in the list or its place.
+async fn decide_file(link: &Link, path: &str, allow: bool, yes: bool, out: &Out<'_>) -> Result<()> {
+    let v = link.get("instruction.list", out.place.clone()).await?;
+    let mut all = v.as_array().into_iter().flatten().filter(|f| !f["fingerprint"].is_null());
+    let f = all
+        .find(|f| f["path"] == path || f["target"] == path)
+        .with_context(|| format!("no file with instructions names {path:?} outside the project; see `memory files`"))?;
+    let q = [("path", &*view::cell(&f["path"])), ("target", &*view::cell(&f["target"]))];
+    if allow && !yes && !out.confirm.is_some_and(|ask| ask(&out.lang.tf("files.ask", &q))) {
+        bail!(Exit(exit::USAGE, "not allowed; confirm, or use --yes".into()));
+    }
+    let p = json!({"fingerprint": f["fingerprint"], "allow": allow});
+    let v = link.act("instruction.decide", merge(out.place.clone(), p)).await?;
+    out.done(&v, &out.lang.t(if allow { "files.allowed" } else { "files.denied" }));
+    Ok(())
+}
+
 async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
     let list = async || link.get("mcp.list", out.place.clone()).await;
     let find = async |name: &str| -> Result<Value> {
@@ -602,6 +699,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                     ],
                 )
             }),
+            AgentCmd::Definitions => get!("agent.definitions", out.place.clone(), |v| definitions(out.lang, v)),
             AgentCmd::Show { id } => get!("agent.get", json!({"id": id}), |v| {
                 let mut s = view::fields(
                     v,
@@ -843,6 +941,9 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             }
         },
         Op::Memory { cmd } => match cmd {
+            MemoryCmd::Files => get!("instruction.list", out.place.clone(), |v| files(out.lang, v)),
+            MemoryCmd::Allow { path, yes } => decide_file(link, &path, true, yes, out).await?,
+            MemoryCmd::Deny { path } => decide_file(link, &path, false, true, out).await?,
             MemoryCmd::Search { query } => get!("memory.search", json!({"query": query.join(" ")}), |v| {
                 view::list(
                     v,

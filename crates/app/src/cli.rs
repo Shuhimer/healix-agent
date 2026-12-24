@@ -1087,8 +1087,14 @@ pub enum ProcessCmd {
 #[derive(Debug, Subcommand, Clone)]
 pub enum AgentCmd {
     List,
-    Show { id: String },
-    Cancel { id: String },
+    /// Subagents that files of this project or your own describe
+    Definitions,
+    Show {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1400,6 +1406,18 @@ pub enum Switch {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum MemoryCmd {
+    /// Files with instructions here: what is read, what is not and why
+    Files,
+    /// Let a file outside the project that it names be read as instructions
+    Allow {
+        path: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Refuse a file outside the project that it names
+    Deny {
+        path: String,
+    },
     Search {
         query: Vec<String>,
     },

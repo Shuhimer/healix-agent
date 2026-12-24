@@ -184,8 +184,9 @@ pub fn usage(rt: &Runtime, info: &SessionInfo, live: Option<&Session>, task: &st
         Some(f) => f,
         None => Arc::new(rt.sessions.frame(&info.id)?.unwrap_or_else(|| prompt::draft(rt, workspace, &info.settings))),
     };
-    let mut sums = ["system", "instructions", "skills", "tools", "mcp", "summary", "messages", "results", "images"]
-        .map(|part| Part { part, tokens: 0 });
+    let mut sums =
+        ["system", "instructions", "skills", "agents", "tools", "mcp", "summary", "messages", "results", "images"]
+            .map(|part| Part { part, tokens: 0 });
     let mut add = |part: &str, n: usize| {
         if let Some(p) = sums.iter_mut().find(|p| p.part == part) {
             p.tokens += n;
@@ -232,7 +233,7 @@ pub fn usage(rt: &Runtime, info: &SessionInfo, live: Option<&Session>, task: &st
     }
     let room = room(rt, live, info.settings.model.as_deref(), task)?;
     // Only the conversation is measured against the limit.
-    let fixed = sums[..5].iter().map(|p| p.tokens).sum::<usize>();
+    let fixed = sums[..6].iter().map(|p| p.tokens).sum::<usize>();
     let shorten_at = fixed + room.limit(fixed, rt.config.agent.compact_at);
     // As the service counts, if that is known.
     let counted = |n: usize| (n as f64 * room.rate).round() as usize;
@@ -649,7 +650,11 @@ pub(crate) async fn compact_for(
     }
     let summary = format!("{record}\n## Summary\n{}", truncate_middle(&narrative, size * 5).0);
     let seen = msgs[msgs.len() - 1].0;
-    rt.sessions.compact(&s.id, last, seen, &redact(&summary))?;
+    let next = match &frame {
+        Some(f) => f.carried(&msgs[at..]),
+        None => rt.sessions.stored_frame(&s.id)?.and_then(|f| f.carried(&msgs[at..])),
+    };
+    rt.sessions.compact(&s.id, last, seen, &redact(&summary), next)?;
     rt.sessions.shorten(&s.id, &short)?;
     for (seq, m) in short {
         msgs.iter_mut().filter(|x| x.0 == seq).for_each(|x| x.1 = m.clone());

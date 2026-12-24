@@ -64,21 +64,27 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "agents", "agent_spawn",
             "Start a subagent on an independent task. It has its own context, so give it everything it needs to know.",
-            json!({"task": {"type": "string", "minLength": 1}, "role?": {"type": "string", "description": "Short name of its job, e.g. database analysis"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
+            json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
         )
         .output("JSON status, including the result if waited for")
         .timeout(3600)
         // The child's own actions are authorized one by one.
         .assess(|a, _| {
-            Assessment::new(Risk::R0, crate::tool::summarize("agent_spawn", a)).target(opt(a, "role").unwrap_or("general"))
+            Assessment::new(Risk::R0, crate::tool::summarize("agent_spawn", a)).target(opt(a, "agent").or(opt(a, "role")).unwrap_or("general"))
         })
         .run(|a, c| async move {
-            let st = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), opt(&a, "role").unwrap_or("general"), s(&a, "task"), &c.cancel)?;
+            let who = (opt(&a, "agent"), opt(&a, "role").unwrap_or("general"));
+            let (mut st, notes) = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), who, s(&a, "task"), &c.cancel).await?;
+            let mut failed = false;
             if a["wait"] == true {
-                let st = c.rt.subagents.wait(&st.id, Duration::from_secs(3500), &c.cancel).await?;
-                return Ok(ToolOutput::json(&st).error(st.state == "failed"));
+                st = c.rt.subagents.wait(&st.id, Duration::from_secs(3500), &c.cancel).await?;
+                failed = st.state == "failed";
             }
-            Ok(ToolOutput::json(&st))
+            let mut v = json!(st);
+            if !notes.is_empty() {
+                v["notes"] = json!(notes);
+            }
+            Ok(ToolOutput::json(&v).error(failed))
         }),
         Tool::new(
             "agents", "agent_status", "Status and result of one subagent of this session, or of all.",

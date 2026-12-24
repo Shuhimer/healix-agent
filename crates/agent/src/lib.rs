@@ -1,6 +1,8 @@
 //! The coding agent: tool registry, policy, sessions, context management and
 //! the execution loop.
 pub mod a2a;
+pub mod agents;
+pub mod aside;
 pub mod attach;
 pub mod command;
 pub mod context;
@@ -10,6 +12,7 @@ pub mod find;
 mod hook_files;
 pub mod hooks;
 pub mod image;
+pub mod instructions;
 pub mod mcp;
 pub mod memory;
 pub mod policy;

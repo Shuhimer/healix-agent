@@ -4,7 +4,7 @@ use crate::connect::{App, Exit, exit};
 use crate::pick::{Item, Picked, pick};
 use crate::view::{bold, clean, dim, yellow};
 use anyhow::{Context, Result, bail};
-use healix_agent::skills;
+use healix_agent::{agents, instructions, skills};
 use healix_core::foreign::{self, Found, IDS, Left, Places};
 use healix_core::redact::redact;
 use healix_core::{Lang, brand, secret, settings, text};
@@ -48,6 +48,7 @@ pub fn choose(lang: &Lang, found: Vec<Found>) -> Result<Option<Vec<Found>>> {
                 ("import.n.rules", rules),
                 ("import.n.skills", f.skills.len()),
                 ("import.n.commands", f.commands.len()),
+                ("import.n.agents", f.agents.len()),
             ];
             let t: Vec<String> =
                 parts.iter().filter(|p| p.1 > 0).map(|(k, n)| lang.tf(k, &[("n", &n.to_string())])).collect();
@@ -112,9 +113,11 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
         {
             t.push_str(&line("import.setting", &format!("{k} {v}")));
         }
+        let shown = |l: &[(PathBuf, PathBuf)]| l.iter().map(|s| s.0.display().to_string()).collect::<Vec<_>>();
         for (k, names) in [
-            ("import.skill", f.skills.iter().map(|s| s.0.clone()).collect::<Vec<_>>()),
-            ("import.command", f.commands.iter().map(|s| s.0.display().to_string()).collect()),
+            ("import.skill", f.skills.iter().map(|s| s.0.clone()).collect()),
+            ("import.command", shown(&f.commands)),
+            ("import.agent", shown(&f.agents)),
         ] {
             if !names.is_empty() {
                 t.push_str(&line(k, &names.join(", ")));
@@ -157,7 +160,7 @@ pub fn left_json(left: &[Left]) -> Value {
     left.iter().map(|l| json!({"what": redact(&l.what), "why": l.why})).collect()
 }
 
-/// Copy skills, commands and instructions next to the settings. What is there
+/// Copy skills, commands, subagents and instructions next to the settings. What is there
 /// stays. Returns what was not copied.
 pub fn copy(app: &App, found: &[Found]) -> Vec<Left> {
     let mut left = vec![];
@@ -188,8 +191,20 @@ pub fn copy(app: &App, found: &[Found]) -> Vec<Left> {
         for (n, from) in &f.commands {
             one(format!("/{} ({})", n.display(), f.name), dir.join("commands").join(n), &|to| put(from, to));
         }
+        for (n, from) in &f.agents {
+            one(format!("agents/{} ({})", n.display(), f.name), dir.join("agents").join(n), &|to| {
+                agents::valid(from)?;
+                put(from, to)
+            });
+        }
         if let Some(from) = &f.instructions {
-            one(from.display().to_string(), dir.join("AGENTS.md"), &|to| put(from, to));
+            one(from.display().to_string(), dir.join("AGENTS.md"), &|to| {
+                // What it names stays where it is.
+                let text = std::fs::read_to_string(from)?;
+                put(from, to)?;
+                let new = instructions::moved(&text, from.parent().context("no directory")?);
+                if new != text { Ok(std::fs::write(to, new)?) } else { Ok(()) }
+            });
         }
     }
     left

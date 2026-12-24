@@ -4,6 +4,7 @@
 //! So they are a proposal: a person allows all of them for one directory, and
 //! the answer counts for each hook as it is, with the content of the files of
 //! the project that it runs. What changes stops; the others go on.
+use crate::aside::aside;
 use crate::hook_files::{Places, runs};
 use crate::policy::{Assessment, Risk, normalize};
 use crate::rules::{project_files, read_small, roots};
@@ -11,7 +12,7 @@ use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail};
 use healix_core::settings::{Hook, HookGroup, project_hooks};
 use healix_core::{mcp_json, now, sha256_hex};
-use healix_platform::sys::{Stamp, with_deadline};
+use healix_platform::sys::Stamp;
 use healix_storage::Db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,8 +27,9 @@ use tokio_util::sync::CancellationToken;
 const MAX_BYTES: u64 = 4 << 20;
 const MAX_FILES: usize = 1000;
 /// Reading ends by itself before nobody waits for it any more.
-pub(crate) const READING: Duration = Duration::from_secs(8);
-pub(crate) const WAITING: Duration = Duration::from_secs(10);
+const READING: Duration = Duration::from_secs(8);
+pub const WAITING: Duration = Duration::from_secs(10);
+const FINDING: Duration = Duration::from_secs(1);
 
 /// Why hooks of a project run or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,12 +179,40 @@ pub fn load(workspace: &Path) -> Project {
     load_within(workspace, &Hashes::default(), &Limit::new(READING, &CancellationToken::new()))
 }
 
-/// The same in a time that a person would wait.
-pub async fn load_soon(workspace: &Path) -> Project {
-    let (ws, cancel) = (workspace.to_path_buf(), CancellationToken::new());
-    let limit = Limit::new(READING, &cancel);
-    let r = with_deadline(WAITING, &cancel, move || load_within(&ws, &Hashes::default(), &limit)).await;
-    r.unwrap_or_else(|e| Project::unread(e.to_string()))
+/// What a project proposes and whether it may run, for work and people that
+/// wait. With an `event` as [`look`] says, otherwise everything. `None` also if
+/// it was cancelled.
+pub async fn soon(
+    db: &Db,
+    off: bool,
+    hashes: &Arc<Hashes>,
+    workspace: &Path,
+    event: Option<&str>,
+    cancel: &CancellationToken,
+) -> Option<(Project, State)> {
+    if off && event.is_some() {
+        return None;
+    }
+    let limit = Limit::new(READING, cancel);
+    let (d, h, ws, event) = (db.clone(), hashes.clone(), workspace.to_path_buf(), event.map(String::from));
+    let read = move || match event {
+        Some(e) => look(&d, off, &h, &ws, &e, &limit),
+        None => Some(load_within(&ws, &h, &limit).judged(&d, off, &ws)),
+    };
+    tokio::select! {
+        r = aside(WAITING, "hooks", workspace, read) => if let Some(r) = r { return r },
+        _ = cancel.cancelled() => return None,
+    }
+    // Finding the answer of the person needs the disk as well.
+    let silent = || Project::unread("the files of this project do not answer".into());
+    let (d, ws, p) = (db.clone(), workspace.to_path_buf(), silent());
+    let judged = aside(FINDING, "answer about hooks", workspace, move || p.judged(&d, off, &ws)).await;
+    Some(judged.unwrap_or_else(|| (Project { lost: vec![any_call()], ..silent() }, State::Invalid)))
+}
+
+/// Stands for every hook that a person may have allowed.
+fn any_call() -> HookGroup {
+    HookGroup { hooks: vec![Hook::default()], ..Default::default() }
 }
 
 fn load_within(workspace: &Path, hashes: &Hashes, limit: &Limit) -> Project {
@@ -242,7 +272,7 @@ fn walk(dir: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 impl Project {
-    pub(crate) fn unread(why: String) -> Self {
+    fn unread(why: String) -> Self {
         Self { problem: Some(why), ..Default::default() }
     }
 
@@ -360,14 +390,7 @@ pub(crate) fn touches(db: &Db, workspace: &Path, a: &Assessment) -> bool {
 
 /// The hooks of a project right before those for an event would run. `None`:
 /// there are none, and there is nothing to be told.
-pub(crate) fn look(
-    db: &Db,
-    off: bool,
-    hashes: &Hashes,
-    workspace: &Path,
-    event: &str,
-    limit: &Limit,
-) -> Option<(Project, State)> {
+fn look(db: &Db, off: bool, hashes: &Hashes, workspace: &Path, event: &str, limit: &Limit) -> Option<(Project, State)> {
     if off {
         return None;
     }
@@ -382,13 +405,18 @@ pub(crate) fn look(
         }
         p.compare(workspace, hashes, limit);
     }
-    let state = p.judge(db, off, workspace);
+    let (p, state) = p.judged(db, off, workspace);
     (state != State::Off).then_some((p, state))
 }
 
 impl Project {
     pub fn state(&mut self, rt: &Runtime, workspace: &Path) -> State {
         self.judge(&rt.db, rt.config.shared.hooks_off, workspace)
+    }
+
+    fn judged(mut self, db: &Db, off: bool, workspace: &Path) -> (Self, State) {
+        let state = self.judge(db, off, workspace);
+        (self, state)
     }
 
     /// Which hooks may run after what a person has said. `off`: the operator
@@ -402,7 +430,7 @@ impl Project {
             Err(e) => {
                 // Nobody knows what was allowed, so it concerns every call.
                 self.problem = Some(format!("{e:#}"));
-                self.lost = vec![HookGroup { hooks: vec![Hook::default()], ..Default::default() }];
+                self.lost = vec![any_call()];
                 return State::Invalid;
             }
         };
@@ -482,11 +510,9 @@ pub fn answer(rt: &Runtime, workspace: &Path, fingerprint: &str, yes: bool, by: 
 
 /// All hooks for a directory, each with its state, for people.
 pub async fn status(rt: &Arc<Runtime>, workspace: &Path) -> Value {
-    let (me, ws, cancel) = (rt.clone(), workspace.to_path_buf(), CancellationToken::new());
-    let limit = Limit::new(READING, &cancel);
-    let read = with_deadline(WAITING, &cancel, move || load_within(&ws, &me.hashes, &limit));
-    let mut p = read.await.unwrap_or_else(|e| Project::unread(e.to_string()));
-    let state = p.state(rt, workspace);
+    let (off, cancel) = (rt.config.shared.hooks_off, CancellationToken::new());
+    let read = soon(&rt.db, off, &rt.hashes, workspace, None, &cancel).await;
+    let (p, state) = read.unwrap_or_else(|| (Project::default(), State::Off));
     let shared = &rt.config.shared;
     let (mut hooks, own) = (vec![], rt.paths.config_file());
     let mine = shared.hooks.iter().flat_map(|(e, all)| all.iter().map(move |g| (e, g)));

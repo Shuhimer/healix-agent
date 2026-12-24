@@ -958,17 +958,75 @@
       "/context, /memory and a list of the subagents show what was read, and what was not and why",
       "Import of settings and the guides in both languages cover it"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/instructions.rs::files_name_others_a_few_deep_and_each_once",
+      "crates/agent/tests/instructions.rs::a_project_takes_nothing_in_from_outside_until_the_person_allows_it",
+      "crates/agent/tests/instructions.rs::a_link_does_not_lead_outside",
+      "crates/agent/tests/instructions.rs::rules_of_the_policy_hold_for_what_is_taken_in",
+      "crates/agent/tests/instructions.rs::the_file_of_the_person_may_name_what_it_likes",
+      "crates/agent/tests/instructions.rs::from_the_root_of_the_repository_down_to_the_workspace",
+      "crates/agent/tests/instructions.rs::what_is_too_much_is_cut_and_said",
+      "crates/agent/tests/home.rs::a_repository_in_the_home_directory_is_not_the_project",
+      "crates/agent/tests/agents.rs::a_subagent_is_as_its_file_says",
+      "crates/agent/tests/agents.rs::a_definition_never_gives_more",
+      "crates/agent/tests/agents.rs::what_cannot_be_as_it_says_is_told_once",
+      "crates/agent/tests/agents.rs::a_rule_about_a_subagent_goes_by_its_name",
+      "crates/agent/tests/agents.rs::which_files_count_and_why_others_do_not",
+      "crates/agent/tests/cache.rs::instructions_further_down_are_told_once_at_the_end",
+      "crates/agent/tests/cache.rs::compacting_does_not_repeat_the_instructions_that_it_keeps",
+      "crates/agent/tests/reuse.rs::a_service_can_reuse_most_of_long_work",
+      "crates/server/tests/person.rs::what_a_project_has_for_agents_is_shown_and_decided_by_an_operator",
+      "crates/app/tests/person.rs::files_with_instructions_are_shown_and_decided_about",
+      "crates/app/tests/person.rs::a_file_outside_the_project_is_shown_before_it_is_read",
+      "crates/app/tests/person.rs::settings_of_other_agents_are_taken_over",
+      "crates/agent/tests/instructions.rs::many_names_neither_fill_the_request_nor_take_long",
+      "crates/agent/tests/instructions.rs::a_file_of_the_project_cannot_look_like_anything_else",
+      "crates/agent/tests/instructions.rs::files_of_another_account_give_no_instructions",
+      "crates/agent/tests/agents.rs::linked_directories_are_not_followed",
+      "crates/agent/tests/agents.rs::much_in_the_directory_costs_little",
+      "crates/agent/tests/agents.rs::what_is_taken_away_is_all_of_it",
+      "crates/agent/tests/agents.rs::without_a_tool_that_the_session_has_it_does_not_begin",
+      "crates/agent/tests/agents.rs::a_definition_that_hides_that_of_the_person_is_told_once",
+      "crates/agent/tests/agents.rs::a_definition_cannot_look_like_the_operator",
+      "crates/agent/tests/cache.rs::directories_without_room_are_told_once_and_a_dead_disk_holds_up_nothing",
+      "crates/agent/src/aside.rs::what_hangs_holds_up_nobody_and_does_not_pile_up",
+      "crates/agent/tests/cache.rs::instructions_of_a_directory_are_told_when_the_disk_answers_again",
+      "crates/agent/tests/cache.rs::a_project_that_does_not_answer_takes_nothing_else_along",
+      "crates/agent/tests/cache.rs::calls_that_touch_no_file_say_nothing_about_a_disk",
+      "crates/agent/tests/cache.rs::a_dead_project_keeps_neither_the_person_nor_other_projects_waiting",
+      "crates/agent/tests/instructions.rs::what_the_person_names_in_the_project_is_of_the_project",
+      "crates/agent/src/aside.rs::a_thread_that_waits_does_not_pile_them_up_either",
+      "crates/agent/tests/instructions.rs::neither_a_cut_nor_hidden_characters_make_a_heading",
+      "crates/agent/tests/instructions.rs::an_answer_is_always_written_down",
+      "crates/agent/src/skills.rs::what_is_no_regular_file_is_not_read"
+    ],
     "verify": [
       "cargo xtask verify"
     ],
     "files": [
+      "crates/agent/src/instructions.rs",
+      "crates/agent/src/agents.rs",
+      "crates/agent/src/aside.rs",
       "crates/agent/src/prompt.rs",
-      "crates/agent/src/tools/agent.rs"
+      "crates/agent/src/subagent.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/ops.rs",
+      "crates/app/src/import.rs",
+      "crates/core/src/foreign.rs",
+      "docs/adr/0054-instructions-and-subagents-of-a-project.md"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "Files that a shell command, grep, glob or an @file of the person reads do not bring in the instructions of their directory",
+      ".claude/rules is not read",
+      "A tool that a definition gives in part, such as Bash(git *), is missing for the subagent and this is told",
+      "Definitions of OpenCode are not taken over: their format differs",
+      "The owner of files is not checked on Windows",
+      "A dead mount was imitated by calls that hang, not by a real one; skills of a project are neither marked nor is their owner checked"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; Windows only as far as cargo xtask lint --target x86_64-pc-windows-gnu"
+    ]
   },
   {
     "id": "A-21",

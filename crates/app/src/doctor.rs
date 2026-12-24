@@ -135,9 +135,9 @@ pub async fn check(app: &App, online: bool) -> Value {
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
-        let mut p = healix_agent::project_hooks::load_soon(&dir).await;
-        let state = p.judge(&db, app.config.shared.hooks_off, &dir);
-        use healix_agent::project_hooks::State;
+        use healix_agent::project_hooks::{Project, State, soon};
+        let read = soon(&db, app.config.shared.hooks_off, &Default::default(), &dir, None, &Default::default()).await;
+        let (p, state) = read.unwrap_or_else(|| (Project::default(), State::Off));
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
             let why = match &p.problem {
                 Some(e) => e.clone(),

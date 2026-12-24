@@ -147,6 +147,19 @@ impl ModelRouter {
         Ok(ModelRef { provider: provider.into(), model: model.into() })
     }
 
+    /// A model that the settings name, by `provider/model` or its name alone.
+    pub fn known(&self, s: &str) -> Option<ModelRef> {
+        let setup = self.setup();
+        let m = &setup.model;
+        let named = [&m.name].into_iter().chain(&m.fallback).chain(m.tasks.values());
+        let mut all: Vec<ModelRef> = named.filter_map(|n| self.parse(n).ok()).collect();
+        for (p, c) in &setup.providers {
+            all.extend(c.models.iter().map(|m| ModelRef { provider: p.clone(), model: m.clone() }));
+        }
+        let whole = all.iter().find(|r| r.to_string() == s);
+        whole.or_else(|| all.iter().find(|r| r.model == s)).cloned()
+    }
+
     pub fn select(&self, s: &str) -> Result<ModelRef, ProviderError> {
         let m = self.parse(s)?;
         *self.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());

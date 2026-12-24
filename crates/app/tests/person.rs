@@ -297,6 +297,98 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     t.wait("Allowed for this directory");
 }
 
+#[test]
+fn files_with_instructions_are_shown_and_decided_about() {
+    let e = Env::new();
+    let put = |p: std::path::PathBuf, t: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    put(e.work().join(".git/HEAD"), "");
+    put(e.dir.path().join("elsewhere.md"), "From elsewhere.");
+    // Seen from where the file is.
+    let out = pathdiff(&e.work(), &e.dir.path().join("elsewhere.md"));
+    put(e.work().join("AGENTS.md"), &format!("Rules. @{out} @gone.md"));
+    put(e.work().join("CLAUDE.md"), "@AGENTS.md");
+    put(
+        e.work().join(".claude/agents/r.md"),
+        "---\nname: reviewer\ndescription: Looks at changes\nmodel: unheard-of\nhooks: x\n---\nYou review.",
+    );
+    put(e.work().join(".claude/agents/bad.md"), "nothing");
+
+    let state = || {
+        let v = e.json(&["memory", "files"]);
+        let f = v.as_array().unwrap().iter().find(|f| !f["target"].is_null()).unwrap_or_else(|| panic!("{v}")).clone();
+        (
+            format!("{}{}", f["state"].as_str().unwrap(), f["why"].as_str().unwrap()),
+            f["path"].as_str().unwrap().to_string(),
+        )
+    };
+    let (now, path) = state();
+    assert_eq!(now, "leftoutside");
+    let t = e.ok(&["memory", "files"]);
+    for want in [
+        "AGENTS.md  read",
+        "outside the project; allow it with",
+        "gone.md  not read: there is no such file",
+        "only names the other",
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert_eq!(e.run(&["memory", "allow", &path]).status.code(), Some(2), "needs a yes");
+    let agent = e.cmd(&["memory", "allow", &path, "--yes"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
+    assert!(!agent.status.success() && state().0 == "leftoutside", "not for the agent");
+    e.ok(&["memory", "allow", &path, "--yes"]);
+    assert_eq!(state().0, "read");
+    e.ok(&["memory", "deny", &path]);
+    assert_eq!(state().0, "leftrefused");
+    assert!(!e.run(&["memory", "allow", "gone.md", "--yes"]).status.success());
+
+    let t = e.ok(&["agent", "definitions"]);
+    for want in [
+        "reviewer  Looks at changes",
+        "the model unheard-of is not configured",
+        "hooks has no effect",
+        "bad.md: not valid",
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert_eq!(e.json(&["agent", "definitions"])["agents"][0]["scope"], "project");
+}
+
+/// `to` as a file in `from` names it.
+fn pathdiff(from: &std::path::Path, to: &std::path::Path) -> String {
+    let same = from.components().zip(to.components()).take_while(|(a, b)| a == b).count();
+    let up = from.components().skip(same).map(|_| "..".to_string());
+    up.chain(to.components().skip(same).map(|c| c.as_os_str().to_string_lossy().into_owned()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[test]
+fn a_file_outside_the_project_is_shown_before_it_is_read() {
+    let e = Env::new();
+    e.daemon();
+    std::fs::write(e.dir.path().join("one.md"), "ONE").unwrap();
+    let out = pathdiff(&e.work(), &e.dir.path().join("one.md"));
+    std::fs::write(e.work().join("AGENTS.md"), format!("Rules. @{out}")).unwrap();
+    let v = e.json(&["memory", "files"]);
+    let path =
+        v.as_array().unwrap().iter().find(|f| f["why"] == "outside").unwrap()["path"].as_str().unwrap().to_string();
+    let t = e.tui(&[]);
+    t.wait("names a file outside this project");
+    t.line("/memory allow other.md");
+    t.wait("Look at the list first");
+    t.line(&format!("/memory allow {path}"));
+    t.wait("Allowed for this project");
+    t.line("/memory");
+    t.wait("Files with instructions:");
+    t.line("/context");
+    t.wait("Instruction files");
+    t.line("/agents");
+    t.wait("No subagents are described");
+}
+
 /// A home directory with two other agents in it.
 fn others(e: &Env) -> std::path::PathBuf {
     let home = e.dir.path().join("person");
@@ -313,7 +405,10 @@ fn others(e: &Env) -> std::path::PathBuf {
         ),
         (".claude/skills/notes/SKILL.md", "---\nname: notes\ndescription: Takes notes\n---\nWrite it down."),
         (".claude/skills/notes/more/a.txt", "a"),
-        (".claude/CLAUDE.md", "Be brief."),
+        (".claude/CLAUDE.md", "Be brief. @more.md"),
+        (".claude/more.md", "More."),
+        (".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Reviews\n---\nYou review."),
+        (".claude/agents/README.md", "No definition."),
         (
             ".config/opencode/opencode.json",
             r#"{"model": "local/m-two", "provider": {"local": {"npm": "@ai-sdk/openai-compatible",
@@ -363,6 +458,10 @@ fn settings_of_other_agents_are_taken_over() {
     assert!(!settings().contains("SECRETVALUE"));
     let config = e.home().join("config");
     assert!(config.join("skills/notes/more/a.txt").exists() && config.join("AGENTS.md").exists());
+    assert!(config.join("agents/reviewer.md").exists() && !config.join("agents/README.md").exists());
+    let files = e.json(&["memory", "files"]);
+    let more = files.as_array().unwrap().iter().find(|f| f["path"].as_str().unwrap().ends_with("more.md")).unwrap();
+    assert_eq!((&more["state"], &more["scope"]), (&json!("read"), &json!("person")), "it stayed where it was");
     assert!(!e.work().join("started").exists(), "no server was started");
     let first = settings();
     assert_eq!(run(&["config", "import", "--from", "all", "--allow-rules"]).0, 0);

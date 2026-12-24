@@ -12,6 +12,7 @@ use healix_core::{Config, Paths};
 use healix_storage::Db;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -274,6 +275,112 @@ async fn a_hook_of_the_end_cannot_go_on_for_ever() {
     let child = e.rt.sessions.below(&s.id).unwrap();
     let h = format!("{:?}", e.rt.sessions.history(child.iter().find(|c| **c != s.id).unwrap()).unwrap());
     assert!(h.contains("be brief"), "{h}");
+}
+
+#[tokio::test]
+async fn hooks_know_a_described_subagent_by_its_name() {
+    let spawn = json!({"task": "child aaa", "agent": "reviewer", "role": "something", "wait": true});
+    let script = json!([
+        {"when": "parent", "step": 0, "tool_calls": [{"name": "tool_search", "arguments": {"query": "agent_spawn"}}]},
+        {"when": "parent", "step": 1, "tool_calls": [{"name": "agent_spawn", "arguments": spawn}]},
+        {"when": "child", "step": 0, "tool_calls": [write("aaa")]},
+        {"text": "done"}
+    ]);
+    let e = env(script, |c| {
+        for (event, m) in [("SubagentStart", "reviewer"), ("SubagentStop", "reviewer"), ("PreToolUse", "Agent|Write")] {
+            let g = json!({"matcher": m, "hooks": [{"type": "command", "command": LOG}]});
+            c.shared.hooks.entry(event.into()).or_default().push(serde_json::from_value(g).unwrap());
+        }
+        command(c, "SubagentStart", &says("SubagentStart", json!({"additionalContext": "be brief"})));
+    });
+    std::fs::create_dir_all(e.ws().join(".claude/agents")).unwrap();
+    let text = "---\nname: reviewer\ndescription: Looks\nhooks: x\n---\nYou review.";
+    std::fs::write(e.ws().join(".claude/agents/r.md"), text).unwrap();
+    let s = e.session();
+    e.turn(&s, "parent").await;
+    let log = e.log();
+    let seen: Vec<_> = log.iter().map(|v| (&v["hook_event_name"], &v["agent_type"])).map(|v| json!(v)).collect();
+    assert_eq!(
+        json!(seen),
+        json!([
+            ["PreToolUse", null],
+            ["SubagentStart", "reviewer"],
+            ["PreToolUse", "reviewer"],
+            ["SubagentStop", "reviewer"]
+        ])
+    );
+    let input = &log[0]["tool_input"];
+    assert_eq!((&input["subagent_type"], &input["prompt"]), (&json!("reviewer"), &json!("child aaa")));
+    // Its description stands at the beginning, what the hook adds in the conversation.
+    let child = e.rt.sessions.below(&s.id).unwrap().into_iter().find(|c| *c != s.id).unwrap();
+    let system = e.rt.sessions.frame(&child).unwrap().unwrap().system();
+    assert!(system.contains("You review.") && !system.contains("be brief"), "{system}");
+    assert!(format!("{:?}", e.rt.sessions.history(&child).unwrap()).contains("be brief"));
+}
+
+/// A disk that is gone: nobody waits for it again and again, and a guard that
+/// cannot be compared is one that does not run.
+#[tokio::test]
+async fn a_project_that_does_not_answer_makes_allowed_guards_ask() {
+    let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+    let s = e.session();
+    let hang = async |dir: PathBuf, open: Arc<AtomicBool>| {
+        for _ in 0..2 {
+            let open = open.clone();
+            let wait = move || {
+                while !open.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            assert!(aside::aside(Duration::from_millis(1), "hooks", &dir, wait).await.is_none());
+        }
+    };
+    let open = Arc::new(AtomicBool::new(false));
+    hang(e.ws(), open.clone()).await;
+    e.turn(&s, "aaa").await;
+    assert_eq!(e.asked(), 0, "nobody has allowed anything");
+    open.store(true, SeqCst);
+    let answers = async || {
+        while aside::aside(aside::LIMIT, "hooks", &e.ws(), || ()).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    answers().await;
+    e.propose(&[("PreToolUse", "exit 0")]);
+    e.answer(true);
+    e.turn(&s, "bbb").await;
+    assert_eq!(e.asked(), 0);
+    let open = Arc::new(AtomicBool::new(false));
+    hang(e.ws(), open.clone()).await;
+    let begin = Instant::now();
+    e.turn(&s, "ccc").await;
+    assert_eq!(e.asked(), 1);
+    assert!(begin.elapsed() < project_hooks::WAITING, "{:?}", begin.elapsed());
+    assert!(e.unused().contains(&"invalid".to_string()));
+    open.store(true, SeqCst);
+    answers().await;
+    e.turn(&s, "ddd").await;
+    assert_eq!(e.asked(), 0);
+}
+
+/// Files with instructions and descriptions of subagents are ordinary ones,
+/// unless a hook runs them.
+#[tokio::test]
+async fn files_near_the_hooks_ask_only_if_a_hook_runs_them() {
+    let names = [".claude/agents/r.md", "AGENTS.md", ".claude/agents/check.sh", ".claude/settings.json"];
+    let mut script: Vec<Value> =
+        names.iter().map(|n| json!({"when": n, "step": 0, "tool_calls": [write(n)]})).collect();
+    script.push(json!({"text": "ok"}));
+    let e = env(json!(script), |c| c.policy.auto_accept_edits = true);
+    std::fs::create_dir_all(e.ws().join(".claude/agents")).unwrap();
+    std::fs::write(e.ws().join(".claude/agents/check.sh"), "exit 0").unwrap();
+    e.propose(&[("Stop", "sh .claude/agents/check.sh")]);
+    e.answer(true);
+    let s = e.session();
+    for (n, asked) in names.iter().zip([0, 0, 1, 1]) {
+        e.turn(&s, n).await;
+        assert_eq!(e.asked(), asked, "{n}");
+    }
 }
 
 #[tokio::test]

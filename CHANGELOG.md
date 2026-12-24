@@ -35,6 +35,16 @@ versions follow [Semantic Versioning](https://semver.org/).
   `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionEnd` and `StopFailure`.
   One of yours can answer an approval, as far as an `allow` rule could.
 - Hooks can be an HTTP request (`type: "http"`) or run beside the work (`async`).
+- Files with instructions take in others with `@path`, as in Claude Code. They are
+  read from the root of the repository down to the workspace, and those of
+  directories further down when a file there is first read or changed.
+  `CLAUDE.local.md` is read too. A file outside the project that the project names is
+  read only after you allowed it.
+- Subagents that are described in `.claude/agents` or `.healix/agents` of a project, or in
+  `agents` beside your settings, in the format of Claude Code. A definition can take
+  permissions away but never give any. `config import` takes over your own.
+- `/memory` lists the files with instructions and `/agents` the subagents, with what is not
+  used and why; also `healix memory files` and `healix agent definitions`.
 - The dashboard shows the current step of a session, and the program of the status
   line gets it as `healix.steps`.
 

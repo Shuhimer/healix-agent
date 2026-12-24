@@ -380,6 +380,42 @@ they come from. Skills are commands as well. `/init` lets the agent write
 `AGENTS.md`, `/review` looks for mistakes in changes. `@` attaches
 a file to a prompt.
 
+## Instructions for a project
+
+`AGENTS.md` and `CLAUDE.md` tell the agent how to work in a project. They are read from
+the root of the repository down to the directory you work in. Those of
+directories further down are added when the agent first reads or changes a file
+there. `CLAUDE.local.md` beside them is for notes of your own; keep it out of the
+repository. `AGENTS.md` beside your settings holds for all projects.
+
+A file takes in others with `@docs/style.md`, relative to itself, or `@~/notes.md`. That
+works up to four files deep, and not in code. A project cannot bring in files from outside
+this way: you are told in the conversation, and `/memory allow FILE` or
+`/memory deny FILE` decides for this project. What your
+[policy](configuration.md#policy) does not permit to read is never taken in, nor are files in the project that belong to
+an account other than yours, root or the owner of the directory you work in.
+
+`/memory` lists what was read, and what was not and why; so do `/context` and
+`healix memory files`.
+
+## Your own subagents
+
+A Markdown file in `.claude/agents` or `.healix/agents` of a project, or in `agents`
+beside your settings, describes a subagent, in the format of Claude Code:
+
+```markdown
+---
+name: reviewer
+description: Reviews changes for mistakes. Use it after larger changes.
+tools: Read, Grep, Glob
+---
+You review changes. Name each mistake with its file and line.
+```
+
+The agent starts it when the description fits, or when you ask for it by name.
+`/agents` or `healix agent definitions` lists them with everything that does not work
+here as it is written. [All fields](configuration.md#subagents)
+
 ## Skills, MCP, other agents, memory
 
 [Skills](skills.md) are instructions in Markdown that the agent loads when they

@@ -119,6 +119,53 @@ async fn commands_of_a_project_are_prompts() {
     s.shutdown().await;
 }
 
+#[tokio::test]
+async fn what_a_project_has_for_agents_is_shown_and_decided_by_an_operator() {
+    let read = json!([{"when": "look", "step": 0, "tool_calls": [call("read", json!({"path": "sub/x.txt"}))]}, {"text": "ok"}]);
+    let h = Host::new(read, |_| {});
+    let put = |p: &str, t: &str| {
+        let p = h.a().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    std::fs::write(h.b().join("other.md"), "OTHER").unwrap();
+    let name = h.b().join("other.md").display().to_string().replace('\\', "/").replace(' ', "\\ ");
+    put("AGENTS.md", &format!("RULES @{name}"));
+    put("sub/AGENTS.md", "SUB");
+    put("sub/x.txt", "x");
+    put(".healix/agents/a.md", "---\nname: a\ndescription: d\n---\nA");
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let me = json!({"session": ses});
+    let find =
+        |v: &Value, w: &str| v.as_array().unwrap().iter().find(|f| f["path"].as_str().unwrap().ends_with(w)).cloned();
+    let v = get(&l, "instruction.list", me.clone()).await;
+    assert!(find(&v, "sub/AGENTS.md").is_none(), "nothing there was used yet: {v}");
+    let f = find(&v, "other.md").unwrap();
+    assert_eq!((&f["state"], &f["why"]), (&json!("left"), &json!("outside")));
+    let p = json!({"session": ses, "fingerprint": f["fingerprint"], "allow": true});
+
+    // Who only watches may see it, but neither decide nor look elsewhere.
+    let w = link(&s, "watcher", Role::Observer).await;
+    assert!(w.get("agent.definitions", me.clone()).await.is_ok());
+    assert!(w.act("instruction.decide", p.clone()).await.is_err());
+    assert!(w.get("instruction.list", json!({"workspace": h.b()})).await.is_err());
+    let mut wrong = p.clone();
+    wrong["fingerprint"] = json!("something");
+    assert!(l.act("instruction.decide", wrong).await.is_err());
+    act(&l, "instruction.decide", p).await;
+    assert!(text(&get(&l, "audit.list", json!({})).await).contains("instruction.decide"));
+
+    let t = act(&l, "task.submit", json!({"session": ses, "prompt": "look"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let v = get(&l, "session.context", me.clone()).await["instructions"].clone();
+    assert_eq!(find(&v, "other.md").unwrap()["state"], "read");
+    assert_eq!(find(&v, "sub/AGENTS.md").unwrap()["scope"], "below");
+    assert_eq!(get(&l, "agent.definitions", me).await["agents"][0]["name"], "a");
+    s.shutdown().await;
+}
+
 /// The newest message that a person who looks now knows.
 async fn newest(l: &Link, session: &str) -> i64 {
     get(l, "session.points", json!({"session": session})).await["last"].as_i64().unwrap()
