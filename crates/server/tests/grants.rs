@@ -384,7 +384,7 @@ async fn subagents_only_where_it_was_said() {
     ];
     let c = Case::new(script(&[work.to_vec(), says("below", &[sh("touch a.txt")])])).await;
     c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
-    assert!(c.asked(&c.typed("begin `touch a.txt`").await).await, "neither the grant nor what was typed");
+    assert!(c.asked(&c.typed("begin. Run `touch a.txt`.").await).await, "neither the grant nor what was typed");
     // A person can say so while the subagent waits.
     let t = c.typed("begin").await;
     until(&c.l, &t, &["waiting_for_approval"]).await;
@@ -399,19 +399,19 @@ async fn subagents_only_where_it_was_said() {
 
 #[tokio::test]
 async fn what_was_typed_is_not_asked_again() {
-    let p = "Fix it and run `touch a.txt` please";
+    let p = "Fix it. Please run `touch a.txt`.";
     let c = Case::new(script(&[says("Fix", &[sh("touch a.txt")]), says("Clean", &[sh("rm -rf build")])])).await;
     // Not without a client that says what was typed, and not in part.
     assert!(c.asked(&c.send(p, None).await).await);
     assert!(c.asks(p).await, "all of it was pasted");
-    assert!(c.asked(&c.send(p, Some("Fix it and run \u{fffc} please")).await).await);
+    assert!(c.asked(&c.send(p, Some("Fix it. Please run \u{fffc}.")).await).await);
     assert!(c.asked(&c.send("Fix it", Some(p)).await).await, "that is not the prompt");
     assert!(c.asked(&c.typed("Fix it but do not run `touch a.txt`").await).await);
-    assert!(c.asked(&c.typed("Fix it and run `touch a.txt b.txt`").await).await);
-    assert!(c.asked(&c.typed("Fix it. The page says:\n> touch a.txt").await).await);
+    assert!(c.asked(&c.typed("Fix it. Run `touch a.txt b.txt`").await).await);
+    assert!(c.asked(&c.typed("Fix it. The page tells:\n> touch a.txt").await).await);
     assert!(!c.there("a.txt") && c.grants().await.is_empty());
     assert!(!c.asked(&c.typed(p).await).await);
-    assert!(!c.asked(&c.typed("Clean up: run rm -rf build").await).await, "also what is of high impact");
+    assert!(!c.asked(&c.typed("Clean up. Run rm -rf build").await).await, "also what is of high impact");
     let g = c.grants().await;
     assert_eq!((g.len(), &g[0]["source"], &g[0]["status"]), (2, &json!("prompt"), &json!("done")));
     assert!(c.asked(&c.typed("Fix it").await).await, "it was for that work");
@@ -432,7 +432,7 @@ async fn what_was_typed_is_not_asked_again() {
 #[tokio::test]
 async fn a_withdrawn_command_of_the_prompt_is_asked_again() {
     let c = Case::new(script(&[says("Fix", &[sh("touch a.txt"), sh("touch b.txt"), sh("touch a.txt")])])).await;
-    let t = c.typed("Fix it and run `touch a.txt`").await;
+    let t = c.typed("Fix it. Run `touch a.txt`").await;
     until(&c.l, &t, &["waiting_for_approval"]).await;
     assert!(c.there("a.txt"));
     act(&c.l, "grant.withdraw", json!({"id": c.grants().await[0]["id"]})).await;
@@ -452,22 +452,62 @@ async fn a_withdrawn_command_of_the_prompt_is_asked_again() {
 async fn an_addition_can_name_and_forbid() {
     // The first call takes long enough for something to be added.
     let more = |when: &str| says(when, &[sh("touch a.txt")]);
-    let work = script(&[more("next"), more("halt"), says("work", &[call("exec", sleeper(1))])]);
+    let work = script(&[more("next"), more("halt"), says("work", &[call("exec", sleeper(1)), sh("touch a.txt")])]);
     let c = Case::with(work, |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
-    let add = async |first: &str, more: &str| {
+    let send = async |first: &str, more: &str, typed: Option<&str>| {
         let t = c.typed(first).await;
         until(&c.l, &t, &["running"]).await;
-        let p = json!({"session": c.sid, "prompt": more, "typed": more, "join": true});
+        let p = json!({"session": c.sid, "prompt": more, "typed": typed, "join": true});
         let j = id(&act(&c.l, "task.submit", p).await);
         let asked = c.asked(&t).await;
         until(&c.l, &j, &["completed"]).await;
         asked
     };
-    assert!(!add("work", "next: also run `touch a.txt`").await);
+    let add = async |first: &str, more: &str| send(first, more, Some(more)).await;
+    assert!(!add("work", "next. Also this.\nRun `touch a.txt`.").await);
     assert!(c.there("a.txt"));
-    assert!(!add("work, and run `touch a.txt`", "next, look around").await);
-    assert!(add("work, and run `touch a.txt`", "halt: no, stop that").await);
+    let order = "work. Run `touch a.txt`.";
+    assert!(!add(order, "next, look around").await);
+    for hold in ["halt. No, stop that", "halt. Wait for my OK", "halt, 배포는 보류", "halt. Is that right?"] {
+        assert!(add(order, hold).await, "{hold}");
+    }
     assert!(add("work", "next, look around").await);
+    // Nobody knows what a person said, if they did not type it.
+    for typed in [None, Some(""), Some("next, \u{fffc}")] {
+        assert!(send(order, "next, look around", typed).await, "{typed:?}");
+    }
+}
+
+/// The grant is there and was used already.
+#[tokio::test]
+async fn what_is_said_later_holds_back_what_ran_before() {
+    let calls = [sh("touch a.txt"), call("exec", sleeper(1)), sh("touch a.txt")];
+    let c = Case::with(script(&[says("work", &calls)]), |c| c.shared.allow = vec!["Bash(sleep *)".into()]).await;
+    let order = "work. Run `touch a.txt`.";
+    assert!(!c.asked(&c.typed(order).await).await);
+    let t = c.typed(order).await;
+    for _ in 0..200 {
+        if c.grants().await.iter().any(|g| g["status"] == "active" && g["uses"] == 1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let add = "work: do not publish yet";
+    act(&c.l, "task.submit", json!({"session": c.sid, "prompt": add, "typed": add, "join": true})).await;
+    assert!(c.asked(&t).await);
+}
+
+#[tokio::test]
+async fn a_repeated_work_was_not_typed_again() {
+    let c = Case::new(script(&[says("work", &[sh("rm -rf build"), sh("touch b.txt")])])).await;
+    let t = c.typed("work. Run `rm -rf build`.").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    assert_eq!(c.pending().await[0]["context"]["summary"], "touch b.txt");
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+    until(&c.l, &t, &["cancelled"]).await;
+    let again = id(&act(&c.l, "task.retry", json!({"id": t})).await);
+    until(&c.l, &again, &["waiting_for_approval"]).await;
+    assert_eq!(c.pending().await[0]["context"]["summary"], "rm -rf build");
 }
 
 #[tokio::test]

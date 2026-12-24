@@ -471,7 +471,6 @@ impl Server {
             timeout_secs: t["timeout_secs"].as_u64(),
             notify: Some(t["notify"] != 0),
             model: t["overrides"]["model"].as_str().map(String::from),
-            typed: t["overrides"]["typed"].as_str().map(String::from),
             kept: serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default(),
             ..Default::default()
         })

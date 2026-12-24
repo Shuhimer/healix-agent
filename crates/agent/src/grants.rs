@@ -363,14 +363,18 @@ pub fn begin(db: &Db, session: &str, task: &str) -> Result<()> {
     Ok(())
 }
 
-/// The grant that covers this call, if there is one.
+/// The grant that covers this call, if there is one. Those that come from a
+/// prompt only count together with what was said since.
 pub fn find(db: &Db, host: &str, c: &Caller, op: &Op) -> Result<Option<String>> {
+    search(db, host, c, op, false)
+}
+fn search(db: &Db, host: &str, c: &Caller, op: &Op, prompt: bool) -> Result<Option<String>> {
     let sql = format!(
         "SELECT id, covers, operation FROM grants g WHERE {HOLDS} AND workspace=?2 AND host=?3 AND tool=?4
          AND (reach='workspace' OR session_id=?5 AND ?6 AND (reach='subagents' OR NOT ?7))
-         AND (task_id IS NULL OR task_id=?8) ORDER BY covers, created_at, id"
+         AND (task_id IS NULL OR task_id=?8) AND (source='prompt')=?9 ORDER BY covers, created_at, id"
     );
-    let p = params![now(), c.workspace, host, op.tool, c.session, c.attended, c.subagent, c.task];
+    let p = params![now(), c.workspace, host, op.tool, c.session, c.attended, c.subagent, c.task, prompt];
     let hit = db.rows(&sql, p)?.into_iter().find(|g| {
         serde_json::from_value::<Op>(g["operation"].clone())
             .is_ok_and(|o| op.covered_by(&o, g["covers"].as_str().unwrap_or("")))
@@ -470,14 +474,17 @@ fn followed(db: &Db, c: &Caller) -> Result<bool> {
         )? > 0)
 }
 
-/// What people typed for a piece of work, in that order.
-fn typed_for(db: &Db, task: &str) -> Result<Vec<String>> {
+/// All that people said for a piece of work, also what it has not taken in yet.
+/// Nothing if a part of that was not typed.
+fn typed_for(db: &Db, session: &str, task: &str) -> Result<Option<Vec<String>>> {
     let rows = db.rows(
-        "SELECT json_extract(overrides,'$.typed') AS text FROM agent_tasks WHERE id=?1 OR started=1 AND result='joined task '||?1
-         ORDER BY id<>?1, started_at, created_at, id",
-        [task],
+        "SELECT prompt, json_extract(overrides,'$.typed') AS typed FROM agent_tasks
+         WHERE id=?1 OR started=1 AND result='joined task '||?1
+           OR session_id=?2 AND started=0 AND state='queued' AND json_extract(overrides,'$.join')=1",
+        [task, session],
     )?;
-    Ok(rows.iter().filter_map(|r| r["text"].as_str().map(String::from)).collect())
+    let all = rows.iter().map(|r| r["typed"].as_str().filter(|t| r["prompt"] == **t).map(String::from));
+    Ok(all.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()))
 }
 
 impl Runtime {
@@ -485,28 +492,11 @@ impl Runtime {
     pub(crate) fn granted(&self, ctx: &ToolCtx, op: &Op, args: &Value) -> Result<Option<String>> {
         let c = Caller::of(&ctx.session);
         let host = &self.host.hostname;
-        if let Some(g) = find(&self.db, host, &c, op)? {
+        if let Some(g) = self.covered(ctx, &c, op, args)? {
             return Ok(Some(g));
         }
-        let Some(task) = c.task.as_deref().filter(|_| c.attended && !c.subagent) else { return Ok(None) };
-        if op.tool != "run"
-            || !op.certain
-            || !op.grantable()
-            || opt(args, "cwd").is_some_and(|d| place(&ctx.path(d)) != c.workspace)
-        {
-            return Ok(None);
-        }
-        let script = opt(args, "command");
-        let argv = match script {
-            Some(s) => plain(s).filter(|_| crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix)),
-            None => {
-                let first = opt(args, "program").unwrap_or("").to_string();
-                Some(std::iter::once(first).chain(crate::tool::strings(args, "args")).collect())
-            }
-        };
-        if !typed::named(&typed_for(&self.db, task)?, &Command { script, argv: &argv.unwrap_or_default() }) {
-            return Ok(None);
-        }
+        let told = self.told(ctx, &c, op, args)?;
+        let Some(task) = c.task.as_deref().filter(|_| told) else { return Ok(None) };
         // Whoever withdrew it does not want it again in this work.
         let known =
             "SELECT count(*) FROM grants WHERE task_id=?1 AND source='prompt' AND json_extract(operation,'$.line')=?2";
@@ -526,6 +516,41 @@ impl Runtime {
         Ok(add(&self.db, host, op, n)?["id"].as_str().map(String::from))
     }
 
+    /// The grant that covers a call now.
+    fn covered(&self, ctx: &ToolCtx, c: &Caller, op: &Op, args: &Value) -> Result<Option<String>> {
+        let host = &self.host.hostname;
+        if let Some(g) = find(&self.db, host, c, op)? {
+            return Ok(Some(g));
+        }
+        // Something may have been said since that holds it back.
+        match search(&self.db, host, c, op, true)? {
+            Some(g) if self.told(ctx, c, op, args)? => Ok(Some(g)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the person told to run exactly this in what they typed.
+    fn told(&self, ctx: &ToolCtx, c: &Caller, op: &Op, args: &Value) -> Result<bool> {
+        let Some(task) = c.task.as_deref().filter(|_| c.attended && !c.subagent) else { return Ok(false) };
+        if op.tool != "run"
+            || !op.certain
+            || !op.grantable()
+            || opt(args, "cwd").is_some_and(|d| place(&ctx.path(d)) != c.workspace)
+        {
+            return Ok(false);
+        }
+        let script = opt(args, "command");
+        let argv = match script {
+            Some(s) => plain(s).filter(|_| crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix)),
+            None => {
+                let first = opt(args, "program").unwrap_or("").to_string();
+                Some(std::iter::once(first).chain(crate::tool::strings(args, "args")).collect())
+            }
+        };
+        let command = Command { script, argv: &argv.unwrap_or_default() };
+        Ok(typed_for(&self.db, &c.session, task)?.is_some_and(|t| typed::named(&t, &command)))
+    }
+
     /// Right before a call with a grant begins: everything may have changed
     /// since it was looked at. Says why it must not run.
     pub(crate) fn start_granted(&self, ctx: &ToolCtx, tool: &Tool, args: &Value, exec: &str) -> Result<Option<String>> {
@@ -538,7 +563,7 @@ impl Runtime {
             Decision::Ask { always: true, .. } => return no("this has to be asked about each time now"),
             Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason),
         };
-        let grant = match find(&self.db, &self.host.hostname, &Caller::of(s), &op)? {
+        let grant = match self.covered(ctx, &Caller::of(s), &op, args)? {
             Some(g) if take(&self.db, &g)? => g,
             _ => return no("the approval in advance for it has ended"),
         };
