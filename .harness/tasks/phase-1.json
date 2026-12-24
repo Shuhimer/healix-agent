@@ -644,7 +644,10 @@
       "crates/server/src/hub.rs::what_cannot_be_stored_is_told_in_its_place",
       "crates/server/tests/tasks.rs::a_task_that_cannot_be_marked_does_not_keep_its_session",
       "crates/server/tests/tasks.rs::the_end_of_work_is_told_even_if_it_cannot_be_stored",
-      "crates/agent/tests/loop.rs::the_record_of_the_state_has_every_open_step"
+      "crates/agent/tests/loop.rs::the_record_of_the_state_has_every_open_step",
+      "crates/server/tests/tasks.rs::an_end_that_cannot_be_stored_is_told_and_stored_later",
+      "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again",
+      "crates/tui/tests/dashboard.rs::older_events_are_those_before_the_first_with_a_number"
     ],
     "verify": [
       "cargo test -p healix-server --test steps",
@@ -664,10 +667,12 @@
     "limitations": [
       "Only tried with the scripted model: whether real models note steps as the instructions ask is not known",
       "An older client or daemon, and a session on another computer, were not tried; the client test covers a missing list",
-      "After an interruption the next prompt counts only the steps that were left"
+      "After an interruption the next prompt counts only the steps that were left",
+      "If the end of a task can never be stored, a daemon that starts again takes it for interrupted and resumes it",
+      "Looking again at the running task after a lost connection has no test of its own"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (366 tests), lint for x86_64-pc-windows-gnu"
+      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (369 tests), lint for x86_64-pc-windows-gnu"
     ]
   },
   {
