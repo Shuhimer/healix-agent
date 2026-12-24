@@ -1,6 +1,7 @@
 //! Incidents and their immutable history.
 use crate::{Ops, Prompt, lock, monitor, notify, text};
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
 use healix_storage::rusqlite::params;
@@ -85,12 +86,12 @@ impl Ops {
     pub fn open_incident(&self, o: Open, by: &str) -> Result<Value> {
         let title = redact(&tx::fit(o.title.trim(), 200));
         if title.is_empty() {
-            bail!("the incident needs a title");
+            bail!(Said::new("e.the_incident_needs_a_title"));
         }
         let severity = match o.severity.as_str() {
             "" => "P3",
             s if healix_core::config::parse_severity(s).is_some() => monitor::severity(s),
-            s => bail!("severity must be P0 to P4, not {s:?}"),
+            s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("s", &format!("{:?}", s))),
         };
         let print = if o.fingerprint.is_empty() { monitor::fingerprint(&o.service, &title) } else { o.fingerprint };
         let open = self.rt.db.row(
@@ -162,10 +163,10 @@ impl Ops {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id");
         if i["status"] == "resolved" {
-            bail!("the incident is already resolved");
+            bail!(Said::new("e.the_incident_is_already_resolved"));
         }
         if !i["acknowledged_at"].is_null() {
-            bail!("{} acknowledged it already", text(&i, "acknowledged_by"));
+            bail!(Said::new("e.acknowledged_it_already").with("acknowledged_by", &text(&i, "acknowledged_by")));
         }
         self.rt.db.exec(
             "UPDATE incidents SET acknowledged_at=?2, acknowledged_by=?3, owner=CASE WHEN owner='' THEN ?3 ELSE owner END, human_involved=1,
@@ -181,7 +182,7 @@ impl Ops {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id");
         if message.trim().is_empty() {
-            bail!("the note is empty");
+            bail!(Said::new("e.the_note_is_empty"));
         }
         self.timeline(id, kind, by, message, data)?;
         if by.starts_with("operator:") {
@@ -195,7 +196,7 @@ impl Ops {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id").to_string();
         if i["status"] == "resolved" {
-            bail!("the incident is already resolved");
+            bail!(Said::new("e.the_incident_is_already_resolved"));
         }
         let note = redact(text(p, "note"));
         let cause = p["cause"].as_str().filter(|c| !c.trim().is_empty()).map(redact);
@@ -225,11 +226,11 @@ impl Ops {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id");
         if i["status"] == "resolved" {
-            bail!("the incident is resolved");
+            bail!(Said::new("e.the_incident_is_resolved"));
         }
         if let Some(s) = a["status"].as_str() {
             if !STATES.contains(&s) || s == "resolved" || s == "open" || s == "acknowledged" {
-                bail!("status must be investigating, mitigating or monitoring");
+                bail!(Said::new("e.status_must_be_investigating_mitigating_or_monitoring"));
             }
             self.step(id, s)?;
             self.timeline(id, "status", by, s, Value::Null)?;
@@ -313,25 +314,25 @@ impl Ops {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id").to_string();
         if i["status"] == "resolved" {
-            bail!("the incident is resolved");
+            bail!(Said::new("e.the_incident_is_resolved"));
         }
         let d = &self.rt.config.daemon;
         let host = self.host()?;
         if !asked {
             if host.busy() {
-                bail!("the daemon is short of memory or stopping");
+                bail!(Said::new("e.the_daemon_is_short_of_memory_or"));
             }
             let running = self
                 .rt
                 .db
                 .count("SELECT count(*) FROM agent_tasks WHERE origin LIKE 'incident:%' AND finished_at IS NULL", [])?;
             if running >= d.max_investigations as i64 {
-                bail!("{running} investigations are already running");
+                bail!(Said::new("e.investigations_are_already_running").with("running", &running));
             }
             let service = text(&i, "service").to_string();
             let mut last = lock(&self.investigated);
             if last.get(&service).is_some_and(|t| t.elapsed() < Duration::from_secs(d.investigation_cooldown_secs)) {
-                bail!("{service} was investigated moments ago");
+                bail!(Said::new("e.was_investigated_moments_ago").with("service", &service));
             }
             last.insert(service, Instant::now());
         }
@@ -426,6 +427,6 @@ impl Ops {
 
     /// Fields of an incident used by reports.
     pub(crate) fn incident_ref(&self, key: Option<&str>) -> Result<Value> {
-        self.incident(key.context("say which incident")?)
+        self.incident(key.context(Said::new("e.say_which_incident"))?)
     }
 }

@@ -6,6 +6,7 @@ use healix_agent::grants::{self, Caller, New, Op, Until};
 use healix_agent::session::Session;
 use healix_agent::{QuietUi, ToolCtx};
 use healix_core::fmt_time;
+use healix_core::i18n::Said;
 use healix_storage::decide_in;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
@@ -25,10 +26,10 @@ impl Terms {
     /// Whether it would cover who asked.
     fn suits(&self, who: &Caller) -> Result<()> {
         if who.subagent && self.reach == "session" {
-            bail!("a subagent asked for this, so let the approval reach subagents");
+            bail!(Said::new("e.a_subagent_asked_for_this_so_let"));
         }
         if !who.attended && self.reach != "workspace" {
-            bail!("nobody gave this work by hand, so let the approval reach the workspace, with a time");
+            bail!(Said::new("e.nobody_gave_this_work_by_hand_so"));
         }
         Ok(())
     }
@@ -50,7 +51,7 @@ impl Server {
             (_, Some(n)) if (1..=366 * 86400).contains(&n) => {
                 Until::At(fmt_time(chrono::Utc::now() + chrono::Duration::seconds(n)))
             }
-            (_, Some(_)) => bail!("for_secs must be between a second and a year"),
+            (_, Some(_)) => bail!(Said::new("e.for_secs_must_be_between_a_second")),
             (Some("withdrawn"), _) => Until::Withdrawn,
             (None | Some("work"), _) => Until::Work(self.work(session, task)),
             (Some(t), _) => Until::At(t.into()),
@@ -177,7 +178,10 @@ impl Server {
             let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
             self.session(&i, &Value::Null)?
         } else {
-            let dir = p["workspace"].as_str().filter(|d| !d.is_empty()).context("name a session or a workspace")?;
+            let dir = p["workspace"]
+                .as_str()
+                .filter(|d| !d.is_empty())
+                .context(Said::new("e.name_a_session_or_a_workspace"))?;
             Arc::new(Session {
                 id: String::new(),
                 workspace: Path::new(dir).into(),
@@ -199,7 +203,12 @@ impl Server {
         let op = match p["command"].as_str() {
             Some(c) if !c.trim().is_empty() => grants::look_at(&ctx, "shell", &json!({"command": c.trim()})).await?,
             _ => {
-                grants::look_at(&ctx, p["tool"].as_str().context("name a command or a tool")?, &p["arguments"]).await?
+                grants::look_at(
+                    &ctx,
+                    p["tool"].as_str().context(Said::new("e.name_a_command_or_a_tool"))?,
+                    &p["arguments"],
+                )
+                .await?
             }
         };
         Ok((op, session.id.clone(), grants::place(&session.workspace)))
@@ -216,11 +225,11 @@ impl Server {
     pub(crate) async fn add_grant(&self, p: &Value, by: &str) -> Result<Value> {
         let (op, session, workspace) = self.named(p).await?;
         if p["fingerprint"] != grants::mark(&op).as_str() {
-            bail!("this is not the operation that was shown; look at it again");
+            bail!(Said::new("e.this_is_not_the_operation_that_was"));
         }
         let t = self.terms(p, &session, None)?;
         if session.is_empty() && t.reach != "workspace" {
-            bail!("without a session the reach must be workspace");
+            bail!(Said::new("e.without_a_session_the_reach_must_be"));
         }
         let covers = p["covers"].as_str().unwrap_or("exact");
         let new = t.of((&session, &workspace), covers, "command", by);
@@ -248,7 +257,7 @@ impl Server {
                     .filter_map(|g| g["id"].as_str().map(String::from))
                     .collect()
             }
-            None => bail!("name a grant"),
+            None => bail!(Said::new("e.name_a_grant")),
         };
         let mut done = vec![];
         for id in ids {
@@ -266,7 +275,7 @@ impl Server {
             }
         }
         if done.is_empty() && p["id"].is_string() {
-            bail!("this grant has already ended");
+            bail!(Said::new("e.this_grant_has_already_ended"));
         }
         Ok(json!({"withdrawn": done}))
     }
@@ -275,7 +284,9 @@ impl Server {
     pub(crate) fn answer_list(&self, p: &Value, by: &str) -> Result<Value> {
         let db = &self.rt.db;
         let id = p["id"].as_str().unwrap_or("");
-        let row = db.row("SELECT * FROM grant_lists WHERE id=?1", [id])?.with_context(|| format!("no list {id:?}"))?;
+        let row = db
+            .row("SELECT * FROM grant_lists WHERE id=?1", [id])?
+            .with_context(|| Said::new("e.no_list").with("id", &format!("{:?}", id)))?;
         let session = row["session_id"].as_str().unwrap_or("").to_string();
         let gone = "this list was changed or answered meanwhile; look at it again";
         let l = grants::open_list(db, &session)?.filter(|l| l["id"] == id && l["fingerprint"] == p["fingerprint"]);
@@ -294,7 +305,7 @@ impl Server {
         let items = l["items"].as_array().cloned().unwrap_or_default();
         let mut chosen = vec![];
         for c in p["chosen"].as_array().into_iter().flatten() {
-            let i = items.iter().find(|i| i["n"] == c["n"]).context("this list has no such operation")?;
+            let i = items.iter().find(|i| i["n"] == c["n"]).context(Said::new("e.this_list_has_no_such_operation"))?;
             let op: Op = serde_json::from_value(i["op"].clone())?;
             let covers = c["covers"].as_str().unwrap_or("exact");
             // Everything is looked at before anything is granted.
@@ -307,29 +318,29 @@ impl Server {
                         _ => false,
                     };
             if !ok {
-                bail!("{} cannot be approved like that", op.summary);
+                bail!(Said::new("e.cannot_be_approved_like_that").with("summary", &op.summary));
             }
             if chosen.iter().any(|(x, _, _): &(Value, Op, Option<String>)| x["n"] == i["n"]) {
-                bail!("an operation was chosen twice");
+                bail!(Said::new("e.an_operation_was_chosen_twice"));
             }
             chosen.push((i.clone(), op, (!once).then(|| covers.to_string())));
         }
         if t.reach == "workspace" && matches!(t.until, Until::Work(_)) && !chosen.is_empty() {
-            bail!("this work is part of one session; choose a time");
+            bail!(Said::new("e.this_work_is_part_of_one_session"));
         }
         if !grants::REACH.contains(&t.reach.as_str()) {
-            bail!("reach must be session, subagents or workspace");
+            bail!(Said::new("e.reach_must_be_session_subagents_or_workspace"));
         }
         if let Until::At(at) = &t.until
             && healix_core::parse_time(at).is_none_or(|at| at <= chrono::Utc::now())
         {
-            bail!("the time must be in the future");
+            bail!(Said::new("e.the_time_must_be_in_the_future"));
         }
         let mut refused = vec![];
         for n in p["refused"].as_array().into_iter().flatten() {
-            let i = items.iter().find(|i| i["n"] == *n).context("this list has no such operation")?;
+            let i = items.iter().find(|i| i["n"] == *n).context(Said::new("e.this_list_has_no_such_operation"))?;
             if chosen.iter().any(|(c, _, _)| c["n"] == *n) || refused.contains(&i) {
-                bail!("an operation was chosen twice");
+                bail!(Said::new("e.an_operation_was_chosen_twice"));
             }
             refused.push(i);
         }
@@ -437,8 +448,9 @@ impl Server {
     /// if it does not wait any more.
     pub(crate) fn grant_from_approval(&self, a: &Value, p: &Value, by: &str) -> Result<bool> {
         let c = &a["context"];
-        let op: Op =
-            serde_json::from_value(c["operation"].clone()).ok().context("this can only be approved each time")?;
+        let op: Op = serde_json::from_value(c["operation"].clone())
+            .ok()
+            .context(Said::new("e.this_can_only_be_approved_each_time"))?;
         let who: Caller = serde_json::from_value(c["caller"].clone())?;
         let t = self.terms(p, &who.session, who.task.as_deref())?;
         t.suits(&who)?;

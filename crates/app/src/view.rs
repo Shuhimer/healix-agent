@@ -54,6 +54,9 @@ pub fn error(e: &anyhow::Error) -> String {
     if let Some(said) = e.downcast_ref::<Said>() {
         return all.replace(&said.to_string(), &said.text(lang));
     }
+    if let Some(c) = e.downcast_ref::<healix_client::ConnectError>() {
+        return all.replace(&c.message, &c.text(lang));
+    }
     match e.downcast_ref::<healix_client::RpcError>() {
         Some(r) => all.replace(&r.message, &r.text(lang)),
         None => all,
@@ -141,6 +144,24 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
     out
 }
 
+/// A prompt command, with the words of the ones that are built in translated.
+pub fn command(c: &Value) -> Value {
+    let lang = screen();
+    let mut c = c.clone();
+    let name = c["name"].as_str().unwrap_or("").to_string();
+    if c["source"] != "built-in" || lang == healix_core::Lang::En {
+        return c;
+    }
+    for (field, key) in [("description", format!("command.{name}.about")), ("hint", format!("command.{name}.hint"))] {
+        let word = lang.t(&key);
+        if word != key {
+            c[field] = word.into();
+        }
+    }
+    c["source"] = lang.t("command.built_in").into();
+    c
+}
+
 /// `key  value` lines for the given fields that are present.
 pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
     let keys: Vec<(&str, String)> = keys.iter().map(|(k, l)| (*k, screen().word("label", l))).collect();
@@ -148,7 +169,9 @@ pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
     keys.iter()
         .filter(|(k, _)| !v[*k].is_null() && v[*k] != "" && !v[*k].as_array().is_some_and(|a| a.is_empty()))
         .map(|(k, l)| {
-            let x = if k.ends_with("_at") || *k == "at" {
+            let x = if *k == "state" || *k == "status" {
+                screen().word("dash.state", &cell(&v[*k]))
+            } else if k.ends_with("_at") || *k == "at" {
                 format!("{} ({})", cell(&v[*k]), ago(&v[*k]))
             } else {
                 cell(&v[*k])
@@ -325,7 +348,11 @@ pub fn session(s: &Value) -> String {
         ],
     );
     if let Some(t) = s["recent_tasks"].as_array().filter(|t| !t.is_empty()) {
-        out.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", "Recent tasks")), tasks(&Value::Array(t.clone()))));
+        out.push_str(&format!(
+            "\n\n{}\n{}",
+            bold(&screen().word("label", "Recent tasks")),
+            tasks(&Value::Array(t.clone()))
+        ));
     }
     if let Some(t) = s["steps"].as_array().filter(|t| !t.is_empty()) {
         out.push_str(&format!("\n\n{}", bold(&screen().word("label", "Plan"))));
@@ -439,10 +466,7 @@ pub fn operation(o: &Value, similar: bool) -> String {
         s.push_str(&format!("\n{}", yellow(&tf("grant.covers_all", &[("similar", &cell(&o["similar"]))]))));
     }
     if o["loads"] == true {
-        s.push_str(&format!(
-            "\n{}",
-            yellow(&t("grant.loads"))
-        ));
+        s.push_str(&format!("\n{}", yellow(&t("grant.loads"))));
     }
     s
 }

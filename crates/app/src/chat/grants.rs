@@ -442,7 +442,7 @@ impl Chat<'_> {
         let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
         tokio::spawn(async move {
             if let Err(e) = link.act(method, p).await {
-                let _ = tx.send(Msg::Print(red(&lang.reason(&clean(&e.message)))));
+                let _ = tx.send(Msg::Print(red(&lang.reason(&clean(&e.text(lang))))));
                 let _ = tx.send(Msg::Unsent);
             }
         });

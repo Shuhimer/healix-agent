@@ -177,7 +177,9 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             let cfg: ProviderConfig = serde_json::from_value(p.clone())?;
             let limit = std::time::Duration::from_secs(15);
             let c = healix_providers::create("setup", &cfg)?;
-            let v = tokio::time::timeout(limit, c.models()).await.map_err(|_| anyhow::anyhow!(lang.t("init.no_answer")))??;
+            let v = tokio::time::timeout(limit, c.models())
+                .await
+                .map_err(|_| anyhow::anyhow!(lang.t("init.no_answer")))??;
             anyhow::ensure!(!v.is_empty(), lang.t("init.names_none"));
             anyhow::Ok(v)
         }
@@ -311,10 +313,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     }
     let interactive = !o.yes && App::interactive();
     if !interactive && !o.yes && o.provider.is_none() && o.import.is_empty() {
-        bail!(Exit(
-            exit::USAGE,
-            app.lang.t("err.init_quiet")
-        ));
+        bail!(Exit(exit::USAGE, app.lang.t("err.init_quiet")));
     }
     let mut found =
         if o.no_import || o.provider.is_some() && o.import.is_empty() { vec![] } else { crate::import::discover() };
@@ -354,10 +353,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
             };
             let url = o.base_url.clone().unwrap_or_else(|| p.url.into());
             if url.is_empty() {
-                bail!(Exit(
-                    exit::USAGE,
-                    lang.tf("err.say_base_url", &[("name", name)])
-                ));
+                bail!(Exit(exit::USAGE, lang.tf("err.say_base_url", &[("name", name)])));
             }
             let mut t = json!({"kind": p.kind, "base_url": url,
                 "context_window": p.window, "max_output_tokens": p.output});

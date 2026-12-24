@@ -8,6 +8,7 @@ use crate::runtime::Runtime;
 use crate::tool::ToolCtx;
 use crate::tools::files::{FS_LIMIT, decode, store, unified_diff};
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{now, sha256_hex};
 use healix_platform::sys::with_deadline;
 use healix_providers::Message;
@@ -290,7 +291,7 @@ pub async fn take_back<T>(
     let (rt2, ws, id, o) = (rt.clone(), workspace.to_path_buf(), session.to_string(), order.clone());
     let plan = on_disk(move || {
         if let Some(why) = missing(&ws, None) {
-            bail!("nothing was changed: {why}");
+            bail!(Said::new("e.nothing_was_changed_").with("why", &why));
         }
         plan(&rt2, &id, o.what, &o.discard)
     })
@@ -346,10 +347,7 @@ pub async fn restore(rt: &Arc<Runtime>, workspace: &Path, session: &str) -> Resu
             let now = read(Path::new(&c.path))?;
             // Perhaps an empty directory where a disk belongs.
             if now.is_none() && c.from.is_some() && std::fs::read_dir(&ws)?.next().is_none() {
-                bail!(
-                    "the workspace {} is empty, as if its disk were not there (if that is right, put any file into it)",
-                    ws.display()
-                );
+                bail!(Said::new("e.the_workspace_is_empty_as_if_its").with("ws", &ws.display()));
             }
             Ok((c, now))
         })
@@ -376,7 +374,7 @@ pub fn give_up(rt: &Runtime, session: &str) -> Result<Vec<String>> {
     let list: String = files.iter().map(|f| format!("\n- {f}")).collect();
     rt.db.tx(|c| {
         if c.execute("DELETE FROM undoing WHERE session_id=?1", [session])? == 0 {
-            bail!("nothing is unfinished in this session");
+            bail!(Said::new("e.nothing_is_unfinished_in_this_session"));
         }
         note(
             c,
@@ -392,8 +390,8 @@ pub fn give_up(rt: &Runtime, session: &str) -> Result<Vec<String>> {
 
 fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Plan> {
     let again = what == What::Redo;
-    let latest = |sql: &str, none: &str| {
-        let Some(t) = rt.db.row(sql, [session])? else { bail!("{none}") };
+    let latest = |sql: &str, none: &'static str| {
+        let Some(t) = rt.db.row(sql, [session])? else { bail!(Said::new(none)) };
         let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
         Ok((s("turn"), s("prompt")))
     };
@@ -401,18 +399,18 @@ fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Pl
         What::Undo => {
             let sql =
                 "SELECT turn, prompt FROM file_changes WHERE session_id=?1 AND undone IS NULL ORDER BY id DESC LIMIT 1";
-            let (turn, prompt) = latest(sql, "the agent has changed no files here that could be undone")?;
+            let (turn, prompt) = latest(sql, "e.the_agent_has_changed_no_files_here")?;
             (prompt, vec![files(rt, "turn=?2 AND undone IS NULL", [session, &turn])?])
         }
         What::Redo => {
             // Undoing goes from new to old: of one moment, the oldest was the last.
             let sql = "SELECT turn, prompt FROM file_changes WHERE session_id=?1 AND undone IS NOT NULL ORDER BY undone DESC, id LIMIT 1";
-            let (turn, prompt) = latest(sql, "nothing was undone")?;
+            let (turn, prompt) = latest(sql, "e.nothing_was_undone")?;
             (prompt, vec![files(rt, "turn=?2 AND undone IS NOT NULL", [session, &turn])?])
         }
         What::Since(seq) => {
             if rt.db.count("SELECT changes_lost FROM sessions WHERE id=?1", [session])? >= seq {
-                bail!("nothing was changed: not all changes of files since this prompt are kept");
+                bail!(Said::new("e.nothing_was_changed_not_all_changes_of"));
             }
             let sql = "SELECT turn,prompt FROM file_changes WHERE session_id=?1 AND undone IS NULL AND after_seq>=?2
                        GROUP BY turn ORDER BY max(id) DESC";
@@ -420,7 +418,7 @@ fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Pl
                 c.prepare(sql)?.query_map(params![session, seq], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
             })?;
             let Some((_, prompt)) = turns.first().cloned() else {
-                bail!("the agent has changed no files since this prompt that could be undone");
+                bail!(Said::new("e.the_agent_has_changed_no_files_since"));
             };
             let filter = "undone IS NULL AND after_seq>=?2 AND turn=?3";
             let all = turns.iter().map(|(t, _)| files(rt, filter, params![session, seq, t]));
@@ -495,7 +493,7 @@ fn check(
         then.insert(f.path.clone(), f.before.clone());
     }
     if !wrong.is_empty() {
-        bail!("nothing was changed, because of\n  {}", wrong.join("\n  "));
+        bail!(Said::new("e.nothing_was_changed_because_of").with("n", &wrong.join("\n  ")));
     }
     Ok(())
 }
@@ -529,7 +527,7 @@ async fn put(c: &Change, back: bool) -> Result<Option<std::fs::Permissions>> {
         }
         let mode = std::fs::metadata(p).ok().map(|m| m.permissions());
         if read(p)? != *from {
-            bail!("{}: it was changed since", c.path);
+            bail!(Said::new("e.it_was_changed_since").with("path", &c.path));
         }
         // Nobody waits for this any more.
         if stop.load(Ordering::Relaxed) {
@@ -603,7 +601,7 @@ async fn carry_out<T>(
         if let Err(d) = rt.db.exec("DELETE FROM undoing WHERE session_id=?1", [session]) {
             tracing::warn!("{session}: {d:#}");
         }
-        bail!("nothing was changed: {e:#}");
+        bail!(Said::new("e.nothing_was_changed__").with("e", &format!("{:#}", e)));
     }
     let what = if p.again { "did changes again" } else { "took back changes" };
     let list: String = stuck.iter().map(|f| format!("\n- {f}")).collect();
@@ -616,11 +614,12 @@ async fn carry_out<T>(
             record(c, session, &p, Some(&stuck))?;
             note(c, session, &told)
         })
-        .with_context(|| format!("this could not be recorded; changed are now:{list}"))?;
+        .with_context(|| Said::new("e.this_could_not_be_recorded_changed_are").with("list", &list))?;
     bail!(
-        "it failed halfway: {e:#}. The conversation stays as it is. Only these files were changed and could not be put \
-         back:{list}\nbecause of\n  {}",
-        why.join("\n  ")
+        Said::new("e.it_failed_halfway_the_conversation_stays_as")
+            .with("e", &format!("{:#}", e))
+            .with("list", &list)
+            .with("n", &why.join("\n  "))
     )
 }
 

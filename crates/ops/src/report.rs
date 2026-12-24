@@ -3,6 +3,7 @@
 use crate::{Ops, text};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{Lang, fmt_time, new_id, now, parse_time, text as tx};
 use healix_providers::{ChatRequest, Message};
@@ -178,7 +179,11 @@ impl Ops {
     pub async fn generate(&self, p: &Value) -> Result<Value> {
         let kind = p["kind"].as_str().filter(|k| !k.is_empty()).unwrap_or("daily");
         if !KINDS.contains(&kind) {
-            bail!("there is no report {kind:?}; choose one of {}", KINDS.join(", "));
+            bail!(
+                Said::new("e.there_is_no_report_choose_one_of")
+                    .with("kind", &format!("{:?}", kind))
+                    .with("kinds", &KINDS.join(", "))
+            );
         }
         let l = self.report_language(p)?;
         let format = check_format(p)?;
@@ -228,7 +233,7 @@ impl Ops {
 
     fn report_language(&self, p: &Value) -> Result<Lang> {
         match p["language"].as_str() {
-            Some(s) => Lang::parse(s).with_context(|| format!("unknown language {s:?}")),
+            Some(s) => Lang::parse(s).with_context(|| Said::new("e.unknown_language").with("s", &format!("{:?}", s))),
             None => Ok(self.rt.config.language.report()),
         }
     }
@@ -250,7 +255,7 @@ impl Ops {
         let limit = std::time::Duration::from_secs(90);
         let r = tokio::time::timeout(limit, self.rt.router.chat("report", req, &|_| {}, &self.stop)).await??;
         if r.text.trim().is_empty() {
-            bail!("empty answer");
+            bail!(Said::new("e.empty_answer"));
         }
         Ok(redact(r.text.trim()))
     }
@@ -261,7 +266,7 @@ fn check_format(p: &Value) -> Result<&'static str> {
         "md" | "markdown" => Ok("md"),
         "html" => Ok("html"),
         "json" => Ok("json"),
-        f => bail!("unknown format {f:?}; use md, html or json"),
+        f => bail!(Said::new("e.unknown_format_use_md_html_or_json").with("f", &format!("{:?}", f))),
     }
 }
 

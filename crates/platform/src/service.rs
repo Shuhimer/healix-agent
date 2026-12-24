@@ -1,8 +1,8 @@
 //! Registration with the operating system's service manager, which supervises
 //! the daemon independently of the daemon itself.
 use anyhow::{Context, Result, bail};
-use healix_core::i18n::Said;
 use healix_core::brand;
+use healix_core::i18n::Said;
 use serde::Serialize;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;

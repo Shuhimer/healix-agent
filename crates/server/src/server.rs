@@ -6,6 +6,7 @@ use healix_agent::session::{NewSession, Session};
 use healix_agent::{Runtime, SessionInfo};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::{MemoryScope, Priority, Profile, SessionPreset};
+use healix_core::i18n::Said;
 use healix_core::{brand, new_id, now, text};
 use healix_platform::host::Sampler;
 use healix_storage::Db;
@@ -313,7 +314,11 @@ impl Server {
             return Ok(());
         }
         if !self.claim(id)? {
-            bail!("session {id} is in use by another {} process; attach to it instead", brand::DISPLAY_NAME);
+            bail!(
+                Said::new("e.session_is_in_use_by_another_process")
+                    .with("id", &id)
+                    .with("display_name", &brand::DISPLAY_NAME)
+            );
         }
         lock(&self.owned).insert(id.into());
         self.recover(Some(id))
@@ -452,10 +457,11 @@ impl Server {
         }
         let preset = if p.profile.is_empty() { "coding" } else { &p.profile };
         let presets = self.rt.config.session_presets();
-        let mut settings: SessionPreset = presets
-            .get(preset)
-            .cloned()
-            .with_context(|| format!("no session profile {preset:?}; available: {}", keys(&presets)))?;
+        let mut settings: SessionPreset = presets.get(preset).cloned().with_context(|| {
+            Said::new("e.no_session_profile_available")
+                .with("preset", &format!("{:?}", preset))
+                .with("presets", &keys(&presets))
+        })?;
         if let Some(m) = &p.model {
             self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
             settings.model = Some(m.clone());
@@ -479,7 +485,7 @@ impl Server {
         let asked = p.permission.is_some();
         if let Some(want) = p.permission {
             if self.cap(want, ceiling) != want {
-                bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
+                bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", &name_of(ceiling)));
             }
             profile = self.cap(want, profile);
         }
@@ -509,19 +515,19 @@ impl Server {
                 .rt
                 .db
                 .row("SELECT path FROM workspaces WHERE name=?1 OR id=?1", [workspace])?
-                .with_context(|| format!("no workspace {workspace:?}"))?;
+                .with_context(|| Said::new("e.no_workspace").with("workspace", &format!("{:?}", workspace)))?;
             return Ok(w["path"].as_str().unwrap_or_default().into());
         }
         if cwd.is_empty() {
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-            return home.or_else(|| std::env::current_dir().ok()).context("no working directory");
+            return home.or_else(|| std::env::current_dir().ok()).context(Said::new("e.no_working_directory"));
         }
         let p = healix_agent::tool::resolve(Path::new("."), cwd);
         if !p.is_absolute() {
-            bail!("the session directory must be an absolute path");
+            bail!(Said::new("e.the_session_directory_must_be_an_absolute"));
         }
         if !p.is_dir() {
-            bail!("{} is not a directory on this host", p.display());
+            bail!(Said::new("e.is_not_a_directory_on_this_host").with("p", &p.display()));
         }
         Ok(p)
     }

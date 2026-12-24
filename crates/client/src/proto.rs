@@ -137,9 +137,23 @@ impl RpcError {
         if lang == Lang::En || key.is_empty() || found == key {
             return self.message.clone();
         }
-        let args: Vec<(&str, &str)> =
-            self.data["args"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?))).collect();
-        lang.tf(key, &args)
+        let args = self.data["args"].as_object().into_iter().flatten().filter_map(|(k, v)| {
+            let v = v.as_str()?;
+            Some((k.as_str(), v))
+        });
+        let args: Vec<(&str, &str)> = args.collect();
+        // A state of the protocol has its own word.
+        let words: Vec<(&str, String)> = args
+            .iter()
+            .map(|(k, v)| (*k, if *k == "state" { lang.word("dash.state", v) } else { v.to_string() }))
+            .collect();
+        let words: Vec<(&str, &str)> = words.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        // What a cause added to the sentence stays.
+        let (english, said) = (Lang::En.tf(key, &args), lang.tf(key, &words));
+        match self.message.contains(&english) {
+            true => self.message.replace(&english, &said),
+            false => said,
+        }
     }
 }
 

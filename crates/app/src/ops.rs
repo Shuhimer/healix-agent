@@ -44,8 +44,9 @@ pub fn rename(session: &str, to: &str) -> Value {
 
 /// Commands of a conversation that are prompts.
 pub fn commands(v: &Value) -> String {
+    let all: Vec<Value> = v["commands"].as_array().into_iter().flatten().map(view::command).collect();
     let mut t = view::list(
-        &v["commands"],
+        &all.into(),
         &[("name", "COMMAND"), ("hint", "ARGUMENTS"), ("description", "DESCRIPTION"), ("source", "SOURCE")],
     );
     for p in v["problems"].as_array().into_iter().flatten() {
@@ -58,7 +59,11 @@ pub fn commands(v: &Value) -> String {
 pub fn changes(v: &Value, most: usize) -> String {
     let mut out = vec![];
     for f in v.as_array().into_iter().flatten() {
-        let since = if f["changed_since"] == true { view::yellow(&format!(" {}", view::t("ops.changed_since"))) } else { String::new() };
+        let since = if f["changed_since"] == true {
+            view::yellow(&format!(" {}", view::t("ops.changed_since")))
+        } else {
+            String::new()
+        };
         out.push(format!("{} {}{since}", view::cell(&f["state"]), view::bold(&view::cell(&f["path"]))));
         for l in view::clean(f["diff"].as_str().unwrap_or("")).lines() {
             out.push(match l.as_bytes().first() {
@@ -582,7 +587,9 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let v = link.get("grant.list", json!({"all": true})).await?;
             let is = |g: &&Value| g["id"].as_str().is_some_and(|i| i == id || id.len() >= 4 && i.ends_with(&id));
             let mut found = v["grants"].as_array().into_iter().chain(v["waiting"].as_array()).flatten().filter(is);
-            let (Some(g), None) = (found.next(), found.next()) else { bail!(out.lang.tf("err.no_single_grant", &[("id", &format!("{id:?}"))])) };
+            let (Some(g), None) = (found.next(), found.next()) else {
+                bail!(out.lang.tf("err.no_single_grant", &[("id", &format!("{id:?}"))]))
+            };
             out.put(g, |g| if g["items"].is_array() { view::proposed(g) } else { view::grant(g) });
         }
         GrantCmd::Add { session, workspace, terms: t, similar, yes, command } => {

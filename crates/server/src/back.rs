@@ -5,6 +5,7 @@ use healix_agent::SessionInfo;
 use healix_agent::rewind::{self, Back};
 use healix_agent::undo::{self, Order, What};
 use healix_client::proto::{RpcError, code};
+use healix_core::i18n::Said;
 use healix_core::{now, text};
 use healix_storage::rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -74,13 +75,13 @@ impl Server {
             if let Some(mut r) = self.try_reserve(session) {
                 r.wake = true;
                 if !r.claim()? {
-                    bail!("the session is in use by another process");
+                    bail!(Said::new("e.the_session_is_in_use_by_another"));
                 }
                 return Ok(r);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        bail!("something else is still going on in this session; nothing was changed, try again in a moment")
+        bail!(Said::new("e.something_else_is_still_going_on_in"))
     }
 
     /// And only if no files are in the middle of going back.
@@ -88,7 +89,8 @@ impl Server {
         let r = self.hold(session).await?;
         if let Err(e) = self.settle(session).await {
             let why = format!("{e:#}");
-            let mut e = RpcError::new(code::FAILED, format!("nothing was changed. {}", unsettled(session, &why)));
+            let mut e =
+                RpcError::said(code::FAILED, Said::new("e.nothing_was_changed").with("why", &unsettled(session, &why)));
             e.data = json!({"reason": "unsettled", "why": why});
             return Err(e.into());
         }
@@ -131,7 +133,7 @@ impl Server {
         let i = self.rt.sessions.get(session)?;
         let r = async {
             if self.workspace_policy(&i.workspace)? == "read_only" {
-                bail!("the workspace {} is read-only", i.workspace);
+                bail!(Said::new("e.the_workspace_is_read_only").with("workspace", &i.workspace));
             }
             undo::restore(&self.rt, Path::new(&i.workspace), session).await
         };
@@ -197,7 +199,7 @@ impl Server {
         // They go on after the task that started them, and change files.
         let below = self.rt.sessions.below(&i.id)?;
         let alone = || match self.rt.subagents.working(&below) {
-            Some(a) => bail!("subagent {} of this session is still working; wait for it or cancel it first", a.id),
+            Some(a) => bail!(Said::new("e.subagent_of_this_session_is_still_working").with("id", &a.id)),
             None => Ok(()),
         };
         alone()?;
@@ -210,7 +212,7 @@ impl Server {
         let mut also = |c: &Connection, done: &[String]| {
             alone()?;
             if last.is_some_and(|l| rewind::newest(c, &i.id).is_ok_and(|n| n != l)) {
-                bail!("the conversation went on after this list was made; look at it again");
+                bail!(Said::new("e.the_conversation_went_on_after_this_list"));
             }
             let Some(b) = &back else {
                 undo::note(c, &i.id, &format!("the operator {what}. Files: {}", json!(done)))?;
@@ -235,7 +237,7 @@ impl Server {
             // Before the first file, and not only at the end.
             self.rt.db.tx(|c| match last {
                 Some(l) if rewind::newest(c, &i.id)? != l => {
-                    bail!("the conversation went on after this list was made; look at it again")
+                    bail!(Said::new("e.the_conversation_went_on_after_this_list"))
                 }
                 _ => Ok(()),
             })?;

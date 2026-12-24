@@ -24,7 +24,10 @@ pub fn discover() -> Vec<Found> {
 pub fn named(found: Vec<Found>, names: &[String]) -> Result<Vec<Found>> {
     let all = names.iter().any(|n| n == "all");
     if let Some(n) = names.iter().find(|n| *n != "all" && !IDS.contains(&n.as_str())) {
-        bail!(Exit(exit::USAGE, view::tf("err.unknown_agent", &[("name", &format!("{n:?}")), ("all", &IDS.join(", "))])));
+        bail!(Exit(
+            exit::USAGE,
+            view::tf("err.unknown_agent", &[("name", &format!("{n:?}")), ("all", &IDS.join(", "))])
+        ));
     }
     if let Some(n) = names.iter().find(|n| *n != "all" && !found.iter().any(|f| f.id == **n)) {
         bail!(view::tf("err.no_agent_settings", &[("name", n)]));

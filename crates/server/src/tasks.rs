@@ -7,6 +7,7 @@ use healix_agent::session::Session;
 use healix_agent::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
+use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
 use healix_providers::{Image, Message};
 use healix_storage::rusqlite::params;
@@ -185,21 +186,24 @@ impl Server {
     pub fn submit(&self, p: Submit) -> Result<Value> {
         let info = self.rt.sessions.get(&p.session)?;
         if p.prompt.trim().is_empty() {
-            bail!("the prompt is empty");
+            bail!(Said::new("e.the_prompt_is_empty"));
         }
         if info.status == "archived" || info.state == "stopped" {
             bail!(
-                "session {} is {}; restore or restart it first",
-                info.label(),
-                if info.status == "archived" { "archived" } else { "stopped" }
+                Said::new("e.session_is_restore_or_restart_it_first")
+                    .with("name", &info.label())
+                    .with("stopped", &if info.status == "archived" { "archived" } else { "stopped" })
             );
         }
         if self.safe_mode {
-            return Err(RpcError::new(code::BUSY, "the daemon is in safe mode and runs no tasks").into());
+            return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_in_safe_mode_and")).into());
         }
         let limits = &self.rt.config.limits;
         if p.depth > limits.max_delegation_depth {
-            bail!("work cannot be delegated deeper than {} levels", limits.max_delegation_depth);
+            bail!(
+                Said::new("e.work_cannot_be_delegated_deeper_than_levels")
+                    .with("max_delegation_depth", &limits.max_delegation_depth)
+            );
         }
         self.adopt(&info.id)?;
         if info.kind == "subagent" {
@@ -216,14 +220,16 @@ impl Server {
         }
         let queued = self.rt.db.count(&format!("SELECT count(*) FROM agent_tasks WHERE state IN ({WAITING})"), [])?;
         if queued >= limits.max_queued_tasks as i64 {
-            return Err(RpcError::new(code::BUSY, format!("{queued} tasks are already waiting")).into());
+            return Err(
+                RpcError::said(code::BUSY, Said::new("e.tasks_are_already_waiting").with("queued", &queued)).into()
+            );
         }
         if let Some(m) = &p.model {
             self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         for (k, t) in [("not_before", &p.not_before), ("deadline", &p.deadline)] {
             if t.as_ref().is_some_and(|t| parse_time(t).is_none()) {
-                bail!("{k} must be a time such as 2030-01-31T09:00:00+09:00");
+                bail!(Said::new("e.must_be_a_time_such_as_2030").with("k", &k));
             }
         }
         for d in &p.depends_on {
@@ -231,9 +237,9 @@ impl Server {
         }
         let mut pictures = vec![];
         for i in &p.images {
-            let data = healix_platform::shell::unbase64(&i.data).context("an image is no valid Base64")?;
+            let data = healix_platform::shell::unbase64(&i.data).context(Said::new("e.an_image_is_no_valid_base64"))?;
             let name = text::fit(i.name.trim(), 80);
-            pictures.push((name, Picture::new(data)?.context("only PNG, JPEG, GIF and WebP images can be sent")?));
+            pictures.push((name, Picture::new(data)?.context(Said::new("e.only_png_jpeg_gif_and_webp_images"))?));
         }
         let norm = |t: Option<String>| t.and_then(|t| parse_time(&t)).map(fmt_time);
         let priority = p.priority.unwrap_or(if p.background { info.settings.priority } else { Priority::High });
@@ -291,8 +297,8 @@ impl Server {
             .rows("SELECT * FROM agent_tasks WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
         match v.len() {
             1 => Ok(self.known(v.remove(0))),
-            0 => bail!("no task {id:?}"),
-            _ => bail!("{id:?} matches several tasks"),
+            0 => bail!(Said::new("e.no_task").with("id", &format!("{:?}", id))),
+            _ => bail!(Said::new("e.matches_several_tasks").with("id", &format!("{:?}", id))),
         }
     }
     /// A row of a task, with its end if that could not be stored yet.
@@ -410,7 +416,7 @@ impl Server {
         let id = t["id"].as_str().unwrap_or_default();
         let state = t["state"].as_str().unwrap_or("");
         if finished(state) {
-            bail!("the task has already ended ({state})");
+            bail!(Said::new("e.the_task_has_already_ended").with("state", &state));
         }
         if !self.interrupt(id, Stop::Operator(by.into())) {
             self.mark(id, "cancelled", &format!("cancelled by {by}"))?;
@@ -481,7 +487,7 @@ impl Server {
             self.mark(id, "queued", "")?;
             self.wake.notify_one();
         } else {
-            bail!("a task that is {state} cannot be resumed");
+            bail!(Said::new("e.a_task_that_is_cannot_be_resumed").with("state", &state));
         }
         self.task(id)
     }
@@ -490,7 +496,7 @@ impl Server {
     pub fn retry_task(&self, id: &str, request_id: Option<String>) -> Result<Value> {
         let t = self.task_row(id)?;
         if !finished(t["state"].as_str().unwrap_or("")) || t["state"] == "completed" {
-            bail!("only a failed, cancelled or interrupted task can be retried");
+            bail!(Said::new("e.only_a_failed_cancelled_or_interrupted_task"));
         }
         let s = |k: &str| t[k].as_str().unwrap_or_default().to_string();
         self.submit(Submit {
@@ -732,7 +738,7 @@ impl Server {
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
-            let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!("the task crashed: {e}")));
+            let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("e", &e))));
             ui.flush();
             let why = lock(&reason).clone();
             let row = me.task_row(&id).unwrap_or(row);
@@ -1076,7 +1082,7 @@ impl Server {
             let mut all = lock(&self.questions);
             match all.get(session) {
                 Some(q) if q.id == question || question.is_empty() => {}
-                _ => bail!("this question is no longer open"),
+                _ => bail!(Said::new("e.this_question_is_no_longer_open")),
             }
             // Before the work hears of it.
             self.answered_in_work(session)?;

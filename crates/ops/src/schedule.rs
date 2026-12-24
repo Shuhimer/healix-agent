@@ -2,6 +2,7 @@
 use crate::{Ops, Prompt, notify, text};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
 use healix_storage::rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -75,38 +76,42 @@ const LATE: i64 = 90;
 
 impl Spec {
     pub fn parse(v: &Value) -> Result<Self> {
-        let s: Self = serde_json::from_value(v.clone()).context("schedule definition")?;
+        let s: Self = serde_json::from_value(v.clone()).context(Said::new("e.schedule_definition"))?;
         if s.name.trim().is_empty() || s.name.len() > 100 {
-            bail!("the schedule needs a short name");
+            bail!(Said::new("e.the_schedule_needs_a_short_name"));
         }
         s.zone()?;
         match &s.when {
             When::Cron(c) => {
                 if c.split_whitespace().count() != 5 && !c.starts_with('@') {
-                    bail!("a cron expression has five fields: minute hour day month weekday");
+                    bail!(Said::new("e.a_cron_expression_has_five_fields_minute"));
                 }
-                croner::Cron::from_str(c).map_err(|e| anyhow::anyhow!("invalid cron expression {c:?}: {e}"))?;
+                croner::Cron::from_str(c).map_err(|e| {
+                    anyhow::anyhow!(Said::new("e.invalid_cron_expression").with("c", &format!("{:?}", c)).with("e", &e))
+                })?;
             }
-            When::EverySecs(n) if *n < 1 => bail!("the interval is empty"),
-            When::At(t) if parse_time(t).is_none() => bail!("`at` must be a time such as 2030-01-31T09:00:00+09:00"),
+            When::EverySecs(n) if *n < 1 => bail!(Said::new("e.the_interval_is_empty")),
+            When::At(t) if parse_time(t).is_none() => bail!(Said::new("e.at_must_be_a_time_such_as")),
             _ => {}
         }
         match &s.action {
-            Action::Prompt { prompt, .. } if prompt.trim().is_empty() => bail!("the prompt is empty"),
+            Action::Prompt { prompt, .. } if prompt.trim().is_empty() => bail!(Said::new("e.the_prompt_is_empty")),
             Action::Report { kind } if !crate::report::KINDS.contains(&kind.as_str()) || kind == "incident" => {
-                bail!("there is no scheduled report {kind:?}")
+                bail!(Said::new("e.there_is_no_scheduled_report").with("kind", &format!("{:?}", kind)))
             }
             _ => {}
         }
         if s.expires_at.as_ref().is_some_and(|t| parse_time(t).is_none()) {
-            bail!("expires_at must be a time");
+            bail!(Said::new("e.expires_at_must_be_a_time"));
         }
         Ok(s)
     }
     fn zone(&self) -> Result<chrono_tz::Tz> {
-        self.timezone
-            .parse()
-            .map_err(|_| anyhow::anyhow!("unknown time zone {:?}; use a name such as Asia/Seoul", self.timezone))
+        self.timezone.parse().map_err(|_| {
+            anyhow::anyhow!(
+                Said::new("e.unknown_time_zone_use_a_name_such").with("timezone", &format!("{:?}", self.timezone))
+            )
+        })
     }
 
     /// First time after `t`, or `None` if there is none.
@@ -176,10 +181,10 @@ impl Ops {
             self.known_action(Some(action))?;
         }
         if self.rt.db.count("SELECT count(*) FROM schedules WHERE name=?1", [&s.name])? > 0 {
-            bail!("there is already a schedule named {:?}", s.name);
+            bail!(Said::new("e.there_is_already_a_schedule_named").with("name", &format!("{:?}", s.name)));
         }
         let t = Utc::now();
-        let next = s.next(t, t)?.context("this schedule would never run")?;
+        let next = s.next(t, t)?.context(Said::new("e.this_schedule_would_never_run"))?;
         let id = new_id("sch");
         self.rt.db.exec(
             "INSERT INTO schedules(id,name,spec,next_run,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
@@ -199,7 +204,7 @@ impl Ops {
             self.known_action(Some(action))?;
         }
         let t = Utc::now();
-        let next = s.next(t, t)?.context("this schedule would never run")?;
+        let next = s.next(t, t)?.context(Said::new("e.this_schedule_would_never_run"))?;
         self.rt.db.exec(
             "UPDATE schedules SET name=?2, spec=?3, next_run=?4, created_at=?5, updated_at=?5 WHERE id=?1",
             params![text(&r, "id"), s.name, serde_json::to_string(&s)?, fmt_time(next), fmt_time(t)],
@@ -219,8 +224,11 @@ impl Ops {
         let s: Spec = serde_json::from_value(r["spec"].clone())?;
         let anchor = parse_time(text(&r, "created_at")).unwrap_or_else(Utc::now);
         // Runs missed while it was off are not made up for.
-        let next =
-            if on { Some(s.next(Utc::now(), anchor)?.context("this schedule has no further runs")?) } else { None };
+        let next = if on {
+            Some(s.next(Utc::now(), anchor)?.context(Said::new("e.this_schedule_has_no_further_runs"))?)
+        } else {
+            None
+        };
         self.rt.db.exec(
             "UPDATE schedules SET enabled=?2, next_run=?3, updated_at=?4 WHERE id=?1",
             params![text(&r, "id"), on, next.map(fmt_time), now()],
@@ -243,7 +251,7 @@ impl Ops {
     pub fn run_schedule_now(&self, key: &str, by: &str) -> Result<Value> {
         let r = self.find("schedules", key)?;
         self.rt.db.audit(by, "schedule.run", text(&r, "name"), &Value::Null)?;
-        self.start_run(&r, Utc::now())?.context("the previous run has not ended")
+        self.start_run(&r, Utc::now())?.context(Said::new("e.the_previous_run_has_not_ended"))
     }
 
     pub(crate) async fn schedule_engine(self: Arc<Self>) -> Result<()> {
@@ -367,7 +375,12 @@ impl Ops {
                     .await?;
                 let t = host.wait(text(&t, "id")).await?;
                 if t["state"] != "completed" {
-                    bail!("task {} {}: {}", text(&t, "id"), text(&t, "state"), text(&t, "error"));
+                    bail!(
+                        Said::new("e.task")
+                            .with("id", &text(&t, "id"))
+                            .with("state", &text(&t, "state"))
+                            .with("error", &text(&t, "error"))
+                    );
                 }
                 Ok(text(&t, "result").into())
             }
@@ -385,7 +398,12 @@ impl Ops {
             Action::Remediation { action } => {
                 let r = self.remediate(action, None, &format!("schedule:{}", s.name)).await?;
                 if r["state"] != "succeeded" {
-                    bail!("{action}: {} {}", text(&r, "state"), text(&r, "detail"));
+                    bail!(
+                        Said::new("e.")
+                            .with("action", &action)
+                            .with("state", &text(&r, "state"))
+                            .with("detail", &text(&r, "detail"))
+                    );
                 }
                 Ok(text(&r, "detail").into())
             }

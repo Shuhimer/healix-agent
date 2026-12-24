@@ -180,7 +180,7 @@ impl App {
                 }
                 _ => String::new(),
             };
-            Exit(exit::UNREACHABLE, format!("{name}: {}{hint}", e.message))
+            Exit(exit::UNREACHABLE, format!("{name}: {}{hint}", e.text(view::screen())))
         })?;
         let h = link.hello();
         let k = Known { server_id: h.server_id, hostname: h.hostname, last_connected: healix_core::now() };
@@ -191,7 +191,7 @@ impl App {
     pub async fn open_daemon(&self, me: Identity) -> Result<Conn> {
         let link = Link::connect(Arc::new(Local::new(&self.paths)), LinkOptions::new(me))
             .await
-            .map_err(|e| Exit(exit::UNREACHABLE, e.message))?;
+            .map_err(|e| Exit(exit::UNREACHABLE, e.text(view::screen())))?;
         Ok(Conn { link, kind: Kind::Daemon, server: None })
     }
 
@@ -231,7 +231,7 @@ impl App {
                 return self.open_daemon(me).await;
             }
             // Present but not usable is an error, not a reason to start another.
-            Err(e) if e.kind != ErrorKind::Unavailable => bail!(Exit(exit::UNREACHABLE, e.message)),
+            Err(e) if e.kind != ErrorKind::Unavailable => bail!(Exit(exit::UNREACHABLE, e.text(view::screen()))),
             Err(_) => {}
         }
         if e.auto_start_daemon && !crate::update::by_agent() {

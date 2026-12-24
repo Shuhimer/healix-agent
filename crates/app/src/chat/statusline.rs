@@ -459,7 +459,7 @@ impl Chat<'_> {
 /// `/statusline`: choose the items, or set the program.
 pub fn change(app: &App, what: &str) {
     if let Err(e) = wait(|| set(app, what)) {
-        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+        eprintln!("{}", red(&view::clean(&view::error(&e))));
     }
 }
 

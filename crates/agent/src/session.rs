@@ -3,6 +3,7 @@ use crate::image::{FOLLOWS, READ};
 use crate::prompt::Frame;
 use anyhow::{Result, bail};
 use healix_core::config::{Profile, SessionPreset};
+use healix_core::i18n::Said;
 use healix_core::{new_id, now};
 use healix_providers::{Message, ToolCall, Usage};
 use healix_storage::Db;
@@ -236,7 +237,7 @@ fn check_name(n: &str) -> Result<()> {
         && n.chars().count() <= 64
         && n.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
         && !n.starts_with('-');
-    if ok { Ok(()) } else { bail!("a session name may contain letters, digits, '-', '_' and '.', up to 64 characters") }
+    if ok { Ok(()) } else { bail!(Said::new("e.a_session_name_may_contain_letters_digits")) }
 }
 
 #[derive(Clone)]
@@ -260,7 +261,7 @@ impl Sessions {
         if let Some(name) = &n.name {
             check_name(name)?;
             if self.db.count("SELECT count(*) FROM sessions WHERE name=?1", [name])? > 0 {
-                bail!("a session named {name:?} already exists");
+                bail!(Said::new("e.a_session_named_already_exists").with("name", &format!("{:?}", name)));
             }
         }
         let id = new_id("ses");
@@ -279,7 +280,7 @@ impl Sessions {
         if let Some(n) = name {
             check_name(n)?;
             if self.db.count("SELECT count(*) FROM sessions WHERE name=?1 AND id<>?2", params![n, id])? > 0 {
-                bail!("a session named {n:?} already exists");
+                bail!(Said::new("e.a_session_named_already_exists_").with("n", &format!("{:?}", n)));
             }
         }
         self.db.exec("UPDATE sessions SET name=?2 WHERE id=?1", params![id, name])?;
@@ -348,8 +349,8 @@ impl Sessions {
             1 => Ok(v.remove(0)),
             // An exact name wins over an identifier suffix that looks the same.
             2 if v[0].name.as_deref() == Some(id) => Ok(v.remove(0)),
-            0 => bail!("no session {id:?}"),
-            _ => bail!("{id:?} matches several sessions"),
+            0 => bail!(Said::new("e.no_session").with("id", &format!("{:?}", id))),
+            _ => bail!(Said::new("e.matches_several_sessions").with("id", &format!("{:?}", id))),
         }
     }
 
@@ -476,7 +477,7 @@ impl Sessions {
                 |r| r.get(0),
             )?;
             if !there {
-                bail!("the conversation has changed meanwhile");
+                bail!(Said::new("e.the_conversation_has_changed_meanwhile"));
             }
             // For going back to a point before this.
             c.execute(

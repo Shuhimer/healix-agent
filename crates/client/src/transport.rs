@@ -1,6 +1,8 @@
 //! Ways to reach a session server. Each yields the same byte stream.
+use crate::proto::RpcError;
 use async_trait::async_trait;
 use healix_core::config::{RemoteConfig, RemoteTransport};
+use healix_core::i18n::{Lang, Said};
 use healix_core::{Paths, brand, text};
 use healix_platform::exec::Tree;
 use healix_platform::ipc::{self, Stream};
@@ -36,10 +38,19 @@ pub enum ErrorKind {
 pub struct ConnectError {
     pub kind: ErrorKind,
     pub message: String,
+    /// What a sentence of ours is made of, as in [`RpcError::data`].
+    pub data: serde_json::Value,
 }
 impl ConnectError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: message.into(), data: serde_json::Value::Null }
+    }
+    pub fn said(kind: ErrorKind, said: Said) -> Self {
+        let e = RpcError::said(0, said);
+        Self { kind, message: e.message, data: e.data }
+    }
+    pub fn text(&self, lang: Lang) -> String {
+        RpcError { code: 0, message: self.message.clone(), data: self.data.clone() }.text(lang)
     }
     /// Whether trying again without a change can help.
     pub fn transient(&self) -> bool {
@@ -73,11 +84,11 @@ impl Local {
 impl Connector for Local {
     async fn open(&self) -> Result<Stream, ConnectError> {
         ipc::connect(&self.address).await.map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => ConnectError::new(
+            std::io::ErrorKind::PermissionDenied => ConnectError::said(
                 ErrorKind::Unauthorized,
-                format!("the daemon at {} belongs to another user", self.address),
+                Said::new("e.daemon_of_another_user").with("address", self.address.clone()),
             ),
-            _ => ConnectError::new(ErrorKind::Unavailable, "the daemon is not running"),
+            _ => ConnectError::said(ErrorKind::Unavailable, Said::new("e.daemon_not_running")),
         })
     }
     fn transport(&self) -> &'static str {
@@ -245,8 +256,13 @@ impl Remote {
         let out = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::null()).kill_on_drop(true).output();
         let out = tokio::time::timeout(self.timeout() + Duration::from_secs(5), out)
             .await
-            .map_err(|_| ConnectError::new(ErrorKind::Unavailable, "kubectl did not answer in time"))?
-            .map_err(|e| ConnectError::new(ErrorKind::Config, format!("cannot run kubectl: {e}")))?;
+            .map_err(|_| ConnectError::said(ErrorKind::Unavailable, Said::new("e.kubectl_timeout")))?
+            .map_err(|e| {
+                ConnectError::said(
+                    ErrorKind::Config,
+                    Said::new("e.cannot_run").with("program", "kubectl").with("e", e.to_string()),
+                )
+            })?;
         if !out.status.success() {
             return Err(fail(String::from_utf8_lossy(&out.stderr).trim().to_string()));
         }
@@ -261,11 +277,16 @@ impl Remote {
         let what = if c.selector.is_empty() { format!("pod {}", c.pod) } else { format!("selector {}", c.selector) };
         let p = match running[..] {
             [p] => p,
-            [] => return Err(ConnectError::new(ErrorKind::Unavailable, format!("{what}: no running pod"))),
+            [] => {
+                return Err(ConnectError::said(
+                    ErrorKind::Unavailable,
+                    Said::new("e.no_running_pod").with("what", what.clone()),
+                ));
+            }
             _ => {
                 let names: Vec<&str> = running.iter().filter_map(|p| p["metadata"]["name"].as_str()).collect();
-                let m = format!("{what} matches several pods: {}. Refusing to choose.", names.join(", "));
-                return Err(ConnectError::new(ErrorKind::Config, m));
+                let m = Said::new("e.several_pods").with("what", what.clone()).with("names", names.join(", "));
+                return Err(ConnectError::said(ErrorKind::Config, m));
             }
         };
         let name = p["metadata"]["name"].as_str().unwrap_or_default().to_string();
@@ -425,8 +446,12 @@ pub async fn spawn_bridge(argv: &[String], limit: Duration) -> Result<Stream, Co
     cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP: our Ctrl+C is not for the transport.
-    let mut child =
-        cmd.spawn().map_err(|e| ConnectError::new(ErrorKind::Config, format!("cannot run {}: {e}", argv[0])))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        ConnectError::said(
+            ErrorKind::Config,
+            Said::new("e.cannot_run").with("program", argv[0].clone()).with("e", e.to_string()),
+        )
+    })?;
     let tree = Tree::attach(&child);
     let errors = Arc::new(Mutex::new(String::new()));
     let (Some(out), Some(input), Some(mut err)) = (child.stdout.take(), child.stdin.take(), child.stderr.take()) else {

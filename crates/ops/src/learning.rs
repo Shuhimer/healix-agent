@@ -10,6 +10,7 @@ use healix_agent::command::Classifier;
 use healix_agent::memory::similarity;
 use healix_agent::policy::Risk;
 use healix_agent::skills::{self, Skill};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex, text as tx};
 use healix_platform::shell::ShellKind;
@@ -190,14 +191,14 @@ impl Ops {
         if let Ok(p) = self.find_plain("proposals", id) {
             return Ok(p);
         }
-        let e = self
-            .find_plain("experiences", id)
-            .with_context(|| format!("there is no skill, proposal or experience {id:?}"))?;
+        let e = self.find_plain("experiences", id).with_context(|| {
+            Said::new("e.there_is_no_skill_proposal_or_experience").with("id", &format!("{:?}", id))
+        })?;
         Ok(e)
     }
     fn find_plain(&self, table: &str, id: &str) -> Result<Value> {
         let sql = format!("SELECT * FROM {table} WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)");
-        self.rt.db.row(&sql, [id])?.context("not found")
+        self.rt.db.row(&sql, [id])?.context(Said::new("e.not_found"))
     }
 
     /// Look for repeated successes and repeated trouble.
@@ -249,7 +250,7 @@ impl Ops {
                 continue;
             }
             let version = known.as_ref().and_then(|k| k["version"].as_i64()).unwrap_or(0) + 1;
-            skills::parse(&body, "generated").context("generated skill")?;
+            skills::parse(&body, "generated").context(Said::new("e.generated_skill"))?;
             self.rt.db.exec(
                 "INSERT INTO skill_versions(name,version,state,origin,content,checksum,created_at,updated_at) VALUES(?1,?2,'candidate','incidents',?3,?4,?5,?5)",
                 params![name, version, body, sha256_hex(&body), now()],
@@ -313,12 +314,15 @@ impl Ops {
     fn version_in(&self, name: &str, states: &[&str]) -> Result<Value> {
         let all = self.rt.db.rows("SELECT * FROM skill_versions WHERE name=?1 ORDER BY version DESC", [name])?;
         if all.is_empty() {
-            bail!("there is no generated skill {name:?}");
+            bail!(Said::new("e.there_is_no_generated_skill").with("name", &format!("{:?}", name)));
         }
         let have = all.iter().map(|v| format!("{} {}", v["version"], text(v, "state"))).collect::<Vec<_>>().join(", ");
-        all.into_iter()
-            .find(|v| states.contains(&text(v, "state")))
-            .with_context(|| format!("no version of {name} is {}; versions: {have}", states.join(" or ")))
+        all.into_iter().find(|v| states.contains(&text(v, "state"))).with_context(|| {
+            Said::new("e.no_version_of_is_versions")
+                .with("name", &name)
+                .with("or", &states.join(" or "))
+                .with("have", &have)
+        })
     }
     fn set_state(&self, s: &Value, state: &str, by: &str) -> Result<()> {
         self.rt.db.exec(
@@ -347,7 +351,7 @@ impl Ops {
             let to = match decision {
                 "approve" => "approved",
                 "reject" => "rejected",
-                _ => bail!("a proposal can be approved or rejected"),
+                _ => bail!(Said::new("e.a_proposal_can_be_approved_or_rejected")),
             };
             // Recorded only. Acting on it stays with the operator.
             self.rt.db.exec(
@@ -376,7 +380,7 @@ impl Ops {
                 let s = self.version_in(name, &["approved"])?;
                 // What runs must be what was checked.
                 if sha256_hex(text(&s, "content")) != text(&s, "checksum") {
-                    bail!("the stored skill was modified after it was validated");
+                    bail!(Said::new("e.the_stored_skill_was_modified_after_it"));
                 }
                 if let Ok(old) = self.version_in(name, &["active"]) {
                     self.set_state(&old, "deprecated", by)?;
@@ -396,7 +400,7 @@ impl Ops {
                 self.withdraw(name, by, "requested by an operator")?;
                 "rolled_back"
             }
-            d => bail!("unknown decision {d:?}"),
+            d => bail!(Said::new("e.unknown_decision").with("d", &format!("{:?}", d))),
         };
         self.emit("learning.updated", json!({"name": name, "state": state}));
         Ok(json!({"name": name, "state": state}))

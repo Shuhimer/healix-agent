@@ -6,6 +6,7 @@ use healix_agent::aside::{self, aside};
 use healix_agent::undo::{Discard, Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
+use healix_core::i18n::Said;
 use healix_core::{brand, now, text};
 use healix_platform::ipc::{Peer, Stream};
 use healix_storage::rusqlite::params;
@@ -172,10 +173,6 @@ struct Conn {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn denied(m: impl Into<String>) -> RpcError {
-    RpcError::new(code::DENIED, m)
-}
-
 impl Server {
     /// Role an account may take. The daemon's own account and root operate it.
     fn role_of(&self, peer: &Peer) -> Option<Role> {
@@ -286,7 +283,8 @@ impl Server {
             );
             return Err(RpcError::new(code::INCOMPATIBLE, m));
         }
-        let allowed = allowed.ok_or_else(|| denied("this account may not use this daemon"))?;
+        let allowed =
+            allowed.ok_or_else(|| RpcError::said(code::DENIED, Said::new("e.this_account_may_not_use_this_daemon")))?;
         let wanted: Role = serde_json::from_value(p["role"].clone()).unwrap_or(Role::Observer);
         let role = if allowed == Role::Observer { allowed } else { wanted };
         let max_clients = self.rt.config.limits.max_clients;
@@ -305,7 +303,10 @@ impl Server {
         };
         let mut conns = lock(&self.conns);
         if conns.len() >= max_clients {
-            return Err(RpcError::new(code::BUSY, format!("{max_clients} clients are already connected")));
+            return Err(RpcError::said(
+                code::BUSY,
+                Said::new("e.clients_are_already_connected").with("max_clients", &max_clients),
+            ));
         }
         conns.insert(
             conn.no,
@@ -358,13 +359,16 @@ impl Server {
 
     async fn handle(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value, RpcError> {
         let Some(a) = access(method) else {
-            return Err(RpcError::new(code::NO_METHOD, format!("unknown method {method:?}")));
+            return Err(RpcError::said(
+                code::NO_METHOD,
+                Said::new("e.unknown_method").with("method", &format!("{:?}", method)),
+            ));
         };
         if a == Access::Read {
             return self.call(conn, method, p).await.map_err(RpcError::from);
         }
         if conn.role != Role::Operator {
-            return Err(denied(format!("an observer may not use {method}")));
+            return Err(RpcError::said(code::DENIED, Said::new("e.an_observer_may_not_use").with("method", &method)));
         }
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
@@ -406,12 +410,13 @@ impl Server {
     fn check_control(&self, conn: &Conn, session: &str) -> Result<()> {
         let mode = lock(&self.conns).get(&conn.no).and_then(|c| c.attached.get(session).copied());
         if matches!(mode, Some(AttachMode::ReadOnly | AttachMode::Follow)) {
-            return Err(denied("this client only watches the session; take control first").into());
+            return Err(RpcError::said(code::DENIED, Said::new("e.this_client_only_watches_the_session_take")).into());
         }
         if let Some(l) = lock(&self.leases).get(session)
             && l.client != conn.client
         {
-            let mut e = RpcError::new(code::CONTROLLED, format!("the session is controlled by {}", l.name));
+            let mut e =
+                RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by").with("name", &l.name));
             e.data = json!({"controller": l.name});
             return Err(e.into());
         }
@@ -466,7 +471,7 @@ impl Server {
     pub fn approval(&self, id: &str) -> Result<Value> {
         let _ = self.rt.db.approval_status(id);
         let r = self.rt.db.row("SELECT * FROM approvals WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)", [id])?;
-        Ok(self.approval_json(r.with_context(|| format!("no approval {id:?}"))?))
+        Ok(self.approval_json(r.with_context(|| Said::new("e.no_approval").with("id", &format!("{:?}", id)))?))
     }
     fn approval_json(&self, mut a: Value) -> Value {
         // A subagent's request belongs to the session that started it.
@@ -498,28 +503,28 @@ impl Server {
         let id = a["id"].as_str().unwrap_or_default();
         // The decision is about the operation that was shown, not about an id.
         if p["fingerprint"] != a["fingerprint"] {
-            bail!("the approval does not describe the operation that was reviewed; look at it again");
+            bail!(Said::new("e.the_approval_does_not_describe_the_operation"));
         }
         if a["status"] != "pending" {
-            bail!("this request is already {}", a["status"].as_str().unwrap_or("closed"));
+            bail!(Said::new("e.this_request_is_already").with("closed", &a["status"].as_str().unwrap_or("closed")));
         }
         let yes = match p["decision"].as_str() {
             Some("approve") => true,
             Some("deny") => false,
-            _ => bail!("decision must be approve or deny"),
+            _ => bail!(Said::new("e.decision_must_be_approve_or_deny")),
         };
         let done = if yes && p["grant"].is_object() {
             self.grant_from_approval(&a, &p["grant"], &conn.user)?
         } else if yes && p["remember"] == true {
             if a["context"]["rememberable"] != true {
-                bail!("this action can only be approved once at a time");
+                bail!(Said::new("e.this_action_can_only_be_approved_once"));
             }
             self.rt.db.approve_for_session(id, &conn.user)?
         } else {
             self.rt.db.decide_approval(id, yes, &conn.user)?
         };
         if !done {
-            bail!("this request is no longer pending");
+            bail!(Said::new("e.this_request_is_no_longer_pending"));
         }
         let a = self.resolved_approval(id)?;
         if yes && p["grant"].is_object() {
@@ -537,14 +542,14 @@ impl Server {
             filter.session = self.rt.sessions.get(&filter.session)?.id;
         }
         if filter.kinds.len() + filter.exclude.len() > 50 {
-            bail!("too many event kinds");
+            bail!(Said::new("e.too_many_event_kinds"));
         }
         let mut after = p["after"].as_i64().unwrap_or(0);
         let stop = CancellationToken::new();
         {
             let mut subs = lock(&conn.subs);
             if subs.len() >= 100 {
-                bail!("too many subscriptions on this connection");
+                bail!(Said::new("e.too_many_subscriptions_on_this_connection"));
             }
             subs.insert(id.clone(), stop.clone());
         }
@@ -689,7 +694,9 @@ impl Server {
         let place = || -> Result<std::path::PathBuf> {
             match s("workspace") {
                 "" => Ok(session()?.workspace.into()),
-                _ if conn.role != Role::Operator => Err(denied("only an operator may name a directory").into()),
+                _ if conn.role != Role::Operator => {
+                    Err(RpcError::said(code::DENIED, Said::new("e.only_an_operator_may_name_a_directory")).into())
+                }
                 d => Ok(d.into()),
             }
         };
@@ -705,7 +712,7 @@ impl Server {
             "daemon.logs" => json!({"lines": self.log_tail(limit(200, 5000))?}),
             "daemon.stop" => {
                 if self.mode != Mode::Daemon {
-                    bail!("this is not a daemon");
+                    bail!(Said::new("e.this_is_not_a_daemon"));
                 }
                 let me = self.clone();
                 tokio::spawn(async move {
@@ -796,7 +803,8 @@ impl Server {
                 if !self.take_control(conn, &i.id, p["takeover"] == true)? {
                     let l = lock(&self.leases).get(&i.id).map(|l| l.name.clone()).unwrap_or_default();
                     self.hub.emit(&i.id, None, "client.requested", json!({"client": conn.client, "name": conn.name}));
-                    let mut e = RpcError::new(code::CONTROLLED, format!("the session is controlled by {l}"));
+                    let mut e =
+                        RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by_").with("l", &l));
                     e.data = json!({"controller": l});
                     return Err(e.into());
                 }
@@ -837,7 +845,7 @@ impl Server {
                 let i = session()?;
                 self.adopt(&i.id)?;
                 if i.status == "archived" {
-                    bail!("the session is archived; restore it first");
+                    bail!(Said::new("e.the_session_is_archived_restore_it_first"));
                 }
                 if method == "session.restart" {
                     self.forget_choices(&i.id)?;
@@ -878,7 +886,7 @@ impl Server {
             "session.delete" => {
                 let i = session()?;
                 if p["confirm"] != i.id.as_str() {
-                    bail!("deleting needs confirm set to the full session id");
+                    bail!(Said::new("e.deleting_needs_confirm_set_to_the_full"));
                 }
                 self.require_quiet(&i.id)?;
                 self.stop_processes(&i.id).await;
@@ -927,7 +935,7 @@ impl Server {
                     self.rt.sessions.get(s("to"))?
                 };
                 if to.id == from.id {
-                    bail!("a session cannot hand off to itself");
+                    bail!(Said::new("e.a_session_cannot_hand_off_to_itself"));
                 }
                 self.adopt(&to.id)?;
                 let prompt = s("prompt");
@@ -970,11 +978,12 @@ impl Server {
                 self.adopt(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 self.require_quiet(&i.id)?;
-                let text = healix_core::redact::redact(p["text"].as_str().context("text is missing")?.trim());
+                let text =
+                    healix_core::redact::redact(p["text"].as_str().context(Said::new("e.text_is_missing"))?.trim());
                 let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
                 let (size, most) = (healix_core::text::estimate_tokens(&text), caps.context_window / 2);
                 if size > most {
-                    bail!("the summary has about {size} tokens; at most {most} leave room for work");
+                    bail!(Said::new("e.the_summary_has_about_tokens_at_most").with("size", &size).with("most", &most));
                 }
                 self.rt.sessions.set_summary(&i.id, &text)?;
                 self.rt.db.audit(&format!("user:{}", conn.user), "session.summary", &i.id, &json!({"tokens": size}))?;
@@ -1065,7 +1074,13 @@ impl Server {
 
             "agent.list" => json!(self.rt.subagents.list()),
             "agent.get" => {
-                let a = self.rt.subagents.list().into_iter().find(|a| a.id == s("id")).context("no such subagent")?;
+                let a = self
+                    .rt
+                    .subagents
+                    .list()
+                    .into_iter()
+                    .find(|a| a.id == s("id"))
+                    .context(Said::new("e.no_such_subagent"))?;
                 let mut v = json!(a);
                 v["tools"] = json!(self.rt.db.rows(
                     "SELECT tool,summary,status,duration_ms,started_at FROM tool_executions WHERE session_id=?1 ORDER BY started_at DESC LIMIT 50",
@@ -1136,7 +1151,9 @@ impl Server {
             "model.list" => {
                 // Asking the services uses this process's keys.
                 if p["online"] == true && conn.role != Role::Operator {
-                    return Err(denied("only an operator may ask the services").into());
+                    return Err(
+                        RpcError::said(code::DENIED, Said::new("e.only_an_operator_may_ask_the_services")).into()
+                    );
                 }
                 let (models, problems) = self.rt.router.models(p["online"] == true).await;
                 json!({"models": models, "problems": problems})
@@ -1146,7 +1163,7 @@ impl Server {
             "provider.reload" => {
                 let new = healix_core::Config::load(&self.rt.paths.config_file())?;
                 if let Some(p) = new.validate().first() {
-                    bail!("the settings cannot be used: {p}");
+                    bail!(Said::new("e.the_settings_cannot_be_used").with("p", &p));
                 }
                 let problems = self.rt.router.reload(&new);
                 self.rt.db.audit(&format!("user:{}", conn.user), method, "", &json!({"problems": problems}))?;
@@ -1178,7 +1195,7 @@ impl Server {
             "mcp.test" => json!({"tools": self.rt.mcp.test(&self.rt, &place()?, s("name")).await?}),
             // Whether a server that a project proposes may be used.
             "mcp.decide" => {
-                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let yes = p["allow"].as_bool().context(Said::new("e.allow_must_be_true_or_false"))?;
                 let dir = place()?;
                 healix_agent::mcp::answer(&self.rt, &dir, s("name"), s("fingerprint"), yes)?;
                 let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
@@ -1188,7 +1205,7 @@ impl Server {
             "hooks.list" => healix_agent::project_hooks::status(&self.rt, &place()?).await,
             // Whether the hooks in the settings of a project may run.
             "hooks.decide" => {
-                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let yes = p["allow"].as_bool().context(Said::new("e.allow_must_be_true_or_false"))?;
                 let (rt, dir, user) = (self.rt.clone(), place()?, conn.user.clone());
                 let ws = dir.clone();
                 let fingerprint = s("fingerprint").to_string();
@@ -1211,7 +1228,7 @@ impl Server {
             }
             // Whether one outside the project may be taken in there.
             "instruction.decide" => {
-                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let yes = p["allow"].as_bool().context(Said::new("e.allow_must_be_true_or_false"))?;
                 let dir = place()?;
                 let (rt, ws) = (self.rt.clone(), dir.clone());
                 let (id, print) = (s("session").to_string(), s("fingerprint").to_string());
@@ -1239,25 +1256,26 @@ impl Server {
                 let discard = match &p["discard"] {
                     Value::Null | Value::Bool(false) => Discard::No,
                     Value::Bool(true) => Discard::All,
-                    v => {
-                        Discard::Only(serde_json::from_value(v.clone()).context("discard is a list of files, or true")?)
-                    }
+                    v => Discard::Only(
+                        serde_json::from_value(v.clone()).context(Said::new("e.discard_is_a_list_of_files_or"))?,
+                    ),
                 };
                 let mut order = Order { what: What::Undo, discard, conversation: false, by: conn.user.clone() };
                 match method {
                     "session.redo" => order.what = What::Redo,
                     "session.rewind" => {
-                        order.what = What::Since(p["point"].as_i64().context("point is missing")?);
-                        last = Some(p["last"].as_i64().context("last is missing: the newest message that was known")?);
+                        order.what = What::Since(p["point"].as_i64().context(Said::new("e.point_is_missing"))?);
+                        last =
+                            Some(p["last"].as_i64().context(Said::new("e.last_is_missing_the_newest_message_that"))?);
                         (order.conversation, files) = (p["conversation"] == true, p["files"] == true);
                         if !order.conversation && !files {
-                            bail!("say what goes back: conversation, files or both");
+                            bail!(Said::new("e.say_what_goes_back_conversation_files_or"));
                         }
                     }
                     _ => {}
                 }
                 if files && self.workspace_policy(&i.workspace)? == "read_only" {
-                    return Err(denied("this workspace is read-only").into());
+                    return Err(RpcError::said(code::DENIED, Said::new("e.this_workspace_is_read_only")).into());
                 }
                 let _reserved = self.reserve(&i.id).await?;
                 // Something may have been sent before that.
@@ -1282,7 +1300,7 @@ impl Server {
                 self.check_control(conn, &i.id)?;
                 let command = s("command").trim();
                 if command.is_empty() {
-                    bail!("the command is empty");
+                    bail!(Said::new("e.the_command_is_empty"));
                 }
                 let open = self.session(&i, &Value::Null)?;
                 let stop = self.stop.child_token();
@@ -1319,7 +1337,7 @@ impl Server {
                 };
                 let content = s("content").trim();
                 if content.is_empty() {
-                    bail!("the memory is empty");
+                    bail!(Said::new("e.the_memory_is_empty"));
                 }
                 let title = match s("title") {
                     "" => healix_core::text::fit(content.lines().next().unwrap_or(""), 80),
@@ -1333,7 +1351,7 @@ impl Server {
                 let m = healix_agent::memory::get(&self.rt.db, s("id"))?;
                 let content = s("content").trim();
                 if content.is_empty() {
-                    bail!("the memory is empty; delete it instead");
+                    bail!(Said::new("e.the_memory_is_empty_delete_it_instead"));
                 }
                 healix_agent::memory::update(&self.rt.db, m["id"].as_str().unwrap_or(""), content)?;
                 healix_agent::memory::get(&self.rt.db, m["id"].as_str().unwrap_or(""))?
@@ -1375,9 +1393,9 @@ impl Server {
     fn require_quiet(&self, session: &str) -> Result<()> {
         if let Some(t) = self.tasks(session, "active", 1)?.first() {
             bail!(
-                "task {} is {}; cancel it or wait first",
-                t["id"].as_str().unwrap_or(""),
-                t["state"].as_str().unwrap_or("active")
+                Said::new("e.task_is_cancel_it_or_wait_first")
+                    .with("unwrap_or", &t["id"].as_str().unwrap_or(""))
+                    .with("active", &t["state"].as_str().unwrap_or("active"))
             );
         }
         Ok(())
@@ -1418,7 +1436,7 @@ impl Server {
     fn update_session(&self, conn: &Conn, p: &Value) -> Result<Value> {
         let level = !p["permission"].is_null() || p["accept_edits"].is_boolean();
         if level && p["planning"] == true {
-            bail!("choose planning or a permission, not both");
+            bail!(Said::new("e.choose_planning_or_a_permission_not_both"));
         }
         // One change of the mode after the other, and none beside an answer
         // to a plan.
@@ -1468,7 +1486,7 @@ impl Server {
             let c = &self.rt.config.policy;
             let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
             if self.cap(want, ceiling) != want {
-                bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
+                bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", &name_of(ceiling)));
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
         }

@@ -243,6 +243,6 @@ fn outcome(r: Result<String>) -> String {
     match r {
         Ok(m) if m.is_empty() => m,
         Ok(m) => dim(&m),
-        Err(e) => red(&view::clean(&format!("{e:#}")).replace('\n', " ")),
+        Err(e) => red(&view::clean(&view::error(&e)).replace('\n', " ")),
     }
 }

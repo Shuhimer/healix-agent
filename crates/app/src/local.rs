@@ -246,7 +246,11 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
 /// One small streamed request with one tool.
 pub async fn test_provider(app: &App, name: &str) -> Value {
     let r = async {
-        let cfg = app.config.providers.get(name).with_context(|| view::tf("err.no_provider", &[("name", &format!("{name:?}"))]))?;
+        let cfg = app
+            .config
+            .providers
+            .get(name)
+            .with_context(|| view::tf("err.no_provider", &[("name", &format!("{name:?}"))]))?;
         let model = if app.config.model.provider == name {
             app.config.model.name.clone()
         } else {
@@ -341,7 +345,10 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
         }
         SkillCmd::Show { name } => {
             let (all, _) = store.discover(&here);
-            let s = all.into_iter().find(|s| s.name == name).with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
+            let s = all
+                .into_iter()
+                .find(|s| s.name == name)
+                .with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
             let mut v = json!(s);
             v["body"] = json!(s.body);
             let head = view::fields(
@@ -360,11 +367,17 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
         }
         SkillCmd::Validate { path } => {
             let s = skills::read_file(&path)?;
-            app.say(&json!({"valid": true, "name": s.name}), &view::tf("local.valid", &[("what", &format!("{} {}", s.name, s.version))]));
+            app.say(
+                &json!({"valid": true, "name": s.name}),
+                &view::tf("local.valid", &[("what", &format!("{} {}", s.name, s.version))]),
+            );
         }
         SkillCmd::Test { name } => {
             let (all, _) = store.discover(&here);
-            let s = all.into_iter().find(|s| s.name == name).with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
+            let s = all
+                .into_iter()
+                .find(|s| s.name == name)
+                .with_context(|| view::tf("err.no_skill", &[("name", &format!("{name:?}"))]))?;
             let r = healix_ops::learning::evaluate(&s).await?;
             let ok = r["passed"] == true;
             app.say(&r, &crate::ops::pretty(&r));
@@ -660,10 +673,9 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
             let v = json!({"ok": ok, "database": problems, "audit_records": audit.ok(), "audit_broken_at": audit.err(), "schema": db.schema_version()?});
             let text = match (&problems[..], audit) {
                 ([], Ok(n)) => view::tf("local.intact", &[("n", &n.to_string())]),
-                (_, Err(seq)) => view::tf(
-                    "local.altered",
-                    &[("record", &seq.to_string()), ("n", &problems.len().to_string())],
-                ),
+                (_, Err(seq)) => {
+                    view::tf("local.altered", &[("record", &seq.to_string()), ("n", &problems.len().to_string())])
+                }
                 _ => problems.join("\n"),
             };
             app.say(&v, &text);
@@ -691,10 +703,7 @@ fn no_secret(name: &str, value: &str, project: bool) -> Result<()> {
     let refers = if project { value.contains("${") } else { healix_core::secret::validate(value).is_ok() };
     if secret && !refers {
         let how = if project { "${VARIABLE}" } else { "env:VARIABLE, file:PATH or command:PROGRAM" };
-        bail!(Exit(
-            exit::USAGE,
-            view::tf("err.secret", &[("name", name), ("how", how)])
-        ));
+        bail!(Exit(exit::USAGE, view::tf("err.secret", &[("name", name), ("how", how)])));
     }
     Ok(())
 }
@@ -727,10 +736,7 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
             }
             let web = target[0].starts_with("https://") || target[0].starts_with("http://");
             if web && (target.len() > 1 || !env.is_empty()) || !web && (!header.is_empty() || token.is_some()) {
-                bail!(Exit(
-                    exit::USAGE,
-                    view::t("err.address_or_program")
-                ));
+                bail!(Exit(exit::USAGE, view::t("err.address_or_program")));
             }
             let project = scope == Scope::Project;
             for (k, v) in env.iter().chain(&header) {
@@ -790,10 +796,7 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
                 d[settings::OWN]["mcp"][&name] = s;
                 Ok(())
             })?;
-            Ok((
-                json!({"added": name}),
-                view::tf("local.mcp_added", &[("program", program), ("name", &name)]),
-            ))
+            Ok((json!({"added": name}), view::tf("local.mcp_added", &[("program", program), ("name", &name)])))
         }
         McpCmd::Remove { name, scope: Scope::Project } => {
             change(&name, None)?;
@@ -810,11 +813,10 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
 fn remove_entry(app: &App, part: &str, name: &str) -> Result<()> {
     app.edit_config(|d| {
         let all = d[settings::OWN][part].as_object_mut();
-        all.and_then(|o| o.shift_remove(name))
-            .with_context(|| {
-                let at = format!("{}.{part}", settings::OWN);
-                view::tf("err.no_entry", &[("name", &format!("{name:?}")), ("part", &at)])
-            })?;
+        all.and_then(|o| o.shift_remove(name)).with_context(|| {
+            let at = format!("{}.{part}", settings::OWN);
+            view::tf("err.no_entry", &[("name", &format!("{name:?}")), ("part", &at)])
+        })?;
         Ok(())
     })
 }
@@ -836,11 +838,10 @@ pub fn a2a_list(app: &App) -> (Value, String) {
 
 pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
     let stop = tokio_util::sync::CancellationToken::new();
-    let get =
-        |name: &str| {
-            let none = || view::tf("err.no_agent", &[("name", &format!("{name:?}"))]);
-            app.config.a2a.get(name).cloned().with_context(none)
-        };
+    let get = |name: &str| {
+        let none = || view::tf("err.no_agent", &[("name", &format!("{name:?}"))]);
+        app.config.a2a.get(name).cloned().with_context(none)
+    };
     let show = |c: &a2a::Card| {
         let v = c.json();
         let mut t = format!(
@@ -888,7 +889,10 @@ pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
                 Ok(())
             })?;
             match a2a::card(&app.config, &c, &stop).await {
-                Ok(card) => app.say(&json!({"added": name, "card": card.json()}), &format!("{}\n{}", view::t("local.added"), show(&card))),
+                Ok(card) => app.say(
+                    &json!({"added": name, "card": card.json()}),
+                    &format!("{}\n{}", view::t("local.added"), show(&card)),
+                ),
                 Err(e) => {
                     let m = view::clean(&format!("{e:#}"));
                     app.say(

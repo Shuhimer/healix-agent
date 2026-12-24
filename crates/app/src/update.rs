@@ -83,7 +83,9 @@ impl Npm {
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output();
-        let o = tokio::time::timeout(Duration::from_secs(70), run).await.map_err(|_| anyhow::anyhow!(view::t("err.npm_silent")))??;
+        let o = tokio::time::timeout(Duration::from_secs(70), run)
+            .await
+            .map_err(|_| anyhow::anyhow!(view::t("err.npm_silent")))??;
         let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !o.status.success() || parse(&v).is_none() {
             bail!("npm: {}", healix_core::text::fit(String::from_utf8_lossy(&o.stderr).trim(), 500));

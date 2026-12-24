@@ -554,10 +554,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     Some(Feed::Interrupted(_)) => {}
                     Some(Feed::Resumed) => c.look_again(),
                     Some(Feed::Ended(m)) => break Outcome::Ended(m),
-                    None => break Outcome::Ended("the connection was closed".into()),
+                    None => break Outcome::Ended(view::t("chat.connection_closed")),
                 }
                 if c.info["state"] == "deleted" {
-                    break Outcome::Ended("the session was deleted".into());
+                    break Outcome::Ended(view::t("chat.session_deleted"));
                 }
             }
             m = rx.recv() => match m {
@@ -679,7 +679,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
             match crate::pick::wait(|| ops::edit(&d.text.text)) {
                 Ok(Some(t)) => (d.text.text, d.text.typed) = (t.trim_end().into(), Default::default()),
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             }
         }
         Outcome::Edit(what) => edit(app, conn, session, what).await,
@@ -688,7 +688,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
             match past(app, id) {
                 Ok(Some(t)) => d.text = t,
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             }
         }
         Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
@@ -879,6 +879,7 @@ impl Chat<'_> {
                 let names = v["commands"].as_array().into_iter().flatten();
                 let _ = tx.send(Msg::Commands(
                     names
+                        .map(view::command)
                         .map(|c| (view::cell(&c["name"]), view::cell(&c["description"]), view::cell(&c["hint"])))
                         .collect(),
                 ));
@@ -1508,7 +1509,7 @@ impl Chat<'_> {
         let (link, tx) = (self.link.clone(), self.tx.clone());
         tokio::spawn(async move {
             if let Err(e) = link.act(method, p).await {
-                let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                let _ = tx.send(Msg::Print(red(&view::clean(&e.text(view::screen())))));
                 let _ = tx.send(Msg::Unsent);
             }
         });
@@ -1542,7 +1543,7 @@ impl Chat<'_> {
         tokio::spawn(async move {
             let _ = tx.send(match link.act("session.update", p).await {
                 Ok(v) => Msg::Refresh(v),
-                Err(e) => Msg::Print(red(&view::clean(&e.message))),
+                Err(e) => Msg::Print(red(&view::clean(&e.text(view::screen())))),
             });
         });
     }
@@ -1603,7 +1604,7 @@ impl Chat<'_> {
         tokio::spawn(async move {
             let m = match link.get(method, p).await {
                 Ok(v) => show(v),
-                Err(e) => red(&view::clean(&e.message)),
+                Err(e) => red(&view::clean(&e.text(view::screen()))),
             };
             let _ = tx.send(Msg::Print(m));
         });
@@ -1618,7 +1619,7 @@ impl Chat<'_> {
             };
             let out = Out { json: false, confirm: None, write: &write, place, lang };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
-                write(&red(&view::clean(&format!("{e:#}"))));
+                write(&red(&view::clean(&view::error(&e))));
             }
         });
     }
@@ -1708,7 +1709,7 @@ impl Chat<'_> {
         let (link, tx, p) = (self.link.clone(), self.tx.clone(), json!({"session": self.id, "command": command}));
         tokio::spawn(async move {
             if let Err(e) = link.act("session.shell", p).await {
-                let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                let _ = tx.send(Msg::Print(red(&view::clean(&e.text(view::screen())))));
             }
             let _ = tx.send(Msg::Ran);
         });
@@ -1727,7 +1728,7 @@ impl Chat<'_> {
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
                 Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given),
-                Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
+                Err(e) if known => Msg::Print(red(&view::clean(&e.text(view::screen())))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });
         });
@@ -1756,7 +1757,7 @@ impl Chat<'_> {
             };
             let _ = tx.send(Msg::Print(match work.await {
                 Ok(p) => dim(&format!("→ {}", p.display())),
-                Err(e) => red(&view::clean(&format!("{e:#}"))),
+                Err(e) => red(&view::clean(&view::error(&e))),
             }));
         });
     }
@@ -1818,8 +1819,11 @@ impl Chat<'_> {
         match cmd {
             "help" | "?" => {
                 let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
-                let t: Vec<String> =
-                    HELP.iter().map(|(c, k)| format!("{}  {}", cyan(&text::pad(c, w)), self.t(k))).collect();
+                let or = format!(" {} ", self.t("said.or"));
+                let t: Vec<String> = HELP
+                    .iter()
+                    .map(|(c, k)| format!("{}  {}", cyan(&text::pad(&c.replace(" or ", &or), w)), self.t(k)))
+                    .collect();
                 let keys = self.keys_text(self.seen.width);
                 self.print(format!("{}\n\n{keys}", t.join("\n")));
             }
@@ -1842,7 +1846,7 @@ impl Chat<'_> {
                 tokio::spawn(async move {
                     let _ = tx.send(match link.act("session.fork", p).await {
                         Ok(v) => Msg::End(Outcome::Switch(v["id"].as_str().unwrap_or("").into())),
-                        Err(e) => Msg::Print(red(&view::clean(&e.message))),
+                        Err(e) => Msg::Print(red(&view::clean(&e.text(view::screen())))),
                     });
                 });
             }
@@ -1922,7 +1926,8 @@ impl Chat<'_> {
                 let (link, tx) = (self.link.clone(), self.tx.clone());
                 tokio::spawn(async move {
                     if let Err(e) = link.act("session.control", json!({"session": me, "takeover": take})).await {
-                        let _ = tx.send(Msg::Print(yellow(&format!("{} {hint}", view::clean(&e.message)))));
+                        let _ =
+                            tx.send(Msg::Print(yellow(&format!("{} {hint}", view::clean(&e.text(view::screen()))))));
                     }
                 });
             }
@@ -2196,7 +2201,7 @@ impl Chat<'_> {
                     ))));
                     tx.send(Msg::Refresh(v))
                 }
-                Err(e) => tx.send(Msg::Print(red(&view::clean(&e.message)))),
+                Err(e) => tx.send(Msg::Print(red(&view::clean(&e.text(view::screen()))))),
             };
         });
     }
@@ -2409,7 +2414,7 @@ pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
     };
     match r {
         Ok(v) => println!("{}", dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
-        Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+        Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
     }
 }
 
@@ -2461,18 +2466,18 @@ pub async fn session_loop(
             Outcome::Update => match crate::update::from_chat(app, &conn.kind, &session).await {
                 Ok(true) => return Ok(conn),
                 Ok(false) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,
-                Err(e) => eprintln!("{}", red(&format!("{e:#}"))),
+                Err(e) => eprintln!("{}", red(&view::error(&e))),
             },
             Outcome::Clear => match again(&conn, &session, &new).await {
                 Ok(id) => {
                     session = id;
                     println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
                 }
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
             // Done above.
             Outcome::Edit(_)
@@ -2486,7 +2491,7 @@ pub async fn session_loop(
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
             Outcome::Next | Outcome::Previous => {
                 let v = conn.link.get("session.list", json!({})).await?;
@@ -2507,14 +2512,14 @@ pub async fn session_loop(
                     match open_host(app, h).await {
                         Ok(c) => std::mem::replace(&mut conn, c).close().await,
                         Err(e) => {
-                            eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+                            eprintln!("{}", red(&view::clean(&view::error(&e))));
                             continue;
                         }
                     }
                 }
                 match conn.link.get("session.get", json!({"session": name})).await {
                     Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
-                    Err(e) => eprintln!("{}", red(&view::clean(&e.message))),
+                    Err(e) => eprintln!("{}", red(&view::clean(&e.text(view::screen())))),
                 }
             }
             Outcome::Connect(host) => match open_host(app, &host).await {
@@ -2524,11 +2529,11 @@ pub async fn session_loop(
                         std::mem::replace(&mut conn, c).close().await;
                     }
                     Err(e) => {
-                        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+                        eprintln!("{}", red(&view::clean(&view::error(&e))));
                         c.close().await;
                     }
                 },
-                Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
             Outcome::Dashboard | Outcome::Switcher => {
                 crate::dash::open(app, &Default::default()).await?;
@@ -2558,9 +2563,9 @@ pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> 
     let v = conn.link.get("session.list", json!({})).await?;
     let all = v.as_array().cloned().unwrap_or_default();
     match &all[..] {
-        [] => anyhow::bail!("there are no sessions yet"),
+        [] => anyhow::bail!(view::t("err.no_sessions_yet")),
         [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
-        _ => anyhow::bail!("say which session to attach to:\n{}", view::sessions(&v)),
+        _ => anyhow::bail!(view::tf("err.say_which_session", &[("list", &view::sessions(&v))])),
     }
 }
 

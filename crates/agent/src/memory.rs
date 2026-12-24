@@ -1,5 +1,6 @@
 //! Long-term operational memory: short notes that outlive sessions.
 use anyhow::{Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{new_id, now, redact::redact};
 use healix_storage::Db;
 use healix_storage::rusqlite::params;
@@ -34,7 +35,7 @@ pub fn similarity(query: &str, text: &str) -> f64 {
 
 pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source: &str, scope: &str) -> Result<String> {
     if content.len() > MAX_CONTENT {
-        bail!("a memory is limited to {MAX_CONTENT} bytes; store the essence");
+        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("MAX_CONTENT", &MAX_CONTENT));
     }
     let id = new_id("mem");
     let t = now();
@@ -47,10 +48,10 @@ pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source:
 
 pub fn update(db: &Db, id: &str, content: &str) -> Result<()> {
     if content.len() > MAX_CONTENT {
-        bail!("a memory is limited to {MAX_CONTENT} bytes; store the essence");
+        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("MAX_CONTENT", &MAX_CONTENT));
     }
     if db.exec("UPDATE memories SET content=?2, updated_at=?3 WHERE id=?1", params![id, redact(content), now()])? == 0 {
-        bail!("no memory {id:?}");
+        bail!(Said::new("e.no_memory").with("id", &format!("{:?}", id)));
     }
     Ok(())
 }
@@ -60,8 +61,8 @@ pub fn get(db: &Db, id: &str) -> Result<Value> {
     let mut v = db.rows("SELECT * FROM memories WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
     match v.len() {
         1 => Ok(v.remove(0)),
-        0 => bail!("no memory {id:?}"),
-        _ => bail!("{id:?} matches several memories"),
+        0 => bail!(Said::new("e.no_memory").with("id", &format!("{:?}", id))),
+        _ => bail!(Said::new("e.matches_several_memories").with("id", &format!("{:?}", id))),
     }
 }
 

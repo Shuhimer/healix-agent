@@ -1543,8 +1543,7 @@ fn time(s: &str, sign: i64) -> Result<String, String> {
     if let Some(t) = healix_core::parse_time(s) {
         return Ok(healix_core::fmt_time(t));
     }
-    let d =
-        duration(s).map_err(|_| crate::view::tf("err.moment", &[("value", &format!("{s:?}"))]))?;
+    let d = duration(s).map_err(|_| crate::view::tf("err.moment", &[("value", &format!("{s:?}"))]))?;
     Ok(healix_core::fmt_time(chrono::Utc::now() + chrono::Duration::seconds(sign * d as i64)))
 }
 pub fn moment(s: &str) -> Result<String, String> {

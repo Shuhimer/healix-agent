@@ -3,6 +3,7 @@ use crate::check::{Check, Outcome, websocket};
 use crate::{Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
+use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
 use healix_platform::ExecSpec;
 use healix_storage::rusqlite::params;
@@ -92,9 +93,9 @@ fn p2() -> String {
 
 impl Spec {
     pub fn parse(v: &Value) -> Result<Self> {
-        let mut s: Self = serde_json::from_value(v.clone()).context("monitor definition")?;
+        let mut s: Self = serde_json::from_value(v.clone()).context(Said::new("e.monitor_definition"))?;
         if s.name.trim().is_empty() || s.name.len() > 100 || s.name.chars().any(char::is_control) {
-            bail!("the monitor needs a short name");
+            bail!(Said::new("e.the_monitor_needs_a_short_name"));
         }
         s.check.validate()?;
         if s.interval_secs == 0 {
@@ -103,20 +104,20 @@ impl Spec {
         s.timeout_secs = s.timeout_secs.clamp(1, 3600);
         s.failures = s.failures.max(1);
         if healix_core::config::parse_severity(&s.severity).is_none() {
-            bail!("severity must be P0 to P4");
+            bail!(Said::new("e.severity_must_be_p0_to_p4"));
         }
         for f in [&s.filter, &s.exclude].into_iter().flatten() {
-            Regex::new(f).with_context(|| format!("invalid regular expression {f:?}"))?;
+            Regex::new(f).with_context(|| Said::new("e.invalid_regular_expression").with("f", &format!("{:?}", f)))?;
         }
         if s.expires_at.as_ref().is_some_and(|t| parse_time(t).is_none()) {
-            bail!("expires_at must be a time such as 2030-01-31T09:00:00+09:00");
+            bail!(Said::new("e.expires_at_must_be_a_time_such"));
         }
         Ok(s)
     }
     /// The agent may not send stored secrets to an address of its choice.
     fn no_secrets(&self) -> Result<()> {
         if self.restricted() && matches!(&self.check, Check::Http { headers, .. } if !headers.is_empty()) {
-            bail!("only an operator can create a monitor with HTTP headers");
+            bail!(Said::new("e.only_an_operator_can_create_a_monitor"));
         }
         Ok(())
     }
@@ -224,10 +225,10 @@ impl Ops {
         self.known_action(s.remediate.as_deref())?;
         let n = self.rt.db.count("SELECT count(*) FROM monitors", [])?;
         if n >= self.rt.config.limits.max_monitors as i64 {
-            bail!("there are already {n} monitors; the limit is limits.max_monitors");
+            bail!(Said::new("e.there_are_already_monitors_the_limit_is").with("n", &n));
         }
         if self.rt.db.count("SELECT count(*) FROM monitors WHERE name=?1", [&s.name])? > 0 {
-            bail!("there is already a monitor named {:?}", s.name);
+            bail!(Said::new("e.there_is_already_a_monitor_named").with("name", &format!("{:?}", s.name)));
         }
         let id = new_id("mon");
         self.rt.db.exec(
@@ -295,7 +296,7 @@ impl Ops {
         let row = self.find("monitors", key)?;
         let spec = Self::spec_of(&row)?;
         if spec.check.continuous() || matches!(spec.check, Check::Agent { .. }) {
-            bail!("a {} monitor cannot be checked on demand", spec.check.kind());
+            bail!(Said::new("e.a_monitor_cannot_be_checked_on_demand").with("kind", &spec.check.kind()));
         }
         let _slot = self.checks.acquire().await?;
         let mut state = row["state"].clone();
@@ -446,7 +447,7 @@ impl Ops {
         let r = async {
             let host = self.host()?;
             if host.busy() {
-                bail!("the daemon is busy");
+                bail!(Said::new("e.the_daemon_is_busy"));
             }
             let t = host
                 .prompt(Prompt {
@@ -464,7 +465,7 @@ impl Ops {
                 .await?;
             let t = host.wait(text(&t, "id")).await?;
             if t["state"] != "completed" {
-                bail!("the task {}: {}", text(&t, "state"), text(&t, "error"));
+                bail!(Said::new("e.the_task").with("state", &text(&t, "state")).with("error", &text(&t, "error")));
             }
             Ok(verdict(text(&t, "result")))
         };
@@ -525,7 +526,7 @@ impl Ops {
                     Ok("the server closed the connection".into())
                 })
             }
-            _ => bail!("not a stream"),
+            _ => bail!(Said::new("e.not_a_stream")),
         };
         drop(tx);
         let mut source = source;
@@ -557,7 +558,7 @@ impl Ops {
                 r = &mut source, if ended.is_none() => ended = Some(r?),
                 _ = tokio::time::sleep(quiet) => {
                     if silent > 0 {
-                        bail!("no output for {silent}s");
+                        bail!(Said::new("e.no_output_for_s").with("silent", &silent));
                     }
                     // Alive without news.
                     w.state["last_check_at"] = json!(now());

@@ -10,6 +10,7 @@ use crate::policy::{Assessment, Risk, normalize};
 use crate::rules::{project_files, read_small, roots};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::settings::{Hook, HookGroup, project_hooks};
 use healix_core::{mcp_json, now, sha256_hex};
 use healix_platform::sys::Stamp;
@@ -354,7 +355,7 @@ fn key(workspace: &Path) -> String {
 /// What a person answered for this directory. An error is not the same as
 /// no answer: a hook that they rely on may be behind it.
 fn answered(db: &Db, workspace: &Path) -> Result<Option<Answer>> {
-    let v = db.get(&key(workspace)).context("the answer about the hooks cannot be read")?;
+    let v = db.get(&key(workspace)).context(Said::new("e.the_answer_about_the_hooks_cannot_be"))?;
     Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
 }
 
@@ -479,10 +480,10 @@ pub fn answer(rt: &Runtime, workspace: &Path, fingerprint: &str, yes: bool, by: 
             bail!("{e}");
         }
         if p.hooks.is_empty() {
-            bail!("the settings of this project have no hooks");
+            bail!(Said::new("e.the_settings_of_this_project_have_no"));
         }
         if p.fingerprint != fingerprint {
-            bail!("the hooks, or a file that they name, have changed in the meantime; look at them again");
+            bail!(Said::new("e.the_hooks_or_a_file_that_they"));
         }
     }
     let events = p.events();

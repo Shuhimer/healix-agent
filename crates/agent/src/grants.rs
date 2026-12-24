@@ -9,6 +9,7 @@ use crate::tools::FILE_EDITS;
 use crate::typed::{self, Command, plain};
 use crate::ui::AgentEvent;
 use anyhow::{Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex};
 use healix_platform::shell::ShellKind;
 use healix_providers::ToolCall;
@@ -386,26 +387,30 @@ pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
 /// Together with what else has to be stored with it.
 pub fn add_in(c: &rusqlite::Connection, host: &str, op: &Op, n: New) -> Result<String> {
     if !REACH.contains(&n.reach) {
-        bail!("reach must be session, subagents or workspace");
+        bail!(Said::new("e.reach_must_be_session_subagents_or_workspace"));
     }
     match n.covers {
-        "exact" if !op.grantable() => bail!("{} can only be approved each time: {}", op.summary, op.reason),
-        "similar" if op.similar().is_none() => bail!("there are no similar operations to {}", op.summary),
+        "exact" if !op.grantable() => {
+            bail!(Said::new("e.can_only_be_approved_each_time").with("summary", &op.summary).with("reason", &op.reason))
+        }
+        "similar" if op.similar().is_none() => {
+            bail!(Said::new("e.there_are_no_similar_operations_to").with("summary", &op.summary))
+        }
         "exact" | "similar" => {}
-        _ => bail!("covers must be exact or similar"),
+        _ => bail!(Said::new("e.covers_must_be_exact_or_similar")),
     }
     let (task, expires) = match n.until {
-        Until::Work(_) if n.reach == "workspace" => bail!("this work is part of one session; choose a time"),
+        Until::Work(_) if n.reach == "workspace" => bail!(Said::new("e.this_work_is_part_of_one_session")),
         Until::Work(Some(t)) => (Some(t), None),
         Until::Work(None) => {
             (Some(String::new()), Some(fmt_time(chrono::Utc::now() + chrono::Duration::hours(NEXT_HOURS))))
         }
         Until::At(t) => match parse_time(&t) {
             Some(t) if t > chrono::Utc::now() => (None, Some(fmt_time(t))),
-            _ => bail!("the time must be in the future"),
+            _ => bail!(Said::new("e.the_time_must_be_in_the_future")),
         },
         Until::Withdrawn if op.loads => {
-            bail!("{}: it can read files that are not compared, so choose this work or a time", op.summary)
+            bail!(Said::new("e.it_can_read_files_that_are_not").with("summary", &op.summary))
         }
         Until::Withdrawn => (None, None),
     };
@@ -459,8 +464,8 @@ pub fn get(db: &Db, id: &str) -> Result<Value> {
     });
     match v.len() {
         1 => Ok(v.remove(0)),
-        0 => bail!("no grant {id:?}"),
-        _ => bail!("{id:?} matches several grants"),
+        0 => bail!(Said::new("e.no_grant").with("id", &format!("{:?}", id))),
+        _ => bail!(Said::new("e.matches_several_grants").with("id", &format!("{:?}", id))),
     }
 }
 
@@ -562,7 +567,8 @@ pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Res
         )?;
         Ok(id)
     })?;
-    db.row("SELECT * FROM grant_lists WHERE id=?1", [id])?.ok_or_else(|| anyhow::anyhow!("the list is gone"))
+    db.row("SELECT * FROM grant_lists WHERE id=?1", [id])?
+        .ok_or_else(|| anyhow::anyhow!(Said::new("e.the_list_is_gone")))
 }
 
 /// The open list of a session, without what was decided elsewhere meanwhile.
@@ -906,7 +912,7 @@ impl Runtime {
             }
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
-                _ = ctx.cancel.cancelled() => bail!("cancelled before the operator had decided on the list"),
+                _ = ctx.cancel.cancelled() => bail!(Said::new("e.cancelled_before_the_operator_had_decided_on")),
             }
         };
         ctx.session.live().waited += began.elapsed();
@@ -918,18 +924,24 @@ impl Runtime {
 /// from this session after planning.
 pub async fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
     let (rt, s) = (&ctx.rt, &ctx.session);
-    let Some(tool) = rt.registry.get(name, &s.workspace) else { bail!("there is no tool {name:?}") };
+    let Some(tool) = rt.registry.get(name, &s.workspace) else {
+        bail!(Said::new("e.there_is_no_tool").with("name", &format!("{:?}", name)))
+    };
     if let Err(e) = tool.validate(args) {
-        bail!("invalid arguments: {e}");
+        bail!(Said::new("e.invalid_arguments").with("e", &e));
     }
     let a = tool.assessment(args, ctx);
     if !rt.tool_allowed(s, name) {
-        bail!("tool {name} is not available in this session");
+        bail!(Said::new("e.tool_is_not_available_in_this_session").with("name", &name));
     }
     match rt.policy.decide(name, &a, s.permission_after(), &s.workspace) {
-        Decision::Allow => bail!("{} needs no approval", healix_core::redact::redact(&a.summary)),
-        Decision::Deny { reason } => bail!("denied by policy: {reason}"),
-        Decision::Ask { always: true, reason, .. } => bail!("this is asked about each time: {reason}"),
+        Decision::Allow => {
+            bail!(Said::new("e.needs_no_approval").with("summary", &healix_core::redact::redact(&a.summary)))
+        }
+        Decision::Deny { reason } => bail!(Said::new("e.denied_by_policy").with("reason", &reason)),
+        Decision::Ask { always: true, reason, .. } => {
+            bail!(Said::new("e.this_is_asked_about_each_time").with("reason", &reason))
+        }
         Decision::Ask { risk, reason, .. } => Ok(Op::of(ctx, &tool, args, &a, risk, &reason).await),
     }
 }

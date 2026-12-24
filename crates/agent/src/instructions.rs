@@ -7,6 +7,7 @@ use crate::aside::beside;
 use crate::policy::normalize;
 use crate::runtime::Runtime;
 use anyhow::{Result, bail};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::settings::expand_home;
 use healix_core::{sha256_hex, text};
@@ -128,7 +129,7 @@ fn answer_key(root: &Path, fingerprint: &str) -> String {
 pub fn answer(rt: &Runtime, by: &str, session: &str, workspace: &Path, fingerprint: &str, yes: bool) -> Result<String> {
     let known = overview(rt, session, workspace)?;
     let Some(f) = known.iter().find(|f| f.fingerprint.as_deref() == Some(fingerprint)) else {
-        bail!("no file with instructions names this one any more; look at the list again");
+        bail!(Said::new("e.no_file_with_instructions_names_this_one"));
     };
     rt.db.set(&answer_key(&root(rt, workspace), fingerprint), if yes { "yes" } else { "no" })?;
     let file = f.target.clone().unwrap_or_default();

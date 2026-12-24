@@ -3,6 +3,7 @@
 use crate::client::{Client, Identity, PART};
 use crate::proto::*;
 use crate::transport::{ConnectError, Connector, ErrorKind};
+use healix_core::i18n::Said;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -162,14 +163,13 @@ impl Link {
                 code::DENIED => ErrorKind::Unauthorized,
                 _ => ErrorKind::Unavailable,
             };
-            ConnectError::new(kind, e.message)
+            ConnectError { kind, message: e.message, data: e.data }
         })?;
         if !expected.is_empty() && client.hello.server_id != expected {
-            let m = format!(
-                "this is a different daemon ({}) than expected ({expected}); if that is intended, remove the recorded identity",
-                client.hello.server_id
-            );
-            return Err(ConnectError::new(ErrorKind::Identity, m));
+            let m = Said::new("e.different_daemon")
+                .with("found", client.hello.server_id.clone())
+                .with("expected", expected.to_string());
+            return Err(ConnectError::said(ErrorKind::Identity, m));
         }
         Ok(client)
     }

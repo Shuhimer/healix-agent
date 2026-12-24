@@ -23,11 +23,7 @@ pub async fn check(app: &App, online: bool) -> Value {
     let h = host::info();
     r.add("system", "platform", "ok", format!("{} ({} {})", h.os_version, h.os, h.arch));
     r.add("system", "host", "ok", say("cpus", &[("host", &h.hostname), ("n", &h.cpus.to_string())]));
-    let who = format!(
-        "{}{}",
-        sys::username(),
-        if h.privileged { say("privileged", &[]) } else { String::new() }
-    );
+    let who = format!("{}{}", sys::username(), if h.privileged { say("privileged", &[]) } else { String::new() });
     r.add("system", "account", if h.privileged { "warn" } else { "ok" }, who);
     r.add("system", "executable", "ok", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
 
@@ -70,8 +66,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         Ok(s) => r.add("tools", "shell", "ok", say("shell", &[("shell", s.name), ("all", &names.join(", "))])),
         Err(e) => r.add("tools", "shell", "fail", view::error(&e)),
     }
-    for (t, why) in [("git", "for_git"), ("ssh", "for_ssh"), ("kubectl", "for_kubectl")]
-    {
+    for (t, why) in [("git", "for_git"), ("ssh", "for_ssh"), ("kubectl", "for_kubectl")] {
         let found = which(t);
         let kube = app.config.remotes.values().any(|r| r.transport == healix_core::config::RemoteTransport::Kubernetes);
         let status = if found.is_some() {
@@ -169,12 +164,7 @@ pub async fn check(app: &App, online: bool) -> Value {
     }
 
     if app.config.providers.is_empty() {
-        r.add(
-            "model",
-            "provider",
-            "warn",
-            say("no_provider", &program),
-        );
+        r.add("model", "provider", "warn", say("no_provider", &program));
     }
     #[cfg(unix)]
     {
@@ -207,12 +197,7 @@ pub async fn check(app: &App, online: bool) -> Value {
     if app.daemon_running().await {
         r.add("daemon", "daemon", "ok", lang.word("dash.state", "running"));
     } else {
-        r.add(
-            "daemon",
-            "daemon",
-            "info",
-            say("daemon_off", &program),
-        );
+        r.add("daemon", "daemon", "info", say("daemon_off", &program));
     }
     match service::available() {
         Ok(m) => {

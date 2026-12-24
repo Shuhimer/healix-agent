@@ -6,6 +6,7 @@ use crate::prompt::Frame;
 use crate::runtime::Runtime;
 use crate::session::Session;
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{now, text};
 use healix_providers::Message;
 use healix_storage::rusqlite::{Connection, OptionalExtension, params};
@@ -59,7 +60,7 @@ pub fn points(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
 pub fn prompt(rt: &Runtime, session: &str, seq: i64) -> Result<String> {
     let all = rt.sessions.history(session)?;
     let m = all.into_iter().find(|(s, m)| *s == seq && m.is_request());
-    Ok(m.context("there is no such prompt in this conversation")?.1.text().to_string())
+    Ok(m.context(Said::new("e.there_is_no_such_prompt_in_this"))?.1.text().to_string())
 }
 
 /// The newest message of a conversation, to notice that it went on.
@@ -84,10 +85,7 @@ impl Back {
     pub fn new(rt: &Runtime, session: &str, seq: i64) -> Result<Self> {
         let prompt = prompt(rt, session, seq)?;
         if rt.db.tx(|c| compacted(c, session, seq))?.is_some_and(|b| b.summary.is_none()) {
-            bail!(
-                "the conversation was shortened after this prompt, and what the model knew before that was not kept; \
-                 choose a later prompt"
-            );
+            bail!(Said::new("e.the_conversation_was_shortened_after_this_prompt"));
         }
         let all = rt.sessions.history(session)?;
         let work = all.iter().any(|(q, m)| *q >= seq && (matches!(m, Message::Tool { .. }) || m.is_notice()));

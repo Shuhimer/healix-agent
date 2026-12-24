@@ -9,6 +9,7 @@
 use crate::runtime::Runtime;
 use crate::skills::front_matter;
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use regex::{Captures, Regex};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -55,12 +56,12 @@ const BUILT_IN: &[(&str, &str, &str, &str)] = &[
 
 fn read(file: &Path, name: String) -> Result<Custom> {
     if file.metadata()?.len() > MAX_SIZE {
-        bail!("{} is larger than {} KiB", file.display(), MAX_SIZE / 1024);
+        bail!(Said::new("e.is_larger_than_kib").with("file", &file.display()).with("max_size", &MAX_SIZE / 1024));
     }
     let text = std::fs::read_to_string(file)?;
     let (fields, body) = front_matter(&text)?.unwrap_or_else(|| (BTreeMap::new(), text.trim().to_string()));
     if body.is_empty() {
-        bail!("the command has no text");
+        bail!(Said::new("e.the_command_has_no_text"));
     }
     let one = |k: &str| fields.get(k).map(|v| v.join(" ")).unwrap_or_default();
     let first = || body.lines().next().unwrap_or("").trim_start_matches(['#', ' ']).to_string();
@@ -129,7 +130,10 @@ pub fn discover(rt: &Runtime, workspace: &Path) -> (Vec<Custom>, Vec<String>) {
 /// The prompt that a command stands for.
 pub fn expand(rt: &Runtime, workspace: &Path, name: &str, args: &str) -> Result<String> {
     let all = discover(rt, workspace).0;
-    let c = all.into_iter().find(|c| c.name == name).with_context(|| format!("no command {name:?}"))?;
+    let c = all
+        .into_iter()
+        .find(|c| c.name == name)
+        .with_context(|| Said::new("e.no_command").with("name", &format!("{:?}", name)))?;
     Ok(fill(&c.body, args.trim()))
 }
 

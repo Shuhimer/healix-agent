@@ -7,6 +7,7 @@ use healix_agent::policy::{Assessment, Decision, Risk};
 use healix_agent::tools::FILE_EDITS;
 use healix_agent::{PlanAnswer, SessionInfo};
 use healix_core::config::Profile;
+use healix_core::i18n::Said;
 use healix_core::{new_id, sha256_hex};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -78,7 +79,7 @@ impl Server {
     /// The caller holds `modes`.
     pub(crate) fn begin_planning(&self, i: &SessionInfo) -> Result<()> {
         if i.kind == "subagent" {
-            bail!("a subagent plans with the session that started it");
+            bail!(Said::new("e.a_subagent_plans_with_the_session_that"));
         }
         self.rt.sessions.set_planning(&i.id, true)?;
         self.planning_flag(&i.id).store(true, Ordering::SeqCst);
@@ -132,30 +133,32 @@ impl Server {
             Some("accept_edits") => Some(true),
             Some("yes") => Some(false),
             Some("no") => None,
-            _ => bail!("answer must be yes, accept_edits or no"),
+            _ => bail!(Said::new("e.answer_must_be_yes_accept_edits_or")),
         };
         let _one = lock(&self.modes);
         let q = {
             let mut all = lock(&self.questions);
             let Some(Question { id, reply: Reply::Plan(x), .. }) = all.get(&i.id) else {
-                bail!("this plan is no longer open")
+                bail!(Said::new("e.this_plan_is_no_longer_open"))
             };
             if p["id"] != id.as_str() || p["fingerprint"] != x.fingerprint.as_str() {
-                bail!("this is not the plan that waits for an answer; look at it again");
+                bail!(Said::new("e.this_is_not_the_plan_that_waits"));
             }
             // Its task may have been cancelled a moment ago.
             if x.answer.is_closed() || !self.rt.sessions.get(&i.id)?.planning {
-                bail!("this plan is no longer open");
+                bail!(Said::new("e.this_plan_is_no_longer_open"));
             }
             if agreed == Some(true) && !x.edits {
-                bail!("accepting edits cannot be chosen in this session");
+                bail!(Said::new("e.accepting_edits_cannot_be_chosen_in_this"));
             }
             if agreed.is_none() || p["text"].as_str().is_some_and(|t| !t.trim().is_empty()) {
                 self.answered_in_work(&i.id)?;
             }
             all.remove(&i.id)
         };
-        let Some(Question { id, reply: Reply::Plan(x), .. }) = q else { bail!("this plan is no longer open") };
+        let Some(Question { id, reply: Reply::Plan(x), .. }) = q else {
+            bail!(Said::new("e.this_plan_is_no_longer_open"))
+        };
         let text = healix_core::redact::redact(p["text"].as_str().unwrap_or("").trim());
         let (word, answer) = match agreed {
             Some(edits) => {

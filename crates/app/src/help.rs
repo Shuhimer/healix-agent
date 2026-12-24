@@ -36,10 +36,7 @@ fn level(c: Command) -> Command {
         "{{before-help}}{{about-with-newline}}\n{}: {{usage}}\n\n{{all-args}}{{after-help}}",
         view::t("said.usage")
     );
-    let mut c = c
-        .help_template(template)
-        .subcommand_help_heading(view::t("said.commands"))
-        .mut_args(argument);
+    let mut c = c.help_template(template).subcommand_help_heading(view::t("said.commands")).mut_args(argument);
     if let Some(a) = about {
         c = c.about(a);
     }
@@ -113,10 +110,8 @@ pub fn refusal(e: &clap::Error) -> Option<String> {
     let command = get(ContextKind::InvalidSubcommand);
     let other = get(ContextKind::PriorArg);
     let why = std::error::Error::source(e).map(|s| format!(": {s}")).unwrap_or_default();
-    let mut out = view::tf(
-        key,
-        &[("arg", &arg), ("value", &value), ("command", &command), ("other", &other), ("why", &why)],
-    );
+    let mut out =
+        view::tf(key, &[("arg", &arg), ("value", &value), ("command", &command), ("other", &other), ("why", &why)]);
     let valid = get(ContextKind::ValidValue);
     if !valid.is_empty() {
         out.push_str(&format!("\n  [{}: {valid}]", view::t("said.values")));

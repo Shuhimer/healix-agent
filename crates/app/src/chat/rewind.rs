@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// Let the person choose a prompt and what goes back. Returns its text.
 pub async fn back(app: &App, conn: &Conn, session: &str) -> Option<String> {
     ask(app, conn, session).await.unwrap_or_else(|e| {
-        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+        eprintln!("{}", red(&view::clean(&view::error(&e))));
         None
     })
 }
@@ -134,7 +134,7 @@ pub async fn again(app: &App, conn: &Conn, session: &str, method: &str, e: &RpcE
             println!("{}\n{}", green(&head), crate::ops::undone(&v));
         }
         Ok(None) => {}
-        Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
+        Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
     }
 }
 

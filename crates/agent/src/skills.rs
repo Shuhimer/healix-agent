@@ -22,6 +22,7 @@
 use crate::policy::Risk;
 use anyhow::{Context, Result, bail};
 use healix_core::Paths;
+use healix_core::i18n::Said;
 use healix_storage::Db;
 use healix_storage::rusqlite::params;
 use serde::Serialize;
@@ -53,7 +54,7 @@ type Fields = BTreeMap<String, Vec<String>>;
 pub fn front_matter(text: &str) -> Result<Option<(Fields, String)>> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let Some(rest) = text.strip_prefix("---\n") else { return Ok(None) };
-    let (head, body) = rest.split_once("\n---").context("front matter is not closed with ---")?;
+    let (head, body) = rest.split_once("\n---").context(Said::new("e.front_matter_is_not_closed_with"))?;
     let mut fields: Fields = BTreeMap::new();
     let mut key = String::new();
     // A text over several lines: `|`, `>` or simply indented.
@@ -77,7 +78,8 @@ pub fn front_matter(text: &str) -> Result<Option<(Fields, String)>> {
                 None => {}
             }
         } else {
-            let (k, v) = line.split_once(':').with_context(|| format!("not a `key: value` line: {line}"))?;
+            let (k, v) =
+                line.split_once(':').with_context(|| Said::new("e.not_a_key_value_line").with("line", &line))?;
             key = k.trim().to_string();
             let v = v.trim();
             block = matches!(v.trim_end_matches(['-', '+']), "|" | ">");
@@ -98,22 +100,25 @@ pub fn parse(text: &str, source: &str) -> Result<Skill> {
 
 /// `fallback` is the name if the text does not have one.
 fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
-    let (mut fields, body) = front_matter(text)?.context("missing front matter (the file must start with ---)")?;
+    let (mut fields, body) = front_matter(text)?.context(Said::new("e.missing_front_matter_the_file_must_start"))?;
     let one = |k: &str| fields.get(k).and_then(|v| v.first()).cloned().unwrap_or_default();
     let name = Some(one("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| fallback.into());
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-        bail!("name must consist of letters, digits, - and _");
+        bail!(Said::new("e.name_must_consist_of_letters_digits_and"));
     }
     if one("description").is_empty() {
-        bail!("description is required");
+        bail!(Said::new("e.description_is_required"));
     }
     if body.is_empty() {
-        bail!("the skill has no instructions");
+        bail!(Said::new("e.the_skill_has_no_instructions"));
     }
     let risk = one("max_risk");
     let max_risk = match risk.as_str() {
         "" => Risk::R1,
-        r => Risk::new(healix_core::config::parse_risk(r).with_context(|| format!("invalid max_risk {r:?}"))?),
+        r => Risk::new(
+            healix_core::config::parse_risk(r)
+                .with_context(|| Said::new("e.invalid_max_risk").with("r", &format!("{:?}", r)))?,
+        ),
     };
     Ok(Skill {
         name,
@@ -130,18 +135,18 @@ fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
 
 pub fn read_file(path: &Path) -> Result<Skill> {
     let file = if path.is_dir() { path.join("SKILL.md") } else { path.to_path_buf() };
-    let about = file.metadata().with_context(|| format!("reading {}", file.display()))?;
+    let about = file.metadata().with_context(|| Said::new("e.reading").with("file", &file.display()))?;
     // Nothing that may never end or never answer, such as a pipe or a device.
     if !about.is_file() {
-        bail!("{} is not a regular file", file.display());
+        bail!(Said::new("e.is_not_a_regular_file").with("file", &file.display()));
     }
     let mut bytes = vec![];
     let read = std::fs::File::open(&file).and_then(|f| f.take(MAX_SIZE + 1).read_to_end(&mut bytes));
-    read.with_context(|| format!("reading {}", file.display()))?;
+    read.with_context(|| Said::new("e.reading").with("file", &file.display()))?;
     if bytes.len() as u64 > MAX_SIZE {
-        bail!("{} is larger than {} KiB", file.display(), MAX_SIZE / 1024);
+        bail!(Said::new("e.is_larger_than_kib").with("file", &file.display()).with("max_size", &MAX_SIZE / 1024));
     }
-    let text = String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", file.display()))?;
+    let text = String::from_utf8(bytes).with_context(|| Said::new("e.is_not_utf_8").with("file", &file.display()))?;
     let dir = path.is_dir().then(|| path.file_name()).flatten().unwrap_or_default().to_string_lossy();
     parse_as(&text, &file.display().to_string(), &dir).with_context(|| file.display().to_string())
 }
@@ -245,11 +250,14 @@ impl Skills {
                 return Ok(());
             }
             if path.iter().any(|p| p == name) {
-                bail!("circular skill dependency: {} -> {name}", path.join(" -> "));
+                bail!(Said::new("e.circular_skill_dependency").with("path", &path.join(" -> ")).with("name", &name));
             }
-            let s = all.iter().find(|s| s.name == name).with_context(|| format!("no skill named {name:?}"))?;
+            let s = all
+                .iter()
+                .find(|s| s.name == name)
+                .with_context(|| Said::new("e.no_skill_named").with("name", &format!("{:?}", name)))?;
             if !s.enabled {
-                bail!("skill {name:?} is disabled");
+                bail!(Said::new("e.skill_is_disabled").with("name", &format!("{:?}", name)));
             }
             path.push(name.into());
             for r in &s.requires {
@@ -283,7 +291,7 @@ impl Skills {
         let dir = self.user_dir.join(name);
         let (cur, prev, tmp) = (dir.join("SKILL.md"), dir.join("SKILL.md.previous"), dir.join("SKILL.md.swap"));
         if !prev.exists() {
-            bail!("no previous version of {name:?}");
+            bail!(Said::new("e.no_previous_version_of").with("name", &format!("{:?}", name)));
         }
         std::fs::rename(&cur, &tmp)?;
         std::fs::rename(&prev, &cur)?;

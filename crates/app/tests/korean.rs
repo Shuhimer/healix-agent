@@ -1,0 +1,215 @@
+//! With the interface in Korean, no sentence of the program is in English.
+mod common;
+use common::{Env, Tui};
+
+const KOREAN: &str = "[language]\ninterface = 'ko'";
+
+/// Words that are names, in every language. A new name of a tool or setting
+/// stands alone and passes without being listed here.
+const NAMES: &[&str] = &[
+    "Claude Code",
+    "Ubuntu",
+    "Linux",
+    "Windows Service",
+    "Model Context Protocol",
+    "Agent2Agent",
+    "A titled talk",
+    "Hello! I heard you.",
+    "Alt Enter",
+    "Shift Tab",
+    "git worktree",
+    "default, off, command",
+    "echo ok",
+    "Which color",
+    "ask me",
+];
+
+fn hangul(c: char) -> bool {
+    matches!(c, '\u{ac00}'..='\u{d7a3}' | '\u{3130}'..='\u{318f}')
+}
+
+/// The longest row of English words of a line, without what is written as
+/// code, a path, a flag or a name.
+fn words_in_a_row(line: &str) -> usize {
+    let mut line = line.to_string();
+    for n in NAMES {
+        line = line.replace(n, "·");
+    }
+    // Code, and what a model or a person wrote.
+    let parts: Vec<&str> = line.split('`').step_by(2).collect();
+    let (mut most, mut row) = (0, 0);
+    for w in parts.join(" · ").split(' ') {
+        let w = w.trim_matches(|c: char| "()[]:;,.?!'\"".contains(c));
+        let word = w.len() > 1 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'');
+        row = if word { row + 1 } else { 0 };
+        most = most.max(row);
+    }
+    most
+}
+
+#[track_caller]
+fn korean(what: &str, shown: &str) {
+    if std::env::var_os("HEALIX_SHOW").is_some() {
+        println!("===== {what}\n{shown}");
+    }
+    let english: Vec<&str> = shown
+        .lines()
+        .filter(|l| {
+            let n = words_in_a_row(l);
+            n >= 3 || n == 2 && !l.chars().any(hangul)
+        })
+        .collect();
+    if std::env::var_os("HEALIX_SHOW").is_none() {
+        assert!(
+            english.is_empty(),
+            "{what}: English in the Korean interface:\n{}\n--- of ---\n{shown}",
+            english.join("\n")
+        );
+    } else if !english.is_empty() {
+        println!("##### ENGLISH {what}\n{}", english.join("\n"));
+    }
+}
+
+#[test]
+fn the_check_finds_english_and_passes_names() {
+    for bad in ["the daemon is not running", "LAST RESULT", "오류: no such task here", "Approve this?"] {
+        let n = words_in_a_row(bad);
+        assert!(n >= 3 || n == 2 && !bad.chars().any(hangul), "{bad}");
+    }
+    for good in ["ID  R2  ses_0a1", "healix.language.interface", "`session undo` 로 되돌립니다", "/home/a b/c"] {
+        let n = words_in_a_row(good);
+        assert!(n < 2 || n == 2 && good.chars().any(hangul), "{good}");
+    }
+}
+
+fn out(e: &Env, args: &[&str]) -> String {
+    let o = e.run(args);
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+#[test]
+fn commands_of_the_command_line_answer_in_korean() {
+    let e = Env::with(KOREAN);
+    e.daemon();
+    out(&e, &["run", "hi"]);
+    for args in [
+        &["status"][..],
+        &["session", "list"],
+        &["tasks"],
+        &["clients"],
+        &["approval", "list"],
+        &["grant", "list"],
+        &["grant", "report"],
+        &["workspace", "list"],
+        &["process", "list"],
+        &["agent", "list"],
+        &["agent", "definitions"],
+        &["monitor", "list"],
+        &["schedule", "list"],
+        &["incident", "list"],
+        &["report", "list"],
+        &["notification", "list"],
+        &["learning", "list"],
+        &["policy", "status"],
+        &["policy", "pause"],
+        &["policy", "resume"],
+        &["memory", "files"],
+        &["memory", "search", "x"],
+        &["mcp", "list"],
+        &["hooks"],
+        &["usage"],
+        &["config", "validate"],
+        &["provider", "list"],
+        &["model", "list"],
+        &["remote", "list"],
+        &["a2a", "list"],
+        &["data", "check"],
+        &["daemon", "status"],
+        &["daemon", "start"],
+        &["session", "show", "nothing"],
+        &["task", "show", "nothing"],
+        &["approval", "show", "nothing"],
+        &["session", "delete", "nothing"],
+        &["grant", "show", "nothing"],
+        &["grant", "withdraw", "nothing"],
+        &["grant", "add", "ls"],
+        &["workspace", "show", "nothing"],
+        &["monitor", "show", "nothing"],
+        &["monitor", "add", "m"],
+        &["schedule", "add", "s"],
+        &["incident", "show", "nothing"],
+        &["skill", "show", "nothing"],
+        &["remote", "show", "nothing"],
+        &["memory", "allow", "nothing"],
+        &["init"],
+    ] {
+        korean(&args.join(" "), &out(&e, args));
+    }
+}
+
+#[test]
+fn a_conversation_is_in_korean() {
+    let e = Env::with(KOREAN);
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 80, 200);
+    korean("start", &t.wait("›"));
+    for command in [
+        "/help",
+        "hi",
+        "/status",
+        "/session",
+        "/sessions",
+        "/tasks",
+        "/jobs",
+        "/clients",
+        "/workspace",
+        "/context",
+        "/memory",
+        "/agents",
+        "/hooks",
+        "/grants",
+        "/approvals",
+        "/monitor",
+        "/schedule",
+        "/incidents",
+        "/report",
+        "/skills",
+        "/mcp",
+        "/a2a",
+        "/remotes",
+        "/diff",
+        "/undo",
+        "/redo",
+        "/commands",
+        "/compact show",
+        "/compact",
+        "/model",
+        "/permissions",
+        "/steps",
+        "/usage",
+        "/doctor",
+        "/foreground",
+        "/cancel",
+        "/pause",
+        "/resume x",
+        "/logs nothing",
+        "/grants withdraw nothing",
+        "/memory delete nothing",
+        "/nosuch",
+        "/session show",
+        "/copy 9",
+        "/export",
+        "!echo ok",
+        "ask me",
+    ] {
+        t.line("/clear");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        t.line(command);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        korean(command, &t.screen());
+        if ["/model", "/permissions", "ask me"].contains(&command) {
+            t.send("\x1b");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+}

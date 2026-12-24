@@ -164,10 +164,7 @@ pub async fn run(app: &App, r: Run) -> Result<i32> {
     let conn = app.open("run").await?;
     if r.background && conn.kind == Kind::Standalone {
         conn.close().await;
-        bail!(Exit(
-            exit::UNREACHABLE,
-            app.lang.tf("err.background", &[("program", brand::BIN_NAME)])
-        ));
+        bail!(Exit(exit::UNREACHABLE, app.lang.tf("err.background", &[("program", brand::BIN_NAME)])));
     }
     let out = execute(app, &conn, &r, &prompt).await;
     conn.close().await;
@@ -288,10 +285,7 @@ async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool, lang: healix_core::
             .await
             .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes" | "예" | "네"));
     } else {
-        eprintln!(
-            "{}",
-            view::yellow(&lang.tf("run.declined", &[("action", &view::cell(&a["context"]["summary"]))]))
-        );
+        eprintln!("{}", view::yellow(&lang.tf("run.declined", &[("action", &view::cell(&a["context"]["summary"]))])));
     }
     let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if yes { "approve" } else { "deny" }});
     if let Err(e) = conn.link.act("approval.resolve", p).await {

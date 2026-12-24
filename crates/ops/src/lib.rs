@@ -15,6 +15,7 @@ pub mod tools;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::Runtime;
+use healix_core::i18n::Said;
 use healix_core::now;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
@@ -188,15 +189,17 @@ impl Ops {
     /// One of several rows named by id, end of id, or name.
     fn find(&self, table: &str, key: &str) -> Result<Value> {
         if key.is_empty() {
-            bail!("say which one");
+            bail!(Said::new("e.say_which_one"));
         }
         let by_name = if matches!(table, "incidents" | "reports") { "" } else { " OR name=?1" };
         let sql = format!("SELECT * FROM {table} WHERE id=?1{by_name} OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2");
         let mut v = self.rt.db.rows(&sql, [key])?;
         match v.len() {
             1 => Ok(v.remove(0)),
-            0 => bail!("there is no {} {key:?}", table.trim_end_matches('s')),
-            _ => bail!("{key:?} matches several {table}"),
+            0 => bail!(
+                Said::new("e.there_is_no").with("s", &table.trim_end_matches('s')).with("key", &format!("{:?}", key))
+            ),
+            _ => bail!(Said::new("e.matches_several").with("key", &format!("{:?}", key)).with("table", &table)),
         }
     }
 
@@ -260,7 +263,7 @@ impl Ops {
             "learning.get" => self.learned_item(id()?)?,
             "learning.run" => self.learn()?,
             "learning.decide" => self.decide_skill(name()?, p["decision"].as_str().context("decision")?, &who).await?,
-            _ => bail!("{method} is not available"),
+            _ => bail!(Said::new("e.is_not_available").with("method", &method)),
         })
     }
 

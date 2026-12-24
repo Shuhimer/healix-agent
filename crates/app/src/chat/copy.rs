@@ -131,7 +131,7 @@ pub fn entered(app: &App, session: &str, prompt: String) -> Text {
 pub fn why(lang: Lang, e: &RpcError) -> String {
     match e.code {
         code::UNSENT => lang.tf("clip.unsent", &[("mb", e.data["mb"].as_str().unwrap_or("?"))]),
-        _ => view::clean(&e.message),
+        _ => view::clean(&e.text(view::screen())),
     }
 }
 
@@ -374,7 +374,7 @@ impl Chat<'_> {
         let (lang, scrub, running) = (self.app.lang, scrub(self.app), self.running.is_some());
         tokio::spawn(async move {
             let m = match answer(&link, &id, n, running).await {
-                Err(e) => Msg::Print(red(&view::clean(&e.message))),
+                Err(e) => Msg::Print(red(&view::clean(&e.text(view::screen())))),
                 Ok(Err(0)) => Msg::Print(yellow(&lang.t("copy.none"))),
                 Ok(Err(there)) => Msg::Print(yellow(&lang.tf("copy.only", &[("n", &there.to_string())]))),
                 // Choosing needs the terminal.
@@ -497,7 +497,7 @@ fn blocks(s: &str) -> Vec<(String, String)> {
 /// Let the person choose the whole answer or one of its blocks, and copy it.
 pub async fn choose_part(app: &App, _: &Conn, answer: &str) {
     if let Err(e) = part(app, answer).await {
-        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+        eprintln!("{}", red(&view::clean(&view::error(&e))));
     }
 }
 

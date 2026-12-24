@@ -26,10 +26,7 @@ struct Host<'a> {
 
 pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
     if !App::interactive() {
-        anyhow::bail!(Exit(
-            exit::USAGE,
-            app.lang.t("err.dash_terminal")
-        ));
+        anyhow::bail!(Exit(exit::USAGE, app.lang.t("err.dash_terminal")));
     }
     let c = &app.config.dashboard;
     if !c.enabled {

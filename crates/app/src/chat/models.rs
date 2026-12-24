@@ -7,7 +7,7 @@ use serde_json::json;
 
 pub async fn choose(app: &App, conn: &Conn, session: &str) {
     if let Err(e) = list(app, conn, session).await {
-        eprintln!("{}", red(&view::clean(&format!("{e:#}"))));
+        eprintln!("{}", red(&view::clean(&view::error(&e))));
     }
 }
 
@@ -66,7 +66,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
 /// Set up another service without leaving the conversation, and use it here.
 pub async fn login(app: &App, conn: &Conn, session: &str) {
     if let Err(e) = add(app, conn, session).await {
-        eprintln!("{}", red(&view::clean(&healix_core::redact::redact(&format!("{e:#}")))));
+        eprintln!("{}", red(&view::clean(&healix_core::redact::redact(&view::error(&e)))));
     }
 }
 
