@@ -3,7 +3,7 @@
 use crate::client::{Client, Identity, PART};
 use crate::proto::*;
 use crate::transport::{ConnectError, Connector, ErrorKind};
-use healix_core::i18n::Said;
+use healix_core::i18n::{self, Said};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -230,13 +230,17 @@ impl Link {
             attempt += 1;
             let give_up = !reason.transient() || self.opts.max_attempts.is_some_and(|m| attempt >= m);
             if give_up {
-                self.set(LinkState::Failed { kind: reason.kind, reason: reason.message });
+                self.set(LinkState::Failed { kind: reason.kind, reason: reason.text(i18n::screen()) });
                 attempt = 0;
                 tokio::select! { _ = self.wake.notified() => self.set(LinkState::Connecting), _ = self.stop.cancelled() => break }
                 continue;
             }
             let delay = backoff(attempt, self.opts.max_backoff);
-            self.set(LinkState::Reconnecting { attempt, reason: reason.message, retry_ms: delay.as_millis() as u64 });
+            self.set(LinkState::Reconnecting {
+                attempt,
+                reason: reason.text(i18n::screen()),
+                retry_ms: delay.as_millis() as u64,
+            });
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = self.wake.notified() => attempt = 0,
@@ -389,7 +393,7 @@ impl Link {
                 let c = match c {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = tx.send(Feed::Ended(e.message)).await;
+                        let _ = tx.send(Feed::Ended(e.text(i18n::screen()))).await;
                         return;
                     }
                 };
@@ -423,7 +427,7 @@ impl Link {
                     }
                     Err(e) if e.code == code::LOST => {}
                     Err(e) => {
-                        let _ = tx.send(Feed::Ended(e.message)).await;
+                        let _ = tx.send(Feed::Ended(e.text(i18n::screen()))).await;
                         return;
                     }
                 }

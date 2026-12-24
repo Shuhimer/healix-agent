@@ -2090,3 +2090,5 @@
 "label.Connect ms" = "접속 ms"
 "dash.keys.no_action" = "healix.dashboard.keys에 없는 동작입니다: {id}"
 "dash.keys.cannot_read" = "healix.dashboard.keys의 키를 읽을 수 없습니다: {key}"
+"e.no_answer_in_time" = "서버가 제때 응답하지 않았습니다"
+"e.not_this_protocol" = "상대가 이 프로토콜을 쓰지 않습니다"

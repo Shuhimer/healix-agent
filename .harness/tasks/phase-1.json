@@ -809,8 +809,18 @@
       "JSON output, logs, the audit and what the model reads stay as they are",
       "A test finds texts for people that have no translation"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "done",
+    "tests": [
+        "crates/app/tests/korean.rs::commands_of_the_command_line_answer_in_korean",
+        "crates/app/tests/korean.rs::a_conversation_is_in_korean",
+        "crates/app/tests/korean.rs::the_dashboard_is_in_korean",
+        "crates/app/tests/korean.rs::the_check_finds_english_and_passes_names",
+        "crates/app/tests/untranslated.rs::sentences_for_people_have_keys",
+        "crates/app/tests/untranslated.rs::every_sentence_that_the_daemon_names_has_its_words",
+        "crates/app/tests/untranslated.rs::the_search_knows_a_sentence_from_a_name",
+        "crates/app/src/help.rs::every_help_text_of_the_command_line_has_a_translation",
+        "crates/client/src/proto.rs::a_refusal_of_the_daemon_is_said_in_the_persons_language"
+      ],
     "verify": [
       "cargo xtask test"
     ],
@@ -819,8 +829,14 @@
       "crates/app/src",
       "crates/tui/src"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+        "Stays English: names of commands, settings, tools, states and permission levels; JSON output, logs and the audit; tool descriptions and refusals that the model reads, so also /tools.",
+        "Stays English: errors of the operating system, of libraries, of git and of services; some inner causes of an error; lists of problems that the daemon writes as one text (hooks, skills, custom commands, instructions, MCP); notices about a replaced pod; faults of a snapshot in the dashboard.",
+        "The screen tests walk the commands on a fresh daemon with the scripted provider. Screens with monitors, incidents, pictures, login or remote hosts are covered only by the search of the sources, which looks at string literals given to printing and error calls, not at every format!."
+      ],
+    "evidence": [
+        "cargo xtask verify and cargo xtask lint --target x86_64-pc-windows-gnu on Linux; the Korean screens were run in a pseudo terminal with the scripted provider. Not run on Windows or macOS, and with no real provider."
+      ]
   },
   {
     "id": "A-17",

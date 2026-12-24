@@ -2090,3 +2090,5 @@
 "label.Connect ms" = "Connect ms"
 "dash.keys.no_action" = "healix.dashboard.keys has no action {id}"
 "dash.keys.cannot_read" = "healix.dashboard.keys cannot read {key}"
+"e.no_answer_in_time" = "the server did not answer in time"
+"e.not_this_protocol" = "the other side does not speak this protocol"

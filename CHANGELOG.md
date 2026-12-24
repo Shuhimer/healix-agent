@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- With the interface in Korean, the help and errors of the command line, `doctor`, the
+  refusals of the daemon and the rest of the conversation and dashboard are Korean too.
 - The line under the input can be chosen with `/statusline`, and shows the git
   branch. The program of Claude Code's `statusLine` works here too and is taken
   over with the other settings. The context turns yellow at 70% and red at 90%.

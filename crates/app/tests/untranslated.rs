@@ -96,6 +96,20 @@ fn sentences_for_people_have_keys() {
 }
 
 #[test]
+fn every_sentence_that_the_daemon_names_has_its_words() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut all = vec![];
+    files(crates, &mut all);
+    for f in all.iter().filter(|f| f.components().any(|c| c.as_os_str() == "src")) {
+        let src = std::fs::read_to_string(f).unwrap();
+        for (at, call) in src.match_indices("Said::new(") {
+            let Some(key) = literal(&src[at + call.len()..]) else { continue };
+            assert_ne!(healix_core::Lang::Ko.t(&key), key, "{}: {key}", f.display());
+        }
+    }
+}
+
+#[test]
 fn the_search_knows_a_sentence_from_a_name() {
     assert!(sentence("the daemon is not running"));
     assert!(sentence("no task {id:?} was found here"));

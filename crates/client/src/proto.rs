@@ -262,3 +262,20 @@ mod tests {
         assert!(read_frame(&mut tokio::io::BufReader::new(&b"\xff\n"[..])).await.is_err());
     }
 }
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_of_the_daemon_is_said_in_the_persons_language() {
+        let said = Said::new("e.no_task").with("id", "\"x\"");
+        let e = RpcError::from(anyhow::Error::new(said).context("outer"));
+        assert_eq!(e.message, "outer: no task \"x\"");
+        assert_eq!(e.text(Lang::En), e.message);
+        assert_eq!(e.text(Lang::Ko), format!("outer: {}", Lang::Ko.tf("e.no_task", &[("id", "\"x\"")])));
+        // An unknown one is shown as it is.
+        let e = RpcError::new(code::FAILED, "something else");
+        assert_eq!(e.text(Lang::Ko), "something else");
+    }
+}

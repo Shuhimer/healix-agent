@@ -1,5 +1,6 @@
 //! One connection. Any number of requests and subscriptions share it.
 use crate::proto::*;
+use healix_core::i18n::Said;
 use healix_platform::ipc::Stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -119,10 +120,10 @@ impl Client {
             Ok(Ok(Some(l))) => l,
             Ok(Ok(None)) => return Err(RpcError::lost()),
             Ok(Err(e)) => return Err(RpcError::new(code::INCOMPATIBLE, e.to_string())),
-            Err(_) => return Err(RpcError::new(code::LOST, "the server did not answer in time")),
+            Err(_) => return Err(RpcError::said(code::LOST, Said::new("e.no_answer_in_time"))),
         };
         let v: Value = serde_json::from_str(&line)
-            .map_err(|_| RpcError::new(code::INCOMPATIBLE, "the other side does not speak this protocol"))?;
+            .map_err(|_| RpcError::said(code::INCOMPATIBLE, Said::new("e.not_this_protocol")))?;
         if let Ok(e) = serde_json::from_value::<RpcError>(v["error"].clone()) {
             return Err(e);
         }
