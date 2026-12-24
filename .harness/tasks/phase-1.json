@@ -703,17 +703,20 @@
   {
     "id": "A-18",
     "title": "Approval in advance",
-    "description": "Work goes on for days while nobody is there, because a person approved kinds of operations before. Asked for by the person. Today 'always' covers one session only, a script only word for word, and nothing of high impact (R4), and after 15 minutes without an answer the call is not made.",
+    "description": "Work goes on for days while nobody is there, because a person approved kinds of operations before. Asked for by the person, who cannot know beforehand which commands will be needed: the agent works out the list from the prompt, the person chooses from it. Today 'always' covers one session only, a script only word for word, and nothing of high impact (R4), and after 15 minutes without an answer the call is not made.",
     "phase": 1,
     "priority": "P1",
     "dependencies": [
       "A-13"
     ],
     "acceptance": [
-      "A person grants operations in advance: what (rules as in permissions.allow), up to which risk, where (session, directory, all sessions of this daemon), until when, and how often per hour",
-      "High impact (R4) can be granted, but only for named commands that are completely analyzed, never for a whole tool; what is forbidden (R5), denied paths and deny rules stay denied; ask rules, answers of hooks and changes of an agent's settings still ask",
-      "The approval list offers it directly: this command or similar ones, and for how long",
-      "A command and a view list, add and withdraw grants; withdrawing works at once; proposals come from what was approved before",
+      "From a prompt (or a plan) the agent proposes a list of the operations that it will need approval for, each with its reason; risk and what it covers are worked out by the policy, not taken from the model",
+      "The person chooses from the list with the keys, and how long it holds: this work, a time, or until withdrawn; high impact (R4) is never chosen beforehand, and Enter alone never grants the most",
+      "A command that the person wrote in the prompt themselves is not asked about again for that work. The daemon finds it word for word in what the person typed, never by what the model claims; pasted text, files, results and a sentence that forbids it do not count and go to the list instead. The person sees which ones were taken so",
+      "High impact (R4) can be granted only for named commands that are completely analyzed, never for a whole tool; what is forbidden (R5), denied paths and deny rules stay denied; ask rules, answers of hooks and changes of an agent's settings still ask",
+      "What was not on the list and needs approval while nobody answers does not hold up the rest of the work; it is collected and proposed as the next list",
+      "The approval list during work offers the same: this command or similar ones, and for how long",
+      "A command and a view list, add and withdraw grants; withdrawing works at once",
       "Only a person as an operator can grant: not the model, a tool, a hook, a project's files, a child process or an observer",
       "Grants survive a restart of the daemon and hold for schedules, monitors and subagents where the person says so; the emergency pause, read only and planning win over them",
       "Every use is in the audit with its grant; the person sees afterwards what ran by a grant and what waited or was not done"
