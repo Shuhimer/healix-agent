@@ -30,18 +30,25 @@ hooks run; nobody is there to be asked.
   project. Logs, locks and temporary files are left out only where a command does not name them.
 - The answer is about all hooks that were shown, but it is kept for each: the hook, its event
   and matcher, and what it runs. This is computed again right before each run. What is
-  unchanged goes on, and what is new or changed waits for an answer. After a pull that adds a hook,
-  the guard from before still works. The script that another hook names is no helper of this
-  one, though both are in one directory. If this one uses it all the same without naming it,
-  a new file is not noticed for it; one that was there before is.
+  unchanged goes on, and what is new or changed waits for an answer. After a pull that adds a hook
+  without a new file in a directory for hooks, the guard from before still works.
+- In such a directory every file counts for each hook that has a script there, and in
+  `.claude/hooks` and `.healix/hooks` for all, also if another hook names it. A script can load what lies beside
+  it: a new `json.py` there would run inside an allowed `guard.py`. So a new script in that directory stops
+  the guard until somebody decides, which costs a question more.
 - Only a file that a command runs counts: the program, the script of a known interpreter,
   and what `source` names. If all arguments counted, a formatter for `src/*.ts` would switch
   itself off with its first edit.
 - A list of what a shell could do would never be complete. So it is the other way round: a
-  hook has no warning only if every command in its line has a form that is fully
-  understood, with literal words, `;`, `&&`, `||`, pipes and output into files, and nothing
-  else names a file of the project. On Windows each hook of the type `command` has the
-  warning, unless it has `args`.
+  hook has no warning only if its line consists of commands with `&&`, `;` or `|` between them,
+  made of plain words and quoted strings. The only variables are `$CLAUDE_PROJECT_DIR` and
+  `$HEALIX_PROJECT_DIR` at the beginning of a path, the only redirections `2>&1` and those to and from
+  `/dev/null`. Each command is a file of the project by its path, a known interpreter with
+  a script and no option, or one of a few programs that run nothing (`echo`, `jq`, `grep`). No argument
+  names something else of the project. `cd`, `npm run`, `make` and all others have the warning.
+  On Windows each hook of the type `command` has it, unless it has `args`.
+- Apart from that, a second reader looks for what probably runs, however the line looks. What it
+  finds counts, but it takes no warning away.
 - Whoever decides sees all of each hook: the whole command on lines of its own, with
   matcher, condition, variables and headers. Nothing that a shell acts on is masked, and
   what nobody would see is made visible. If something is masked or not compared, it says so.
@@ -50,7 +57,8 @@ hooks run; nobody is there to be asked.
 - There is one answer for a directory. A no replaces the yes from before. It is always
   accepted, also if something has changed since or cannot be read.
 - An answer that cannot be read from the database is not the same as none: every call asks.
-- What such a script loads from elsewhere is not found. A script can do anything with the
+- What such a script loads from elsewhere is not found, nor what tools read by themselves,
+  such as `.npmrc`, `.yarnrc.yml` or `node_modules`. A script can do anything with the
   rights of the person; the permission says that they trust it, not that it is harmless.
 - The agent has to ask before it writes to, moves or deletes anything that counts, also new files
   in such a directory, and also where edits are accepted or it works autonomously. Commands
@@ -88,6 +96,7 @@ withdrawn and the call is judged again, by the hooks that are allowed then.
   and R4 still want a person. After the answer the call is judged again, so planning,
   read-only and the pause win. The audit log names the hook (`approval.answered`). A hook that
   fails or wants another call has not answered.
+- `agent_type` is the name of the description that a subagent was started with, or its role.
 - `Stop` and `SubagentStop` keep the work going at most three times in a turn.
 - `PreCompact` may forbid what is not urgent. If the service has refused the conversation
   as too long, it cannot. Its text stands at the end of the question for the summary, so the
@@ -132,7 +141,10 @@ withdrawn and the call is judged again, by the hooks that are allowed then.
   times and inode are the same and the last change was more than two seconds before it was
   read. Windows does not tell the time of a change that programs cannot set, so there
   the files are read each time.
-- Reading ends after eight seconds, also in its thread.
+- Reading ends after eight seconds, also in its thread. If the disk does not answer, the work goes
+  on after ten, calls for which a guard was allowed ask, and with two reads that hang no more are
+  started ([ADR 54](0054-instructions-and-subagents-of-a-project.md)).
+- An interruption while hooks are read or run does not let the call through.
 - A hook that changes files beside itself switches itself off, unless they are logs, locks
   or temporary files.
 - Between the check and the start of a program there is a moment in which a file can change.

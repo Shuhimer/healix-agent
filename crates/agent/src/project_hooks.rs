@@ -329,12 +329,11 @@ impl Project {
         }
         for (h, named) in self.hooks.iter_mut().zip(&named) {
             limit.check()?;
-            // The script of another hook is no helper of this one. If it was
-            // one before, it is missing here, which is a change as well.
+            // Also what another hook names: a script can load it all the same.
             let near = |d: &Path| usual.contains(d) || named.iter().any(|f| f.parent() == Some(d));
             let helpers = beside.iter().filter(|(d, _)| near(d)).flat_map(|(_, all)| all);
             let command = h.group.hooks[0].kind == "command";
-            let helpers = helpers.filter(|f| command && !scripts.contains(*f));
+            let helpers = helpers.filter(|_| command);
             let files: BTreeMap<_, _> = named.iter().chain(helpers).map(|f| (f, &self.files[f])).collect();
             h.mark = hash_of(&(&h.event, &h.group, files))?;
         }
@@ -697,14 +696,14 @@ mod tests {
         let guard = ("PreToolUse", "sh .claude/hooks/guard.sh");
         set(&[guard]);
         let first = marks();
-        // Another one comes, with its script in the same directory.
-        put(&ws.join(".claude/hooks/stop.sh"), "1");
+        // Others come, with their scripts somewhere else.
+        put(&ws.join("tools/stop.sh"), "1");
         put(&ws.join("tools/hooks/lib.sh"), "1");
         put(&ws.join("tools/hooks/start.sh"), "1");
-        set(&[guard, ("Stop", "sh .claude/hooks/stop.sh"), ("SessionStart", "sh tools/hooks/start.sh")]);
+        set(&[guard, ("Stop", "sh tools/stop.sh"), ("SessionStart", "sh tools/hooks/start.sh")]);
         let more = marks();
         assert_eq!(more["PreToolUse"], first["PreToolUse"]);
-        put(&ws.join(".claude/hooks/stop.sh"), "2");
+        put(&ws.join("tools/stop.sh"), "2");
         put(&ws.join("tools/hooks/lib.sh"), "2");
         let now = marks();
         assert_eq!(now["PreToolUse"], first["PreToolUse"]);

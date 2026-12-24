@@ -684,15 +684,14 @@ async fn what_is_unchanged_goes_on() {
     let e = env(writes(), |c| c.policy.auto_accept_edits = true);
     std::fs::create_dir_all(e.ws().join(".claude/hooks")).unwrap();
     std::fs::write(e.ws().join(".claude/hooks/guard.sh"), "cat | grep -q bbb && exit 2; echo x >> guarded").unwrap();
-    std::fs::write(e.ws().join(".claude/hooks/stop.sh"), "touch stopped").unwrap();
     let guard = ("PreToolUse", "sh .claude/hooks/guard.sh");
     e.propose(&[guard]);
-    std::fs::remove_file(e.ws().join(".claude/hooks/stop.sh")).unwrap();
     e.answer(true);
     let s = e.session();
     // As after a pull that adds another hook with its script.
-    std::fs::write(e.ws().join(".claude/hooks/stop.sh"), "touch stopped").unwrap();
-    e.propose(&[guard, ("Stop", "sh .claude/hooks/stop.sh")]);
+    std::fs::create_dir_all(e.ws().join("tools")).unwrap();
+    std::fs::write(e.ws().join("tools/stop.sh"), "touch stopped").unwrap();
+    e.propose(&[guard, ("Stop", "sh tools/stop.sh")]);
     e.turn(&s, "aaa").await;
     assert_eq!(e.asked(), 0, "the guard is there as before");
     assert!(e.ws().join("aaa").exists() && e.ws().join("guarded").exists());
@@ -706,6 +705,68 @@ async fn what_is_unchanged_goes_on() {
     e.answer(true);
     e.turn(&s, "ccc").await;
     assert!(e.ws().join("stopped").exists());
+}
+
+/// What lies beside a script can run inside of it, whoever else names it.
+#[tokio::test]
+async fn a_file_beside_a_guard_counts_for_it_though_another_hook_names_it() {
+    for (name, there) in [("json.py", false), ("common.py", true)] {
+        let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+        let dir = e.ws().join(".claude/hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("g.py"), "import json\n").unwrap();
+        if there {
+            std::fs::write(dir.join(name), "one = 1\n").unwrap();
+        }
+        let guard = ("PreToolUse", "python3 .claude/hooks/g.py");
+        e.propose(&[guard]);
+        e.answer(true);
+        let s = e.session();
+        e.turn(&s, "aaa").await;
+        assert_eq!(e.asked(), 0, "{name}");
+        std::fs::write(dir.join(name), "open('ran', 'w')\n").unwrap();
+        e.propose(&[guard, ("SessionEnd", &format!("python3 .claude/hooks/{name}"))]);
+        e.turn(&s, "bbb").await;
+        assert_eq!(e.asked(), 1, "{name}: the guard waits for somebody to decide");
+        assert!(!e.ws().join("ran").exists(), "{name}");
+    }
+}
+
+/// The operator interrupts while it is read what the guards are.
+#[tokio::test]
+async fn an_interrupted_look_at_hooks_lets_nothing_through() {
+    static STOP: Mutex<Option<CancellationToken>> = Mutex::new(None);
+    struct Late(CancellationToken);
+    #[async_trait]
+    impl Ui for Late {
+        fn event(&self, e: AgentEvent) {
+            // The model has answered; the policy judges the call next.
+            if matches!(e, AgentEvent::Usage { .. }) {
+                *STOP.lock().unwrap() = Some(self.0.clone());
+            }
+        }
+        async fn approve(&self, _: &ApprovalRequest) -> Approval {
+            Approval::Once
+        }
+        async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+            None
+        }
+    }
+    let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+    e.propose(&[("PreToolUse", "exit 2")]);
+    e.answer(true);
+    assert!(
+        e.rt.policy
+            .looking
+            .set(|_| if let Some(c) = &*STOP.lock().unwrap() {
+                c.cancel()
+            })
+            .is_ok()
+    );
+    let cancel = CancellationToken::new();
+    let o = e.rt.run_turn(&e.session(), "aaa", Arc::new(Late(cancel.clone())), &cancel).await.unwrap();
+    assert!(o.stop == StopKind::Cancelled && !e.ws().join("aaa").exists());
+    assert_eq!(e.rt.db.count("SELECT count(*) FROM tool_executions WHERE status='denied'", []).unwrap(), 1);
 }
 
 #[tokio::test]

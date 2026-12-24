@@ -1,20 +1,24 @@
 //! What the command of a hook runs, as far as the command itself tells it.
 //!
-//! Only a few forms are understood. Files that certainly or probably run are
-//! collected; of everything else it is only known that it is not understood.
+//! Two readers that know nothing of each other: [`plain`] takes a few forms in
+//! which nothing else can run, and refuses all others. [`Search`] collects what
+//! probably runs, however the line looks, and promises nothing.
 use crate::command::base_name;
 use crate::policy::normalize;
 use crate::rules::{roots, unwrap};
 use healix_core::brand;
 use healix_core::settings::{Hook, expand_home};
-use regex::Regex;
+use regex::{NoExpand, Regex};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-/// Of the commands in a line, and of the words in a command.
+/// Of the words in a command and the files of a pattern.
 const MAX_PARTS: usize = 200;
+/// Of one that is looked for, and of a line that is understood.
 const MAX_WORD: usize = 4096;
+/// Of what is searched.
+const MAX_LINE: usize = 64 << 10;
 
 /// Where files of the project are, with their real paths: the workspace, the
 /// main repository of a linked worktree and the repository around it.
@@ -44,188 +48,186 @@ impl Places {
 /// The files that the command of a hook runs, and whether these are certainly
 /// all that it names.
 pub fn runs(h: &Hook, at: &Places) -> (BTreeSet<PathBuf>, bool) {
-    let mut r = Runs { at, base: at.workspace.clone(), files: BTreeSet::new(), clear: true };
-    match &h.args {
+    let mut s = Search { at, base: at.workspace.clone(), files: BTreeSet::new() };
+    let commands = match &h.args {
         Some(args) => {
-            let all = std::iter::once(&h.command).chain(args);
-            let all: Vec<String> = all.map(|a| a.replace("${CLAUDE_PROJECT_DIR}", WORKSPACE)).collect();
-            r.command(&all);
+            let dir = at.workspace.to_string_lossy();
+            let all = std::iter::once(&h.command).chain(args).take(MAX_PARTS + 1);
+            let all: Vec<String> = all.map(|a| a.replace("${CLAUDE_PROJECT_DIR}", &dir)).collect();
+            s.command(&all);
+            let odd = |a: &String| a.len() > MAX_WORD || a.contains(char::is_control);
+            (all.len() <= MAX_PARTS && !all.iter().any(odd)).then_some(vec![all])
         }
-        None => r.line(&h.command),
-    }
-    let clear = r.clear && !r.files.is_empty();
-    (r.files, clear)
+        None => {
+            s.line(&h.command);
+            plain(&h.command, at)
+        }
+    };
+    let known: Option<Vec<_>> = commands.and_then(|all| all.iter().map(|words| only_runs(words, at)).collect());
+    let clear = known.as_ref().is_some_and(|k| k.iter().any(Option::is_some));
+    s.files.extend(known.into_iter().flatten().flatten());
+    (s.files, clear)
 }
 
-/// What stands for a directory until it is known which one that is.
-const WORKSPACE: &str = "\u{1}";
-const HERE: &str = "\u{2}";
-const TOP: &str = "\u{3}";
-fn is_mark(c: char) -> bool {
-    matches!(c, '\u{1}'..='\u{3}')
-}
-
-fn marked(line: &str) -> String {
-    static FORMS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
-        let own = brand::env_name("PROJECT_DIR");
-        let form = |names: &str| {
-            let more = if cfg!(windows) { format!(r"|\$env:(?:{names})\b|%(?:{names})%") } else { String::new() };
-            Regex::new(&format!(r"\$\{{(?:{names})\}}|\$(?:{names})\b{more}")).expect("static pattern")
-        };
-        let top = Regex::new(r"\$\(git rev-parse --show-toplevel\)").expect("static pattern");
-        [(form(&format!("CLAUDE_PROJECT_DIR|{own}")), WORKSPACE), (form("PWD"), HERE), (top, TOP)]
+/// The commands of a line, if it has nothing but plain words, quoted strings
+/// and what separates commands. The shells of Windows have other rules.
+fn plain(line: &str, at: &Places) -> Option<Vec<Vec<String>>> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        let dir = format!(r"\$(?:N\b|\{{N\}})").replace('N', &format!("(?:{})", names()));
+        let word = r#"(?:[\w./:,=@%+-]|'[^'\p{Cc}]*'|"[^"$`\\\p{Cc}]*")"#;
+        let form = format!(
+            r#"^[ \t]*(?:(?<end>&&|;|\|)|(?<quiet>2>&1|[12]?>/dev/null|</dev/null)|(?<dir>{dir}|"{dir}(?<in>[^"$`\\\p{{Cc}}]*)")?(?<rest>{word}*))"#
+        );
+        Regex::new(&form).expect("static pattern")
     });
-    FORMS.iter().fold(line.to_string(), |s, (form, mark)| form.replace_all(&s, *mark).into_owned())
-}
-
-/// The simple commands of a line for a shell, and whether a shell certainly
-/// reads it like that. With each command, whether what follows runs after it in
-/// the same shell. `breaks`: a directory of the project falls into words.
-fn split(line: &str, breaks: bool) -> (Vec<(Vec<String>, bool)>, bool) {
-    let (mut all, mut words, mut clear) = (vec![], vec![], true);
-    let mut word: Option<String> = None;
-    // The next word is where output goes.
-    let mut target = false;
-    let mut it = line.chars().peekable();
-    loop {
-        let c = it.next();
-        if c.is_none_or(|c| " \t\n;&|<>()`".contains(c))
-            && let Some(w) = word.take()
-        {
-            let descriptor = matches!(c, Some('<' | '>')) && w.chars().all(|c| c.is_ascii_digit());
-            if !descriptor && !std::mem::take(&mut target) {
-                words.push(w);
-            }
-        }
-        match c {
-            Some(' ' | '\t') => {}
-            // `&> file`
-            Some('&') if it.peek() == Some(&'>') => {}
-            None | Some('\n' | ';' | '&' | '|' | '(' | ')' | '`') => {
-                let twice = matches!(c, Some('&' | '|')) && it.next_if(|n| Some(*n) == c).is_some();
-                clear &= match c {
-                    Some('&') => twice,
-                    c => !matches!(c, Some('(' | ')' | '`')),
-                };
-                if !words.is_empty() {
-                    all.push((std::mem::take(&mut words), matches!(c, None | Some('\n' | ';' | '&'))));
-                }
-                target = false;
-                if c.is_none() {
-                    return (all, clear);
-                }
-            }
-            Some('>') => {
-                while it.next_if(|c| ">&|".contains(*c)).is_some() {}
-                target = true;
-            }
-            // A shell may run what it reads there.
-            Some('<') => {
-                while it.next_if(|c| "<>&".contains(*c)).is_some() {}
-                clear = false;
-                all.push((std::mem::take(&mut words), false));
-                words.push(".".into());
-            }
-            Some('#') if word.is_none() => while it.next_if(|c| *c != '\n').is_some() {},
-            Some('\'') => {
-                let word = word.get_or_insert_default();
-                loop {
-                    match it.next() {
-                        Some('\'') => break,
-                        Some(c) => {
-                            clear &= !is_mark(c);
-                            word.push(c);
-                        }
-                        None => {
-                            clear = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            Some('"') => {
-                let word = word.get_or_insert_default();
-                loop {
-                    match it.next() {
-                        Some('"') => break,
-                        Some('\\') => match it.next_if(|c| "$`\"\\\n".contains(*c)) {
-                            Some('\n') => {}
-                            Some(c) => word.push(c),
-                            None => {
-                                clear &= !it.peek().is_some_and(|c| is_mark(*c));
-                                word.push('\\');
-                            }
-                        },
-                        Some(c) => {
-                            clear &= !matches!(c, '$' | '`');
-                            word.push(c);
-                        }
-                        None => {
-                            clear = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            Some('\\') if !cfg!(windows) => match it.next() {
-                Some('\n') | None => {}
-                Some(c) => {
-                    clear &= !is_mark(c);
-                    word.get_or_insert_default().push(c);
-                }
-            },
-            Some(c) => {
-                clear &= !"$*?[]{}~".contains(c) && !(c.is_whitespace() || is_mark(c) && breaks);
-                word.get_or_insert_default().push(c);
-            }
-        }
+    let dir = at.workspace.to_string_lossy();
+    if cfg!(windows) || line.len() > MAX_WORD {
+        return None;
     }
+    let (mut all, mut words, mut left) = (vec![], vec![], line.trim_end_matches([' ', '\t']));
+    while !left.is_empty() {
+        let c = TOKEN.captures(left)?;
+        left = &left[c[0].len()..];
+        let part = |n: &str| c.name(n).map_or("", |m| m.as_str());
+        if c.name("end").is_some() {
+            all.push(std::mem::take(&mut words));
+            continue;
+        }
+        // Whatever goes on here is part of the word, and nothing known.
+        if !left.is_empty() && !left.starts_with([' ', '\t', ';', '|', '&', '<', '>']) {
+            return None;
+        }
+        if c.name("quiet").is_some() {
+            continue;
+        }
+        let mut word = part("in").to_string();
+        let mut quote = None;
+        for c in part("rest").chars() {
+            match quote {
+                Some(q) if q == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                _ => word.push(c),
+            }
+        }
+        if c.name("dir").is_some() {
+            let odd = |c: char| c.is_whitespace() || "*?[]\\".contains(c);
+            if !word.starts_with('/') || !part("dir").starts_with('"') && dir.contains(odd) {
+                return None;
+            }
+            word.insert_str(0, &dir);
+        } else if part("rest").is_empty() {
+            return None;
+        }
+        words.push(word);
+    }
+    all.push(words);
+    Some(all)
 }
 
-struct Runs<'a> {
+fn names() -> String {
+    format!("CLAUDE_PROJECT_DIR|{}", brand::env_name("PROJECT_DIR"))
+}
+
+/// `python3.12` is `python`.
+fn kind(program: &str) -> String {
+    base_name(program).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').into()
+}
+const INTERPRETERS: [&str; 10] = ["sh", "bash", "dash", "zsh", "ksh", "python", "node", "ruby", "perl", "php"];
+const MORE: [&str; 5] = ["pwsh", "powershell", "tsx", "bun", "deno"];
+
+fn is_path(program: &str) -> bool {
+    let system = ["/bin/", "/usr/bin/"].iter().any(|d| program.strip_prefix(d).is_some_and(|n| !n.contains('/')));
+    program.contains(std::path::is_separator) && !system
+}
+
+/// The file that a command runs, or `Some(None)` if it runs none. `None`: it
+/// may run something that is not known.
+fn only_runs(words: &[String], at: &Places) -> Option<Option<PathBuf>> {
+    let (program, args) = words.split_first()?;
+    let kind = kind(program);
+    let interprets = INTERPRETERS.contains(&&*kind);
+    let (runs, args) = if is_path(program) {
+        // `X=a/b` before a command is none.
+        (Some(program).filter(|p| !interprets && !MORE.contains(&&*kind) && !p.contains('='))?, args)
+    } else if interprets {
+        let (script, args) = args.split_first()?;
+        (Some(script).filter(|s| s.contains(['/', '.']) && !s.starts_with(['-', '+']))?, args)
+    } else {
+        return match &*kind {
+            "echo" | "printf" | "true" | "false" | "exit" => Some(None),
+            "cat" | "grep" | "jq" | "test" => only_data(args, at).then_some(None),
+            _ => None,
+        };
+    };
+    let file = at.real(&at.workspace, runs).filter(|p| p.is_file());
+    file.filter(|_| only_data(args, at)).map(Some)
+}
+
+/// Arguments that name something of the project may be run by the program.
+fn only_data(args: &[String], at: &Places) -> bool {
+    !args.iter().any(|a| {
+        let parts = [Some(&a[..]), a.split_once('=').map(|p| p.1), a.strip_prefix('-').and_then(|a| a.get(1..))];
+        let mut parts = parts.into_iter().flatten().filter(|p| !p.is_empty());
+        parts.any(|p| at.real(&at.workspace, p).is_some_and(|p| p.exists()))
+    })
+}
+
+struct Search<'a> {
     at: &'a Places,
     /// Where relative names begin.
     base: PathBuf,
     files: BTreeSet<PathBuf>,
-    clear: bool,
 }
-impl Runs<'_> {
+impl Search<'_> {
     fn line(&mut self, line: &str) {
-        let odd = |c: char| c.is_whitespace() || "*?[]\\".contains(c);
-        let breaks = [&self.at.workspace, &self.at.top].iter().any(|d| d.to_string_lossy().contains(odd));
-        let (commands, clear) = split(&marked(line), breaks);
-        // The rules of the shells of Windows are others.
-        self.clear &= clear && !cfg!(windows) && !line.contains(is_mark) && commands.len() <= MAX_PARTS;
-        let mut first = true;
-        for (words, goes_on) in commands.into_iter().take(MAX_PARTS) {
-            // `cd sub && ./check.sh`
-            if words.first().is_some_and(|w| w == "cd") {
-                let to = words.get(1).filter(|_| words.len() == 2).map(|w| self.place(w));
-                let to = to.and_then(|w| self.at.real(&self.base, &w)).filter(|d| d.is_dir());
-                self.clear &= first && goes_on && to.is_some();
-                self.base = to.unwrap_or_else(|| self.base.clone());
-                continue;
+        static FORMS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+            let form = |n: &str| Regex::new(&format!(r"\$\{{(?:{n})\}}|\$(?:{n})\b|\$env:(?:{n})\b|%(?:{n})%"));
+            let top = Regex::new(r"\$\(git rev-parse --show-toplevel\)");
+            [form(&names()), form("PWD"), top].map(|r| r.expect("static pattern"))
+        });
+        let dirs = [self.at.workspace.to_string_lossy(), ".".into(), self.at.top.to_string_lossy()];
+        let line: String = line.chars().take(MAX_LINE).collect();
+        let line = FORMS.iter().zip(&dirs).fold(line, |l, (f, d)| f.replace_all(&l, NoExpand(d)).into_owned());
+        let (mut words, mut word) = (vec![], String::new());
+        // `out`: the next word is where output goes.
+        let (mut quote, mut out, mut before) = (None, false, ' ');
+        for c in line.chars().chain(['\n']) {
+            match quote {
+                _ if before == '\\' && quote != Some('\'') && !cfg!(windows) => {
+                    word.push(c);
+                    before = ' ';
+                    continue;
+                }
+                _ if c == '\\' && quote != Some('\'') && !cfg!(windows) => {}
+                Some(q) if q == c => quote = None,
+                Some(_) => word.push(c),
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None if before == '>' && matches!(c, '&' | '|') => {}
+                None if " \t\n;&|()<>`".contains(c) => {
+                    if !word.is_empty() && !std::mem::replace(&mut out, false) {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    word.clear();
+                    if !matches!(c, ' ' | '\t' | '>') {
+                        self.command(&std::mem::take(&mut words));
+                    }
+                    out = c == '>' || out && matches!(c, ' ' | '\t');
+                    // A shell may run what it reads there.
+                    if c == '<' {
+                        words.push(".".into());
+                    }
+                }
+                None => word.push(c),
             }
-            first = false;
-            self.command(&words);
+            before = c;
         }
-    }
-
-    /// The word with its directories. One that is too long for a path is empty.
-    fn place(&mut self, word: &str) -> String {
-        let marks = [(WORKSPACE, &self.at.workspace), (HERE, &self.base), (TOP, &self.at.top)];
-        let few = word.len() <= MAX_WORD && word.chars().filter(|c| is_mark(*c)).count() <= 2;
-        self.clear &= few;
-        if !few {
-            return String::new();
-        }
-        marks.iter().fold(word.to_string(), |w, (m, dir)| w.replace(m, &dir.to_string_lossy()))
+        // A string that does not end.
+        words.push(word);
+        self.command(&words);
     }
 
     fn command(&mut self, words: &[String]) {
-        let all: Vec<String> = words.iter().take(MAX_PARTS).map(|w| self.place(w)).collect();
-        self.clear &= words.len() <= MAX_PARTS;
-        let mut words = &all[..];
+        let mut words = &words[..words.len().min(MAX_PARTS)];
         // What stands before a command, such as `then`, `X=1` or `timeout 5`.
         while let Some(inner) = match words {
             [w, rest @ ..] if ["if", "then", "elif", "else", "while", "until", "do", "!", "{"].contains(&&w[..]) => {
@@ -233,66 +235,48 @@ impl Runs<'_> {
             }
             _ => unwrap(words, true),
         } {
-            self.clear = false;
             words = inner;
         }
         let Some((program, args)) = words.split_first() else { return };
-        // `python3.12`
-        let name = base_name(program);
-        let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        let interprets = ["sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "python", "node", "ruby", "perl"]
-            .contains(&name)
-            || ["php", "tsx", "bun", "deno"].contains(&name);
-        let system = ["/bin/", "/usr/bin/"].iter().any(|d| program.strip_prefix(d).is_some_and(|n| !n.contains('/')));
-        if program.contains(['/', '\\']) && !system {
+        let (kind, first) = (kind(program), args.first().map_or("", String::as_str));
+        let interprets = INTERPRETERS.iter().chain(&MORE).any(|i| *i == kind);
+        if is_path(program) {
             let mut files = self.find(program);
-            self.clear &= !files.is_empty() && !interprets;
             // An interpreter from elsewhere is no part of the project.
             files.retain(|f| !interprets || self.at.within(f));
             self.files.extend(files);
-            if !interprets {
-                return self.only_data(args);
-            }
         }
-        match name {
-            _ if program == "." || name == "source" => {
-                self.clear &= args.first().is_some_and(|a| a.contains('/'));
-                self.script(args);
+        match &*kind {
+            "cd" => {
+                let to = self.at.real(&self.base, first).filter(|d| d.is_dir());
+                self.base = to.unwrap_or_else(|| self.base.clone());
             }
-            "sh" | "bash" | "dash" | "zsh" | "ksh" if args.first().is_some_and(|a| a == "-c") => {
-                self.clear = false;
+            "sh" | "bash" | "dash" | "zsh" | "ksh" if first == "-c" => {
                 args.get(1).into_iter().for_each(|a| self.line(a));
             }
-            "python" if args.first().is_some_and(|a| a == "-m") => self.module(&args[1..]),
+            "python" if first == "-m" => self.module(args.get(1).map_or("", String::as_str)),
             // These run what another file says.
-            "npm" | "pnpm" | "yarn" => {
-                let script = args.first().is_some_and(|a| matches!(&a[..], "run" | "run-script" | "test"));
-                self.recipes(&["package.json"], args, script);
-            }
-            "make" => self.recipes(&["Makefile", "makefile", "GNUmakefile"], args, true),
-            "just" => self.recipes(&["justfile", "Justfile", ".justfile"], args, true),
-            _ if interprets => self.script(args),
-            // These run nothing.
-            "echo" | "printf" | "true" | "false" | ":" | "exit" => {}
-            "cat" | "grep" | "jq" | "test" => self.only_data(args),
-            _ => self.clear = false,
+            "npm" | "pnpm" | "yarn" => self.recipes(&["package.json"]),
+            "make" => self.recipes(&["Makefile", "makefile", "GNUmakefile"]),
+            "just" => self.recipes(&["justfile", "Justfile", ".justfile"]),
+            "bun" | "deno" if !self.script(args) => self.recipes(&["package.json", "deno.json", "deno.jsonc"]),
+            _ if interprets || program == "." || kind == "source" => drop(self.script(args)),
+            _ => {}
         }
     }
 
     /// The files that a word means where a program is expected. Interpreters
     /// add endings and names by themselves.
-    fn find(&mut self, word: &str) -> Vec<PathBuf> {
+    fn find(&self, word: &str) -> Vec<PathBuf> {
         const ENDINGS: [&str; 10] = ["js", "mjs", "cjs", "ts", "py", "rb", "ps1", "cmd", "bat", "exe"];
-        if word.is_empty() || word.starts_with('-') {
+        if word.is_empty() || word.starts_with('-') || word.len() > MAX_WORD {
             return vec![];
         }
-        let bases = std::iter::once(&self.base).chain(&self.at.roots);
-        for (i, base) in bases.enumerate() {
+        for base in std::iter::once(&self.base).chain(&self.at.roots) {
             let Some(p) = self.at.real(base, word) else { continue };
             let mut found: Vec<PathBuf> = if p.is_file() {
                 vec![p]
             } else if p.is_dir() {
-                self.clear = false;
                 let inner = ["index.js", "index.mjs", "index.cjs", "index.ts", "package.json", "__main__.py"];
                 inner.iter().map(|f| p.join(f)).collect()
             } else if let Some(i) = word.find(['*', '?', '[']) {
@@ -305,8 +289,6 @@ impl Runs<'_> {
             };
             found.retain(|f| f.is_file());
             if !found.is_empty() {
-                // Only what lies where the command runs is what it means.
-                self.clear &= i == 0;
                 return found;
             }
         }
@@ -314,58 +296,35 @@ impl Runs<'_> {
     }
 
     /// The script of an interpreter: its first argument, or the one after options.
-    fn script(&mut self, args: &[String]) {
+    fn script(&mut self, args: &[String]) -> bool {
         for (i, a) in args.iter().enumerate() {
             let files = self.find(a);
-            if files.is_empty() {
-                // That is the script, only not here. `bun run a.ts`
-                if i == 0 && !a.starts_with('-') && a != "run" {
-                    break;
-                }
-                continue;
-            }
+            let first = i == 0 && !a.starts_with('-') && a != "run";
+            let found = !files.is_empty();
             self.files.extend(files);
-            if i == 0 {
-                return self.only_data(&args[1..]);
-            }
-            self.clear = false;
             // `node --require ./a.js ./b.js`
-            if !args[i - 1].starts_with('-') {
-                return;
+            if first || found && !args[i.max(1) - 1].starts_with('-') {
+                return found;
             }
         }
-        self.clear = false;
+        false
     }
 
     /// `python -m tools.check`. A package runs its `__init__.py` before that.
-    fn module(&mut self, args: &[String]) {
-        let Some((name, rest)) = args.split_first() else { return self.clear = false };
+    fn module(&mut self, name: &str) {
         let p = self.base.join(name.replace('.', "/"));
         let mut found = vec![p.with_extension("py"), p.join("__main__.py")];
         found.retain(|f| f.is_file());
-        self.clear &= !found.is_empty();
         if !found.is_empty() {
             let packages = p.ancestors().take_while(|d| *d != self.base);
             found.extend(packages.map(|d| d.join("__init__.py")).filter(|f| f.is_file()));
         }
         self.files.extend(found.iter().map(|f| normalize(f)));
-        self.only_data(rest);
     }
 
-    fn recipes(&mut self, files: &[&str], args: &[String], understood: bool) {
-        let found: Vec<PathBuf> = files.iter().map(|f| self.base.join(f)).filter(|f| f.is_file()).collect();
-        self.clear &= understood && !found.is_empty() && !args.iter().any(|a| a.starts_with('-') || a.contains('='));
-        self.files.extend(found.iter().map(|f| normalize(f)));
-        self.only_data(args);
-    }
-
-    /// Arguments that name something of the project may be run by the program.
-    fn only_data(&mut self, args: &[String]) {
-        for a in args {
-            let parts = [Some(&a[..]), a.split_once('=').map(|p| p.1), a.strip_prefix('-').and_then(|a| a.get(1..))];
-            let mut parts = parts.into_iter().flatten().filter(|p| !p.is_empty());
-            self.clear &= !parts.any(|p| self.at.real(&self.base, p).is_some_and(|p| p.exists()));
-        }
+    fn recipes(&mut self, files: &[&str]) {
+        let found = files.iter().map(|f| self.base.join(f)).filter(|f| f.is_file());
+        self.files.extend(found.map(|f| normalize(&f)));
     }
 }
 
@@ -415,17 +374,13 @@ mod tests {
         let abs = format!("sh '{}'", d.path().join("a.sh").display());
         for (command, files) in [
             ("sh ./a.sh", &["a.sh"][..]),
-            ("./a.sh --strict \"two words\" >> out.log 2>&1", &["a.sh"]),
+            ("./a.sh --strict \"two words\" >/dev/null 2>&1", &["a.sh"]),
             (&abs, &["a.sh"]),
-            ("sh \"$CLAUDE_PROJECT_DIR\"/a.sh && sh \"${PWD}/evil.sh\"", &["a.sh", "evil.sh"]),
-            ("cd sub && cd deep; sh d.sh", &["sub/deep/d.sh"]),
-            ("cd sub && sh \"$PWD\"/c.sh", &["sub/c.sh"]),
-            (r"sh my\ dir/b.sh # as always", &["my dir/b.sh"]),
-            ("jq -r .tool_input.file_path | /usr/bin/python3 tools/check.py", &["tools/check.py"]),
-            ("python3 -m tools.check --fast", &["tools/__init__.py", "tools/check.py"]),
-            ("node ./x", &["x.js"]),
-            ("make check", &["Makefile"]),
-            ("npm run lint || exit 2", &["package.json"]),
+            ("sh \"$CLAUDE_PROJECT_DIR\"/a.sh && sh \"${CLAUDE_PROJECT_DIR}/evil.sh\"", &["a.sh", "evil.sh"]),
+            ("sh \"$HEALIX_PROJECT_DIR/my dir/b.sh\"", &["my dir/b.sh"]),
+            ("jq -r .tool_input.file_path 2>/dev/null | /usr/bin/python3 tools/check.py", &["tools/check.py"]),
+            ("bin/chk; echo 'it is done'", &["bin/chk"]),
+            ("node ./x.js </dev/null", &["x.js"]),
         ] {
             assert_eq!(
                 all(d.path(), command, None),
@@ -481,12 +436,51 @@ mod tests {
             "sh \u{1}/a.sh",
             "sh ~/a.sh; sh a.sh",
             "/opt/x/check.sh",
+            // Understood once, and not worth the risk.
+            "cd sub && cd deep; sh d.sh",
+            "cd sub && sh \"$PWD\"/c.sh",
+            r"sh my\ dir/b.sh",
+            "sh a.sh # as always",
+            "sh a.sh > out.log",
+            "python3 -m tools.check --fast",
+            "node ./x",
+            "make check",
+            "npm run lint || exit 2",
+            // From reviews.
+            "cd 'my dir' && sh $PWD/b.sh",
+            "cd sub && cd .. && sh a.sh",
+            "cd sub/.. && sh a.sh",
+            "cd sub && cd - && sh a.sh",
+            "cd sub && sh \"$(git rev-parse --show-toplevel)/a.sh\"",
+            "sh a.sh; echo hi &>o ./evil.sh",
+            "sh a.sh; bun run lint",
+            "sh a.sh; yarn run evil",
+            "sh a.sh; deno task lint",
+            "sh a.sh\u{1}",
+            "sh a.sh '\u{1}'",
+            "sh a.sh \"\u{2}/evil.sh\"",
+            // What is nearly one of the forms.
+            "sh a.sh 2>/dev/nullx",
+            "sh a.sh 2>&1x",
+            "sh a.sh >&2",
+            "sh a.sh || true",
+            "sh a.sh\n./evil.sh",
+            "sh $CLAUDE_PROJECT_DIRx/a.sh; sh a.sh",
+            "sh a.sh; sh x$CLAUDE_PROJECT_DIR/a.sh",
+            "sh a.sh; sh \"x$CLAUDE_PROJECT_DIR/a.sh\"",
+            "sh a.sh; sh ${CLAUDE_PROJECT_DIR}x/a.sh",
+            "X=./evil.sh sh a.sh",
+            "sh a.sh; X=./evil.sh",
+            "sh a.sh; ;",
+            "sh a.sh; node inspect evil",
             "echo hi",
             "",
         ] {
             assert!(!all(d.path(), command, None).1, "{command}");
         }
-        assert!(!all(d.path(), "node", Some(&["-r", "./x.js"])).1);
+        for args in [&["-r", "./x.js"][..], &["./x.js", "\u{1}/evil.sh"], &["\u{1}/x.js"]] {
+            assert!(!all(d.path(), "node", Some(args)).1, "{args:?}");
+        }
     }
 
     /// Otherwise a formatter would switch itself off by its own work.
@@ -511,6 +505,10 @@ mod tests {
             ("node -r ./x.js src/main.ts", &["src/main.ts", "x.js"]),
             (". ./a.sh", &["a.sh"]),
             ("bun run src/main.ts", &["src/main.ts"]),
+            ("bun run lint", &["package.json"]),
+            ("sh a.sh; echo hi &>o ./evil.sh", &["a.sh", "evil.sh"]),
+            ("sh a.sh 2>&1; ./evil.sh", &["a.sh", "evil.sh"]),
+            ("cd 'my dir' && sh $PWD/b.sh", &["my dir/b.sh"]),
         ] {
             assert_eq!(all(d.path(), command, None).0, files, "{command}");
         }

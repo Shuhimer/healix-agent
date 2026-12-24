@@ -249,9 +249,12 @@ healix hooks allow      # or forbid; in a conversation /hooks allow
 Your yes counts for exactly these hooks, for the files of the project that their
 commands run and for everything in `.claude/hooks`, `.healix/hooks` and a directory for
 hooks that a script is in. A hook that is new or has changed does not run until you decide
-again; the others go on. Files that a script loads from elsewhere are not found, so read it.
-The list warns if a command is more than simple calls of programs and scripts, because
-then not all that it runs may be compared. You can always say no. The files may have 4 MiB together. The agent asks before it
+again; the others go on. A new file in a directory for hooks concerns every hook with a script there.
+Not noticed is a change of files that a script loads from elsewhere, or that tools load by
+themselves, such as `.npmrc`, `.yarnrc.yml` or `node_modules`; so read what runs.
+The list warns if a command is more than simple calls of scripts by their path, such as
+`sh "$CLAUDE_PROJECT_DIR"/check.sh`, because then not all that it runs may be compared. That
+includes `npm run`, `make` and `cd`. You can always say no. The files may have 4 MiB together. The agent asks before it
 writes to any of these places, also with edits accepted.
 
 Hooks of a project can forbid, ask and add text, but never allow. As long as you have

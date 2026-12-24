@@ -123,6 +123,7 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+const CANCELLED: &str = "NOT EXECUTED: cancelled by the operator.";
 const REFUSED: &str = "DENIED by policy";
 
 /// What the model hears of a call that the policy denied.
@@ -755,7 +756,7 @@ impl Runtime {
             Ok(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) })
         };
         if cancel.is_cancelled() {
-            return fail(call, "NOT EXECUTED: cancelled by the operator.".into());
+            return fail(call, CANCELLED.into());
         }
         let Some(tool) = self.registry.get(&call.name, &s.workspace) else {
             let near: Vec<String> =
@@ -847,6 +848,8 @@ impl Runtime {
             Decision::Deny { reason } => Some(refusal(&reason, s)),
             _ => None,
         });
+        // Hooks that were interrupted have not said that it may run.
+        let denied = denied.or_else(|| cancel.is_cancelled().then(|| CANCELLED.into()));
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;
