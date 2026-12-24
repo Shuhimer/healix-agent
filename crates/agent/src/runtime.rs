@@ -511,10 +511,7 @@ impl Runtime {
             }
             if cut && continued < 3 {
                 continued += 1;
-                self.sessions.append(
-                    &s.id,
-                    &Message::notice(CUT),
-                )?;
+                self.sessions.append(&s.id, &Message::notice(CUT))?;
                 continue;
             }
             if calls.is_empty() {

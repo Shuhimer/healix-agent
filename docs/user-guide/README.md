@@ -54,7 +54,9 @@ terminals on Windows keep Ctrl+V for pasting text; Alt+V does the same there. In
 input it is one word, `[Image #1]`: delete the word and the picture does not go
 along. Text in the clipboard is inserted as text. The clipboard is read only when
 you press the key. This also works in a session on another host that runs this
-version. It does not work if you started HEALIX in an SSH session, because then the
+version. A prompt that you bring back with the arrows has its pictures as long as
+this conversation is open; if a picture is missing, HEALIX says so before it sends the
+prompt. It does not work if you started HEALIX in an SSH session, because then the
 clipboard is on the other side; copy the file there and write its `@path`. Linux
 needs `wl-clipboard` or `xclip`. The pictures of one prompt may have 11 MB together.
 

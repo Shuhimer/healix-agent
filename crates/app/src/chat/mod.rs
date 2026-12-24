@@ -1543,9 +1543,7 @@ impl Chat<'_> {
         let given = self.given();
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
-                Ok(v) => {
-                    Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given)
-                }
+                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given),
                 Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });

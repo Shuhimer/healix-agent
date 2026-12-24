@@ -505,15 +505,18 @@ mod tests {
         let (line, link) = over(100_000, 500_000).await;
         let e = link.act("task.submit", json!({"data": "x".repeat(2_000_000)})).await.unwrap_err();
         assert_eq!((e.code, e.data["mb"].as_str()), (code::UNSENT, Some("2.0")), "{e}");
-        assert_eq!(line.opened.load(Ordering::Relaxed), 3);
+        // The link may be up again already.
+        assert!((3..=4).contains(&line.opened.load(Ordering::Relaxed)));
 
         // Without a long request nothing takes longer than before.
         let (line, link) = over(100_000, 400).await;
-        let t = tokio::time::Instant::now();
         let mut state = link.watch_state();
+        state.wait_for(|s| *s == LinkState::Degraded).await.unwrap();
+        let t = tokio::time::Instant::now();
         while line.opened.load(Ordering::Relaxed) < 2 {
             state.changed().await.unwrap();
         }
-        assert!(t.elapsed() <= Duration::from_secs(120), "{:?}", t.elapsed());
+        // Two more pings, of which each may take as long as the pause before.
+        assert!(t.elapsed() <= Duration::from_secs(61), "{:?}", t.elapsed());
     }
 }

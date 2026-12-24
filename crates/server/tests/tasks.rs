@@ -3,9 +3,10 @@ mod common;
 use common::*;
 use healix_client::Role;
 use healix_core::config::{CommandRule, Profile};
-use healix_server::Mode;
+use healix_server::{Mode, Server};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn sleep_risk(risk: &str) -> CommandRule {
     let program = if cfg!(windows) { "ping" } else { "sleep" };
@@ -455,10 +456,15 @@ async fn pictures_come_with_a_prompt() {
 
 #[tokio::test]
 async fn an_interruption_neither_loses_nor_repeats_a_picture() {
-    for lost in [false, true] {
+    // Whether the prompt joins another one, and what became of the picture.
+    for (join, then, seen) in
+        [(false, "", 2), (false, "lost", 2), (false, "compacted", 1), (true, "", 2), (true, "lost", 2)]
+    {
         let h = Host::new(
             json!([
-                {"when": "job", "step": 0, "tool_calls": [call("exec", sleeper(2))]},
+                {"when": "before", "text": "I see {{images}} of them."},
+                {"when": "first", "step": 0, "tool_calls": [call("exec", sleeper(1))]},
+                {"when": "job", "step": 0, "tool_calls": [call("exec", sleeper(4))]},
                 {"when": "job", "step": 1, "text": "I see {{images}} of them."}
             ]),
             |c| c.policy.commands.push(sleep_risk("R0")),
@@ -468,19 +474,62 @@ async fn an_interruption_neither_loses_nor_repeats_a_picture() {
         let sid = id(&act(&l, "session.create", json!({"cwd": h.a(), "name": "work"})).await);
         let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
         let image = json!({"name": "[Image #1]", "data": healix_platform::shell::base64(&png)});
-        let p = json!({"session": sid, "prompt": "job", "background": true, "images": [image]});
-        let t = act(&l, "task.submit", p).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        s.shutdown().await;
-        if lost {
-            // As if the program had ended right after the prompt was stored.
-            let n = s.rt.db.exec("DELETE FROM messages WHERE body LIKE '%image/png%'", []).unwrap();
-            assert_eq!(n, 1);
+        let submit = async |prompt: &str, join: bool, images: Value| {
+            let p = json!({"session": sid, "prompt": prompt, "background": true, "join": join, "images": images});
+            id(&act(&l, "task.submit", p).await)
+        };
+        // The same picture was there before, which must not hide this one.
+        until(&l, &submit("before", false, json!([image])).await, &["completed"]).await;
+        let mut t = String::new();
+        if join {
+            t = submit("first", false, json!([])).await;
+            until(&l, &t, &["running"]).await;
         }
+        let with = submit("job", join, json!([image])).await;
+        if !join {
+            t = with;
+        }
+        let pictures = |s: &Arc<Server>| {
+            let sql = "SELECT max(seq) AS last, count(*) AS n FROM messages WHERE body LIKE '%image/png%'";
+            let r = s.rt.db.row(sql, []).unwrap().unwrap();
+            (r["last"].as_i64(), r["n"].as_i64().unwrap())
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        while pictures(&s).1 < 2 {
+            assert!(Instant::now() < end, "{join} {then}: the picture never came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        s.shutdown().await;
+        // As if the program had ended right after the prompt was stored, or
+        // as if the conversation had been shortened.
+        let last = pictures(&s).0;
+        let change = match then {
+            "lost" => "DELETE FROM messages WHERE seq=?1",
+            "compacted" => "UPDATE messages SET active=0 WHERE seq=?1",
+            _ => "UPDATE messages SET active=1 WHERE seq=?1",
+        };
+        assert_eq!(s.rt.db.exec(change, [last]).unwrap(), 1);
         drop((l, s));
         let s = h.start(Mode::Daemon).await;
         let l = link(&s, "b", Role::Operator).await;
-        let t = until(&l, &id(&t), &["completed"]).await;
-        assert_eq!(t["result"], "I see 1 of them.", "lost: {lost}");
+        let t = until(&l, &t, &["completed"]).await;
+        assert_eq!(t["result"], format!("I see {seen} of them."), "{join} {then}");
+        assert_eq!(pictures(&s).1, 2, "{join} {then}");
     }
+}
+
+#[tokio::test]
+async fn numbers_of_pictures_are_known_to_whoever_comes_later() {
+    let h = Host::new(json!([{"when": "", "text": "Yes."}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a(), "name": "work"})).await);
+    let last =
+        async || get(&l, "session.attach", json!({"session": sid, "mode": "interactive"})).await["pictures"].clone();
+    assert_eq!(last().await, 0);
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "see [Image #4] and [Image #2]"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    // Also after the person went back to before it.
+    s.rt.db.exec("DELETE FROM messages", []).unwrap();
+    assert_eq!(last().await, 4);
 }

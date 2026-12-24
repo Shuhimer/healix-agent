@@ -26,7 +26,9 @@ Copying:
   they could act. Everything else stays exact.
 - `/copy` reads the stored messages of the daemon (`session.history`) and not its
   events. They follow a conversation that went back or was branched, and exist in
-  daemons that are older. A step that only calls a tool is no answer.
+  daemons that are older. An answer is what ends a turn: what the agent says before it
+  calls a tool does not count, and parts that the output limit has cut are joined
+  without anything between them. A cut answer counts when the work has stopped.
 - Conversation and dashboard use one function, `clipboard::copy`.
 
 Pictures:
@@ -36,6 +38,12 @@ Pictures:
 - A word such as `[Image #1]` takes the place in the input at once, so that what is
   typed meanwhile stands behind it. Enter waits until the content is there. If it
   is text, that is inserted; if there is none, the word goes and a message says why.
+- A word belongs to the text it was put into. Numbers go on for as long as the
+  conversation does, also in later visits, and the history of prompts notes in which
+  conversation a prompt with pictures was written. Taken from the history again, a
+  prompt has its pictures if it was written in this visit, and none otherwise. Before
+  a prompt goes with a word that has no picture, the person is told once; Enter
+  again sends it, since such a word can also just speak of an earlier picture.
 - A picture is preferred if there is also text. The key is for pictures, and the
   terminal's own key pastes text. If Finder has a file, its path is inserted.
 - The bytes go with `task.submit`, not as a path. A daemon on another host cannot read
@@ -45,8 +53,16 @@ Pictures:
   task names them by hash. From there on they are like any attached image.
 - The permission rules for files do not apply: no file is read, the person has given
   the picture. Checks and limits are those of ADR 47, on both sides.
-- If the daemon stops between storing the prompt and attaching, the picture is attached
-  when the task goes on.
+- If the daemon stops between storing a prompt and attaching, the picture is attached
+  when the task goes on, also that of a prompt which joined the task. The task knows
+  the place of its prompt, and what stands after that, compacted or not, is not
+  attached again.
+- A request with pictures can take minutes on a slow line, and pings wait behind it.
+  While the line takes more of it, a missed ping does not count; when all has been
+  written, eight are allowed instead of three, because the rest moves through buffers
+  that nobody can look into. The daemon waits for the next bytes and not for the
+  whole request. If the connection is lost three times, the request is given up
+  and the person is told. Anything without a long request is found dead as before.
 
 Programs run without the variables that hold credentials, for at most 5 seconds (10
 for `osascript`), with bounded output, and never on the task that draws. The API of
@@ -73,6 +89,7 @@ reads PNG, or converts TIFF with AppKit.
 Without `wl-clipboard` or `xclip` no picture can be read on Linux. Whether HEALIX runs
 over SSH is taken from the environment, so a tmux that was started on the desktop and
 is reached over SSH copies to the desktop. A picture that came with a task that never
-ran stays in the database until its session is deleted. A prompt typed again with the
-same word sends the picture again, as long as this terminal is open. Versions
+ran stays in the database until its session is deleted. A terminal keeps the last 44 MB of
+pictures for prompts that are sent again. An older version that reads the history of
+prompts skips those with pictures. Versions
 before 0.1.4 refuse pictures from the clipboard, which is said before anything is sent.

@@ -554,7 +554,8 @@ mod tests {
             let v = json!({"role": "assistant", "text": t, "tool_calls": [{"id": "1", "name": "x", "arguments": {}}]});
             serde_json::from_value::<Message>(v).unwrap()
         };
-        let result = || serde_json::from_value(json!({"role": "tool", "call_id": "1", "name": "x", "content": ""})).unwrap();
+        let result =
+            || serde_json::from_value(json!({"role": "tool", "call_id": "1", "name": "x", "content": ""})).unwrap();
         let (say, ask, cut) = (Message::assistant, Message::user, || Message::notice(CUT));
         let all = |running: bool, m: Vec<Message>| {
             let mut a = Answers::new(running);
@@ -600,6 +601,9 @@ mod tests {
         }
         assert_eq!(words(&p.sent), [word(8), word(9), word(10), word(11)]);
         let l = history_line("a [Image #1]", "s");
-        assert_eq!((history_line("b", "s"), l), ("\"b\"".into(), json!({"text": "a [Image #1]", "session": "s"}).to_string()));
+        assert_eq!(
+            (history_line("b", "s"), l),
+            ("\"b\"".into(), json!({"text": "a [Image #1]", "session": "s"}).to_string())
+        );
     }
 }
