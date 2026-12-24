@@ -809,7 +809,7 @@
       "JSON output, logs, the audit and what the model reads stay as they are",
       "A test finds texts for people that have no translation"
     ],
-    "status": "done",
+    "status": "implemented",
     "tests": [
         "crates/app/tests/korean.rs::commands_of_the_command_line_answer_in_korean",
         "crates/app/tests/korean.rs::a_conversation_is_in_korean",
