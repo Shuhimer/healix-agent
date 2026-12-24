@@ -45,6 +45,7 @@ pub const CAPABILITIES: &[&str] = &[
     "models",
     "files",
     "accept_edits",
+    "instructions",
     "providers.reload",
     "rewind",
     "plan",
@@ -77,7 +78,8 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find"
+        | "instruction.list" | "agent.definitions" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -142,6 +144,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.shell"
         | "mcp.decide"
         | "mcp.test"
+        | "instruction.decide"
         | "provider.reload" => Write,
         _ => return None,
     })
@@ -746,7 +749,8 @@ impl Server {
                 let open = self.opened(&i.id);
                 // Without a model there is no window to compare with.
                 let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
-                json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
+                let files = healix_agent::instructions::overview(&self.rt, &i.id, std::path::Path::new(&i.workspace))?;
+                json!({"instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
                     "last_request_tokens": a.context_tokens, "last_request_cached": a.context_cached, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
@@ -1135,6 +1139,24 @@ impl Server {
                 let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
                 self.rt.db.audit(&format!("user:{}", conn.user), "mcp.decide", s("name"), &what)?;
                 json!({"name": s("name"), "allow": yes})
+            }
+
+            // Files with instructions, and why others are not taken in.
+            "instruction.list" => {
+                json!(healix_agent::instructions::overview(&self.rt, s("session"), &place()?)?)
+            }
+            // Whether one outside the project may be taken in there.
+            "instruction.decide" => {
+                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let dir = place()?;
+                let file = healix_agent::instructions::answer(&self.rt, s("session"), &dir, s("fingerprint"), yes)?;
+                let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
+                self.rt.db.audit(&format!("user:{}", conn.user), "instruction.decide", &file, &what)?;
+                json!({"path": file, "allow": yes})
+            }
+            "agent.definitions" => {
+                let (agents, left) = healix_agent::agents::discover(&self.rt, &place()?);
+                json!({"agents": agents, "left": left})
             }
 
             "session.changes" => json!(healix_agent::undo::changes(&self.rt, &session()?.id)?),

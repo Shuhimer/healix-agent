@@ -40,9 +40,9 @@ impl Env {
         instructions::project(&self.rt, &self.ws())
     }
     fn allow(&self, name: &str, yes: bool) {
-        let all = instructions::overview(&self.rt, &self.ws(), std::iter::empty());
+        let all = instructions::overview(&self.rt, "", &self.ws()).unwrap();
         let f = all.iter().find(|f| f.path.contains(name)).unwrap();
-        instructions::answer(&self.rt, &self.ws(), &all, f.fingerprint.as_deref().unwrap(), yes).unwrap();
+        instructions::answer(&self.rt, "", &self.ws(), f.fingerprint.as_deref().unwrap(), yes).unwrap();
     }
 }
 fn why(files: &[File], name: &str) -> String {
@@ -104,7 +104,7 @@ fn a_project_takes_nothing_in_from_outside_until_the_person_allows_it() {
     // For this project only.
     e.write("other/AGENTS.md", "@../private/notes.md");
     assert!(!instructions::project(&e.rt, &e.dir.path().join("other")).0.contains("PRIVATE"));
-    assert!(instructions::answer(&e.rt, &e.ws(), &files, "something", true).is_err());
+    assert!(instructions::answer(&e.rt, "", &e.ws(), "something", true).is_err());
 }
 
 #[cfg(unix)]

@@ -95,7 +95,7 @@ impl Frame {
         self.sections.iter().any(|(k, _)| k == key) || self.told.iter().any(|t| t.key == key)
     }
     /// Directories further down whose instructions the conversation has.
-    pub fn below(&self) -> Vec<String> {
+    pub(crate) fn below(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         for k in self.sections.iter().map(|(k, _)| k).chain(self.told.iter().map(|t| &t.key)) {
             if let Some(d) = k.strip_prefix(BELOW).filter(|d| !out.iter().any(|o| o == d)) {

@@ -57,3 +57,4 @@ one that replaces it.
 | 0050 | [Planning before changes](docs/adr/0050-planning.md) |
 | 0051 | [The clipboard](docs/adr/0051-the-clipboard.md) |
 | 0052 | [Steps of the current work](docs/adr/0052-steps-of-the-current-work.md) |
+| 0054 | [Instructions and subagents of a project](docs/adr/0054-instructions-and-subagents-of-a-project.md) |

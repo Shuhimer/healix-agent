@@ -36,6 +36,8 @@ pub struct Found {
     /// Name below `skills` or `commands`, and what to copy.
     pub skills: Vec<(String, PathBuf)>,
     pub commands: Vec<(PathBuf, PathBuf)>,
+    /// Definitions of subagents, below `agents`.
+    pub agents: Vec<(PathBuf, PathBuf)>,
     pub instructions: Option<PathBuf>,
     pub left: Vec<Left>,
 }
@@ -92,7 +94,8 @@ pub const IDS: [&str; 4] = ["claude", "opencode", "pi", "codex"];
 /// Every agent that has something to take over.
 pub fn discover(p: &Places) -> Vec<Found> {
     let all = [claude(p), opencode(p), pi(p), codex(p)];
-    all.into_iter().filter(|f| !f.files.is_empty() || !f.skills.is_empty() || !f.commands.is_empty()).collect()
+    let some = |f: &Found| !(f.files.is_empty() && f.skills.is_empty() && f.commands.is_empty() && f.agents.is_empty());
+    all.into_iter().filter(some).collect()
 }
 
 // ---- JSON with comments ----
@@ -555,6 +558,7 @@ fn claude(at: &Places) -> Found {
         }
     }
     f.texts(&at.claude, &["skills"], &["commands"], &["CLAUDE.md"]);
+    markdown(&at.claude.join("agents"), Path::new(""), &mut f.agents);
     // The file is not opened: a login of a subscription is for that program.
     if at.claude.join(".credentials.json").exists() {
         f.leave("Claude", "login");
@@ -622,6 +626,12 @@ fn opencode(at: &Places) -> Found {
         default_model(&mut f);
     }
     f.texts(&at.opencode, &["skills", "skill"], &["commands", "command"], &["AGENTS.md"]);
+    // Their fields have the same names but other meanings.
+    let mut others = vec![];
+    ["agents", "agent"].iter().for_each(|d| markdown(&at.opencode.join(d), Path::new(""), &mut others));
+    for (n, _) in others {
+        f.leave(format!("agents/{}", n.display()), "other_format");
+    }
     f
 }
 
@@ -1067,6 +1077,7 @@ mod tests {
             (".claude/.credentials.json", "not to be read"),
             (".claude/skills/one/SKILL.md", "---\nname: one\n---\nx"),
             (".claude/commands/git/tidy.md", "Tidy"),
+            (".claude/agents/reviewer.md", "---\nname: reviewer\n---\nx"),
             (".claude/CLAUDE.md", "Be brief"),
         ]);
         let f = h.find("claude");
@@ -1087,6 +1098,7 @@ mod tests {
         );
         assert_eq!((f.skills.len(), f.commands[0].0.as_path()), (1, Path::new("git/tidy.md")));
         assert!(f.instructions.is_some());
+        assert_eq!(f.agents.iter().map(|a| a.0.as_path()).collect::<Vec<_>>(), [Path::new("reviewer.md")]);
         let d = result(&[&f], false);
         assert_eq!(d["model"], "claude/claude-x-1");
         assert_eq!(d["permissions"], json!({"deny": ["Read(./.env)"], "ask": ["Bash(git push *)"]}));
@@ -1117,6 +1129,7 @@ mod tests {
         }"#;
         let h = Home::new(&[
             (".config/opencode/opencode.jsonc", v1),
+            (".config/opencode/agent/plan.md", "---\ndescription: x\n---\nx"),
             (
                 ".local/share/opencode/auth.json",
                 r#"{"openai": {"type": "oauth", "access": "SECRETVALUE3"}, "groq": {"type": "api", "key": "SECRETVALUE4"}, "odd": {"type": "api", "key": "SECRETVALUE5"}}"#,
@@ -1125,6 +1138,7 @@ mod tests {
         let f = h.find("opencode");
         for l in [
             ("providers.google", "api"),
+            ("agents/plan.md", "other_format"),
             ("providers.local.headers.X-Api-Key", "header"),
             ("mcp.b", "login"),
             ("deny websearch *", "unused"),

@@ -85,7 +85,8 @@ fn answer_key(root: &Path, fingerprint: &str) -> String {
 
 /// Remember whether a file outside may be taken in here. It is the place that
 /// counts: a link that leads elsewhere is a new question.
-pub fn answer(rt: &Runtime, workspace: &Path, known: &[File], fingerprint: &str, yes: bool) -> Result<String> {
+pub fn answer(rt: &Runtime, session: &str, workspace: &Path, fingerprint: &str, yes: bool) -> Result<String> {
+    let known = overview(rt, session, workspace)?;
     let Some(f) = known.iter().find(|f| f.fingerprint.as_deref() == Some(fingerprint)) else {
         bail!("no file with instructions names this one any more; look at the list again");
     };
@@ -290,12 +291,15 @@ pub fn directory(rt: &Runtime, workspace: &Path, name: &str) -> (String, Vec<Fil
     r.finish()
 }
 
-/// Everything, with the directories further down that a conversation knows.
-pub fn overview<'a>(rt: &Runtime, workspace: &Path, below: impl Iterator<Item = &'a str>) -> Vec<File> {
+/// Everything for a workspace, with the directories further down that the
+/// conversation of `session` knows, if there is one.
+pub fn overview(rt: &Runtime, session: &str, workspace: &Path) -> Result<Vec<File>> {
     let mut out = person(rt, workspace).1;
     out.extend(project(rt, workspace).1);
-    below.for_each(|d| out.extend(directory(rt, workspace, d).1));
-    out
+    for d in rt.sessions.stored_frame(session)?.map(|f| f.below()).unwrap_or_default() {
+        out.extend(directory(rt, workspace, &d).1);
+    }
+    Ok(out)
 }
 
 /// Directories of the project, beside those that every conversation knows,
@@ -516,7 +520,10 @@ fn only_names(text: &str, name: &str) -> bool {
 /// A text that moves away from `dir`, with the files that it names from there.
 pub fn moved(text: &str, dir: &Path) -> String {
     let mut out = text.to_string();
-    for i in imports(text).iter().filter(|i| !i.starts_with("~/") && !Path::new(i).is_absolute()) {
+    let mut all = imports(text);
+    // One may be the beginning of another.
+    all.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    for i in all.iter().filter(|i| !i.starts_with("~/") && !Path::new(i).is_absolute()) {
         if let Some(p) = find(dir, i) {
             let to = clean(&p).to_string_lossy().replace('\\', "/").replace(' ', "\\ ");
             let end = &i[i.len().min(i.trim_end_matches([',', '.', ';', ':', '!', '?', ')']).len())..];

@@ -221,7 +221,13 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
     };
     let local = !matches!(conn.kind, connect::Kind::Remote(_));
     let place = if local { serde_json::json!({"workspace": std::env::current_dir()?}) } else { serde_json::json!({}) };
-    let out = ops::Out { json: app.global.json, confirm: App::interactive().then_some(&ask), write: &write, place };
+    let out = ops::Out {
+        json: app.global.json,
+        confirm: App::interactive().then_some(&ask),
+        write: &write,
+        place,
+        lang: app.lang,
+    };
     let r = tokio::select! {
         r = ops::exec(&conn.link, op, local, &out) => r,
         _ = tokio::signal::ctrl_c() => Ok(exit::INTERRUPTED),
