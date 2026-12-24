@@ -192,7 +192,7 @@ impl Server {
             bail!(
                 Said::new("e.session_is_restore_or_restart_it_first")
                     .with("name", info.label())
-                    .with("stopped", if info.status == "archived" { "archived" } else { "stopped" })
+                    .with("state", if info.status == "archived" { "archived" } else { "stopped" })
             );
         }
         if self.safe_mode {
@@ -229,7 +229,7 @@ impl Server {
         }
         for (k, t) in [("not_before", &p.not_before), ("deadline", &p.deadline)] {
             if t.as_ref().is_some_and(|t| parse_time(t).is_none()) {
-                bail!(Said::new("e.must_be_a_time_such_as_2030").with("k", k));
+                bail!(Said::new("e.must_be_a_time_such_as_2030").with("field", k));
             }
         }
         for d in &p.depends_on {
@@ -738,7 +738,8 @@ impl Server {
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
-            let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("e", &e))));
+            let r =
+                turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("error", &e))));
             ui.flush();
             let why = lock(&reason).clone();
             let row = me.task_row(&id).unwrap_or(row);

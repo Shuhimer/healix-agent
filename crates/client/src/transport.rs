@@ -260,7 +260,7 @@ impl Remote {
             .map_err(|e| {
                 ConnectError::said(
                     ErrorKind::Config,
-                    Said::new("e.cannot_run").with("program", "kubectl").with("e", e.to_string()),
+                    Said::new("e.cannot_run").with("program", "kubectl").with("error", e.to_string()),
                 )
             })?;
         if !out.status.success() {
@@ -449,7 +449,7 @@ pub async fn spawn_bridge(argv: &[String], limit: Duration) -> Result<Stream, Co
     let mut child = cmd.spawn().map_err(|e| {
         ConnectError::said(
             ErrorKind::Config,
-            Said::new("e.cannot_run").with("program", argv[0].clone()).with("e", e.to_string()),
+            Said::new("e.cannot_run").with("program", argv[0].clone()).with("error", e.to_string()),
         )
     })?;
     let tree = Tree::attach(&child);

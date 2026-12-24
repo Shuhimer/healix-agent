@@ -102,7 +102,7 @@ impl App {
             Err(healix_core::config::ConfigError::Old(_)) if old => Config::default(),
             c => c?,
         };
-        let lang = config.language.interface();
+        let lang = if global.json { healix_core::Lang::En } else { config.language.interface() };
         healix_core::i18n::set_screen(lang);
         Ok(Self { global, paths, config: Arc::new(config), lang })
     }

@@ -35,7 +35,7 @@ pub fn similarity(query: &str, text: &str) -> f64 {
 
 pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source: &str, scope: &str) -> Result<String> {
     if content.len() > MAX_CONTENT {
-        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("MAX_CONTENT", MAX_CONTENT));
+        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("max", MAX_CONTENT));
     }
     let id = new_id("mem");
     let t = now();
@@ -48,7 +48,7 @@ pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source:
 
 pub fn update(db: &Db, id: &str, content: &str) -> Result<()> {
     if content.len() > MAX_CONTENT {
-        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("MAX_CONTENT", MAX_CONTENT));
+        bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("max", MAX_CONTENT));
     }
     if db.exec("UPDATE memories SET content=?2, updated_at=?3 WHERE id=?1", params![id, redact(content), now()])? == 0 {
         bail!(Said::new("e.no_memory").with("id", format!("{:?}", id)));

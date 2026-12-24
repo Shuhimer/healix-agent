@@ -527,7 +527,7 @@ impl Server {
             bail!(Said::new("e.the_session_directory_must_be_an_absolute"));
         }
         if !p.is_dir() {
-            bail!(Said::new("e.is_not_a_directory_on_this_host").with("p", p.display()));
+            bail!(Said::new("e.is_not_a_directory_on_this_host").with("path", p.display()));
         }
         Ok(p)
     }

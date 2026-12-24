@@ -133,8 +133,10 @@ impl RpcError {
     /// known here, stays as it is.
     pub fn text(&self, lang: Lang) -> String {
         let key = self.data["say"].as_str().unwrap_or("");
-        let found = lang.t(key);
-        if lang == Lang::En || key.is_empty() || found == key {
+        // Only sentences that refuse something: a daemon on another machine
+        // may not put other words of ours in the place of its message.
+        let refusal = key.starts_with("e.") || key.starts_with("err.");
+        if lang == Lang::En || !refusal || lang.t(key) == key {
             return self.message.clone();
         }
         let args = self.data["args"].as_object().into_iter().flatten().filter_map(|(k, v)| {
@@ -142,17 +144,23 @@ impl RpcError {
             Some((k.as_str(), v))
         });
         let args: Vec<(&str, &str)> = args.collect();
-        // A state of the protocol has its own word.
+        // A state and a reason of the protocol have their own words.
         let words: Vec<(&str, String)> = args
             .iter()
-            .map(|(k, v)| (*k, if *k == "state" { lang.word("dash.state", v) } else { v.to_string() }))
+            .map(|(k, v)| match *k {
+                "state" => (*k, lang.word("dash.state", v)),
+                "reason" => (*k, lang.reason(v)),
+                _ => (*k, v.to_string()),
+            })
             .collect();
         let words: Vec<(&str, &str)> = words.iter().map(|(k, v)| (*k, v.as_str())).collect();
         // What a cause added to the sentence stays.
         let (english, said) = (Lang::En.tf(key, &args), lang.tf(key, &words));
+        // A sentence that another version words differently, or without what it
+        // is made of, is shown as it came.
         match self.message.contains(&english) {
             true => self.message.replace(&english, &said),
-            false => said,
+            false => self.message.clone(),
         }
     }
 }
@@ -274,6 +282,16 @@ mod said_tests {
         assert_eq!(e.message, "outer: no task \"x\"");
         assert_eq!(e.text(Lang::En), e.message);
         assert_eq!(e.text(Lang::Ko), format!("outer: {}", Lang::Ko.tf("e.no_task", &[("id", "\"x\"")])));
+        // Another sentence of the catalog, missing arguments and changed wording
+        // leave the message as it is.
+        for data in [
+            serde_json::json!({"say": "said.approved", "args": {}}),
+            serde_json::json!({"say": "e.no_task", "args": {}}),
+            serde_json::json!({"say": "e.the_prompt_is_empty", "args": {}}),
+        ] {
+            let e = RpcError { code: code::FAILED, message: "the operation was refused".into(), data };
+            assert_eq!(e.text(Lang::Ko), "the operation was refused");
+        }
         // An unknown one is shown as it is.
         let e = RpcError::new(code::FAILED, "something else");
         assert_eq!(e.text(Lang::Ko), "something else");

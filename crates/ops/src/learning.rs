@@ -320,7 +320,7 @@ impl Ops {
         all.into_iter().find(|v| states.contains(&text(v, "state"))).with_context(|| {
             Said::new("e.no_version_of_is_versions")
                 .with("name", name)
-                .with("or", states.join(" or "))
+                .with("states", states.join(" or "))
                 .with("have", &have)
         })
     }
@@ -400,7 +400,7 @@ impl Ops {
                 self.withdraw(name, by, "requested by an operator")?;
                 "rolled_back"
             }
-            d => bail!(Said::new("e.unknown_decision").with("d", format!("{:?}", d))),
+            d => bail!(Said::new("e.unknown_decision").with("decision", format!("{:?}", d))),
         };
         self.emit("learning.updated", json!({"name": name, "state": state}));
         Ok(json!({"name": name, "state": state}))

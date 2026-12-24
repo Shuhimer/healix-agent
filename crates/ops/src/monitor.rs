@@ -107,7 +107,8 @@ impl Spec {
             bail!(Said::new("e.severity_must_be_p0_to_p4"));
         }
         for f in [&s.filter, &s.exclude].into_iter().flatten() {
-            Regex::new(f).with_context(|| Said::new("e.invalid_regular_expression").with("f", format!("{:?}", f)))?;
+            Regex::new(f)
+                .with_context(|| Said::new("e.invalid_regular_expression").with("pattern", format!("{:?}", f)))?;
         }
         if s.expires_at.as_ref().is_some_and(|t| parse_time(t).is_none()) {
             bail!(Said::new("e.expires_at_must_be_a_time_such"));
@@ -225,7 +226,7 @@ impl Ops {
         self.known_action(s.remediate.as_deref())?;
         let n = self.rt.db.count("SELECT count(*) FROM monitors", [])?;
         if n >= self.rt.config.limits.max_monitors as i64 {
-            bail!(Said::new("e.there_are_already_monitors_the_limit_is").with("n", n));
+            bail!(Said::new("e.there_are_already_monitors_the_limit_is").with("count", n));
         }
         if self.rt.db.count("SELECT count(*) FROM monitors WHERE name=?1", [&s.name])? > 0 {
             bail!(Said::new("e.there_is_already_a_monitor_named").with("name", format!("{:?}", s.name)));
@@ -465,7 +466,7 @@ impl Ops {
                 .await?;
             let t = host.wait(text(&t, "id")).await?;
             if t["state"] != "completed" {
-                bail!(Said::new("e.the_task").with("state", text(&t, "state")).with("error", text(&t, "error")));
+                bail!(Said::new("e.the_task_ended").with("state", text(&t, "state")).with("error", text(&t, "error")));
             }
             Ok(verdict(text(&t, "result")))
         };

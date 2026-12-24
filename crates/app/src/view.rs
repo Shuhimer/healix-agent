@@ -110,7 +110,7 @@ pub fn width() -> usize {
 /// terminal is too narrow.
 pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
     if rows.is_empty() {
-        return dim(&t("said.none"));
+        return dim(&t("said.no_rows"));
     }
     let head: Vec<String> = head.iter().map(|h| screen().word("col", h)).collect();
     let mut w: Vec<usize> = head.iter().map(|h| text::width(h)).collect();
@@ -384,6 +384,11 @@ fn covers(g: &Value) -> String {
         None => cell(&g["summary"]),
     }
 }
+/// The words for an approval in advance are not those of one request.
+fn grant_state(s: &str) -> String {
+    let word = screen().word("grant.state", s);
+    state(s).replace(&screen().word("dash.state", s), &word)
+}
 fn until(g: &Value) -> String {
     match g["until"].as_str() {
         Some("work") => t("said.work ends"),
@@ -397,7 +402,7 @@ pub fn grants(v: &Value) -> String {
     let r = rows(&v["grants"], |g| {
         vec![
             short(&g["id"]),
-            state(g["status"].as_str().unwrap_or("")),
+            grant_state(g["status"].as_str().unwrap_or("")),
             cell(&g["risk"]),
             covers(g),
             until(g),
@@ -436,6 +441,9 @@ pub fn proposed(l: &Value) -> String {
 
 pub fn grant(g: &Value) -> String {
     let mut g = g.clone();
+    if let Some(s) = g["status"].as_str() {
+        g["status"] = screen().word("grant.state", s).into();
+    }
     g["approved"] = covers(&g).into();
     g["until"] = until(&g).into();
     fields(
@@ -461,12 +469,17 @@ pub fn grant(g: &Value) -> String {
 
 /// An operation that somebody is about to approve in advance.
 pub fn operation(o: &Value, similar: bool) -> String {
+    let mut o = o.clone();
+    if let Some(r) = o["reason"].as_str() {
+        o["reason"] = screen().reason(r).into();
+    }
+    let o = &o;
     let mut s = fields(o, &[("summary", "Action"), ("risk", "Risk"), ("reason", "Reason"), ("workspace", "Directory")]);
     if similar {
         s.push_str(&format!("\n{}", yellow(&tf("grant.covers_all", &[("similar", &cell(&o["similar"]))]))));
     }
     if o["loads"] == true {
-        s.push_str(&format!("\n{}", yellow(&t("grant.loads"))));
+        s.push_str(&format!("\n{}", yellow(&t("grant.loads_until"))));
     }
     s
 }

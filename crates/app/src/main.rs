@@ -93,7 +93,10 @@ fn start() -> i32 {
 /// The command line, worded in the language that the settings ask for.
 fn parse() -> Result<Cli, clap::Error> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    healix_core::i18n::set_screen(connect::language(home_of(&args)));
+    // JSON is for programs and stays in English, words and all.
+    let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+    let lang = if json { healix_core::Lang::En } else { connect::language(home_of(&args)) };
+    healix_core::i18n::set_screen(lang);
     let mut matches = help::localized(Cli::command()).try_get_matches_from(args)?;
     Cli::from_arg_matches_mut(&mut matches)
 }

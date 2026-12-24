@@ -403,7 +403,7 @@ pub async fn edit_memory(link: &Link, id: &str) -> Result<Value> {
 }
 
 fn changed(v: &Value) -> String {
-    view::t(if v.is_null() { "chat.unchanged" } else { "chat.saved" })
+    view::t(if v.is_null() { "said.nothing_changed" } else { "said.saved" })
 }
 
 /// Directories are resolved here for the local host and sent as they are to a
@@ -1043,7 +1043,10 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 )
             }),
             PolicyCmd::Pause => act!("policy.pause", json!({}), "paused: no agent action runs until `policy resume`"),
-            PolicyCmd::Resume => act!("policy.resume", json!({}), "resumed"),
+            PolicyCmd::Resume => {
+                let v = link.act("policy.resume", json!({})).await?;
+                out.put(&v, |_| out.lang.t("ops.policy_resumed"));
+            }
             PolicyCmd::Remediation { state } => {
                 let on = matches!(state, Switch::On);
                 act!(
@@ -1337,9 +1340,9 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             out.put(&v, |v| {
                 if v["compacted"] == true {
                     let (before, after) = (v["before"].to_string(), v["after"].to_string());
-                    out.lang.tf("chat.note.compacted", &[("before", &before), ("after", &after)])
+                    out.lang.tf("ops.compacted", &[("before", &before), ("after", &after)])
                 } else {
-                    out.lang.t("chat.note.nothing_to_shorten")
+                    out.lang.t("ops.nothing_to_shorten")
                 }
             });
         }
@@ -1397,9 +1400,11 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 if e.data["reason"] != "outside" {
                     return Err(e.into());
                 }
-                let q = format!("{}\n{}", view::clean(&e.text(out.lang)), out.lang.t("ops.go_back_anyway"));
+                let files = e.data["files"].as_array().into_iter().flatten().map(view::cell);
+                let said = files.fold(out.lang.t("undo.outside"), |all, f| format!("{all}\n  {f}"));
+                let q = format!("{said}\n{}", out.lang.t("ops.go_back_anyway"));
                 if !out.confirm.is_some_and(|ask| ask(&q)) {
-                    bail!(Exit(exit::USAGE, format!("{}\n{}", e.text(out.lang), out.lang.t("err.force"))));
+                    bail!(Exit(exit::USAGE, format!("{said}\n{}", out.lang.t("err.force"))));
                 }
                 p["discard"] = e.data["files"].clone();
             };

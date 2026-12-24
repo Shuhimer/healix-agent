@@ -87,7 +87,9 @@ impl Spec {
                     bail!(Said::new("e.a_cron_expression_has_five_fields_minute"));
                 }
                 croner::Cron::from_str(c).map_err(|e| {
-                    anyhow::anyhow!(Said::new("e.invalid_cron_expression").with("c", format!("{:?}", c)).with("e", &e))
+                    anyhow::anyhow!(
+                        Said::new("e.invalid_cron_expression").with("expression", format!("{:?}", c)).with("error", &e)
+                    )
                 })?;
             }
             When::EverySecs(n) if *n < 1 => bail!(Said::new("e.the_interval_is_empty")),
@@ -399,7 +401,7 @@ impl Ops {
                 let r = self.remediate(action, None, &format!("schedule:{}", s.name)).await?;
                 if r["state"] != "succeeded" {
                     bail!(
-                        Said::new("e.")
+                        Said::new("e.action_failed")
                             .with("action", action)
                             .with("state", text(&r, "state"))
                             .with("detail", text(&r, "detail"))

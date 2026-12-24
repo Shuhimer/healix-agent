@@ -944,7 +944,7 @@ pub async fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
         bail!(Said::new("e.there_is_no_tool").with("name", format!("{:?}", name)))
     };
     if let Err(e) = tool.validate(args) {
-        bail!(Said::new("e.invalid_arguments").with("e", &e));
+        bail!(Said::new("e.invalid_arguments").with("error", &e));
     }
     let a = tool.assessment(args, ctx);
     if !rt.tool_allowed(s, name) {

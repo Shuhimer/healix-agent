@@ -31,7 +31,7 @@ impl Server {
     /// Forget a workspace. Its files are never touched.
     pub fn remove_workspace(&self, name: &str) -> Result<()> {
         if self.rt.db.exec("DELETE FROM workspaces WHERE name=?1 OR id=?1", [name])? == 0 {
-            bail!(Said::new("e.no_workspace_").with("name", format!("{:?}", name)));
+            bail!(Said::new("e.no_workspace").with("workspace", format!("{:?}", name)));
         }
         Ok(())
     }
@@ -42,7 +42,7 @@ impl Server {
     }
     pub fn workspace(&self, name: &str) -> Result<Value> {
         let w = self.rt.db.row("SELECT * FROM workspaces WHERE name=?1 OR id=?1", [name])?;
-        self.describe(w.with_context(|| Said::new("e.no_workspace_").with("name", format!("{:?}", name)))?)
+        self.describe(w.with_context(|| Said::new("e.no_workspace").with("workspace", format!("{:?}", name)))?)
     }
     fn describe(&self, mut w: Value) -> Result<Value> {
         let path = w["path"].as_str().unwrap_or("").to_string();
@@ -127,7 +127,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .unwrap_or_else(|_| Err(std::io::Error::other("git thread failed")))
     })?;
     if !out.success() {
-        bail!(Said::new("e.git").with("unwrap_or", args.first().unwrap_or(&"")).with("stderr", out.stderr.trim()));
+        bail!(Said::new("e.git").with("command", args.first().unwrap_or(&"")).with("stderr", out.stderr.trim()));
     }
     Ok(out.stdout)
 }

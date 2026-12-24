@@ -89,9 +89,12 @@ impl Server {
         let r = self.hold(session).await?;
         if let Err(e) = self.settle(session).await {
             let why = format!("{e:#}");
-            let mut e =
-                RpcError::said(code::FAILED, Said::new("e.nothing_was_changed").with("why", unsettled(session, &why)));
-            e.data = json!({"reason": "unsettled", "why": why});
+            let mut e = RpcError::said(
+                code::FAILED,
+                Said::new("e.nothing_was_changed_unsettled").with("why", unsettled(session, &why)),
+            );
+            e.data["reason"] = json!("unsettled");
+            e.data["why"] = json!(why);
             return Err(e.into());
         }
         Ok(r)

@@ -117,7 +117,7 @@ fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
         "" => Risk::R1,
         r => Risk::new(
             healix_core::config::parse_risk(r)
-                .with_context(|| Said::new("e.invalid_max_risk").with("r", format!("{:?}", r)))?,
+                .with_context(|| Said::new("e.invalid_max_risk").with("risk", format!("{:?}", r)))?,
         ),
     };
     Ok(Skill {

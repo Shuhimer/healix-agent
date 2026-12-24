@@ -417,7 +417,7 @@ impl Server {
         {
             let mut e =
                 RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by").with("name", &l.name));
-            e.data = json!({"controller": l.name});
+            e.data["controller"] = json!(l.name);
             return Err(e.into());
         }
         Ok(())
@@ -506,7 +506,7 @@ impl Server {
             bail!(Said::new("e.the_approval_does_not_describe_the_operation"));
         }
         if a["status"] != "pending" {
-            bail!(Said::new("e.this_request_is_already").with("closed", a["status"].as_str().unwrap_or("closed")));
+            bail!(Said::new("e.this_request_is_already").with("state", a["status"].as_str().unwrap_or("closed")));
         }
         let yes = match p["decision"].as_str() {
             Some("approve") => true,
@@ -804,8 +804,8 @@ impl Server {
                     let l = lock(&self.leases).get(&i.id).map(|l| l.name.clone()).unwrap_or_default();
                     self.hub.emit(&i.id, None, "client.requested", json!({"client": conn.client, "name": conn.name}));
                     let mut e =
-                        RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by_").with("l", &l));
-                    e.data = json!({"controller": l});
+                        RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by").with("name", &l));
+                    e.data["controller"] = json!(l);
                     return Err(e.into());
                 }
                 if let Some(c) = lock(&self.conns).get_mut(&conn.no) {
@@ -1163,7 +1163,7 @@ impl Server {
             "provider.reload" => {
                 let new = healix_core::Config::load(&self.rt.paths.config_file())?;
                 if let Some(p) = new.validate().first() {
-                    bail!(Said::new("e.the_settings_cannot_be_used").with("p", p));
+                    bail!(Said::new("e.the_settings_cannot_be_used").with("problem", p));
                 }
                 let problems = self.rt.router.reload(&new);
                 self.rt.db.audit(&format!("user:{}", conn.user), method, "", &json!({"problems": problems}))?;
@@ -1394,8 +1394,8 @@ impl Server {
         if let Some(t) = self.tasks(session, "active", 1)?.first() {
             bail!(
                 Said::new("e.task_is_cancel_it_or_wait_first")
-                    .with("unwrap_or", t["id"].as_str().unwrap_or(""))
-                    .with("active", t["state"].as_str().unwrap_or("active"))
+                    .with("id", t["id"].as_str().unwrap_or(""))
+                    .with("state", t["state"].as_str().unwrap_or("active"))
             );
         }
         Ok(())

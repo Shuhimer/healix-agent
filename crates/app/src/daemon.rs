@@ -385,6 +385,9 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
 /// protocol lines; everything else goes to standard error.
 pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
     use tokio::io::AsyncWriteExt;
+    // Read by the program that asked, maybe on a machine with another language.
+    healix_core::i18n::set_screen(healix_core::Lang::En);
+    let app = &App { lang: healix_core::Lang::En, ..app.clone() };
     let mut out = tokio::io::stdout();
     let c = Local::new(&app.paths);
     let mut r = c.open().await;

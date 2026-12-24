@@ -280,7 +280,7 @@ impl Sessions {
         if let Some(n) = name {
             check_name(n)?;
             if self.db.count("SELECT count(*) FROM sessions WHERE name=?1 AND id<>?2", params![n, id])? > 0 {
-                bail!(Said::new("e.a_session_named_already_exists_").with("n", format!("{:?}", n)));
+                bail!(Said::new("e.a_session_named_already_exists").with("name", format!("{:?}", n)));
             }
         }
         self.db.exec("UPDATE sessions SET name=?2 WHERE id=?1", params![id, name])?;

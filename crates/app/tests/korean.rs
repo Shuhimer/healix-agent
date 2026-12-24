@@ -228,3 +228,21 @@ fn the_dashboard_is_in_korean() {
         korean(&format!("key {key:?}"), &t.screen());
     }
 }
+
+#[test]
+fn json_output_stays_in_english() {
+    let e = Env::with(KOREAN);
+    e.daemon();
+    for args in [
+        &["--json", "init"][..],
+        &["--json", "run", ""],
+        &["--json", "grant", "add", "ls"],
+        &["--json", "provider", "test", "nope"],
+        &["--json", "session", "show", "nothing"],
+        &["--json", "doctor"],
+    ] {
+        // The directories of the test have Korean names.
+        let shown = out(&e, args).replace("한글", "").replace("작업", "");
+        assert!(!shown.chars().any(hangul), "{args:?}: {shown}");
+    }
+}

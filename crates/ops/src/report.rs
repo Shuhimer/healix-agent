@@ -233,7 +233,9 @@ impl Ops {
 
     fn report_language(&self, p: &Value) -> Result<Lang> {
         match p["language"].as_str() {
-            Some(s) => Lang::parse(s).with_context(|| Said::new("e.unknown_language").with("s", format!("{:?}", s))),
+            Some(s) => {
+                Lang::parse(s).with_context(|| Said::new("e.unknown_language").with("language", format!("{:?}", s)))
+            }
             None => Ok(self.rt.config.language.report()),
         }
     }
@@ -266,7 +268,7 @@ fn check_format(p: &Value) -> Result<&'static str> {
         "md" | "markdown" => Ok("md"),
         "html" => Ok("html"),
         "json" => Ok("json"),
-        f => bail!(Said::new("e.unknown_format_use_md_html_or_json").with("f", format!("{:?}", f))),
+        f => bail!(Said::new("e.unknown_format_use_md_html_or_json").with("format", format!("{:?}", f))),
     }
 }
 

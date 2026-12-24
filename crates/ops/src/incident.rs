@@ -91,7 +91,7 @@ impl Ops {
         let severity = match o.severity.as_str() {
             "" => "P3",
             s if healix_core::config::parse_severity(s).is_some() => monitor::severity(s),
-            s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("s", format!("{:?}", s))),
+            s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("severity", format!("{:?}", s))),
         };
         let print = if o.fingerprint.is_empty() { monitor::fingerprint(&o.service, &title) } else { o.fingerprint };
         let open = self.rt.db.row(
