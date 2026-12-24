@@ -191,9 +191,9 @@ impl Ops {
         if let Ok(p) = self.find_plain("proposals", id) {
             return Ok(p);
         }
-        let e = self.find_plain("experiences", id).with_context(|| {
-            Said::new("e.there_is_no_skill_proposal_or_experience").with("id", &format!("{:?}", id))
-        })?;
+        let e = self
+            .find_plain("experiences", id)
+            .with_context(|| Said::new("e.there_is_no_skill_proposal_or_experience").with("id", format!("{:?}", id)))?;
         Ok(e)
     }
     fn find_plain(&self, table: &str, id: &str) -> Result<Value> {
@@ -314,13 +314,13 @@ impl Ops {
     fn version_in(&self, name: &str, states: &[&str]) -> Result<Value> {
         let all = self.rt.db.rows("SELECT * FROM skill_versions WHERE name=?1 ORDER BY version DESC", [name])?;
         if all.is_empty() {
-            bail!(Said::new("e.there_is_no_generated_skill").with("name", &format!("{:?}", name)));
+            bail!(Said::new("e.there_is_no_generated_skill").with("name", format!("{:?}", name)));
         }
         let have = all.iter().map(|v| format!("{} {}", v["version"], text(v, "state"))).collect::<Vec<_>>().join(", ");
         all.into_iter().find(|v| states.contains(&text(v, "state"))).with_context(|| {
             Said::new("e.no_version_of_is_versions")
-                .with("name", &name)
-                .with("or", &states.join(" or "))
+                .with("name", name)
+                .with("or", states.join(" or "))
                 .with("have", &have)
         })
     }
@@ -400,7 +400,7 @@ impl Ops {
                 self.withdraw(name, by, "requested by an operator")?;
                 "rolled_back"
             }
-            d => bail!(Said::new("e.unknown_decision").with("d", &format!("{:?}", d))),
+            d => bail!(Said::new("e.unknown_decision").with("d", format!("{:?}", d))),
         };
         self.emit("learning.updated", json!({"name": name, "state": state}));
         Ok(json!({"name": name, "state": state}))

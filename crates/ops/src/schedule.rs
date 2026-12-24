@@ -87,7 +87,7 @@ impl Spec {
                     bail!(Said::new("e.a_cron_expression_has_five_fields_minute"));
                 }
                 croner::Cron::from_str(c).map_err(|e| {
-                    anyhow::anyhow!(Said::new("e.invalid_cron_expression").with("c", &format!("{:?}", c)).with("e", &e))
+                    anyhow::anyhow!(Said::new("e.invalid_cron_expression").with("c", format!("{:?}", c)).with("e", &e))
                 })?;
             }
             When::EverySecs(n) if *n < 1 => bail!(Said::new("e.the_interval_is_empty")),
@@ -97,7 +97,7 @@ impl Spec {
         match &s.action {
             Action::Prompt { prompt, .. } if prompt.trim().is_empty() => bail!(Said::new("e.the_prompt_is_empty")),
             Action::Report { kind } if !crate::report::KINDS.contains(&kind.as_str()) || kind == "incident" => {
-                bail!(Said::new("e.there_is_no_scheduled_report").with("kind", &format!("{:?}", kind)))
+                bail!(Said::new("e.there_is_no_scheduled_report").with("kind", format!("{:?}", kind)))
             }
             _ => {}
         }
@@ -109,7 +109,7 @@ impl Spec {
     fn zone(&self) -> Result<chrono_tz::Tz> {
         self.timezone.parse().map_err(|_| {
             anyhow::anyhow!(
-                Said::new("e.unknown_time_zone_use_a_name_such").with("timezone", &format!("{:?}", self.timezone))
+                Said::new("e.unknown_time_zone_use_a_name_such").with("timezone", format!("{:?}", self.timezone))
             )
         })
     }
@@ -181,7 +181,7 @@ impl Ops {
             self.known_action(Some(action))?;
         }
         if self.rt.db.count("SELECT count(*) FROM schedules WHERE name=?1", [&s.name])? > 0 {
-            bail!(Said::new("e.there_is_already_a_schedule_named").with("name", &format!("{:?}", s.name)));
+            bail!(Said::new("e.there_is_already_a_schedule_named").with("name", format!("{:?}", s.name)));
         }
         let t = Utc::now();
         let next = s.next(t, t)?.context(Said::new("e.this_schedule_would_never_run"))?;
@@ -377,9 +377,9 @@ impl Ops {
                 if t["state"] != "completed" {
                     bail!(
                         Said::new("e.task")
-                            .with("id", &text(&t, "id"))
-                            .with("state", &text(&t, "state"))
-                            .with("error", &text(&t, "error"))
+                            .with("id", text(&t, "id"))
+                            .with("state", text(&t, "state"))
+                            .with("error", text(&t, "error"))
                     );
                 }
                 Ok(text(&t, "result").into())
@@ -400,9 +400,9 @@ impl Ops {
                 if r["state"] != "succeeded" {
                     bail!(
                         Said::new("e.")
-                            .with("action", &action)
-                            .with("state", &text(&r, "state"))
-                            .with("detail", &text(&r, "detail"))
+                            .with("action", action)
+                            .with("state", text(&r, "state"))
+                            .with("detail", text(&r, "detail"))
                     );
                 }
                 Ok(text(&r, "detail").into())

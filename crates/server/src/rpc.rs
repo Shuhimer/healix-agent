@@ -305,7 +305,7 @@ impl Server {
         if conns.len() >= max_clients {
             return Err(RpcError::said(
                 code::BUSY,
-                Said::new("e.clients_are_already_connected").with("max_clients", &max_clients),
+                Said::new("e.clients_are_already_connected").with("max_clients", max_clients),
             ));
         }
         conns.insert(
@@ -361,14 +361,14 @@ impl Server {
         let Some(a) = access(method) else {
             return Err(RpcError::said(
                 code::NO_METHOD,
-                Said::new("e.unknown_method").with("method", &format!("{:?}", method)),
+                Said::new("e.unknown_method").with("method", format!("{:?}", method)),
             ));
         };
         if a == Access::Read {
             return self.call(conn, method, p).await.map_err(RpcError::from);
         }
         if conn.role != Role::Operator {
-            return Err(RpcError::said(code::DENIED, Said::new("e.an_observer_may_not_use").with("method", &method)));
+            return Err(RpcError::said(code::DENIED, Said::new("e.an_observer_may_not_use").with("method", method)));
         }
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
@@ -471,7 +471,7 @@ impl Server {
     pub fn approval(&self, id: &str) -> Result<Value> {
         let _ = self.rt.db.approval_status(id);
         let r = self.rt.db.row("SELECT * FROM approvals WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)", [id])?;
-        Ok(self.approval_json(r.with_context(|| Said::new("e.no_approval").with("id", &format!("{:?}", id)))?))
+        Ok(self.approval_json(r.with_context(|| Said::new("e.no_approval").with("id", format!("{:?}", id)))?))
     }
     fn approval_json(&self, mut a: Value) -> Value {
         // A subagent's request belongs to the session that started it.
@@ -506,7 +506,7 @@ impl Server {
             bail!(Said::new("e.the_approval_does_not_describe_the_operation"));
         }
         if a["status"] != "pending" {
-            bail!(Said::new("e.this_request_is_already").with("closed", &a["status"].as_str().unwrap_or("closed")));
+            bail!(Said::new("e.this_request_is_already").with("closed", a["status"].as_str().unwrap_or("closed")));
         }
         let yes = match p["decision"].as_str() {
             Some("approve") => true,
@@ -983,7 +983,7 @@ impl Server {
                 let caps = self.rt.router.capabilities(i.settings.model.as_deref(), "default")?;
                 let (size, most) = (healix_core::text::estimate_tokens(&text), caps.context_window / 2);
                 if size > most {
-                    bail!(Said::new("e.the_summary_has_about_tokens_at_most").with("size", &size).with("most", &most));
+                    bail!(Said::new("e.the_summary_has_about_tokens_at_most").with("size", size).with("most", most));
                 }
                 self.rt.sessions.set_summary(&i.id, &text)?;
                 self.rt.db.audit(&format!("user:{}", conn.user), "session.summary", &i.id, &json!({"tokens": size}))?;
@@ -1163,7 +1163,7 @@ impl Server {
             "provider.reload" => {
                 let new = healix_core::Config::load(&self.rt.paths.config_file())?;
                 if let Some(p) = new.validate().first() {
-                    bail!(Said::new("e.the_settings_cannot_be_used").with("p", &p));
+                    bail!(Said::new("e.the_settings_cannot_be_used").with("p", p));
                 }
                 let problems = self.rt.router.reload(&new);
                 self.rt.db.audit(&format!("user:{}", conn.user), method, "", &json!({"problems": problems}))?;
@@ -1394,8 +1394,8 @@ impl Server {
         if let Some(t) = self.tasks(session, "active", 1)?.first() {
             bail!(
                 Said::new("e.task_is_cancel_it_or_wait_first")
-                    .with("unwrap_or", &t["id"].as_str().unwrap_or(""))
-                    .with("active", &t["state"].as_str().unwrap_or("active"))
+                    .with("unwrap_or", t["id"].as_str().unwrap_or(""))
+                    .with("active", t["state"].as_str().unwrap_or("active"))
             );
         }
         Ok(())
@@ -1486,7 +1486,7 @@ impl Server {
             let c = &self.rt.config.policy;
             let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
             if self.cap(want, ceiling) != want {
-                bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", &name_of(ceiling)));
+                bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", name_of(ceiling)));
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
         }

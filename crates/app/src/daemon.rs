@@ -398,7 +398,7 @@ pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
         Ok(s) => s,
         Err(e) => {
             let hint = if e.transient() {
-                format!("; start it with `{} daemon start` on that host", brand::BIN_NAME)
+                view::tf("daemon.start_there", &[("program", brand::BIN_NAME)])
             } else {
                 String::new()
             };

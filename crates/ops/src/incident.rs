@@ -91,7 +91,7 @@ impl Ops {
         let severity = match o.severity.as_str() {
             "" => "P3",
             s if healix_core::config::parse_severity(s).is_some() => monitor::severity(s),
-            s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("s", &format!("{:?}", s))),
+            s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("s", format!("{:?}", s))),
         };
         let print = if o.fingerprint.is_empty() { monitor::fingerprint(&o.service, &title) } else { o.fingerprint };
         let open = self.rt.db.row(
@@ -166,7 +166,7 @@ impl Ops {
             bail!(Said::new("e.the_incident_is_already_resolved"));
         }
         if !i["acknowledged_at"].is_null() {
-            bail!(Said::new("e.acknowledged_it_already").with("acknowledged_by", &text(&i, "acknowledged_by")));
+            bail!(Said::new("e.acknowledged_it_already").with("acknowledged_by", text(&i, "acknowledged_by")));
         }
         self.rt.db.exec(
             "UPDATE incidents SET acknowledged_at=?2, acknowledged_by=?3, owner=CASE WHEN owner='' THEN ?3 ELSE owner END, human_involved=1,
@@ -327,7 +327,7 @@ impl Ops {
                 .db
                 .count("SELECT count(*) FROM agent_tasks WHERE origin LIKE 'incident:%' AND finished_at IS NULL", [])?;
             if running >= d.max_investigations as i64 {
-                bail!(Said::new("e.investigations_are_already_running").with("running", &running));
+                bail!(Said::new("e.investigations_are_already_running").with("running", running));
             }
             let service = text(&i, "service").to_string();
             let mut last = lock(&self.investigated);

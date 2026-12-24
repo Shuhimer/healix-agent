@@ -111,7 +111,7 @@ fn import(app: &App, o: cli::Import) -> Result<i32> {
         if is_old {
             let new = Config::convert_toml(&src, &from)?;
             if doc.get(settings::OWN).is_some() {
-                bail!("{} already has settings under {:?}", mine.display(), settings::OWN);
+                bail!(view::tf("err.has_settings", &[("path", &mine.display().to_string()), ("key", settings::OWN)]));
             }
             doc[settings::OWN] = new[settings::OWN].clone();
         } else {
@@ -213,7 +213,7 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
         ProviderCmd::Test { name } => {
             let names: Vec<String> = name.map_or_else(|| app.config.providers.keys().cloned().collect(), |n| vec![n]);
             if names.is_empty() {
-                bail!(Exit(exit::USAGE, format!("no provider is configured; run `{} init`", brand::BIN_NAME)));
+                bail!(Exit(exit::USAGE, view::tf("err.no_provider_configured", &[("program", brand::BIN_NAME)])));
             }
             let mut out = vec![];
             for n in names {
@@ -528,7 +528,7 @@ pub fn enable_remote(app: &App, name: &str, on: bool) -> Result<()> {
     app.edit_config(|d| {
         let s = section(d, name, false)?;
         if on {
-            s.as_object_mut().context("not an object")?.shift_remove("disabled");
+            s.as_object_mut().with_context(|| view::t("err.not_an_object"))?.shift_remove("disabled");
         } else {
             s["disabled"] = json!(true);
         }

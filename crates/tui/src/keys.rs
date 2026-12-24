@@ -1,5 +1,6 @@
 //! Actions and the keys that trigger them.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use healix_core::i18n::{self, Said};
 use std::collections::{BTreeMap, HashMap};
 
 macro_rules! actions {
@@ -178,7 +179,7 @@ impl Keys {
         let mut problems = vec![];
         for id in custom.keys() {
             if !Action::ALL.iter().any(|a| a.id() == id) {
-                problems.push(format!("healix.dashboard.keys has no action {id:?}"));
+                problems.push(said(Said::new("dash.keys.no_action").with("id", format!("{id:?}"))));
             }
         }
         for own in [false, true] {
@@ -196,7 +197,7 @@ impl Keys {
                         }),
                     };
                     if ok.is_none() {
-                        problems.push(format!("healix.dashboard.keys cannot read {s:?}"));
+                        problems.push(said(Said::new("dash.keys.cannot_read").with("key", format!("{s:?}"))));
                     }
                 }
                 k.names.insert(a.id(), keys);
@@ -227,6 +228,11 @@ impl Keys {
     pub fn all_names(&self, a: Action) -> String {
         self.names.get(a.id()).map(|v| v.join(", ")).unwrap_or_default()
     }
+}
+
+/// A problem in the person's words.
+fn said(s: Said) -> String {
+    s.text(i18n::screen())
 }
 
 #[cfg(test)]

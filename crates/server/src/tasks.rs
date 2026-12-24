@@ -191,8 +191,8 @@ impl Server {
         if info.status == "archived" || info.state == "stopped" {
             bail!(
                 Said::new("e.session_is_restore_or_restart_it_first")
-                    .with("name", &info.label())
-                    .with("stopped", &if info.status == "archived" { "archived" } else { "stopped" })
+                    .with("name", info.label())
+                    .with("stopped", if info.status == "archived" { "archived" } else { "stopped" })
             );
         }
         if self.safe_mode {
@@ -202,7 +202,7 @@ impl Server {
         if p.depth > limits.max_delegation_depth {
             bail!(
                 Said::new("e.work_cannot_be_delegated_deeper_than_levels")
-                    .with("max_delegation_depth", &limits.max_delegation_depth)
+                    .with("max_delegation_depth", limits.max_delegation_depth)
             );
         }
         self.adopt(&info.id)?;
@@ -221,7 +221,7 @@ impl Server {
         let queued = self.rt.db.count(&format!("SELECT count(*) FROM agent_tasks WHERE state IN ({WAITING})"), [])?;
         if queued >= limits.max_queued_tasks as i64 {
             return Err(
-                RpcError::said(code::BUSY, Said::new("e.tasks_are_already_waiting").with("queued", &queued)).into()
+                RpcError::said(code::BUSY, Said::new("e.tasks_are_already_waiting").with("queued", queued)).into()
             );
         }
         if let Some(m) = &p.model {
@@ -229,7 +229,7 @@ impl Server {
         }
         for (k, t) in [("not_before", &p.not_before), ("deadline", &p.deadline)] {
             if t.as_ref().is_some_and(|t| parse_time(t).is_none()) {
-                bail!(Said::new("e.must_be_a_time_such_as_2030").with("k", &k));
+                bail!(Said::new("e.must_be_a_time_such_as_2030").with("k", k));
             }
         }
         for d in &p.depends_on {
@@ -297,8 +297,8 @@ impl Server {
             .rows("SELECT * FROM agent_tasks WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
         match v.len() {
             1 => Ok(self.known(v.remove(0))),
-            0 => bail!(Said::new("e.no_task").with("id", &format!("{:?}", id))),
-            _ => bail!(Said::new("e.matches_several_tasks").with("id", &format!("{:?}", id))),
+            0 => bail!(Said::new("e.no_task").with("id", format!("{:?}", id))),
+            _ => bail!(Said::new("e.matches_several_tasks").with("id", format!("{:?}", id))),
         }
     }
     /// A row of a task, with its end if that could not be stored yet.
@@ -416,7 +416,7 @@ impl Server {
         let id = t["id"].as_str().unwrap_or_default();
         let state = t["state"].as_str().unwrap_or("");
         if finished(state) {
-            bail!(Said::new("e.the_task_has_already_ended").with("state", &state));
+            bail!(Said::new("e.the_task_has_already_ended").with("state", state));
         }
         if !self.interrupt(id, Stop::Operator(by.into())) {
             self.mark(id, "cancelled", &format!("cancelled by {by}"))?;
@@ -487,7 +487,7 @@ impl Server {
             self.mark(id, "queued", "")?;
             self.wake.notify_one();
         } else {
-            bail!(Said::new("e.a_task_that_is_cannot_be_resumed").with("state", &state));
+            bail!(Said::new("e.a_task_that_is_cannot_be_resumed").with("state", state));
         }
         self.task(id)
     }

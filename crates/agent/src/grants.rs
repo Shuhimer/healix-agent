@@ -464,8 +464,8 @@ pub fn get(db: &Db, id: &str) -> Result<Value> {
     });
     match v.len() {
         1 => Ok(v.remove(0)),
-        0 => bail!(Said::new("e.no_grant").with("id", &format!("{:?}", id))),
-        _ => bail!(Said::new("e.matches_several_grants").with("id", &format!("{:?}", id))),
+        0 => bail!(Said::new("e.no_grant").with("id", format!("{:?}", id))),
+        _ => bail!(Said::new("e.matches_several_grants").with("id", format!("{:?}", id))),
     }
 }
 
@@ -925,18 +925,18 @@ impl Runtime {
 pub async fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
     let (rt, s) = (&ctx.rt, &ctx.session);
     let Some(tool) = rt.registry.get(name, &s.workspace) else {
-        bail!(Said::new("e.there_is_no_tool").with("name", &format!("{:?}", name)))
+        bail!(Said::new("e.there_is_no_tool").with("name", format!("{:?}", name)))
     };
     if let Err(e) = tool.validate(args) {
         bail!(Said::new("e.invalid_arguments").with("e", &e));
     }
     let a = tool.assessment(args, ctx);
     if !rt.tool_allowed(s, name) {
-        bail!(Said::new("e.tool_is_not_available_in_this_session").with("name", &name));
+        bail!(Said::new("e.tool_is_not_available_in_this_session").with("name", name));
     }
     match rt.policy.decide(name, &a, s.permission_after(), &s.workspace) {
         Decision::Allow => {
-            bail!(Said::new("e.needs_no_approval").with("summary", &healix_core::redact::redact(&a.summary)))
+            bail!(Said::new("e.needs_no_approval").with("summary", healix_core::redact::redact(&a.summary)))
         }
         Decision::Deny { reason } => bail!(Said::new("e.denied_by_policy").with("reason", &reason)),
         Decision::Ask { always: true, reason, .. } => {

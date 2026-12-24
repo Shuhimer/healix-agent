@@ -347,7 +347,7 @@ pub async fn restore(rt: &Arc<Runtime>, workspace: &Path, session: &str) -> Resu
             let now = read(Path::new(&c.path))?;
             // Perhaps an empty directory where a disk belongs.
             if now.is_none() && c.from.is_some() && std::fs::read_dir(&ws)?.next().is_none() {
-                bail!(Said::new("e.the_workspace_is_empty_as_if_its").with("ws", &ws.display()));
+                bail!(Said::new("e.the_workspace_is_empty_as_if_its").with("ws", ws.display()));
             }
             Ok((c, now))
         })
@@ -493,7 +493,7 @@ fn check(
         then.insert(f.path.clone(), f.before.clone());
     }
     if !wrong.is_empty() {
-        bail!(Said::new("e.nothing_was_changed_because_of").with("n", &wrong.join("\n  ")));
+        bail!(Said::new("e.nothing_was_changed_because_of").with("n", wrong.join("\n  ")));
     }
     Ok(())
 }
@@ -601,7 +601,7 @@ async fn carry_out<T>(
         if let Err(d) = rt.db.exec("DELETE FROM undoing WHERE session_id=?1", [session]) {
             tracing::warn!("{session}: {d:#}");
         }
-        bail!(Said::new("e.nothing_was_changed__").with("e", &format!("{:#}", e)));
+        bail!(Said::new("e.nothing_was_changed__").with("e", format!("{:#}", e)));
     }
     let what = if p.again { "did changes again" } else { "took back changes" };
     let list: String = stuck.iter().map(|f| format!("\n- {f}")).collect();
@@ -617,9 +617,9 @@ async fn carry_out<T>(
         .with_context(|| Said::new("e.this_could_not_be_recorded_changed_are").with("list", &list))?;
     bail!(
         Said::new("e.it_failed_halfway_the_conversation_stays_as")
-            .with("e", &format!("{:#}", e))
+            .with("e", format!("{:#}", e))
             .with("list", &list)
-            .with("n", &why.join("\n  "))
+            .with("n", why.join("\n  "))
     )
 }
 

@@ -79,7 +79,7 @@ pub fn front_matter(text: &str) -> Result<Option<(Fields, String)>> {
             }
         } else {
             let (k, v) =
-                line.split_once(':').with_context(|| Said::new("e.not_a_key_value_line").with("line", &line))?;
+                line.split_once(':').with_context(|| Said::new("e.not_a_key_value_line").with("line", line))?;
             key = k.trim().to_string();
             let v = v.trim();
             block = matches!(v.trim_end_matches(['-', '+']), "|" | ">");
@@ -117,7 +117,7 @@ fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
         "" => Risk::R1,
         r => Risk::new(
             healix_core::config::parse_risk(r)
-                .with_context(|| Said::new("e.invalid_max_risk").with("r", &format!("{:?}", r)))?,
+                .with_context(|| Said::new("e.invalid_max_risk").with("r", format!("{:?}", r)))?,
         ),
     };
     Ok(Skill {
@@ -135,18 +135,18 @@ fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
 
 pub fn read_file(path: &Path) -> Result<Skill> {
     let file = if path.is_dir() { path.join("SKILL.md") } else { path.to_path_buf() };
-    let about = file.metadata().with_context(|| Said::new("e.reading").with("file", &file.display()))?;
+    let about = file.metadata().with_context(|| Said::new("e.reading").with("file", file.display()))?;
     // Nothing that may never end or never answer, such as a pipe or a device.
     if !about.is_file() {
-        bail!(Said::new("e.is_not_a_regular_file").with("file", &file.display()));
+        bail!(Said::new("e.is_not_a_regular_file").with("file", file.display()));
     }
     let mut bytes = vec![];
     let read = std::fs::File::open(&file).and_then(|f| f.take(MAX_SIZE + 1).read_to_end(&mut bytes));
-    read.with_context(|| Said::new("e.reading").with("file", &file.display()))?;
+    read.with_context(|| Said::new("e.reading").with("file", file.display()))?;
     if bytes.len() as u64 > MAX_SIZE {
-        bail!(Said::new("e.is_larger_than_kib").with("file", &file.display()).with("max_size", &MAX_SIZE / 1024));
+        bail!(Said::new("e.is_larger_than_kib").with("file", file.display()).with("max_size", &MAX_SIZE / 1024));
     }
-    let text = String::from_utf8(bytes).with_context(|| Said::new("e.is_not_utf_8").with("file", &file.display()))?;
+    let text = String::from_utf8(bytes).with_context(|| Said::new("e.is_not_utf_8").with("file", file.display()))?;
     let dir = path.is_dir().then(|| path.file_name()).flatten().unwrap_or_default().to_string_lossy();
     parse_as(&text, &file.display().to_string(), &dir).with_context(|| file.display().to_string())
 }
@@ -250,14 +250,14 @@ impl Skills {
                 return Ok(());
             }
             if path.iter().any(|p| p == name) {
-                bail!(Said::new("e.circular_skill_dependency").with("path", &path.join(" -> ")).with("name", &name));
+                bail!(Said::new("e.circular_skill_dependency").with("path", path.join(" -> ")).with("name", name));
             }
             let s = all
                 .iter()
                 .find(|s| s.name == name)
-                .with_context(|| Said::new("e.no_skill_named").with("name", &format!("{:?}", name)))?;
+                .with_context(|| Said::new("e.no_skill_named").with("name", format!("{:?}", name)))?;
             if !s.enabled {
-                bail!(Said::new("e.skill_is_disabled").with("name", &format!("{:?}", name)));
+                bail!(Said::new("e.skill_is_disabled").with("name", format!("{:?}", name)));
             }
             path.push(name.into());
             for r in &s.requires {
@@ -291,7 +291,7 @@ impl Skills {
         let dir = self.user_dir.join(name);
         let (cur, prev, tmp) = (dir.join("SKILL.md"), dir.join("SKILL.md.previous"), dir.join("SKILL.md.swap"));
         if !prev.exists() {
-            bail!(Said::new("e.no_previous_version_of").with("name", &format!("{:?}", name)));
+            bail!(Said::new("e.no_previous_version_of").with("name", format!("{:?}", name)));
         }
         std::fs::rename(&cur, &tmp)?;
         std::fs::rename(&prev, &cur)?;

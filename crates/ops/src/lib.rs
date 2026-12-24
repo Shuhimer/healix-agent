@@ -197,9 +197,9 @@ impl Ops {
         match v.len() {
             1 => Ok(v.remove(0)),
             0 => bail!(
-                Said::new("e.there_is_no").with("s", &table.trim_end_matches('s')).with("key", &format!("{:?}", key))
+                Said::new("e.there_is_no").with("s", table.trim_end_matches('s')).with("key", format!("{:?}", key))
             ),
-            _ => bail!(Said::new("e.matches_several").with("key", &format!("{:?}", key)).with("table", &table)),
+            _ => bail!(Said::new("e.matches_several").with("key", format!("{:?}", key)).with("table", table)),
         }
     }
 
@@ -263,7 +263,7 @@ impl Ops {
             "learning.get" => self.learned_item(id()?)?,
             "learning.run" => self.learn()?,
             "learning.decide" => self.decide_skill(name()?, p["decision"].as_str().context("decision")?, &who).await?,
-            _ => bail!(Said::new("e.is_not_available").with("method", &method)),
+            _ => bail!(Said::new("e.is_not_available").with("method", method)),
         })
     }
 

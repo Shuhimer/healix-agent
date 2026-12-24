@@ -286,7 +286,7 @@ impl Server {
         let id = p["id"].as_str().unwrap_or("");
         let row = db
             .row("SELECT * FROM grant_lists WHERE id=?1", [id])?
-            .with_context(|| Said::new("e.no_list").with("id", &format!("{:?}", id)))?;
+            .with_context(|| Said::new("e.no_list").with("id", format!("{:?}", id)))?;
         let session = row["session_id"].as_str().unwrap_or("").to_string();
         let gone = "this list was changed or answered meanwhile; look at it again";
         let l = grants::open_list(db, &session)?.filter(|l| l["id"] == id && l["fingerprint"] == p["fingerprint"]);

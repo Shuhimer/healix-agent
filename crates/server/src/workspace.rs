@@ -14,11 +14,11 @@ pub const POLICIES: &[&str] = &["coordinated", "exclusive", "read_only"];
 impl Server {
     pub fn add_workspace(&self, name: &str, path: &str, policy: &str) -> Result<Value> {
         if !POLICIES.contains(&policy) {
-            bail!(Said::new("e.workspace_policy_must_be_one_of").with("policies", &POLICIES.join(", ")));
+            bail!(Said::new("e.workspace_policy_must_be_one_of").with("policies", POLICIES.join(", ")));
         }
         let p = Path::new(path);
         if !p.is_absolute() || !p.is_dir() {
-            bail!(Said::new("e.is_not_an_absolute_path_to_a").with("path", &format!("{:?}", path)));
+            bail!(Said::new("e.is_not_an_absolute_path_to_a").with("path", format!("{:?}", path)));
         }
         if name.is_empty() || self.rt.db.count("SELECT count(*) FROM workspaces WHERE name=?1", [name])? > 0 {
             bail!(Said::new("e.a_workspace_needs_a_name_that_is"));
@@ -31,7 +31,7 @@ impl Server {
     /// Forget a workspace. Its files are never touched.
     pub fn remove_workspace(&self, name: &str) -> Result<()> {
         if self.rt.db.exec("DELETE FROM workspaces WHERE name=?1 OR id=?1", [name])? == 0 {
-            bail!(Said::new("e.no_workspace_").with("name", &format!("{:?}", name)));
+            bail!(Said::new("e.no_workspace_").with("name", format!("{:?}", name)));
         }
         Ok(())
     }
@@ -42,7 +42,7 @@ impl Server {
     }
     pub fn workspace(&self, name: &str) -> Result<Value> {
         let w = self.rt.db.row("SELECT * FROM workspaces WHERE name=?1 OR id=?1", [name])?;
-        self.describe(w.with_context(|| Said::new("e.no_workspace_").with("name", &format!("{:?}", name)))?)
+        self.describe(w.with_context(|| Said::new("e.no_workspace_").with("name", format!("{:?}", name)))?)
     }
     fn describe(&self, mut w: Value) -> Result<Value> {
         let path = w["path"].as_str().unwrap_or("").to_string();
@@ -88,7 +88,7 @@ impl Server {
     /// from the current commit if it does not exist.
     pub(crate) fn create_worktree(&self, repo: &Path, branch: &str) -> Result<PathBuf> {
         if branch.starts_with('-') || branch.contains("..") || branch.contains(char::is_whitespace) {
-            bail!(Said::new("e.is_not_a_usable_branch_name").with("branch", &format!("{:?}", branch)));
+            bail!(Said::new("e.is_not_a_usable_branch_name").with("branch", format!("{:?}", branch)));
         }
         let slug: String = branch.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let id = new_id("");
@@ -97,7 +97,7 @@ impl Server {
         let known = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
         let args: Vec<&str> =
             if known { vec!["worktree", "add", &d, branch] } else { vec!["worktree", "add", "-b", branch, &d] };
-        git(repo, &args).with_context(|| Said::new("e.creating_a_worktree_of").with("repo", &repo.display()))?;
+        git(repo, &args).with_context(|| Said::new("e.creating_a_worktree_of").with("repo", repo.display()))?;
         Ok(dir)
     }
 
@@ -127,7 +127,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .unwrap_or_else(|_| Err(std::io::Error::other("git thread failed")))
     })?;
     if !out.success() {
-        bail!(Said::new("e.git").with("unwrap_or", &args.first().unwrap_or(&"")).with("stderr", &out.stderr.trim()));
+        bail!(Said::new("e.git").with("unwrap_or", args.first().unwrap_or(&"")).with("stderr", out.stderr.trim()));
     }
     Ok(out.stdout)
 }

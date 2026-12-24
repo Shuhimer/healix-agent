@@ -56,7 +56,7 @@ const BUILT_IN: &[(&str, &str, &str, &str)] = &[
 
 fn read(file: &Path, name: String) -> Result<Custom> {
     if file.metadata()?.len() > MAX_SIZE {
-        bail!(Said::new("e.is_larger_than_kib").with("file", &file.display()).with("max_size", &MAX_SIZE / 1024));
+        bail!(Said::new("e.is_larger_than_kib").with("file", file.display()).with("max_size", &MAX_SIZE / 1024));
     }
     let text = std::fs::read_to_string(file)?;
     let (fields, body) = front_matter(&text)?.unwrap_or_else(|| (BTreeMap::new(), text.trim().to_string()));
@@ -133,7 +133,7 @@ pub fn expand(rt: &Runtime, workspace: &Path, name: &str, args: &str) -> Result<
     let c = all
         .into_iter()
         .find(|c| c.name == name)
-        .with_context(|| Said::new("e.no_command").with("name", &format!("{:?}", name)))?;
+        .with_context(|| Said::new("e.no_command").with("name", format!("{:?}", name)))?;
     Ok(fill(&c.body, args.trim()))
 }
 
