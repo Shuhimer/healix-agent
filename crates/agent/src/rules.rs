@@ -199,7 +199,7 @@ fn spellings(p: &Path) -> Vec<String> {
 
 /// The command inside others that only change how it runs. `any` also looks
 /// through those that change more than that.
-fn unwrap(c: &[String], any: bool) -> Option<&[String]> {
+pub(crate) fn unwrap(c: &[String], any: bool) -> Option<&[String]> {
     let (first, rest) = c.split_first()?;
     if any && is_assignment(first) {
         return Some(rest);

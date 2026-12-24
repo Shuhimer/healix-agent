@@ -253,6 +253,19 @@ impl Db {
         self.decide_approval(id, true, by)
     }
 
+    /// End a request that does not need an answer any more. Returns false if it
+    /// is not pending.
+    pub fn withdraw_approval(&self, id: &str, why: &str) -> Result<bool> {
+        let n = self.exec(
+            "UPDATE approvals SET status='expired', decided_at=?2 WHERE id=?1 AND status='pending'",
+            params![id, now()],
+        )?;
+        if n > 0 {
+            self.audit("system", "approval.withdrawn", id, &serde_json::json!({ "why": why }))?;
+        }
+        Ok(n > 0)
+    }
+
     pub fn approval_status(&self, id: &str) -> Result<String> {
         self.expire_approvals()?;
         self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))

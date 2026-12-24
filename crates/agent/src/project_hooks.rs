@@ -2,22 +2,23 @@
 //!
 //! Whoever can change the project can change them, and the agent works there.
 //! So they are a proposal: a person allows all of them for one directory, and
-//! the answer counts for exactly these hooks and for the content of the files
-//! of the project that their commands name.
+//! the answer counts for each hook as it is, with the content of the files of
+//! the project that it runs. What changes stops; the others go on.
+use crate::hook_files::{Places, runs};
 use crate::policy::{Assessment, Risk, normalize};
 use crate::rules::{project_files, read_small, roots};
 use crate::runtime::Runtime;
-use anyhow::{Result, bail};
-use healix_core::settings::{Hook, HookGroup, expand_home, project_hooks};
-use healix_core::{brand, mcp_json, now, sha256_hex};
+use anyhow::{Context, Result, bail};
+use healix_core::settings::{Hook, HookGroup, project_hooks};
+use healix_core::{mcp_json, now, sha256_hex};
 use healix_platform::sys::{Stamp, with_deadline};
 use healix_storage::Db;
-use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +30,7 @@ pub(crate) const READING: Duration = Duration::from_secs(8);
 pub(crate) const WAITING: Duration = Duration::from_secs(10);
 
 /// Why hooks of a project run or not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum State {
     Active,
     /// Nobody has decided yet.
@@ -55,13 +56,28 @@ impl State {
     }
 }
 
+/// One hook that a project proposes.
+#[derive(Debug)]
+pub struct Proposed {
+    pub file: PathBuf,
+    pub event: String,
+    /// With this hook alone.
+    pub group: HookGroup,
+    /// Stands for the hook and the content of what it runs. Empty as long as
+    /// nothing was compared.
+    mark: String,
+    /// Whether all that it runs is compared.
+    clear: bool,
+    /// Whether it may run: a person has allowed exactly this.
+    pub allowed: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Project {
-    /// By file and event.
-    pub hooks: Vec<(PathBuf, String, Vec<HookGroup>)>,
+    pub hooks: Vec<Proposed>,
     /// Hash of the hooks as they stand in the settings.
     settings: String,
-    /// Hash of each file that the hooks name.
+    /// Hash of each file that the hooks run.
     pub files: BTreeMap<PathBuf, String>,
     /// Directories of which everything counts.
     dirs: Vec<PathBuf>,
@@ -70,6 +86,29 @@ pub struct Project {
     pub notes: Vec<String>,
     pub problem: Option<String>,
     off: bool,
+    /// Hooks before calls that a person has allowed and that do not run now.
+    pub(crate) lost: Vec<HookGroup>,
+    /// Events of allowed hooks that are not there any more.
+    gone: BTreeSet<String>,
+    /// When a person decided. Empty if nobody has.
+    pub(crate) since: String,
+}
+
+/// What a person said about the hooks of a directory.
+#[derive(Default, Serialize, Deserialize)]
+struct Answer {
+    allow: bool,
+    fingerprint: String,
+    settings: String,
+    /// For asking before they are changed.
+    files: BTreeSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+    /// The hooks by what stands for them, with their events.
+    marks: BTreeMap<String, String>,
+    /// Those of them that calls wait for.
+    guards: BTreeMap<String, HookGroup>,
+    by: String,
+    at: String,
 }
 
 /// When reading has to end. Whoever waits for it has given up by then.
@@ -167,9 +206,18 @@ fn propose(workspace: &Path) -> Project {
                 p.off |= h.off;
                 p.notes.extend(h.notes.into_iter().map(|n| format!("{}: {n}", f.display())));
                 if h.off || h.raw.as_object().is_some_and(|o| !o.is_empty()) {
-                    raw.push(json!([f, h.off, mcp_json::sorted(&h.raw)]));
+                    raw.push(json!([h.off, mcp_json::sorted(&h.raw)]));
                 }
-                p.hooks.extend(h.hooks.into_iter().map(|(e, g)| (f.clone(), e, g)));
+                for (event, g) in h.hooks.iter().flat_map(|(e, all)| all.iter().map(move |g| (e, g))) {
+                    p.hooks.extend(g.hooks.iter().map(|h| Proposed {
+                        file: f.clone(),
+                        event: event.clone(),
+                        group: HookGroup { matcher: g.matcher.clone(), hooks: vec![h.clone()] },
+                        mark: String::new(),
+                        clear: false,
+                        allowed: false,
+                    }));
+                }
             }
             Err(e) => p.problem = Some(format!("{}: {e}", f.display())),
         }
@@ -187,145 +235,6 @@ fn is_output(f: &Path) -> bool {
 fn holds_hooks(dir: &Path, workspace: &Path) -> bool {
     dir != workspace && dir.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("hook"))
 }
-
-/// The ways to write the directory of the project in a command.
-fn without_variables(s: &str) -> String {
-    let mut s = s.to_string();
-    let own = brand::env_name("PROJECT_DIR");
-    for v in ["CLAUDE_PROJECT_DIR", own.as_str(), "PWD"] {
-        for form in [format!("${{{v}}}"), format!("$env:{v}"), format!("${v}"), format!("%{v}%")] {
-            s = s.replace(&form, ".");
-        }
-    }
-    s
-}
-
-/// Where files of the project are, with their real paths: the workspace, the
-/// repository around it and the main one of a linked worktree.
-struct Places {
-    workspace: PathBuf,
-    roots: Vec<PathBuf>,
-}
-impl Places {
-    fn of(workspace: &Path) -> Self {
-        let mut all = roots(workspace);
-        all.extend(workspace.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf));
-        Self { workspace: normalize(workspace), roots: all.iter().map(|r| normalize(r)).collect() }
-    }
-    /// The real path, if a relative one was given or it is in the project.
-    fn real(&self, base: &Path, named: &Path) -> Option<PathBuf> {
-        let p = normalize(&base.join(named));
-        (!named.is_absolute() || self.roots.iter().any(|r| p.starts_with(r))).then_some(p)
-    }
-}
-
-/// Files that a command may name. Rather too many than too few. False if it
-/// may run something of the project that is not among them.
-fn name_files(h: &Hook, at: &Places, out: &mut BTreeSet<PathBuf>) -> bool {
-    static TARGET: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"\d?>>?\s*("[^"]*"|'[^']*'|[^\s;|&]+)"#).expect("static pattern"));
-    let before = out.len();
-    let mut words: Vec<String> = vec![];
-    let mut clear = true;
-    // `node .`
-    let mut itself = false;
-    let mut line = |line: &str, words: &mut Vec<String>| {
-        // What a command writes to is no part of it.
-        let line = without_variables(&TARGET.replace_all(line, " "));
-        // What these stand for is known only when it runs.
-        clear &= !line.contains(['$', '`']);
-        words.extend(line.split(['"', '\'']).map(String::from));
-        words.push(line.replace(['"', '\''], ""));
-        itself |= words.last().is_some_and(|l| l.split_whitespace().any(|w| w == "." || w == "./"));
-        words.extend(crate::command::split_posix(&line).into_iter().flat_map(|(c, _)| c.into_iter().flatten()));
-    };
-    match &h.args {
-        Some(args) => {
-            for a in std::iter::once(&h.command).chain(args) {
-                line(a, &mut words);
-                words.push(without_variables(a));
-            }
-        }
-        None => line(&h.command, &mut words),
-    }
-    for w in words.clone() {
-        words.extend(w.split(|c: char| c.is_whitespace() || ";|&()<>=,`{}".contains(c)).map(String::from));
-    }
-    let words: BTreeSet<&str> = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty() && w.len() < 4096).collect();
-    clear &= words.len() <= MAX_WORDS;
-    let words: Vec<&str> = words.into_iter().take(MAX_WORDS).collect();
-    let mut named: Vec<PathBuf> = vec![];
-    for w in &words {
-        named.push(expand_home(w));
-        // `python -m tools.check`
-        if w.contains('.') && !w.contains(['/', '\\']) && !w.starts_with('.') {
-            named.push(w.replace('.', "/").into());
-        }
-        // `$(git rev-parse --show-toplevel)/check.sh`
-        named.extend(w.strip_prefix('/').map(PathBuf::from));
-    }
-    // `cd sub && cd deeper && ./check.sh`
-    let mut bases = vec![at.workspace.clone()];
-    bases.extend(at.roots.iter().filter(|r| **r != at.workspace).cloned());
-    bases.dedup();
-    let mut done = 0;
-    while done < bases.len() && bases.len() < 20 {
-        for n in &named {
-            let new = at.real(&bases[done], n).filter(|d| d.is_dir() && !bases.contains(d));
-            bases.extend(new.filter(|d| at.roots.iter().any(|r| d.starts_with(r))));
-        }
-        done += 1;
-    }
-    let patterns: Vec<&&str> = words.iter().filter(|w| w.contains(['*', '?', '['])).collect();
-    let mut matched = BTreeSet::new();
-    for b in &bases {
-        for n in &named {
-            let Some(p) = at.real(b, n) else { continue };
-            if p.is_file() {
-                out.insert(p);
-                continue;
-            }
-            // Endings and names that interpreters add by themselves.
-            for e in ["js", "mjs", "cjs", "ts", "py", "rb", "ps1", "cmd", "bat", "exe"] {
-                let mut f = p.clone().into_os_string();
-                f.push(format!(".{e}"));
-                let f = PathBuf::from(f);
-                if f.is_file() {
-                    out.insert(f);
-                }
-            }
-            if p.is_dir() && (itself || p != *b) {
-                let inner = ["index.js", "index.mjs", "index.cjs", "index.ts", "package.json", "__main__.py"];
-                out.extend(inner.iter().map(|f| p.join(f)).filter(|f| f.is_file()));
-            }
-            // A package runs this before anything in it.
-            let packages = p.ancestors().take_while(|d| *d != b && d.starts_with(b));
-            out.extend(packages.map(|d| d.join("__init__.py")).filter(|f| f.is_file()));
-        }
-        // These run what another file says.
-        for (programs, files) in [
-            (&["npm", "npx", "pnpm", "yarn", "bun"][..], &["package.json"][..]),
-            (&["make"], &["Makefile", "makefile", "GNUmakefile"]),
-            (&["just"], &["justfile", "Justfile", ".justfile"]),
-        ] {
-            if programs.iter().any(|p| words.contains(p)) {
-                out.extend(files.iter().map(|f| b.join(f)).filter(|f| f.is_file()));
-            }
-        }
-        // `sh checks/*.sh`
-        for w in &patterns {
-            let dir = w.split(['*', '?', '[']).next().unwrap_or("");
-            let dir = dir.rfind(['/', '\\']).map_or("", |i| &dir[..i]);
-            let Some(dir) = at.real(b, Path::new(dir)).filter(|d| !dir.is_empty() && d.is_dir()) else {
-                continue;
-            };
-            matched.insert(w);
-            out.extend(walk(&dir).filter(|f| f.is_file()));
-        }
-    }
-    clear && matched.len() == patterns.len() && out.len() > before
-}
-const MAX_WORDS: usize = 200;
 
 fn walk(dir: &Path) -> impl Iterator<Item = PathBuf> {
     let all = ignore::WalkBuilder::new(dir).standard_filters(false).follow_links(true).build().flatten();
@@ -350,49 +259,79 @@ impl Project {
 
     fn hash(&mut self, workspace: &Path, hashes: &Hashes, limit: &Limit) -> Result<(), String> {
         let at = Places::of(workspace);
-        let mut named = BTreeSet::new();
-        for h in self.hooks.iter().flat_map(|(_, _, g)| g).flat_map(|g| &g.hooks).filter(|h| h.kind == "command") {
+        let mut named = vec![];
+        for h in &mut self.hooks {
             limit.check()?;
-            name_files(h, &at, &mut named);
+            let hook = &h.group.hooks[0];
+            let (files, clear) = if hook.kind == "command" { runs(hook, &at) } else { (BTreeSet::new(), true) };
+            h.clear = clear;
+            named.push(files);
         }
-        // Where helpers of such scripts are by convention.
-        let known = roots(workspace);
-        let mut dirs: BTreeSet<PathBuf> =
-            known.iter().flat_map(|r| [".claude/hooks", ".healix/hooks"].map(|d| normalize(&r.join(d)))).collect();
-        let near = named.iter().filter_map(|f| f.parent());
-        dirs.extend(near.filter(|d| holds_hooks(d, &at.workspace)).map(Path::to_path_buf));
+        let scripts: BTreeSet<PathBuf> = named.iter().flatten().cloned().collect();
+        // Where helpers of such scripts are, by convention or beside them.
+        let usual: BTreeSet<PathBuf> = roots(workspace)
+            .iter()
+            .flat_map(|r| [".claude/hooks", ".healix/hooks"].map(|d| normalize(&r.join(d))))
+            .collect();
+        let near = scripts.iter().filter_map(|f| f.parent()).filter(|d| holds_hooks(d, &at.workspace));
+        let dirs: BTreeSet<PathBuf> = usual.iter().cloned().chain(near.map(Path::to_path_buf)).collect();
+        let mut beside: BTreeMap<&Path, BTreeSet<PathBuf>> = BTreeMap::new();
         for d in &dirs {
+            let all = beside.entry(d).or_default();
             for (n, f) in walk(d).enumerate() {
                 limit.check()?;
-                if n >= MAX_FILES || named.len() > MAX_FILES {
+                if n >= MAX_FILES {
                     return Err(format!("the hooks name more than {MAX_FILES} files"));
                 }
                 if f.is_file() && !is_output(&f) {
-                    named.insert(normalize(&f));
+                    all.insert(normalize(&f));
                 }
             }
         }
-        if named.len() > MAX_FILES {
-            return Err(format!("the hooks name more than {MAX_FILES} files"));
-        }
         let mut room = MAX_BYTES;
-        for f in named {
-            let hash = hashes.of(&f, &mut room, limit)?;
-            self.files.insert(f, hash);
+        for f in beside.values().chain([&scripts]).flatten() {
+            if !self.files.contains_key(f) {
+                self.files.insert(f.clone(), hashes.of(f, &mut room, limit)?);
+            }
+            if self.files.len() > MAX_FILES {
+                return Err(format!("the hooks name more than {MAX_FILES} files"));
+            }
+        }
+        for (h, named) in self.hooks.iter_mut().zip(&named) {
+            limit.check()?;
+            // The script of another hook is no helper of this one. If it was
+            // one before, it is missing here, which is a change as well.
+            let near = |d: &Path| usual.contains(d) || named.iter().any(|f| f.parent() == Some(d));
+            let helpers = beside.iter().filter(|(d, _)| near(d)).flat_map(|(_, all)| all);
+            let command = h.group.hooks[0].kind == "command";
+            let helpers = helpers.filter(|f| command && !scripts.contains(*f));
+            let files: BTreeMap<_, _> = named.iter().chain(helpers).map(|f| (f, &self.files[f])).collect();
+            h.mark = hash_of(&(&h.event, &h.group, files))?;
         }
         self.dirs = dirs.into_iter().collect();
-        self.fingerprint = sha256_hex(json!([self.settings, self.files]).to_string());
+        self.fingerprint = hash_of(&(&self.settings, &self.files))?;
         Ok(())
     }
+}
+
+fn hash_of(v: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(v).map(sha256_hex).map_err(|e| e.to_string())
 }
 
 fn key(workspace: &Path) -> String {
     format!("hooks.project.{}", sha256_hex(normalize(workspace).to_string_lossy().as_bytes()))
 }
 
-/// What a person answered for this directory.
-fn answered(db: &Db, workspace: &Path) -> Option<Value> {
-    db.get(&key(workspace)).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+/// What a person answered for this directory. An error is not the same as
+/// no answer: a hook that they rely on may be behind it.
+fn answered(db: &Db, workspace: &Path) -> Result<Option<Answer>> {
+    let v = db.get(&key(workspace)).context("the answer about the hooks cannot be read")?;
+    Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
+}
+
+/// Whether somebody has decided again since then.
+pub(crate) fn decided_since(db: &Db, workspace: &Path, since: &str) -> bool {
+    answered(db, workspace).is_ok_and(|a| a.is_some_and(|a| a.at != since))
 }
 
 /// Whether a call may change what an allowed hook runs. The policy asks before
@@ -404,12 +343,13 @@ pub(crate) fn touches(db: &Db, workspace: &Path, a: &Assessment) -> bool {
     if changed.peek().is_none() {
         return false;
     }
-    let Some(yes) = answered(db, workspace).filter(|a| a["allow"] == true) else { return false };
-    let list = |k: &str| {
-        let all = yes[k].as_array().into_iter().flatten().filter_map(Value::as_str);
-        all.map(|f| normalize(Path::new(f))).collect::<Vec<_>>()
+    let yes = match answered(db, workspace) {
+        Ok(Some(a)) if a.allow => a,
+        Ok(_) => return false,
+        Err(_) => return true,
     };
-    let (files, dirs) = (list("files"), list("dirs"));
+    let real = |all: &mut dyn Iterator<Item = &PathBuf>| all.map(|f| normalize(f)).collect::<Vec<_>>();
+    let (files, dirs) = (real(&mut yes.files.iter()), real(&mut yes.dirs.iter()));
     let ws = normalize(workspace);
     changed.any(|p| {
         // Also a directory above, which can be moved or deleted.
@@ -418,19 +358,9 @@ pub(crate) fn touches(db: &Db, workspace: &Path, a: &Assessment) -> bool {
     })
 }
 
-/// Hooks before calls that a person has allowed, as they were then.
-pub(crate) fn allowed_guards(db: &Db, workspace: &Path) -> Vec<HookGroup> {
-    let known = answered(db, workspace).filter(|a| a["allow"] == true);
-    known.and_then(|a| serde_json::from_value(a["guards"].clone()).ok()).unwrap_or_default()
-}
-
-/// The hooks of a project for one event, right before they would run. `None`:
+/// The hooks of a project right before those for an event would run. `None`:
 /// there are none, and there is nothing to be told.
-pub(crate) fn look(rt: &Runtime, workspace: &Path, event: &str, limit: &Limit) -> Option<(Project, State)> {
-    look_in(&rt.db, rt.config.shared.hooks_off, &rt.hashes, workspace, event, limit)
-}
-
-fn look_in(
+pub(crate) fn look(
     db: &Db,
     off: bool,
     hashes: &Hashes,
@@ -442,90 +372,111 @@ fn look_in(
         return None;
     }
     let mut p = propose(workspace);
-    let answer = answered(db, workspace);
-    let yes = answer.as_ref().is_some_and(|a| a["allow"] == true);
-    let state = match &answer {
-        _ if p.hooks.is_empty() && p.problem.is_none() && !yes => return None,
-        _ if p.problem.is_some() => State::Invalid,
-        Some(a) if yes && a["settings"] != p.settings.as_str() => State::Changed,
-        _ if p.off => State::Off,
-        None => State::Unapproved,
-        Some(a) if a["settings"] != p.settings.as_str() => State::Changed,
-        Some(_) if !yes => State::Refused,
-        // Only now it matters what they run.
-        _ if !p.hooks.iter().any(|(_, e, _)| e == event) => return None,
-        Some(a) => {
-            p.compare(workspace, hashes, limit);
-            match p.problem {
-                Some(_) => State::Invalid,
-                None if a["fingerprint"] == p.fingerprint.as_str() => State::Active,
-                None => State::Changed,
-            }
+    // Only after a yes it matters what they run.
+    if let Ok(Some(a)) = answered(db, workspace)
+        && a.allow
+        && !p.off
+    {
+        if p.problem.is_none() && a.settings == p.settings && !p.hooks.iter().any(|h| h.event == event) {
+            return None;
         }
-    };
-    if p.fingerprint.is_empty() {
-        p.fingerprint = p.settings.clone();
+        p.compare(workspace, hashes, limit);
     }
-    Some((p, state))
+    let state = p.judge(db, off, workspace);
+    (state != State::Off).then_some((p, state))
 }
 
 impl Project {
-    pub fn state(&self, rt: &Runtime, workspace: &Path) -> State {
-        self.state_in(&rt.db, rt.config.shared.hooks_off, workspace)
+    pub fn state(&mut self, rt: &Runtime, workspace: &Path) -> State {
+        self.judge(&rt.db, rt.config.shared.hooks_off, workspace)
     }
 
-    /// `off`: the operator wants no hooks at all.
-    pub fn state_in(&self, db: &Db, off: bool, workspace: &Path) -> State {
+    /// Which hooks may run after what a person has said. `off`: the operator
+    /// wants no hooks at all.
+    pub fn judge(&mut self, db: &Db, off: bool, workspace: &Path) -> State {
         if off {
             return State::Off;
         }
-        if self.problem.is_some() {
-            return State::Invalid;
+        let answer = match answered(db, workspace) {
+            Ok(a) => a.unwrap_or_default(),
+            Err(e) => {
+                // Nobody knows what was allowed, so it concerns every call.
+                self.problem = Some(format!("{e:#}"));
+                self.lost = vec![HookGroup { hooks: vec![Hook::default()], ..Default::default() }];
+                return State::Invalid;
+            }
+        };
+        let same = answer.settings == self.settings;
+        // Switched off since the yes is a change like taking them away.
+        if answer.allow && !(self.off && same) {
+            for h in self.hooks.iter_mut().filter(|_| !self.off && self.problem.is_none()) {
+                h.allowed = answer.marks.contains_key(&h.mark);
+            }
+            let there: BTreeSet<&String> = self.hooks.iter().filter(|h| h.allowed).map(|h| &h.mark).collect();
+            let missing = |m: &&String| !there.contains(m);
+            self.gone = answer.marks.iter().filter(|(m, _)| missing(m)).map(|(_, e)| e.clone()).collect();
+            self.lost = answer.guards.iter().filter(|(m, _)| missing(m)).map(|(_, g)| g.clone()).collect();
         }
-        match answered(db, workspace) {
-            // Taking away what was allowed is a change like others, and so is
-            // switching it off.
-            Some(a) if a["allow"] == true && a["settings"] != self.settings.as_str() => State::Changed,
-            _ if self.off || self.hooks.is_empty() => State::Off,
-            None => State::Unapproved,
-            Some(a) if a["fingerprint"] != self.fingerprint.as_str() => State::Changed,
-            Some(a) if a["allow"] == true => State::Active,
-            Some(_) => State::Refused,
+        self.since = answer.at;
+        if self.problem.is_some() {
+            State::Invalid
+        } else if answer.allow && !(self.off && same) {
+            let all = self.gone.is_empty() && self.hooks.iter().all(|h| h.allowed);
+            if all { State::Active } else { State::Changed }
+        } else if self.off || self.hooks.is_empty() {
+            State::Off
+        } else if self.since.is_empty() {
+            State::Unapproved
+        } else if !same || !self.fingerprint.is_empty() && answer.fingerprint != self.fingerprint {
+            State::Changed
+        } else {
+            State::Refused
         }
     }
 
+    /// The events of which hooks do not run.
     pub fn events(&self) -> String {
-        let all: BTreeSet<&str> = self.hooks.iter().map(|(_, e, _)| e.as_str()).collect();
+        let not = self.hooks.iter().filter(|h| !h.allowed).map(|h| &h.event);
+        let all: BTreeSet<&str> = not.chain(&self.gone).map(String::as_str).collect();
         all.into_iter().collect::<Vec<_>>().join(", ")
     }
 }
 
-/// Remember what a person said about the hooks that they were shown.
+/// Remember what a person said about the hooks that they were shown. A no is
+/// about all of them, whatever is there now and whether it can be read.
 pub fn answer(rt: &Runtime, workspace: &Path, fingerprint: &str, yes: bool, by: &str) -> Result<()> {
     let p = load_within(workspace, &rt.hashes, &Limit::new(READING, &CancellationToken::new()));
-    if let Some(e) = &p.problem {
-        bail!("{e}");
+    if yes {
+        if let Some(e) = &p.problem {
+            bail!("{e}");
+        }
+        if p.hooks.is_empty() {
+            bail!("the settings of this project have no hooks");
+        }
+        if p.fingerprint != fingerprint {
+            bail!("the hooks, or a file that they name, have changed in the meantime; look at them again");
+        }
     }
-    if p.hooks.is_empty() && yes {
-        bail!("the settings of this project have no hooks");
-    }
-    if p.fingerprint != fingerprint {
-        bail!("the hooks, or a file that they name, have changed in the meantime; look at them again");
-    }
-    let mut guards: Vec<HookGroup> = p.hooks.iter().filter(|h| h.1 == "PreToolUse").flat_map(|h| h.2.clone()).collect();
-    guards.iter_mut().for_each(|g| g.hooks.retain(|h| !h.aside));
-    guards.retain(|g| !g.hooks.is_empty());
-    // The settings files are part of it, too.
-    let files: BTreeSet<_> = p.files.keys().chain(p.hooks.iter().map(|h| &h.0)).collect();
-    let v = json!({"allow": yes, "fingerprint": fingerprint, "settings": p.settings, "files": files, "dirs": p.dirs,
-        "guards": guards, "by": by, "at": now()});
-    rt.db.set(&key(workspace), &v.to_string())?;
     let events = p.events();
+    let guards = p.hooks.iter().filter(|h| h.event == "PreToolUse" && !h.group.hooks[0].aside);
+    let a = Answer {
+        allow: yes,
+        guards: guards.map(|h| (h.mark.clone(), h.group.clone())).collect(),
+        marks: p.hooks.iter().map(|h| (h.mark.clone(), h.event.clone())).collect(),
+        // The settings files are part of it, too.
+        files: p.files.into_keys().chain(p.hooks.into_iter().map(|h| h.file)).collect(),
+        fingerprint: p.fingerprint,
+        settings: p.settings,
+        dirs: p.dirs,
+        by: by.into(),
+        at: now(),
+    };
+    rt.db.set(&key(workspace), &serde_json::to_string(&a)?)?;
     rt.db.audit(
         &format!("user:{by}"),
         "hooks.decide",
         &workspace.display().to_string(),
-        &json!({"allow": yes, "fingerprint": fingerprint, "events": events}),
+        &json!({"allow": yes, "fingerprint": a.fingerprint, "events": events}),
     )
 }
 
@@ -533,16 +484,17 @@ pub fn answer(rt: &Runtime, workspace: &Path, fingerprint: &str, yes: bool, by: 
 pub async fn status(rt: &Arc<Runtime>, workspace: &Path) -> Value {
     let (me, ws, cancel) = (rt.clone(), workspace.to_path_buf(), CancellationToken::new());
     let limit = Limit::new(READING, &cancel);
-    let read = move || (load_within(&ws, &me.hashes, &limit), Places::of(&ws));
-    let (p, at) = with_deadline(WAITING, &cancel, read)
-        .await
-        .unwrap_or_else(|e| (Project::unread(e.to_string()), Places { workspace: workspace.into(), roots: vec![] }));
+    let read = with_deadline(WAITING, &cancel, move || load_within(&ws, &me.hashes, &limit));
+    let mut p = read.await.unwrap_or_else(|e| Project::unread(e.to_string()));
     let state = p.state(rt, workspace);
     let shared = &rt.config.shared;
     let (mut hooks, own) = (vec![], rt.paths.config_file());
-    let theirs = p.hooks.iter().map(|(f, e, g)| (true, f, e, g));
-    for (project, file, event, groups) in shared.hooks.iter().map(|(e, g)| (false, &own, e, g)).chain(theirs) {
-        for (g, h) in groups.iter().flat_map(|g| g.hooks.iter().map(move |h| (g, h))) {
+    let mine = shared.hooks.iter().flat_map(|(e, all)| all.iter().map(move |g| (e, g)));
+    let mine = mine.map(|(e, g)| (None, &own, e, g));
+    let theirs = p.hooks.iter().map(|h| (Some(h), &h.file, &h.event, &h.group));
+    for (proposed, file, event, g) in mine.chain(theirs) {
+        let project = proposed.is_some();
+        for h in &g.hooks {
             // Whoever decides has to see all of it.
             let (runs, masked) = if project { h.in_full() } else { (h.runs(), false) };
             let mut warnings = vec![];
@@ -552,7 +504,7 @@ pub async fn status(rt: &Arc<Runtime>, workspace: &Path) -> Value {
             if h.sends_in_the_clear() {
                 warnings.push("clear");
             }
-            if project && h.kind == "command" && !name_files(h, &at, &mut BTreeSet::new()) {
+            if proposed.is_some_and(|p| h.kind == "command" && !p.clear) {
                 warnings.push("unseen");
             }
             let kept: Vec<&String> = h.env_vars.iter().filter(|v| project && rt.keeps_back(v)).collect();
@@ -562,15 +514,15 @@ pub async fn status(rt: &Arc<Runtime>, workspace: &Path) -> Value {
             hooks.push(json!({"source": if project { "project" } else { "user" }, "file": file, "event": event,
                 "matcher": g.matcher, "type": h.kind, "runs": runs, "if": h.only_if, "async": h.aside,
                 "timeout": h.timeout, "variables": h.env_vars, "headers": h.headers.keys().collect::<Vec<_>>(),
-                "kept_back": kept, "warnings": warnings, "state": if project { state.name() } else { "active" }}));
+                "kept_back": kept, "warnings": warnings,
+                "state": proposed.filter(|p| !p.allowed).map_or("active", |_| state.name())}));
         }
     }
     let unused = shared.notes.iter().filter(|n| n.starts_with("hooks.")).chain(&p.notes);
     let mut v = json!({"hooks": hooks, "unused": unused.collect::<Vec<_>>(), "off": shared.hooks_off, "project": null});
     if !p.hooks.is_empty() || state != State::Off {
-        let lost = matches!(state, State::Changed | State::Invalid) && !allowed_guards(&rt.db, workspace).is_empty();
         v["project"] = json!({"workspace": workspace, "state": state.name(), "fingerprint": p.fingerprint,
-            "files": p.files.keys().collect::<Vec<_>>(), "problem": p.problem, "guard": lost});
+            "files": p.files.keys().collect::<Vec<_>>(), "problem": p.problem, "guard": !p.lost.is_empty()});
     }
     v
 }
@@ -658,9 +610,7 @@ mod tests {
         let ws = &normalize(d.path());
         put(&ws.join("a.sh"), "x");
         let at = Places::of(ws);
-        let all = |command: &str| {
-            name_files(&Hook { command: command.into(), ..Default::default() }, &at, &mut BTreeSet::new())
-        };
+        let all = |command: &str| runs(&Hook { command: command.into(), ..Default::default() }, &at).1;
         assert!(all("sh ./a.sh") && all("sh \"$CLAUDE_PROJECT_DIR\"/a.sh"));
         for c in ["echo hi", "sh a.sh && sh $X", "sh a.sh; `cat b`", "/opt/x/check.sh"] {
             assert!(!all(c), "{c}");
@@ -675,11 +625,13 @@ mod tests {
         hooks(ws, "Stop", "sh a.sh");
         let db = Db::open(&d.path().join("db")).unwrap();
         let hashes = Hashes::default();
-        let look = |off, event: &str| look_in(&db, off, &hashes, ws, event, &soon());
+        let look = |off, event: &str| look(&db, off, &hashes, ws, event, &soon());
         let answer = |yes: bool| {
             let p = load(ws);
-            let v = json!({"allow": yes, "fingerprint": p.fingerprint, "settings": p.settings});
-            db.set(&key(ws), &v.to_string()).unwrap();
+            let marks = p.hooks.iter().map(|h| (h.mark.clone(), h.event.clone())).collect();
+            let (fingerprint, settings, at) = (p.fingerprint, p.settings, now());
+            let a = Answer { allow: yes, fingerprint, settings, marks, at, ..Default::default() };
+            db.set(&key(ws), &serde_json::to_string(&a).unwrap()).unwrap();
         };
         let (p, state) = look(false, "Stop").unwrap();
         assert!(state == State::Unapproved && p.files.is_empty());
@@ -692,8 +644,62 @@ mod tests {
         let (p, state) = look(false, "Stop").unwrap();
         assert!(state == State::Active && p.files.len() == 1);
         hooks(ws, "Stop", "sh a.sh #");
+        // What else is there has to be compared to know what stops.
+        let (p, state) = look(false, "Stop").unwrap();
+        assert!(state == State::Changed && !p.hooks[0].allowed);
+        answer(false);
+        hooks(ws, "Stop", "sh a.sh");
         let (p, state) = look(false, "Stop").unwrap();
         assert!(state == State::Changed && p.files.is_empty());
+    }
+
+    /// By hook, with what it runs.
+    #[test]
+    fn a_change_concerns_only_the_hooks_that_it_is_in() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = &normalize(d.path());
+        let set = |hooks: &[(&str, &str)]| {
+            let mut v = json!({"hooks": {}});
+            for (event, command) in hooks {
+                v["hooks"][event] = json!([{"hooks": [{"type": "command", "command": command}]}]);
+            }
+            put(&ws.join(".claude/settings.json"), &v.to_string());
+        };
+        let marks = || load(ws).hooks.into_iter().map(|h| (h.event, h.mark)).collect::<BTreeMap<_, _>>();
+        put(&ws.join(".claude/hooks/guard.sh"), "1");
+        put(&ws.join(".claude/hooks/lib.sh"), "1");
+        let guard = ("PreToolUse", "sh .claude/hooks/guard.sh");
+        set(&[guard]);
+        let first = marks();
+        // Another one comes, with its script in the same directory.
+        put(&ws.join(".claude/hooks/stop.sh"), "1");
+        put(&ws.join("tools/hooks/lib.sh"), "1");
+        put(&ws.join("tools/hooks/start.sh"), "1");
+        set(&[guard, ("Stop", "sh .claude/hooks/stop.sh"), ("SessionStart", "sh tools/hooks/start.sh")]);
+        let more = marks();
+        assert_eq!(more["PreToolUse"], first["PreToolUse"]);
+        put(&ws.join(".claude/hooks/stop.sh"), "2");
+        put(&ws.join("tools/hooks/lib.sh"), "2");
+        let now = marks();
+        assert_eq!(now["PreToolUse"], first["PreToolUse"]);
+        assert!(now["Stop"] != more["Stop"] && now["SessionStart"] != more["SessionStart"]);
+        // A helper that is changed is one also if another hook names it.
+        put(&ws.join(".claude/hooks/lib.sh"), "2");
+        assert_ne!(marks()["PreToolUse"], first["PreToolUse"]);
+        set(&[guard, ("Stop", "sh .claude/hooks/lib.sh")]);
+        assert_ne!(marks()["PreToolUse"], first["PreToolUse"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_same_directory_has_the_same_fingerprint() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("link"));
+        put(&real.join("a.sh"), "x");
+        hooks(&real, "Stop", "sh ./a.sh");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (a, b) = (load(&real), load(&link));
+        assert_eq!((&a.fingerprint, &a.settings, &a.hooks[0].mark), (&b.fingerprint, &b.settings, &b.hooks[0].mark));
     }
 
     #[test]
@@ -760,8 +766,7 @@ mod tests {
         let abs = ws.join("a.sh").display().to_string();
         let found = |command: &str, args: Option<&[&str]>| {
             let args = args.map(|a| a.iter().map(|s| s.to_string()).collect());
-            let mut out = BTreeSet::new();
-            name_files(&Hook { command: command.into(), args, ..Default::default() }, &Places::of(ws), &mut out);
+            let (out, _) = runs(&Hook { command: command.into(), args, ..Default::default() }, &Places::of(ws));
             out.iter()
                 .map(|f| {
                     f.strip_prefix(ws)

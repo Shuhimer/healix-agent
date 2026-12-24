@@ -2021,13 +2021,14 @@ impl Chat<'_> {
             }
             "allow" | "forbid" => {
                 let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(HOOKS).cloned();
-                let Some(seen) = seen else {
+                let allow = rest == "allow";
+                // A no needs no look.
+                let Some(seen) = seen.or((!allow).then(|| json!({}))) else {
                     return self.print(yellow(&l.t("hooks.look_first")));
                 };
-                if seen.is_null() {
+                if seen.is_null() && allow {
                     return self.print(yellow(&l.t("hooks.none")));
                 }
-                let allow = rest == "allow";
                 let done = l.t(if allow { "hooks.allowed" } else { "hooks.refused" });
                 let p = json!({"session": self.id, "fingerprint": seen["fingerprint"], "allow": allow});
                 self.call("hooks.decide", p, move |_| Some(dim(&done)));

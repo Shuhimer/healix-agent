@@ -806,33 +806,41 @@ impl Runtime {
             true => self.policy.decide_planning(&tool.name, &a, &s.workspace),
             false => self.policy.decide(&tool.name, &a, s.permission(), &s.workspace),
         };
-        let decision = if self.tool_allowed(s, &tool.name) {
-            judge()
-        } else {
-            Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
-        };
-        // Nothing is asked about what the policy forbids in any case.
-        let hook = if matches!(decision, Decision::Deny { .. }) {
-            None
-        } else {
-            let input = crate::hooks::tool_input(&call);
-            self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await.verdict
-        };
-        let by_hook = matches!(hook, Some(crate::policy::HookVerdict::Deny(_)));
-        let decision = self.policy.conclude(decision, hook, a.risk);
-        let denied = match decision {
-            Decision::Allow => None,
-            Decision::Deny { reason } => Some(refusal(&reason, s)),
-            Decision::Ask { risk, reason, always } => {
-                let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
-                let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
-                if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
-                    None
-                } else {
-                    let ask = Decision::Ask { risk, reason, always };
-                    self.ask_operator(&ctx, &tool, &call.arguments, &a, &summary, ask, scope).await?
+        let mut by_hook;
+        let denied = loop {
+            let decision = if self.tool_allowed(s, &tool.name) {
+                judge()
+            } else {
+                Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
+            };
+            // Nothing is asked about what the policy forbids in any case.
+            let (hook, lost) = if matches!(decision, Decision::Deny { .. }) {
+                (None, None)
+            } else {
+                let input = crate::hooks::tool_input(&call);
+                let o = self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await;
+                (o.verdict, o.lost)
+            };
+            by_hook = matches!(hook, Some(crate::policy::HookVerdict::Deny(_)));
+            let decision = self.policy.conclude(decision, hook, a.risk);
+            break match decision {
+                Decision::Allow => None,
+                Decision::Deny { reason } => Some(refusal(&reason, s)),
+                Decision::Ask { risk, reason, always } => {
+                    let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
+                    let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
+                    if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
+                        None
+                    } else {
+                        let ask = Decision::Ask { risk, reason, always };
+                        match self.ask_operator(&ctx, &tool, &call.arguments, &a, &summary, ask, scope, lost).await? {
+                            Asked::Yes => None,
+                            Asked::No(why) => Some(why),
+                            Asked::Again => continue,
+                        }
+                    }
                 }
-            }
+            };
         };
         // A hook or a person may have taken their time, and planning or a lower
         // level may have begun meanwhile. What was allowed before does not
@@ -866,7 +874,8 @@ impl Runtime {
         Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary } })
     }
 
-    /// Obtain an operator's decision. `None` means approved.
+    /// Obtain an operator's decision. `lost`: it is only asked because an allowed
+    /// hook does not run, since that decision about the hooks.
     #[allow(clippy::too_many_arguments)]
     async fn ask_operator(
         &self,
@@ -877,16 +886,17 @@ impl Runtime {
         summary: &str,
         ask: Decision,
         scope: Option<String>,
-    ) -> Result<Option<String>> {
-        let Decision::Ask { risk, reason, .. } = &ask else { return Ok(None) };
+        lost: Option<String>,
+    ) -> Result<Asked> {
+        let Decision::Ask { risk, reason, .. } = &ask else { return Ok(Asked::Yes) };
         let (risk, reason) = (*risk, reason.clone());
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
         if self.db.consume_approval(&fp)? {
-            return Ok(None);
+            return Ok(Asked::Yes);
         }
         match self.hooks_answer(ctx, &tool.name, args, a, ask).await? {
-            Some(Decision::Allow) => return Ok(None),
-            Some(Decision::Deny { reason }) => return Ok(Some(format!("DENIED by a hook: {reason}"))),
+            Some(Decision::Allow) => return Ok(Asked::Yes),
+            Some(Decision::Deny { reason }) => return Ok(Asked::No(format!("DENIED by a hook: {reason}"))),
             _ => {}
         }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
@@ -933,11 +943,11 @@ impl Runtime {
                 }
                 self.db.decide_approval(&id, true, &me)?;
                 self.db.consume_approval(&fp)?;
-                return Ok(None);
+                return Ok(Asked::Yes);
             }
             Approval::Deny => {
                 self.db.decide_approval(&id, false, &me)?;
-                return Ok(Some("DENIED by the operator. Ask what they would prefer instead of retrying.".into()));
+                return Ok(Asked::No("DENIED by the operator. Ask what they would prefer instead of retrying.".into()));
             }
             Approval::Unavailable => {}
         }
@@ -954,22 +964,30 @@ impl Runtime {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 _ = ctx.cancel.cancelled() => {
                     self.db.decide_approval(&id, false, "cancelled")?;
-                    return Ok(Some("NOT EXECUTED: cancelled while waiting for approval.".into()));
+                    return Ok(Asked::No("NOT EXECUTED: cancelled while waiting for approval.".into()));
                 }
             }
             match self.db.approval_status(&id)?.as_str() {
-                "pending" => {}
+                "pending" => {
+                    let ws = &ctx.session.workspace;
+                    if lost.as_ref().is_some_and(|l| crate::project_hooks::decided_since(&self.db, ws, l))
+                        && self.db.withdraw_approval(&id, "somebody decided about the hooks")?
+                    {
+                        ctx.ui.event(AgentEvent::ApprovalWithdrawn { id });
+                        return Ok(Asked::Again);
+                    }
+                }
                 "approved" if self.db.consume_approval(&fp)? => {
                     if self.db.count("SELECT remember FROM approvals WHERE id=?1", [&id])? != 0
                         && let Some(sc) = scope
                     {
                         ctx.session.live().allowed.insert(sc);
                     }
-                    return Ok(None);
+                    return Ok(Asked::Yes);
                 }
-                "denied" => return Ok(Some("DENIED by the operator.".into())),
+                "denied" => return Ok(Asked::No("DENIED by the operator.".into())),
                 _ => {
-                    return Ok(Some(format!(
+                    return Ok(Asked::No(format!(
                         "NOT APPROVED: nobody decided request {id} in time. Continue with work that needs no approval and report what is waiting."
                     )));
                 }
@@ -1153,6 +1171,14 @@ impl Runtime {
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
     }
+}
+
+/// What came of asking an operator.
+enum Asked {
+    Yes,
+    No(String),
+    /// The reason to ask may be gone.
+    Again,
 }
 
 /// Messages with pictures that can be the reason for a refusal: those that no

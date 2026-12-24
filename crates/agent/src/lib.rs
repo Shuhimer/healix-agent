@@ -7,6 +7,7 @@ pub mod context;
 pub mod custom;
 pub mod external;
 pub mod find;
+mod hook_files;
 pub mod hooks;
 pub mod image;
 pub mod mcp;

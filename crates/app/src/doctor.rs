@@ -135,8 +135,8 @@ pub async fn check(app: &App, online: bool) -> Value {
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
-        let p = healix_agent::project_hooks::load_soon(&dir).await;
-        let state = p.state_in(&db, app.config.shared.hooks_off, &dir);
+        let mut p = healix_agent::project_hooks::load_soon(&dir).await;
+        let state = p.judge(&db, app.config.shared.hooks_off, &dir);
         use healix_agent::project_hooks::State;
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
             let why = match &p.problem {
@@ -145,9 +145,9 @@ pub async fn check(app: &App, online: bool) -> Value {
             };
             r.add("configuration", "hooks of this project", "warn", why);
         }
-        let own = app.config.shared.hooks.iter();
-        let mut all = own.chain(p.hooks.iter().map(|(_, e, g)| (e, g)));
-        if all.any(|(e, g)| e == "PreToolUse" && g.iter().flat_map(|g| &g.hooks).any(|h| h.kind == "command")) {
+        let own = app.config.shared.hooks.get("PreToolUse").into_iter().flatten();
+        let mut all = own.chain(p.hooks.iter().filter(|h| h.event == "PreToolUse").map(|h| &h.group));
+        if all.any(|g| g.hooks.iter().any(|h| h.kind == "command")) {
             r.add("configuration", "hooks before calls", "info", GUARDS);
         }
     }

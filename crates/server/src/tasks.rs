@@ -1253,6 +1253,12 @@ impl Ui for HubUi {
                 }
                 self.wait(&s, "waiting_for_approval");
             }
+            AgentEvent::ApprovalWithdrawn { id } => {
+                if let Ok(a) = s.approval(&id) {
+                    self.emit(&s, "approval.resolved", a);
+                }
+                self.wait(&s, "running");
+            }
             AgentEvent::Usage { model, input, output, step, context_tokens, context_window } => {
                 {
                     let mut a = lock(&s.activity);

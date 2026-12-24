@@ -18,6 +18,7 @@ use healix_core::text::{fit, truncate_middle};
 use healix_platform::sys::with_deadline;
 use healix_platform::{ExecOutput, ExecSpec};
 use healix_providers::{ProviderError, ToolCall};
+use healix_storage::rusqlite::params;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -39,6 +40,9 @@ pub struct Outcome {
     pub context: Vec<String>,
     /// The hook that `verdict` is from.
     pub by: String,
+    /// The call asks because an allowed hook does not run. When a person
+    /// decided about the hooks before that.
+    pub lost: Option<String>,
 }
 
 /// One hook that an event concerns.
@@ -299,8 +303,8 @@ impl Runtime {
         project: Option<Project>,
     ) -> Vec<Call> {
         let own = self.config.shared.hooks.get(event).into_iter().flatten().map(|g| (g.clone(), false));
-        let theirs = project.into_iter().flat_map(|p| p.hooks).filter(|(_, e, _)| e == event);
-        let theirs = theirs.flat_map(|(_, _, g)| g).map(|g: HookGroup| (g, true));
+        let theirs = project.into_iter().flat_map(|p| p.hooks).filter(|h| h.allowed && h.event == event);
+        let theirs = theirs.map(|h| (h.group, true));
         let mut run: Vec<Call> = vec![];
         for (g, project) in own.chain(theirs) {
             for h in &g.hooks {
@@ -319,43 +323,37 @@ impl Runtime {
     async fn proposed(&self, workspace: &Path, event: &str, cancel: &CancellationToken) -> Option<(Project, State)> {
         let (rt, ws, event) = (self.me.upgrade()?, workspace.to_path_buf(), event.to_string());
         let limit = Limit::new(project_hooks::READING, cancel);
-        let look = move || project_hooks::look(&rt, &ws, &event, &limit);
+        let look = move || project_hooks::look(&rt.db, rt.config.shared.hooks_off, &rt.hashes, &ws, &event, &limit);
         match with_deadline(project_hooks::WAITING, cancel, look).await {
             Ok(p) => p,
             Err(e) => {
-                let p = Project::unread(e.to_string());
-                (!cancel.is_cancelled()).then_some((p, State::Invalid))
+                let mut p = Project::unread(e.to_string());
+                let state = p.state(self, workspace);
+                (!cancel.is_cancelled()).then_some((p, state))
             }
         }
     }
 
     /// Say that hooks of the project do not run, and record it, once for the
-    /// session as long as it is for the same reason.
+    /// session as long as nobody decides and it is for the same reason.
     fn tell_unused(&self, s: &Session, p: &Project, state: State, ui: &Arc<dyn Ui>) {
-        if s.depth > 0 {
-            return; // The session above tells it.
-        }
-        let news = matches!(state, State::Unapproved | State::Changed | State::Invalid).then_some(state);
-        let (old, looked) = {
-            let mut l = s.live();
-            (std::mem::replace(&mut l.hooks_told, news), std::mem::replace(&mut l.hooks_looked, true))
-        };
-        if old == news || news.is_none() {
+        let guard = !p.lost.is_empty();
+        if s.depth > 0 // The session above tells it.
+            || !matches!(state, State::Unapproved | State::Changed | State::Invalid)
+            || !s.live().hooks_told.insert((state, guard, p.since.clone()))
+        {
             return;
         }
         // The process before this one may have told it.
-        if !looked {
-            let last = self.db.count(
-                "SELECT count(*) FROM (SELECT detail FROM audit WHERE action='hooks.skipped' AND target=?1 ORDER BY seq DESC LIMIT 1)
-                 WHERE json_extract(detail,'$.fingerprint')=?2 AND json_extract(detail,'$.state')=?3",
-                [&s.id, &p.fingerprint, state.name()],
-            );
-            if last.is_ok_and(|n| n > 0) {
-                return;
-            }
+        let known = self.db.count(
+            "SELECT count(*) FROM audit WHERE action='hooks.skipped' AND target=?1 AND json_extract(detail,'$.state')=?2
+             AND json_extract(detail,'$.guard')=?3 AND json_extract(detail,'$.since')=?4",
+            params![s.id, state.name(), guard, p.since],
+        );
+        if known.is_ok_and(|n| n > 0) {
+            return;
         }
-        let guard = state != State::Unapproved && !project_hooks::allowed_guards(&self.db, &s.workspace).is_empty();
-        let detail = json!({"state": state.name(), "events": p.events(), "fingerprint": p.fingerprint, "problem": p.problem, "guard": guard});
+        let detail = json!({"state": state.name(), "events": p.events(), "problem": p.problem, "guard": guard, "since": p.since});
         if let Err(e) = self.db.audit(&format!("agent:{}", s.id), "hooks.skipped", &s.id, &detail) {
             tracing::error!("{e:#}");
         }
@@ -489,20 +487,18 @@ impl Runtime {
     ) -> Outcome {
         let mut out = Outcome::default();
         // Looked at each time, right before they run.
-        let project = self.proposed(&s.workspace, event, cancel).await.and_then(|(p, state)| {
+        let project = self.proposed(&s.workspace, event, cancel).await.map(|(p, state)| {
             self.tell_unused(s, &p, state, ui);
             // A guard that a person relies on and that does not run is one that
             // fails. Only a person can say what follows from that.
             if event == "PreToolUse"
-                && matches!(state, State::Changed | State::Invalid)
-                && project_hooks::allowed_guards(&self.db, &s.workspace)
-                    .iter()
-                    .any(|g| g.hooks.iter().any(|h| hits(g, h, subject, a, &s.workspace)))
+                && p.lost.iter().any(|g| g.hooks.iter().any(|h| hits(g, h, subject, a, &s.workspace)))
             {
                 let why = "a hook that you allowed for calls like this has changed and does not run".into();
                 (out.verdict, out.by) = (Some(HookVerdict::Ask(why)), "-".into());
+                out.lost = Some(p.since.clone());
             }
-            (state == State::Active).then_some(p)
+            p
         });
         let (aside, run): (Vec<_>, Vec<_>) =
             self.concerned(event, subject, a, &s.workspace, project).into_iter().partition(|c| c.hook.aside);
@@ -532,7 +528,7 @@ impl Runtime {
         let (live, ws, event) = (s.live.clone(), s.workspace.clone(), event.to_string());
         self.beside.aside.start(async move {
             let stop = &rt.beside.stop;
-            if stop.is_cancelled() || c.project && !rt.still_allowed(&ws, &event, stop).await {
+            if stop.is_cancelled() || c.project && !rt.still_allowed(&c.hook, &ws, &event, stop).await {
                 return;
             }
             let said = rt.ask_hook(&c, &event, &ws, &input, stop).await;
@@ -553,8 +549,10 @@ impl Runtime {
             || spec.is_scrubbed(name.as_ref()) && !self.config.shared.env.contains_key(name)
     }
 
-    async fn still_allowed(&self, workspace: &Path, event: &str, cancel: &CancellationToken) -> bool {
-        self.proposed(workspace, event, cancel).await.is_some_and(|(_, state)| state == State::Active)
+    async fn still_allowed(&self, h: &Hook, workspace: &Path, event: &str, cancel: &CancellationToken) -> bool {
+        let same = |p: &HookGroup| json!(p.hooks[0]) == json!(h);
+        let now = self.proposed(workspace, event, cancel).await;
+        now.is_some_and(|(p, _)| p.hooks.iter().any(|p| p.allowed && p.event == event && same(&p.group)))
     }
 
     /// Tell hooks of something that has happened. Nothing waits for them, and
@@ -576,9 +574,7 @@ impl Runtime {
                 return;
             }
             let project = match &ws {
-                Some(ws) => {
-                    rt.proposed(ws, &event, stop).await.filter(|(_, state)| *state == State::Active).map(|p| p.0)
-                }
+                Some(ws) => rt.proposed(ws, &event, stop).await.map(|p| p.0),
                 None => None,
             };
             // The directory of a session may be gone when it ends.

@@ -573,6 +573,81 @@ async fn an_allowed_guard_that_changed_asks_instead() {
 }
 
 #[tokio::test]
+async fn what_is_unchanged_goes_on() {
+    let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+    std::fs::create_dir_all(e.ws().join(".claude/hooks")).unwrap();
+    std::fs::write(e.ws().join(".claude/hooks/guard.sh"), "cat | grep -q bbb && exit 2; echo x >> guarded").unwrap();
+    std::fs::write(e.ws().join(".claude/hooks/stop.sh"), "touch stopped").unwrap();
+    let guard = ("PreToolUse", "sh .claude/hooks/guard.sh");
+    e.propose(&[guard]);
+    std::fs::remove_file(e.ws().join(".claude/hooks/stop.sh")).unwrap();
+    e.answer(true);
+    let s = e.session();
+    // As after a pull that adds another hook with its script.
+    std::fs::write(e.ws().join(".claude/hooks/stop.sh"), "touch stopped").unwrap();
+    e.propose(&[guard, ("Stop", "sh .claude/hooks/stop.sh")]);
+    e.turn(&s, "aaa").await;
+    assert_eq!(e.asked(), 0, "the guard is there as before");
+    assert!(e.ws().join("aaa").exists() && e.ws().join("guarded").exists());
+    e.turn(&s, "bbb").await;
+    assert!(!e.ws().join("bbb").exists(), "and still forbids");
+    assert!(!e.ws().join("stopped").exists(), "the new one waits for a yes");
+    assert_eq!(e.unused(), ["changed"]);
+    let v = project_hooks::status(&e.rt, &e.ws()).await;
+    let states: Vec<&Value> = v["hooks"].as_array().unwrap().iter().map(|h| &h["state"]).collect();
+    assert_eq!((states, &v["project"]["guard"]), (vec![&json!("active"), &json!("changed")], &json!(false)));
+    e.answer(true);
+    e.turn(&s, "ccc").await;
+    assert!(e.ws().join("stopped").exists());
+}
+
+#[tokio::test]
+async fn a_no_is_always_accepted() {
+    let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+    std::fs::create_dir_all(e.ws().join(".claude/hooks")).unwrap();
+    e.propose(&[("PreToolUse", "exit 0")]);
+    e.answer(true);
+    let s = e.session();
+    std::fs::write(e.ws().join(".claude/hooks/big"), "x".repeat(5 << 20)).unwrap();
+    e.turn(&s, "aaa").await;
+    assert_eq!((e.asked(), e.unused()), (1, vec!["invalid".to_string()]));
+    let answer = |f: &str, yes| project_hooks::answer(&e.rt, &e.ws(), f, yes, "me");
+    assert!(answer("", true).is_err());
+    answer("", false).unwrap();
+    e.turn(&s, "bbb").await;
+    assert_eq!(e.asked(), 0);
+    // Also for something else than what was shown, or nothing at all.
+    std::fs::remove_file(e.ws().join(".claude/hooks/big")).unwrap();
+    e.answer(true);
+    answer("something else", false).unwrap();
+    assert_eq!(e.state(), State::Refused);
+    e.answer(true);
+    std::fs::write(e.ws().join(".claude/settings.json"), "{}").unwrap();
+    answer("", false).unwrap();
+    assert_eq!(e.state(), State::Off);
+    e.turn(&s, "ccc").await;
+    assert_eq!(e.asked(), 0);
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_is_no_missing_one() {
+    let e = env(writes(), |c| c.policy.auto_accept_edits = true);
+    e.propose(&[("PreToolUse", "exit 2")]);
+    e.answer(true);
+    let s = e.session();
+    let n = e.rt.db.exec("UPDATE kv SET value='{' WHERE key LIKE 'hooks.project.%'", []).unwrap();
+    assert_eq!(n, 1);
+    e.turn(&s, "aaa").await;
+    assert_eq!((e.asked(), e.state(), e.unused()), (1, State::Invalid, vec!["invalid".to_string()]));
+    e.rt.db.exec("ALTER TABLE kv RENAME TO kv2", []).unwrap();
+    assert_eq!(e.state(), State::Invalid);
+    e.rt.db.exec("ALTER TABLE kv2 RENAME TO kv", []).unwrap();
+    e.answer(false);
+    e.turn(&s, "bbb").await;
+    assert_eq!(e.asked(), 0);
+}
+
+#[tokio::test]
 async fn a_change_is_told_again_after_a_new_yes() {
     let e = env(json!([{"text": "ok"}]), |_| {});
     let s = e.session();
@@ -586,8 +661,7 @@ async fn a_change_is_told_again_after_a_new_yes() {
     }
     assert_eq!(e.unused(), ["changed", "changed"]);
     // Another process does not repeat it.
-    s.live().hooks_told = None;
-    s.live().hooks_looked = false;
+    s.live().hooks_told.clear();
     e.turn(&s, "x").await;
     assert_eq!(e.unused().len(), 2);
 }

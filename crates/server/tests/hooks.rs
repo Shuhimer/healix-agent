@@ -40,6 +40,54 @@ async fn heard(h: &Host, key: &str, value: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_decision_about_the_hooks_ends_what_waits_for_it() {
+    let write = |n: &str| json!({"when": n, "step": 0, "tool_calls": [{"name": "write", "arguments": {"path": n, "content": "x"}}]});
+    let script = json!([write("one"), write("two"), write("three"), {"text": "ok"}]);
+    let h = Host::new(script, |c| {
+        c.policy.auto_accept_edits = true;
+        c.policy.daemon_profile = healix_core::config::Profile::Autonomous;
+    });
+    std::fs::create_dir_all(h.a().join(".claude")).unwrap();
+    let guard = |command: &str| {
+        let hooks = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}});
+        std::fs::write(h.a().join(".claude/settings.json"), hooks.to_string()).unwrap();
+    };
+    guard("exit 0");
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let decide = async |allow: bool| {
+        let v = get(&l, "hooks.list", json!({"session": sid})).await;
+        let p = json!({"session": sid, "fingerprint": v["project"]["fingerprint"], "allow": allow});
+        act(&l, "hooks.decide", p).await;
+    };
+    let waits = async |prompt: &str| {
+        let t = act(&l, "task.submit", json!({"session": sid, "prompt": prompt, "background": true})).await;
+        until(&l, &id(&t), &["waiting_for_approval"]).await;
+        assert!(!h.a().join(prompt).exists());
+        id(&t)
+    };
+    decide(true).await;
+    // The new guard forbids, so the call that waited is not made.
+    guard("exit 2");
+    let t = waits("one").await;
+    decide(true).await;
+    until(&l, &t, &["completed"]).await;
+    assert!(!h.a().join("one").exists());
+    // Nothing else speaks against it.
+    guard("exit 0");
+    let t = waits("two").await;
+    decide(false).await;
+    until(&l, &t, &["completed"]).await;
+    assert!(h.a().join("two").exists());
+    let t = act(&l, "task.submit", json!({"session": sid, "prompt": "three", "background": true})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let e = get(&l, "event.query", json!({"filter": {"session": sid}})).await;
+    let n = |k: &str| e.as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
+    assert_eq!((n("approval.requested"), n("approval.resolved")), (2, 2), "{e}");
+}
+
+#[tokio::test]
 async fn only_an_operator_allows_the_hooks_of_a_project() {
     let h = Host::new(json!([{"text": "ok"}]), |_| {});
     std::fs::create_dir_all(h.a().join(".claude")).unwrap();

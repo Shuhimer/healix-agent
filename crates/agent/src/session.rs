@@ -81,10 +81,9 @@ pub struct Live {
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
     pub greeted: bool,
-    /// Why hooks of the project do not run, if the person has heard of it.
-    pub hooks_told: Option<crate::project_hooks::State>,
-    /// Whether this process has looked at the hooks of the project.
-    pub hooks_looked: bool,
+    /// Why hooks of the project do not run, as far as the person has heard of
+    /// it: the state, whether calls ask because of it, and the last decision.
+    pub hooks_told: HashSet<(crate::project_hooks::State, bool, String)>,
     /// Changes the profile while a task runs.
     pub permission: Option<Profile>,
     /// Edits of files in the workspace need no approval, as if a person had

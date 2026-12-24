@@ -38,6 +38,10 @@ pub enum AgentEvent {
         diff: bool,
         duration_ms: u64,
     },
+    /// Nobody needs to decide on it any more; the call is judged again.
+    ApprovalWithdrawn {
+        id: String,
+    },
     ApprovalPending {
         id: String,
         tool: String,
