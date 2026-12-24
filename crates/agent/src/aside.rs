@@ -86,6 +86,19 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+    /// How many have begun. On a busy machine a thread may begin only after
+    /// nobody waits for it any more, and one too many may be the last.
+    fn started(count: &AtomicUsize) -> usize {
+        for _ in 0..500 {
+            if count.load(SeqCst) >= MAX_LATE {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        count.load(SeqCst)
+    }
+
     #[tokio::test]
     async fn what_hangs_holds_up_nobody_and_does_not_pile_up() {
         let (dir, other) = (Path::new("/aside/a"), Path::new("/aside/b"));
@@ -102,7 +115,7 @@ mod tests {
         for _ in 0..5 {
             assert!(hang(dir).await.is_none());
         }
-        assert_eq!(count.load(SeqCst), MAX_LATE);
+        assert_eq!(started(&count), MAX_LATE);
         assert_eq!(aside(LIMIT, "a", other, || 7).await, Some(7), "another directory");
         assert_eq!(aside(LIMIT, "b", dir, || 7).await, Some(7), "something else there");
         // The disk answers again.
@@ -130,7 +143,7 @@ mod tests {
             };
             assert!(beside(Duration::from_millis(50), "a", dir, hang).is_none());
         }
-        assert_eq!(count.load(SeqCst), MAX_LATE);
+        assert_eq!(started(&count), MAX_LATE);
         open.store(1, SeqCst);
         for _ in 0..200 {
             if beside(LIMIT, "a", dir, || 8) == Some(8) {
