@@ -89,6 +89,8 @@ pub struct Live {
     pub plan: Option<String>,
     /// How long this turn has waited for people to read a plan.
     pub waited: Duration,
+    /// The settings let `interactive` edit files without asking.
+    pub auto_edits: bool,
 }
 
 /// What a session may do now, for the subagents that it has started.
@@ -99,14 +101,14 @@ pub struct Above {
 }
 /// The level of a session, limited by all that are above it.
 fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
-    let (own, above) = {
+    let (own, above, edits) = {
         let live = live.lock().unwrap_or_else(|e| e.into_inner());
         if planning_counts && live.planning.load(Ordering::SeqCst) {
             return Profile::ReadOnly;
         }
-        (live.permission.unwrap_or(own), live.above.clone())
+        (live.permission.unwrap_or(own), live.above.clone(), live.auto_edits)
     };
-    above.map_or(own, |a| own.at_most(level(&a.live, a.profile, planning_counts)))
+    above.map_or(own, |a| own.at_most(level(&a.live, a.profile, planning_counts), edits))
 }
 
 /// One prompt and the work on it, as the unit of undoing.
@@ -134,7 +136,7 @@ impl Session {
         level(&self.live, self.profile, false)
     }
     /// Never permit more than `parent` does at the moment, and plan with it.
-    pub(crate) fn follow(&self, parent: &Session) {
+    pub fn follow(&self, parent: &Session) {
         let above = Above { live: parent.live.clone(), profile: parent.profile };
         let planning = parent.live().planning.clone();
         let mut live = self.live();

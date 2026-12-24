@@ -216,11 +216,21 @@ impl Subagents {
         }
     }
 
-    /// Take back what was allowed for these sessions.
-    pub fn forget(&self, sessions: &[String], scope: &str) {
+    /// Take back what was allowed for these sessions, or only one scope of it.
+    pub fn forget(&self, sessions: &[String], scope: Option<&str>) {
         for c in self.map().values().filter(|c| sessions.contains(&c.status.session)) {
-            c.session.live().allowed.remove(scope);
+            let mut live = c.session.live();
+            match scope {
+                Some(s) => drop(live.allowed.remove(s)),
+                None => live.allowed.clear(),
+            }
         }
+    }
+
+    /// The open session of a subagent that this process started. There must
+    /// not be a second one that knows other limits.
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.map().values().find(|c| c.status.session == id).map(|c| c.session.clone())
     }
 
     /// Give a child further instructions; restarts it if it had finished.

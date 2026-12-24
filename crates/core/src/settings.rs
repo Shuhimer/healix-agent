@@ -31,6 +31,9 @@ pub struct Shared {
     /// What has no effect here, and why.
     #[serde(skip)]
     pub notes: Vec<String>,
+    /// `defaultMode` is `plan`, and nothing says that plans are carried out.
+    #[serde(skip)]
+    pub plans_only: bool,
     /// What must be corrected before the file can be used.
     #[serde(skip)]
     pub problems: Vec<String>,
@@ -187,13 +190,15 @@ pub fn parse(src: &str, path: &Path) -> Result<Config, ConfigError> {
     let f: File = serde_json::from_str(src).map_err(err)?;
     let mut c = apply(f);
     let mode = &all["permissions"]["defaultMode"];
-    if mode == "plan" && all[OWN]["policy"]["profile"].is_null() {
-        // Before there was planning this was how to write that nothing may be
-        // changed. A new version must not permit more than that.
+    if mode == "plan" && all[OWN]["policy"]["plan"] != true && all[OWN]["policy"]["profile"] != "read_only" {
+        // Up to 0.1.3 this mode meant that nothing may be changed, whatever the
+        // profile was. No file from then has the other key, so only that one
+        // says that somebody knows what a yes to a plan leads to.
         c.policy.profile = Profile::ReadOnly;
+        c.shared.plans_only = true;
         let m = format!(
-            "permissions.defaultMode: \"plan\" alone permits no changes, even after a yes to a plan; to have plans \
-             carried out, set {OWN}.policy.profile to \"interactive\", or for good to \"read_only\" if nothing may ever change"
+            "permissions.defaultMode: \"plan\" alone permits no changes, even after a yes to a plan, whatever \
+             {OWN}.policy.profile is; to have plans carried out with that profile, set {OWN}.policy.plan to true"
         );
         c.shared.notes.push(m);
     }
@@ -419,22 +424,22 @@ pub fn set(doc: &mut Value, key: &[String], v: Value) -> Result<(), ConfigError>
     Ok(())
 }
 
-/// Take over the shared settings of another file, such as the one of Claude
-/// Code. What is already set stays; lists of rules and hooks are joined.
-/// Returns what was left out.
 /// The person has just chosen to begin with planning, or takes it over from a
-/// program where that leads to work after a yes. So `doc` must also say what
-/// applies then. `before` is what `defaultMode` was: if it was there already,
+/// program where that leads to work after a yes. So `doc` must also say that
+/// this is meant. `before` is what `defaultMode` was: if it was there already,
 /// it may mean that nothing is to be changed. Returns whether something was added.
 pub fn carry_out_plans(doc: &mut Value, before: &Value) -> bool {
     let chosen = doc["permissions"]["defaultMode"] == "plan" && before != "plan";
-    if !chosen || !doc[OWN]["policy"]["profile"].is_null() {
+    if !chosen || doc[OWN]["policy"]["plan"] == true {
         return false;
     }
-    doc[OWN]["policy"]["profile"] = json!("interactive");
+    doc[OWN]["policy"]["plan"] = json!(true);
     true
 }
 
+/// Take over the shared settings of another file, such as the one of Claude
+/// Code. What is already set stays; lists of rules and hooks are joined.
+/// Returns what was left out.
 pub fn import(mine: &mut Value, other: Value) -> Vec<String> {
     let mut left = vec![];
     let Some(mine) = mine.as_object_mut() else { return left };
@@ -540,11 +545,21 @@ mod tests {
     fn plan_alone_permits_no_more_than_it_did() {
         let c = read(json!({"permissions": {"defaultMode": "plan"}}));
         assert!(c.policy.plan && c.policy.profile == Profile::ReadOnly);
-        assert!(c.shared.notes.iter().any(|n| n.contains("healix.policy.profile")), "{:?}", c.shared.notes);
-        for (name, profile) in [("read_only", Profile::ReadOnly), ("interactive", Profile::Interactive)] {
-            let own = json!({"policy": {"profile": name}});
-            let c = read(json!({"permissions": {"defaultMode": "plan"}, "healix": own}));
-            assert!(c.policy.plan && c.policy.profile == profile && c.shared.notes.is_empty());
+        assert!(c.shared.notes.iter().any(|n| n.contains("healix.policy.plan")), "{:?}", c.shared.notes);
+        let with = |own: Value| read(json!({"permissions": {"defaultMode": "plan"}, "healix": {"policy": own}}));
+        // As 0.1.3 read it: the mode was stronger than the profile.
+        for profile in ["interactive", "supervised", "autonomous"] {
+            for own in [json!({"profile": profile}), json!({"profile": profile, "plan": false})] {
+                let c = with(own);
+                assert!(c.policy.plan && c.policy.profile == Profile::ReadOnly && c.shared.notes.len() == 1, "{profile}");
+            }
+            let c = with(json!({"profile": profile, "plan": true}));
+            assert!(c.policy.plan && c.policy.profile != Profile::ReadOnly && c.shared.notes.is_empty(), "{profile}");
+        }
+        assert_eq!(with(json!({"plan": true})).policy.profile, Profile::Interactive);
+        for own in [json!({"profile": "read_only"}), json!({"profile": "read_only", "plan": true})] {
+            let c = with(own);
+            assert!(c.policy.profile == Profile::ReadOnly && c.shared.notes.is_empty(), "it says so itself");
         }
         assert!(!read(json!({"permissions": {"defaultMode": "default"}})).policy.plan);
     }
@@ -554,11 +569,13 @@ mod tests {
         let plan = json!({"permissions": {"defaultMode": "plan"}});
         let mut doc = plan.clone();
         assert!(carry_out_plans(&mut doc, &Value::Null));
-        assert_eq!(doc["healix"]["policy"]["profile"], "interactive");
+        assert_eq!(doc["healix"]["policy"], json!({"plan": true}));
+        assert!(!carry_out_plans(&mut doc, &Value::Null), "it is there already");
         assert!(!carry_out_plans(&mut plan.clone(), &json!("plan")), "it was there and may mean never");
         let mut doc = plan;
         doc["healix"] = json!({"policy": {"profile": "read_only"}});
-        assert!(!carry_out_plans(&mut doc, &Value::Null));
+        assert!(carry_out_plans(&mut doc, &Value::Null));
+        assert_eq!(doc["healix"]["policy"]["profile"], "read_only", "that stays the most");
         assert!(!carry_out_plans(&mut json!({}), &Value::Null));
     }
 

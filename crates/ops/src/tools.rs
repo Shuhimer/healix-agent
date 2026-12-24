@@ -396,7 +396,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
     r.add(
         Tool::new("reporting", "report_generate", "Write a report from stored operational data.",
             json!({"kind": {"type": "string", "enum": crate::report::KINDS}, "incident?": string, "from?": string, "to?": string, "language?": {"type": "string", "enum": ["en", "ko"]}}))
-        .risk(Risk::R1)
+        .assess(|_, _| Assessment::new(Risk::R1, "report_generate").lasting())
         .timeout(120)
         .output("Markdown")
         .run(move |a, _| {

@@ -8,6 +8,7 @@ use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::tools::FILE_EDITS;
+use crate::tools::agent::ASK;
 use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
@@ -177,7 +178,7 @@ impl Runtime {
     /// Prepare a stored session for use, repairing an interrupted turn.
     pub fn open_with(&self, info: &SessionInfo, incident: Option<String>, depth: u8) -> Result<Arc<Session>> {
         self.sessions.repair(&info.id)?;
-        let mut live = Live::default();
+        let mut live = Live { auto_edits: self.config.policy.auto_accept_edits, ..Default::default() };
         if let Some(c) = self.sessions.load_checkpoint(&info.id)? {
             let names = c["state"]["activated"].as_array().into_iter().flatten();
             live.activated.extend(names.filter_map(|v| v.as_str().map(String::from)));
@@ -650,7 +651,7 @@ impl Runtime {
                 // Finish pending reads first if this one may prompt or change something.
                 let ctx = self.ctx(s, ui, cancel, &call);
                 let quiet = self.registry.get(&call.name, &s.workspace).is_some_and(|t| {
-                    t.name != PROPOSE && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
+                    t.name != PROPOSE && t.name != ASK && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
                 });
                 if !quiet {
                     self.flush(s, &mut batch, ui, cancel).await?;
@@ -658,7 +659,10 @@ impl Runtime {
                 self.prepare(s, call, ui, cancel).await?
             };
             proposed = p.call.name == PROPOSE && matches!(p.outcome, Prep::Run { .. }) && s.planning();
-            let alone = proposed || matches!(p.outcome, Prep::Run { mutates: true, .. });
+            // There is one open question in a session. A second would replace it.
+            let alone = proposed
+                || p.call.name == ASK && matches!(p.outcome, Prep::Run { .. })
+                || matches!(p.outcome, Prep::Run { mutates: true, .. });
             batch.push(p);
             if alone || batch.len() >= self.config.agent.max_parallel_tools {
                 self.flush(s, &mut batch, ui, cancel).await?;

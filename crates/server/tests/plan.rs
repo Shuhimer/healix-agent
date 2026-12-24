@@ -30,7 +30,10 @@ struct Case {
 
 impl Case {
     async fn new(edit: impl FnOnce(&mut healix_core::Config)) -> Self {
-        let h = Host::new(script(), edit);
+        Self::with(script(), edit).await
+    }
+    async fn with(script: Value, edit: impl FnOnce(&mut healix_core::Config)) -> Self {
+        let h = Host::new(script, edit);
         let s = h.start(Mode::Daemon).await;
         let l = link(&s, "a", Role::Operator).await;
         let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
@@ -462,4 +465,214 @@ async fn an_answer_does_not_show_a_key() {
     let v = get(&c.l, "session.attach", json!({"session": c.sid, "tail": 200})).await;
     let e = v["events"].as_array().unwrap().iter().find(|e| e["kind"] == "input.resolved").unwrap().to_string();
     assert!(e.contains("use ") && !e.contains(key), "{e}");
+}
+
+/// A finished subagent of an autonomous session, for prompts of its own.
+async fn with_subagent() -> (Case, String) {
+    let c = Case::with(
+        json!([
+            {"when": "GRAND", "text": "ok"},
+            {"when": "CHILD", "step": 0, "tool_calls": [call("agent_spawn", json!({"task": "GRAND", "wait": true}))]},
+            {"when": "CHILD", "text": "ok"},
+            {"when": "plan it", "step": 0, "tool_calls": [call("plan_propose", json!({"plan": PLAN}))]},
+            {"when": "write", "step": 0, "tool_calls": [call("write", json!({"path": "g.txt", "content": "x"}))]},
+            {"when": "parent", "step": 0, "tool_calls": [call("agent_spawn", json!({"task": "CHILD", "wait": true}))]},
+            {"text": "said: {{last}}"}
+        ]),
+        |c| c.policy.profile = Profile::Autonomous,
+    )
+    .await;
+    let t = c.submit("parent").await;
+    until(&c.l, &t, &["completed"]).await;
+    let all = get(&c.l, "agent.list", json!({})).await;
+    let child = all.as_array().unwrap().iter().find(|a| a["parent"] == c.sid.as_str()).unwrap();
+    (c, child["session"].as_str().unwrap().to_string())
+}
+
+async fn done(c: &Case, session: &str, prompt: &str) -> Value {
+    let t = id(&act(&c.l, "task.submit", json!({"session": session, "prompt": prompt})).await);
+    until(&c.l, &t, &["completed"]).await
+}
+
+#[tokio::test]
+async fn a_subagent_started_after_a_restart_of_its_session_follows_it() {
+    let c = Case::with(
+        json!([
+            {"when": "CHILD", "step": 0, "delay_ms": 3000, "tool_calls": [call("write", json!({"path": "g.txt", "content": "x"}))]},
+            {"when": "CHILD", "text": "ok"},
+            {"when": "parent", "step": 0, "delay_ms": 1500, "tool_calls": [call("agent_spawn", json!({"task": "CHILD"}))]},
+            {"text": "done"}
+        ]),
+        |c| c.policy.profile = Profile::Autonomous,
+    )
+    .await;
+    c.set(json!({"accept_edits": true})).await;
+    let t = c.submit("parent").await;
+    until(&c.l, &t, &["running"]).await;
+    // While the task works, which goes on with the same session.
+    let v = act(&c.l, "session.restart", json!({"session": c.sid})).await;
+    assert_eq!(v["accept_edits"], false);
+    until(&c.l, &t, &["completed"]).await;
+    c.set(json!({"permission": "read_only"})).await;
+    for _ in 0..200 {
+        let a = get(&c.l, "agent.list", json!({})).await[0].clone();
+        if a["state"] == "completed" {
+            assert!(!c.wrote());
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the subagent did not finish");
+}
+
+#[tokio::test]
+async fn a_restart_forgets_what_was_allowed() {
+    let c = Case::new(|_| {}).await;
+    let t = c.submit("write").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let a = get(&c.l, "approval.list", json!({})).await[0].clone();
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "remember": true});
+    act(&c.l, "approval.resolve", p).await;
+    until(&c.l, &t, &["completed"]).await;
+    std::fs::remove_file(c.h.a().join("g.txt")).unwrap();
+    act(&c.l, "session.restart", json!({"session": c.sid})).await;
+    let t = c.submit("write").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    assert!(!c.wrote());
+}
+
+#[tokio::test]
+async fn a_prompt_for_a_subagent_does_not_step_over_its_session() {
+    let (c, child) = with_subagent().await;
+    let permission = |s: String| {
+        let l = c.l.clone();
+        async move { get(&l, "session.get", json!({"session": s})).await["permission"].clone() }
+    };
+    c.set(json!({"planning": true})).await;
+    assert_eq!(permission(child.clone()).await, "read_only");
+    let r = done(&c, &child, "write").await;
+    assert!(r["result"].as_str().unwrap().contains("DENIED: this session is planning") && !c.wrote(), "{r}");
+    // Nobody decides on a plan there, and its session plans on.
+    done(&c, &child, "plan it").await;
+    assert_eq!(c.session().await["planning"], true);
+    assert!(c.l.act("session.update", json!({"session": child, "planning": false})).await.is_ok());
+    done(&c, &child, "write").await;
+    // More for itself is not more than the session above has.
+    act(&c.l, "session.update", json!({"session": child, "permission": "supervised"})).await;
+    done(&c, &child, "write").await;
+    // A copy of it is limited in the same way.
+    let copy = id(&act(&c.l, "session.fork", json!({"session": child})).await);
+    done(&c, &copy, "write").await;
+    // Work that is handed off from it begins with what applies now.
+    c.set(json!({"permission": "read_only"})).await;
+    let next = act(&c.l, "session.handoff", json!({"session": child})).await;
+    assert_eq!(next["session"]["permission"], "read_only", "{next}");
+    done(&c, &child, "write").await;
+    assert!(!c.wrote());
+}
+
+#[tokio::test]
+async fn subagents_of_before_find_their_limit_after_a_restart_of_the_daemon() {
+    let (c, child) = with_subagent().await;
+    let all = get(&c.l, "agent.list", json!({})).await;
+    let grand = all.as_array().unwrap().iter().find(|a| a["parent"] == child.as_str()).unwrap()["session"].clone();
+    let grand = grand.as_str().unwrap().to_string();
+    c.set(json!({"planning": true})).await;
+    c.s.shutdown().await;
+    drop(c.l);
+    let s = c.h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let c = Case { h: c.h, s, l, sid: c.sid };
+    // The deepest first: both that are above it are opened for it.
+    for who in [&grand, &child] {
+        let r = done(&c, who, "write").await;
+        assert!(r["result"].as_str().unwrap().contains("DENIED: this session is planning") && !c.wrote(), "{r}");
+    }
+    c.set(json!({"permission": "read_only"})).await;
+    done(&c, &grand, "write").await;
+    assert!(!c.wrote());
+    c.set(json!({"permission": "autonomous"})).await;
+    done(&c, &grand, "write").await;
+    assert!(c.wrote(), "with the session above it may do again what it could");
+    std::fs::remove_file(c.h.a().join("g.txt")).unwrap();
+    // Without the session above nobody knows what limits it.
+    act(&c.l, "session.delete", json!({"session": child, "confirm": child})).await;
+    let e = c.l.act("task.submit", json!({"session": grand, "prompt": "write"})).await.unwrap_err();
+    assert!(e.message.contains("is gone"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn questions_of_one_answer_come_one_after_the_other() {
+    let ask = |q: &str| call("ask_user", json!({"question": q}));
+    let c = Case::with(
+        json!([
+            {"when": "both", "step": 0, "tool_calls": [ask("A?"), ask("B?")]},
+            {"text": "said: {{last}}"}
+        ]),
+        |c| (c.limits.max_running_tasks, c.limits.reserved_tasks) = (1, 0),
+    )
+    .await;
+    let other = id(&act(&c.l, "session.create", json!({"cwd": c.h.b()})).await);
+    let t = c.submit("both").await;
+    for (n, question) in ["A?", "B?"].iter().enumerate() {
+        let mut q = Value::Null;
+        for _ in 0..200 {
+            q = c.question().await;
+            if q["question"] == *question {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(q["question"], *question);
+        // Both leave their place to others.
+        done(&c, &other, "hello").await;
+        let p = json!({"session": c.sid, "question": q["id"], "text": format!("answer {n}")});
+        act(&c.l, "question.answer", p).await;
+    }
+    until(&c.l, &t, &["completed"]).await;
+    let all = c.history().await;
+    assert!(all.contains("answer 0") && all.contains("answer 1"), "{all}");
+}
+
+#[tokio::test]
+async fn accepted_edits_of_the_settings_make_interactive_more_than_supervised() {
+    // For chats, while the settings permit all.
+    let c = Case::new(|c| (c.policy.profile, c.policy.auto_accept_edits) = (Profile::Autonomous, true)).await;
+    c.set(json!({"permission": "supervised"})).await;
+    act(&c.l, "session.control", json!({"session": c.sid})).await;
+    let b = link(&c.s, "b", Role::Operator).await;
+    let more = json!({"session": c.sid, "permission": "interactive"});
+    assert!(b.act("session.update", more.clone()).await.is_err(), "it would edit without asking");
+    c.set(json!({"permission": "interactive"})).await;
+    let less = json!({"session": c.sid, "permission": "supervised"});
+    assert_eq!(b.act("session.update", less).await.unwrap()["permission"], "supervised");
+    // What the daemon starts by itself may be supervised at most.
+    let s = act(&c.l, "session.create", json!({"kind": "schedule"})).await;
+    assert_eq!(s["permission"], "supervised");
+    assert!(c.l.act("session.update", json!({"session": s["id"], "permission": "interactive"})).await.is_err());
+}
+
+#[tokio::test]
+async fn rules_that_allow_edits_count_for_what_a_yes_leads_to() {
+    for (allow, ask, profile, asks, edits) in [
+        (vec!["Edit"], vec![], Profile::Interactive, false, false),
+        (vec!["Edit(*.md)"], vec![], Profile::Interactive, true, true),
+        (vec!["Edit"], vec!["Edit"], Profile::Interactive, true, false),
+        (vec!["Edit"], vec![], Profile::Supervised, false, false),
+        (vec![], vec![], Profile::Autonomous, false, false),
+    ] {
+        let c = Case::new(|c| {
+            c.policy.profile = profile;
+            c.shared.allow = allow.iter().map(|r| r.to_string()).collect();
+            c.shared.ask = ask.iter().map(|r| r.to_string()).collect();
+        })
+        .await;
+        c.set(json!({"planning": true})).await;
+        let (_, q) = c.proposed().await;
+        assert_eq!(
+            (&q["plan"]["asks_after"], &q["plan"]["can_accept_edits"]),
+            (&json!(asks), &json!(edits)),
+            "{allow:?} {ask:?} {profile:?}"
+        );
+    }
 }

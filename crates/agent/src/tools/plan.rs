@@ -65,6 +65,12 @@ pub fn tool() -> Tool {
                 u32::from(c), u32::from(c)
             );
         }
+        if let Some(line) = healix_core::text::gap(&plan) {
+            bail!(
+                "nothing was shown: from line {line} on the plan has so many empty lines or spaces that the operator would \
+                 not see what stands before them. Propose the plan again without them."
+            );
+        }
         let at = Instant::now();
         let answer = tokio::select! {
             r = c.ui.propose(&plan) => r,

@@ -530,13 +530,15 @@ pub enum Profile {
     Autonomous,
 }
 impl Profile {
-    /// This one, or `other` if that permits less.
-    pub fn at_most(self, other: Self) -> Self {
+    /// This one, or `other` if that permits less. With `auto_accept_edits`
+    /// `interactive` edits files without asking, and `supervised` still asks.
+    pub fn at_most(self, other: Self, auto_accept_edits: bool) -> Self {
         let rank = |p| match p {
             Self::ReadOnly => 0,
+            Self::Interactive if auto_accept_edits => 3,
             Self::Interactive => 1,
             Self::Supervised => 2,
-            Self::Autonomous => 3,
+            Self::Autonomous => 4,
         };
         if rank(self) <= rank(other) { self } else { other }
     }

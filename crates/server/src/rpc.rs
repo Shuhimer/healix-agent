@@ -1,5 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
-use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, cap, lock, name_of};
+use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
 use healix_agent::undo::{Discard, Order, What};
@@ -796,10 +796,7 @@ impl Server {
                     bail!("the session is archived; restore it first");
                 }
                 if method == "session.restart" {
-                    // Forget loaded tools and permissions given for the session.
-                    // Opened again at once, because subagents may still follow it.
-                    lock(&self.open).remove(&i.id);
-                    self.session(&i, &Value::Null)?;
+                    self.forget_choices(&i.id)?;
                 }
                 if matches!(i.state.as_str(), "paused" | "stopped" | "failed") {
                     self.set_state(&i.id, "idle")?;
@@ -861,12 +858,13 @@ impl Server {
                     return Ok(json!({"handoff": doc}));
                 }
                 let to = if s("to").is_empty() {
+                    let (permission, planning) = self.mode_now(&from)?;
                     let mut c: CreateSession = CreateSession {
                         name: p["name"].as_str().map(String::from),
                         profile: if s("profile").is_empty() { from.preset.clone() } else { s("profile").into() },
                         cwd: from.workspace.clone(),
-                        permission: Some(from.profile),
-                        planning: Some(from.planning),
+                        permission: Some(permission),
+                        planning: Some(planning),
                         ..Default::default()
                     };
                     c.model = from.settings.model.clone();
@@ -1313,7 +1311,7 @@ impl Server {
             Value::Null => false,
             want => {
                 let want: Profile = serde_json::from_value(want.clone()).context("permission")?;
-                cap(want, now) != want
+                self.cap(want, now) != want
             }
         })
     }
@@ -1370,7 +1368,7 @@ impl Server {
             let want: Profile = serde_json::from_value(p["permission"].clone()).context("permission")?;
             let c = &self.rt.config.policy;
             let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
-            if cap(want, ceiling) != want {
+            if self.cap(want, ceiling) != want {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
@@ -1382,17 +1380,14 @@ impl Server {
             // Applies at once, also to a task that runs.
             let new = self.rt.sessions.get(&i.id)?;
             let fixed = self.workspace_policy(&new.workspace)? == "read_only";
-            let open = lock(&self.open).get(&i.id).cloned();
-            // Another one after a restart of the session.
-            let running = lock(&self.running).get(&i.id).map(|r| r.session.clone());
-            for s in open.iter().chain(&running) {
+            let open = self.opened(&i.id);
+            if let Some(s) = &open {
                 let mut live = s.live();
                 live.permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
                 live.accept_edits = false;
             }
             if p["accept_edits"] == true {
                 self.adopt(&i.id)?;
-                let open = lock(&self.open).get(&i.id).cloned();
                 let open = open.map_or_else(|| self.open_session(&new, &Value::Null), Ok)?;
                 open.live().accept_edits = true;
             }
@@ -1402,7 +1397,7 @@ impl Server {
             // now, so that nothing runs with a level that nobody chose.
             // What was accepted before is remembered by the open session, and
             // so ends with this process.
-            let before = || lock(&self.open).get(&i.id).is_some_and(|o| o.live().accept_edits);
+            let before = || self.opened(&i.id).is_some_and(|o| o.live().accept_edits);
             let edits = if level { p["accept_edits"] == true } else { before() };
             self.end_planning(&i.id, edits)?;
             self.close_plan(&i.id);

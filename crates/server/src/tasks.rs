@@ -106,6 +106,10 @@ impl Server {
             bail!("work cannot be delegated deeper than {} levels", limits.max_delegation_depth);
         }
         self.adopt(&info.id)?;
+        if info.kind == "subagent" {
+            // Refused now if nobody knows what limits it.
+            self.session(&info, &Value::Null)?;
+        }
         // Derived from the request, so that a repeated request is one task.
         let id = match &p.request_id {
             Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
@@ -409,6 +413,10 @@ impl Server {
             }
             if s("state") == "scheduled" || s("state") == "waiting_for_dependency" {
                 self.mark(id, "queued", "")?;
+            }
+            if self.rt.subagents.working(&[session.into()]).is_some() {
+                // Its own work comes first; two would mix up the conversation.
+                continue;
             }
             let priority = Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8);
             let mut reserved = {

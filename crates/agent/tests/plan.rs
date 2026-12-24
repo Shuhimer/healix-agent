@@ -368,7 +368,7 @@ async fn a_subagent_never_exceeds_what_is_above_it_now() {
         e.message(&of(1), "child").await;
         assert!(e.there("b"));
         for a in e.rt.subagents.list() {
-            e.rt.subagents.forget(&[a.session], FILE_EDITS);
+            e.rt.subagents.forget(&[a.session], Some(FILE_EDITS));
         }
     }
 }

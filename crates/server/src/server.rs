@@ -139,11 +139,6 @@ pub fn server_id(db: &Db) -> Result<String> {
     db.get("server_id")?.context("server identity")
 }
 
-/// The stricter of two permission profiles.
-pub(crate) fn cap(a: Profile, b: Profile) -> Profile {
-    a.at_most(b)
-}
-
 /// Parameters of `session.create`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -316,9 +311,58 @@ impl Server {
         self.open_session(info, overrides)
     }
 
+    /// The stricter of two permission profiles.
+    pub(crate) fn cap(&self, a: Profile, b: Profile) -> Profile {
+        a.at_most(b, self.rt.config.policy.auto_accept_edits)
+    }
+
+    /// The one open session with this id, if there is one. Whoever starts or
+    /// limits anything looks at its `live`, so there is never a second.
+    pub(crate) fn opened(&self, id: &str) -> Option<Arc<Session>> {
+        let open = lock(&self.open).get(id).cloned();
+        open.or_else(|| self.rt.subagents.session(id))
+    }
+
+    /// Of a restart: loaded tools and what was allowed for the session. The
+    /// session stays the same, because a task and subagents may work with it.
+    pub(crate) fn forget_choices(&self, id: &str) -> Result<()> {
+        let _one = lock(&self.modes);
+        if let Some(s) = self.opened(id) {
+            let mut live = s.live();
+            live.allowed.clear();
+            live.activated = Default::default();
+            live.accept_edits = false;
+        }
+        self.rt.subagents.forget(&self.rt.sessions.below(id)?, None);
+        Ok(())
+    }
+
+    /// What a session may do now after planning, and whether it plans.
+    pub(crate) fn mode_now(&self, i: &SessionInfo) -> Result<(Profile, bool)> {
+        let s = self.session(i, &Value::Null)?;
+        Ok((s.permission_after(), s.planning()))
+    }
+
+    /// The session that a subagent works for. Without it nobody knows what
+    /// the subagent may do.
+    fn above(&self, i: &SessionInfo) -> Result<Option<Arc<Session>>> {
+        if i.kind != "subagent" {
+            return Ok(None);
+        }
+        let gone = || format!("the session that started subagent {} is gone, so nothing more runs in it", i.label());
+        let id = i.parent_id.as_deref().with_context(gone)?;
+        if let Some(s) = self.opened(id) {
+            return Ok(Some(s));
+        }
+        // By its whole id: a part or a name could be another session.
+        let up = self.rt.sessions.get(id).ok().filter(|p| p.id == id).with_context(gone)?;
+        self.open_session(&up, &Value::Null).map(Some)
+    }
+
     /// The caller holds `modes`.
     pub(crate) fn open_session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
         let mut info = info.clone();
+        let above = self.above(&info)?;
         // The caller may have read it a while ago.
         let planning = self.planning_flag(&info.id);
         let now = self.rt.sessions.get(&info.id)?;
@@ -333,15 +377,18 @@ impl Server {
         if self.workspace_policy(&info.workspace)? == "read_only" {
             info.profile = Profile::ReadOnly;
         }
-        let old = lock(&self.open).get(&info.id).cloned();
+        let old = self.opened(&info.id);
         if let Some(o) = &old
             && o.settings == info.settings
             && o.profile == info.profile
             && o.workspace == Path::new(&info.workspace)
         {
+            // A subagent that this process started is not among them yet.
+            lock(&self.open).insert(info.id.clone(), o.clone());
             return Ok(o.clone());
         }
-        let mut s = self.rt.open(&info)?;
+        let (incident, depth) = above.as_ref().map_or((None, 0), |a| (a.incident.clone(), a.depth + 1));
+        let mut s = self.rt.open_with(&info, incident, depth)?;
         if let Some(o) = old {
             // Keep loaded tools, permissions given for the session and file
             // state, also for a task that still runs with the old one.
@@ -350,7 +397,10 @@ impl Server {
                 s.live = o.live.clone();
             }
         }
-        s.live().planning = planning;
+        match &above {
+            Some(a) => s.follow(a),
+            None => s.live().planning = planning,
+        }
         self.rt.subagents.follow(&s);
         lock(&self.open).insert(info.id.clone(), s.clone());
         Ok(s)
@@ -394,13 +444,13 @@ impl Server {
         settings.deny_tools.extend(p.deny_tools.unwrap_or_default());
         let kind = if p.kind.is_empty() { "chat" } else { &p.kind };
         let ceiling = self.ceiling(kind);
-        let mut profile = settings.permission.map_or(ceiling, |x| cap(x, ceiling));
+        let mut profile = settings.permission.map_or(ceiling, |x| self.cap(x, ceiling));
         let asked = p.permission.is_some();
         if let Some(want) = p.permission {
-            if cap(want, ceiling) != want {
+            if self.cap(want, ceiling) != want {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
             }
-            profile = cap(want, profile);
+            profile = self.cap(want, profile);
         }
         let ws = self.session_dir(&p.workspace, &p.cwd)?;
         let ws = if p.worktree.is_empty() { ws } else { self.create_worktree(&ws, &p.worktree)? };
@@ -508,7 +558,7 @@ impl Server {
                     "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
                     "kind": s.kind, "profile": s.preset, "accept_edits": self.accepts_edits(s),
                     // For a client that does not know of planning, this is what applies.
-                    "permission": if s.planning { Profile::ReadOnly } else { s.profile },
+                    "permission": if s.planning { Profile::ReadOnly } else { self.limited(s) },
                     "planning": s.planning, "permission_after": s.planning.then_some(s.profile), "labels": s.labels,
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
@@ -525,11 +575,17 @@ impl Server {
             .collect())
     }
 
+    /// The profile, of a subagent not more than what is above it permits.
+    fn limited(&self, s: &SessionInfo) -> Profile {
+        let open = (s.kind == "subagent").then(|| self.opened(&s.id)).flatten();
+        open.map_or(s.profile, |o| o.permission())
+    }
+
     fn accepts_edits(&self, s: &SessionInfo) -> bool {
         s.profile != Profile::ReadOnly
             && !s.planning
             && (self.rt.config.policy.auto_accept_edits
-                || lock(&self.open).get(&s.id).is_some_and(|o| o.live().accept_edits))
+                || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
     }
 
     fn model_of(&self, s: &SessionInfo) -> Option<String> {

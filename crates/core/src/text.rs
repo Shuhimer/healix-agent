@@ -140,6 +140,33 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// The line of a text where so much emptiness begins that what stands before it
+/// leaves the screen. A line with nothing but marks of Markdown is empty too.
+pub fn gap(s: &str) -> Option<usize> {
+    const LINES: usize = 5;
+    const COLUMNS: usize = 100;
+    let mark = |c: char| c.is_whitespace() || "#|`*>_~-:=+".contains(c);
+    let mut empty = 0;
+    for (i, l) in s.lines().enumerate() {
+        empty = if l.chars().all(mark) { empty + 1 } else { 0 };
+        if empty > LINES {
+            return Some(i + 1 - LINES);
+        }
+        let mut run = 0;
+        for c in l.chars() {
+            run = match c {
+                '\t' => run + 4,
+                c if c.is_whitespace() => run + c.width().unwrap_or(0).max(1),
+                _ => 0,
+            };
+            if run > COLUMNS {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
 /// The first character of a text that a person would not see, or that changes
 /// how what is around it looks, with the number of its line. Newlines and tabs
 /// are fine. So are the joiners and selectors that emoji and some scripts need,

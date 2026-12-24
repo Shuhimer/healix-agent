@@ -10,7 +10,8 @@ const MOMENT: Duration = Duration::from_secs(3);
 
 /// Whether a person sees all of the plan that they decide on.
 pub fn can_be_seen(q: &Value) -> bool {
-    q["plan"]["text"].as_str().is_some_and(|t| !t.trim().is_empty() && healix_core::text::unseen(t).is_none())
+    use healix_core::text::{gap, unseen};
+    q["plan"]["text"].as_str().is_some_and(|t| !t.trim().is_empty() && unseen(t).is_none() && gap(t).is_none())
 }
 
 /// The list under a plan. Texts say what a yes leads to, which depends on
@@ -24,7 +25,7 @@ pub(super) fn choice(q: &Value, typing: bool, t: impl Fn(&str) -> String) -> Opt
         "read_only" => "chat.plan.yes_read_only",
         "autonomous" => "chat.plan.yes_autonomous",
         // Accepting edits is not offered because it is so already.
-        _ if !edits => "chat.plan.yes_edits_before",
+        _ if !edits && plan["asks_after"] != true => "chat.plan.yes_edits_before",
         _ => "chat.plan.yes_ask",
     };
     if !can_be_seen(q) {
@@ -159,7 +160,7 @@ mod tests {
         assert_eq!((c.rows[0].0.as_str(), now(&c).1), ("chat.plan.yes_edits_before", Reply::Plan("no")));
         assert_eq!(now(&of("read_only", false, true, false)).0, "chat.plan.yes_read_only");
         // What cannot be seen cannot be agreed to.
-        for text in [json!(null), json!(" "), json!("a\u{202e}b"), json!("a\u{1b}]\nb")] {
+        for text in [json!(null), json!(" "), json!("a\u{202e}b"), json!("a\u{1b}]\nb"), json!(format!("a{}b", "\n".repeat(3000)))] {
             let q = json!({"id": "q", "plan": {"text": text, "permission_after": "interactive", "asks_after": true}});
             let c = choice(&q, false, |k| k.into()).unwrap();
             assert_eq!(c.rows, [("chat.plan.no".to_string(), Reply::Plan("no"))]);

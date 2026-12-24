@@ -1,6 +1,6 @@
 //! Tools with which one session works with others. They act through the same
 //! rules as an operator's client, with the authority of the calling session.
-use crate::server::{CreateSession, Server, cap};
+use crate::server::{CreateSession, Server};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
 use healix_agent::tool::{Tool, ToolCtx, ToolOutput, opt, s};
@@ -78,7 +78,7 @@ pub fn register(srv: &Arc<Server>) {
                     bail!("this is the current session");
                 }
                 // Delegation must not reach more than the caller may do.
-                if cap(to.profile, c.session.permission()) != to.profile {
+                if srv.cap(to.profile, c.session.permission()) != to.profile {
                     bail!("session {} has more permissions than this one", to.label());
                 }
                 let (parent, depth) = depth(&srv, &c)?;
@@ -123,18 +123,23 @@ pub fn register(srv: &Arc<Server>) {
             async move {
                 let srv = srv?;
                 let from = srv.rt.sessions.get(&c.session.id)?;
+                if from.kind == "subagent" {
+                    // A session of its own would not follow what limits this one.
+                    bail!("a subagent cannot hand work off; report what remains as your result");
+                }
                 let (parent, depth) = depth(&srv, &c)?;
                 if depth > srv.rt.config.limits.max_delegation_depth {
                     bail!("work cannot be delegated any deeper");
                 }
                 let doc = srv.handoff_text(&from, "")?;
+                // What applies now, which may be less than when it began.
                 let new = srv.create_session(CreateSession {
                     name: opt(&a, "name").map(String::from),
                     profile: opt(&a, "profile").unwrap_or(&from.preset).into(),
                     cwd: from.workspace.clone(),
                     kind: from.kind.clone(),
-                    permission: Some(from.profile),
-                    planning: Some(from.planning),
+                    permission: Some(c.session.permission_after()),
+                    planning: Some(c.session.planning()),
                     model: from.settings.model.clone(),
                     // The restrictions of the caller apply to the new session too.
                     tools: (!from.settings.tools.is_empty()).then(|| from.settings.tools.clone()),

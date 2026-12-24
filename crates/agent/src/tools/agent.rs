@@ -7,6 +7,8 @@ use healix_storage::rusqlite::params;
 use serde_json::json;
 use std::time::Duration;
 
+pub(crate) const ASK: &str = "ask_user";
+
 pub fn tools() -> Vec<Tool> {
     let string = json!({"type": "string"});
     let id = json!({"id": {"type": "string"}});
@@ -136,7 +138,7 @@ pub fn tools() -> Vec<Tool> {
             Ok(ToolOutput::external(crate::context::recall(&all, opt(&a, "query"), a["from"].as_i64(), count)?))
         }),
         Tool::new(
-            "interaction", "ask_user", "Ask the operator a question when their decision is required to continue.",
+            "interaction", ASK, "Ask the operator a question when their decision is required to continue.",
             json!({"question": {"type": "string", "minLength": 1}, "options?": {"type": "array", "items": string}}),
         )
         .core()

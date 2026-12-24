@@ -3,11 +3,13 @@
 //! that an answer and a changed mode cannot cross.
 use crate::server::{Question, Reply, Server, lock};
 use anyhow::{Result, bail};
+use healix_agent::policy::{Assessment, Decision, Risk};
 use healix_agent::tools::FILE_EDITS;
 use healix_agent::{PlanAnswer, SessionInfo};
 use healix_core::config::Profile;
 use healix_core::{new_id, sha256_hex};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
@@ -91,9 +93,7 @@ impl Server {
             // Remembered with an open session, as always.
             self.open_session(i, &Value::Null)?;
         }
-        let open = lock(&self.open).get(&i.id).cloned();
-        let running = lock(&self.running).get(&i.id).map(|r| r.session.clone());
-        for s in open.iter().chain(&running) {
+        if let Some(s) = self.opened(&i.id) {
             let mut live = s.live();
             live.accept_edits = accept_edits;
             if !accept_edits {
@@ -103,7 +103,7 @@ impl Server {
             }
         }
         if !accept_edits {
-            self.rt.subagents.forget(&self.rt.sessions.below(session)?, FILE_EDITS);
+            self.rt.subagents.forget(&self.rt.sessions.below(session)?, Some(FILE_EDITS));
         }
         self.planning_flag(&i.id).store(false, Ordering::SeqCst);
         Ok(())
@@ -170,6 +170,18 @@ impl Server {
         self.changed(&i.id, "session.updated")
     }
 
+    /// Whether an ordinary edit is not simply done, and whether accepting edits
+    /// for the session would change that. The rules of the settings count.
+    fn asks_about_edits(&self, after: Profile, workspace: &Path) -> (bool, bool) {
+        let file = workspace.join("a file");
+        let edit = Assessment::new(Risk::R2, "edit").writes(file);
+        let all = ["write", "edit"].map(|tool| self.rt.policy.decide(tool, &edit, after, workspace));
+        // Autonomous work runs commands unasked, whatever is said about edits.
+        let asks = after != Profile::Autonomous && all.iter().any(|d| *d != Decision::Allow);
+        let helps = all.iter().any(|d| matches!(d, Decision::Ask { always: false, .. }));
+        (asks, asks && helps && after != Profile::ReadOnly)
+    }
+
     /// Show a plan of a running task and wait. Work that nobody follows gets
     /// no answer: its plan is the result.
     pub(crate) async fn propose(
@@ -186,21 +198,20 @@ impl Server {
         let (rx, _shown) = {
             let _one = lock(&self.modes);
             let i = self.rt.sessions.get(session)?;
+            if i.kind == "subagent" {
+                // Its session plans with the one above, where a person decides.
+                return Ok(PlanAnswer::Unavailable);
+            }
             if !i.planning {
                 return Ok(PlanAnswer::Left);
             }
             let fixed = self.workspace_policy(&i.workspace)? == "read_only";
             let after = if fixed { Profile::ReadOnly } else { i.profile };
-            let asks = match after {
-                Profile::ReadOnly | Profile::Supervised => true,
-                Profile::Interactive => !self.rt.config.policy.auto_accept_edits,
-                Profile::Autonomous => false,
-            };
-            let edits = asks && after != Profile::ReadOnly;
-            let limit = (self.ceiling(&i.kind) == Profile::ReadOnly).then_some(if i.kind == "chat" {
-                "healix.policy.profile"
-            } else {
-                "healix.policy.daemon_profile"
+            let (asks, edits) = self.asks_about_edits(after, std::path::Path::new(&i.workspace));
+            let limit = (self.ceiling(&i.kind) == Profile::ReadOnly).then_some(match i.kind.as_str() {
+                "chat" if self.rt.config.shared.plans_only => "healix.policy.plan",
+                "chat" => "healix.policy.profile",
+                _ => "healix.policy.daemon_profile",
             });
             let (answer, rx) = oneshot::channel();
             let id = new_id("qst");
