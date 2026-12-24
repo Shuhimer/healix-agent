@@ -139,13 +139,7 @@ pub fn server_id(db: &Db) -> Result<String> {
 
 /// The stricter of two permission profiles.
 pub(crate) fn cap(a: Profile, b: Profile) -> Profile {
-    let rank = |p| match p {
-        Profile::ReadOnly => 0,
-        Profile::Interactive => 1,
-        Profile::Supervised => 2,
-        Profile::Autonomous => 3,
-    };
-    if rank(a) <= rank(b) { a } else { b }
+    a.at_most(b)
 }
 
 /// Parameters of `session.create`.
@@ -352,6 +346,7 @@ impl Server {
             }
         }
         s.live().planning = planning;
+        self.rt.subagents.follow(&s);
         lock(&self.open).insert(info.id.clone(), s.clone());
         Ok(s)
     }

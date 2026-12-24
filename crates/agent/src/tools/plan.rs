@@ -53,9 +53,17 @@ pub fn tool() -> Tool {
         if !c.session.planning() {
             bail!("the session is not planning. Do the work, or answer with the plan if one was asked for.");
         }
-        let plan = redact(s(&a, "plan"));
+        let plan = redact(&s(&a, "plan").replace("\r\n", "\n"));
         if plan.trim().is_empty() || plan.len() > MAX_BYTES {
             bail!("a plan must have some text, and at most {MAX_BYTES} bytes of it");
+        }
+        // They must see all that they agree to.
+        if let Some((line, c)) = healix_core::text::unseen(&plan) {
+            bail!(
+                "nothing was shown: line {line} of the plan has the character U+{:04X}, which the operator would not see. \
+                 Propose the plan again without it; if it matters, write it as text, such as U+{:04X}.",
+                u32::from(c), u32::from(c)
+            );
         }
         let at = Instant::now();
         let answer = tokio::select! {

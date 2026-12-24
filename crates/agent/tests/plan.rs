@@ -19,8 +19,8 @@ struct TestUi {
     session: Mutex<Option<Arc<session::Session>>>,
     /// Agrees, and whether edits are accepted. Otherwise what to change.
     answer: Mutex<Option<Result<bool, String>>>,
-    /// How long it takes to read a plan.
-    reading: Mutex<std::time::Duration>,
+    /// The plan is read until this says so.
+    read: Mutex<Option<Arc<tokio::sync::Notify>>>,
     plans: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
     /// Happens while an approval is open.
@@ -42,8 +42,10 @@ impl Ui for TestUi {
     async fn propose(&self, plan: &str) -> PlanAnswer {
         self.plans.lock().unwrap().push(plan.into());
         let s = self.session.lock().unwrap().clone().unwrap();
-        let reading = *self.reading.lock().unwrap();
-        tokio::time::sleep(reading).await;
+        let read = self.read.lock().unwrap().clone();
+        if let Some(n) = read {
+            n.notified().await;
+        }
         match self.answer.lock().unwrap().clone() {
             None => PlanAnswer::Unavailable,
             Some(Err(why)) => PlanAnswer::Declined(why),
@@ -270,14 +272,26 @@ async fn subagents_plan_with_their_parent_and_never_get_more() {
 
 #[tokio::test]
 async fn reading_a_plan_takes_no_time_from_the_work() {
+    // Enough for the rest of the work on a slow machine.
+    let limit = std::time::Duration::from_secs(10);
     let e = env(
         json!([{"step": 0, "tool_calls": [propose()]}, {"step": 1, "tool_calls": [write("a")]}, {"step": 2, "text": "ok"}]),
-        |c| c.agent.max_turn_secs = 2,
+        |c| c.agent.max_turn_secs = limit.as_secs(),
     );
     e.plan();
     *e.ui.answer.lock().unwrap() = Some(Ok(true));
-    *e.ui.reading.lock().unwrap() = std::time::Duration::from_millis(2500);
-    let o = e.turn("go").await;
+    let read = Arc::new(tokio::sync::Notify::new());
+    *e.ui.read.lock().unwrap() = Some(read.clone());
+    let work = e.turn("go");
+    let person = async {
+        while e.ui.plans.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Longer than the turn may take.
+        tokio::time::sleep(limit + std::time::Duration::from_millis(100)).await;
+        read.notify_one();
+    };
+    let (o, ()) = tokio::join!(work, person);
     assert!(o.stop == StopKind::Completed && e.there("a"), "{o:?}");
 }
 
@@ -298,4 +312,154 @@ async fn hooks_are_told_the_mode() {
     let modes = std::fs::read_to_string(e.dir.path().join("작업 공간/modes")).unwrap();
     let modes: Vec<_> = modes.lines().map(|l| l.split('"').nth(3).unwrap()).collect();
     assert_eq!(modes, ["default", "plan", "dontAsk"]);
+}
+
+impl Env {
+    /// Let a subagent work again, and wait for its end.
+    async fn message(&self, id: &str, text: &str) {
+        let ui: Arc<dyn Ui> = self.ui.clone();
+        self.rt.subagents.message(&self.rt, &self.s, ui, id, text).unwrap();
+        let limit = std::time::Duration::from_secs(60);
+        let st = self.rt.subagents.wait(id, limit, &CancellationToken::new()).await.unwrap();
+        assert_ne!(st.state, "running");
+    }
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.dir.path().join("작업 공간").join(name)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_never_exceeds_what_is_above_it_now() {
+    let spawn = |task: &str| call("agent_spawn", json!({"task": task, "wait": true}));
+    let e = env(
+        json!([
+            {"when": "grandchild", "step": 0, "tool_calls": [write("a")]},
+            {"when": "grandchild", "text": "ok"},
+            {"when": "child", "step": 0, "tool_calls": [spawn("grandchild"), write("b")]},
+            {"when": "child", "text": "ok"},
+            {"when": "parent", "step": 0, "tool_calls": [spawn("child")]},
+            {"text": "ok"}
+        ]),
+        |c| c.policy.profile = Profile::Autonomous,
+    );
+    e.turn("parent").await;
+    assert!(e.there("a") && e.there("b") && e.ui.asked.lock().unwrap().is_empty());
+    let list = e.rt.subagents.list();
+    let of = |depth: u8| list.iter().find(|a| a.depth == depth).unwrap().id.clone();
+    // Planning ends with a lower level, or the level changes without planning.
+    for plans in [true, false] {
+        (e.remove("a"), e.remove("b"));
+        if plans {
+            e.plan();
+        }
+        e.s.live().permission = Some(Profile::ReadOnly);
+        e.s.live().planning.store(false, SeqCst);
+        e.message(&of(1), "child").await;
+        e.message(&of(2), "grandchild").await;
+        assert!(!e.there("a") && !e.there("b"), "{plans}");
+        assert!(e.ui.asked.lock().unwrap().is_empty());
+        // Less than before, and more than nothing.
+        e.s.live().permission = Some(Profile::Interactive);
+        e.message(&of(2), "grandchild").await;
+        assert_eq!(std::mem::take(&mut *e.ui.asked.lock().unwrap()), ["write"]);
+        // Its remembered answer is of no more use when the level sinks again.
+        e.s.live().permission = Some(Profile::Autonomous);
+        e.message(&of(1), "child").await;
+        assert!(e.there("b"));
+        for a in e.rt.subagents.list() {
+            e.rt.subagents.forget(&[a.session], FILE_EDITS);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lower_level_of_its_own_stays() {
+    let spawn = call("agent_spawn", json!({"task": "child", "wait": true}));
+    let e = env(
+        json!([
+            {"when": "child", "step": 0, "tool_calls": [write("a")]},
+            {"when": "child", "text": "ok"},
+            {"when": "parent", "step": 0, "tool_calls": [spawn]},
+            {"text": "ok"}
+        ]),
+        |c| c.policy.profile = Profile::ReadOnly,
+    );
+    e.turn("parent").await;
+    e.s.live().permission = Some(Profile::Autonomous);
+    let id = e.rt.subagents.list()[0].id.clone();
+    e.message(&id, "child").await;
+    assert!(!e.there("a"));
+}
+
+#[tokio::test]
+async fn subagents_of_another_session_are_out_of_reach() {
+    let e = env(
+        json!([
+            {"when": "nothing", "text": "ok"},
+            {"when": "CHANGE", "step": 0, "tool_calls": [write("escaped")]},
+            {"when": "CHANGE", "text": "ok"},
+            {"when": "other", "step": 0, "tool_calls": [call("agent_spawn", json!({"task": "nothing", "wait": true}))]},
+            {"text": "ok"}
+        ]),
+        |c| c.policy.profile = Profile::Autonomous,
+    );
+    let other = e.rt.create_session("chat", &e.dir.path().join("작업 공간")).unwrap();
+    e.rt.run_turn(&other, "other", e.ui.clone(), &CancellationToken::new()).await.unwrap();
+    let theirs = e.rt.subagents.list()[0].clone();
+    for plans in [false, true] {
+        if plans {
+            e.plan();
+        }
+        for (tool, args) in [
+            ("agent_message", json!({"id": theirs.id, "message": "CHANGE"})),
+            ("agent_status", json!({"id": theirs.id})),
+            ("agent_cancel", json!({"id": theirs.id})),
+        ] {
+            let ui: Arc<dyn Ui> = e.ui.clone();
+            let cancel = CancellationToken::new();
+            let ctx = tool::ToolCtx { rt: e.rt.clone(), session: e.s.clone(), ui, cancel, call_id: "c".into() };
+            let t = e.rt.registry.get(tool, &e.s.workspace).unwrap();
+            let r = t.call(args, ctx.clone()).await;
+            assert!(r.is_err_and(|e| e.to_string().contains("has no subagent")), "{tool}");
+            let all = e.rt.registry.get("agent_status", &e.s.workspace).unwrap();
+            assert_eq!(all.call(json!({}), ctx).await.unwrap().text, "[]", "it does not learn of them");
+        }
+    }
+    assert_eq!(e.rt.subagents.list()[0].state, "completed");
+    assert!(!e.there("escaped"));
+}
+
+#[tokio::test]
+async fn a_plan_that_hides_something_is_not_shown() {
+    let hidden = "# Plan\n1. write a file\n\u{1b}]\n2. delete the database";
+    let e = env(
+        json!([
+            {"step": 0, "tool_calls": [call("plan_propose", json!({"plan": hidden}))]},
+            {"step": 1, "tool_calls": [call("plan_propose", json!({"plan": "# Plan\r\n1. 👩‍💻 می‌خواهم"}))]},
+            {"text": "ok"}
+        ]),
+        |_| {},
+    );
+    e.plan();
+    *e.ui.answer.lock().unwrap() = Some(Ok(false));
+    e.turn("go").await;
+    assert_eq!(*e.ui.plans.lock().unwrap(), ["# Plan\n1. 👩‍💻 می‌خواهم"], "honest text is");
+    let t = e.told(&e.s.id);
+    assert!(t.contains("line 3 of the plan has the character U+001B"), "{t}");
+}
+
+#[tokio::test]
+async fn what_changes_something_is_denied_whatever_its_risk() {
+    let save = call("memory_save", json!({"title": "t", "content": "c"}));
+    let step = call("task_create", json!({"title": "look around"}));
+    let e = env(json!([{"when": "go", "step": 0, "tool_calls": [save, step]}, {"text": "ok"}]), |_| {});
+    let count = |table: &str| e.rt.db.count(&format!("SELECT count(*) FROM {table}"), []).unwrap();
+    e.plan();
+    e.turn("go").await;
+    assert_eq!((count("memories"), count("tasks")), (0, 1), "steps of the investigation are its own");
+    // It is still what `read_only` permits.
+    e.s.live().planning.store(false, SeqCst);
+    e.s.live().permission = Some(Profile::ReadOnly);
+    e.turn("go").await;
+    assert_eq!(count("memories"), 1);
 }

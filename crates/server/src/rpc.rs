@@ -797,7 +797,9 @@ impl Server {
                 }
                 if method == "session.restart" {
                     // Forget loaded tools and permissions given for the session.
+                    // Opened again at once, because subagents may still follow it.
                     lock(&self.open).remove(&i.id);
+                    self.session(&i, &Value::Null)?;
                 }
                 if matches!(i.state.as_str(), "paused" | "stopped" | "failed") {
                     self.set_state(&i.id, "idle")?;

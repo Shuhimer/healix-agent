@@ -71,7 +71,7 @@ pub fn tools() -> Vec<Tool> {
             Ok(ToolOutput::json(&st))
         }),
         Tool::new(
-            "agents", "agent_status", "Status and result of one subagent, or of all.",
+            "agents", "agent_status", "Status and result of one subagent of this session, or of all.",
             json!({"id?": string, "wait_secs?": {"type": "integer", "minimum": 0, "maximum": 600}}),
         )
         .output("JSON")
@@ -79,10 +79,11 @@ pub fn tools() -> Vec<Tool> {
         .run(|a, c| async move {
             Ok(match opt(&a, "id") {
                 Some(id) => {
+                    c.rt.subagents.own(&c.rt, &c.session, id)?;
                     let w = Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
                     ToolOutput::json(&c.rt.subagents.wait(id, w, &c.cancel).await?)
                 }
-                None => ToolOutput::json(&c.rt.subagents.list()),
+                None => ToolOutput::json(&c.rt.subagents.below(&c.rt, &c.session)?),
             })
         }),
         Tool::new("agents", "agent_message", "Send a subagent further instructions.", json!({"id": string, "message": {"type": "string", "minLength": 1}}))
@@ -90,6 +91,7 @@ pub fn tools() -> Vec<Tool> {
             .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.subagents.message(&c.rt, &c.session, c.ui.clone(), s(&a, "id"), s(&a, "message"))?)) }),
         Tool::new("agents", "agent_cancel", "Cancel a subagent.", id.clone())
             .run(|a, c| async move {
+                c.rt.subagents.own(&c.rt, &c.session, s(&a, "id"))?;
                 c.rt.subagents.cancel(s(&a, "id"))?;
                 Ok(ToolOutput::text("Cancelled."))
             }),

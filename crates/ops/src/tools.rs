@@ -275,7 +275,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
     r.add(
         Tool::new("incidents", "incident_create", "Open an incident for a problem you found. A repeated one is counted, not duplicated.",
             json!({"title": {"type": "string", "minLength": 1}, "severity": severity, "service?": string, "description?": string}))
-        .risk(Risk::R1)
+        .assess(|a, _| Assessment::new(Risk::R1, format!("incident_create {}", s(a, "title"))).lasting())
         .output("JSON incident")
         .run(move |a, c| {
             let w = w.clone();
@@ -290,7 +290,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
         Tool::new("incidents", "incident_update", "Record progress: a hypothesis with its evidence, a plan, a note or a new status.",
             json!({"id": string, "status?": {"type": "string", "enum": ["investigating", "mitigating", "monitoring"]}, "hypothesis?": string,
                 "confidence?": {"type": "number", "minimum": 0, "maximum": 1}, "evidence?": string, "plan?": string, "note?": string}))
-        .risk(Risk::R1)
+        .assess(|a, _| Assessment::new(Risk::R1, format!("incident_update {}", s(a, "id"))).lasting())
         .run(move |a, c| {
             let w = w.clone();
             async move {
@@ -325,7 +325,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
     r.add(
         Tool::new("incidents", "incident_resolve", "Close an incident after verifying the recovery. Give `cause` only if the evidence proves it.",
             with(&id, &json!({"note": {"type": "string", "minLength": 1}, "cause?": string, "false_positive?": {"type": "boolean"}})))
-        .risk(Risk::R1)
+        .assess(|a, _| Assessment::new(Risk::R1, format!("incident_resolve {}", s(a, "id"))).lasting())
         .run(move |a, c| {
             let w = w.clone();
             async move {

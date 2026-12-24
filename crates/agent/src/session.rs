@@ -80,6 +80,8 @@ pub struct Live {
     /// Edits of files in the workspace need no approval, as if a person had
     /// approved the first one for the session.
     pub accept_edits: bool,
+    /// Of a subagent: the session that started it, which it never exceeds.
+    pub above: Option<Above>,
     /// While it is set, everything is judged as read-only. Subagents share it
     /// with their parent, so that it also holds for one that runs already.
     pub planning: Arc<AtomicBool>,
@@ -87,6 +89,24 @@ pub struct Live {
     pub plan: Option<String>,
     /// How long this turn has waited for people to read a plan.
     pub waited: Duration,
+}
+
+/// What a session may do now, for the subagents that it has started.
+#[derive(Clone)]
+pub struct Above {
+    live: Arc<Mutex<Live>>,
+    profile: Profile,
+}
+/// The level of a session, limited by all that are above it.
+fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
+    let (own, above) = {
+        let live = live.lock().unwrap_or_else(|e| e.into_inner());
+        if planning_counts && live.planning.load(Ordering::SeqCst) {
+            return Profile::ReadOnly;
+        }
+        (live.permission.unwrap_or(own), live.above.clone())
+    };
+    above.map_or(own, |a| own.at_most(level(&a.live, a.profile, planning_counts)))
 }
 
 /// One prompt and the work on it, as the unit of undoing.
@@ -107,15 +127,18 @@ impl Turn {
 impl Session {
     /// The profile that applies now.
     pub fn permission(&self) -> Profile {
-        let live = self.live();
-        if live.planning.load(Ordering::SeqCst) {
-            return Profile::ReadOnly;
-        }
-        live.permission.unwrap_or(self.profile)
+        level(&self.live, self.profile, true)
     }
     /// The profile that applies when planning has ended.
     pub fn permission_after(&self) -> Profile {
-        self.live().permission.unwrap_or(self.profile)
+        level(&self.live, self.profile, false)
+    }
+    /// Never permit more than `parent` does at the moment, and plan with it.
+    pub(crate) fn follow(&self, parent: &Session) {
+        let above = Above { live: parent.live.clone(), profile: parent.profile };
+        let planning = parent.live().planning.clone();
+        let mut live = self.live();
+        (live.above, live.planning) = (Some(above), planning);
     }
     pub fn planning(&self) -> bool {
         self.live().planning.load(Ordering::SeqCst)

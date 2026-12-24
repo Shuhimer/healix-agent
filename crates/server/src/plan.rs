@@ -3,6 +3,7 @@
 //! that an answer and a changed mode cannot cross.
 use crate::server::{Question, Reply, Server, lock};
 use anyhow::{Result, bail};
+use healix_agent::tools::FILE_EDITS;
 use healix_agent::{PlanAnswer, SessionInfo};
 use healix_core::config::Profile;
 use healix_core::{new_id, sha256_hex};
@@ -91,7 +92,16 @@ impl Server {
         let open = lock(&self.open).get(&i.id).cloned();
         let running = lock(&self.running).get(&i.id).map(|r| r.session.clone());
         for s in open.iter().chain(&running) {
-            s.live().accept_edits = accept_edits;
+            let mut live = s.live();
+            live.accept_edits = accept_edits;
+            if !accept_edits {
+                // Allowed once for the session. Whoever agrees now is told that
+                // changes are asked about.
+                live.allowed.remove(FILE_EDITS);
+            }
+        }
+        if !accept_edits {
+            self.rt.subagents.forget(&self.rt.sessions.below(session)?, FILE_EDITS);
         }
         self.planning_flag(&i.id).store(false, Ordering::SeqCst);
         Ok(())

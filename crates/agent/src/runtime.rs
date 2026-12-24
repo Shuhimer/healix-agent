@@ -118,6 +118,14 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+/// What the model hears of a call that the policy denied.
+fn refusal(reason: &str, s: &Session) -> String {
+    if reason == READ_ONLY && s.planning() {
+        return PLANNING_DENIED.into();
+    }
+    format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way.")
+}
+
 impl Runtime {
     pub fn new(config: Config, paths: Paths, db: Db) -> Result<Arc<Self>> {
         let rt = Self {
@@ -742,8 +750,13 @@ impl Runtime {
                 &json!({"summary": summary, "risk": a.risk, "profile": s.permission(), "detail": extra}),
             )
         };
+        // Asked anew each time, because the answer may change meanwhile.
+        let judge = || match s.planning() {
+            true => self.policy.decide_planning(&tool.name, &a, &s.workspace),
+            false => self.policy.decide(&tool.name, &a, s.permission(), &s.workspace),
+        };
         let decision = if self.tool_allowed(s, &tool.name) {
-            self.policy.decide(&tool.name, &a, s.permission(), &s.workspace)
+            judge()
         } else {
             Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
         };
@@ -757,10 +770,7 @@ impl Runtime {
         let decision = self.policy.conclude(decision, hook, a.risk);
         let denied = match decision {
             Decision::Allow => None,
-            Decision::Deny { reason } if reason == READ_ONLY && s.planning() => Some(PLANNING_DENIED.into()),
-            Decision::Deny { reason } => {
-                Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
-            }
+            Decision::Deny { reason } => Some(refusal(&reason, s)),
             Decision::Ask { risk, reason, always } => {
                 let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
                 let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
@@ -771,11 +781,12 @@ impl Runtime {
                 }
             }
         };
-        // A hook or a person may have taken their time, and planning may have
-        // begun meanwhile. What was allowed before does not count then.
-        let denied = denied.or_else(|| {
-            let now = self.policy.decide(&tool.name, &a, s.permission(), &s.workspace);
-            (s.planning() && matches!(now, Decision::Deny { .. })).then(|| PLANNING_DENIED.into())
+        // A hook or a person may have taken their time, and planning or a lower
+        // level may have begun meanwhile. What was allowed before does not
+        // count then.
+        let denied = denied.or_else(|| match judge() {
+            Decision::Deny { reason } => Some(refusal(&reason, s)),
+            _ => None,
         });
         if let Some(why) = denied {
             record("denied", "")?;

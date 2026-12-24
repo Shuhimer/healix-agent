@@ -529,6 +529,18 @@ pub enum Profile {
     Supervised,
     Autonomous,
 }
+impl Profile {
+    /// This one, or `other` if that permits less.
+    pub fn at_most(self, other: Self) -> Self {
+        let rank = |p| match p {
+            Self::ReadOnly => 0,
+            Self::Interactive => 1,
+            Self::Supervised => 2,
+            Self::Autonomous => 3,
+        };
+        if rank(self) <= rank(other) { self } else { other }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

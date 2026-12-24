@@ -78,7 +78,7 @@ pub fn register(srv: &Arc<Server>) {
                     bail!("this is the current session");
                 }
                 // Delegation must not reach more than the caller may do.
-                if cap(to.profile, c.session.profile) != to.profile {
+                if cap(to.profile, c.session.permission()) != to.profile {
                     bail!("session {} has more permissions than this one", to.label());
                 }
                 let (parent, depth) = depth(&srv, &c)?;
