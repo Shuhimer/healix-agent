@@ -938,6 +938,9 @@
       "crates/server/tests/grants.rs::a_decision_about_hooks_is_no_answer_to_a_call",
       "crates/server/tests/grants.rs::a_decision_about_hooks_takes_back_what_was_put_off",
       "crates/server/tests/grants.rs::a_call_that_comes_again_waits_no_longer_than_the_first",
+      "crates/server/tests/grants.rs::a_late_yes_does_not_answer_a_hook_that_asks_by_now",
+      "crates/server/tests/grants.rs::what_runs_without_an_answer_leaves_no_request",
+      "crates/server/tests/grants.rs::an_answer_counts_until_the_call_has_given_up",
       "crates/server/tests/hooks.rs::hooks_hear_once_of_what_was_put_off",
       "crates/agent/tests/cache.rs::everything_that_is_told_stands_at_the_end"
     ],

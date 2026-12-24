@@ -902,6 +902,10 @@ impl Runtime {
             }
             return fail(call, why);
         }
+        // With a grant this is only known when it starts.
+        if !granted && (a.mutates || a.risk > Risk::R0) {
+            self.not_open_any_more(&ctx, &tool.name, &call.arguments)?;
+        }
         // Written before the call runs, so that a crash leaves evidence of it.
         record("started", "")?;
         if a.mutates || a.risk > Risk::R0 {
@@ -967,7 +971,8 @@ impl Runtime {
             &risk.to_string(),
             &fp,
             reason,
-            ttl,
+            // The call decides how long it waits. An answer counts until then.
+            ttl + Duration::from_secs(30),
         )?;
         let req = ApprovalRequest {
             id: id.clone(),

@@ -755,6 +755,7 @@ impl Runtime {
             Some(g) if take(&self.db, &g)? => g,
             _ => return no("the approval in advance for it has ended"),
         };
+        self.not_open_any_more(ctx, &tool.name, args)?;
         self.db.exec("UPDATE tool_executions SET grant_id=?2 WHERE id=?1", params![exec, grant])?;
         let summary = healix_core::redact::redact(&a.summary);
         self.db.audit(
@@ -767,6 +768,21 @@ impl Runtime {
         let source = g["source"].as_str().unwrap_or("").to_string();
         ctx.ui.event(AgentEvent::Granted { grant, summary, source });
         Ok(None)
+    }
+
+    /// The call runs, by a hook that allowed it or for another reason. A later
+    /// yes to what was put off would let it run once more.
+    pub(crate) fn not_open_any_more(&self, ctx: &ToolCtx, tool: &str, args: &Value) -> Result<()> {
+        let s = &ctx.session;
+        let open = "SELECT id FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending'
+             AND json_extract(context,'$.deferred')=1";
+        for r in self.db.rows(open, [&s.id, &fingerprint(tool, args, &s.workspace)])? {
+            let id = r["id"].as_str().unwrap_or("").to_string();
+            if self.db.withdraw_approval(&id, "the call runs without an answer")? {
+                ctx.ui.event(AgentEvent::ApprovalWithdrawn { id });
+            }
+        }
+        Ok(())
     }
 
     /// Nobody answered: the request stays open and goes on the list of the
