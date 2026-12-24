@@ -19,7 +19,7 @@ struct Terms {
     reach: String,
 }
 impl Terms {
-    fn new<'a>(&'a self, c: (&'a str, &'a str), covers: &'a str, source: &'a str, by: &'a str) -> New<'a> {
+    fn of<'a>(&'a self, c: (&'a str, &'a str), covers: &'a str, source: &'a str, by: &'a str) -> New<'a> {
         New { session: c.0, workspace: c.1, reach: &self.reach, covers, until: self.until.clone(), source, by }
     }
     /// Whether it would cover who asked.
@@ -199,7 +199,7 @@ impl Server {
             bail!("without a session the reach must be workspace");
         }
         let covers = p["covers"].as_str().unwrap_or("exact");
-        let new = t.new((&session, &workspace), covers, "command", by);
+        let new = t.of((&session, &workspace), covers, "command", by);
         let g = grants::add(&self.rt.db, &self.rt.host.hostname, &op, new)?;
         self.settle_waiting(by)?;
         self.grants_changed(&session);
@@ -346,7 +346,7 @@ impl Server {
             for ((i, op, covers), who) in chosen.iter().zip(&asked) {
                 if let Some(covers) = covers {
                     let place = who.as_ref().map_or(&workspace, |w| &w.workspace);
-                    made.push(grants::add_in(c, host, op, t.new((&session, place), covers, "list", by))?);
+                    made.push(grants::add_in(c, host, op, t.of((&session, place), covers, "list", by))?);
                 }
                 // Without a grant, only this one call is approved.
                 decided.extend(waited(i).map(|a| (a, if covers.is_some() { "settled" } else { "approved" })));
@@ -418,7 +418,7 @@ impl Server {
         let who: Caller = serde_json::from_value(c["caller"].clone())?;
         let t = self.terms(p, &who.session, who.task.as_deref())?;
         t.suits(&who)?;
-        let new = t.new((&who.session, &who.workspace), p["covers"].as_str().unwrap_or("exact"), "approval", by);
+        let new = t.of((&who.session, &who.workspace), p["covers"].as_str().unwrap_or("exact"), "approval", by);
         let done = self.rt.db.tx(|c| {
             let waits = decide_in(c, a["id"].as_str().unwrap_or(""), "settled", by)?;
             if waits {
