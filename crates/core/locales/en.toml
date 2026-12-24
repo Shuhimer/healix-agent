@@ -305,6 +305,7 @@
 "files.why.points" = "only names the other file there"
 "files.more" = "and {n} more names that were not followed"
 "files.why.owner" = "belongs to another account"
+"files.why.repository" = "belongs to another account; nothing above the workspace is read"
 "files.why.host" = "on another computer"
 "files.why.unreadable" = "no text, or too large"
 "agents.none" = "No subagents are described. Files in .claude/agents or .healix/agents of a project, or in agents beside your settings, describe them."

@@ -305,6 +305,7 @@
 "files.why.points" = "같은 곳의 다른 파일을 가리키기만 합니다"
 "files.more" = "그 밖에 가리킨 {n}개는 따라가지 않았습니다"
 "files.why.owner" = "다른 계정의 파일입니다"
+"files.why.repository" = "다른 계정의 저장소라서 작업 디렉터리 위쪽은 읽지 않습니다"
 "files.why.host" = "다른 컴퓨터에 있습니다"
 "files.why.unreadable" = "텍스트가 아니거나 너무 큽니다"
 "agents.none" = "정의된 하위 에이전트가 없습니다. 프로젝트의 .claude/agents 나 .healix/agents, 또는 내 설정 옆의 agents 디렉터리에 파일로 정의합니다."

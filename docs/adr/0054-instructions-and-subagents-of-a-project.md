@@ -28,12 +28,14 @@ So `.git` of a repository around the workspace, and every file with instructions
 definition in the project, has to belong to the account of the daemon, to root, or to the
 owner of the workspace. Git refuses the third (`safe.directory`); here a person has chosen
 that directory, and root working in the project of a service account is the usual case. In a
-repository that several accounts write to, files of the others are left out and named. Windows
+repository that several accounts write to, files of the others are left out and named. If a
+repository around the workspace is passed over for this reason, that is named too. Windows
 has no such check.
 
 **Marks.** Text of a project stands between marks with the name of its file. It cannot end
 them, and its headings of the first level become second level, so that it cannot look like a section
-of the program or of the operator. The change is always the same, for the cache.
+of the program or of the operator. Characters that nobody sees are taken out first, except where
+writing and pictures need them, and what a cut brings to the beginning of a line is changed too. The change is always the same, for the cache.
 `CLAUDE.local.md` is marked as not verified, because a repository can contain one too.
 
 **Files outside.** What a file of the project names outside of it, also through a
@@ -52,8 +54,13 @@ better than never. Compacting takes them into the next beginning, except those
 whose notice stays. A directory for which there is no room is told once, by name.
 
 **Reading** happens on a thread of its own, for at most five seconds. If a mount does not answer,
-the work goes on with what is known, and the next turn tells the rest. While two calls hang,
-no more are started for that directory.
+the work goes on with what is known, and the next turn tells the rest. What the person wrote and
+what the project says are read apart, and each kind by itself, so that one file that hangs does
+not take the others along. While two calls for the same hang, no more are started. That files do
+not answer is told once to the model and to the person, and again after they had answered.
+Files that were used meanwhile are kept with the beginning, so that the instructions of their
+directories are told later, also after a restart. Compacting keeps the last known text of what comes from
+files, because the new beginning would otherwise lack the operator's rules.
 
 **Subagents.** The names and descriptions are part of the beginning, and the model
 chooses one with `agent_spawn`. A definition can only take away. It gets the tools

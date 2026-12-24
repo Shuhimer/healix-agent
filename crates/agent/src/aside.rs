@@ -8,23 +8,28 @@ use tokio::sync::oneshot;
 
 /// How long work and people wait for files.
 pub const LIMIT: Duration = Duration::from_secs(5);
-/// Directories with calls that nobody waits for any more.
-static LATE: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+/// What is read, and where.
+type Place = (&'static str, PathBuf);
+/// Places with calls that nobody waits for any more.
+static LATE: Mutex<Option<HashMap<Place, usize>>> = Mutex::new(None);
 const MAX_LATE: usize = 2;
 
-fn late<T>(f: impl FnOnce(&mut HashMap<PathBuf, usize>) -> T) -> T {
+fn late<T>(f: impl FnOnce(&mut HashMap<Place, usize>) -> T) -> T {
     f(LATE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
 /// What `f` gives, which reads files in `dir`, or `None` if that takes longer.
-/// While earlier ones still hang, no more are started. A thread of its own,
+/// While earlier ones for the same `what` hang there, no more are started, but
+/// others are. A thread of its own,
 /// because the end of the program would wait for one of the runtime.
 pub async fn aside<T: Send + 'static>(
     limit: Duration,
+    what: &'static str,
     dir: &Path,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    if late(|l| l.get(dir).is_some_and(|n| *n >= MAX_LATE)) {
+    let place = (what, dir.to_path_buf());
+    if late(|l| l.get(&place).is_some_and(|n| *n >= MAX_LATE)) {
         return None;
     }
     let (tx, mut rx) = oneshot::channel();
@@ -32,13 +37,12 @@ pub async fn aside<T: Send + 'static>(
     if let Ok(r) = tokio::time::timeout(limit, &mut rx).await {
         return r.ok();
     }
-    let dir = dir.to_path_buf();
-    late(|l| *l.entry(dir.clone()).or_default() += 1);
+    late(|l| *l.entry(place.clone()).or_default() += 1);
     tokio::spawn(async move {
         let _ = rx.await;
-        late(|l| match l.get_mut(&dir) {
+        late(|l| match l.get_mut(&place) {
             Some(n) if *n > 1 => *n -= 1,
-            _ => drop(l.remove(&dir)),
+            _ => drop(l.remove(&place)),
         });
     });
     None
@@ -56,7 +60,7 @@ mod tests {
         let (open, count) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let hang = |dir| {
             let (open, count) = (open.clone(), count.clone());
-            aside(Duration::from_millis(20), dir, move || {
+            aside(Duration::from_millis(20), "a", dir, move || {
                 count.fetch_add(1, SeqCst);
                 while open.load(SeqCst) == 0 {
                     std::thread::sleep(Duration::from_millis(5));
@@ -67,11 +71,12 @@ mod tests {
             assert!(hang(dir).await.is_none());
         }
         assert_eq!(count.load(SeqCst), MAX_LATE);
-        assert_eq!(aside(LIMIT, other, || 7).await, Some(7), "another directory");
+        assert_eq!(aside(LIMIT, "a", other, || 7).await, Some(7), "another directory");
+        assert_eq!(aside(LIMIT, "b", dir, || 7).await, Some(7), "something else there");
         // The disk answers again.
         open.store(1, SeqCst);
         for _ in 0..200 {
-            if aside(LIMIT, dir, || 8).await == Some(8) {
+            if aside(LIMIT, "a", dir, || 8).await == Some(8) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -81,6 +86,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_is_no_answer() {
-        assert_eq!(aside(LIMIT, Path::new("/aside/c"), || -> u8 { panic!("expected here") }).await, None);
+        assert_eq!(aside(LIMIT, "a", Path::new("/aside/c"), || -> u8 { panic!("expected here") }).await, None);
     }
 }

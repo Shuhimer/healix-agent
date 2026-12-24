@@ -26,6 +26,7 @@ use healix_storage::Db;
 use healix_storage::rusqlite::params;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_SIZE: u64 = 128 * 1024;
@@ -129,13 +130,18 @@ fn parse_as(text: &str, source: &str, fallback: &str) -> Result<Skill> {
 
 pub fn read_file(path: &Path) -> Result<Skill> {
     let file = if path.is_dir() { path.join("SKILL.md") } else { path.to_path_buf() };
-    let size = file.metadata().with_context(|| format!("reading {}", file.display()))?.len();
-    if size > MAX_SIZE {
+    let about = file.metadata().with_context(|| format!("reading {}", file.display()))?;
+    // Nothing that may never end or never answer, such as a pipe or a device.
+    if !about.is_file() {
+        bail!("{} is not a regular file", file.display());
+    }
+    let mut text = String::new();
+    std::fs::File::open(&file)?.take(MAX_SIZE + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_SIZE {
         bail!("{} is larger than {} KiB", file.display(), MAX_SIZE / 1024);
     }
     let dir = path.is_dir().then(|| path.file_name()).flatten().unwrap_or_default().to_string_lossy();
-    parse_as(&std::fs::read_to_string(&file)?, &file.display().to_string(), &dir)
-        .with_context(|| file.display().to_string())
+    parse_as(&text, &file.display().to_string(), &dir).with_context(|| file.display().to_string())
 }
 
 pub struct Skills {
@@ -155,7 +161,24 @@ impl Skills {
     /// Every skill visible from a workspace, and files that could not be
     /// loaded. User skills override generated ones, project skills override both.
     pub fn discover(&self, workspace: &Path) -> (Vec<Skill>, Vec<String>) {
-        let mut found = BTreeMap::new();
+        let ((own, mut errors), (project, more)) = (self.own(), Self::of_project(workspace));
+        errors.extend(more);
+        (self.merged([own, project]), errors)
+    }
+
+    /// Of each name the last one, and whether it is enabled.
+    pub(crate) fn merged(&self, all: impl IntoIterator<Item = Vec<Skill>>) -> Vec<Skill> {
+        let found: BTreeMap<_, _> = all.into_iter().flatten().map(|s| (s.name.clone(), s)).collect();
+        let mut v: Vec<Skill> = found.into_values().collect();
+        for s in &mut v {
+            s.enabled = !matches!(self.db.get(&format!("skill.disabled.{}", s.name)), Ok(Some(_)));
+        }
+        v
+    }
+
+    /// Those that were generated and those of the person.
+    pub(crate) fn own(&self) -> (Vec<Skill>, Vec<String>) {
+        let mut found = vec![];
         let mut errors = vec![];
         let generated = self.db.with(|c| {
             c.prepare("SELECT content,version FROM skill_versions WHERE state='active' ORDER BY name,version")?
@@ -164,32 +187,35 @@ impl Skills {
         });
         for (content, version) in generated.unwrap_or_default() {
             match parse(&content, "generated") {
-                Ok(s) => {
-                    found.insert(s.name.clone(), Skill { version: version.to_string(), ..s });
-                }
+                Ok(s) => found.push(Skill { version: version.to_string(), ..s }),
                 Err(e) => errors.push(format!("generated skill: {e:#}")),
             }
         }
+        let (user, more) = Self::inside(std::slice::from_ref(&self.user_dir));
+        found.extend(user);
+        errors.extend(more);
+        (found, errors)
+    }
+
+    pub(crate) fn of_project(workspace: &Path) -> (Vec<Skill>, Vec<String>) {
         // The place of Claude Code, so that a project needs its skills once.
-        let shared = workspace.join(".claude").join("skills");
-        for dir in [self.user_dir.clone(), shared, Self::project_dir(workspace)] {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        Self::inside(&[workspace.join(".claude").join("skills"), Self::project_dir(workspace)])
+    }
+
+    fn inside(dirs: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
+        let (mut found, mut errors) = (vec![], vec![]);
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
             for p in entries.flatten().map(|e| e.path()) {
                 if p.is_dir() || p.extension().is_some_and(|e| e == "md") {
                     match read_file(&p) {
-                        Ok(s) => {
-                            found.insert(s.name.clone(), s);
-                        }
+                        Ok(s) => found.push(s),
                         Err(e) => errors.push(format!("{e:#}")),
                     }
                 }
             }
         }
-        let mut v: Vec<Skill> = found.into_values().collect();
-        for s in &mut v {
-            s.enabled = !matches!(self.db.get(&format!("skill.disabled.{}", s.name)), Ok(Some(_)));
-        }
-        (v, errors)
+        (found, errors)
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {
@@ -200,8 +226,11 @@ impl Skills {
     /// A skill and everything it requires, dependencies first. Counts as use.
     pub fn load(&self, workspace: &Path, name: &str) -> Result<Vec<Skill>> {
         let out = self.resolve(workspace, name)?;
-        let _ = self.db.exec("UPDATE skill_versions SET uses=uses+1 WHERE name=?1 AND state='active'", params![name]);
+        self.used(name);
         Ok(out)
+    }
+    pub(crate) fn used(&self, name: &str) {
+        let _ = self.db.exec("UPDATE skill_versions SET uses=uses+1 WHERE name=?1 AND state='active'", params![name]);
     }
     /// The same without using it.
     pub fn resolve(&self, workspace: &Path, name: &str) -> Result<Vec<Skill>> {
@@ -292,6 +321,23 @@ mod tests {
         assert_eq!(all[0].name, "release-notes");
         assert_eq!(all[0].description, "Writes notes. Use when: a release is near.");
         assert_eq!(all[0].max_risk, Risk::R1, "it gives no permissions");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("ws/.claude/skills");
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        let pipe = std::process::Command::new("mkfifo").arg(dir.join("pipe.md")).status().unwrap();
+        assert!(pipe.success());
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero.md")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.join("dir/SKILL.md")).unwrap();
+        std::fs::write(dir.join("large.md"), md("large", "") + &"x".repeat(MAX_SIZE as usize)).unwrap();
+        std::fs::write(dir.join("good.md"), md("good", "")).unwrap();
+        let sk = Skills::new(&Paths::under(d.path()), Db::memory().unwrap());
+        let (all, errors) = sk.discover(&d.path().join("ws"));
+        assert_eq!((all.len(), all[0].name.as_str(), errors.len()), (1, "good", 4), "{errors:?}");
     }
 
     #[test]

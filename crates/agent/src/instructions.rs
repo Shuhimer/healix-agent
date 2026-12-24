@@ -13,6 +13,7 @@ use healix_platform::sys::{may_instruct, names_host, owner_of};
 use healix_providers::Message;
 use regex::Regex;
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -49,7 +50,8 @@ pub struct File {
     pub state: &'static str,
     /// Why it was left: `outside`, `refused`, `protected`, `missing`, `deep`,
     /// `limit`, `same`, `points`, `host`, `owner` or `unreadable`. `more` stands
-    /// for as many others as `bytes` says.
+    /// for as many others as `bytes` says, `repository` for one around the
+    /// workspace that belongs to somebody else.
     pub why: &'static str,
     /// What was taken in.
     pub bytes: usize,
@@ -63,17 +65,35 @@ pub struct File {
 /// workspace if there is none. Never the home directory or one above it, which
 /// may be a repository for other reasons, nor one of somebody else.
 pub fn root(rt: &Runtime, workspace: &Path) -> PathBuf {
+    around(rt, workspace).0
+}
+
+/// The same, and the repository that would have been it if its owner could
+/// give instructions here.
+fn around(rt: &Runtime, workspace: &Path) -> (PathBuf, Option<PathBuf>) {
     let ws = normalize(workspace);
+    let mut passed = None;
+    let mut foreign = false;
     for d in ws.ancestors() {
-        if d != ws && (holds_home(d) || !ours(rt, d, &ws)) {
+        if d != ws && holds_home(d) {
             break;
         }
+        foreign |= d != ws && !ours(rt, d, &ws);
         let git = d.join(".git");
-        if git.symlink_metadata().is_ok() && ours(rt, &git, &ws) {
-            return d.into();
+        if git.symlink_metadata().is_err() {
+            continue;
+        }
+        if !foreign && ours(rt, &git, &ws) {
+            return (d.into(), None);
+        }
+        if d != ws {
+            passed.get_or_insert(git);
+        }
+        if foreign {
+            break;
         }
     }
-    ws
+    (ws, passed)
 }
 
 /// Whether the owner of a file may give instructions in this workspace. In a
@@ -101,19 +121,26 @@ fn answer_key(root: &Path, fingerprint: &str) -> String {
 
 /// Remember whether a file outside may be taken in here. It is the place that
 /// counts: a link that leads elsewhere is a new question.
-pub fn answer(rt: &Runtime, session: &str, workspace: &Path, fingerprint: &str, yes: bool) -> Result<String> {
+/// `by` is who said so. Whoever waits for this may have given up, so it is
+/// written down here and not there.
+pub fn answer(rt: &Runtime, by: &str, session: &str, workspace: &Path, fingerprint: &str, yes: bool) -> Result<String> {
     let known = overview(rt, session, workspace)?;
     let Some(f) = known.iter().find(|f| f.fingerprint.as_deref() == Some(fingerprint)) else {
         bail!("no file with instructions names this one any more; look at the list again");
     };
     rt.db.set(&answer_key(&root(rt, workspace), fingerprint), if yes { "yes" } else { "no" })?;
-    Ok(f.target.clone().unwrap_or_default())
+    let file = f.target.clone().unwrap_or_default();
+    let what = serde_json::json!({"workspace": workspace, "fingerprint": fingerprint, "allow": yes});
+    rt.db.audit(by, "instruction.decide", &file, &what)?;
+    Ok(file)
 }
 
 struct Reader<'a> {
     rt: &'a Runtime,
     workspace: &'a Path,
-    root: PathBuf,
+    /// Looked for when it is needed: what the person wrote does not wait for
+    /// the disk of the project.
+    root: OnceCell<PathBuf>,
     scope: &'static str,
     left: usize,
     /// Real paths, so that each is taken in once.
@@ -127,15 +154,20 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(rt: &'a Runtime, workspace: &'a Path, scope: &'static str, left: usize) -> Self {
-        let (root, left) = (root(rt, workspace), left - REMARK);
+        let (root, left) = (OnceCell::new(), left - REMARK);
         let (seen, files, out) = (vec![], vec![], String::new());
         Self { rt, workspace, root, scope, left, seen, files, out, taken: 0, named: 0, more: 0 }
     }
 
+    fn root(&self) -> &Path {
+        self.root.get_or_init(|| root(self.rt, self.workspace))
+    }
+
     fn shown(&self, p: &Path) -> String {
-        let s = match p.strip_prefix(&self.root) {
-            Ok(r) if self.scope != "person" => r.to_string_lossy().replace('\\', "/"),
-            _ => p.to_string_lossy().into_owned(),
+        let below = if self.scope == "person" { None } else { p.strip_prefix(self.root()).ok() };
+        let s = match below {
+            Some(r) => r.to_string_lossy().replace('\\', "/"),
+            None => p.to_string_lossy().into_owned(),
         };
         redact(&s.replace(char::is_control, " "))
     }
@@ -155,14 +187,15 @@ impl<'a> Reader<'a> {
     fn take(&mut self, p: &Path, from: Option<&str>, depth: usize, within: Option<&Path>) {
         let mut f = File { scope: self.scope, from: from.map(String::from), state: "left", ..Default::default() };
         // The text decides, because asking the system may already contact it.
-        let near = p.starts_with(&self.root) || p.starts_with(&self.rt.paths.config_dir);
-        if names_host(&p.to_string_lossy()) && !near {
+        let near = || p.starts_with(&self.rt.paths.config_dir) || p.starts_with(self.root());
+        if names_host(&p.to_string_lossy()) && !near() {
             (f.path, f.why) = (self.shown(p), "host");
             return self.leave(f);
         }
         let real = normalize(p);
+        let project = !real.starts_with(&self.rt.paths.config_dir) && real.starts_with(self.root());
         // One of the project is known by its place there, not by a link to it.
-        f.path = self.shown(&if real.starts_with(&self.root) { real.clone() } else { clean(p) });
+        f.path = self.shown(&if project { real.clone() } else { clean(p) });
         if self.seen.contains(&real) {
             return;
         }
@@ -177,7 +210,7 @@ impl<'a> Reader<'a> {
         }
         if within.is_some_and(|w| !real.starts_with(w)) {
             let id = sha256_hex(real.to_string_lossy().as_bytes());
-            let known = self.rt.db.get(&answer_key(&self.root, &id)).ok().flatten();
+            let known = self.rt.db.get(&answer_key(self.root(), &id)).ok().flatten();
             (f.fingerprint, f.target) = (Some(id), Some(real.display().to_string()));
             if known.as_deref() != Some("yes") {
                 f.why = if known.is_some() { "refused" } else { "outside" };
@@ -186,14 +219,13 @@ impl<'a> Reader<'a> {
         }
         // What a file of the project says and names, the project says and
         // names, also if the person's own file led there.
-        let project = real.starts_with(&self.root) && !real.starts_with(&self.rt.paths.config_dir);
         let theirs = within.is_some() || project;
         if project && !ours(self.rt, &real, self.workspace) {
             f.why = "owner";
             return self.leave(f);
         }
         let body = match read(&real) {
-            Ok(t) if theirs => tame(&redact(&without_comments(&t))),
+            Ok(t) if theirs => tame(&redact(&without_comments(&visible(&t)))),
             Ok(t) => redact(&without_comments(&t)),
             Err(why) => {
                 f.why = why;
@@ -212,7 +244,11 @@ impl<'a> Reader<'a> {
             f.why = "limit";
             return self.leave(f);
         }
-        let (part, cut) = text::truncate_middle(body.trim(), room);
+        let (mut part, cut) = text::truncate_middle(body.trim(), room);
+        if cut && theirs {
+            // What followed something else may now begin a line.
+            part = tame(&part);
+        }
         (f.state, f.bytes) = (if cut { "cut" } else { "read" }, part.len());
         self.files.push(f);
         self.taken += 1;
@@ -221,7 +257,7 @@ impl<'a> Reader<'a> {
             self.left = self.left.saturating_sub(part.len());
             self.out.push_str(&part);
         }
-        let within = within.map(Path::to_path_buf).or_else(|| project.then(|| self.root.clone()));
+        let within = within.map(Path::to_path_buf).or_else(|| project.then(|| self.root().into()));
         let dir = p.parent().unwrap_or(Path::new("")).to_path_buf();
         // Only what the model sees too.
         let (all, more) = imports(&part, MAX_NAMES);
@@ -248,7 +284,7 @@ impl<'a> Reader<'a> {
     fn directory(&mut self, d: &Path) {
         let there: Vec<(&str, PathBuf)> =
             NAMES.iter().map(|n| (*n, d.join(n))).filter(|(_, p)| p.symlink_metadata().is_ok()).collect();
-        let within = within(&self.root, d);
+        let within = within(self.root(), d);
         let texts: Vec<_> = there
             .iter()
             .map(|(_, p)| Some(p).filter(|p| self.rt.policy.may_quote(&normalize(p), self.workspace, false)))
@@ -285,6 +321,7 @@ impl<'a> Reader<'a> {
             "deep" => Some("named too many files deep"),
             "limit" => Some("no room left"),
             "owner" => Some("belongs to another account"),
+            "repository" => Some("belongs to another account, so nothing above the workspace is read"),
             "unreadable" => Some("no text, or too large"),
             _ => None,
         };
@@ -329,7 +366,8 @@ pub fn person(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
 pub fn project(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
     let mut r = Reader::new(rt, workspace, "project", ALL);
     let ws = normalize(workspace);
-    let root = r.root.clone();
+    let (root, passed) = around(rt, workspace);
+    let _ = r.root.set(root.clone());
     let mut parts = vec![];
     for d in ws.ancestors().take_while(|d| d.starts_with(&root)) {
         r.directory(d);
@@ -339,15 +377,19 @@ pub fn project(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
         r.out.push_str(&out);
         r.files.extend(files);
     }
+    if let Some(p) = passed {
+        let path = r.shown(&p);
+        r.files.push(File { path, scope: "project", state: "left", why: "repository", ..Default::default() });
+    }
     r.finish()
 }
 
 /// Of one directory of the project, named as [`below`] does.
 pub fn directory(rt: &Runtime, workspace: &Path, name: &str) -> (String, Vec<File>) {
     let mut r = Reader::new(rt, workspace, "below", BELOW);
-    let d = r.root.join(name);
+    let d = r.root().join(name);
     // It may have become a link since.
-    if normalize(&d).starts_with(&r.root) {
+    if normalize(&d).starts_with(r.root()) {
         r.directory(&d);
     }
     r.finish()
@@ -502,7 +544,27 @@ fn without_comments(text: &str) -> String {
 
 /// A name for a line of the program's own.
 fn plain(name: &str, most: usize) -> String {
-    text::fit(name, most).replace(['"', '<', '>'], "_")
+    text::fit(&visible(name), most).replace(['"', '<', '>'], "_")
+}
+
+/// Without characters that nobody sees: with them a line looks like a heading
+/// or a mark to the model, but not to who compares it. They stay where writing
+/// and pictures need them, which is after something outside of ASCII.
+pub(crate) fn visible(t: &str) -> String {
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Cc}--\n\r\t\x0b\x0c\x{85}]").expect("static pattern")
+    });
+    let joins = |c: char| matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+    let mut out = String::with_capacity(t.len());
+    let mut at = 0;
+    for m in HIDDEN.find_iter(t) {
+        out.push_str(&t[at..m.start()]);
+        at = m.end();
+        if m.as_str().starts_with(joins) && out.ends_with(|c: char| !c.is_ascii() && !c.is_whitespace()) {
+            out.push_str(m.as_str());
+        }
+    }
+    out + &t[at..]
 }
 
 /// Text of a file of the project. It can neither look like a section of the
@@ -510,8 +572,8 @@ fn plain(name: &str, most: usize) -> String {
 pub(crate) fn tame(t: &str) -> String {
     static MARK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)<(\s*/?\s*(?:project_file|untrusted))").expect("static pattern"));
-    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(\s*)#(\s)").expect("static pattern"));
-    let t = t.replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n");
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(\s*)#(\s|$)").expect("static pattern"));
+    let t = visible(t).replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n");
     HEAD.replace_all(&MARK.replace_all(&t, r"<\$1"), "$1##$2").into_owned()
 }
 

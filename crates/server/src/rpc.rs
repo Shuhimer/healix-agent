@@ -751,7 +751,7 @@ impl Server {
                 let open = self.opened(&i.id);
                 // Without a model there is no window to compare with.
                 let (rt, info) = (self.rt.clone(), i.clone());
-                let look = aside(aside::LIMIT, std::path::Path::new(&i.workspace), move || {
+                let look = aside(aside::LIMIT, "list", std::path::Path::new(&i.workspace), move || {
                     let files =
                         healix_agent::instructions::overview(&rt, &info.id, std::path::Path::new(&info.workspace));
                     (healix_agent::context::usage(&rt, &info, open.as_deref(), kind).ok(), files.ok())
@@ -1153,7 +1153,7 @@ impl Server {
                 let (rt, dir, id) = (self.rt.clone(), place()?, s("session").to_string());
                 let ws = dir.clone();
                 let look = move || healix_agent::instructions::overview(&rt, &id, &dir);
-                json!(aside(aside::LIMIT, &ws, look).await.context(LATE)??)
+                json!(aside(aside::LIMIT, "list", &ws, look).await.context(LATE)??)
             }
             // Whether one outside the project may be taken in there.
             "instruction.decide" => {
@@ -1161,10 +1161,9 @@ impl Server {
                 let dir = place()?;
                 let (rt, ws) = (self.rt.clone(), dir.clone());
                 let (id, print) = (s("session").to_string(), s("fingerprint").to_string());
-                let answer = move || healix_agent::instructions::answer(&rt, &id, &ws, &print, yes);
-                let file = aside(aside::LIMIT, &dir, answer).await.context(LATE)??;
-                let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
-                self.rt.db.audit(&format!("user:{}", conn.user), "instruction.decide", &file, &what)?;
+                let by = format!("user:{}", conn.user);
+                let answer = move || healix_agent::instructions::answer(&rt, &by, &id, &ws, &print, yes);
+                let file = aside(aside::LIMIT, "decide", &dir, answer).await.context(LATE)??;
                 json!({"path": file, "allow": yes})
             }
             "agent.definitions" => {

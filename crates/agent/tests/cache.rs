@@ -109,7 +109,7 @@ async fn person(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> (T
     (o, notes)
 }
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>, Mutex<Vec<usize>>);
+struct Notes(Mutex<Vec<String>>, Mutex<Vec<usize>>, Mutex<Vec<String>>);
 #[async_trait]
 impl Ui for Notes {
     fn event(&self, e: AgentEvent) {
@@ -117,6 +117,7 @@ impl Ui for Notes {
             AgentEvent::Attached { path, note, code, .. } => {
                 self.0.lock().unwrap().push(format!("{path} {code}: {note}"));
             }
+            AgentEvent::Notice { message } => self.2.lock().unwrap().push(message),
             AgentEvent::Compacted { .. } => self.0.lock().unwrap().push("compacted".into()),
             AgentEvent::Usage { context_tokens: n, .. } => self.1.lock().unwrap().push(n),
             _ => {}
@@ -1136,23 +1137,11 @@ async fn directories_without_room_are_told_once_and_a_dead_disk_holds_up_nothing
     let rt = runtime(dir.path(), &url, "");
     let s = rt.create_session("chat", &ws).unwrap();
     // Two calls hang on this disk, so that nobody asks it again until they end.
-    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for _ in 0..2 {
-        let open = open.clone();
-        let wait = move || {
-            while !open.load(SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        assert!(aside::aside(std::time::Duration::from_millis(1), &s.workspace, wait).await.is_none());
-    }
+    let disk = Dead::new(&s.workspace, &KINDS).await;
     turn(&rt, &s, "hello").await;
     let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
     assert!(!all().contains("TOP RULE"));
-    open.store(true, SeqCst);
-    while aside::aside(aside::LIMIT, &s.workspace, || ()).await.is_none() {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    disk.answers().await;
     turn(&rt, &s, "go on").await;
     for n in 0..7 {
         turn(&rt, &s, &format!("open d{n}/x.txt")).await;
@@ -1167,4 +1156,165 @@ async fn directories_without_room_are_told_once_and_a_dead_disk_holds_up_nothing
     assert_eq!(left, ["d4/AGENTS.md", "d5/AGENTS.md", "d6/AGENTS.md"], "{files:?}");
     let v = seen.lock().unwrap().clone();
     v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "directories"));
+}
+
+/// The notices of a turn.
+async fn heard(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> Vec<String> {
+    let ui = Arc::new(Notes::default());
+    rt.run_turn(s, input, ui.clone(), &CancellationToken::new()).await.unwrap();
+    ui.2.lock().unwrap().clone()
+}
+
+/// What is read of a project.
+const KINDS: [&str; 4] = ["instructions", "skills", "agents", "below"];
+
+/// A disk on which so many calls hang that nobody asks it again until they end.
+struct Dead(Arc<std::sync::atomic::AtomicBool>, std::path::PathBuf, Vec<&'static str>);
+impl Dead {
+    async fn new(dir: &Path, kinds: &[&'static str]) -> Self {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for kind in kinds.iter().chain(kinds) {
+            let open = open.clone();
+            let wait = move || {
+                while !open.load(SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            assert!(aside::aside(std::time::Duration::from_millis(1), kind, dir, wait).await.is_none());
+        }
+        Self(open, dir.into(), kinds.into())
+    }
+    async fn answers(self) {
+        self.0.store(true, SeqCst);
+        for kind in &self.2 {
+            while aside::aside(aside::LIMIT, kind, &self.1, || ()).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn instructions_of_a_directory_are_told_when_the_disk_answers_again() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    for d in ["api", "web"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+        std::fs::write(ws.join(d).join("AGENTS.md"), format!("{d} RULE")).unwrap();
+        std::fs::write(ws.join(d).join("x.txt"), "x").unwrap();
+    }
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let id = s.id.clone();
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    turn(&rt, &s, "hello").await;
+    let disk = Dead::new(&s.workspace, &["below"]).await;
+    turn(&rt, &s, "are you there").await;
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "open web/x.txt").await;
+    turn(&rt, &s, "something else").await;
+    assert!(!all().contains("RULE"));
+    assert_eq!(all().matches("# Directories that do not answer").count(), 1, "{}", all());
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "while it is gone"));
+    // Neither compacting nor a restart forgets which files were used.
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let from = seen.lock().unwrap().len();
+    turn(&rt, &s, "still there").await;
+    assert!(!all().contains("RULE"));
+    disk.answers().await;
+    for _ in 0..2 {
+        turn(&rt, &s, "go on").await;
+        assert_eq!((all().matches("api RULE").count(), all().matches("web RULE").count()), (1, 1), "{}", all());
+    }
+    assert!(all().contains("no longer applies:\\n# Directories that do not answer"), "{}", all());
+    let v = seen.lock().unwrap()[from..].to_vec();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "when it answers"));
+}
+
+#[tokio::test]
+async fn a_project_that_does_not_answer_takes_nothing_else_along() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        json!({"content": if t.starts_with("Compact this conversation") { "THE SUMMARY" } else { "ok" }})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let write = |p: &str, t: &str| {
+        let p = dir.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    let named = |n: &str| format!("---\nname: {n}\ndescription: about {n}\n---\nDo it.\n");
+    let rt = runtime(dir.path(), &url, "");
+    let own = rt.paths.config_dir.clone();
+    std::fs::create_dir_all(own.join("agents")).unwrap();
+    std::fs::write(own.join("AGENTS.md"), "MY RULE").unwrap();
+    std::fs::write(own.join("agents/a.md"), named("my-agent")).unwrap();
+    std::fs::create_dir_all(rt.paths.user_skills()).unwrap();
+    std::fs::write(rt.paths.user_skills().join("s.md"), named("my-skill")).unwrap();
+    write("ws/AGENTS.md", "TOP RULE");
+    write("ws/.claude/agents/a.md", &named("their-agent"));
+    write("ws/.claude/skills/s.md", &named("their-skill"));
+    let mine = ["MY RULE", "my-agent", "my-skill"];
+    let theirs = ["TOP RULE", "their-agent", "their-skill"];
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    let first = || seen.lock().unwrap().last().unwrap()["messages"][0].to_string();
+    let has = |t: &str, what: &[&str]| what.iter().all(|w| t.contains(w));
+    let silent = || all().matches("# Files that do not answer").count();
+
+    // From the beginning.
+    let s = rt.create_session("chat", &ws).unwrap();
+    let disk = Dead::new(&s.workspace, &KINDS).await;
+    let mut said = heard(&rt, &s, "hello").await;
+    said.extend(heard(&rt, &s, "again").await);
+    assert!(has(&first(), &mine) && !theirs.iter().any(|t| all().contains(t)), "{}", all());
+    assert_eq!(silent(), 1, "{}", all());
+    assert_eq!(said.iter().filter(|n| n.contains("did not answer")).count(), 1, "{said:?}");
+    disk.answers().await;
+    turn(&rt, &s, "go on").await;
+    assert!(has(&all(), &theirs) && all().contains("no longer applies:\\n# Files that do not answer"), "{}", all());
+
+    // Again, and one kind only.
+    let disk = Dead::new(&s.workspace, &["skills"]).await;
+    write("ws/AGENTS.md", "TOP CHANGED");
+    let said = heard(&rt, &s, "go on").await;
+    assert_eq!((silent(), said.len()), (3, 1), "a second time is told too: {said:?} {}", all());
+    assert!(all().contains("TOP CHANGED"), "the others are still read");
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "while it is gone"));
+
+    // A new beginning has what was known, also after two in a row and a restart.
+    let more = Dead::new(&s.workspace, &["instructions", "agents", "below"]).await;
+    let person_too = Dead::new(&own, &["instructions", "skills", "agents"]).await;
+    let id = s.id.clone();
+    for n in 0..5 {
+        turn(&rt, &s, &format!("say {n}")).await;
+    }
+    for _ in 0..2 {
+        context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap();
+    }
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let said = heard(&rt, &s, "go on").await;
+    assert!(said.is_empty(), "it was said: {said:?}");
+    let now = ["TOP CHANGED", "their-agent", "their-skill"];
+    assert!(all().contains("THE SUMMARY") && has(&first(), &mine) && has(&first(), &now), "{}", first());
+    for d in [disk, more, person_too] {
+        d.answers().await;
+    }
 }

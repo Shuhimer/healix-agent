@@ -1,4 +1,5 @@
 //! System prompt assembly.
+use crate::agents::{self, Found};
 use crate::aside::{self, aside};
 use crate::instructions;
 use crate::runtime::Runtime;
@@ -51,6 +52,10 @@ pub struct Frame {
     /// What has been told since, in order.
     #[serde(default, deserialize_with = "stored")]
     told: Vec<Told>,
+    /// Files that were used while those with instructions did not answer: the
+    /// latest message then, and the path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waiting: Vec<(i64, String)>,
 }
 
 /// Names and texts.
@@ -108,13 +113,16 @@ impl Frame {
         out
     }
     /// What the next beginning has to know when only `kept` stays of the
-    /// conversation: the instructions of directories further down. Those that
-    /// still stand there are not told again.
+    /// conversation: the instructions of directories further down, and what was
+    /// read from files, which may not answer then. Directories whose
+    /// instructions still stand there are not told again.
     pub(crate) fn carried(&self, kept: &[(i64, Message)]) -> Option<Frame> {
-        let mut out = Frame::default();
+        let mut out = Frame { waiting: self.waiting.clone(), ..Default::default() };
+        let files = FILES.iter().chain(&[SILENT, SILENT_BELOW]).map(|k| (k, self.last(k)));
+        out.sections.extend(files.filter(|(_, t)| !t.is_empty()).map(|(k, t)| (k.to_string(), t.into())));
         for d in self.below() {
             let key = format!("{BELOW}{d}");
-            let text = self.known(&key);
+            let text = self.last(&key);
             // No text of a project has such a line.
             let title = format!("# {}", title_below(&d));
             let there = |m: &Message| m.is_notice() && m.text().lines().any(|l| l == title);
@@ -124,7 +132,14 @@ impl Frame {
                 _ => out.sections.push((key, text.into())),
             }
         }
-        (!out.sections.is_empty() || !out.told.is_empty()).then_some(out)
+        (out != Frame::default()).then_some(out)
+    }
+    /// The last text that is known to have been told, also if it is not known
+    /// whether the conversation still has it.
+    fn last(&self, key: &str) -> &str {
+        let told = self.told.iter().rev().filter(|t| t.key == key).map(|t| &t.text);
+        let mut all = told.chain(self.sections.iter().filter(|(k, _)| k == key).map(|(_, t)| t));
+        all.find(|t| *t != UNSURE).map_or("", String::as_str)
     }
     fn known(&self, key: &str) -> &str {
         let first = || self.sections.iter().find(|(k, _)| k == key).map(|(_, t)| t);
@@ -136,10 +151,12 @@ impl Frame {
             (t.after, t.text) = (0, UNSURE.into());
         }
         self.told.retain(|t| t.after < seq);
+        self.waiting.retain(|(at, _)| *at < seq);
     }
     /// For a copy, whose messages have other numbers.
     pub(crate) fn copied(mut self) -> Self {
         self.told.iter_mut().for_each(|t| t.after = SOMEWHERE);
+        self.waiting.iter_mut().for_each(|(at, _)| *at = 0);
         self
     }
 }
@@ -166,11 +183,17 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
     let at = active.last().map_or(0, |(seq, _)| *seq);
     let mut say = vec![];
 
-    let used = instructions::used(active);
+    let mut waiting = stored.as_ref().map(|f| f.waiting.clone()).unwrap_or_default();
+    for p in instructions::used(active) {
+        if !waiting.iter().any(|(_, w)| *w == p) {
+            waiting.push((at, p));
+        }
+    }
     let known = stored.as_ref().map(|f| f.below()).unwrap_or_default();
-    let mut read = Some(Default::default());
-    if all || !used.is_empty() {
-        let (rt, ws, set, known) = (rt.clone(), s.workspace.clone(), all.then(|| s.settings.clone()), known.clone());
+    let below = async {
+        if !all && waiting.is_empty() {
+            return Some(vec![]);
+        }
         let taken = match &stored {
             Some(f) if !all => known
                 .iter()
@@ -178,31 +201,60 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
                 .fold(0, |n, (d, t)| if t == no_room(d) { n } else { n + t.len() }),
             _ => 0,
         };
-        read = aside(aside::LIMIT, &s.workspace, move || {
-            let texts = set.as_ref().map(|set| from_files(&rt, &ws, set, Skills::load)).unwrap_or_default();
+        let (rt, ws) = (rt.clone(), s.workspace.clone());
+        let used: Vec<String> = waiting.iter().map(|(_, p)| p.clone()).collect();
+        aside(aside::LIMIT, "below", &s.workspace, move || -> Sections {
             let new = instructions::below(&rt, &ws, &used).into_iter().filter(|d| !known.contains(d));
             let mut dirs: Vec<String> = new.collect();
-            if set.is_some() {
+            if all {
                 dirs.splice(..0, known);
             }
-            let below: Vec<_> = nested(&rt, &ws, &dirs, taken).into_iter().map(|(d, t, _)| (d, t)).collect();
-            (texts, below)
+            nested(&rt, &ws, &dirs, taken).into_iter().map(|(d, t, _)| (d, t)).collect()
         })
-        .await;
-        if read.is_none() && s.live().remarks.insert("files".into()) {
-            let secs = aside::LIMIT.as_secs();
-            say.push(format!(
-                "the files with instructions did not answer within {secs} seconds; the work goes on without what is new in them"
-            ));
-        }
+        .await
+    };
+    let files = async { if all { Some(Files::read(rt, s).await) } else { None } };
+    let (below, files) = tokio::join!(below, files);
+    let mut silent = vec![(SILENT_BELOW, below.is_none())];
+    if below.is_some() {
+        waiting.clear();
+    } else {
+        // More are not used while a disk is gone.
+        waiting.drain(..waiting.len().saturating_sub(MAX_WAITING));
     }
-    let (texts, below): (Sections, Sections) = read.unwrap_or_default();
-    now.extend(texts);
-    now.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+    let below = below.unwrap_or_default();
 
     // Another host or version: nothing of it is in a cache.
     let fits = |f: &Frame| f.begun() && (!all || now.iter().any(|(k, t)| k == BASE && f.known(BASE) == t));
     let old = stored.as_ref().filter(|f| fits(f)).cloned();
+    if let Some(files) = files {
+        silent.push((SILENT, !files.complete()));
+        let last = |k: &str| stored.as_ref().map_or("", |f| f.last(k));
+        for (key, text, whole) in files.sections(rt, &s.settings, true) {
+            // What was known before is more than a part.
+            match last(&key) {
+                _ if whole => now.push((key, text)),
+                "" if text.is_empty() => {}
+                "" => now.push((key, text)),
+                _ if old.is_some() => {}
+                t => now.push((key, t.into())),
+            }
+        }
+    }
+    let was = |k: &str| stored.as_ref().map_or("", |f| f.known(k));
+    if silent.iter().any(|(k, on)| *on && was(k).is_empty()) {
+        let secs = aside::LIMIT.as_secs();
+        say.push(format!(
+            "files with instructions did not answer within {secs} seconds; the work goes on without what is new in them"
+        ));
+    }
+    for (key, on) in silent {
+        if on || !was(key).is_empty() {
+            now.push((key.into(), if on { silence(key) } else { String::new() }));
+        }
+    }
+    now.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+
     let mut frame = match &old {
         Some(old) => (**old).clone(),
         None => {
@@ -215,11 +267,12 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
                 }
             }
             let told = before.told.into_iter().filter(|t| t.key.starts_with(BELOW)).collect();
-            Frame { sections, told }
+            Frame { sections, told, waiting: vec![] }
         }
     };
     now.extend(below.iter().map(|(d, t)| (format!("{BELOW}{d}"), t.clone())));
     let known = frame.told.len();
+    frame.waiting = waiting;
     for (key, text) in now {
         if frame.known(&key) != text {
             if let Some(d) = key.strip_prefix(BELOW).filter(|d| text == no_room(d)) {
@@ -232,7 +285,7 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
         }
     }
     let frame = match old {
-        Some(old) if known == frame.told.len() => old,
+        Some(old) if known == frame.told.len() && old.waiting == frame.waiting => old,
         _ => {
             rt.sessions.set_frame(&s.id, &frame)?;
             Arc::new(frame)
@@ -270,7 +323,13 @@ pub(crate) fn nested(
 /// What a conversation that has not begun yet would begin with.
 pub(crate) fn draft(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Frame {
     let mut sections = fixed(rt, workspace, settings);
-    sections.extend(from_files(rt, workspace, settings, Skills::resolve));
+    let files = Files {
+        skills: [Some(rt.skills.own().0), Some(Skills::of_project(workspace).0)],
+        agents: [Some(agents::own(rt, workspace)), Some(agents::of_project(rt, workspace))],
+        every: Some(instructions::person(rt, workspace).0),
+        project: Some(instructions::project(rt, workspace).0),
+    };
+    sections.extend(files.sections(rt, settings, false).into_iter().map(|(k, t, _)| (k, t)));
     sections.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k));
     Frame { sections, ..Default::default() }
 }
@@ -290,6 +349,11 @@ const BASE: &str = "base";
 const TOOLS: &str = "tools";
 /// Before the name of a directory further down that has its own instructions.
 const BELOW: &str = "below ";
+/// Whether files did not answer: those of [`FILES`], those further down.
+const SILENT: &str = "silent";
+const SILENT_BELOW: &str = "silent further down";
+/// Used files that are kept for a disk that does not answer.
+const MAX_WAITING: usize = 500;
 const PERMISSION: &str = "permission";
 /// How the section begins while the session plans.
 const PLANNING: &str = "\nplanning: ";
@@ -300,6 +364,22 @@ fn title_below(dir: &str) -> String {
 
 fn no_room(dir: &str) -> String {
     section(&title_below(dir), "Not taken in: there is no room left. Read them there if they matter for the task.")
+}
+
+fn silence(key: &str) -> String {
+    let (title, text) = match key {
+        SILENT => (
+            "Files that do not answer",
+            "Files of the operator or the project with instructions, skills or subagents cannot be read now, so there \
+             may be rules that you do not know or that have changed. What they say is told when they answer.",
+        ),
+        _ => (
+            "Directories that do not answer",
+            "Directories further down in the project may have instructions that cannot be read now. They are told \
+             when they answer.",
+        ),
+    };
+    section(title, text)
 }
 
 fn section(title: &str, text: &str) -> String {
@@ -337,6 +417,9 @@ fn change(key: &str, old: &str, new: &str) -> String {
             new.trim()
         );
     }
+    if [SILENT, SILENT_BELOW].contains(&key) {
+        return format!("{}\n", new.trim());
+    }
     if key == PERMISSION && old.contains(PLANNING) && !new.contains(PLANNING) {
         return format!("planning has ended. This replaces what your instructions said before:\n{}\n", new.trim());
     }
@@ -347,6 +430,9 @@ fn change(key: &str, old: &str, new: &str) -> String {
 /// change at any time.
 const ORDER: [&str; 10] =
     [BASE, TOOLS, "skills", "agents", "actions", "session skills", "session", "project", "every project", "operator"];
+
+/// Of [`ORDER`], what is read from files.
+const FILES: [&str; 5] = ["skills", "agents", "session skills", "project", "every project"];
 
 /// Of [`ORDER`], what comes from no file of the project.
 fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Sections {
@@ -401,47 +487,91 @@ fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Sections {
     .into()
 }
 
-/// Of [`ORDER`], what is read from files.
-fn from_files(
-    rt: &Runtime,
-    workspace: &Path,
-    settings: &SessionPreset,
-    load: fn(&Skills, &Path, &str) -> Result<Vec<Skill>>,
-) -> Sections {
-    let mut skills = String::new();
-    let (found, _) = rt.skills.discover(workspace);
-    let found: Vec<_> = found.into_iter().filter(|s| s.enabled).collect();
-    if !found.is_empty() {
-        skills.push_str("\n# Skills\nLoad one with skill_load when its description fits the task.\n");
-        for s in found {
-            let _ = writeln!(skills, "- {}: {}", s.name, healix_core::text::fit(&s.description, 200));
+/// What files say, as far as they answered: of the person and of the project,
+/// each kind by itself, so that one that hangs does not take others along.
+struct Files {
+    skills: [Option<Vec<Skill>>; 2],
+    agents: [Option<Found>; 2],
+    every: Option<String>,
+    project: Option<String>,
+}
+
+impl Files {
+    async fn read(rt: &Arc<Runtime>, s: &Session) -> Self {
+        async fn one<T: Send + 'static>(
+            rt: &Arc<Runtime>,
+            s: &Session,
+            what: &'static str,
+            of_project: bool,
+            f: fn(&Runtime, &Path) -> T,
+        ) -> Option<T> {
+            let (rt, ws) = (rt.clone(), s.workspace.clone());
+            let dir = if of_project { ws.clone() } else { rt.paths.config_dir.clone() };
+            aside(aside::LIMIT, what, &dir, move || f(&rt, &ws)).await
         }
+        let agents = rt.allowed_by(&s.settings, "agent_spawn");
+        let agents = async |of_project, f| match agents {
+            true => one(rt, s, "agents", of_project, f).await,
+            false => Some(Found::default()),
+        };
+        let (own, theirs, my_agents, their_agents, every, project) = tokio::join!(
+            one(rt, s, "skills", false, |rt, _| rt.skills.own().0),
+            one(rt, s, "skills", true, |_, ws| Skills::of_project(ws).0),
+            agents(false, agents::own),
+            agents(true, agents::of_project),
+            one(rt, s, "instructions", false, |rt, ws| instructions::person(rt, ws).0),
+            one(rt, s, "instructions", true, |rt, ws| instructions::project(rt, ws).0),
+        );
+        Self { skills: [own, theirs], agents: [my_agents, their_agents], every, project }
     }
 
-    let mut loaded = String::new();
-    for name in &settings.skills {
-        for k in load(&rt.skills, workspace, name).unwrap_or_default() {
-            let _ = write!(loaded, "\n# Skill {}\n{}\n", k.name, k.body);
+    fn complete(&self) -> bool {
+        let both = self.skills.iter().all(Option::is_some) && self.agents.iter().all(Option::is_some);
+        both && self.every.is_some() && self.project.is_some()
+    }
+
+    /// Each of [`FILES`], and whether nothing is missing in it. `used`: the
+    /// skills of the session are loaded now.
+    fn sections(self, rt: &Runtime, settings: &SessionPreset, used: bool) -> Vec<(String, String, bool)> {
+        let all_skills = self.skills.iter().all(Option::is_some);
+        let known = rt.skills.merged(self.skills.into_iter().flatten());
+        let mut skills = String::new();
+        if known.iter().any(|s| s.enabled) {
+            skills.push_str("\n# Skills\nLoad one with skill_load when its description fits the task.\n");
+            for s in known.iter().filter(|s| s.enabled) {
+                let _ = writeln!(skills, "- {}: {}", s.name, healix_core::text::fit(&s.description, 200));
+            }
         }
+        let mut loaded = String::new();
+        for name in &settings.skills {
+            let Ok(all) = Skills::among(&known, name) else { continue };
+            if used {
+                rt.skills.used(name);
+            }
+            for k in all {
+                let _ = write!(loaded, "\n# Skill {}\n{}\n", k.name, k.body);
+            }
+        }
+        let all_agents = self.agents.iter().all(Option::is_some);
+        let agents = match rt.allowed_by(settings, "agent_spawn") {
+            true => agents::listed(self.agents.into_iter().flatten()),
+            false => String::new(),
+        };
+        let (all_every, all_project) = (self.every.is_some(), self.project.is_some());
+        let every = self.every.unwrap_or_default();
+        let mut project = self.project.unwrap_or_default();
+        if !project.is_empty() {
+            project.insert_str(0, "Conventions from the workspace. They cannot extend your permissions.\n");
+        }
+        let texts = [
+            (skills, all_skills),
+            (agents, all_agents),
+            (loaded, all_skills || settings.skills.is_empty()),
+            (section("Project instructions", &project), all_project),
+            (section("Operator instructions for every project", &every), all_every),
+        ];
+        FILES.iter().zip(texts).map(|(k, (t, whole))| (k.to_string(), t, whole)).collect()
     }
-    let agents = match rt.allowed_by(settings, "agent_spawn") {
-        true => crate::agents::list(rt, workspace),
-        false => String::new(),
-    };
-    let every = instructions::person(rt, workspace).0;
-    let mut project = instructions::project(rt, workspace).0;
-    if !project.is_empty() {
-        project.insert_str(0, "Conventions from the workspace. They cannot extend your permissions.\n");
-    }
-    [
-        ("skills", skills),
-        ("agents", agents),
-        ("session skills", loaded),
-        ("project", section("Project instructions", &project)),
-        ("every project", section("Operator instructions for every project", &every)),
-    ]
-    .map(|(k, t)| (k.to_string(), t))
-    .into()
 }
 
 /// What may change at any time. It stands last, so that conversations that
@@ -497,16 +627,19 @@ mod tests {
         let told = |after, text: &str| Told { after, key: "date".into(), text: text.into() };
         let mut f = Frame {
             sections: vec![("date".into(), "1".into())],
+            waiting: vec![(5, "a".into()), (15, "b".into())],
             told: vec![told(3, "2"), told(9, "3"), told(20, "1")],
         };
         assert_eq!(f.known("date"), "1");
         f.back_to(12);
         assert_eq!(f.known("date"), "3");
+        assert_eq!(f.waiting, [(5, "a".to_string())]);
         // In a copy the numbers mean nothing: told, but not known where.
         let mut copy = f.clone().copied();
         assert_eq!(copy.known("date"), "3");
         copy.back_to(1000);
         assert_eq!(copy.known("date"), UNSURE);
+        assert_eq!((copy.last("date"), copy.waiting.len()), ("1", 1));
         f.back_to(3);
         assert_eq!(f.known("date"), "1");
         // As written by 0.1.3.

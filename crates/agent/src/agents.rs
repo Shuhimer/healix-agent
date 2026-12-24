@@ -6,7 +6,7 @@
 //! from it what the session above may do, but give it nothing.
 use crate::aside::{self, aside};
 use crate::context::RECALL;
-use crate::instructions::{marked, ours, read, root, tame, within};
+use crate::instructions::{marked, ours, read, root, tame, visible, within};
 use crate::policy::normalize;
 use crate::runtime::Runtime;
 use crate::session::Session;
@@ -176,7 +176,7 @@ fn parse(src: &str) -> Result<Definition> {
         bail!("the name may have letters, digits, spaces, '-', '_' and '.', up to 100");
     }
     let description = one("description").context("it has no description")?;
-    let description = tame(&redact(&text::fit(&description, 2000)).replace(char::is_control, " "));
+    let description = tame(&redact(&text::fit(&visible(&description), 2000)).replace(char::is_control, " "));
     let (model, mode, turns) = (one("model"), one("permissionMode"), one("maxTurns"));
     let mut list = |k: &str| fields.remove(k).map(|v| entries(&v));
     let (tools, deny, skills) = (list("tools"), list("disallowedTools"), list("skills"));
@@ -191,7 +191,7 @@ fn parse(src: &str) -> Result<Definition> {
     // A colour changes nothing for the work.
     let unused = fields.into_keys().filter(|k| k != "color");
     notes.extend(unused.map(|k| Note { what: redact(&text::fit(&k, 60)), why: "unused" }));
-    let (body, cut) = text::truncate_middle(&redact(&body), MAX_BODY);
+    let (body, cut) = text::truncate_middle(&redact(&visible(&body)), MAX_BODY);
     if cut {
         notes.push(Note { what: format!("{MAX_BODY} bytes"), why: "cut" });
     }
@@ -253,7 +253,7 @@ fn shown(p: &Path) -> String {
 /// [`discover`] beside the threads that serve everybody.
 pub async fn known(rt: &Arc<Runtime>, workspace: &Path) -> Result<(Vec<Definition>, Vec<Left>)> {
     let (rt, ws) = (rt.clone(), workspace.to_path_buf());
-    let found = aside(aside::LIMIT, workspace, move || discover(&rt, &ws)).await;
+    let found = aside(aside::LIMIT, "definitions", workspace, move || discover(&rt, &ws)).await;
     found.context("the files that describe subagents cannot be read now")
 }
 
@@ -271,18 +271,27 @@ pub(crate) async fn named(rt: &Arc<Runtime>, workspace: &Path, name: &str) -> Re
 /// used. Of the same name the one nearest to the workspace counts, then those
 /// further up, then the person's.
 pub fn discover(rt: &Runtime, workspace: &Path) -> (Vec<Definition>, Vec<Left>) {
-    let (mut found, left) = find(rt, workspace);
+    let (mut found, left) = merged([own(rt, workspace), of_project(rt, workspace)]);
     let skills = if found.iter().any(|d| !d.skills.is_empty()) { rt.skills.discover(workspace).0 } else { vec![] };
     found.iter_mut().for_each(|d| check(rt, workspace, &skills, d));
     (found, left)
 }
 
-/// The same without looking at what works here.
-fn find(rt: &Runtime, workspace: &Path) -> (Vec<Definition>, Vec<Left>) {
+/// The definitions of some places, of which later ones count more, and the
+/// files that are not used.
+pub(crate) type Found = (Vec<Vec<Definition>>, Vec<Left>);
+
+/// Those of the person.
+pub(crate) fn own(rt: &Runtime, workspace: &Path) -> Found {
+    let mut s = Search::new();
+    s.look(&rt.paths.config_dir.join("agents"), 0);
+    let mut left = s.left;
+    (vec![read_all(rt, workspace, s.files, None, &mut left)], left)
+}
+
+pub(crate) fn of_project(rt: &Runtime, workspace: &Path) -> Found {
     let (root, ws) = (root(rt, workspace), normalize(workspace));
-    let mut own = Search::new();
     let mut project = Search::new();
-    own.look(&rt.paths.config_dir.join("agents"), 0);
     let mut places = vec![];
     // What is nearest is found also where there is too much.
     for d in ws.ancestors().take_while(|d| d.starts_with(&root)) {
@@ -295,37 +304,55 @@ fn find(rt: &Runtime, workspace: &Path) -> (Vec<Definition>, Vec<Left>) {
                 continue;
             }
             project.look(&dir, 0);
-            places.push((std::mem::take(&mut project.files), "project", Some(inside.clone())));
+            places.push((std::mem::take(&mut project.files), inside.clone()));
         }
     }
-    places.push((own.files, "person", None));
-    let mut found: BTreeMap<String, Definition> = BTreeMap::new();
-    let mut left = own.left;
-    left.extend(project.left);
-    for (all, scope, within) in places.into_iter().rev() {
-        let mut here: Vec<Definition> = vec![];
-        for p in all {
-            let file = shown(&p);
-            let mut leave = |why, detail: &str| {
-                left.push(Left { file: file.clone(), why, detail: redact(&text::fit(detail, 300)) });
-            };
-            let real = normalize(&p);
-            if !rt.policy.may_quote(&real, workspace, within.is_none()) {
-                leave("protected", "");
-            } else if within.as_ref().is_some_and(|w| !real.starts_with(w)) {
-                leave("outside", &real.to_string_lossy());
-            } else if within.is_some() && !ours(rt, &real, workspace) {
-                leave("owner", "");
-            } else {
-                match read(&real).map_err(|_| anyhow::anyhow!("no text, or too large")).and_then(|t| parse(&t)) {
-                    Err(e) => leave("invalid", &format!("{e:#}")),
-                    Ok(d) => match here.iter().find(|x| x.name == d.name) {
-                        Some(x) => leave("replaced", &x.file),
-                        None => here.push(Definition { scope, file, ..d }),
-                    },
-                }
+    let mut left = project.left;
+    let all = places.into_iter().rev().map(|(all, inside)| read_all(rt, workspace, all, Some(&inside), &mut left));
+    (all.collect(), left)
+}
+
+/// Those in the files of one place. `within`: what a project may not leave.
+fn read_all(
+    rt: &Runtime,
+    workspace: &Path,
+    all: Vec<PathBuf>,
+    within: Option<&Path>,
+    left: &mut Vec<Left>,
+) -> Vec<Definition> {
+    let scope = if within.is_some() { "project" } else { "person" };
+    let mut here: Vec<Definition> = vec![];
+    for p in all {
+        let file = shown(&p);
+        let mut leave = |why, detail: &str| {
+            left.push(Left { file: file.clone(), why, detail: redact(&text::fit(detail, 300)) });
+        };
+        let real = normalize(&p);
+        if !rt.policy.may_quote(&real, workspace, within.is_none()) {
+            leave("protected", "");
+        } else if within.is_some_and(|w| !real.starts_with(w)) {
+            leave("outside", &real.to_string_lossy());
+        } else if within.is_some() && !ours(rt, &real, workspace) {
+            leave("owner", "");
+        } else {
+            match read(&real).map_err(|_| anyhow::anyhow!("no text, or too large")).and_then(|t| parse(&t)) {
+                Err(e) => leave("invalid", &format!("{e:#}")),
+                Ok(d) => match here.iter().find(|x| x.name == d.name) {
+                    Some(x) => leave("replaced", &x.file),
+                    None => here.push(Definition { scope, file, ..d }),
+                },
             }
         }
+    }
+    here
+}
+
+/// Of each name the last one.
+fn merged(all: impl IntoIterator<Item = Found>) -> (Vec<Definition>, Vec<Left>) {
+    let (places, left): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let mut left = left.concat();
+    let mut found: BTreeMap<String, Definition> = BTreeMap::new();
+    for here in places.into_iter().flatten() {
         for mut d in here {
             let detail = d.file.clone();
             if let Some(old) = found.get(&d.name) {
@@ -371,7 +398,11 @@ fn check(rt: &Runtime, workspace: &Path, skills: &[Skill], d: &mut Definition) {
 
 /// The list for the instructions of a conversation, or nothing.
 pub fn list(rt: &Runtime, workspace: &Path) -> String {
-    let (all, _) = find(rt, workspace);
+    listed([own(rt, workspace), of_project(rt, workspace)])
+}
+
+pub(crate) fn listed(all: impl IntoIterator<Item = Found>) -> String {
+    let (all, _) = merged(all);
     if all.is_empty() {
         return String::new();
     }
