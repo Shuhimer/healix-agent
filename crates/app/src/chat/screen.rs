@@ -5,10 +5,12 @@ use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchron
 use crossterm::{cursor, queue, terminal};
 use healix_core::text;
 use std::io::{Result, Write, stdout};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Raw mode for the life of the value, restored even after a panic.
+/// Raw mode while there is such a value, restored even after a panic.
 pub struct RawMode;
+static HELD: AtomicUsize = AtomicUsize::new(0);
 impl RawMode {
     pub fn enter() -> Result<Self> {
         static HOOK: std::sync::Once = std::sync::Once::new();
@@ -22,6 +24,7 @@ impl RawMode {
         terminal::enable_raw_mode()?;
         queue!(stdout(), EnableBracketedPaste)?;
         stdout().flush()?;
+        HELD.fetch_add(1, SeqCst);
         Ok(Self)
     }
 }
@@ -32,7 +35,9 @@ fn restore() {
 }
 impl Drop for RawMode {
     fn drop(&mut self) {
-        restore();
+        if HELD.fetch_sub(1, SeqCst) == 1 {
+            restore();
+        }
     }
 }
 

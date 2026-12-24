@@ -360,7 +360,8 @@ fn answered(db: &Db, workspace: &Path) -> Result<Option<Answer>> {
 
 /// Whether somebody has decided again since then.
 pub(crate) fn decided_since(db: &Db, workspace: &Path, since: &str) -> bool {
-    answered(db, workspace).is_ok_and(|a| a.is_some_and(|a| a.at != since))
+    // Which decision is meant is not known while nothing can be read.
+    !since.is_empty() && answered(db, workspace).is_ok_and(|a| a.is_some_and(|a| a.at != since))
 }
 
 /// Whether a call may change what an allowed hook runs. The policy asks before
@@ -821,5 +822,18 @@ mod tests {
         assert_eq!(load(ws).fingerprint, p.fingerprint);
         std::fs::write(ws.join("scripts/hooks/lib.sh"), "y").unwrap();
         assert_ne!(load(ws).fingerprint, p.fingerprint);
+    }
+
+    #[test]
+    fn a_decision_is_new_only_beside_one_that_is_known() {
+        let (db, ws) = (Db::memory().unwrap(), Path::new("/ws"));
+        assert!(!decided_since(&db, ws, ""));
+        let yes = json!({"allow": true, "fingerprint": "", "settings": "", "files": [], "dirs": [],
+            "marks": {}, "guards": {}, "by": "me", "at": "2026-01-02"});
+        db.set(&key(ws), &yes.to_string()).unwrap();
+        // Otherwise a question would be taken back and asked again for ever.
+        assert!(!decided_since(&db, ws, ""));
+        assert!(!decided_since(&db, ws, "2026-01-02"));
+        assert!(decided_since(&db, ws, "2026-01-01"));
     }
 }

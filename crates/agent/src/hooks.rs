@@ -577,7 +577,9 @@ impl Runtime {
                 return;
             }
             // The directory of a session may be gone when it ends.
-            let ws = if ws.is_dir() { ws } else { rt.paths.data_dir.clone() };
+            let found = tokio::time::timeout(crate::aside::LIMIT, tokio::fs::metadata(&ws)).await;
+            let there = found.is_ok_and(|m| m.is_ok_and(|m| m.is_dir()));
+            let ws = if there { ws } else { rt.paths.data_dir.clone() };
             let jobs = run.iter().map(|c| rt.ask_hook(c, &event, &ws, &input, stop));
             for (c, said) in run.iter().zip(futures::future::join_all(jobs).await) {
                 if let Said::Blocked(m) | Said::Failed(m) | Said::Nothing(m) = said {

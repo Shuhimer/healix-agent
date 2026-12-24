@@ -144,6 +144,10 @@ fn is_path(program: &str) -> bool {
 /// may run something that is not known.
 fn only_runs(words: &[String], at: &Places) -> Option<Option<PathBuf>> {
     let (program, args) = words.split_first()?;
+    // Only a shell knows whether that is the home directory.
+    if words.iter().any(|w| w.starts_with('~')) {
+        return None;
+    }
     let kind = kind(program);
     let interprets = INTERPRETERS.contains(&&*kind);
     let (runs, args) = if is_path(program) {
@@ -159,7 +163,8 @@ fn only_runs(words: &[String], at: &Places) -> Option<Option<PathBuf>> {
             _ => None,
         };
     };
-    let file = at.real(&at.workspace, runs).filter(|p| p.is_file());
+    // Not by way of `..` or a link to a program of the system.
+    let file = at.real(&at.workspace, runs).filter(|p| at.within(p) && p.is_file());
     file.filter(|_| only_data(args, at)).map(Some)
 }
 
@@ -337,7 +342,7 @@ mod tests {
         let args = args.map(|a| a.iter().map(|s| s.to_string()).collect());
         let h = Hook { command: command.into(), args, ..Default::default() };
         let (files, clear) = runs(&h, &Places::of(ws));
-        let name = |f: &PathBuf| f.strip_prefix(normalize(ws)).unwrap().to_string_lossy().replace('\\', "/");
+        let name = |f: &PathBuf| f.strip_prefix(normalize(ws)).unwrap_or(f).to_string_lossy().replace('\\', "/");
         (files.iter().map(name).collect(), clear)
     }
     fn project() -> tempfile::TempDir {
@@ -397,6 +402,8 @@ mod tests {
     #[test]
     fn anything_else_has_a_warning() {
         let d = project();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/usr/bin/env", d.path().join("tool")).unwrap();
         let far = format!("sh a.sh; {}cd sub; sh c.sh", "cd .; ".repeat(30));
         for command in [
             "PWDX=evi; sh ./a.sh; sh \"$PWDX\"l.sh",
@@ -456,6 +463,11 @@ mod tests {
             "sh a.sh; bun run lint",
             "sh a.sh; yarn run evil",
             "sh a.sh; deno task lint",
+            "../../../../../../../../../../../../usr/bin/env python3 -mevil",
+            "sh ../../../../../../../../../../../../etc/profile",
+            "sh a.sh; ./tool python3 -mevil",
+            "sh '~/a.sh'",
+            "sh a.sh '~/evil.sh'",
             "sh a.sh\u{1}",
             "sh a.sh '\u{1}'",
             "sh a.sh \"\u{2}/evil.sh\"",

@@ -2354,10 +2354,15 @@ pub async fn session_loop(
     new: NewSession,
 ) -> Result<Conn> {
     let mut drafts = Drafts::new();
+    let mut raw = None;
     loop {
         let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
+        drop(raw.take());
         entry = Entry::default();
         if aside(app, &conn, &session, &outcome, &mut drafts).await {
+            // What is typed until the conversation is back belongs to it. The
+            // terminal would act on some keys itself, such as Ctrl+V.
+            raw = RawMode::enter().ok();
             continue;
         }
         let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));

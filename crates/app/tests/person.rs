@@ -1647,7 +1647,8 @@ fn an_earlier_prompt_takes_no_other_picture_along() {
     t.send("\x03");
     // Going back to before a prompt brings its picture back, too.
     t.line("/rewind");
-    t.wait("↑↓");
+    // The list of commands has the arrows, too.
+    t.wait("Go back to just before which prompt?");
     t.send("\r");
     t.wait("› Conversation only");
     t.send("\r");

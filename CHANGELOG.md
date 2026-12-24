@@ -74,6 +74,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Keys in an answer to a question are masked in the events.
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
+- Keys pressed while the input comes back after a list or the editor are not lost.
 - The selected row of the dashboard is one even bar that can be read.
 - Long work no longer ends with "does not fit the model's context window" where a
   service counts more tokens than were estimated. The estimate follows what the
