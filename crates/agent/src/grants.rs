@@ -626,7 +626,7 @@ impl Runtime {
             }
         };
         let command = Command { script, argv: &argv.unwrap_or_default() };
-        Ok(typed_for(&self.db, &c.session, task)?.is_some_and(|t| typed::named(&t, &command)))
+        Ok(typed_for(&self.db, &c.session, task)?.is_some_and(|t| typed::named(&t, &command, op.risk >= Risk::R4)))
     }
 
     /// Right before a call with a grant begins: everything may have changed
