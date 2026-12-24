@@ -1464,6 +1464,8 @@ fn an_earlier_prompt_takes_no_other_picture_along() {
     t.line("/rewind");
     t.wait("↑↓");
     t.send("\r");
+    t.wait("› Conversation only");
+    t.send("\r");
     t.wait("Back to before: see [Image #1] or [Image #2]");
     t.send("\r");
     t.wait_until("told again", |s| s.matches(without).count() == 4);

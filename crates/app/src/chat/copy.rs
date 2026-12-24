@@ -107,9 +107,9 @@ pub fn history(app: &App, session: &str) -> Vec<Entry> {
     let entry = |l: &str| match serde_json::from_str(l).ok()? {
         Value::String(s) => Some((s, vec![])),
         v => {
-            let words = Some(&v["images"]).filter(|_| v["session"] == session);
-            let words = words.and_then(|w| serde_json::from_value(w.clone()).ok());
-            Some((v["text"].as_str()?.to_string(), words.unwrap_or_default()))
+            let ours = v["session"] == session;
+            let words = if ours { serde_json::from_value(v["images"].clone()).unwrap_or_default() } else { vec![] };
+            Some((v["text"].as_str()?.to_string(), words))
         }
     };
     all.lines().filter_map(entry).collect()
