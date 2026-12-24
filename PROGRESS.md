@@ -31,7 +31,7 @@ the test suites did not run there.
 From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
 2026-12-23. The person chose 1, 2, 3 and 7 for 0.1.4 (tasks A-13 to A-16); the rest
 is not decided. They added the parts of `/context` (A-17, done) and approval in
-advance for work that goes on while nobody is there (A-18).
+advance for work that goes on while nobody is there (A-18). All of this is 0.1.4.
 
 1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
 2. `/copy` for the last answer or a block of code, and pictures from the clipboard.
