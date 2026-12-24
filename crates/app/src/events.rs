@@ -31,7 +31,7 @@ pub struct Printer {
     /// What the person refused: tool and summary.
     refused: Option<(String, String)>,
     /// The daemon tells of steps, so that calls about them need no words.
-    steps: bool,
+    pub steps: bool,
     output: HashMap<String, (String, usize)>,
 }
 /// Results that are kept to be shown on request.

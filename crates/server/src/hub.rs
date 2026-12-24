@@ -6,27 +6,75 @@ use healix_core::{now, redact::redact_json};
 use healix_storage::Db;
 use healix_storage::rusqlite::{ToSql, params_from_iter};
 use serde_json::Value;
-use tokio::sync::watch;
+use std::collections::{HashSet, VecDeque};
+use tokio::sync::{broadcast, watch};
 
 #[derive(Clone)]
 pub struct Hub {
     db: Db,
     tip: watch::Sender<i64>,
+    /// Events that could not be stored, each with the latest number before it.
+    lost: broadcast::Sender<(i64, Event)>,
+}
+
+/// What a subscriber gets of the events that could not be stored. They have
+/// the number 0: they are told once to whoever listens now, and do not move
+/// the place from which a client reads on.
+pub struct Lost {
+    from: broadcast::Receiver<(i64, Event)>,
+    filter: Filter,
+    waiting: VecDeque<(i64, Event)>,
+}
+
+impl Lost {
+    /// Call it before reading what is stored, so that both can be put in order.
+    pub fn look(&mut self) {
+        loop {
+            match self.from.try_recv() {
+                Ok(l) if chosen(&self.filter, &l.1) => self.waiting.push_back(l),
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    }
+    /// Put them where they belong among `stored`, after which `more` follow.
+    pub fn among(&mut self, stored: Vec<Event>, more: bool) -> Vec<Event> {
+        let mut out = vec![];
+        for e in stored {
+            while self.waiting.front().is_some_and(|l| l.0 < e.seq) {
+                out.extend(self.waiting.pop_front().map(|l| l.1));
+            }
+            out.push(e);
+        }
+        if !more {
+            out.extend(self.waiting.drain(..).map(|l| l.1));
+        }
+        out
+    }
+}
+
+/// The same choice as in `Hub::select`.
+fn chosen(f: &Filter, e: &Event) -> bool {
+    let named = |l: &[String]| l.iter().any(|k| if k.ends_with('.') { e.kind.starts_with(k) } else { e.kind == *k });
+    (f.session.is_empty() || f.session == e.session)
+        && (f.task.is_empty() || e.task.as_ref() == Some(&f.task))
+        && (f.kinds.is_empty() || named(&f.kinds))
+        && !named(&f.exclude)
 }
 
 impl Hub {
     pub fn new(db: Db) -> Result<Self> {
         let tip = db.count("SELECT max(seq) FROM session_events", [])?;
-        Ok(Self { db, tip: watch::channel(tip).0 })
+        Ok(Self { db, tip: watch::channel(tip).0, lost: broadcast::channel(1024).0 })
     }
 
     /// Store an event and wake subscribers. Secrets are masked here so that
     /// no caller can forget to.
     pub fn emit(&self, session: &str, task: Option<&str>, kind: &str, payload: Value) -> i64 {
-        let payload = redact_json(&payload).to_string();
+        let (at, payload) = (now(), redact_json(&payload));
         let r = self.db.with(|c| {
             c.prepare_cached("INSERT INTO session_events(at,session_id,task_id,kind,payload) VALUES(?1,?2,?3,?4,?5)")?
-                .execute((now(), session, task, kind, payload))?;
+                .execute((&at, session, task, kind, payload.to_string()))?;
             Ok(c.last_insert_rowid())
         });
         match r {
@@ -39,6 +87,10 @@ impl Hub {
             }
             Err(e) => {
                 tracing::error!("event {kind} was not stored: {e:#}");
+                // Who waits for the end of work would wait for ever.
+                let (session, task, kind) = (session.into(), task.map(String::from), kind.into());
+                let _ = self.lost.send((*self.tip.borrow(), Event { seq: 0, at, session, task, kind, payload, v: 1 }));
+                self.tip.send_modify(|_| {});
                 0
             }
         }
@@ -49,6 +101,10 @@ impl Hub {
     }
     pub fn watch(&self) -> watch::Receiver<i64> {
         self.tip.subscribe()
+    }
+
+    pub fn lost(&self, filter: &Filter) -> Lost {
+        Lost { from: self.lost.subscribe(), filter: filter.clone(), waiting: VecDeque::new() }
     }
 
     /// Streamed pieces are replaced by the complete message.
@@ -117,12 +173,95 @@ impl Hub {
         v.reverse();
         Ok(v)
     }
+
+    /// The same for who opens a session. The list of steps is part of the
+    /// answer anyway, so its changes, and calls that changed it, would only
+    /// take the place of the conversation. What failed is told.
+    pub fn conversation(&self, f: &Filter, mut before: i64, since: Option<&str>, limit: usize) -> Result<Vec<Event>> {
+        const PAGE: usize = 500;
+        let (mut out, mut done) = (vec![], HashSet::new());
+        loop {
+            let page = self.latest(f, before, since, PAGE)?;
+            let last = page.len() < PAGE;
+            for e in page.into_iter().rev() {
+                before = e.seq - 1;
+                let step = matches!(e.payload["tool"].as_str(), Some("task_create" | "task_update"));
+                let call = || e.payload["call_id"].as_str().unwrap_or("").to_string();
+                match e.kind.as_str() {
+                    "steps.changed" => continue,
+                    "tool.completed" if step => {
+                        done.insert(call());
+                        continue;
+                    }
+                    "tool.started" if step && done.remove(&call()) => continue,
+                    _ => {}
+                }
+                out.push(e);
+                if out.len() == limit {
+                    break;
+                }
+            }
+            if last || out.len() == limit {
+                out.reverse();
+                return Ok(out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn steps_do_not_push_the_conversation_out() {
+        let h = Hub::new(Db::memory().unwrap()).unwrap();
+        h.emit("a", None, "message.user", json!({"text": "x"}));
+        // Some services count calls anew in each answer.
+        for (i, end) in (0..900).map(|i| (i, "tool.completed")).chain([(3, "tool.failed")]) {
+            let call = json!({"call_id": format!("c{}", i % 7), "tool": "task_update"});
+            h.emit("a", None, "tool.started", call.clone());
+            h.emit("a", None, end, call);
+            h.emit("a", None, "steps.changed", json!({}));
+        }
+        h.emit("a", None, "tool.started", json!({"call_id": "c1", "tool": "task_create"}));
+        h.emit("a", None, "tool.started", json!({"call_id": "r", "tool": "read"}));
+        h.emit("a", None, "tool.completed", json!({"call_id": "r", "tool": "read"}));
+        let tip = h.tip().unwrap();
+        let kinds = |n| -> Vec<String> {
+            let v = h.conversation(&Filter::default(), tip, None, n).unwrap();
+            v.into_iter().map(|e| e.kind).collect()
+        };
+        let calls = ["tool.started", "tool.failed", "tool.started", "tool.started", "tool.completed"];
+        assert_eq!(kinds(200), [&["message.user"], &calls[..]].concat());
+        assert_eq!(kinds(5), calls);
+        assert_eq!(kinds(2), calls[3..]);
+    }
+
+    #[test]
+    fn what_cannot_be_stored_is_told_in_its_place() {
+        let h = Hub::new(Db::memory().unwrap()).unwrap();
+        let f = Filter { session: "a".into(), kinds: vec!["x.".into()], ..Default::default() };
+        let mut lost = h.lost(&f);
+        let full = "CREATE TRIGGER full BEFORE INSERT ON session_events WHEN new.kind LIKE '%.lost'
+                    BEGIN SELECT RAISE(ABORT,'full'); END";
+        h.db.exec(full, []).unwrap();
+        h.emit("a", None, "x.1", json!({}));
+        assert_eq!(h.emit("a", None, "x.lost", json!({"text": "password=hunter22"})), 0);
+        h.emit("b", None, "x.lost", json!({}));
+        h.emit("a", None, "y.lost", json!({}));
+        h.emit("a", None, "x.2", json!({}));
+        h.emit("a", None, "x.lost", json!({}));
+        lost.look();
+        let first = lost.among(h.after(&f, 0, 1).unwrap(), true);
+        let rest = lost.among(h.after(&f, 1, 9).unwrap(), false);
+        let seen: Vec<_> = first.iter().chain(&rest).map(|e| (e.seq, e.kind.as_str())).collect();
+        assert_eq!(seen, [(1, "x.1"), (0, "x.lost"), (2, "x.2"), (0, "x.lost")]);
+        assert!(!rest[0].payload.to_string().contains("hunter22"));
+        lost.look();
+        assert!(lost.among(vec![], false).is_empty(), "once");
+    }
 
     #[test]
     fn stores_filters_and_masks() {

@@ -12,6 +12,8 @@
 //! system prompt, and `step` the number of assistant messages since that user
 //! text. In arguments, `{{id 2}}` is the `id` in the JSON of the second result
 //! that has one. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model.
+//! With `until` the model answers when a file of that name is beside the script, so that a
+//! test decides how long it takes.
 use crate::types::*;
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -38,6 +40,7 @@ struct Rule {
     error_times: Option<u32>,
     #[serde(default)]
     delay_ms: u64,
+    until: Option<String>,
     #[serde(skip)]
     failures: AtomicU32,
 }
@@ -101,8 +104,15 @@ impl Provider for Mock {
             .iter()
             .find(|r| matches(&r.when, user) && matches(&r.system, &req.system) && r.step.is_none_or(|s| s == step));
         if let Some(r) = rule {
+            let gate = r.until.as_ref().zip(self.cfg.script.as_ref()).map(|(name, s)| s.with_file_name(name));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+                while gate.as_ref().is_some_and(|g| !g.exists()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(r.delay_ms)) => {}
+                () = answer => {}
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             }
             if let Some(e) = &r.error

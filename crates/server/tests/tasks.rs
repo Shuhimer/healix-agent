@@ -1,7 +1,7 @@
 //! Task queueing, approvals, questions, limits and crash recovery.
 mod common;
 use common::*;
-use healix_client::Role;
+use healix_client::{Filter, Role};
 use healix_core::config::{CommandRule, Profile};
 use healix_server::Mode;
 use serde_json::json;
@@ -394,4 +394,54 @@ async fn hooks_see_prompts_before_the_model_does() {
     until(&l, &id(&t), &["completed"]).await;
     let v = get(&l, "session.export", json!({"session": sid})).await["messages"].to_string();
     assert!(v.contains("fine") && !v.contains("forbidden"), "{v}");
+}
+
+/// A database that refuses something, as when the disk is full.
+fn refuse(h: &Host, when: &str) -> healix_storage::Db {
+    let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+    db.exec(&format!("CREATE TRIGGER refuse BEFORE {when} BEGIN SELECT RAISE(ABORT,'full'); END"), []).unwrap();
+    db
+}
+
+#[tokio::test]
+async fn a_task_that_cannot_be_marked_does_not_keep_its_session() {
+    let h = Host::new(json!([{"text": "done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let db = refuse(&h, "UPDATE ON agent_tasks WHEN new.state='running'");
+    let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await);
+    let t = until(&l, &t, &["failed"]).await;
+    assert!(t["error"].as_str().unwrap().contains("full"), "{t}");
+    db.exec("DROP TRIGGER refuse", []).unwrap();
+    let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await);
+    until(&l, &t, &["completed"]).await;
+    s.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_end_of_work_is_told_even_if_it_cannot_be_stored() {
+    let h = Host::new(json!([{"text": "done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let f = Filter { session: ses.clone(), kinds: vec!["task.".into()], ..Default::default() };
+    let mut feed = l.feed(f, 0);
+    let db = refuse(&h, "INSERT ON session_events WHEN new.kind='task.completed'");
+    let mut next = async || match tokio::time::timeout(Duration::from_secs(30), feed.recv()).await {
+        Ok(Some(healix_client::Feed::Event(e))) => (e.kind, e.seq > 0),
+        f => panic!("no event: {f:?}"),
+    };
+    let one = |k: &str, stored: bool| (k.to_string(), stored);
+    act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await;
+    for want in [one("task.created", true), one("task.started", true), one("task.completed", false)] {
+        assert_eq!(next().await, want);
+    }
+    // It goes on from the same place, and nothing comes twice.
+    db.exec("DROP TRIGGER refuse", []).unwrap();
+    act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await;
+    for want in [one("task.created", true), one("task.started", true), one("task.completed", true)] {
+        assert_eq!(next().await, want);
+    }
+    s.shutdown().await;
 }

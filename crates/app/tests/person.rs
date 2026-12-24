@@ -1148,6 +1148,8 @@ fn step(id: usize, status: &str, result: &str) -> Value {
 #[test]
 fn the_steps_of_the_work_stand_above_the_input() {
     let e = Env::new();
+    // The model answers when everything was looked at.
+    let release = |name: &str| std::fs::write(e.dir.path().join(name), "").unwrap();
     let titles = ["read the module", "한글 parser \u{1b}[2J바꾸기", "c", "d", "e", "f", "g", "h", "last one"];
     let new: Vec<Value> = titles.iter().map(|t| json!({"name": "task_create", "arguments": {"title": t}})).collect();
     script_with_steps(
@@ -1155,9 +1157,9 @@ fn the_steps_of_the_work_stand_above_the_input() {
         json!([
             {"when": "big job", "step": 0, "tool_calls": new},
             {"when": "big job", "step": 1, "tool_calls": [step(1, "completed", "it has two parts"), step(2, "in_progress", "")]},
-            {"when": "big job", "step": 2, "delay_ms": 6000, "text": "Half of it is done."},
+            {"when": "big job", "step": 2, "until": "half", "text": "Half of it is done."},
             {"when": "the rest", "step": 0, "tool_calls": (2..10).map(|i| step(i, "completed", "")).collect::<Vec<_>>()},
-            {"when": "the rest", "step": 1, "delay_ms": 2500, "text": "All of it is done."}
+            {"when": "the rest", "step": 1, "until": "all", "text": "All of it is done."}
         ]),
     );
     e.daemon();
@@ -1185,6 +1187,7 @@ fn the_steps_of_the_work_stand_above_the_input() {
     t.wait_until("hidden", |s| {
         s.contains("Steps are hidden") && !s.contains("▸ 한글") && s.contains("› half a sentence")
     });
+    release("half");
     t.wait("Half of it is done.");
     t.send("\x14");
     // They are not done, so they stay, also for who opens the session again.
@@ -1197,12 +1200,14 @@ fn the_steps_of_the_work_stand_above_the_input() {
     let other = Tui::spawn(&e.home(), &e.work(), &["attach", &id], 100, 40);
     let s = other.wait("▸ 한글 parser 바꾸기");
     assert!(s.contains("✓ read the module") && s.contains("1/9 done"), "{s}");
+    assert!(s.contains("Half of it is done.") && !s.contains("task_"), "{s}");
 
     t.wait("Ask for something");
     t.line("the rest");
     for t in [&t, &other] {
         t.wait("✓ last one");
     }
+    release("all");
     for t in [&t, &other] {
         let s = t.wait("8 of 8 steps done");
         assert!(s.contains("All of it is done."), "{s}");

@@ -67,7 +67,8 @@ pub fn back_to(c: &Connection, session: &str, at: &str) -> Result<()> {
                     w.0 = s.into();
                 }
                 if let Some(r) = a["result"].as_str() {
-                    w.1 = r.into();
+                    // The conversation keeps it as the model wrote it.
+                    w.1 = healix_core::redact::redact(r);
                 }
                 w.2 = time;
             }

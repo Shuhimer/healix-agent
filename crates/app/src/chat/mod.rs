@@ -353,6 +353,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         id: id.clone(),
     };
     c.steps.set(&snap["steps"]);
+    // The events of the snapshot do not tell of steps.
+    c.seen.steps = snap["steps"].is_object();
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
         if !d.text.is_empty() {

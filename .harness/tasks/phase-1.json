@@ -637,7 +637,14 @@
       "crates/app/tests/person.rs::the_steps_of_the_work_stand_above_the_input",
       "crates/app/tests/person.rs::hidden_steps_stay_hidden_and_going_back_brings_steps_back",
       "crates/app/tests/person.rs::the_program_of_the_status_line_is_told_the_steps",
-      "crates/tui/tests/dashboard.rs::the_current_step_stands_in_the_details_of_a_session"
+      "crates/tui/tests/dashboard.rs::the_current_step_stands_in_the_details_of_a_session",
+      "crates/server/tests/steps.rs::many_steps_leave_the_conversation_in_view",
+      "crates/server/tests/steps.rs::words_of_others_and_secrets_stay_what_they_are",
+      "crates/server/src/hub.rs::steps_do_not_push_the_conversation_out",
+      "crates/server/src/hub.rs::what_cannot_be_stored_is_told_in_its_place",
+      "crates/server/tests/tasks.rs::a_task_that_cannot_be_marked_does_not_keep_its_session",
+      "crates/server/tests/tasks.rs::the_end_of_work_is_told_even_if_it_cannot_be_stored",
+      "crates/agent/tests/loop.rs::the_record_of_the_state_has_every_open_step"
     ],
     "verify": [
       "cargo test -p healix-server --test steps",
@@ -650,7 +657,9 @@
       "crates/server/src/steps.rs",
       "crates/app/src/chat/steps.rs",
       "crates/app/src/chat/screen.rs",
-      "docs/adr/0052-steps-of-the-current-work.md"
+      "docs/adr/0052-steps-of-the-current-work.md",
+      "crates/server/src/hub.rs",
+      "crates/agent/src/context.rs"
     ],
     "limitations": [
       "Only tried with the scripted model: whether real models note steps as the instructions ask is not known",
@@ -658,7 +667,7 @@
       "After an interruption the next prompt counts only the steps that were left"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (359 tests), lint for x86_64-pc-windows-gnu"
+      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (366 tests), lint for x86_64-pc-windows-gnu"
     ]
   },
   {

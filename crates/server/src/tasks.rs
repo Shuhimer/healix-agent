@@ -511,10 +511,17 @@ impl Server {
                 ends,
             },
         );
-        self.mark(&id, "running", "")?;
+        if let Err(e) = self.mark(&id, "running", "") {
+            // Nothing runs, and nothing else would ever let go of the session.
+            lock(&self.running).remove(&info.id);
+            return Err(e);
+        }
         // What earlier work has finished is not part of this.
         self.tell_new_steps(&info.id, &steps);
-        self.set_state(&info.id, "running")?;
+        if let Err(e) = self.set_state(&info.id, "running") {
+            lock(&self.running).remove(&info.id);
+            return Err(e);
+        }
         self.doing(&info.id, "waiting_for_model", "");
         let kind = kind(&info.preset);
         tokio::spawn(async move {

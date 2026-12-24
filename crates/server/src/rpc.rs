@@ -532,8 +532,10 @@ impl Server {
         let server_stop = self.stop.clone();
         tokio::spawn(async move {
             let mut tip = hub.watch();
+            let mut lost = hub.lost(&filter);
             loop {
                 tip.borrow_and_update();
+                lost.look();
                 let events = match hub.after(&filter, after, batch) {
                     Ok(v) => v,
                     Err(e) => {
@@ -542,8 +544,10 @@ impl Server {
                     }
                 };
                 let full = events.len() == batch;
-                for e in events {
-                    after = e.seq;
+                for e in lost.among(events, full) {
+                    if e.seq > 0 {
+                        after = e.seq;
+                    }
                     let line = proto::notification(&id, &e);
                     let sent = tokio::select! { r = out.send(line) => r.is_ok(), _ = stop.cancelled() => false };
                     if !sent {
@@ -594,7 +598,7 @@ impl Server {
         let events = if n == 0 && p["since"].is_null() {
             vec![]
         } else {
-            self.hub.latest(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
+            self.hub.conversation(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
         };
         Ok(json!({
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
@@ -874,9 +878,7 @@ impl Server {
                 self.adopt(&to.id)?;
                 let prompt = s("prompt");
                 let task = if prompt.is_empty() {
-                    self.rt
-                        .sessions
-                        .append(&to.id, &healix_providers::Message::user(healix_core::redact::redact(&doc)))?;
+                    self.rt.sessions.append(&to.id, &healix_providers::Message::user(&doc))?;
                     self.hub.emit(&to.id, None, "message.user", json!({"text": doc, "origin": "handoff"}));
                     Value::Null
                 } else {
