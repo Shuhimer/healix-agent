@@ -948,10 +948,10 @@ pub fn apply(doc: &mut Value, all: &[&Found], loose: bool) -> Vec<Left> {
         // The same name may mean something else in another program.
         let mut renamed = Map::new();
         for (section, from) in [("providers", &f.providers), ("mcp", &f.mcp)] {
-            let to = &mut doc[settings::OWN][section];
             if from.is_empty() {
                 continue;
             }
+            let to = &mut doc[settings::OWN][section];
             if !to.is_object() {
                 *to = json!({});
             }
@@ -1223,5 +1223,18 @@ mod tests {
         let once = doc.clone();
         apply(&mut doc, &[&c, &p], false);
         assert_eq!(doc, once);
+    }
+
+    #[test]
+    fn what_was_not_found_leaves_nothing_behind() {
+        let f = Found {
+            shared: Map::from_iter([("statusLine".into(), json!({"type": "command", "command": "y"}))]),
+            ..Default::default()
+        };
+        let mut doc = json!({});
+        apply(&mut doc, &[&f], false);
+        assert_eq!(doc[settings::OWN]["mcp"], Value::Null);
+        assert!(!doc[settings::OWN].as_object().unwrap().contains_key("mcp"), "{doc}");
+        settings::parse(&doc.to_string(), std::path::Path::new("x")).unwrap();
     }
 }

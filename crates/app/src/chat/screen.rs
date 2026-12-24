@@ -59,6 +59,8 @@ pub struct Live<'a> {
     pub framed: bool,
     /// Lines under the input, such as a list to choose from.
     pub below: &'a str,
+    /// The last of them stays when there is no room for all.
+    pub keep_last: bool,
 }
 
 /// Split into rows of at most `width` columns. Color sequences take no space.
@@ -73,7 +75,7 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
             continue;
         }
         let gw = if g == "\u{1b}" || esc {
-            esc = !(esc && g.ends_with(|c: char| c.is_ascii_alphabetic()));
+            esc = !(esc && g.starts_with(|c: char| c.is_ascii_alphabetic()));
             0
         } else if g == "\t" {
             4
@@ -133,10 +135,13 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
         rows.extend(l.below.lines().map(|s| text_row(s, width)));
     }
     // A long input scrolls within the live area, keeping the cursor visible.
-    let max = height.saturating_sub(1).max(1);
+    let mut max = height.saturating_sub(1).max(1);
     if rows.len() > max {
+        let last = if l.keep_last && !l.below.is_empty() && max > 2 { rows.pop() } else { None };
+        max -= usize::from(last.is_some());
         let from = cur.saturating_sub(max - 1).max((rows.len() - max).min(cur));
         rows = rows.into_iter().skip(from).take(max).collect();
+        rows.extend(last);
         cur -= from;
     }
     (rows, cur as u16, col as u16)
@@ -222,5 +227,14 @@ mod tests {
         let (rows, cur, col) = layout(&l, 6, 20);
         assert_eq!((&rows[1..], cur, col), (&["st", "──────", "› ask", "──────", "keys"].map(String::from)[..], 3, 2));
         assert_eq!(layout(&l, 6, 8).0.len(), 3, "a small terminal has no room for lines");
+    }
+
+    #[test]
+    fn colors_do_not_hide_how_long_a_row_is() {
+        for s in ["\u{1b}[31m", "\u{1b}[31m\u{301}"] {
+            let r = text_row(&format!("{s}{}", "x".repeat(300)), 40);
+            assert!(text::width(&text::strip_ansi(&r)) <= 41, "{r:?}");
+            assert!(r.ends_with("…\u{1b}[0m"), "{r:?}");
+        }
     }
 }

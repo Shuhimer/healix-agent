@@ -130,6 +130,8 @@ enum Msg {
     Ran,
     /// The program of the status line has ended.
     Bar(Result<String, String>),
+    /// The branch that is checked out, for the status line.
+    Branch(Option<String>),
 }
 
 const HELP: &[(&str, &str)] = &[
@@ -407,6 +409,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             _ => Some(c.footer(width)),
         };
         let below = below.unwrap_or_default();
+        let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
         screen.draw(
             &std::mem::take(&mut c.finished).join("\n"),
             Some(&Live {
@@ -416,6 +419,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 input: &c.editor.buf,
                 pos: c.editor.pos,
                 below: &below,
+                keep_last: bar,
                 placeholder: if free { &placeholder } else { "" },
                 framed: !(c.choosing() && c.menu.is_none()),
             }),
@@ -480,6 +484,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
+                Some(Msg::Branch(b)) => c.branch_read(b),
                 Some(Msg::Bar(r)) => c.program_ended(r),
                 Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
@@ -508,6 +513,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         }
     };
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
+    c.bar.stop().await;
     let text = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
     let text = if text.trim().is_empty() { String::new() } else { c.unpaste(&text) };
     let back = outcome.is_aside().then(|| Back {

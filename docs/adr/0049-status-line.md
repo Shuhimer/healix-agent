@@ -27,7 +27,10 @@ as they are.
 - One run at a time. A change during a run starts the next one afterwards; Claude
   Code cancels instead. A slow program would never finish here while much happens.
 - The branch is read from `.git/HEAD`. Running git for a look at every change costs
-  more, and runs what the configuration of a repository names.
+  more, and runs what the configuration of a repository names. A `.git` file that
+  leads to another computer is not followed.
+- Odd values in `statusLine` are corrected or noted. Looks are no reason to refuse
+  a settings file.
 
 ## Consequences
 

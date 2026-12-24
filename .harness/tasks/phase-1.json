@@ -527,7 +527,10 @@
       "crates/app/tests/person.rs::a_program_can_write_the_status_line",
       "crates/app/src/chat/statusline.rs::only_colors_of_a_program_reach_the_terminal",
       "crates/app/src/chat/statusline.rs::the_branch_is_read_without_git",
-      "crates/core/src/settings.rs::a_file_of_claude_code_works_as_it_is"
+      "crates/core/src/settings.rs::a_file_of_claude_code_works_as_it_is",
+      "crates/app/tests/person.rs::a_bad_status_line_program_harms_nothing",
+      "crates/app/tests/person.rs::settings_that_cannot_be_read_are_not_replaced",
+      "crates/app/src/chat/screen.rs::colors_do_not_hide_how_long_a_row_is"
     ],
     "verify": [
       "cargo test -p healix --test person"

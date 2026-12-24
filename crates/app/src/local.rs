@@ -40,7 +40,11 @@ impl App {
     /// must be valid, or nothing is written.
     pub fn edit_config(&self, f: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
         let path = self.paths.config_file();
-        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        // What cannot be read is not empty, and must not be replaced.
+        let old = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            r => r.with_context(|| path.display().to_string())?,
+        };
         let before = settings::parse(&old, &path)?.validate();
         let text = old.trim_start_matches('\u{feff}').trim();
         let mut doc: Value = if text.is_empty() { json!({}) } else { serde_json::from_str(text)? };

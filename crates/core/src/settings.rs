@@ -62,7 +62,7 @@ pub struct Hook {
 
 /// `statusLine`: gets facts about the conversation as JSON and prints lines.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct StatusCommand {
     #[serde(rename = "type")]
     pub kind: String,
@@ -72,6 +72,18 @@ pub struct StatusCommand {
     /// Seconds after which it runs again although nothing happened.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_interval: Option<u64>,
+}
+
+impl StatusCommand {
+    fn from_value(v: &Value) -> Option<Self> {
+        let command = v["command"].as_str().filter(|c| v["type"] == "command" && !c.trim().is_empty())?;
+        Some(Self {
+            kind: "command".into(),
+            command: command.into(),
+            padding: v["padding"].as_f64().map_or(0, |p| p.clamp(0.0, 100.0) as u8),
+            refresh_interval: v["refreshInterval"].as_f64().map(|s| s.ceil().clamp(1.0, 86_400.0) as u64),
+        })
+    }
 }
 
 pub const HOOK_EVENTS: [&str; 6] =
@@ -111,7 +123,7 @@ struct File {
     env: BTreeMap<String, String>,
     permissions: Permissions,
     hooks: BTreeMap<String, Vec<HookGroup>>,
-    status_line: Option<StatusCommand>,
+    status_line: Option<Value>,
     disable_all_hooks: bool,
     cleanup_period_days: Option<u32>,
     default_shell: Option<String>,
@@ -288,13 +300,14 @@ fn apply(f: File) -> Config {
             notes.push(format!("permissions.additionalDirectories: {} is ignored; use an absolute path", d.display()));
         }
     }
-    let status_line = f.status_line.filter(|s| {
-        let ok = s.kind == "command" && !s.command.trim().is_empty();
-        if !ok {
+    let status_line = f.status_line.and_then(|v| {
+        // Looks are no reason to refuse the file.
+        let s = StatusCommand::from_value(&v);
+        if s.is_none() {
             notes.push("statusLine has no effect here without the type command and a command".into());
         }
         // They are programs to run at certain moments, just like hooks.
-        ok && !f.disable_all_hooks
+        s.filter(|_| !f.disable_all_hooks)
     });
     let mut hooks = if f.disable_all_hooks { BTreeMap::new() } else { f.hooks };
     hooks.retain(|e, groups| {
@@ -477,8 +490,20 @@ mod tests {
         assert_eq!(c.shared.status_line.as_ref().unwrap().command, "y");
         let v = json!({"disableAllHooks": true, "statusLine": {"type": "command", "command": "y"}});
         assert!(read(v).shared.status_line.is_none(), "it is a program like a hook");
-        let odd = read(json!({"statusLine": {"type": "http"}}));
-        assert!(odd.shared.status_line.is_none() && odd.shared.notes[0].contains("statusLine"));
+        for odd in [json!({"type": "http"}), json!("x"), json!({"type": "command", "command": 1})] {
+            let c = read(json!({"statusLine": odd}));
+            assert!(c.shared.status_line.is_none() && c.shared.notes[0].contains("statusLine"));
+        }
+        assert!(read(json!({"statusLine": null})).shared.notes.is_empty());
+        for (padding, interval, want) in [
+            (json!(-1), json!(0.5), (0, Some(1))),
+            (json!(null), json!(null), (0, None)),
+            (json!(3), json!(u64::MAX), (3, Some(86_400))),
+        ] {
+            let v = json!({"type": "command", "command": "y", "padding": padding, "refreshInterval": interval});
+            let s = read(json!({"statusLine": v})).shared.status_line.unwrap();
+            assert_eq!((s.padding, s.refresh_interval), want);
+        }
         for what in ["ANTHROPIC_API_KEY", "../x", "hooks.Notification", "permissions.disableAutoMode"] {
             assert!(c.shared.notes.iter().any(|n| n.contains(what)), "{what}: {:?}", c.shared.notes);
         }

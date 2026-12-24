@@ -97,7 +97,8 @@ unfinished. Both sessions work on the same files.
 ### Status line
 
 Under the input stand the permission mode, the model, the git branch, how full the
-context of the model is, and what waits or runs. `/statusline` chooses the items;
+context of the model is, and what waits or runs. `/statusline` chooses the items and,
+with ← and →, their order;
 `/statusline command PROGRAM` adds lines that a program writes, also one made for
 Claude Code; `/statusline off` removes the program and `/statusline default` all
 changes. More in [configuration](configuration.md#status-line).

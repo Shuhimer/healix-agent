@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 /// How long after the main process exits its output pipes may stay open.
 const PIPE_GRACE: Duration = Duration::from_millis(500);
 /// Time between the polite and the forced termination signal.
+/// How long a program may take to end after it was asked to.
 const TERM_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,8 @@ pub struct ExecSpec {
     pub scrub: Vec<String>,
     pub stdin: Option<String>,
     pub timeout: Duration,
+    /// Between asking it to end and ending it.
+    pub grace: Duration,
     pub max_output: usize,
     pub encoding: String,
 }
@@ -44,6 +47,7 @@ impl ExecSpec {
             scrub: vec![],
             stdin: None,
             timeout: Duration::from_secs(120),
+            grace: TERM_GRACE,
             max_output: 8 * 1024 * 1024,
             encoding: "auto".into(),
         }
@@ -121,7 +125,7 @@ impl ExecSpec {
                 let _ = stdin.write_all(input.as_bytes()).await;
             });
         }
-        Ok(Running { child, tree, pid, started: Instant::now() })
+        Ok(Running { child, tree, pid, started: Instant::now(), grace: self.grace })
     }
 
     pub async fn run(&self, cancel: &CancellationToken) -> std::io::Result<ExecOutput> {
@@ -311,13 +315,14 @@ pub struct Running {
     pub tree: Tree,
     pub pid: u32,
     pub started: Instant,
+    grace: Duration,
 }
 
 impl Running {
     /// Ask the tree to stop, then force it.
     pub async fn terminate(&mut self) {
         self.tree.request_stop();
-        if tokio::time::timeout(TERM_GRACE, self.child.wait()).await.is_err() {
+        if tokio::time::timeout(self.grace, self.child.wait()).await.is_err() {
             self.tree.kill();
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(TERM_GRACE, self.child.wait()).await;

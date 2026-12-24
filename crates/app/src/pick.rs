@@ -31,7 +31,17 @@ pub enum Picked {
 ///
 /// Waits for keys without giving way to other tasks.
 pub fn pick(title: &str, keys: &str, items: &mut [Item], at: usize, many: bool) -> Result<Picked> {
-    let r = ask(title, keys, items, at, many)?;
+    said(title, items, |items| ask(title, keys, items, at, many, false))
+}
+
+/// Any number of a list whose order matters. Left and right move the current
+/// one within `items`.
+pub fn arrange(title: &str, keys: &str, items: &mut [Item]) -> Result<Picked> {
+    said(title, items, |items| ask(title, keys, items, 0, true, true))
+}
+
+fn said(title: &str, items: &mut [Item], f: impl FnOnce(&mut [Item]) -> Result<Picked>) -> Result<Picked> {
+    let r = f(items)?;
     if let Picked::These(i) = &r
         && !i.is_empty()
     {
@@ -41,7 +51,7 @@ pub fn pick(title: &str, keys: &str, items: &mut [Item], at: usize, many: bool) 
     Ok(r)
 }
 
-fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool) -> Result<Picked> {
+fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool, moves: bool) -> Result<Picked> {
     let mut editor = Editor::default();
     let mut screen = Screen::default();
     let _raw = RawMode::enter()?;
@@ -96,6 +106,14 @@ fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool) -
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match (k.code, ctrl) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => break Picked::Nothing,
+            (KeyCode::Left, _) if moves && at > 0 => {
+                items.swap(at, at - 1);
+                at -= 1;
+            }
+            (KeyCode::Right, _) if moves && at + 1 < items.len() => {
+                items.swap(at, at + 1);
+                at += 1;
+            }
             (KeyCode::Up, _) | (KeyCode::Char('p'), true) => at = at.saturating_sub(1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), true) => at += 1,
             (KeyCode::PageUp, _) => at = at.saturating_sub(rows),
@@ -125,7 +143,7 @@ fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool) -
 /// One of a list, where nothing more can be asked for. Leaves no trace.
 pub fn choose(title: &str, keys: &str, items: &mut [Item]) -> Result<Picked> {
     loop {
-        let r = ask(title, keys, items, 0, false)?;
+        let r = ask(title, keys, items, 0, false, false)?;
         if r != Picked::More {
             return Ok(r);
         }

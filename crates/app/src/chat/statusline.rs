@@ -2,7 +2,7 @@
 //! program that the person configured (`statusLine`).
 use super::{Chat, Msg, place};
 use crate::connect::{App, Kind};
-use crate::pick::{Item, Picked, pick, wait};
+use crate::pick::{Item, Picked, arrange, wait};
 use crate::view::{self, cyan, dim, red, yellow};
 use anyhow::Result;
 use healix_core::config::{Config, STATUS_ITEMS, StatusLineConfig};
@@ -11,8 +11,9 @@ use healix_core::text;
 use healix_platform::ExecSpec;
 use healix_platform::shell::Shell;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Changes that come together start the program once.
@@ -52,7 +53,7 @@ struct Program {
     told: Value,
     /// When it is to run next.
     due: Option<Instant>,
-    running: bool,
+    running: Option<JoinHandle<()>>,
     /// The person was told that it does not work.
     complained: bool,
     stop: CancellationToken,
@@ -72,7 +73,7 @@ impl StatusLine {
                 lines: vec![],
                 told: Value::Null,
                 due: None,
-                running: false,
+                running: None,
                 complained: false,
                 _guard: stop.clone().drop_guard(),
                 stop,
@@ -81,7 +82,17 @@ impl StatusLine {
         Self { items: c.status_line.items.clone(), program, branch: Branch::default() }
     }
     pub fn due(&self) -> Option<Instant> {
-        self.program.as_ref().filter(|p| !p.running).and_then(|p| p.due)
+        self.program.as_ref().filter(|p| p.running.is_none()).and_then(|p| p.due)
+    }
+    /// End the program. This program may end right afterwards, and must not
+    /// leave it behind.
+    pub async fn stop(&mut self) {
+        if let Some(p) = &mut self.program
+            && let Some(running) = p.running.take()
+        {
+            p.stop.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(1), running).await;
+        }
     }
 }
 
@@ -92,6 +103,8 @@ fn spec(c: &Config, command: &str) -> Result<ExecSpec> {
     s.env = c.shared.env.clone().into_iter().collect();
     s.encoding = c.execution.encoding.clone();
     s.timeout = TIMEOUT;
+    // It has nothing to finish.
+    s.grace = Duration::from_millis(100);
     s.max_output = 64 * 1024;
     Ok(s)
 }
@@ -101,6 +114,8 @@ fn spec(c: &Config, command: &str) -> Result<ExecSpec> {
 struct Branch {
     name: Option<String>,
     read: Option<Instant>,
+    /// A slow disk must not hold up the keys.
+    reading: bool,
 }
 
 fn branch(dir: &Path) -> Option<String> {
@@ -114,15 +129,23 @@ fn branch(dir: &Path) -> Option<String> {
     } else {
         // A worktree or submodule says where its directory is.
         let to = small(&git)?;
-        git.parent()?.join(to.strip_prefix("gitdir:")?.trim())
+        let to = git.parent()?.join(to.strip_prefix("gitdir:")?.lines().next()?.trim());
+        // On Windows a path can name another computer, which would be told who
+        // the person is, only because a file in the project says so.
+        if let Some(Component::Prefix(p)) = to.components().next()
+            && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return None;
+        }
+        to
     };
     let head = small(&git.join("HEAD"))?;
-    let head = head.trim();
+    let head = head.lines().next()?.trim();
     let name = match head.strip_prefix("ref:") {
         Some(r) => r.trim().trim_start_matches("refs/heads/").to_string(),
         None => head.chars().take(7).collect(),
     };
-    Some(view::clean(&name)).filter(|n| !n.is_empty())
+    Some(view::clean(&name).replace('\t', " ")).filter(|n| !n.is_empty())
 }
 
 /// Text of a program with its colors, and nothing else that could move the
@@ -184,10 +207,14 @@ impl Chat<'_> {
     /// Look what changed since the program ran, before each drawing.
     pub(super) fn notice(&mut self) {
         if !matches!(self.kind, Kind::Remote(_))
+            && !self.bar.branch.reading
             && self.bar.branch.read.is_none_or(|t| t.elapsed() > Duration::from_secs(1))
         {
-            let dir = self.info["workspace"].as_str().map(PathBuf::from);
-            self.bar.branch = Branch { name: dir.and_then(|d| branch(&d)), read: Some(Instant::now()) };
+            self.bar.branch.reading = true;
+            let (dir, tx) = (self.info["workspace"].as_str().map(PathBuf::from), self.tx.clone());
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(Msg::Branch(dir.and_then(|d| branch(&d))));
+            });
         }
         if self.bar.program.is_none() {
             return;
@@ -201,6 +228,10 @@ impl Chat<'_> {
         }
     }
 
+    pub(super) fn branch_read(&mut self, name: Option<String>) {
+        self.bar.branch = Branch { name, read: Some(Instant::now()), reading: false };
+    }
+
     /// Start the program. Its answer comes as a message.
     pub(super) fn run_program(&mut self) {
         let mut told = self.facts();
@@ -208,7 +239,6 @@ impl Chat<'_> {
         let Some(p) = &mut self.bar.program else { return };
         p.told = told.clone();
         p.due = None;
-        p.running = true;
         if let Ok(t) = chrono::DateTime::parse_from_rfc3339(self.info["created_at"].as_str().unwrap_or("")) {
             told["cost"]["total_duration_ms"] =
                 json!((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_milliseconds().max(0));
@@ -220,7 +250,7 @@ impl Chat<'_> {
             s
         });
         let (tx, stop) = (self.tx.clone(), p.stop.clone());
-        tokio::spawn(async move {
+        p.running = Some(tokio::spawn(async move {
             let r = match spec {
                 Err(e) => Err(e),
                 Ok(s) => match s.run(&stop).await {
@@ -230,13 +260,13 @@ impl Chat<'_> {
                 },
             };
             let _ = tx.send(Msg::Bar(r));
-        });
+        }));
     }
 
     pub(super) fn program_ended(&mut self, r: Result<String, String>) {
         let Some(p) = &mut self.bar.program else { return };
-        p.running = false;
-        p.due = p.setting.refresh_interval.map(|s| Instant::now() + Duration::from_secs(s.max(1)));
+        p.running = None;
+        p.due = p.setting.refresh_interval.map(|s| Instant::now() + Duration::from_secs(s));
         match r {
             Ok(out) => {
                 p.lines = lines_of(&out, p.setting.padding);
@@ -328,11 +358,7 @@ impl Chat<'_> {
             // What is usual needs no word.
             "state" if self.running.is_none() => match i["state"].as_str()? {
                 "idle" | "running" | "completed" => return None,
-                s => {
-                    let key = format!("chat.doing.{s}");
-                    let t = self.t(&key);
-                    yellow(&if t == key { view::clean(s) } else { t })
-                }
+                s => yellow(&view::clean(&self.app.lang.word("dash.state", s))),
             },
             "model" => dim(&view::cell(&i["model"])),
             "directory" => dim(&self.workspace()),
@@ -450,6 +476,9 @@ fn set(app: &App, what: &str) -> Result<()> {
             };
             program(json!({"type": "command", "command": command}))?;
             println!("{}", dim(&app.lang.tf("status.program", &[("command", &view::clean(command))])));
+            if Config::load(&app.paths.config_file())?.shared.status_line.is_none() {
+                println!("{}", yellow(&t("status.no_hooks")));
+            }
             return Ok(());
         }
     }
@@ -468,8 +497,8 @@ fn set(app: &App, what: &str) -> Result<()> {
         .enumerate()
         .map(|(n, name)| Item { on: n < chosen, ..Item::new(*name, t(&format!("status.item.{name}"))) })
         .collect();
-    let Picked::These(i) = pick(&t("status.title"), &t("status.keys"), &mut list, 0, true)? else { return Ok(()) };
-    let new: Vec<&str> = i.iter().map(|i| names[*i]).collect();
+    let Picked::These(i) = arrange(&t("status.title"), &t("status.keys"), &mut list)? else { return Ok(()) };
+    let new: Vec<&str> = i.iter().map(|i| list[*i].label.as_str()).collect();
     let usual = StatusLineConfig::default().items;
     items(if new == usual { Value::Null } else { json!(new) })?;
     if new.is_empty() {
@@ -510,6 +539,13 @@ mod tests {
         std::fs::write(tree.join(".git"), "gitdir: ../repo/.git/worktrees/tree\n").unwrap();
         std::fs::write(repo.join(".git/worktrees/tree/HEAD"), "ref: refs/heads/\u{1b}[31mx\n").unwrap();
         assert_eq!(branch(&tree).as_deref(), Some("x"));
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/x\n  FAKE\tline\n").unwrap();
+        assert_eq!(branch(&repo).as_deref(), Some("x"));
+        #[cfg(windows)]
+        {
+            std::fs::write(tree.join(".git"), "gitdir: \\\\localhost\\share\\x\n").unwrap();
+            assert_eq!(branch(&tree), None);
+        }
         std::fs::write(tree.join(".git"), "nonsense").unwrap();
         assert_eq!(branch(&tree), None);
     }

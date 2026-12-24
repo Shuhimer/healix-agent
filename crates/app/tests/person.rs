@@ -1032,6 +1032,12 @@ fn a_person_chooses_what_stands_under_the_input() {
     t.wait_until("the mode in the last line", |s| last(s.into()).contains("(Shift+Tab)"));
     t.line("/statusline nonsense");
     t.wait("/statusline command PROGRAM");
+    // The arrows change the order: the second goes first.
+    t.line("/statusline");
+    t.wait("[x] state");
+    t.send("\x1b[B\x1b[D\r");
+    t.wait("What stands under the input model, state");
+    assert_eq!(items(), json!(["model", "state", "branch", "context", "work", "hints"]));
     t.line("/statusline default");
     t.wait("as it was at first");
     assert_eq!(items(), Value::Null);
@@ -1065,4 +1071,61 @@ fn a_program_can_write_the_status_line() {
     t.wait("The program of the status line does not work");
     t.line("/statusline off");
     t.wait("No program is asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bad_status_line_program_harms_nothing() {
+    let e = Env::new();
+    let f = e.home().join("config/settings.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    let (told, pid) = (e.dir.path().join("env"), e.dir.path().join("pid"));
+    let script = e.dir.path().join("line.sh");
+    let set = |s: &str| std::fs::write(&script, s).unwrap();
+    set(&format!("env > '{}'; for i in 1 2 3 4 5 6 7; do echo row$i; done", told.display()));
+    v["statusLine"] = json!({"type": "command", "command": format!("sh '{}'", script.display()), "refreshInterval": 1});
+    v["permissions"] = json!({"defaultMode": "auto"});
+    std::fs::write(&f, v.to_string()).unwrap();
+    // One of a project does not run.
+    let theirs = e.dir.path().join("theirs");
+    std::fs::create_dir_all(e.work().join(".claude")).unwrap();
+    let other = json!({"statusLine": {"type": "command", "command": format!("touch '{}'", theirs.display())}});
+    std::fs::write(e.work().join(".claude/settings.json"), other.to_string()).unwrap();
+
+    let mut t = Tui::spawn_with(&e.home(), &e.work(), &[], 80, 24, |c| {
+        c.env("SOME_API_KEY", "sk-not-for-programs");
+    });
+    let s = t.wait("row5");
+    assert!(!s.contains("row6"), "{s}");
+    let env = std::fs::read_to_string(&told).unwrap();
+    assert!(env.contains("HEALIX_AGENT_CHILD=1") && !env.contains("sk-not-for-programs"), "{env}");
+    // That less is asked stays visible where there is little room.
+    t.resize(80, 7);
+    t.wait_until("the mode", |s| s.contains("autonomous") && s.contains("row1") && !s.contains("row5"));
+    t.resize(80, 24);
+    // It ignores being asked to end. The refresh has started it by itself.
+    set(&format!("trap '' TERM; echo $$ > '{}'; sleep 300 & wait; sleep 300", pid.display()));
+    let p = common::wait("the program", || std::fs::read_to_string(&pid).ok()?.trim().parse::<i32>().ok());
+    t.line("hello");
+    t.line("/exit");
+    assert_eq!(t.exit_code(), 0);
+    let alive = |p: i32| {
+        let s = std::process::Command::new("ps").args(["-o", "stat=", "-p", &p.to_string()]).output().unwrap();
+        !matches!(String::from_utf8_lossy(&s.stdout).trim(), "" | "Z" | "Zs")
+    };
+    common::wait("its end", || (!alive(p)).then_some(()));
+    assert!(!theirs.exists());
+}
+
+#[test]
+fn settings_that_cannot_be_read_are_not_replaced() {
+    let e = Env::new();
+    let f = e.home().join("config/settings.json");
+    let t = e.tui(&[]);
+    t.wait("/help lists commands");
+    let odd = b"{\"permissions\": {\"deny\": [\"\xc7\xd1\"]}}";
+    std::fs::write(&f, odd).unwrap();
+    t.line("/statusline command echo hi");
+    t.wait("settings.json");
+    assert_eq!(std::fs::read(&f).unwrap(), odd);
 }

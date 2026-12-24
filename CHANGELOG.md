@@ -11,6 +11,18 @@ versions follow [Semantic Versioning](https://semver.org/).
   branch. The program of Claude Code's `statusLine` works here too and is taken
   over with the other settings. The context turns yellow at 70% and red at 90%.
 
+### Fixed
+
+- With the Korean interface, reasons of approvals, states, activities, results
+  and notices of a conversation are in Korean. Logs and JSON stay English.
+- The selected row of the dashboard is one even bar that can be read.
+- A backup of the database is one file that only its owner can read. No
+  `.partial-shm` and `.partial-wal` stay beside the database, and those that
+  0.1.3 left are removed.
+- Settings that cannot be read, for example in another encoding, are not replaced
+  by a command that changes one of them.
+- `config import` works when the other agent has no MCP servers.
+
 ## [0.1.3] - 2026-12-23
 
 ### Added
