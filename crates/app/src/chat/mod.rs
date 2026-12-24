@@ -834,7 +834,9 @@ impl Chat<'_> {
             tokio::spawn(async move {
                 let v = link.get("hooks.list", me).await.unwrap_or_default();
                 if let Some(state @ ("unapproved" | "changed")) = v["project"]["state"].as_str() {
-                    let _ = tx.send(Msg::Print(yellow(&l.t(&format!("hooks.chat.{state}")))));
+                    let guard = if v["project"]["guard"] == true { l.t("hooks.guard") } else { String::new() };
+                    let text = format!("{} {guard}", l.t(&format!("hooks.chat.{state}")));
+                    let _ = tx.send(Msg::Print(yellow(text.trim())));
                 }
             });
         }

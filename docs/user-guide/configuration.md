@@ -160,7 +160,10 @@ answer to object. `/hooks` and `healix hooks` list them with their state.
 
 `matcher`, `if`, `timeout`, `args` and `async` work; tools have Claude Code's names.
 A `PreToolUse` hook that does not answer in time or cannot be started refuses
-the call. Changing the call (`updatedInput`) is not supported and refuses it.
+the call. So does a command that ends with any status but 0: 2 forbids, and everything
+else, such as 1 or 127, is a guard that failed. Claude Code lets the call go on for other
+codes than 2, so end such a hook with 0 if nothing is wrong. `config import` and `doctor`
+remind you of it. Changing the call (`updatedInput`) is not supported and refuses it.
 A hook with `"async": true` runs beside the work and decides nothing; what it adds
 comes with a later request.
 
@@ -209,7 +212,9 @@ as they are. `healix audit` names the hook that answered.
 `"type": "http"` sends the event as a POST to `url`. An empty answer means nothing to
 object; otherwise it is the same JSON. `$NAME` in a header is filled in only if
 `allowedEnvVars` names the variable. Redirects to other hosts are not followed. The
-event contains the input of tools as it is, so choose the address with care.
+event contains the input of tools as it is, so choose the address with care. An address
+with a user, a password or a backslash is refused; `/hooks` warns if a variable
+would go to another computer without encryption.
 
 #### Hooks of a project
 
@@ -217,15 +222,23 @@ Hooks in the settings files of a project run only after you have allowed them fo
 this directory:
 
 ```sh
-healix hooks            # what they run, and which files count
+healix hooks            # all that they run, and which files count
 healix hooks allow      # or forbid; in a conversation /hooks allow
 ```
 
-Your yes counts for exactly these hooks and for the files of the project that their
-commands name. After any change they do not run until you decide again. Files that such a
-script loads from elsewhere are not found, so read it. Hooks of a project can forbid,
-ask and add text, but never allow. As long as they are not allowed, work goes on without
-them, and you are told once in a session. `healix doctor` tells it too.
+Your yes counts for exactly these hooks, for the files of the project that their
+commands name and for everything in `.claude/hooks`, `.healix/hooks` and a directory for
+hooks that a script is in. After any change they do not run until you decide again. Files
+that a script loads from elsewhere are not found, so read it; the list warns if it cannot
+find all that a command runs. The files may have 4 MiB together. The agent asks before it
+writes to any of these places, also with edits accepted.
+
+Hooks of a project can forbid, ask and add text, but never allow. As long as you have
+never allowed them, work goes on without them, and you are told once in a session.
+`healix doctor` tells it too. If you had allowed a `PreToolUse` hook and it has changed
+since, the calls that it looked at ask you until you decide again; without a person they
+wait as approvals. Variables that programs do not inherit (`scrub_env`) and keys of models
+are not given to HTTP hooks of a project, and such a hook is not sent.
 `disableAllHooks` in your own file switches them off as well.
 
 ### Status line

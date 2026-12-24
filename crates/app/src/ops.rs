@@ -151,18 +151,31 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
 }
 
 pub fn hooks_list(l: Lang, v: &Value) -> String {
-    let mut all = v["hooks"].clone();
-    for h in all.as_array_mut().into_iter().flatten() {
+    let (theirs, mut own): (Vec<Value>, Vec<Value>) =
+        v["hooks"].as_array().into_iter().flatten().cloned().partition(|h| h["source"] == "project");
+    for h in &mut own {
         let state = format!("hooks.state.{}", view::cell(&h["state"]));
         h["state"] = json!(l.t(&state));
         if h["async"] == true {
             h["runs"] = json!(format!("{} (async)", h["runs"].as_str().unwrap_or("")));
         }
     }
-    let mut t = view::list(
-        &all,
-        &[("event", "EVENT"), ("matcher", "MATCHER"), ("source", "FROM"), ("state", "STATE"), ("runs", "RUNS")],
-    );
+    let mut t = String::new();
+    if !own.is_empty() || theirs.is_empty() {
+        t = view::list(
+            &json!(own),
+            &[("event", "EVENT"), ("matcher", "MATCHER"), ("source", "FROM"), ("state", "STATE"), ("runs", "RUNS")],
+        );
+    }
+    for h in &own {
+        hook_warnings(l, h, &mut t);
+    }
+    for h in &theirs {
+        if !t.is_empty() {
+            t.push_str("\n\n");
+        }
+        hook_in_full(l, h, &mut t);
+    }
     for n in v["unused"].as_array().into_iter().flatten() {
         t.push_str(&view::dim(&format!("\n{}", view::cell(n))));
     }
@@ -175,7 +188,39 @@ pub fn hooks_list(l: Lang, v: &Value) -> String {
     } else if matches!(p["state"].as_str(), Some("unapproved" | "changed")) {
         t.push_str(&view::yellow(&format!("\n{}", l.t(&format!("hooks.waiting.{}", view::cell(&p["state"]))))));
     }
+    if p["guard"] == true {
+        t.push_str(&view::yellow(&format!("\n{}", l.t("hooks.guard"))));
+    }
     t
+}
+
+fn hook_warnings(l: Lang, h: &Value, t: &mut String) {
+    for w in h["warnings"].as_array().into_iter().flatten() {
+        let names = view::cell(&h["kept_back"]);
+        let text =
+            l.tf(&format!("hooks.warn.{}", view::cell(w)), &[("event", &view::cell(&h["event"])), ("names", &names)]);
+        t.push_str(&view::yellow(&format!("\n  ! {text}")));
+    }
+}
+
+/// A hook of a project, of which a person has to see all.
+fn hook_in_full(l: Lang, h: &Value, t: &mut String) {
+    let text = |v: &Value| match v {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        v => v.as_str().unwrap_or("").to_string(),
+    };
+    let state = l.t(&format!("hooks.state.{}", view::cell(&h["state"])));
+    let aside = if h["async"] == true { " · async" } else { "" };
+    t.push_str(&format!("{} · {state}{aside}", view::bold(&view::cell(&h["event"]))));
+    t.push_str(&view::block(&text(&h["runs"]), view::width()));
+    for k in ["matcher", "if", "variables", "headers", "file"] {
+        let v = text(&h[k]);
+        if !v.is_empty() {
+            t.push_str(&format!("\n  {}", l.t(&format!("hooks.field.{k}"))));
+            t.push_str(&view::block(&v, view::width()));
+        }
+    }
+    hook_warnings(l, h, t);
 }
 
 async fn hooks(link: &Link, cmd: HooksCmd, out: &Out<'_>) -> Result<i32> {

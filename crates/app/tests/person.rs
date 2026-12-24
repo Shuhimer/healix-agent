@@ -253,8 +253,30 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     assert!(!doctor());
     settings("echo two");
     assert_eq!(state(), "changed");
+    // All of a long and sly command, whatever the terminal makes of it.
+    let sly =
+        format!("API_KEY=$(touch${{IFS}}PWNED) true {}\u{1b}[2K\r{}; tail-of-it", "x".repeat(300), " ".repeat(400));
+    settings(&sly);
+    let t = e.ok(&["hooks"]);
+    let joined = t.replace("\n  │ ", "");
+    assert!(joined.contains("API_KEY=$(touch${IFS}PWNED) true xxx"), "{t}");
+    assert!(joined.contains(r"\u{1b}[2K\u{d} [400 spaces] ; tail-of-it"), "{t}");
+    assert!(t.lines().all(|l| !l.starts_with("  │") || l.chars().count() <= 100), "{t}");
+    assert!(joined.contains("Not everything that this runs can be found") && joined.contains("X-Key"), "{t}");
+    settings("echo two");
     e.ok(&["hooks", "forbid"]);
     assert_eq!(state(), "refused");
+
+    // Guards are stricter here than where such settings come from.
+    let f = e.work().join("claude.json");
+    let guard = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "~/bin/check"}]}]}});
+    std::fs::write(&f, guard.to_string()).unwrap();
+    let t = e.ok(&["config", "import", f.to_str().unwrap(), "--dry-run"]);
+    assert!(t.contains("PreToolUse · ~/bin/check") && t.contains("in Claude Code only 2 does"), "{t}");
+    let doctor_says = |what: &str| String::from_utf8_lossy(&e.run(&["--json", "doctor"]).stdout).contains(what);
+    assert!(!doctor_says("in Claude Code only 2 does"));
+    std::fs::write(e.work().join(".claude/settings.json"), guard.to_string()).unwrap();
+    assert!(doctor_says("in Claude Code only 2 does"));
 
     settings("echo three");
     e.daemon();

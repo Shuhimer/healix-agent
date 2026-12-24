@@ -54,7 +54,9 @@ far as they forbid or ask, and changing them always asks. What is allowed comes
 from the operator's own file alone. Hooks of a project run only after an operator
 allowed exactly these, with the content of the scripts that they name, and they can
 never allow anything ([ADR 55](docs/adr/0055-hooks-of-a-project-and-without-a-person.md)).
-What a script loads from elsewhere is not compared. Hooks run with the operator's
+What a script loads from elsewhere is not compared. Writing to what such a hook runs
+always asks. If an allowed hook before calls has changed, the calls that it looked at ask,
+and one that fails forbids. Hooks run with the operator's
 rights and see the input of tools unredacted, also those over HTTP.
 
 Updates come from npm, only for finished versions newer than this one, and are

@@ -1270,9 +1270,9 @@ impl Ui for HubUi {
             AgentEvent::Compacted { before, after } => {
                 self.emit(&s, "context.compacted", json!({"before": before, "after": after}))
             }
-            AgentEvent::HooksUnused { state, events } => {
+            AgentEvent::HooksUnused { state, events, guard } => {
                 let message = format!("hooks of this project do not run ({state}): {events}");
-                let p = json!({"code": "hooks", "message": message, "state": state, "events": events});
+                let p = json!({"code": "hooks", "message": message, "state": state, "events": events, "guard": guard});
                 self.emit(&s, "notice", p);
             }
             AgentEvent::Notice { message } => self.emit(&s, "notice", json!({"message": message})),

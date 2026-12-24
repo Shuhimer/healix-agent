@@ -24,20 +24,42 @@ hooks run; nobody is there to be asked.
   the conversation or with `healix hooks allow`. The answer names the fingerprint of what
   was shown. A process of the agent is an observer and cannot answer.
 - The fingerprint covers the hooks of all settings files of the project and the content of
-  the files of the project that their commands name, of what lies beside them in a
-  directory for hooks, and of `package.json`, a `Makefile` or a `justfile` if the command
-  uses one. It is computed again right before each run. If it differs, the hooks do not
-  run until somebody decides again.
+  the files of the project that their commands name, of all in `.claude/hooks`,
+  `.healix/hooks` and a directory for hooks that a script is in, and of `package.json`, a
+  `Makefile` or a `justfile` if the command uses one. Real paths are compared, and the main
+  repository of a linked worktree belongs to the project. Logs, locks and temporary files are left
+  out only where a command does not name them. It is computed again right before each run.
+  If it differs, the hooks do not run until somebody decides again.
+- Whoever decides sees all of each hook: the whole command on lines of its own, with
+  matcher, condition, variables and headers. Nothing that a shell acts on is masked, and
+  what nobody would see is made visible. If something is masked or not compared, it says so.
+- An address is read by the parser that the request uses. One with a user, a password, a
+  backslash or characters that do not belong there is refused.
 - There is one answer for a directory. A no replaces the yes from before.
 - What such a script loads from elsewhere is not found. A script can do anything with the
   rights of the person; the permission says that they trust it, not that it is harmless.
-- The agent is asked before it writes to a file that an allowed hook runs, also where
-  edits are accepted. If it changes one in another way, the fingerprint differs.
-- Hooks that are not allowed hold nothing up. The person hears of it once in a session,
+- The agent has to ask before it writes to, moves or deletes anything that counts, also new files
+  in such a directory, and also where edits are accepted or it works autonomously. Commands
+  are looked at as far as they name paths. If it changes one in another way, the
+  fingerprint differs.
+- Hooks that were never allowed, or were refused, hold nothing up. The person hears of it once in a session,
   as a notice and in the audit log (`hooks.skipped`), and again if the reason changes.
 - They forbid, ask and add text. A yes of theirs counts for nothing. Their reasons are
   quoted as words of the project, and what they add is marked as untrusted.
-- They cannot name a variable that holds the key of a provider.
+- They cannot name a variable that holds the key of a provider, or one that programs do
+  not inherit (`scrub_env`). The event is then not sent, because a request without its key
+  would only look like one that works.
+
+### A guard that was allowed and has changed
+
+A `PreToolUse` hook that a person allowed is something they rely on. When it changes, is
+taken away or is switched off by the project, it does not run. If the calls went on, a
+change of one file would be a way around it, and the agent can cause such changes. So the
+calls that it would have looked at ask, also where they would be allowed, until somebody
+decides. The answer therefore keeps the matchers and conditions of these hooks. Without a
+person such a call waits as an approval or is refused, as others are. Other calls and
+events go on. The notice says that calls ask. A no ends it, and so does `disableAllHooks`
+in the person's own file.
 
 ### Events
 
@@ -66,6 +88,11 @@ hooks run; nobody is there to be asked.
   parts, and never a header.
 - A guard (`PreToolUse`) that gives no answer forbids, also over HTTP. In Claude Code an
   address that fails lets the call go on; here a guard that is down is no yes.
+- The same holds for a command: 0 is fine, 2 forbids, and any other status or a signal is a
+  guard that failed and forbids, too. Claude Code lets the call go on for other codes than
+  2. A script that is not found (127) or not executable (126) would be no guard at all
+  there, and nobody would notice at night. The reason names the hook, its status and what to
+  change. `config import` and `doctor` mention the difference. Other events go on.
 - What only tells (`Notification`, `PostCompact`, `StopFailure`, `SessionEnd`,
   `PermissionDenied`) runs beside the work: eight at a time, 256 waiting, more are
   dropped with a line in the log. `async` hooks have a queue of their own.
@@ -84,8 +111,13 @@ hooks run; nobody is there to be asked.
 
 ## Consequences
 
-- Each event reads the settings files of the project and the files that hooks name. These are
-  at most 1000 files of 4 MiB.
+- Each event reads the settings files of the project, of at most 1 MiB each. The files that
+  hooks name are read only if the hooks are allowed and one is for this event: at most 1000
+  files with 4 MiB together, beyond that the hooks do not run. A hash is used again if size,
+  times and inode are the same and the last change was more than two seconds before it was
+  read. Windows does not tell the time of a change that programs cannot set, so there
+  the files are read each time.
+- Reading ends after eight seconds, also in its thread.
 - A hook that changes files beside itself switches itself off, unless they are logs, locks
   or temporary files.
 - Between the check and the start of a program there is a moment in which a file can change.

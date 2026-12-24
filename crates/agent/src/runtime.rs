@@ -46,6 +46,7 @@ pub struct Runtime {
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
     pub(crate) beside: crate::hooks::Beside,
+    pub(crate) hashes: crate::project_hooks::Hashes,
     pub(crate) me: std::sync::Weak<Runtime>,
 }
 
@@ -151,6 +152,7 @@ impl Runtime {
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
             beside: Default::default(),
+            hashes: Default::default(),
             me: Default::default(),
             config,
             paths,

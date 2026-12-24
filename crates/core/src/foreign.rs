@@ -460,6 +460,12 @@ fn add_model(p: &mut Value, m: &str) {
 
 // ---- Claude Code ----
 
+/// The hooks of one event.
+pub fn hooks_in(groups: &Value) -> impl Iterator<Item = settings::Hook> + '_ {
+    let hooks = groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten();
+    hooks.map(|h| serde_json::from_value(h.clone()).unwrap_or_default())
+}
+
 /// Whether hooks of an event send a credential that stands in the file.
 fn literal_header(groups: &Value) -> bool {
     let hooks = groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten();
@@ -517,6 +523,8 @@ fn claude(at: &Places) -> Found {
                     let text = v.to_string();
                     if !settings::HOOK_EVENTS.contains(&e.as_str()) {
                         f.leave(format!("hooks.{e}"), "unused");
+                    } else if hooks_in(v).any(|h| h.kind == "http" && h.problem().is_some()) {
+                        f.leave(format!("hooks.{e}"), "address");
                     } else if crate::redact::redact(&text) != text || literal_header(v) {
                         f.leave(format!("hooks.{e}"), "secret_inside");
                     } else {
@@ -1060,6 +1068,7 @@ mod tests {
                 "permissions": {"allow": ["Bash(npm run *)", "Bash", "Bash(*)"], "deny": ["Read(./.env)"], "ask": ["Bash(git push *)"], "defaultMode": "bypassPermissions"},
                 "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "x.sh"}]}], "FileChanged": [],
                 "Notification": [{"hooks": [{"type": "http", "url": "https://h.example/n", "headers": {"X-Key": "$K"}, "allowedEnvVars": ["K"]}]}],
+                "StopFailure": [{"hooks": [{"type": "http", "url": "http://127.0.0.1:9\\@trusted.example/n"}]}],
                 "SessionEnd": [{"hooks": [{"type": "http", "url": "https://h.example/n", "headers": {"X-Key": "SECRETVALUE5"}}]}]}}"#
                     .replace("\"apiKeyHelper\": null,", "")
                     .as_str(),
@@ -1088,6 +1097,7 @@ mod tests {
                 ("allow Bash(*)", "allows_all"),
                 ("permissions.defaultMode \"bypassPermissions\"", "allows_all"),
                 ("hooks.FileChanged", "unused"),
+                ("hooks.StopFailure", "address"),
                 ("hooks.SessionEnd", "secret_inside"),
                 ("mcp.old", "transport"),
                 ("mcp.arg", "secret_inside"),

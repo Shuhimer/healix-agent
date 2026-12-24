@@ -2,7 +2,7 @@
 //! and called the way Claude Code does it. Those of the operator may decide;
 //! those of a project only forbid, ask and tell, see [`crate::project_hooks`].
 use crate::policy::{Assessment, Decision, HookVerdict};
-use crate::project_hooks::{self, Project, State};
+use crate::project_hooks::{self, Limit, Project, State};
 use crate::prompt;
 use crate::rules::{claude_name, matches_rule};
 use crate::runtime::Runtime;
@@ -15,6 +15,7 @@ use healix_core::config::Profile;
 use healix_core::redact::{redact, register};
 use healix_core::settings::{Hook, HookGroup};
 use healix_core::text::{fit, truncate_middle};
+use healix_platform::sys::with_deadline;
 use healix_platform::{ExecOutput, ExecSpec};
 use healix_providers::{ProviderError, ToolCall};
 use regex::Regex;
@@ -160,6 +161,16 @@ fn matcher(m: Option<&str>, names: &[&str]) -> Result<bool, regex::Error> {
     Ok(names.iter().any(|n| r.is_match(n)))
 }
 
+/// Whether a hook wants to hear of this. A mistake in a condition must not
+/// switch a guard off.
+fn hits(g: &HookGroup, h: &Hook, subject: &str, a: Option<&Assessment>, workspace: &Path) -> bool {
+    matcher(g.matcher.as_deref(), &[claude_name(subject), subject]).unwrap_or(true)
+        && match (&h.only_if, a) {
+            (Some(r), Some(a)) => matches_rule(r, subject, a, workspace).unwrap_or(true),
+            _ => true,
+        }
+}
+
 /// Read what one hook said.
 fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> {
     let hook = fit(&c.hook.runs(), 80);
@@ -185,7 +196,16 @@ fn read(event: &str, c: &Call, said: Said, out: &mut Outcome) -> Option<String> 
             }
             return None;
         }
-        Said::Failed(why) => return Some(format!("hook {hook}: {why}")),
+        Said::Failed(why) => {
+            if guard {
+                let help = "a hook before calls has to end with 0, or with 2 to forbid";
+                deny(
+                    out,
+                    format!("the guard {hook} failed, so the call is not made ({help}): {}", quoted(why.clone())),
+                );
+            }
+            return Some(format!("hook {hook}: {why}"));
+        }
         Said::Nothing(why) => {
             if guard {
                 deny(out, format!("the hook {hook} gave no answer: {why}"));
@@ -283,17 +303,12 @@ impl Runtime {
         let theirs = theirs.flat_map(|(_, _, g)| g).map(|g: HookGroup| (g, true));
         let mut run: Vec<Call> = vec![];
         for (g, project) in own.chain(theirs) {
-            // A mistake in a condition must not switch a guard off.
-            let hit = matcher(g.matcher.as_deref(), &[claude_name(subject), subject]).unwrap_or(true);
-            for h in g.hooks.into_iter().filter(|_| hit) {
-                let wanted = match (&h.only_if, a) {
-                    (Some(r), Some(a)) => matches_rule(r, subject, a, workspace).unwrap_or(true),
-                    _ => true,
-                };
+            for h in &g.hooks {
+                let wanted = hits(&g, h, subject, a, workspace);
                 let same = |x: &Call| x.hook.command == h.command && x.hook.args == h.args && x.hook.url == h.url;
                 // The first is the operator's, which may do more.
                 if wanted && !run.iter().any(same) {
-                    run.push(Call { hook: h, project });
+                    run.push(Call { hook: h.clone(), project });
                 }
             }
         }
@@ -301,16 +316,14 @@ impl Runtime {
     }
 
     /// The hooks of a project as its files are now, and whether they may run.
-    async fn proposed(&self, workspace: &Path, cancel: &CancellationToken) -> Option<(Project, State)> {
-        let ws = workspace.to_path_buf();
-        let load = move || project_hooks::load(&ws);
-        match healix_platform::sys::with_deadline(Duration::from_secs(10), cancel, load).await {
-            Ok(p) => {
-                let state = p.state(self, workspace);
-                Some((p, state))
-            }
+    async fn proposed(&self, workspace: &Path, event: &str, cancel: &CancellationToken) -> Option<(Project, State)> {
+        let (rt, ws, event) = (self.me.upgrade()?, workspace.to_path_buf(), event.to_string());
+        let limit = Limit::new(project_hooks::READING, cancel);
+        let look = move || project_hooks::look(&rt, &ws, &event, &limit);
+        match with_deadline(project_hooks::WAITING, cancel, look).await {
+            Ok(p) => p,
             Err(e) => {
-                let p = Project { problem: Some(e.to_string()), ..Default::default() };
+                let p = Project::unread(e.to_string());
                 (!cancel.is_cancelled()).then_some((p, State::Invalid))
             }
         }
@@ -323,23 +336,30 @@ impl Runtime {
             return; // The session above tells it.
         }
         let news = matches!(state, State::Unapproved | State::Changed | State::Invalid).then_some(state);
-        if std::mem::replace(&mut s.live().hooks_told, news) == news || news.is_none() {
+        let (old, looked) = {
+            let mut l = s.live();
+            (std::mem::replace(&mut l.hooks_told, news), std::mem::replace(&mut l.hooks_looked, true))
+        };
+        if old == news || news.is_none() {
             return;
         }
-        // Another process may have told it before.
-        let known = self.db.count(
-            "SELECT count(*) FROM audit WHERE action='hooks.skipped' AND target=?1 AND json_extract(detail,'$.fingerprint')=?2",
-            [&s.id, &p.fingerprint],
-        );
-        if known.is_ok_and(|n| n > 0) {
-            return;
+        // The process before this one may have told it.
+        if !looked {
+            let last = self.db.count(
+                "SELECT count(*) FROM (SELECT detail FROM audit WHERE action='hooks.skipped' AND target=?1 ORDER BY seq DESC LIMIT 1)
+                 WHERE json_extract(detail,'$.fingerprint')=?2 AND json_extract(detail,'$.state')=?3",
+                [&s.id, &p.fingerprint, state.name()],
+            );
+            if last.is_ok_and(|n| n > 0) {
+                return;
+            }
         }
-        let detail =
-            json!({"state": state.name(), "events": p.events(), "fingerprint": p.fingerprint, "problem": p.problem});
+        let guard = state != State::Unapproved && !project_hooks::allowed_guards(&self.db, &s.workspace).is_empty();
+        let detail = json!({"state": state.name(), "events": p.events(), "fingerprint": p.fingerprint, "problem": p.problem, "guard": guard});
         if let Err(e) = self.db.audit(&format!("agent:{}", s.id), "hooks.skipped", &s.id, &detail) {
             tracing::error!("{e:#}");
         }
-        ui.event(AgentEvent::HooksUnused { state: state.name().into(), events: p.events() });
+        ui.event(AgentEvent::HooksUnused { state: state.name().into(), events: p.events(), guard });
     }
 
     fn hook_input(&self, s: Option<&Session>, event: &str, input: Value) -> Value {
@@ -415,11 +435,13 @@ impl Runtime {
     /// Send an event. Errors never contain the address or a header.
     async fn post(&self, c: &Call, input: &str) -> Result<String> {
         static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$(?:\{(\w+)\}|(\w+))").expect("static pattern"));
-        let keys = &self.external.current().secret_env;
+        if let Some(v) = c.hook.env_vars.iter().find(|v| c.project && self.keeps_back(v)) {
+            bail!("the variable {v} is not given to hooks of a project; the event was not sent");
+        }
+        let url = c.hook.address().map_err(anyhow::Error::msg)?;
         let var = |m: &regex::Captures| -> String {
             let n = m.get(1).or(m.get(2)).map_or("", |m| m.as_str());
-            // The keys of the services for models are no business of a project.
-            if !c.hook.env_vars.iter().any(|v| v == n) || c.project && keys.iter().any(|k| k == n) {
+            if !c.hook.env_vars.iter().any(|v| v == n) {
                 return String::new();
             }
             let v = self.config.shared.env.get(n).cloned().or_else(|| std::env::var(n).ok()).unwrap_or_default();
@@ -427,7 +449,7 @@ impl Runtime {
             v
         };
         let http = healix_providers::http_client().redirect(healix_providers::stay_on_host()).build()?;
-        let mut r = http.post(&c.hook.url).header("content-type", "application/json").body(input.to_string());
+        let mut r = http.post(url).header("content-type", "application/json").body(input.to_string());
         for (k, v) in &c.hook.headers {
             let mut v = reqwest::header::HeaderValue::from_str(&NAME.replace_all(v, var))
                 .ok()
@@ -467,8 +489,19 @@ impl Runtime {
     ) -> Outcome {
         let mut out = Outcome::default();
         // Looked at each time, right before they run.
-        let project = self.proposed(&s.workspace, cancel).await.and_then(|(p, state)| {
+        let project = self.proposed(&s.workspace, event, cancel).await.and_then(|(p, state)| {
             self.tell_unused(s, &p, state, ui);
+            // A guard that a person relies on and that does not run is one that
+            // fails. Only a person can say what follows from that.
+            if event == "PreToolUse"
+                && matches!(state, State::Changed | State::Invalid)
+                && project_hooks::allowed_guards(&self.db, &s.workspace)
+                    .iter()
+                    .any(|g| g.hooks.iter().any(|h| hits(g, h, subject, a, &s.workspace)))
+            {
+                let why = "a hook that you allowed for calls like this has changed and does not run".into();
+                (out.verdict, out.by) = (Some(HookVerdict::Ask(why)), "-".into());
+            }
             (state == State::Active).then_some(p)
         });
         let (aside, run): (Vec<_>, Vec<_>) =
@@ -499,7 +532,7 @@ impl Runtime {
         let (live, ws, event) = (s.live.clone(), s.workspace.clone(), event.to_string());
         self.beside.aside.start(async move {
             let stop = &rt.beside.stop;
-            if stop.is_cancelled() || c.project && !rt.still_allowed(&ws, stop).await {
+            if stop.is_cancelled() || c.project && !rt.still_allowed(&ws, &event, stop).await {
                 return;
             }
             let said = rt.ask_hook(&c, &event, &ws, &input, stop).await;
@@ -512,8 +545,16 @@ impl Runtime {
         })
     }
 
-    async fn still_allowed(&self, workspace: &Path, cancel: &CancellationToken) -> bool {
-        self.proposed(workspace, cancel).await.is_some_and(|(_, state)| state == State::Active)
+    /// Whether a hook of a project may not have the value of this variable: the
+    /// key of a model, or what programs do not inherit either.
+    pub(crate) fn keeps_back(&self, name: &str) -> bool {
+        let spec = self.limit(ExecSpec::new("", [] as [&str; 0]), Path::new(""), None);
+        self.external.current().secret_env.iter().any(|k| k == name)
+            || spec.is_scrubbed(name.as_ref()) && !self.config.shared.env.contains_key(name)
+    }
+
+    async fn still_allowed(&self, workspace: &Path, event: &str, cancel: &CancellationToken) -> bool {
+        self.proposed(workspace, event, cancel).await.is_some_and(|(_, state)| state == State::Active)
     }
 
     /// Tell hooks of something that has happened. Nothing waits for them, and
@@ -535,7 +576,9 @@ impl Runtime {
                 return;
             }
             let project = match &ws {
-                Some(ws) => rt.proposed(ws, stop).await.filter(|(_, state)| *state == State::Active).map(|p| p.0),
+                Some(ws) => {
+                    rt.proposed(ws, &event, stop).await.filter(|(_, state)| *state == State::Active).map(|p| p.0)
+                }
                 None => None,
             };
             // The directory of a session may be gone when it ends.

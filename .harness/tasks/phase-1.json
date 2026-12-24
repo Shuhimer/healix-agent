@@ -1011,7 +1011,24 @@
       "crates/app/tests/person.rs::hooks_of_a_project_run_when_a_person_allows_them",
       "crates/core/src/settings.rs::hooks_over_http_show_no_credentials",
       "crates/core/src/settings.rs::hooks_of_a_project_are_read_by_themselves",
-      "crates/core/src/foreign.rs::claude_code"
+      "crates/core/src/foreign.rs::claude_code",
+      "crates/agent/tests/hooks.rs::a_project_cannot_name_what_programs_do_not_inherit",
+      "crates/agent/tests/hooks.rs::a_guard_that_fails_forbids",
+      "crates/agent/tests/hooks.rs::an_allowed_guard_that_changed_asks_instead",
+      "crates/agent/tests/hooks.rs::a_change_is_told_again_after_a_new_yes",
+      "crates/agent/tests/hooks.rs::the_agent_asks_before_every_write_that_would_count",
+      "crates/agent/tests/hooks.rs::a_settings_file_without_an_end_holds_nothing_up",
+      "crates/agent/tests/hooks.rs::who_decides_is_shown_all_of_a_hook",
+      "crates/agent/src/project_hooks.rs::a_change_of_what_a_hook_runs_is_noticed",
+      "crates/agent/src/project_hooks.rs::a_project_is_the_same_under_another_path",
+      "crates/agent/src/project_hooks.rs::what_cannot_be_compared_is_known",
+      "crates/agent/src/project_hooks.rs::files_are_read_only_when_that_decides_something",
+      "crates/agent/src/project_hooks.rs::reading_has_limits",
+      "crates/agent/src/project_hooks.rs::a_quick_change_is_seen_despite_the_cache",
+      "crates/core/src/settings.rs::an_address_that_can_be_misread_is_refused",
+      "crates/core/src/settings.rs::a_header_in_the_clear_is_noticed",
+      "crates/core/src/settings.rs::who_decides_sees_all_of_a_command",
+      "crates/core/src/text.rs::what_nobody_sees_is_made_visible"
     ],
     "verify": [
       "cargo xtask verify"
@@ -1033,7 +1050,9 @@
       "HTTP hooks were tried with a server on this machine without TLS, not with a real service",
       "What a script of a project loads from elsewhere is not found, so a change of it does not ask again",
       "Events of schedules and monitors were tested with background work and an incident, not with a schedule or a monitor that runs",
-      "PreCompact is not called when only long results are shortened without a summary"
+      "PreCompact is not called when only long results are shortened without a summary",
+      "Changes by a program that names no path, such as a script or git checkout, are not asked about before; they are noticed by the fingerprint",
+      "Windows gives no time of change that programs cannot set, so files of hooks are hashed for each event there; this was only compiled"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)"

@@ -83,10 +83,14 @@ pub fn preview(lang: &Lang, found: &[Found]) -> String {
             t.push_str(&line("import.mcp", &format!("{n} · {what}")));
         }
         for (e, groups) in f.shared.get("hooks").and_then(Value::as_object).into_iter().flatten() {
-            let hooks = groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten();
-            for h in hooks {
-                let h: healix_core::settings::Hook = serde_json::from_value(h.clone()).unwrap_or_default();
-                t.push_str(&line("import.hook", &format!("{e} · {}", h.runs())));
+            let mut guard = false;
+            for h in healix_core::foreign::hooks_in(groups) {
+                guard |= e == "PreToolUse" && h.kind == "command";
+                let what = text::visible(&h.in_full().0).replace('\n', " ");
+                t.push_str(&format!("  {}  {e} · {what}\n", lang.t("import.hook")));
+            }
+            if guard {
+                t.push_str(&format!("  {}\n", lang.t("import.guard")));
             }
         }
         if let Some(c) = f.shared.get("statusLine").and_then(|s| s["command"].as_str()) {

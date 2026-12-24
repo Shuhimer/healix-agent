@@ -234,7 +234,8 @@ impl Printer {
                     "unsettled" => self.lang.tf("undo.unsettled", &[("why", &s("why"))]),
                     "hooks" => {
                         let why = self.lang.t(&format!("hooks.state.{}", s("state")));
-                        self.lang.tf("hooks.unused", &[("why", &why), ("events", &s("events"))])
+                        let t = self.lang.tf("hooks.unused", &[("why", &why), ("events", &s("events"))]);
+                        if p["guard"] == true { format!("{t} {}", self.lang.t("hooks.guard")) } else { t }
                     }
                     "restored" if left.is_empty() => self.lang.t("undo.restored"),
                     "restored" => self.lang.tf("undo.restored_left", &[("files", &left.join(", "))]),

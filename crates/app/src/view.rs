@@ -51,6 +51,28 @@ pub fn cell(v: &Value) -> String {
     if s.is_empty() { "-".into() } else { s }
 }
 
+/// All of a text on lines of its own that are not wider than the terminal, so
+/// that nothing is cut and nothing in it looks like words of ours.
+pub fn block(s: &str, max: usize) -> String {
+    let room = max.saturating_sub(5).max(10);
+    let (mut out, mut line, mut used) = (String::new(), String::new(), 0);
+    let mut end = |line: &mut String| out.push_str(&format!("\n  │ {}", std::mem::take(line)));
+    for c in text::visible(s).chars() {
+        let mut b = [0; 4];
+        let w = text::width(c.encode_utf8(&mut b));
+        if c == '\n' || used + w > room {
+            end(&mut line);
+            used = 0;
+        }
+        if c != '\n' {
+            line.push(c);
+            used += w;
+        }
+    }
+    end(&mut line);
+    out
+}
+
 pub fn width() -> usize {
     crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w)).max(20)
 }

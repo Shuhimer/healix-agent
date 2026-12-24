@@ -1148,10 +1148,7 @@ impl Server {
                 self.rt.db.audit(&format!("user:{}", conn.user), "mcp.decide", s("name"), &what)?;
                 json!({"name": s("name"), "allow": yes})
             }
-            "hooks.list" => {
-                let (rt, dir) = (self.rt.clone(), place()?);
-                tokio::task::spawn_blocking(move || healix_agent::project_hooks::status(&rt, &dir)).await?
-            }
+            "hooks.list" => healix_agent::project_hooks::status(&self.rt, &place()?).await,
             // Whether the hooks in the settings of a project may run.
             "hooks.decide" => {
                 let yes = p["allow"].as_bool().context("allow must be true or false")?;

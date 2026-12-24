@@ -190,6 +190,40 @@ pub fn only_root_can_change(program: &Path) -> anyhow::Result<std::path::PathBuf
     Ok(real)
 }
 
+/// What changes when a file is changed, replaced or renamed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    file: (u64, u64),
+    len: u64,
+    /// Seconds and nanoseconds. Programs can set the first, but not the second.
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl Stamp {
+    /// `None` where the system does not tell when a file was changed.
+    #[cfg(unix)]
+    pub fn of(m: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            file: (m.dev(), m.ino()),
+            len: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    pub fn of(_: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    /// Whether the last change is long enough ago that another one would have
+    /// a different time.
+    pub fn settled(&self) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        self.changed.0.max(self.modified.0) + 2 < now
+    }
+}
+
 /// Numeric identifier of a local account.
 #[cfg(unix)]
 pub fn uid_of(user: &str) -> Option<u32> {

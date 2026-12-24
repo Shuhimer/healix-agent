@@ -67,6 +67,8 @@ pub enum AgentEvent {
     HooksUnused {
         state: String,
         events: String,
+        /// A person had allowed one that looks at calls. Those now ask.
+        guard: bool,
     },
     /// A file that the person named with `@` went to the model.
     Attached {

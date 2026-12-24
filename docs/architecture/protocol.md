@@ -56,7 +56,12 @@ comes as the event `shell.completed`. These need the capabilities `mcp`,
 (`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
 `fingerprint` of those that the project proposes and the files that count for it.
 `hooks.decide` carries that fingerprint and `allow` (capability `hooks`). An event `notice`
-with the `code` `hooks` tells that they do not run.
+with the `code` `hooks` tells that they do not run. `guard` in the notice and under `project`
+says that calls ask because an allowed hook before calls has changed. For hooks of a project
+`runs` is the whole command as it stands; clients have to show it in full and make
+characters visible that are not seen. `warnings` has `masked`, `clear` (a variable goes over
+plain http), `unseen` (not all that it runs is compared) and `kept_back` (a variable that it
+does not get, so it is not sent).
 
 `session.points` lists the prompts to which a conversation can go back, newest
 first, and the newest message (`last`). `session.rewind` takes the `point` of one,

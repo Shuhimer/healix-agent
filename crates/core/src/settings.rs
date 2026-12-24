@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use url::Url;
 
 /// The key with the settings of this program.
 pub const OWN: &str = "healix";
@@ -80,30 +81,78 @@ pub struct Hook {
 
 impl Hook {
     /// Why it cannot be used.
-    fn problem(&self) -> Option<String> {
+    pub fn problem(&self) -> Option<String> {
         match self.kind.as_str() {
             "command" if !self.command.trim().is_empty() => None,
-            "http" if self.url.starts_with("https://") || self.url.starts_with("http://") => None,
+            "http" => self.address().err(),
             "command" => Some("a hook of the type command needs a command".into()),
-            "http" => Some("a hook of the type http needs an http(s) url".into()),
             k => Some(format!("only hooks of the types command and http are supported, not {k:?}")),
         }
+    }
+
+    /// Where a hook of the type `http` sends the event, as the request reads it.
+    /// What people and programs could read in different ways is refused.
+    pub fn address(&self) -> Result<Url, String> {
+        let odd = |c: char| c == '\\' || c.is_control() || c.is_whitespace();
+        if self.url.contains(odd) || crate::text::unseen(&self.url).is_some() {
+            return Err("the url of a hook contains a character that does not belong there".into());
+        }
+        let u = Url::parse(&self.url).map_err(|e| format!("the url of a hook cannot be read: {e}"))?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none_or(str::is_empty) {
+            return Err("a hook of the type http needs an http(s) url".into());
+        }
+        if !u.username().is_empty() || u.password().is_some() {
+            return Err("the url of a hook may not contain a user or password; use headers".into());
+        }
+        Ok(u)
+    }
+
+    /// Whether it sends the value of a variable where others can read along.
+    pub fn sends_in_the_clear(&self) -> bool {
+        let Ok(u) = self.address() else { return false };
+        let here = match u.host() {
+            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+            Some(url::Host::Ipv4(a)) => a.is_loopback(),
+            Some(url::Host::Ipv6(a)) => a.is_loopback(),
+            None => false,
+        };
+        self.kind == "http" && u.scheme() == "http" && !here && self.headers.values().any(|v| v.contains('$'))
     }
 
     /// What it does, for people and records: without credentials, which an
     /// address may contain in any of its parts.
     pub fn runs(&self) -> String {
         if self.kind == "http" {
-            let (scheme, rest) = self.url.split_once("://").unwrap_or(("", &self.url));
-            let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-            let host = host.rsplit('@').next().unwrap_or("");
-            let path = path.split(['?', '#']).next().unwrap_or("");
-            let part = |p: &str| if p.len() > 15 { "…".to_string() } else { p.to_string() };
-            let path = path.split('/').map(part).collect::<Vec<_>>().join("/");
-            return crate::redact::redact(&format!("POST {scheme}://{host}{path}"));
+            return crate::redact::redact(&self.sends_to().0);
         }
         let args = self.args.iter().flatten().map(String::as_str);
         crate::redact::redact(&std::iter::once(self.command.as_str()).chain(args).collect::<Vec<_>>().join(" "))
+    }
+
+    /// The address without what may be a credential, and whether that is less
+    /// than all of it.
+    fn sends_to(&self) -> (String, bool) {
+        let Ok(u) = self.address() else { return ("POST ?".into(), true) };
+        let long = |p: &&str| p.len() > 15;
+        let masked = u.query().is_some() || u.fragment().is_some() || u.path().split('/').any(|p| long(&p));
+        let path: Vec<&str> = u.path().split('/').map(|p| if long(&p) { "…" } else { p }).collect();
+        let port = u.port().map_or(String::new(), |p| format!(":{p}"));
+        (format!("POST {}://{}{port}{}", u.scheme(), u.host_str().unwrap_or("?"), path.join("/")), masked)
+    }
+
+    /// All that it does, for a person who decides about it, and whether
+    /// something had to be left out. Nothing that a shell would act on is.
+    pub fn in_full(&self) -> (String, bool) {
+        if self.kind == "http" {
+            return self.sends_to();
+        }
+        let plain = |a: &String| !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c));
+        let mut all = self.command.clone();
+        for a in self.args.iter().flatten() {
+            all.push(' ');
+            all.push_str(&if plain(a) { a.clone() } else { format!("{a:?}") });
+        }
+        crate::redact::known(&all)
     }
 
     /// As in the file, without what is nobody's business.
@@ -700,12 +749,13 @@ mod tests {
     fn hooks_over_http_show_no_credentials() {
         let h = |url: &str| Hook { kind: "http".into(), url: url.into(), ..Default::default() };
         for (url, want) in [
-            ("https://me:pw123@h.example:8443/a/b?key=v#x", "POST https://h.example:8443/a/b"),
+            ("https://h.example:8443/a/b?key=v#x", "POST https://h.example:8443/a/b"),
+            ("http://2130706433/x", "POST http://127.0.0.1/x"),
             (
                 "https://hooks.example/services/T0001/abcdefghijklmnopqrstuvwx",
                 "POST https://hooks.example/services/T0001/…",
             ),
-            ("http://127.0.0.1:9?token=v", "POST http://127.0.0.1:9"),
+            ("http://127.0.0.1:9?token=v", "POST http://127.0.0.1:9/"),
         ] {
             assert_eq!(h(url).runs(), want);
         }
@@ -717,6 +767,62 @@ mod tests {
         assert!(h.aside && h.env_vars == ["T"] && h.headers["Authorization"] == "Bearer $T");
         let t = h.shown().to_string();
         assert!(!t.contains("literal-value") && !t.contains("hush") && t.contains("allowedEnvVars"), "{t}");
+    }
+
+    #[test]
+    fn an_address_that_can_be_misread_is_refused() {
+        let h = |url: &str| Hook { kind: "http".into(), url: url.into(), ..Default::default() };
+        for url in [
+            r"http://127.0.0.1:9\@trusted.example/hook",
+            r"http:\\h.example/x",
+            "https://trusted.example@evil.example/",
+            "https://me:pw123@h.example/",
+            "https://h.example/a\nb",
+            "https://h.example/\u{202e}a",
+            " https://h.example/",
+            "https://",
+            "https://h.example:99999/",
+            "file:///etc/passwd",
+        ] {
+            assert!(h(url).problem().is_some(), "{url}");
+            assert!(!h(url).runs().contains("example") && !h(url).runs().contains("pw123"), "{url}");
+        }
+        assert!(h("https://h.example/hook").problem().is_none());
+    }
+
+    #[test]
+    fn a_header_in_the_clear_is_noticed() {
+        let h = |url: &str, v: &str| Hook {
+            kind: "http".into(),
+            url: url.into(),
+            headers: [("X-Key".to_string(), v.to_string())].into(),
+            ..Default::default()
+        };
+        assert!(h("http://h.example/", "$KEY").sends_in_the_clear());
+        for (u, v) in [
+            ("https://h.example/", "$KEY"),
+            ("http://127.1.2.3/", "$KEY"),
+            ("http://[::1]:8/", "$KEY"),
+            ("http://localhost/", "$KEY"),
+            ("http://h.example/", "x"),
+        ] {
+            assert!(!h(u, v).sends_in_the_clear(), "{u}");
+        }
+    }
+
+    #[test]
+    fn who_decides_sees_all_of_a_command() {
+        let c = |command: &str, args: Option<&[&str]>| {
+            let args = args.map(|a| a.iter().map(|a| a.to_string()).collect());
+            Hook { kind: "command".into(), command: command.into(), args, ..Default::default() }.in_full()
+        };
+        let sly = "API_KEY=$(touch${IFS}PWNED) true";
+        assert_eq!(c(sly, None), (sly.into(), false));
+        assert_eq!(c("node", Some(&["a b", "", "c"])), (r#"node "a b" "" c"#.into(), false));
+        crate::redact::register("known-value-77");
+        assert_eq!(c("x known-value-77", None), ("x [REDACTED]".into(), true));
+        crate::redact::register("$(known-value-78)");
+        assert_eq!(c("x $(known-value-78)", None), ("x $(known-value-78)".into(), false));
     }
 
     #[test]

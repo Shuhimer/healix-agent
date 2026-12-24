@@ -29,7 +29,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   `permissions.defaultMode: "plan"` begins every conversation like that.
 - Hooks in the settings of a project run after you have allowed them for that directory:
   `/hooks` and `healix hooks` show them, `allow` and `forbid` decide. A change of the hooks
-  or of a script that they name asks again. They can forbid and ask, never allow.
+  or of a script that they name asks again. They can forbid and ask, never allow. If an
+  allowed hook before calls has changed, the calls that it looked at ask you.
 - Hooks for work without a person: `Notification`, `PermissionRequest`, `PermissionDenied`,
   `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionEnd` and `StopFailure`.
   One of yours can answer an approval, as far as an `allow` rule could.
@@ -39,6 +40,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A `PreToolUse` command that ends with anything but 0 forbids the call, as a guard that
+  failed. Before, and in Claude Code, only 2 did. `config import` and `doctor` say so.
+- The address of an HTTP hook is refused if it has a user, a password or a backslash.
+- A settings file of a project has at most 1 MiB and is a regular file.
 - `permissions.defaultMode: "plan"` still permits no changes by itself. To have plans
   carried out, set `healix.policy.plan` to `true`; `init --policy plan` and `config import`
   do that. 0.1.3 refuses a file with that key.

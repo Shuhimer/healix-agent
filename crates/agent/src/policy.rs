@@ -210,7 +210,7 @@ impl PolicyEngine {
             let mut r = Rules::new(&self.config.shared, workspace)?;
             r.add(&earlier.0, &earlier.1, workspace)?;
             for f in &files {
-                match std::fs::read_to_string(f) {
+                match rules::read_small(f) {
                     Ok(s) => r.restrict(&s, workspace).map_err(|e| format!("{}: {e}", f.display()))?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(format!("{}: {e}", f.display())),
@@ -357,8 +357,8 @@ impl PolicyEngine {
             let reason = "changes the settings of an agent".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
-        if a.writes.iter().any(|p| crate::project_hooks::runs_file(&self.db, workspace, p)) {
-            let reason = "a hook runs this file".into();
+        if crate::project_hooks::touches(&self.db, workspace, a) {
+            let reason = "changes what a hook runs".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
         if let Some(r) = rules.asks(tool, a) {

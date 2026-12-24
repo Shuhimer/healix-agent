@@ -14,6 +14,8 @@ impl Report {
     }
 }
 
+const GUARDS: &str = "a PreToolUse command that ends with anything but 0 forbids the call; in Claude Code only 2 does";
+
 pub async fn check(app: &App, online: bool) -> Value {
     let mut r = Report(vec![]);
     let h = host::info();
@@ -133,7 +135,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
-        let p = healix_agent::project_hooks::load(&dir);
+        let p = healix_agent::project_hooks::load_soon(&dir).await;
         let state = p.state_in(&db, app.config.shared.hooks_off, &dir);
         use healix_agent::project_hooks::State;
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
@@ -142,6 +144,11 @@ pub async fn check(app: &App, online: bool) -> Value {
                 None => format!("do not run ({}): {}; see `{} hooks`", state.name(), p.events(), brand::BIN_NAME),
             };
             r.add("configuration", "hooks of this project", "warn", why);
+        }
+        let own = app.config.shared.hooks.iter().map(|(e, g)| (e, g));
+        let mut all = own.chain(p.hooks.iter().map(|(_, e, g)| (e, g)));
+        if all.any(|(e, g)| e == "PreToolUse" && g.iter().flat_map(|g| &g.hooks).any(|h| h.kind == "command")) {
+            r.add("configuration", "hooks before calls", "info", GUARDS);
         }
     }
     for (n, d) in [("data directory", &app.paths.data_dir), ("log directory", &app.paths.log_dir)] {
