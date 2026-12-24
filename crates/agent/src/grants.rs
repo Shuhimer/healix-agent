@@ -625,3 +625,28 @@ impl Runtime {
         Ok(answer)
     }
 }
+
+/// What the policy says about a call that a person thinks of, as if it came
+/// from this session after planning.
+pub fn look_at(ctx: &ToolCtx, name: &str, args: &Value) -> Result<Op> {
+    let (rt, s) = (&ctx.rt, &ctx.session);
+    let Some(tool) = rt.registry.get(name, &s.workspace) else { bail!("there is no tool {name:?}") };
+    if let Err(e) = tool.validate(args) {
+        bail!("invalid arguments: {e}");
+    }
+    let a = tool.assessment(args, ctx);
+    if !rt.tool_allowed(s, name) {
+        bail!("tool {name} is not available in this session");
+    }
+    match rt.policy.decide(name, &a, s.permission_after(), &s.workspace) {
+        Decision::Allow => bail!("{} needs no approval", healix_core::redact::redact(&a.summary)),
+        Decision::Deny { reason } => bail!("denied by policy: {reason}"),
+        Decision::Ask { always: true, reason, .. } => bail!("this is asked about each time: {reason}"),
+        Decision::Ask { risk, reason, .. } => Ok(Op::of(ctx, &tool, args, &a, risk, &reason)),
+    }
+}
+
+/// Names the operation that was shown, so that nothing else is granted.
+pub fn mark(op: &Op) -> String {
+    sha256_hex(serde_json::to_string(op).unwrap_or_default())
+}

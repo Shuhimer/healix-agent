@@ -113,4 +113,19 @@ impl Server {
             o.approval_waiting(a);
         }
     }
+    /// Announce operations that somebody can approve in advance. What waits as
+    /// a request of its own was announced as that.
+    pub(crate) fn list_waiting(&self, session: &str, l: &Value) {
+        let new: Vec<&Value> = l["items"].as_array().into_iter().flatten().filter(|i| i["approval"].is_null()).collect();
+        let (Some(o), Some(first)) = (self.ops.get(), new.first()) else { return };
+        let info = self.rt.sessions.get(session).ok();
+        let more = if new.len() > 1 { format!(" (+{})", new.len() - 1) } else { String::new() };
+        o.approval_waiting(&serde_json::json!({
+            "id": l["fingerprint"],
+            "command": format!("{} grant list --session {session}", healix_core::brand::BIN_NAME),
+            "risk": new.iter().filter_map(|i| i["risk"].as_str()).max(),
+            "session_name": info.as_ref().map(|i| i.label()),
+            "context": {"summary": format!("{}{more}", first["summary"].as_str().unwrap_or("")), "workspace": info.map(|i| i.workspace)},
+        }));
+    }
 }

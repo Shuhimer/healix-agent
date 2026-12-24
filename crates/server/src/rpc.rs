@@ -49,6 +49,7 @@ pub const CAPABILITIES: &[&str] = &[
     "rewind",
     "plan",
     "images",
+    "grants",
 ];
 
 /// Requests one connection may have in progress.
@@ -77,7 +78,7 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -103,6 +104,9 @@ fn access(method: &str) -> Option<Access> {
         | "task.priority"
         | "agent.cancel"
         | "approval.resolve"
+        | "grant.add"
+        | "grant.withdraw"
+        | "grant.answer"
         | "question.answer"
         | "plan.answer"
         | "workspace.add"
@@ -495,6 +499,9 @@ impl Server {
             Some("deny") => false,
             _ => bail!("decision must be approve or deny"),
         };
+        if yes && p["grant"].is_object() {
+            self.grant_from_approval(&a, &p["grant"], &conn.user)?;
+        }
         let done = if yes && p["remember"] == true {
             if a["context"]["rememberable"] != true {
                 bail!("this action can only be approved once at a time");
@@ -506,8 +513,10 @@ impl Server {
         if !done {
             bail!("this request is no longer pending");
         }
-        let a = self.approval(id)?;
-        self.hub.emit(a["session"].as_str().unwrap_or(""), None, "approval.resolved", a.clone());
+        let a = self.resolved_approval(id)?;
+        if yes && p["grant"].is_object() {
+            self.settle_waiting(&conn.user)?;
+        }
         Ok(a)
     }
 
@@ -620,6 +629,7 @@ impl Server {
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
+            "approval_list": self.approval_list(&info.id)?,
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
             "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": history.len(),
         }))
@@ -854,6 +864,7 @@ impl Server {
                 self.stop_processes(&i.id).await;
                 lock(&self.open).remove(&i.id);
                 self.rt.sessions.delete(&i.id)?;
+                healix_agent::grants::forget(&self.rt.db, &i.id, &conn.user)?;
                 lock(&self.planning).remove(&i.id);
                 self.hub.emit("", None, "session.deleted", json!({"id": i.id, "name": i.label()}));
                 json!({"deleted": i.id, "workspace_kept": i.workspace})
@@ -1047,6 +1058,21 @@ impl Server {
             "approval.list" => json!(self.approvals(p["all"] != true)?),
             "approval.get" => self.approval(s("id"))?,
             "approval.resolve" => self.resolve_approval(conn, p)?,
+            "grant.list" => {
+                let i = if s("session").is_empty() { None } else { Some(session()?) };
+                self.grant_list(i.as_ref(), p["all"] == true)?
+            }
+            "grant.check" => {
+                place()?;
+                self.check_grant(p)?
+            }
+            "grant.add" => self.add_grant(p, &conn.user)?,
+            "grant.withdraw" => self.withdraw_grants(p, &conn.user)?,
+            "grant.answer" => self.answer_list(p, &conn.user)?,
+            "grant.report" => {
+                let i = if s("session").is_empty() { String::new() } else { session()?.id };
+                self.grant_report(&i, s("since"))?
+            }
             "question.answer" => {
                 let i = session()?;
                 self.check_control(conn, &i.id)?;
@@ -1296,7 +1322,7 @@ impl Server {
     }
 
     /// Let the model know what a person did, with its next request.
-    fn tell(&self, i: &healix_agent::SessionInfo, text: &str) -> Result<()> {
+    pub(crate) fn tell(&self, i: &healix_agent::SessionInfo, text: &str) -> Result<()> {
         let open = self.session(i, &Value::Null)?;
         // Held so that no turn starts in between: a message between a call
         // and its result would break the conversation.

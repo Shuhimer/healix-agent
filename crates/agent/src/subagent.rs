@@ -77,9 +77,11 @@ impl Ui for ChildUi {
                 s.model = model.clone();
                 s.tokens = input + output;
             }),
-            e @ (AgentEvent::ApprovalPending { .. } | AgentEvent::FileChanged { .. } | AgentEvent::Agent { .. }) => {
-                self.parent.event(e)
-            }
+            e @ (AgentEvent::ApprovalPending { .. }
+            | AgentEvent::Proposed { .. }
+            | AgentEvent::Granted { .. }
+            | AgentEvent::FileChanged { .. }
+            | AgentEvent::Agent { .. }) => self.parent.event(e),
             // Its steps are its own, not the list that people see.
             _ => {}
         }

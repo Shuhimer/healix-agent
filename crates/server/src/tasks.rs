@@ -111,6 +111,14 @@ pub(crate) struct Running {
     pub ends: Option<(Instant, Stop)>,
 }
 
+/// Longer prompts are hardly typed.
+const MAX_TYPED: usize = 32 * 1024;
+
+/// Whether a person gave a task, and not a schedule, a monitor or an agent.
+fn by_person(origin: &str) -> bool {
+    matches!(origin, "operator" | "standalone")
+}
+
 /// The result of a task whose prompt became part of another one.
 fn joined_to(to: &str) -> String {
     format!("joined task {to}")
@@ -152,6 +160,9 @@ pub struct Submit {
     pub join: bool,
     /// Pictures that go to the model with the prompt.
     pub images: Vec<SentImage>,
+    /// The prompt as far as a person typed it, with U+FFFC where something else
+    /// stands. Whoever sends it can show a list of approvals.
+    pub typed: Option<String>,
     /// Those of an earlier task, whose bytes the session has.
     #[serde(skip)]
     pub kept: Vec<Image>,
@@ -251,6 +262,11 @@ impl Server {
             (_, true) => "operator".into(),
             _ => p.origin,
         };
+        if let Some(t) = p.typed.filter(|_| by_person(&origin)) {
+            // Anything else would count as typed that was not.
+            let fits = t.len() <= MAX_TYPED && healix_agent::typed::is_from(&t, &p.prompt);
+            overrides["typed"] = json!(if fits { redact(&t) } else { String::new() });
+        }
         self.rt.db.exec(
             "INSERT INTO agent_tasks(id,session_id,parent_id,prompt,title,state,origin,background,priority,depth,depends_on,labels,not_before,deadline,
              timeout_secs,notify,overrides,max_attempts,created_at,updated_at)
@@ -455,6 +471,7 @@ impl Server {
             timeout_secs: t["timeout_secs"].as_u64(),
             notify: Some(t["notify"] != 0),
             model: t["overrides"]["model"].as_str().map(String::from),
+            typed: t["overrides"]["typed"].as_str().map(String::from),
             kept: serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default(),
             ..Default::default()
         })
@@ -626,7 +643,12 @@ impl Server {
         }
         // The same after an interruption, so that all of the work is one.
         let prompt = t["prompt"].as_str().unwrap_or("");
-        session.live().turn = Some(healix_agent::session::Turn::new(&id, &info.id, prompt));
+        let mut turn = healix_agent::session::Turn::new(&id, &info.id, prompt);
+        turn.attended = by_person(t["origin"].as_str().unwrap_or(""));
+        if turn.attended {
+            healix_agent::grants::begin(&self.rt.db, &info.id, &id)?;
+        }
+        session.live().turn = Some(turn);
         let cancel = CancellationToken::new();
         let reason = Arc::new(Mutex::new(None));
         lock(&self.running).insert(
@@ -668,7 +690,7 @@ impl Server {
                     server.enter(&s.id, &task, &prompt, &origin, None)?;
                     // Only what a person wrote names files; text from
                     // elsewhere could name any.
-                    if matches!(origin.as_str(), "operator" | "standalone") {
+                    if by_person(&origin) {
                         rt.attach_all(kind, &s, (&task, &prompt), &u, &c).await;
                     }
                 } else {
@@ -1056,7 +1078,7 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
                 "executing"
             }
         }
-        "ask_user" | "plan_propose" => "waiting_for_input",
+        "ask_user" | "plan_propose" | "approval_propose" => "waiting_for_input",
         t if t.starts_with("process_") => "executing",
         t if t.starts_with("monitor_") => "monitoring",
         t if t.starts_with("incident_") || t == "remediate" => "investigating",
@@ -1218,6 +1240,21 @@ impl Ui for HubUi {
                     s.approval_waiting(&a);
                 }
                 self.wait(&s, "waiting_for_approval");
+            }
+            AgentEvent::Proposed { waits, .. } => {
+                let l = s.approval_list(&self.session).unwrap_or_default();
+                if l.is_null() {
+                    return;
+                }
+                self.emit(&s, "grants.proposed", l.clone());
+                if waits {
+                    self.wait(&s, "waiting_for_approval");
+                } else {
+                    s.list_waiting(&self.session, &l);
+                }
+            }
+            AgentEvent::Granted { grant, summary, source } => {
+                self.emit(&s, "grant.used", json!({"grant": grant, "summary": summary, "source": source}));
             }
             AgentEvent::Usage { model, input, output, step, context_tokens, context_window } => {
                 {

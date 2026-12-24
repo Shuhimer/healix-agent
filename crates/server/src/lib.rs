@@ -2,6 +2,7 @@
 //! command, remote client) is a client of it, whether it runs inside the
 //! same process or in a daemon.
 mod back;
+mod grants;
 mod hub;
 mod ops;
 mod plan;

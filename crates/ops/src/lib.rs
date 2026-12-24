@@ -283,7 +283,10 @@ impl Ops {
     pub fn approval_waiting(&self, a: &Value) {
         let c = &a["context"];
         let l = self.rt.config.language.notification();
-        let command = format!("{} approval show {}", healix_core::brand::BIN_NAME, text(a, "id"));
+        let command = match a["command"].as_str() {
+            Some(c) => c.to_string(),
+            None => format!("{} approval show {}", healix_core::brand::BIN_NAME, text(a, "id")),
+        };
         let body = l.tf("notify.approval_body", &[("risk", text(a, "risk")), ("command", &command)]);
         self.notify(notify::Message {
             severity: "P2",
