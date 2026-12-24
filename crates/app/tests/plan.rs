@@ -149,6 +149,7 @@ fn without_a_person_the_plan_is_what_comes_out() {
     let f = e.home().join("config/settings.json");
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
     v["permissions"] = json!({"defaultMode": "plan"});
+    // Without the profile the settings permit only reading, as they always did.
     std::fs::write(&f, v.to_string()).unwrap();
     e.ok(&["daemon", "stop"]);
     assert_eq!(e.ok(&["run", "make a note"]).trim(), PLAN);
@@ -160,4 +161,55 @@ fn without_a_person_the_plan_is_what_comes_out() {
     // A conversation begins with planning too.
     let t = e.tui(&[]);
     t.wait("planning (Shift+Tab)");
+}
+
+#[test]
+fn enter_for_a_text_that_was_being_written_agrees_to_nothing() {
+    let e = plans(json!([
+        {"when": "make", "step": 0, "delay_ms": 2000, "tool_calls": propose(PLAN)},
+        {"when": "make", "step": 1, "tool_calls": write()},
+        {"text": "Done."}
+    ]));
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 50);
+    t.wait("asks before changes");
+    t.line("/plan make a note");
+    t.wait("Esc interrupts");
+    t.send("please rename nothing");
+    t.wait("please rename nothing");
+    t.wait("› 3. No, keep planning");
+    // Longer than keys are ignored for.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    t.send("\r");
+    t.wait("Not agreed, planning goes on");
+    let s = t.wait("› please rename nothing");
+    idle(&t);
+    assert!(session(&e)["planning"] == true && !e.work().join("note.txt").exists(), "{s}");
+}
+
+#[test]
+fn an_open_plan_is_shown_though_its_event_is_not() {
+    let e = usual();
+    let id = e.json(&["session", "create", "p"])["id"].as_str().unwrap().to_string();
+    let mut t = Tui::spawn(&e.home(), &e.work(), &["attach", &id], 110, 50);
+    t.wait("asks before changes");
+    t.line("/plan make a note");
+    t.wait("› 2. Yes, and ask");
+    t.send("\x04");
+    assert_eq!(t.exit_code(), 0);
+    let t = Tui::spawn(&e.home(), &e.work(), &["attach", &id, "--tail", "1"], 110, 50);
+    let s = t.wait("› 2. Yes, and ask");
+    assert_eq!(s.matches("The last line of the plan.").count(), 1, "{s}");
+}
+
+#[test]
+fn settings_that_only_read_say_what_to_change() {
+    let e = usual();
+    e.ok(&["config", "set", "permissions.defaultMode", "plan"]);
+    e.ok(&["daemon", "stop"]);
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 50);
+    t.wait("planning (Shift+Tab)");
+    t.line("make a note");
+    let s = t.wait("Yes, but the session stays read only");
+    assert!(s.contains("the settings permit only reading") && s.contains("healix.policy.profile"), "{s}");
 }

@@ -168,9 +168,13 @@ fn configuration_and_diagnosis() {
     let v = e.json(&["config", "show"]);
     assert_eq!(
         (&v["healix"]["policy"]["plan"], &v["healix"]["policy"]["profile"], &v["permissions"]["allow"][0]),
-        (&json!(true), &json!("interactive"), &json!("Bash(npm run *)"))
+        (&json!(true), &json!("read_only"), &json!("Bash(npm run *)"))
     );
-    assert_eq!(e.json(&["session", "create", "p"])["planning"], true);
+    let v = e.json(&["session", "create", "p"]);
+    assert_eq!((&v["planning"], &v["permission_after"]), (&json!(true), &json!("read_only")), "no more than before");
+    for told in [e.ok(&["config", "validate"]), e.json(&["doctor"]).to_string()] {
+        assert!(told.contains("healix.policy.profile"), "{told}");
+    }
     e.ok(&["config", "validate"]);
     assert_eq!(e.json(&["doctor", "--online"])["ok"], true);
     assert_eq!(e.json(&["provider", "test"])[0]["ok"], true);
@@ -195,6 +199,10 @@ fn configuration_and_diagnosis() {
         assert_eq!((v["model"]["provider"].as_str(), p["kind"].as_str()), (Some(provider), Some(kind)));
         assert_eq!(p["api_key"].as_str(), key);
     }
+    let ask = ["init", "--yes", "--force", "--provider", "openai", "--model", "m", "--policy", "plan"];
+    assert!(e.ok(&ask).contains("begin with planning"));
+    let v = &e.json(&["config", "show"])["healix"]["policy"];
+    assert_eq!((&v["profile"], &v["plan"]), (&json!("interactive"), &json!(true)));
     // Only reading is not the same as planning, which a person can end.
     let ask = ["init", "--yes", "--force", "--provider", "openai", "--model", "m", "--policy", "read-only"];
     e.ok(&ask);
@@ -222,6 +230,19 @@ fn settings_are_taken_over_from_claude_code_and_from_before() {
     let text = std::fs::read_to_string(&f).unwrap();
     assert!(text.contains("Read(./.env)") && !text.contains("raw-value"), "{text}");
     e.ok(&["config", "validate"]);
+
+    // Where it comes from, a yes to a plan leads to work.
+    let plan = e.dir.path().join("plan.json");
+    std::fs::write(&plan, r#"{"permissions": {"defaultMode": "plan"}}"#).unwrap();
+    let import = ["config", "import", &*plan.to_string_lossy()];
+    let policy = || e.json(&["config", "show"])["healix"]["policy"].clone();
+    assert!(e.ok(&import).contains("begin with planning"));
+    assert_eq!((&policy()["plan"], &policy()["profile"]), (&json!(true), &json!("interactive")));
+    // It was here already and may mean that nothing is ever changed.
+    e.ok(&["config", "set", "healix.policy.profile", "null"]);
+    assert_eq!(policy()["profile"], "read_only");
+    assert!(!e.ok(&import).contains("begin with planning"));
+    assert_eq!(policy()["profile"], "read_only");
 
     // Only a file of the old format: its policy is not dropped silently.
     std::fs::remove_file(&f).unwrap();

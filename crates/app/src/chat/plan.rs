@@ -17,7 +17,7 @@ pub fn can_be_seen(q: &Value) -> bool {
 /// what was permitted before. With `typing`, a key may be meant for something
 /// else that the person was about to write.
 pub(super) fn choice(q: &Value, typing: bool, t: impl Fn(&str) -> String) -> Option<Choice> {
-    let plan = q["plan"].as_object()?;
+    let plan = q.get("plan").filter(|p| p.is_object())?;
     let edits = plan["can_accept_edits"] == true;
     let after = plan["permission_after"].as_str().unwrap_or("");
     let yes = match after {
@@ -36,7 +36,7 @@ pub(super) fn choice(q: &Value, typing: bool, t: impl Fn(&str) -> String) -> Opt
     }
     let mut c = Choice::of(&q["id"], rows);
     // Enter alone never lets changes through that nobody is asked about.
-    let first = if typing || plan.get("asks_after") != Some(&json!(true)) { "no" } else { "yes" };
+    let first = if typing || plan["asks_after"] != true { "no" } else { "yes" };
     c.at = c.rows.iter().position(|r| r.1 == Reply::Plan(first)).unwrap_or(0);
     Some(c)
 }
