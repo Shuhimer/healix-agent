@@ -73,7 +73,7 @@ pub fn runs(h: &Hook, at: &Places) -> (BTreeSet<PathBuf>, bool) {
 /// and what separates commands. The shells of Windows have other rules.
 fn plain(line: &str, at: &Places) -> Option<Vec<Vec<String>>> {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        let dir = format!(r"\$(?:N\b|\{{N\}})").replace('N', &format!("(?:{})", names()));
+        let dir = r"\$(?:N\b|\{N\})".replace('N', &format!("(?:{})", names()));
         let word = r#"(?:[\w./:,=@%+-]|'[^'\p{Cc}]*'|"[^"$`\\\p{Cc}]*")"#;
         let form = format!(
             r#"^[ \t]*(?:(?<end>&&|;|\|)|(?<quiet>2>&1|[12]?>/dev/null|</dev/null)|(?<dir>{dir}|"{dir}(?<in>[^"$`\\\p{{Cc}}]*)")?(?<rest>{word}*))"#
