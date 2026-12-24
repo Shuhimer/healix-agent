@@ -43,9 +43,17 @@ the emergency pause, read only and planning refuse as before, and `ask` rules, h
 ask and settings of an agent still ask. Only an operator can give one, never the agent, a
 hook, a project or a text. It is bound to the host, the directory and the session, reaches
 subagents or schedules only if you choose that, covers nothing riskier than what you saw,
-and is checked again when the call starts. R4 needs exactly the command that was shown, and
-one that is completely analyzed. A command that you typed in the prompt counts for that
-work; your client says what was typed and not pasted, and whoever can use your account can
+and is checked again when the call starts. R4 needs exactly the command that was shown, one
+that is completely analyzed and without patterns such as `*`. If a file that a command names
+has changed, you are asked again. What a tool loads by itself (`terraform apply` its directory,
+a playbook its roles, a build tool its build file) is not compared; for such commands of R4 a grant
+ends with the work or at a time. A late answer to a request is for one execution in the
+current or next work of that session, within a day.
+
+A command that you typed in the prompt counts for that work only as a plain order ("Run
+`x`."), and not if anything you said for that work might hold it back. The words for that are
+a list and cannot be complete, so say what must not happen before you order something of high
+impact. Your client says what was typed and not pasted, and whoever can use your account can
 use such a client. Terminals that do not mark what is pasted are recognised by the speed of
 eight characters or more.
 

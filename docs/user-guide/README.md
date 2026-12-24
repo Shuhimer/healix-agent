@@ -58,29 +58,34 @@ out the risk of each operation itself and shows only those that would be asked a
 | Key | |
 | --- | --- |
 | ↑ ↓, Space | move, choose |
-| `s` | similar ones too, such as every `cargo publish …` |
+| `s` | similar ones too, such as every `cargo test …`; only for a few programs that start nothing else |
+| `n` | refuse this one |
 | `t` | how long: this work, 1, 8 or 24 hours, until withdrawn |
 | `w` | where: this session, its subagents too, or all work in this directory with schedules and monitors |
-| Enter | approve what is chosen |
+| Enter | approve what is chosen; the rest goes on waiting, or is asked about when it is called |
 | Esc | later; the work goes on, and `/grants` shows the list again |
 
 Operations of high impact (R4) are never chosen beforehand and only hold for exactly that
-command. "Yes, for longer …" under a request offers the same keys.
+command, without patterns such as `*`. If a file that a command names has changed, you are
+asked again. Commands such as `terraform apply` read more files by themselves; a line warns
+you, and they cannot be approved until withdrawn. "Yes, for longer …" under a request offers
+the same keys.
 
 A command that you type in your prompt is not asked about again for this work, and a line
-says so: ``Fix the tests, then run `cargo publish` ``. It has to be the whole command as it
-is run. What you paste, complete with Tab or attach does not count, and neither does a
-sentence that forbids it, asks, or sets a condition. If that is not certain, you are asked.
+says so. It has to be a plain order of its own: ``Fix the tests. Run `cargo publish`.``, or
+"Run this:" with the command in the next line. Any other word in that sentence, and any "wait",
+"not yet", "if", question or pasted part in anything you say for this work, and you are asked.
 
 If nobody answers a request for 15 minutes, the agent goes on with what needs no approval.
 Everything else is collected without waiting again and is the next list. You find it when you
-open the session, or in `healix grant list`.
+open the session, or in `healix grant list`. The requests stay open for a week. If you approve
+one late, the agent may do it once, in its current or next work, within a day.
 
 ```sh
 healix grant list                                  # what holds, and lists that wait
 healix grant add --session api --for 8h cargo publish
 healix grant add --workspace . --for 24h --similar cargo test
-healix grant choose LIST 1 3 --for 8h              # from a proposed list
+healix grant choose LIST 1 3 --refuse 2 --for 8h   # from a proposed list
 healix grant withdraw ID                           # at once; --all for all
 healix grant report                                # what ran by it, what waits, what was not done
 ```

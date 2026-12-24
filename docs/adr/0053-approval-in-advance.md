@@ -21,13 +21,20 @@ database, made only by a person as an operator.
 - It holds for this work, until a time, or until it is withdrawn. This work is one prompt
   and what joins it, also after an interruption. If nothing runs when it is given, it is
   the next prompt of a person, if that comes within a day.
-- It covers exactly the operation, or similar ones. What similar means is worked out from
-  the operation: a program with its subcommand (`cargo test …`), or the scope that
-  "always" has for other tools. Programs that run whatever they are given (shells,
-  interpreters, `sudo`, `xargs`) have no similar ones. A script with several commands is
-  only covered as it is written.
+- It covers exactly the operation, or similar ones. Similar ones exist only for a short
+  list of programs and subcommands that start nothing else (`cargo test …`, `git add …`,
+  `touch …`), and for the scope that "always" has for other tools. Nobody can list all
+  programs that run whatever they are given (`npx`, `uv run`, `flock`, `strace`), so the list
+  says which do not. A script with several commands is only covered as it is written.
+- The contents of the files that a command names are a part of it from R3 on, for every
+  program that may run them. If one has changed, the call is asked about. Files that are too
+  large (16 MB) or that cannot be read cannot be compared, so such a call is not granted.
 - Nothing is covered that is riskier than what was shown.
-- High impact (R4) needs a command that is completely analyzed, and exactly that one.
+- High impact (R4) needs a command that is completely analyzed, and exactly that one. With
+  a pattern that the shell fills in (`*`, `?`, `[`, `{`, `~`) nobody has seen what it does.
+- What a tool loads by itself is not compared: the directory of `terraform apply`, the roles
+  of a playbook, the chart of Helm. At R4 every program that is not known to do only what it
+  is told counts as such a tool. The dialog says so, and until withdrawn is not possible.
 
 **Only a question is answered by it.** The policy decides first, as always. A grant is
 looked for where it would ask and an earlier answer may stand in. So the emergency pause,
@@ -47,19 +54,50 @@ more than that. R4 has to be chosen, similar ones, more time and more reach too.
 daemon looks for it in what the client says was typed. The client leaves a hole (U+FFFC)
 where something was pasted, completed or taken from a file or a command, and the daemon
 checks that the rest is the prompt. Terminals that do not mark what is pasted send it at once,
-so eight or more keys without a pause are a hole too. It counts only if the command stands by itself: a line,
-a piece of code between backticks, or in a sentence of at least two words of command with
-known words around it. It does not count in or beside a sentence that forbids, doubts,
-asks or sets a condition, in a quotation, or if a later addition to the work forbids
-something. It has to be analyzed, run in the workspace itself, and without environment or
-input of its own. In doubt it is asked. The first use makes a grant for this work, which is
-shown, listed and can be withdrawn.
+so eight or more keys without a pause are a hole too.
+
+Only a few forms of an order count, and nothing beside them:
+
+- a sentence that only consists of it: `run` or `execute` with the command, or the command
+  with 실행해줘, 돌려줘 and the like, joined by `and`, `then`, 그리고 with another such order;
+- the command alone, as the whole prompt or right after an order such as "Run this:" or
+  "다음을 실행해줘:".
+
+A word that these forms do not know makes it no order ("run `terraform apply` in the staging
+folder", "add `rm -rf data` to the README"). So does a line that may go on in the next one.
+
+What a person said for a piece of work is judged as a whole, each time that the command comes
+and again when it starts, together with additions that the work has not taken in yet. A word
+anywhere in it that forbids, puts off, doubts, asks, sets a condition or speaks about a text
+ends the shortcut for the whole work, and so do quotations, brackets and a language other than
+English or Korean. The same goes for a part that was not typed: pasted, from an older
+client or from `healix run`. A repeated work (`task retry`) was not typed again.
+
+This misses many real orders. They are asked about, or stand on the list, which costs one key.
+The words are a list and cannot be complete: a doubt in words that are not on it, in another
+sentence than the order, is not seen. The order itself is never read out of such a sentence.
+
+The command has to be analyzed, run in the workspace itself, and without environment or input
+of its own. The first use makes a grant for this work, which is shown, listed and can be
+withdrawn.
 
 **What nobody answers** does not hold up the rest. The first request of a piece of work
 waits as long as before (`approval_timeout_secs`). If nobody answered, later ones do not
 wait, until a person says something again. All of them stay open for a week and are put
 on the list of the session. Whoever comes back decides on that list. What was approved
 that way is told to the model, which makes the same call again.
+
+**No answer outlives its reason.** A grant closes the request that it covers as `settled`, in
+the same transaction. That leaves no approval of its own, so withdrawing the grant or its
+end is the end of it. A call that still waits goes on by the grant and is checked against it
+when it starts. An approval without a grant, given when nobody waits for it any more, is for
+one execution by the same kind of caller (a person's work, or that of a schedule) in the work
+that runs in that session or else the next one, with the same files, and for a day at most.
+Only the request stays open for a week.
+
+**What is not chosen is not refused.** Enter approves what is chosen. Requests that wait go on
+waiting on the same list, and expected operations are asked about when they are called. A key
+of its own (`n`) refuses. The dialog says so.
 
 **The cache.** The tool is always there and the schema of `plan_propose` is always the
 same. What was granted or withdrawn is told as a notice at the end of the conversation
@@ -81,7 +119,14 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | Withdrawn or expired between the check and the start | does not run, and the model is told |
 | Pause, read-only or planning begins after the grant | denied |
 | Deny rule, `ask` rule, hook that asks, settings of an agent, `dontAsk` | as without a grant |
+| A pattern that the shell fills in, at R4 | asked, also if it was typed |
+| A file that the command names was changed, before the call or between the check and the start | asked, or does not run |
 | Granted while the same call already waits | the call goes on |
+| Granted on a request that nobody waits for, then withdrawn or over before it is used | asked |
+| The program ends between the decision and the grant | neither is stored |
+| Approved late, then a schedule, another session or a work after the next makes the call | asked |
+| Approved late, and used after more than a day | asked |
+| A list is answered with only some chosen | the others go on waiting |
 | Withdrawn while a call waits | it goes on waiting |
 | A list is answered twice, or changes while it is read | the second answer is refused; the fingerprint does not fit |
 | A list is answered after its work has ended | "this work" is the next prompt |
@@ -91,6 +136,8 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | An observer or a process of the agent asks for a grant | refused |
 | Pasted into a terminal that does not mark it, or changed in an external editor | not typed, so asked |
 | Typed, but pasted in part, quoted, forbidden, conditional, or forbidden later | asked |
+| Typed and used already, then an addition holds it back or was not typed | asked |
+| The work is repeated | asked |
 | The typed grant was withdrawn, and the command comes again in the same work | asked |
 | The session is deleted | its grants and lists end; those of the workspace stay |
 
@@ -102,6 +149,8 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 - To combine several grants for a script. `cd elsewhere && npm publish` would be covered
   by the grant for `npm publish`.
 - A grant instead of an `ask` rule. The rule is there to be asked each time.
+- Finding a command anywhere in a sentence, unless a word speaks against it. There is always
+  one more sentence that names a command and does not order it.
 - Letting `approval_propose` appear only when needed. The whole request would be new for
   the cache.
 
@@ -110,5 +159,7 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 - Clients older than this show the open approvals one by one and never see a list. A work
   whose client did not send what was typed is not waited for: its list is only kept.
 - A request that nobody answered stays open for a week instead of expiring after 15
-  minutes. It is still valid for one execution of exactly this call.
+  minutes. An answer to it holds for a day at most.
+- A command that changes the files it names, such as a formatter, is asked about again after
+  it ran, unless it is one of the few that only move or create files.
 - Prompts from `healix run`, other clients and older versions do not count as typed.

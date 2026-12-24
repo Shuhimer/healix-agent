@@ -29,7 +29,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   `permissions.defaultMode: "plan"` begins every conversation like that.
 - Approval in advance: the agent proposes what will need approval, from the prompt or with a
   plan, and you choose what may run without a question and for how long. A command that you
-  typed in the prompt is not asked about again for that work. If nobody answers, the rest of
+  typed in the prompt as a plain order is not asked about again for that work. If a file that
+  a command names changes, you are asked again. If nobody answers, the rest of
   the work goes on and the open requests are the next list. `/grants` and `healix grant` list,
   add and withdraw, and `healix grant report` tells what ran, what waits and what was not done.
 - The dashboard shows the current step of a session, and the program of the status

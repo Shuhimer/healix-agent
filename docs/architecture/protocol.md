@@ -81,7 +81,8 @@ or `left` and `closed` if there was none.
 The methods `grant.` and all of the following need the capability `grants`
 ([ADR 53](../adr/0053-approval-in-advance.md)). `grant.check` tells for a `command`, or a
 `tool` with `arguments`, in a `session` or `workspace` what the policy says: `risk`,
-`reason`, `similar` (what similar operations are, or null) and a `fingerprint`. `grant.add`
+`reason`, `similar` (what similar operations are, or null) `loads` (it may read files
+that are not compared, so not `withdrawn` as `until`) and a `fingerprint`. `grant.add`
 repeats that with the `fingerprint`. The terms are `covers` (`exact`, `similar`), `reach`
 (`session`, `subagents`, `workspace`), and `until` (`work`, `withdrawn` or a time) or
 `for_secs`. `grant.withdraw` takes an `id`, or `all`. `approval.resolve` takes the same terms
@@ -92,7 +93,9 @@ A list of operations that need approval comes as the event `grants.proposed`, as
 `items` with `n`, `summary`, `risk`, `reason`, `why` (what the agent says), `similar`,
 `grantable`, and `approval` if a request waits for it. A session has one open list, which
 grows. `grant.answer` repeats `id` and `fingerprint` with `chosen` (each `n` and `covers`)
-and the terms; what was not chosen is not approved. With `later` the list stays and the work
+and the terms, and with `refused` (each `n`) what is refused. Requests that are in neither stay
+open on the same list, which gets a new fingerprint and comes as `grants.proposed` with `rest`.
+A request that a grant covers gets the status `settled`. With `later` the list stays and the work
 goes on. `grants.answered`, `grants.changed` and `grant.used` tell the rest. In a request
 that nobody answered in time, `context.deferred` is true, and the work goes on without it.
 

@@ -220,3 +220,36 @@ fn grants_on_the_command_line() {
     assert_eq!(e.json(&["grant", "withdraw", "--all"])["withdrawn"].as_array().unwrap().len(), 3);
     assert_eq!(e.json(&["grant", "list"]), json!({"grants": [], "waiting": []}));
 }
+
+#[test]
+fn what_is_left_waits_until_it_is_refused() {
+    let steps = json!([
+        {"when": "begin", "step": 0, "tool_calls": sh("touch a.txt")},
+        {"when": "begin", "step": 1, "tool_calls": sh("rm -rf build")},
+        {"text": "The work has ended."}
+    ]);
+    let e = env(steps, "[policy]\napproval_timeout_secs = 1");
+    let sid = e.json(&["session", "create", "one"])["id"].as_str().unwrap().to_string();
+    let id = e.json(&["run", "--session", "one", "--background", "begin"])["id"].as_str().unwrap().to_string();
+    wait("the work", || (e.json(&["task", "show", &id])["state"] == "completed").then_some(()));
+    let waiting = || e.json(&["grant", "list"])["waiting"].clone();
+    assert_eq!(waiting()[0]["items"].as_array().unwrap().len(), 2);
+    let t = Tui::spawn(&e.home(), &e.work(), &["attach", &sid], 110, 50);
+    let s = t.wait("Approve in advance?");
+    assert!(s.contains("1 of 2 chosen") && s.contains("What is not chosen is not refused"), "{s}");
+    pause();
+    t.send("\r");
+    t.wait("1 operations wait for approval: /grants");
+    pause();
+    let left = waiting();
+    assert_eq!((left[0]["items"].as_array().unwrap().len(), &left[0]["items"][0]["risk"]), (1, &json!("R4")));
+    t.line("/grants");
+    t.wait("0 of 1 chosen");
+    pause();
+    t.send("n");
+    t.wait("[-] R4 rm -rf build");
+    t.send("\r");
+    wait("the answer", || (waiting() == json!([])).then_some(()));
+    let r = e.json(&["grant", "report", "--session", "one"]);
+    assert_eq!(r["not_done"][0]["status"], "denied");
+}
