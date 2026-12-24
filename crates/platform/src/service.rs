@@ -1,6 +1,7 @@
 //! Registration with the operating system's service manager, which supervises
 //! the daemon independently of the daemon itself.
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::brand;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -177,10 +178,7 @@ mod imp {
 
     pub fn available() -> Result<String> {
         if !std::path::Path::new("/run/systemd/system").exists() {
-            bail!(
-                "systemd is not running here; use `{} daemon start`, or `daemon run` under another supervisor",
-                brand::BIN_NAME
-            );
+            bail!(Said::new("err.service.no_systemd").with("program", brand::BIN_NAME));
         }
         Ok("systemd".into())
     }
@@ -206,7 +204,7 @@ mod imp {
     pub fn install(o: &InstallOptions) -> Result<String> {
         available()?;
         if o.system && !crate::sys::is_privileged() {
-            bail!("a machine-wide service needs root; run with sudo, or omit --system");
+            bail!(Said::new("err.service.needs_root"));
         }
         let o = &own_program(o)?;
         let path = unit_path(o.system)?;
@@ -225,7 +223,7 @@ mod imp {
     pub fn uninstall(system: bool) -> Result<()> {
         let path = unit_path(system)?;
         if !path.exists() {
-            bail!("the service is not installed ({})", path.display());
+            bail!(Said::new("err.service.not_installed").with("path", path.display()));
         }
         systemctl(system, &["disable", "--now", &unit_name()])?;
         std::fs::remove_file(&path)?;
@@ -266,7 +264,7 @@ mod imp {
     }
 
     pub fn dispatch(_: fn(CancellationToken) -> i32) -> Result<()> {
-        bail!("`service run` is only used by the Windows Service Control Manager")
+        bail!(Said::new("err.service.windows_only"))
     }
 }
 
@@ -304,9 +302,9 @@ mod imp {
     fn mine(system: bool) -> Result<Launchd> {
         available()?;
         match (system, crate::sys::is_privileged()) {
-            (true, false) => bail!("a machine-wide service needs root; run with sudo, or omit --system"),
+            (true, false) => bail!(Said::new("err.service.needs_root")),
             // sudo keeps HOME, so this would end up between two accounts.
-            (false, true) => bail!("a service of root is machine-wide; add --system, or run without sudo"),
+            (false, true) => bail!(Said::new("err.service.root_is_system")),
             _ => place(system),
         }
     }
@@ -315,7 +313,7 @@ mod imp {
     fn account(o: &InstallOptions) -> Result<(PathBuf, Option<u32>)> {
         if !o.system {
             if o.account.is_some() {
-                bail!("--account needs --system; without it the service runs as you");
+                bail!(Said::new("err.service.account_needs_system"));
             }
             return Ok((home()?, None));
         }
@@ -325,7 +323,7 @@ mod imp {
 
     pub fn available() -> Result<String> {
         if !Path::new(LAUNCHCTL).exists() {
-            bail!("{LAUNCHCTL} is missing; use `{} daemon start`", brand::BIN_NAME);
+            bail!(Said::new("err.service.no_launchctl").with("path", LAUNCHCTL).with("program", brand::BIN_NAME));
         }
         Ok("launchd".into())
     }
@@ -482,7 +480,7 @@ mod imp {
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            bail!("the service did not stop within 30 s");
+            bail!(Said::new("err.service.no_stop"));
         }
         Ok(())
     }

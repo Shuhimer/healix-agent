@@ -14,22 +14,24 @@ impl Report {
     }
 }
 
-const GUARDS: &str = "a PreToolUse command that ends with anything but 0 forbids the call; in Claude Code only 2 does";
-
 pub async fn check(app: &App, online: bool) -> Value {
+    // What a program reads stays English.
+    let lang = if app.global.json { healix_core::Lang::En } else { app.lang };
+    let say = |key: &str, args: &[(&str, &str)]| lang.tf(&format!("doctor.{key}"), args);
+    let program = [("program", brand::BIN_NAME)];
     let mut r = Report(vec![]);
     let h = host::info();
     r.add("system", "platform", "ok", format!("{} ({} {})", h.os_version, h.os, h.arch));
-    r.add("system", "host", "ok", format!("{}, {} CPUs", h.hostname, h.cpus));
+    r.add("system", "host", "ok", say("cpus", &[("host", &h.hostname), ("n", &h.cpus.to_string())]));
     let who = format!(
         "{}{}",
         sys::username(),
-        if h.privileged { ", privileged: every action has full system access" } else { "" }
+        if h.privileged { say("privileged", &[]) } else { String::new() }
     );
     r.add("system", "account", if h.privileged { "warn" } else { "ok" }, who);
     r.add("system", "executable", "ok", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
 
-    r.add("system", "updates", "ok", crate::update::status(app));
+    r.add("system", "updates", "ok", crate::update::status(app, lang));
 
     let tty = std::io::stdout().is_terminal();
     let (w, ht) = crossterm::terminal::size().unwrap_or((0, 0));
@@ -37,7 +39,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         "terminal",
         "terminal",
         if tty { "ok" } else { "warn" },
-        if tty { format!("{w}x{ht}") } else { "output is not a terminal".into() },
+        if tty { format!("{w}x{ht}") } else { say("no_terminal", &[]) },
     );
     let utf8 = cfg!(windows)
         || ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -49,7 +51,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         "terminal",
         "character set",
         if utf8 { "ok" } else { "warn" },
-        if utf8 { "UTF-8" } else { "the locale is not UTF-8; Korean and box characters may be shown wrong" },
+        if utf8 { "UTF-8".into() } else { say("not_utf8", &[]) },
     );
     r.add(
         "terminal",
@@ -58,17 +60,17 @@ pub async fn check(app: &App, online: bool) -> Value {
         format!(
             "{} ({})",
             app.lang.code(),
-            if app.config.language.interface == "auto" { "from the system" } else { "configured" }
+            say(if app.config.language.interface == "auto" { "from_system" } else { "configured" }, &[])
         ),
     );
 
     let shells = Shell::discover();
     let names: Vec<&str> = shells.iter().map(|s| s.name).collect();
     match Shell::select(&app.config.execution.shell) {
-        Ok(s) => r.add("tools", "shell", "ok", format!("{} (found: {})", s.name, names.join(", "))),
-        Err(e) => r.add("tools", "shell", "fail", e.to_string()),
+        Ok(s) => r.add("tools", "shell", "ok", say("shell", &[("shell", s.name), ("all", &names.join(", "))])),
+        Err(e) => r.add("tools", "shell", "fail", view::error(&e)),
     }
-    for (t, why) in [("git", "worktrees and change status"), ("ssh", "SSH remotes"), ("kubectl", "Kubernetes remotes")]
+    for (t, why) in [("git", "for_git"), ("ssh", "for_ssh"), ("kubectl", "for_kubectl")]
     {
         let found = which(t);
         let kube = app.config.remotes.values().any(|r| r.transport == healix_core::config::RemoteTransport::Kubernetes);
@@ -83,14 +85,14 @@ pub async fn check(app: &App, online: bool) -> Value {
             "tools",
             t,
             status,
-            found.map_or_else(|| format!("not found; needed for {why}"), |p| p.display().to_string()),
+            found.map_or_else(|| say("not_found", &[("why", &say(why, &[]))]), |p| p.display().to_string()),
         );
     }
 
     let f = app.paths.config_file();
     let problems = app.config.validate();
     let detail = if !f.exists() {
-        format!("{} does not exist; run `{} init`", f.display(), brand::BIN_NAME)
+        say("no_file", &[("file", &f.display().to_string()), ("program", brand::BIN_NAME)])
     } else if problems.is_empty() {
         f.display().to_string()
     } else {
@@ -115,12 +117,13 @@ pub async fn check(app: &App, online: bool) -> Value {
     if let Ok(m) = f.metadata() {
         use std::os::unix::fs::MetadataExt;
         if m.mode() & 0o077 != 0 {
-            r.add("configuration", "permissions", "warn", format!("other accounts can read {}", f.display()));
+            r.add("configuration", "permissions", "warn", say("readable", &[("file", &f.display().to_string())]));
         }
     }
     match app.db().and_then(|db| Ok((db.integrity()?, db.verify_audit()?, db.schema_version()?))) {
         Ok((p, a, v)) if p.is_empty() && a.is_ok() => {
-            r.add("storage", "database", "ok", format!("schema {v}, {} audit records", a.unwrap_or(0)))
+            let n = a.unwrap_or(0).to_string();
+            r.add("storage", "database", "ok", say("schema", &[("version", &v.to_string()), ("n", &n)]))
         }
         Ok((p, a, _)) => r.add(
             "storage",
@@ -129,7 +132,7 @@ pub async fn check(app: &App, online: bool) -> Value {
             format!(
                 "{} {}",
                 p.join("; "),
-                a.err().map(|n| format!("audit log altered at record {n}")).unwrap_or_default()
+                a.err().map(|n| say("altered", &[("record", &n.to_string())])).unwrap_or_default()
             ),
         ),
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
@@ -141,14 +144,17 @@ pub async fn check(app: &App, online: bool) -> Value {
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
             let why = match &p.problem {
                 Some(e) => e.clone(),
-                None => format!("do not run ({}): {}; see `{} hooks`", state.name(), p.events(), brand::BIN_NAME),
+                None => {
+                    let why = lang.t(&format!("hooks.state.{}", state.name()));
+                    say("hooks_unused", &[("why", &why), ("events", &p.events()), ("program", brand::BIN_NAME)])
+                }
             };
             r.add("configuration", "hooks of this project", "warn", why);
         }
         let own = app.config.shared.hooks.get("PreToolUse").into_iter().flatten();
         let mut all = own.chain(p.hooks.iter().filter(|h| h.event == "PreToolUse").map(|h| &h.group));
         if all.any(|g| g.hooks.iter().any(|h| h.kind == "command")) {
-            r.add("configuration", "hooks before calls", "info", GUARDS);
+            r.add("configuration", "hooks before calls", "info", say("guards", &[]));
         }
     }
     for (n, d) in [("data directory", &app.paths.data_dir), ("log directory", &app.paths.log_dir)] {
@@ -167,7 +173,7 @@ pub async fn check(app: &App, online: bool) -> Value {
             "model",
             "provider",
             "warn",
-            format!("none is configured; monitors and incidents work without one. Run `{} init`", brand::BIN_NAME),
+            say("no_provider", &program),
         );
     }
     #[cfg(unix)]
@@ -178,14 +184,14 @@ pub async fn check(app: &App, online: bool) -> Value {
         let mut keys = app.config.providers.values().filter_map(|p| p.api_key.as_deref());
         if open && keys.any(healix_core::secret::is_key) {
             let f = f.display();
-            r.add("config", "keys", "warn", format!("others on this computer can read the keys: chmod 600 {f}"));
+            r.add("config", "keys", "warn", say("open_keys", &[("file", &f.to_string())]));
         }
     }
     for (n, p) in &app.config.providers {
         if online {
             let t = crate::local::test_provider(app, n).await;
             let (s, d) = if t["ok"] == true {
-                ("ok", format!("{} answered in {} ms", view::cell(&t["model"]), t["total_ms"]))
+                ("ok", say("answered", &[("model", &view::cell(&t["model"])), ("ms", &t["total_ms"].to_string())]))
             } else {
                 ("fail", view::cell(&t["error"]))
             };
@@ -194,30 +200,33 @@ pub async fn check(app: &App, online: bool) -> Value {
         }
         match p.api_key.as_ref().map(|k| healix_core::secret::resolve_key(k)) {
             Some(Err(e)) => r.add("model", n, "fail", e.to_string()),
-            _ => r.add("model", n, "ok", format!("{} (not contacted; use --online)", p.address())),
+            _ => r.add("model", n, "ok", say("not_contacted", &[("address", &p.address())])),
         }
     }
 
     if app.daemon_running().await {
-        r.add("daemon", "daemon", "ok", "running");
+        r.add("daemon", "daemon", "ok", lang.word("dash.state", "running"));
     } else {
         r.add(
             "daemon",
             "daemon",
             "info",
-            format!("not running; `{} daemon start` keeps work going in the background", brand::BIN_NAME),
+            say("daemon_off", &program),
         );
     }
     match service::available() {
         Ok(m) => {
             let s = service::status(false).ok().filter(|s| s.installed).or_else(|| service::status(true).ok());
             let d = s.map_or_else(
-                || "not installed".into(),
-                |s| if s.installed { s.detail } else { "service not installed".into() },
+                || lang.word("dash.state", "not installed"),
+                |s| if s.installed { s.detail } else { say("no_service", &[]) },
             );
             r.add("daemon", "service manager", "ok", format!("{m}, {d}"));
         }
-        Err(e) => r.add("daemon", "service manager", "info", e.to_string()),
+        Err(e) => {
+            let why = if lang == healix_core::Lang::En { e.to_string() } else { view::error(&e) };
+            r.add("daemon", "service manager", "info", why)
+        }
     }
     let ok = r.0.iter().all(|c| c["status"] != "fail");
     json!({"ok": ok, "version": brand::VERSION, "checks": r.0})
@@ -230,15 +239,16 @@ pub fn text(v: &Value) -> String {
         let a = c["area"].as_str().unwrap_or("");
         if a != area {
             area = a;
-            out.push(view::bold(a));
+            out.push(view::bold(&view::screen().word("doctor.area", a)));
         }
         let mark = match c["status"].as_str() {
-            Some("ok") => view::green("ok  "),
-            Some("warn") => view::yellow("warn"),
-            Some("fail") => view::red("FAIL"),
-            _ => view::dim("info"),
+            Some("ok") => view::green(&view::t("doctor.mark.ok")),
+            Some("warn") => view::yellow(&view::t("doctor.mark.warn")),
+            Some("fail") => view::red(&view::t("doctor.mark.fail")),
+            _ => view::dim(&view::t("doctor.mark.info")),
         };
-        out.push(format!("  {mark}  {:<16} {}", view::cell(&c["check"]), view::cell(&c["detail"])));
+        let name = view::screen().word("doctor.check", &view::cell(&c["check"]));
+        out.push(format!("  {mark}  {} {}", healix_core::text::pad(&name, 16), view::cell(&c["detail"])));
     }
     out.join("\n")
 }

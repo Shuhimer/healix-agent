@@ -80,8 +80,9 @@ impl Shell {
         match i {
             Some(i) => Ok(all.swap_remove(i)),
             None => anyhow::bail!(
-                "shell {preference:?} is not available; found: {}",
-                all.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+                healix_core::i18n::Said::new("err.shell_missing")
+                    .with("name", format!("{preference:?}"))
+                    .with("found", all.iter().map(|s| s.name).collect::<Vec<_>>().join(", "))
             ),
         }
     }

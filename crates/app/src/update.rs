@@ -159,24 +159,26 @@ fn mode(app: &App) -> (UpdateMode, String) {
     }
     let m = app.config.updates.mode;
     match Npm::here() {
-        None => (UpdateMode::Off, view::t("update.not_from_npm")),
+        None => (UpdateMode::Off, "update.not_from_npm".into()),
         Some(n) if !n.global && matches!(m, UpdateMode::Auto | UpdateMode::Ask) => {
-            (UpdateMode::Notify, view::t("update.no_right"))
+            (UpdateMode::Notify, "update.no_right".into())
         }
         Some(_) => (m, format!("{}.updates.mode", healix_core::settings::OWN)),
     }
 }
 
 /// For `doctor`.
-pub fn status(app: &App) -> String {
+pub fn status(app: &App, lang: healix_core::Lang) -> String {
     let (m, why) = mode(app);
+    // A key of ours, or the name of a setting or variable, which stays.
+    let why = lang.t(&why);
     let s = state(app);
     let found = if newer(&s.latest, brand::VERSION) {
-        view::tf("update.available_suffix", &[("version", &s.latest)])
+        lang.tf("update.available_suffix", &[("version", &s.latest)])
     } else {
         String::new()
     };
-    format!("{} ({why}){found}", json!(m).as_str().unwrap_or(""))
+    format!("{} ({why}){found}", lang.word("said", json!(m).as_str().unwrap_or("")))
 }
 
 /// The version to install instead of this one, if there is one.
