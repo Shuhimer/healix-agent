@@ -230,6 +230,23 @@ impl PolicyEngine {
         self.path_denied(p) || self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.read_denied(p))
     }
 
+    /// Whether a file may go into the instructions, where nobody is asked.
+    /// `own`: the person's own file names it.
+    pub fn may_quote(&self, p: &Path, workspace: &Path, own: bool) -> bool {
+        let inside = || self.work_places(normalize(workspace)).iter().any(|d| is_under(&normalize(p), d));
+        let a = Assessment::new(Risk::R0, "").reads(p.into());
+        let free = |r: &Rules| r.denies("read", &a).is_none() && r.asks("read", &a).is_none();
+        !self.path_denied(p)
+            && (own || !self.config.policy.restrict_reads || inside())
+            && self.rules(workspace).as_ref().as_ref().is_ok_and(free)
+    }
+
+    /// The workspace and what the settings add to it.
+    fn work_places(&self, workspace: PathBuf) -> Vec<PathBuf> {
+        let more = self.config.policy.write_paths.iter().map(|p| normalize(p));
+        more.chain([workspace]).collect()
+    }
+
     /// Whether a rule forbids to contact this host.
     pub fn host_denied(&self, tool: &str, host: &str, workspace: &Path) -> bool {
         let a = Assessment::new(Risk::R1, "").target(host);
@@ -323,8 +340,7 @@ impl PolicyEngine {
         let ws = normalize(workspace);
         let mut risk = a.risk;
         let mut reason = a.reason.clone();
-        let mut allowed: Vec<PathBuf> = self.config.policy.write_paths.iter().map(|p| normalize(p)).collect();
-        allowed.push(ws);
+        let allowed = self.work_places(ws);
         for p in a.writes.iter().map(|p| normalize(p)) {
             if self.is_protected(&p) {
                 return deny(format!("{} belongs to {} itself", p.display(), brand::DISPLAY_NAME));

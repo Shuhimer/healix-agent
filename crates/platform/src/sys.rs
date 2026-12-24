@@ -200,6 +200,21 @@ pub fn uid_of(_: &str) -> Option<u32> {
     None
 }
 
+/// Whether two directories belong to the same account, as far as the system
+/// tells.
+pub fn same_owner(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.uid() == b.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
 /// Whether an account is the one this process runs as.
 pub fn same_user(uid: u32) -> bool {
     #[cfg(unix)]

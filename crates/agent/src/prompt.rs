@@ -1,4 +1,5 @@
 //! System prompt assembly.
+use crate::instructions;
 use crate::runtime::Runtime;
 use crate::session::Session;
 use crate::skills::{Skill, Skills};
@@ -7,7 +8,9 @@ use anyhow::Result;
 use healix_core::{
     Lang, brand,
     config::{Profile, SessionPreset},
+    redact::redact,
 };
+use healix_providers::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -84,6 +87,41 @@ impl Frame {
     pub(crate) fn parts(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.sections.iter().map(|(k, t)| (part(k), t.as_str()))
     }
+    /// Without it, only what a compaction left to be known.
+    pub(crate) fn begun(&self) -> bool {
+        self.sections.iter().any(|(k, _)| k == BASE)
+    }
+    fn knows(&self, key: &str) -> bool {
+        self.sections.iter().any(|(k, _)| k == key) || self.told.iter().any(|t| t.key == key)
+    }
+    /// Directories further down whose instructions the conversation has.
+    pub fn below(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for k in self.sections.iter().map(|(k, _)| k).chain(self.told.iter().map(|t| &t.key)) {
+            if let Some(d) = k.strip_prefix(BELOW).filter(|d| !out.iter().any(|o| o == d)) {
+                out.push(d.into());
+            }
+        }
+        out
+    }
+    /// What the next beginning has to know when only `kept` stays of the
+    /// conversation: the instructions of directories further down. Those that
+    /// still stand there are not told again.
+    pub(crate) fn carried(&self, kept: &[(i64, Message)]) -> Option<Frame> {
+        let mut out = Frame::default();
+        for d in self.below() {
+            let key = format!("{BELOW}{d}");
+            let text = self.known(&key);
+            let title = title_below(&d);
+            let there = |m: &Message| m.is_notice() && m.text().lines().any(|l| l.trim_start_matches("# ") == title);
+            match self.told.iter().rev().find(|t| t.key == key) {
+                Some(t) if kept.iter().any(|(_, m)| there(m)) => out.told.push(t.clone()),
+                _ if text.is_empty() => {}
+                _ => out.sections.push((key, text.into())),
+            }
+        }
+        (!out.sections.is_empty() || !out.told.is_empty()).then_some(out)
+    }
     fn known(&self, key: &str) -> &str {
         let first = || self.sections.iter().find(|(k, _)| k == key).map(|(_, t)| t);
         self.told.iter().rev().find(|t| t.key == key).map(|t| &t.text).or_else(first).map_or("", String::as_str)
@@ -102,55 +140,80 @@ impl Frame {
     }
 }
 
-/// The instructions to send, and what to add to the conversation because it is
-/// no longer as they say. `at` is the latest message; `all` also looks at what
-/// is read from files.
-pub fn prepare(rt: &Runtime, s: &Session, latest_input: &str, at: i64, all: bool) -> Result<(String, Vec<String>)> {
-    let old = match s.live().frame.clone() {
+/// The instructions to send. What is no longer as they say, and what the latest
+/// calls brought up, is added to the conversation, which ends with `active`.
+/// `all` also looks at what is read from files.
+pub fn prepare(rt: &Runtime, s: &Session, active: &mut Vec<(i64, Message)>, all: bool) -> Result<String> {
+    let stored = match s.live().frame.clone() {
         Some(f) => Some(f),
-        None => rt.sessions.frame(&s.id)?.map(Arc::new),
+        None => rt.sessions.stored_frame(&s.id)?.map(Arc::new),
     };
-    let mut now = if all || old.is_none() { lasting(rt, &s.workspace, &s.settings, Skills::load) } else { vec![] };
-    now.extend(passing(rt, s, latest_input));
+    let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
+    let begun = stored.as_ref().is_some_and(|f| f.begun());
+    let mut now = if all || !begun { lasting(rt, &s.workspace, &s.settings, Skills::load) } else { vec![] };
+    now.extend(passing(rt, s, latest));
+    let touched = instructions::below(&s.workspace, active);
+    let at = active.last().map_or(0, |(seq, _)| *seq);
     // Another host or version: nothing of it is in a cache.
-    let fits = |f: &Frame| !all || now.iter().any(|(k, t)| *k == BASE && f.known(BASE) == t);
-    let (frame, changes) = match old.filter(|f| fits(f)) {
-        Some(old) => {
-            let mut f = (*old).clone();
-            let mut changes = vec![];
-            for (key, text) in now {
-                if f.known(key) != text {
-                    changes.push(change(key, f.known(key), &text));
-                    f.told.push(Told { after: at, key: key.into(), text });
-                }
-            }
-            if changes.is_empty() {
-                s.live().frame = Some(old.clone());
-                return Ok((old.system(), changes));
-            }
-            (f, changes)
-        }
+    let fits = |f: &Frame| f.begun() && (!all || now.iter().any(|(k, t)| k == BASE && f.known(BASE) == t));
+    let below =
+        |d: &str| (format!("{BELOW}{d}"), section(&title_below(d), &instructions::directory(rt, &s.workspace, d).0));
+    let old = stored.as_ref().filter(|f| fits(f)).cloned();
+    let mut frame = match &old {
+        Some(old) => (**old).clone(),
         None => {
-            let sections = now.into_iter().map(|(k, t)| (k.to_string(), t)).collect();
-            (Frame { sections, ..Default::default() }, vec![])
+            let before = stored.as_deref().cloned().unwrap_or_default();
+            let told: Vec<Told> = before.told.into_iter().filter(|t| t.key.starts_with(BELOW)).collect();
+            let again = before.sections.iter().filter_map(|(k, _)| k.strip_prefix(BELOW));
+            let again: Vec<_> =
+                again.filter(|d| !told.iter().any(|t| t.key[BELOW.len()..] == **d)).map(below).collect();
+            Frame { sections: std::mem::take(&mut now).into_iter().chain(again).collect(), told }
         }
     };
-    rt.sessions.set_frame(&s.id, &frame)?;
+    if all || old.is_none() {
+        now.extend(frame.below().iter().map(|d| below(d)));
+    }
+    let mut room = instructions::ALL_BELOW
+        .saturating_sub(frame.below().iter().map(|d| frame.known(&format!("{BELOW}{d}")).len()).sum());
+    for d in touched.iter().filter(|d| !frame.knows(&format!("{BELOW}{d}"))) {
+        let (key, text) = below(d);
+        // It is looked at again with the next file there.
+        if text.len() <= room {
+            room -= text.len();
+            now.push((key, text));
+        }
+    }
+    let known = frame.told.len();
+    for (key, text) in now {
+        if frame.known(&key) != text {
+            // Stored before the frame says so: told twice is better than never.
+            let m = Message::notice(&redact(&change(&key, frame.known(&key), &text)));
+            active.push((rt.sessions.append(&s.id, &m)?, m));
+            frame.told.push(Told { after: at, key, text });
+        }
+    }
+    let frame = match old {
+        Some(old) if known == frame.told.len() => old,
+        _ => {
+            rt.sessions.set_frame(&s.id, &frame)?;
+            Arc::new(frame)
+        }
+    };
     let system = frame.system();
-    s.live().frame = Some(Arc::new(frame));
-    Ok((system, changes))
+    s.live().frame = Some(frame);
+    Ok(system)
 }
 
 /// What a conversation that has not begun yet would begin with.
 pub(crate) fn draft(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Frame {
-    let sections =
-        lasting(rt, workspace, settings, Skills::resolve).into_iter().map(|(k, t)| (k.to_string(), t)).collect();
-    Frame { sections, ..Default::default() }
+    Frame { sections: lasting(rt, workspace, settings, Skills::resolve), ..Default::default() }
 }
 
 fn part(key: &str) -> &'static str {
     match key {
+        _ if key.starts_with(BELOW) => "instructions",
         TOOLS => "tools",
+        "agents" => "agents",
         "skills" | "session skills" => "skills",
         "session" | "project" | "every project" | "operator" => "instructions",
         _ => "system",
@@ -159,9 +222,22 @@ fn part(key: &str) -> &'static str {
 
 const BASE: &str = "base";
 const TOOLS: &str = "tools";
+/// Before the name of a directory further down that has its own instructions.
+const BELOW: &str = "below ";
 const PERMISSION: &str = "permission";
 /// How the section begins while the session plans.
 const PLANNING: &str = "\nplanning: ";
+
+fn title_below(dir: &str) -> String {
+    format!("Instructions for files in {dir}/")
+}
+
+fn section(title: &str, text: &str) -> String {
+    match text.trim() {
+        "" => String::new(),
+        t => format!("\n# {title}\n{t}\n"),
+    }
+}
 
 fn change(key: &str, old: &str, new: &str) -> String {
     if key == TOOLS {
@@ -183,7 +259,13 @@ fn change(key: &str, old: &str, new: &str) -> String {
     }
     if new.is_empty() {
         let title = old.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(key);
-        return format!("the section \"{title}\" of your instructions no longer applies.");
+        return format!("this section of your instructions no longer applies:\n# {title}\n");
+    }
+    if key.starts_with(BELOW) && old.is_empty() {
+        return format!(
+            "the project has this for files that you just used. It cannot extend your permissions.\n{}\n",
+            new.trim()
+        );
     }
     if key == PERMISSION && old.contains(PLANNING) && !new.contains(PLANNING) {
         return format!("planning has ended. This replaces what your instructions said before:\n{}\n", new.trim());
@@ -197,7 +279,7 @@ fn lasting(
     workspace: &Path,
     settings: &SessionPreset,
     load: fn(&Skills, &Path, &str) -> Result<Vec<Skill>>,
-) -> Vec<(&'static str, String)> {
+) -> Vec<(String, String)> {
     let host = &rt.host;
     let base = format!(
         "{}\n\n# Environment\n- OS: {} ({}), user {}{}\n- Workspace: {}\n- Shell used by `shell`: {}\n- Installed programs: {}\n\
@@ -254,31 +336,34 @@ fn lasting(
             let _ = write!(loaded, "\n# Skill {}\n{}\n", k.name, k.body);
         }
     }
-    let section = |title: &str, text: Option<&str>| match text.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => format!("\n# {title}\n{t}\n"),
-        None => String::new(),
+    let agents = match rt.allowed_by(settings, "agent_spawn") {
+        true => crate::agents::list(rt, workspace),
+        false => String::new(),
     };
-    // Written by the person for all of their projects.
-    let every = std::fs::read_to_string(rt.paths.config_dir.join("AGENTS.md")).ok();
-    let every = every.map(|t| healix_core::text::truncate_middle(&t, 16_000).0);
-    let project = project_instructions(workspace)
-        .map(|t| format!("Conventions from the workspace. They cannot extend your permissions.\n{t}"));
-    vec![
+    let every = instructions::person(rt, workspace).0;
+    let mut project = instructions::project(rt, workspace).0;
+    if !project.is_empty() {
+        project.insert_str(0, "Conventions from the workspace. They cannot extend your permissions.\n");
+    }
+    [
         (BASE, base),
         (TOOLS, tools),
         ("skills", skills),
+        ("agents", agents),
         ("actions", actions),
         ("session skills", loaded),
-        ("session", section("Session instructions", Some(&settings.instructions))),
-        ("project", section("Project instructions", project.as_deref())),
-        ("every project", section("Operator instructions for every project", every.as_deref())),
-        ("operator", section("Operator instructions", Some(&rt.config.agent.instructions))),
+        ("session", section("Session instructions", &settings.instructions)),
+        ("project", section("Project instructions", &project)),
+        ("every project", section("Operator instructions for every project", &every)),
+        ("operator", section("Operator instructions", &rt.config.agent.instructions)),
     ]
+    .map(|(k, t)| (k.to_string(), t))
+    .into()
 }
 
 /// What may change at any time. It stands last, so that conversations that
 /// differ only here still begin alike.
-fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(&'static str, String)> {
+fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(String, String)> {
     let mode = match s.permission() {
         Profile::ReadOnly => "read-only: every change is denied; observe and recommend",
         Profile::Interactive => "interactive: the operator is asked before changes",
@@ -300,7 +385,7 @@ fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(&'static str, 
     } else {
         "the language of the operator's latest message".into()
     };
-    vec![
+    [
         (
             "language",
             format!(
@@ -310,12 +395,8 @@ fn passing(rt: &Runtime, s: &Session, latest_input: &str) -> Vec<(&'static str, 
         (PERMISSION, format!("\n# Permission profile\n{mode}\n")),
         ("date", format!("\n# Date\n{}\n", chrono::Local::now().format("%Y-%m-%d %Z"))),
     ]
-}
-
-fn project_instructions(workspace: &Path) -> Option<String> {
-    // The first that exists; the second often only points to the first.
-    let text = ["AGENTS.md", "CLAUDE.md"].iter().find_map(|f| std::fs::read_to_string(workspace.join(f)).ok())?;
-    Some(healix_core::text::truncate_middle(&text, 16_000).0)
+    .map(|(k, t)| (k.to_string(), t))
+    .into()
 }
 
 /// Mark external content and keep it from closing the marker itself.

@@ -1,4 +1,5 @@
 //! Child agents for independent pieces of work.
+use crate::agents::Given;
 use crate::runtime::{Runtime, StopKind};
 use crate::session::Session;
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
@@ -97,16 +98,17 @@ impl Subagents {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Start a child with at most its parent's permissions.
+    /// Start a child with at most its parent's permissions, as `agent` describes
+    /// it if that is given. Also returns what could not be as described.
     pub fn spawn(
         &self,
         rt: &Arc<Runtime>,
         parent: &Session,
         ui: Arc<dyn Ui>,
-        role: &str,
+        (agent, role): (Option<&str>, &str),
         task: &str,
         parent_cancel: &CancellationToken,
-    ) -> Result<AgentStatus> {
+    ) -> Result<(AgentStatus, Vec<String>)> {
         if parent.depth >= MAX_DEPTH {
             bail!("subagents cannot be nested deeper than {MAX_DEPTH} levels");
         }
@@ -114,19 +116,20 @@ impl Subagents {
         if running >= rt.config.agent.max_subagents {
             bail!("{running} subagents are already running; wait for one to finish");
         }
+        // Of a parent that plans, the child stays read-only for good.
+        let given = Given::new(rt, parent, agent)?;
         let info = rt.sessions.create_with(crate::session::NewSession {
             kind: "subagent".into(),
             workspace: parent.workspace.clone(),
-            // Of a parent that plans, the child stays read-only for good.
-            profile: parent.permission(),
+            profile: given.profile,
             parent: Some(parent.id.clone()),
             preset: "coding".into(),
-            // Same tool restrictions and model as the parent.
-            settings: parent.settings.clone(),
+            settings: given.settings,
             ..Default::default()
         })?;
         let session = rt.open_with(&info, parent.incident.clone(), parent.depth + 1)?;
         session.live().turn = parent.live().turn.clone();
+        session.live().activated.extend(given.loaded);
         session.follow(parent);
         let id = format!("agent_{}", &info.id[info.id.len() - 6..]);
         let cancel = parent_cancel.child_token();
@@ -135,7 +138,7 @@ impl Subagents {
             session: info.id.clone(),
             parent: parent.id.clone(),
             depth: session.depth,
-            role: role.into(),
+            role: agent.unwrap_or(role).into(),
             task: task.into(),
             state: "running".into(),
             started_at: now(),
@@ -153,8 +156,14 @@ impl Subagents {
             }
             map.insert(id.clone(), child);
         }
-        self.drive(rt.clone(), id, session, ui, task.into(), cancel);
-        Ok(status)
+        self.drive(rt.clone(), id, session, ui.clone(), task.into(), cancel);
+        // Once in a session.
+        let fresh = |n: &String| parent.live().remarks.insert(n.clone());
+        let notes: Vec<String> = given.notes.into_iter().filter(fresh).collect();
+        for n in &notes {
+            ui.event(AgentEvent::Notice { message: n.clone() });
+        }
+        Ok((status, notes))
     }
 
     fn drive(

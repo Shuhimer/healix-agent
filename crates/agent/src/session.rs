@@ -79,6 +79,8 @@ pub struct Live {
     pub turn: Option<Turn>,
     /// Whether the hooks for the start have run.
     pub greeted: bool,
+    /// What was said about descriptions of subagents.
+    pub remarks: HashSet<String>,
     /// Changes the profile while a task runs.
     pub permission: Option<Profile>,
     /// Edits of files in the workspace need no approval, as if a person had
@@ -427,6 +429,10 @@ impl Sessions {
 
     /// The instructions the conversation began with, if it has begun.
     pub fn frame(&self, id: &str) -> Result<Option<Frame>> {
+        Ok(self.stored_frame(id)?.filter(Frame::begun))
+    }
+    /// Also what is only kept for the next beginning.
+    pub(crate) fn stored_frame(&self, id: &str) -> Result<Option<Frame>> {
         let row = self.db.row("SELECT frame FROM sessions WHERE id=?1", [id])?;
         Ok(row.and_then(|r| serde_json::from_str(r["frame"].as_str()?).ok()))
     }
@@ -441,8 +447,10 @@ impl Sessions {
     }
 
     /// Move everything up to `last_seq` out of the active context. `seen` is
-    /// the latest message that the summary was made from.
-    pub fn compact(&self, id: &str, last_seq: i64, seen: i64, summary: &str) -> Result<()> {
+    /// the latest message that the summary was made from, `next` what the new
+    /// beginning has to know of the old one.
+    pub fn compact(&self, id: &str, last_seq: i64, seen: i64, summary: &str, next: Option<Frame>) -> Result<()> {
+        let next = next.map_or(Ok(String::new()), |f| serde_json::to_string(&f))?;
         self.db.tx(|c| {
             let there: bool = c.query_row(
                 "SELECT count(*)>0 FROM messages WHERE session_id=?1 AND seq=?2 AND active=1 AND rewound IS NULL",
@@ -460,7 +468,7 @@ impl Sessions {
             )?;
             c.execute("UPDATE messages SET active=0 WHERE session_id=?1 AND seq<=?2", params![id, last_seq])?;
             // The beginning is new anyway, so what changed since can go in.
-            c.execute("UPDATE sessions SET summary=?2, frame='' WHERE id=?1", params![id, summary])?;
+            c.execute("UPDATE sessions SET summary=?2, frame=?3 WHERE id=?1", params![id, summary, next])?;
             Ok(())
         })
     }
@@ -488,7 +496,7 @@ impl Sessions {
             return Ok(new);
         }
         let end = if busy { self.open_step(&s.id)? } else { None }.unwrap_or(i64::MAX);
-        let frame = match self.frame(&s.id)? {
+        let frame = match self.stored_frame(&s.id)? {
             Some(f) => serde_json::to_string(&f.copied())?,
             None => String::new(),
         };
