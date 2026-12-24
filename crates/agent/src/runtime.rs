@@ -3,7 +3,7 @@ use crate::context;
 use crate::external::External;
 use crate::mcp::Mcp;
 use crate::policy::{Decision, PolicyEngine, Risk};
-use crate::session::{Live, Session, SessionInfo, Sessions};
+use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
@@ -168,11 +168,7 @@ impl Runtime {
     /// Prepare a stored session for use, repairing an interrupted turn.
     pub fn open_with(&self, info: &SessionInfo, incident: Option<String>, depth: u8) -> Result<Arc<Session>> {
         self.sessions.repair(&info.id)?;
-        let mut live = Live::default();
-        if let Some(c) = self.sessions.load_checkpoint(&info.id)? {
-            let names = c["state"]["activated"].as_array().into_iter().flatten();
-            live.activated.extend(names.filter_map(|v| v.as_str().map(String::from)));
-        }
+        let live = Live { activated: self.sessions.loaded(&info.id)?, ..Default::default() };
         Ok(Arc::new(Session {
             id: info.id.clone(),
             workspace: info.workspace.clone().into(),
@@ -372,12 +368,15 @@ impl Runtime {
                 m.refuse_images();
             }
             let messages = context::assemble(&self.sessions.get(&s.id)?, &active);
-            let context_tokens = context::tokens(&messages, caps.images) + text::estimate_tokens(&system);
+            // At a limit the list stays, for the same reason.
+            let tools = if bare { vec![] } else { self.tool_specs(s) };
+            let estimate = context::tokens(&messages, caps.images)
+                + text::estimate_tokens(&system)
+                + tools.iter().map(context::tool_tokens).sum::<usize>();
             let req = ChatRequest {
                 images: self.sessions.images(&s.id, &messages)?,
                 system,
-                // At a limit the list stays, for the same reason.
-                tools: if bare { vec![] } else { self.tool_specs(s) },
+                tools,
                 messages,
                 ongoing: true,
                 max_output_tokens: s.settings.max_output_tokens,
@@ -475,7 +474,8 @@ impl Runtime {
                 input: out.input_tokens,
                 output: out.output_tokens,
                 step: resp.usage,
-                context_tokens,
+                // As the service counted, if it did.
+                context_tokens: if resp.usage.input > 0 { resp.usage.input as usize } else { estimate },
                 context_window: caps.context_window,
             });
             if limit.is_some() && !bare && resp.text.trim().is_empty() && !resp.tool_calls.is_empty() {
@@ -569,22 +569,33 @@ impl Runtime {
     /// Whether this session may use a tool: the operator's policy first, then
     /// the session's own restrictions.
     pub fn tool_allowed(&self, s: &Session, tool: &str) -> bool {
+        self.allowed_by(&s.settings, tool)
+    }
+    pub(crate) fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
         let hit =
             |l: &[String]| l.iter().any(|p| globset::Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
         self.policy.tool_available(tool)
-            && (s.settings.tools.is_empty() || hit(&s.settings.tools))
-            && !hit(&s.settings.deny_tools)
+            && (settings.tools.is_empty() || hit(&settings.tools))
+            && !hit(&settings.deny_tools)
     }
 
     /// Those that are always there, then the loaded ones in their order.
     pub(crate) fn tool_specs(&self, s: &Session) -> Vec<healix_providers::ToolSpec> {
         let on = s.live().activated.clone();
-        let all = self.registry.all(&s.workspace);
+        self.specs_with(&s.workspace, &s.settings, &on)
+    }
+    pub(crate) fn specs_with(
+        &self,
+        workspace: &Path,
+        settings: &healix_core::config::SessionPreset,
+        on: &Loaded,
+    ) -> Vec<healix_providers::ToolSpec> {
+        let all = self.registry.all(workspace);
         let loaded = on.names().iter().filter_map(|n| all.iter().find(|t| !t.core && t.name == *n));
         all.iter()
             .filter(|t| t.core)
             .chain(loaded)
-            .filter(|t| self.tool_allowed(s, &t.name))
+            .filter(|t| self.allowed_by(settings, &t.name))
             .map(|t| t.spec())
             .collect()
     }

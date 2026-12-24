@@ -1,10 +1,15 @@
 //! Keeping the conversation within the model's context window.
+use crate::prompt;
 use crate::runtime::Runtime;
 use crate::session::{Session, SessionInfo};
 use anyhow::Result;
 use healix_core::text::{estimate_tokens, truncate_middle};
-use healix_providers::{ChatRequest, Message, ProviderError};
+use healix_providers::{ChatRequest, Message, ProviderError, ToolSpec};
+use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// The messages to send: the summary of earlier work, then recent messages.
@@ -26,6 +31,115 @@ pub fn tokens(messages: &[Message], images: bool) -> usize {
     let all: usize = messages.iter().map(Message::estimate_tokens).sum();
     let shown = messages.iter().flat_map(|m| m.images()).filter(|i| !i.refused);
     if images { all } else { all - shown.map(|i| i.estimate_tokens()).sum::<usize>() }
+}
+
+/// What the description of a tool takes in every request.
+pub fn tool_tokens(t: &ToolSpec) -> usize {
+    estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string())
+}
+
+/// What takes the room of the model, as estimates.
+#[derive(Debug, Default, Serialize)]
+pub struct Usage {
+    /// Parts in the order in which they are sent; those that take nothing are
+    /// left out.
+    pub parts: Vec<Part>,
+    /// Each MCP server with the number of its loaded tools; together the part `mcp`.
+    pub mcp: Vec<McpPart>,
+    pub total: usize,
+    pub window: usize,
+    /// Kept free for the answer.
+    pub reserved: usize,
+    /// The conversation is shortened when all of this takes so much.
+    pub shorten_at: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct Part {
+    pub part: &'static str,
+    pub tokens: usize,
+}
+#[derive(Debug, Serialize)]
+pub struct McpPart {
+    pub server: String,
+    pub tools: usize,
+    pub tokens: usize,
+}
+
+/// `live` is the state of the session if it is open, `task` what it runs as.
+/// Changes nothing.
+pub fn usage(rt: &Runtime, info: &SessionInfo, live: Option<&Session>, task: &str) -> Result<Usage> {
+    let caps = rt.router.capabilities(info.settings.model.as_deref(), task)?;
+    let workspace = Path::new(&info.workspace);
+    let (open, loaded) = match live {
+        Some(s) => {
+            let l = s.live();
+            (l.frame.clone(), l.activated.clone())
+        }
+        None => (None, rt.sessions.loaded(&info.id)?),
+    };
+    let frame = match open {
+        Some(f) => f,
+        None => Arc::new(rt.sessions.frame(&info.id)?.unwrap_or_else(|| prompt::draft(rt, workspace, &info.settings))),
+    };
+    let mut sums = ["system", "instructions", "skills", "tools", "mcp", "summary", "messages", "results", "images"]
+        .map(|part| Part { part, tokens: 0 });
+    let mut add = |part: &str, n: usize| {
+        if let Some(p) = sums.iter_mut().find(|p| p.part == part) {
+            p.tokens += n;
+        }
+    };
+    let mut mcp = BTreeMap::<String, (usize, usize)>::new();
+    let server = |tool: &str| rt.mcp.server_of(tool);
+    for (part, text) in frame.parts() {
+        let mut n = estimate_tokens(text);
+        if part == "tools" {
+            // The names of those that can be loaded are listed there.
+            for name in text.split([' ', ',', '\n']) {
+                if let Some(server) = server(name) {
+                    let own = (estimate_tokens(name) + 1).min(n);
+                    n -= own;
+                    add("mcp", own);
+                    mcp.entry(server).or_default().1 += own;
+                }
+            }
+        }
+        add(part, n);
+    }
+    for t in rt.specs_with(workspace, &info.settings, &loaded) {
+        let n = tool_tokens(&t);
+        match server(&t.name) {
+            Some(server) => {
+                add("mcp", n);
+                let e = mcp.entry(server).or_default();
+                *e = (e.0 + 1, e.1 + n);
+            }
+            None => add("tools", n),
+        }
+    }
+    if !info.summary.is_empty() {
+        add("summary", tokens(&assemble(info, &[]), true));
+    }
+    for (_, m) in rt.sessions.active(&info.id)? {
+        let m = std::slice::from_ref(&m);
+        let text = tokens(m, false);
+        add(if matches!(m[0], Message::Tool { .. }) { "results" } else { "messages" }, text);
+        if caps.images {
+            add("images", tokens(m, true) - text);
+        }
+    }
+    let total = sums.iter().map(|p| p.tokens).sum();
+    // Only the conversation is measured against the limit.
+    let fixed = sums[..5].iter().map(|p| p.tokens).sum::<usize>();
+    let reserved = caps.max_output_tokens as usize;
+    let room = caps.context_window.saturating_sub(reserved).max(2048);
+    Ok(Usage {
+        parts: sums.into_iter().filter(|p| p.tokens > 0).collect(),
+        mcp: mcp.into_iter().map(|(server, (tools, tokens))| McpPart { server, tools, tokens }).collect(),
+        total,
+        window: caps.context_window,
+        reserved,
+        shorten_at: fixed + (room as f64 * rt.config.agent.compact_at) as usize,
+    })
 }
 
 /// First index to keep verbatim. Never separates a tool call from its result.
@@ -214,11 +328,7 @@ pub async fn compact(
     if let Some(f) = frame.filter(|_| !own) {
         let caps = rt.router.capabilities(s.settings.model.as_deref(), task)?;
         let (system, tools) = (f.system(), rt.tool_specs(s));
-        let fixed = estimate_tokens(&system)
-            + tools
-                .iter()
-                .map(|t| estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string()))
-                .sum::<usize>();
+        let fixed = estimate_tokens(&system) + tools.iter().map(tool_tokens).sum::<usize>();
         // After an overflow the window is smaller than the model's.
         let whole = window + caps.max_output_tokens as usize >= caps.context_window;
         if whole && before + fixed + room as usize <= caps.context_window {
