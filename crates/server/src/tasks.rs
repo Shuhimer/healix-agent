@@ -22,11 +22,64 @@ const WAITING: &str = "'queued','scheduled','waiting_for_dependency','retrying',
 pub(crate) const LIVE: &str = "'running','waiting_for_input','waiting_for_approval'";
 /// Resumptions of one task after crashes, before a person has to look.
 const MAX_RECOVERIES: i64 = 3;
+/// How long a task holds its session because its end cannot be stored.
+const KEEP_TRYING: Duration = Duration::from_secs(300);
 /// Output of one tool call kept as events.
 const MAX_LIVE_OUTPUT: usize = 64 * 1024;
 
 pub(crate) fn finished(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "cancelled" | "interrupted")
+}
+
+fn live(row: &Value) -> bool {
+    matches!(row["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"))
+}
+
+/// The event that tells of a state.
+fn kind_of(state: &str) -> &'static str {
+    match state {
+        "running" => "task.started",
+        "completed" => "task.completed",
+        "failed" | "interrupted" => "task.failed",
+        _ => "task.progress",
+    }
+}
+
+/// How the work of a task ended.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct End {
+    task: String,
+    session: String,
+    at: String,
+    state: &'static str,
+    error: String,
+    result: Option<String>,
+    /// Steps, input and output tokens.
+    used: [i64; 3],
+    not_before: Option<String>,
+    recovery: Option<&'static str>,
+    /// What becomes of the session.
+    idle: &'static str,
+    /// The steps before the end.
+    steps: Value,
+    /// The task has an outcome in the database.
+    recorded: bool,
+}
+
+impl End {
+    /// The row of the task as it will be.
+    fn on(&self, row: &Value) -> Value {
+        let mut t = row.clone();
+        (t["state"], t["updated_at"]) = (json!(self.state), json!(self.at));
+        t["finished_at"] = json!(finished(self.state).then_some(&self.at));
+        if !self.error.is_empty() {
+            t["error"] = json!(self.error);
+        }
+        if let Some(r) = &self.result {
+            t["result"] = json!(r);
+        }
+        t
+    }
 }
 
 /// Why a running task is being stopped.
@@ -172,9 +225,17 @@ impl Server {
             .db
             .rows("SELECT * FROM agent_tasks WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
         match v.len() {
-            1 => Ok(v.remove(0)),
+            1 => Ok(self.known(v.remove(0))),
             0 => bail!("no task {id:?}"),
             _ => bail!("{id:?} matches several tasks"),
+        }
+    }
+    /// A row of a task, with its end if that could not be stored yet.
+    fn known(&self, row: Value) -> Value {
+        let ends = lock(&self.ends);
+        match row["id"].as_str().and_then(|id| ends.get(id)) {
+            Some(e) if live(&row) => e.on(&row),
+            _ => row,
         }
     }
     pub fn task(&self, id: &str) -> Result<Value> {
@@ -213,7 +274,9 @@ impl Server {
             ),
             params![session, state, limit as i64],
         )?;
-        Ok(rows.iter().map(|r| self.task_json(r)).collect())
+        let ended = |t: &Value| finished(t["state"].as_str().unwrap_or(""));
+        let fits = |t: &Value| state.is_empty() || t["state"] == state || (state == "active" && !ended(t));
+        Ok(rows.into_iter().map(|r| self.known(r)).filter(fits).map(|r| self.task_json(&r)).collect())
     }
 
     /// Change a task's state and announce it.
@@ -223,15 +286,15 @@ impl Server {
             "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4, finished_at=?5 WHERE id=?1",
             params![id, state, redact(error), now(), end],
         )?;
-        let kind = match state {
-            "running" => "task.started",
-            "completed" => "task.completed",
-            "failed" | "interrupted" => "task.failed",
-            _ => "task.progress",
-        };
+        // What a person decides counts from now on.
+        lock(&self.ends).remove(id);
+        self.announce(id, state)
+    }
+
+    fn announce(&self, id: &str, state: &str) -> Result<()> {
         let t = self.task(id)?;
         let session = t["session"].as_str().unwrap_or("").to_string();
-        self.hub.emit(&session, Some(id), kind, t.clone());
+        self.hub.emit(&session, Some(id), kind_of(state), t.clone());
         if finished(state) {
             self.wake.notify_one();
             if t["notify"] == true && self.mode == Mode::Daemon {
@@ -524,6 +587,8 @@ impl Server {
         }
         self.doing(&info.id, "waiting_for_model", "");
         let kind = kind(&info.preset);
+        let mut row = t.clone();
+        row["attempt"] = json!(t["attempt"].as_i64().unwrap_or(0) + 1);
         tokio::spawn(async move {
             let ui = Arc::new(HubUi::new(&me, &info.id, &id));
             // A separate task, so that a panic ends this turn and not the server.
@@ -545,9 +610,9 @@ impl Server {
             let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!("the task crashed: {e}")));
             ui.flush();
             let reason = lock(&reason).clone();
-            if let Err(e) = me.conclude(&info.id, &id, r, reason) {
-                tracing::error!(task = %id, "recording the outcome failed: {e:#}");
-            }
+            let row = me.task_row(&id).unwrap_or(row);
+            let end = me.outcome(&info.id, &row, r, reason);
+            me.conclude(end, &row).await;
             lock(&me.running).remove(&info.id);
             if me.mode == Mode::Daemon {
                 let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
@@ -613,22 +678,27 @@ impl Server {
         Ok(entered)
     }
 
-    fn conclude(&self, session: &str, id: &str, r: Result<TurnOutcome>, stop: Option<Stop>) -> Result<()> {
+    /// What came of the work of a task that ran. Said once, so that trying
+    /// again to store it cannot make something else of it.
+    fn outcome(&self, session: &str, t: &Value, r: Result<TurnOutcome>, stop: Option<Stop>) -> End {
         lock(&self.activity).entry(session.into()).and_modify(|a| {
             a.activity.clear();
             a.tool.clear();
         });
         lock(&self.questions).remove(session);
         self.hub.drop_deltas(session);
-        let steps = self.steps_or_none(session);
-        let t = self.task_row(id)?;
+        let mut end = End {
+            session: session.into(),
+            task: t["id"].as_str().unwrap_or("").into(),
+            at: now(),
+            idle: "idle",
+            steps: self.steps_or_none(session),
+            ..Default::default()
+        };
         if let Ok(o) = &r {
-            self.rt.db.exec(
-                "UPDATE agent_tasks SET result=?2, steps=steps+?3, input_tokens=input_tokens+?4, output_tokens=output_tokens+?5 WHERE id=?1",
-                params![id, redact(&o.text), o.steps, o.input_tokens as i64, o.output_tokens as i64],
-            )?;
+            end.result = Some(redact(&o.text));
+            end.used = [o.steps as i64, o.input_tokens as i64, o.output_tokens as i64];
         }
-        let mut session_state = "idle";
         let (state, error) = match (r, stop) {
             (_, Some(Stop::Shutdown)) => {
                 // Continues when a daemon starts again; another interface's
@@ -636,15 +706,12 @@ impl Server {
                 if self.mode == Mode::Daemon {
                     ("recovering", String::new())
                 } else {
-                    self.recovery(id, "safe_to_resume")?;
+                    end.recovery = Some("safe_to_resume");
                     ("interrupted", "the program ended while the task was running".into())
                 }
             }
             (Ok(o), None) if o.stop == StopKind::Completed => ("completed", String::new()),
-            (Ok(o), None) if o.stop == StopKind::Paused => {
-                session_state = if self.rt.sessions.get(session)?.state == "paused" { "paused" } else { "idle" };
-                ("paused", String::new())
-            }
+            (Ok(o), None) if o.stop == StopKind::Paused => ("paused", String::new()),
             (_, Some(Stop::Operator(by))) => ("cancelled", format!("cancelled by {by}")),
             (_, Some(Stop::Deadline)) => ("failed", "the deadline passed".into()),
             (_, Some(Stop::Timeout)) => ("failed", "the time limit was reached".into()),
@@ -653,22 +720,92 @@ impl Server {
                 let (n, max) = (t["attempt"].as_i64().unwrap_or(1), t["max_attempts"].as_i64().unwrap_or(1));
                 if n < max {
                     let wait = Duration::from_secs(5 * (1 << n.clamp(0, 6)));
-                    let at = fmt_time(chrono::Utc::now() + wait);
-                    self.rt.db.exec("UPDATE agent_tasks SET not_before=?2 WHERE id=?1", [id, &at])?;
+                    end.not_before = Some(fmt_time(chrono::Utc::now() + wait));
                     ("retrying", format!("attempt {n} of {max}: {e:#}"))
                 } else {
-                    session_state = "failed";
+                    end.idle = "failed";
                     ("failed", format!("{e:#}"))
                 }
             }
         };
-        if self.rt.sessions.get(session)?.state == "stopped" {
-            session_state = "stopped";
+        (end.state, end.error) = (state, redact(&error));
+        end
+    }
+
+    /// Store how a task ended, and announce it. After an error it can be
+    /// called again: an outcome that is recorded, this one or another, stays.
+    fn record(&self, end: &mut End) -> Result<()> {
+        let (session, id) = (end.session.as_str(), end.task.as_str());
+        if !end.recorded {
+            let [steps, input, output] = end.used;
+            let n = self.rt.db.exec(
+                &format!(
+                    "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
+                     finished_at=?5, result=coalesce(?6,result), steps=steps+?7, input_tokens=input_tokens+?8,
+                     output_tokens=output_tokens+?9, not_before=coalesce(?10,not_before), recovery=coalesce(?11,recovery)
+                     WHERE id=?1 AND state IN ({LIVE})"
+                ),
+                params![
+                    id,
+                    end.state,
+                    end.error,
+                    end.at,
+                    finished(end.state).then_some(&end.at),
+                    end.result,
+                    steps,
+                    input,
+                    output,
+                    end.not_before,
+                    end.recovery
+                ],
+            )?;
+            end.recorded = true;
+            lock(&self.ends).remove(id);
+            if n > 0 {
+                self.announce(id, end.state)?;
+            }
         }
-        self.mark(id, state, &error)?;
-        self.tell_new_steps(session, &steps);
-        self.set_state(session, session_state)?;
+        self.tell_new_steps(session, &end.steps);
+        if self.rt.db.count("SELECT count(*) FROM sessions WHERE id=?1", [session])? == 0 {
+            return Ok(()); // It was deleted.
+        }
+        let was = self.rt.sessions.get(session)?.state;
+        let kept = was == "stopped" || (was == "paused" && end.state == "paused");
+        self.set_state(session, if kept { &was } else { end.idle })?;
         self.changed(session, "session.updated")
+    }
+
+    /// The same if that is not possible, as on a full disk: whoever listens is
+    /// told at once, and until it is stored this process answers with it.
+    fn tell_end(&self, end: &End, t: &Value) {
+        if !end.recorded {
+            lock(&self.ends).insert(end.task.clone(), end.clone());
+        }
+        let t = self.task(&end.task).unwrap_or_else(|_| self.task_json(&end.on(t)));
+        self.hub.tell(&end.session, Some(&end.task), kind_of(end.state), t);
+    }
+
+    /// Store the end of a task, for a while also if that does not work at
+    /// first. Nothing else starts in the session meanwhile.
+    async fn conclude(&self, mut end: End, t: &Value) {
+        let until = Instant::now() + KEEP_TRYING;
+        let mut pause = Duration::from_millis(250);
+        let mut told = false;
+        while let Err(e) = self.record(&mut end) {
+            tracing::error!(task = %end.task, "recording the outcome failed: {e:#}");
+            if !std::mem::replace(&mut told, true) {
+                self.tell_end(&end, t);
+            }
+            if self.stop.is_cancelled() || Instant::now() >= until {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(pause) => {}
+                // One last time.
+                _ = self.stop.cancelled() => {}
+            }
+            pause = (pause * 2).min(Duration::from_secs(10));
+        }
     }
 
     fn recovery(&self, id: &str, class: &str) -> Result<()> {
@@ -687,7 +824,18 @@ impl Server {
         for t in rows {
             let s = |k: &str| t[k].as_str().unwrap_or_default();
             let (id, sid) = (s("id"), s("session_id"));
-            if lock(&self.running).get(sid).is_some_and(|r| r.task == id) || !self.claim(sid)? {
+            if lock(&self.running).get(sid).is_some_and(|r| r.task == id) {
+                continue;
+            }
+            // It has ended here. Another run would do its work twice.
+            let end = lock(&self.ends).get(id).cloned();
+            if let Some(mut end) = end {
+                if let Err(e) = self.record(&mut end) {
+                    tracing::error!(task = %id, "recording the outcome failed again: {e:#}");
+                }
+                continue;
+            }
+            if !self.claim(sid)? {
                 continue; // Alive here, or in another process.
             }
             let open = self.rt.db.count(
@@ -982,5 +1130,69 @@ impl Ui for HubUi {
 impl Question {
     pub(crate) fn json(&self) -> Value {
         json!({"id": self.id, "question": self.question, "options": self.options})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{CreateSession, Options};
+    use healix_core::{Config, Paths};
+    use healix_storage::Db;
+
+    #[tokio::test]
+    async fn work_that_has_ended_is_recorded_and_not_done_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let ses = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        // Too early for all of them, so that nothing starts by itself.
+        let submit = |prompt: &str| {
+            let t = Submit {
+                session: ses.clone(),
+                prompt: prompt.into(),
+                not_before: Some("2999-01-01T00:00:00Z".into()),
+                ..Default::default()
+            };
+            let t = s.submit(t).unwrap();
+            s.rt.db.exec("UPDATE agent_tasks SET state='running', attempt=1 WHERE id=?1", [t["id"].as_str()]).unwrap();
+            t["id"].as_str().unwrap().to_string()
+        };
+        let end = |id: &str| End {
+            task: id.into(),
+            session: ses.clone(),
+            at: now(),
+            state: "completed",
+            result: Some("done".into()),
+            idle: "idle",
+            steps: s.steps_or_none(&ses),
+            ..Default::default()
+        };
+        let state = |id: &str| {
+            s.rt.db.row("SELECT state FROM agent_tasks WHERE id=?1", [id]).unwrap().unwrap()["state"].clone()
+        };
+        // Trying was given up, and the session let go.
+        let one = submit("one");
+        s.tell_end(&end(&one), &Value::Null);
+        assert_eq!((state(&one), s.task(&one).unwrap()["state"].clone()), (json!("running"), json!("completed")));
+        assert!(s.tasks(&ses, "active", 9).unwrap().is_empty());
+        s.recover(None).unwrap();
+        assert_eq!(state(&one), "completed");
+        assert!(lock(&s.ends).is_empty());
+        // What is recorded stays, whatever comes later.
+        let two = submit("two");
+        s.rt.db.exec("UPDATE agent_tasks SET state='cancelled' WHERE id=?1", [&two]).unwrap();
+        s.record(&mut end(&two)).unwrap();
+        assert_eq!(state(&two), "cancelled");
+        // Without an end it was a crash, and goes on.
+        let three = submit("three");
+        s.recover(None).unwrap();
+        assert_eq!(state(&three), "queued");
+        s.shutdown().await;
     }
 }

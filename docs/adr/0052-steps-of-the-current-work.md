@@ -25,9 +25,9 @@ Claude Code, on every terminal that shows the session.
   At most 50 steps are sent, around the current one.
 - It is an additional event and an additional field of the snapshot. An older client
   ignores them; with an older daemon there is no list.
-- The events of the snapshot leave out changes of steps and the calls that made them.
-  Work with many steps would push the conversation out of the view otherwise. A
-  subscription has all of them.
+- The terminal asks for the events of the snapshot without changes of steps and the
+  calls that made them (`without_steps`). Work with many steps would push the
+  conversation out of the view otherwise. Plain output and `--json` have all of them.
 - Going back makes the steps what they were. The table holds only the latest state,
   but the calls of `task_update` that are left in the conversation tell the one
   before. A second table with a history would say the same twice.

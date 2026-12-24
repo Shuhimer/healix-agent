@@ -71,10 +71,10 @@ impl Hub {
     /// Store an event and wake subscribers. Secrets are masked here so that
     /// no caller can forget to.
     pub fn emit(&self, session: &str, task: Option<&str>, kind: &str, payload: Value) -> i64 {
-        let (at, payload) = (now(), redact_json(&payload));
+        let payload = redact_json(&payload);
         let r = self.db.with(|c| {
             c.prepare_cached("INSERT INTO session_events(at,session_id,task_id,kind,payload) VALUES(?1,?2,?3,?4,?5)")?
-                .execute((&at, session, task, kind, payload.to_string()))?;
+                .execute((now(), session, task, kind, payload.to_string()))?;
             Ok(c.last_insert_rowid())
         });
         match r {
@@ -88,12 +88,18 @@ impl Hub {
             Err(e) => {
                 tracing::error!("event {kind} was not stored: {e:#}");
                 // Who waits for the end of work would wait for ever.
-                let (session, task, kind) = (session.into(), task.map(String::from), kind.into());
-                let _ = self.lost.send((*self.tip.borrow(), Event { seq: 0, at, session, task, kind, payload, v: 1 }));
-                self.tip.send_modify(|_| {});
+                self.tell(session, task, kind, payload);
                 0
             }
         }
+    }
+
+    /// Only for whoever listens now, because it cannot be stored.
+    pub fn tell(&self, session: &str, task: Option<&str>, kind: &str, payload: Value) {
+        let (session, task, kind) = (session.into(), task.map(String::from), kind.into());
+        let e = Event { seq: 0, at: now(), session, task, kind, payload: redact_json(&payload), v: 1 };
+        let _ = self.lost.send((*self.tip.borrow(), e));
+        self.tip.send_modify(|_| {});
     }
 
     pub fn tip(&self) -> Result<i64> {
@@ -179,16 +185,17 @@ impl Hub {
     /// take the place of the conversation. What failed is told.
     pub fn conversation(&self, f: &Filter, mut before: i64, since: Option<&str>, limit: usize) -> Result<Vec<Event>> {
         const PAGE: usize = 500;
+        let mut f = f.clone();
+        f.exclude.push("steps.changed".into());
         let (mut out, mut done) = (vec![], HashSet::new());
         loop {
-            let page = self.latest(f, before, since, PAGE)?;
+            let page = self.latest(&f, before, since, PAGE)?;
             let last = page.len() < PAGE;
             for e in page.into_iter().rev() {
                 before = e.seq - 1;
                 let step = matches!(e.payload["tool"].as_str(), Some("task_create" | "task_update"));
                 let call = || e.payload["call_id"].as_str().unwrap_or("").to_string();
                 match e.kind.as_str() {
-                    "steps.changed" => continue,
                     "tool.completed" if step => {
                         done.insert(call());
                         continue;

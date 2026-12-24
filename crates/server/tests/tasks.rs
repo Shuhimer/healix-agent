@@ -445,3 +445,44 @@ async fn the_end_of_work_is_told_even_if_it_cannot_be_stored() {
     }
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_end_that_cannot_be_stored_is_told_and_stored_later() {
+    for mode in [Mode::Daemon, Mode::Standalone] {
+        let h = Host::new(json!([{"text": "the answer"}]), |_| {});
+        let s = h.start(mode).await;
+        let l = link(&s, "me", Role::Operator).await;
+        let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let f = Filter { session: ses.clone(), kinds: vec!["task.".into()], ..Default::default() };
+        let mut feed = l.feed(f, 0);
+        let mut next = async || match tokio::time::timeout(Duration::from_secs(30), feed.recv()).await {
+            Ok(Some(healix_client::Feed::Event(e))) => e,
+            f => panic!("no event: {f:?}"),
+        };
+        let db = refuse(&h, "UPDATE ON agent_tasks WHEN new.state='completed'");
+        let one = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "one"})).await);
+        assert_eq!((next().await.kind.as_str(), next().await.kind.as_str()), ("task.created", "task.started"));
+        let e = next().await;
+        assert_eq!((e.kind.as_str(), e.seq), ("task.completed", 0));
+        assert_eq!((&e.payload["result"], &e.payload["state"]), (&json!("the answer"), &json!("completed")));
+        // Everybody who asks hears the same, and nobody can change it.
+        let t = get(&l, "task.get", json!({"id": one})).await;
+        assert_eq!((&t["state"], &t["result"]), (&json!("completed"), &json!("the answer")));
+        let other = link(&s, "other", Role::Observer).await;
+        let v = get(&other, "session.attach", json!({"session": ses, "mode": "read_only"})).await;
+        assert_eq!(v["tasks"], json!([]));
+        assert!(l.act("task.cancel", json!({"id": one})).await.is_err());
+        let raw = || db.row("SELECT state,attempt FROM agent_tasks WHERE id=?1", [&one]).unwrap().unwrap();
+        assert_eq!(raw()["state"], "running", "not stored");
+        let two = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "two"})).await);
+        assert_eq!(next().await.kind, "task.created");
+
+        db.exec("DROP TRIGGER refuse", []).unwrap();
+        let e = next().await;
+        assert_eq!((e.kind.as_str(), &e.payload["id"], e.seq > 0), ("task.completed", &json!(one), true));
+        assert_eq!(raw(), json!({"state": "completed", "attempt": 1}), "and not run again");
+        until(&l, &two, &["completed"]).await;
+        assert_eq!(db.count("SELECT count(*) FROM messages WHERE role='assistant'", []).unwrap(), 2);
+        s.shutdown().await;
+    }
+}

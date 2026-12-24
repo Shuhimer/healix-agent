@@ -132,6 +132,8 @@ enum Msg {
     Ran,
     /// The program of the status line has ended.
     Bar(Result<String, String>),
+    /// How the running task stands after the connection was lost.
+    Task(Value),
     /// The branch that is checked out, for the status line.
     Branch(Option<String>),
 }
@@ -298,7 +300,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         .link
         .get(
             "session.attach",
-            json!({"session": session, "mode": mode, "takeover": entry.takeover, "or_readonly": true,
+            json!({"session": session, "mode": mode, "takeover": entry.takeover, "or_readonly": true, "without_steps": true,
                 "tail": if entry.tail == 0 { 200 } else { entry.tail }, "since": entry.since}),
         )
         .await?;
@@ -472,7 +474,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                             if c.finished.len() > 200 { break; }
                         }
                     }
-                    Some(Feed::Interrupted(_)) | Some(Feed::Resumed) => {}
+                    Some(Feed::Interrupted(_)) => {}
+                    Some(Feed::Resumed) => c.look_again(),
                     Some(Feed::Ended(m)) => break Outcome::Ended(m),
                     None => break Outcome::Ended("the connection was closed".into()),
                 }
@@ -497,6 +500,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Branch(b)) => c.branch_read(b),
                 Some(Msg::Bar(r)) => c.program_ended(r),
+                Some(Msg::Task(t)) => c.task_is(t),
                 Some(Msg::Ran) => c.shells = c.shells.saturating_sub(1),
                 None => break Outcome::Detached,
             },
@@ -900,6 +904,31 @@ impl Chat<'_> {
             }
             "message.assistant" | "context.rewound" => self.event(e),
             _ => self.show(e),
+        }
+    }
+
+    /// The end of the work may have been told while nobody was connected, and
+    /// not be stored. Everything stored comes by itself, and gets a moment to.
+    fn look_again(&self) {
+        let Some((id, _)) = self.running.clone() else { return };
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(t) = link.get("task.get", json!({"id": id})).await {
+                let _ = tx.send(Msg::Task(t));
+            }
+        });
+    }
+    fn task_is(&mut self, t: Value) {
+        let kind = match t["state"].as_str() {
+            Some("completed") => "task.completed",
+            Some("failed" | "interrupted") => "task.failed",
+            Some("cancelled") => "task.progress",
+            _ => return,
+        };
+        if self.running.as_ref().is_some_and(|(id, _)| t["id"] == id.as_str()) {
+            let (at, session) = (healix_core::now(), self.id.clone());
+            self.event(&healix_client::Event { seq: 0, at, kind: kind.into(), session, task: None, payload: t, v: 1 });
         }
     }
 

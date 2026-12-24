@@ -99,6 +99,8 @@ pub struct Server {
     /// Sessions that nothing may start in, because their files or conversation
     /// go back or a task is about to run. Only changed while `running` is held.
     pub(crate) reserved: Mutex<HashSet<String>>,
+    /// Tasks whose end could not be stored yet.
+    pub(crate) ends: Mutex<HashMap<String, crate::tasks::End>>,
     pub(crate) questions: Mutex<HashMap<String, Question>>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
@@ -186,6 +188,7 @@ impl Server {
             open: Default::default(),
             running: Default::default(),
             reserved: Default::default(),
+            ends: Default::default(),
             questions: Default::default(),
             activity: Default::default(),
             leases: Default::default(),

@@ -530,9 +530,10 @@ impl Server {
         }
         let (hub, out, batch) = (self.hub.clone(), conn.out.clone(), self.rt.config.limits.event_batch.clamp(1, 5000));
         let server_stop = self.stop.clone();
+        // From the moment of the answer on; these cannot be read later.
+        let mut lost = hub.lost(&filter);
         tokio::spawn(async move {
             let mut tip = hub.watch();
-            let mut lost = hub.lost(&filter);
             loop {
                 tip.borrow_and_update();
                 lost.look();
@@ -595,10 +596,13 @@ impl Server {
         let seq = self.hub.tip()?;
         let n = p["tail"].as_u64().unwrap_or(200).min(5000) as usize;
         let filter = Filter { session: info.id.clone(), ..Default::default() };
+        let (since, most) = (p["since"].as_str(), if n == 0 { 5000 } else { n });
         let events = if n == 0 && p["since"].is_null() {
             vec![]
+        } else if p["without_steps"] == true {
+            self.hub.conversation(&filter, seq, since, most)?
         } else {
-            self.hub.conversation(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
+            self.hub.latest(&filter, seq, since, most)?
         };
         Ok(json!({
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,

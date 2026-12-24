@@ -12,6 +12,9 @@ struct Desk {
     h: Host,
     s: Arc<Server>,
     l: Arc<Link>,
+    /// Somebody else, who only looks. One for all looks: a link that is
+    /// dropped stays connected.
+    other: Arc<Link>,
     ses: String,
 }
 
@@ -61,7 +64,8 @@ impl Desk {
         let s = h.start(Mode::Daemon).await;
         let l = link(&s, "me", Role::Operator).await;
         let ses = id(&act(&l, "session.create", json!({"cwd": h.a(), "permission": "autonomous"})).await);
-        Self { h, s, l, ses }
+        let other = link(&s, "other", Role::Observer).await;
+        Self { h, s, l, other, ses }
     }
     async fn submit(&self, session: &str, prompt: &str) -> String {
         id(&act(&self.l, "task.submit", json!({"session": session, "prompt": prompt})).await)
@@ -82,8 +86,7 @@ impl Desk {
         std::fs::write(self.h.dir.path().join(name), "").unwrap();
     }
     async fn attached(&self, session: &str) -> Value {
-        let l = link(&self.s, "other", Role::Observer).await;
-        get(&l, "session.attach", json!({"session": session, "mode": "read_only", "tail": 0})).await
+        get(&self.other, "session.attach", json!({"session": session, "mode": "read_only", "tail": 0})).await
     }
     /// What somebody sees who opens the session now.
     async fn of(&self, session: &str) -> String {
@@ -165,12 +168,13 @@ async fn steps_reach_everybody_and_follow_the_work() {
 async fn steps_survive_a_restart_and_shortening() {
     let d = Desk::new(plan(vec![])).await;
     d.say("plan").await;
-    let Desk { h, s, l, ses } = d;
+    let Desk { h, s, l, other, ses } = d;
     s.shutdown().await;
-    drop((l, s));
+    drop((l, other, s));
     let s = h.start(Mode::Daemon).await;
     let l = link(&s, "me", Role::Operator).await;
-    let d = Desk { h, s, l, ses };
+    let other = link(&s, "other", Role::Observer).await;
+    let d = Desk { h, s, l, other, ses };
     assert_eq!(d.now().await, "✓a ▸b ·c 1/3");
     let v = act(&d.l, "session.compact", json!({"session": d.ses})).await;
     assert_eq!((&v["compacted"], d.now().await.as_str()), (&json!(true), "✓a ▸b ·c 1/3"), "{v}");
@@ -298,7 +302,8 @@ async fn many_steps_leave_the_conversation_in_view() {
     .await;
     d.say("hello").await;
     d.say("many").await;
-    let v = get(&d.l, "session.attach", json!({"session": d.ses, "mode": "read_only", "tail": 60})).await;
+    let p = json!({"session": d.ses, "mode": "read_only", "tail": 60, "without_steps": true});
+    let v = get(&d.other, "session.attach", p).await;
     let seen = v["events"].as_array().unwrap();
     let said: Vec<&Value> =
         seen.iter().filter(|e| e["kind"] == "message.user").map(|e| &e["payload"]["text"]).collect();
@@ -310,6 +315,10 @@ async fn many_steps_leave_the_conversation_in_view() {
         .collect();
     assert_eq!(calls, ["tool.started", "tool.failed"], "only what went wrong");
     assert_eq!(v["steps"]["total"], 120);
+    // Scripts did not ask for less.
+    let all = get(&d.other, "session.attach", json!({"session": d.ses, "mode": "read_only", "tail": 5000})).await;
+    let n = |k: &str| all["events"].as_array().unwrap().iter().filter(|e| e["kind"] == k).count();
+    assert_eq!((n("tool.started"), n("tool.completed"), n("steps.changed")), (121, 120, 120));
     // Who reads on from a number gets everything.
     let mut feed = d
         .l

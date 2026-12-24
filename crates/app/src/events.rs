@@ -32,6 +32,9 @@ pub struct Printer {
     refused: Option<(String, String)>,
     /// The daemon tells of steps, so that calls about them need no words.
     pub steps: bool,
+    /// The end of a task that was told before it could be stored. It comes
+    /// again then.
+    told: Option<(Value, Value)>,
     output: HashMap<String, (String, usize)>,
 }
 /// Results that are kept to be shown on request.
@@ -58,6 +61,15 @@ impl Printer {
     pub fn event(&mut self, e: &Event) -> Option<String> {
         let p = &e.payload;
         self.steps |= e.kind == "steps.changed";
+        if e.kind.starts_with("task.") {
+            let end = Some((p["id"].clone(), p["state"].clone()));
+            if e.seq == 0 {
+                self.told = end;
+            } else if self.told.is_some() && self.told == end {
+                self.told = None;
+                return None;
+            }
+        }
         let s = |k: &str| clean(p[k].as_str().unwrap_or(""));
         Some(match e.kind.as_str() {
             "message.user" => {
@@ -288,6 +300,13 @@ mod tests {
         assert!(live.event(&e).is_none() && live.event(&done).is_none());
         done.kind = "tool.failed".into();
         assert!(live.event(&done).is_some());
+        e.kind = "task.failed".into();
+        e.payload = json!({"id": "t", "state": "failed", "error": "full"});
+        e.seq = 0;
+        assert!(live.event(&e).is_some());
+        e.seq = 9;
+        assert!(live.event(&e).is_none(), "the same, stored later");
+        assert!(live.event(&e).is_some());
         e.kind = "future.kind".into();
         assert!(p.event(&e).is_none());
     }

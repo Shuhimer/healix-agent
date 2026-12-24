@@ -101,10 +101,11 @@ the counts as `step`. These are not the tasks of `task.`
 (`message.delta`) are kept only until the message is complete.
 
 `session.attach` returns a snapshot and the number it corresponds to, so
-subscribing from there shows everything that came later. Its `events` leave out
-`steps.changed` and calls that changed steps without an error, because `steps`
-says the result; a subscription has them all. An event with `seq` 0 could not be
-stored: it is sent once to whoever is subscribed, and is no place to read on from. One client controls a
+subscribing from there shows everything that came later. With
+`without_steps` its `events` leave out `steps.changed` and calls that changed
+steps without an error, because `steps` says the result. An event with `seq` 0 could not be
+stored: it is sent once to whoever is subscribed, and is no place to read on from.
+The end of a task may come again with a number, once it could be stored. One client controls a
 session; others watch, and may take control only by asking for it explicitly.
 
 ## Compatibility
