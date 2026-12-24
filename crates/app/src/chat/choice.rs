@@ -12,10 +12,30 @@ pub enum Reply {
     Approve,
     /// Also for similar actions in this session.
     Always,
+    /// Choose for how long, and what else like it.
+    Longer,
     Deny,
     Answer(String),
     /// About a plan: `accept_edits`, `yes` or `no`.
     Plan(&'static str),
+}
+
+/// Whether keys are meant for a list that has just appeared.
+pub struct Arm {
+    shown: Instant,
+    armed: bool,
+}
+impl Default for Arm {
+    fn default() -> Self {
+        Self { shown: Instant::now(), armed: false }
+    }
+}
+impl Arm {
+    /// `last` is when the key before came.
+    pub fn meant(&mut self, last: Option<Instant>) -> bool {
+        self.armed |= self.shown.elapsed() >= PAUSE && last.is_none_or(|t| t.elapsed() >= PAUSE);
+        self.armed
+    }
 }
 
 pub struct Choice {
@@ -23,8 +43,7 @@ pub struct Choice {
     pub id: String,
     pub rows: Vec<(String, Reply)>,
     pub at: usize,
-    shown: Instant,
-    armed: bool,
+    arm: Arm,
     /// An answer is on its way.
     pub sent: bool,
 }
@@ -32,12 +51,15 @@ pub struct Choice {
 impl Choice {
     pub(super) fn of(id: &Value, rows: Vec<(String, Reply)>) -> Self {
         let id = id.as_str().unwrap_or("").to_string();
-        Self { id, rows, at: 0, shown: Instant::now(), armed: false, sent: false }
+        Self { id, rows, at: 0, arm: Arm::default(), sent: false }
     }
     pub fn approval(a: &Value, t: impl Fn(&str) -> String) -> Self {
         let mut rows = vec![(t("chat.choice.once"), Reply::Approve)];
         if a["context"]["rememberable"] == true || a["can_remember"] == true {
             rows.push((t("chat.choice.always"), Reply::Always));
+        }
+        if a["context"]["grantable"] == true || a["context"]["similar"].is_string() {
+            rows.push((t("chat.choice.longer"), Reply::Longer));
         }
         rows.push((t("chat.choice.deny"), Reply::Deny));
         let mut c = Self::of(&a["id"], rows);
@@ -60,8 +82,7 @@ impl Choice {
     }
     /// Whether a key is meant for the list. `last` is when the one before came.
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
-        self.armed |= self.shown.elapsed() >= PAUSE && last.is_none_or(|t| t.elapsed() >= PAUSE);
-        self.armed
+        self.arm.meant(last)
     }
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
@@ -74,6 +95,7 @@ impl Choice {
             // The same keys while a Korean keyboard layout is active.
             'y' | 'ㅛ' | '예' | '네' => to(Reply::Approve),
             'a' | 'ㅁ' => to(Reply::Always),
+            'l' | 'ㅣ' => to(Reply::Longer),
             'n' | 'ㅜ' => to(Reply::Deny).or(to(Reply::Plan("no"))),
             c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
         };
@@ -129,7 +151,7 @@ mod tests {
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
         let mut c = Choice::question(&json!({"id": "q", "options": ["a", "b"]})).unwrap();
         assert!(!c.meant(ago(2000)), "it has only just appeared");
-        c.shown = ago(2000).unwrap();
+        c.arm.shown = ago(2000).unwrap();
         assert!(!c.meant(ago(100)), "keys keep coming");
         assert!(c.meant(ago(600)) && c.meant(ago(10)));
         assert!(Choice::question(&json!({"id": "q", "options": []})).is_none());

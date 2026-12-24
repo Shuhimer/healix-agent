@@ -112,7 +112,7 @@ fn from_line(l: &str, session: &str) -> Option<Text> {
     };
     let ours = v["session"] == session;
     let with = if ours { serde_json::from_value(v["images"].clone()).unwrap_or_default() } else { vec![] };
-    Some(Text { text: v["text"].as_str()?.into(), with })
+    Some(Text { with, ..v["text"].as_str()?.into() })
 }
 /// A line of that file.
 pub fn to_line(s: &str, session: &str, with: &[Attached]) -> String {
@@ -124,7 +124,7 @@ pub fn to_line(s: &str, session: &str, with: &[Attached]) -> String {
 pub fn entered(app: &App, session: &str, prompt: String) -> Text {
     let same = |t: &Text| t.text == prompt || t.text.starts_with('/') && t.text.ends_with(&prompt);
     let with = history(app, session).into_iter().rev().find(same).map(|t| t.with).unwrap_or_default();
-    Text { text: prompt, with }
+    Text { with, ..prompt.as_str().into() }
 }
 
 /// Why a request failed.
@@ -266,8 +266,7 @@ impl Chat<'_> {
             self.editor.with.retain(|a| !open(a));
             let Some(at) = self.editor.buf.find(name) else { return };
             let (cursor, end) = (self.editor.pos, at + name.len());
-            self.editor.buf.replace_range(at..end, "");
-            self.editor.pos = at;
+            self.editor.cut(at, end);
             if !with.is_empty() {
                 self.paste(with);
             }
@@ -282,7 +281,7 @@ impl Chat<'_> {
         for t in self.stash.iter_mut().chain(self.editor.draft()) {
             if t.with.iter().any(open) {
                 t.with.retain(|a| !open(a));
-                t.text = t.text.replace(name, &view::clean(with));
+                (t.text, t.typed) = (t.text.replace(name, &view::clean(with)), Default::default());
             }
         }
     }
@@ -306,8 +305,7 @@ impl Chat<'_> {
         let found = words.find(|w| if back { left.ends_with(w.as_str()) } else { right.starts_with(w.as_str()) });
         let Some(name) = found.cloned() else { return false };
         let at = if back { self.editor.pos - name.len() } else { self.editor.pos };
-        self.editor.buf.replace_range(at..at + name.len(), "");
-        self.editor.pos = at;
+        self.editor.cut(at, at + name.len());
         true
     }
 
@@ -594,7 +592,7 @@ mod tests {
     fn a_word_means_the_picture_it_was_written_with() {
         let with = |n: usize, id: &str| Attached { word: word(n), id: id.into() };
         let line = to_line("see [Image #2]", "s", &[with(2, "a"), with(3, "b")]);
-        assert_eq!(from_line(&line, "s").unwrap(), Text { text: "see [Image #2]".into(), with: vec![with(2, "a")] });
+        assert_eq!(from_line(&line, "s").unwrap(), Text { with: vec![with(2, "a")], .."see [Image #2]".into() });
         assert_eq!(from_line(&line, "other").unwrap(), "see [Image #2]".into());
         assert_eq!(to_line("b [Image #1]", "s", &[]), "\"b [Image #1]\"");
 

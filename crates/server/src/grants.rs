@@ -250,8 +250,10 @@ impl Server {
             let op: Op = serde_json::from_value(i["op"].clone())?;
             let covers = c["covers"].as_str().unwrap_or("exact");
             // Everything is looked at before anything is granted.
-            let ok = i["once"] == true
-                || match covers {
+            let once = i["once"] == true || !op.grantable() && op.similar().is_none();
+            let ok = once && i["approval"].is_string()
+                || !once
+                    && match covers {
                     "exact" => op.grantable(),
                     "similar" => op.similar().is_some(),
                     _ => false,
@@ -259,10 +261,10 @@ impl Server {
             if !ok {
                 bail!("{} cannot be approved like that", op.summary);
             }
-            if chosen.iter().any(|(x, _, _): &(Value, Op, String)| x["n"] == i["n"]) {
+            if chosen.iter().any(|(x, _, _): &(Value, Op, Option<String>)| x["n"] == i["n"]) {
                 bail!("an operation was chosen twice");
             }
-            chosen.push((i.clone(), op, covers.to_string()));
+            chosen.push((i.clone(), op, (!once).then(|| covers.to_string())));
         }
         if t.reach == "workspace" && matches!(t.until, Until::Work(_)) && !chosen.is_empty() {
             bail!("this work is part of one session; choose a time");
@@ -283,8 +285,9 @@ impl Server {
             bail!(gone);
         }
         let (mut made, mut said) = (vec![], vec![]);
-        for (i, op, covers) in &chosen {
-            if i["once"] != true {
+        for (_, op, covers) in &chosen {
+            // The others are only approved this one time, below.
+            if let Some(covers) = covers {
                 let g = self.grant(op, (&session, &workspace), covers, &t, "list", by)?;
                 said.push(describe(&g));
                 made.push(g);
@@ -362,6 +365,7 @@ impl Server {
             [since],
         )?;
         ran.retain(&mine);
+        // Those that have expired meanwhile are told as such.
         let _ = db.approval_status("");
         let mut asked = db.rows(
             "SELECT id, session_id, tool, risk, status, reason, json_extract(context,'$.summary') AS summary, requested_at, decided_by

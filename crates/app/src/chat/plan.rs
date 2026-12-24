@@ -96,6 +96,7 @@ impl Chat<'_> {
         let task = (!prompt.is_empty()).then(|| {
             let mut p = json!({"session": self.id, "prompt": prompt});
             self.add_pictures(&mut p, prompt);
+            self.add_typed(&mut p, prompt);
             p
         });
         let told = dim(&self.t("chat.plan.begun"));

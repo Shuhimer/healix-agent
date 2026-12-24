@@ -170,6 +170,17 @@ impl Printer {
                 let by = self.lang.tf("chat.note.by", &[("who", &s("decided_by"))]);
                 format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval")))
             }
+            "grants.proposed" if self.live => return None,
+            "grants.proposed" => {
+                let n = p["items"].as_array().map_or(0, Vec::len).to_string();
+                let command = format!("{} grant list", healix_core::brand::BIN_NAME);
+                yellow(&self.lang.tf("grant.waiting", &[("n", &n), ("command", &command)]))
+            }
+            "grants.answered" => dim(&self.lang.tf("grant.answered", &[("n", &p["granted"].to_string())])),
+            "grant.used" => {
+                let key = if p["source"] == "prompt" { "grant.named" } else { "grant.used" };
+                dim(&format!("  {}", self.lang.tf(key, &[("what", &one_line(&p["summary"]))])))
+            }
             "input.requested" if p["plan"].is_object() => {
                 let title = format!("{} {}", yellow("?"), bold(&self.lang.t("chat.plan.title")));
                 let plan = clean(p["plan"]["text"].as_str().unwrap_or(""));

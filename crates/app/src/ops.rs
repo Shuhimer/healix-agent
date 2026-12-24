@@ -349,6 +349,106 @@ pub async fn decide(link: &Link, id: &str, approve: bool, remember: bool, yes: b
     Ok(link.act("approval.resolve", p).await?)
 }
 
+/// Ask whether to do what was just shown.
+fn sure(q: &str, yes: bool, out: &Out<'_>) -> Result<()> {
+    match out.confirm {
+        _ if yes => Ok(()),
+        Some(ask) if ask(q) => Ok(()),
+        Some(_) => bail!(Exit(exit::DECLINED, "nothing was approved".into())),
+        None => bail!(Exit(exit::USAGE, "nobody can confirm here; add --yes after reviewing it".into())),
+    }
+}
+
+fn terms(p: &mut Value, t: Terms) {
+    match (t.time, t.until) {
+        (Some(s), _) => p["for_secs"] = json!(s),
+        (_, Some(u)) => p["until"] = json!(u),
+        _ if t.until_withdrawn => p["until"] = json!("withdrawn"),
+        _ => {}
+    }
+    if let Some(r) = t.reach {
+        p["reach"] = json!(r);
+    }
+}
+
+async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result<i32> {
+    let here = |s: Option<String>| s.or_else(|| out.place["session"].as_str().map(String::from));
+    match cmd {
+        GrantCmd::List { session, all } => {
+            let v = link.get("grant.list", json!({"session": here(session), "all": all})).await?;
+            out.put(&v, view::grants);
+        }
+        GrantCmd::Show { id } => {
+            let v = link.get("grant.list", json!({"all": true})).await?;
+            let is = |g: &&Value| g["id"].as_str().is_some_and(|i| i == id || id.len() >= 4 && i.ends_with(&id));
+            let mut found = v["grants"].as_array().into_iter().chain(v["waiting"].as_array()).flatten().filter(is);
+            let (Some(g), None) = (found.next(), found.next()) else { bail!("no single grant {id:?}") };
+            out.put(g, |g| if g["items"].is_array() { view::proposed(g) } else { view::grant(g) });
+        }
+        GrantCmd::Add { session, workspace, terms: t, similar, yes, command } => {
+            let covers = if similar { "similar" } else { "exact" };
+            // One word is a whole command line.
+            let mut p = match command.as_slice() {
+                [line] => json!({"command": line, "covers": covers}),
+                all => json!({"tool": "exec", "arguments": {"program": all[0], "args": all[1..]}, "covers": covers}),
+            };
+            let dir = workspace.or_else(|| out.place["workspace"].as_str().map(String::from));
+            match (here(session), dir) {
+                (Some(s), _) => p["session"] = json!(s),
+                (_, Some(d)) => {
+                    let d = if local { std::path::absolute(&d)?.to_string_lossy().into_owned() } else { d };
+                    p["workspace"] = json!(d);
+                    p["reach"] = json!("workspace");
+                    if t.time.is_none() && t.until.is_none() && !t.until_withdrawn {
+                        bail!(Exit(exit::USAGE, "say how long: --for 8h, --until TIME or --until-withdrawn".into()));
+                    }
+                }
+                _ => bail!(Exit(exit::USAGE, "name a --session or a --workspace".into())),
+            }
+            terms(&mut p, t);
+            let shown = link.get("grant.check", p.clone()).await?;
+            if similar && shown["similar"].is_null() {
+                bail!("there are no similar commands that can be approved together");
+            }
+            // In a conversation the person has just typed it.
+            if !yes && out.place["session"].is_null() {
+                (out.write)(&view::operation(&shown, similar));
+                sure("Approve this in advance?", false, out)?;
+            }
+            p["fingerprint"] = shown["fingerprint"].clone();
+            let g = link.act("grant.add", p).await?;
+            out.put(&g, view::grant);
+        }
+        GrantCmd::Choose { list, items, similar, terms: t, yes } => {
+            let v = link.get("grant.list", json!({})).await?;
+            let is = |l: &&Value| l["id"].as_str().is_some_and(|i| i == list || list.len() >= 4 && i.ends_with(&list));
+            let l = v["waiting"].as_array().into_iter().flatten().find(is);
+            let l = l.with_context(|| format!("no open list {list:?}"))?;
+            if !yes {
+                (out.write)(&view::proposed(l));
+                sure(&format!("Approve {} of these?", items.len().max(similar.len())), false, out)?;
+            }
+            let exact = items.iter().filter(|n| !similar.contains(n)).map(|n| json!({"n": n, "covers": "exact"}));
+            let like = similar.iter().map(|n| json!({"n": n, "covers": "similar"}));
+            let chosen: Vec<Value> = exact.chain(like).collect();
+            let mut p = json!({"id": l["id"], "fingerprint": l["fingerprint"], "chosen": chosen});
+            terms(&mut p, t);
+            let v = link.act("grant.answer", p).await?;
+            out.put(&v, view::grants);
+        }
+        GrantCmd::Withdraw { id, all, session } => {
+            let v = link.act("grant.withdraw", json!({"id": id, "all": all, "session": here(session)})).await?;
+            let n = v["withdrawn"].as_array().map_or(0, Vec::len);
+            out.done(&v, &format!("withdrawn: {n}"));
+        }
+        GrantCmd::Report { session, since } => {
+            let v = link.get("grant.report", json!({"session": here(session), "since": since})).await?;
+            out.put(&v, view::grant_report);
+        }
+    }
+    Ok(0)
+}
+
 pub async fn wait_task(link: &Link, id: &str, limit: Option<u64>) -> Result<Value> {
     let end = limit.map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
     loop {
@@ -447,6 +547,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 out.done(&v, "denied");
             }
         },
+        Op::Grant { cmd } => return grant(link, cmd, local, out).await,
         Op::Workspace { cmd } => match cmd {
             WorkspaceCmd::List => get!("workspace.list", json!({}), |v| view::list(
                 v,

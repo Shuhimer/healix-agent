@@ -32,10 +32,69 @@ pub struct Attached {
 pub struct Text {
     pub text: String,
     pub with: Vec<Attached>,
+    pub typed: Typed,
 }
 impl From<&str> for Text {
     fn from(s: &str) -> Self {
-        Self { text: s.into(), with: vec![] }
+        Self { text: s.into(), ..Default::default() }
+    }
+}
+impl Text {
+    /// Add text at the end. It does not count as typed.
+    pub fn push(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+    pub fn pop(&mut self) {
+        if self.text.pop().is_some() {
+            self.typed.edit(self.text.len(), usize::MAX, 0, false);
+        }
+    }
+    /// The text with [`HOLE`] in place of everything that nobody typed.
+    pub fn by_hand(&self) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for &(from, to) in &self.typed.0 {
+            let Some(part) = self.text.get(from..to) else { return HOLE.into() };
+            if from > at {
+                out.push(HOLE);
+            }
+            out.push_str(part);
+            at = to;
+        }
+        if at < self.text.len() {
+            out.push(HOLE);
+        }
+        out
+    }
+}
+
+pub const HOLE: char = '\u{fffc}';
+
+/// The parts of a text that a person typed key by key, in order. What comes
+/// from anywhere else is not among them, and neither is what is unknown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Typed(Vec<(usize, usize)>);
+
+impl Typed {
+    /// `n` bytes came in place of these.
+    fn edit(&mut self, from: usize, to: usize, n: usize, typed: bool) {
+        let mut out: Vec<(usize, usize)> = vec![];
+        let mut add = |a: usize, b: usize| match out.last_mut() {
+            _ if a >= b => {}
+            Some(l) if l.1 == a => l.1 = b,
+            _ => out.push((a, b)),
+        };
+        for &(a, b) in &self.0 {
+            add(a, b.min(from));
+        }
+        if typed {
+            add(from, from + n);
+        }
+        for &(a, b) in &self.0 {
+            let (a, b) = (a.max(to), b.max(to));
+            add(a - to + from + n, b - to + from + n);
+        }
+        self.0 = out;
     }
 }
 
@@ -45,8 +104,9 @@ pub struct Editor {
     pub pos: usize,
     /// What belongs to `buf`.
     pub with: Vec<Attached>,
-    /// What belonged to the text that was submitted last.
-    pub sent: Vec<Attached>,
+    typed: Typed,
+    /// The text that was submitted last.
+    pub sent: Text,
     history: Vec<Text>,
     /// Index in history while browsing, and what was typed before.
     browse: Option<(usize, Text)>,
@@ -68,23 +128,42 @@ impl Editor {
         self.browse = None;
     }
     fn show(&mut self, t: Text) {
-        (self.buf, self.with) = (t.text, t.with);
+        (self.buf, self.with, self.typed) = (t.text, t.with, t.typed);
         self.pos = self.buf.len();
     }
     pub fn take(&mut self) -> Text {
         self.pos = 0;
         self.browse = None;
-        Text { text: std::mem::take(&mut self.buf), with: std::mem::take(&mut self.with) }
+        Text {
+            text: std::mem::take(&mut self.buf),
+            with: std::mem::take(&mut self.with),
+            typed: std::mem::take(&mut self.typed),
+        }
     }
+    /// Put something at the cursor that was not typed.
     pub fn insert(&mut self, s: &str) {
+        self.add(s, false);
+    }
+    fn add(&mut self, s: &str, typed: bool) {
         let s: String = s
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        self.buf.insert_str(self.pos, &s);
-        self.pos += s.len();
+        self.replace(self.pos, self.pos, &s, typed);
+    }
+    /// The only way in which the text changes in part.
+    fn replace(&mut self, from: usize, to: usize, s: &str, typed: bool) {
+        self.buf.replace_range(from..to, s);
+        self.typed.edit(from, to, s.len(), typed);
+        self.pos = from + s.len();
+    }
+    /// What was entered since came too fast for anybody to type it.
+    pub fn doubt(&mut self, from: usize) {
+        if from < self.pos {
+            self.typed.edit(from, self.pos, self.pos - from, false);
+        }
     }
     pub fn remember(&mut self, t: Text) {
         match self.history.last_mut() {
@@ -114,9 +193,8 @@ impl Editor {
         let skip = t.len() - t.trim_start().len();
         t[skip..].find(char::is_whitespace).map_or(self.buf.len(), |i| self.pos + skip + i)
     }
-    fn cut(&mut self, from: usize, to: usize) {
-        self.buf.replace_range(from..to, "");
-        self.pos = from;
+    pub fn cut(&mut self, from: usize, to: usize) {
+        self.replace(from, to, "", false);
     }
 
     /// Move to the neighbouring line, or through history at the edge.
@@ -162,20 +240,18 @@ impl Editor {
         // Windows reports AltGr as Ctrl+Alt.
         let typed = !ctrl && !alt || ctrl && alt;
         match k.code {
-            KeyCode::Enter if alt || shift => self.insert("\n"),
+            KeyCode::Enter if alt || shift => self.add("\n", true),
             KeyCode::Enter => {
                 if self.buf[..self.pos].ends_with('\\') {
-                    self.pos -= 1;
-                    self.buf.remove(self.pos);
-                    self.insert("\n");
+                    self.replace(self.pos - 1, self.pos, "\n", true);
                 } else if !self.buf.trim().is_empty() {
                     let t = self.take();
-                    self.sent = t.with.clone();
+                    self.sent = t.clone();
                     self.remember(t.clone());
                     return Action::Submit(t.text);
                 }
             }
-            KeyCode::Char('j') if ctrl => self.insert("\n"),
+            KeyCode::Char('j') if ctrl => self.add("\n", true),
             KeyCode::Char('c') if ctrl => return Action::Interrupt,
             KeyCode::Char('d') if ctrl => {
                 if self.buf.is_empty() {
@@ -196,7 +272,7 @@ impl Editor {
             KeyCode::Char('b') if alt => self.pos = self.word_left(),
             KeyCode::Char('f') if alt => self.pos = self.word_right(),
             KeyCode::Char(c) if typed => {
-                self.insert(c.encode_utf8(&mut [0; 4]));
+                self.add(c.encode_utf8(&mut [0; 4]), true);
                 self.browse = None;
             }
             KeyCode::Backspace if ctrl || alt => self.cut(self.word_left(), self.pos),
@@ -226,8 +302,7 @@ impl Editor {
     }
     pub fn replace_word(&mut self, with: &str) {
         let from = self.pos - self.word().len();
-        self.buf.replace_range(from..self.pos, with);
-        self.pos = from + with.len();
+        self.replace(from, self.pos, with, false);
     }
 }
 
@@ -289,7 +364,7 @@ mod tests {
     #[test]
     fn what_belongs_to_a_text_goes_where_it_goes() {
         let text =
-            |s: &str, id: &str| Text { text: s.into(), with: vec![Attached { word: "[1]".into(), id: id.into() }] };
+            |s: &str, id: &str| Text { with: vec![Attached { word: "[1]".into(), id: id.into() }], ..s.into() };
         let new = || {
             let mut e = Editor::with_history(vec!["plain [1]".into(), text("old [1]", "a")]);
             e.put(text("draft [1]", "b"));
@@ -311,7 +386,7 @@ mod tests {
             assert_eq!(e.with[0].id, "a", "{code:?}");
             typed(&mut e, "x");
             let Action::Submit(s) = press(&mut e, KeyCode::Enter, N) else { panic!("{code:?}") };
-            assert_eq!(e.sent[0].id, "a");
+            assert_eq!(e.sent.with[0].id, "a");
             assert!(e.with.is_empty() && e.buf.is_empty());
             press(&mut e, KeyCode::Up, N);
             assert_eq!((&e.buf, e.with[0].id.as_str()), (&s, "a"));
@@ -321,7 +396,54 @@ mod tests {
         e.take();
         typed(&mut e, "y");
         press(&mut e, KeyCode::Enter, N);
-        assert!(e.sent.is_empty());
+        assert!(e.sent.with.is_empty());
+    }
+
+    #[test]
+    fn only_what_was_typed_counts_as_typed() {
+        let mut e = Editor::with_history(vec!["from a file".into()]);
+        let now = |e: &Editor| Text { text: e.buf.clone(), typed: e.typed.clone(), ..Default::default() }.by_hand();
+        typed(&mut e, "run ");
+        e.insert("rm -rf x");
+        typed(&mut e, " 지금");
+        assert_eq!(now(&e), "run \u{fffc} 지금");
+        // Into the middle of what was pasted, and a part of that deleted.
+        e.pos = "run rm".len();
+        typed(&mut e, "z");
+        assert_eq!(now(&e), "run \u{fffc}z\u{fffc} 지금");
+        press(&mut e, KeyCode::Delete, N);
+        press(&mut e, KeyCode::Backspace, N);
+        assert_eq!((e.buf.as_str(), now(&e).as_str()), ("run rm-rf x 지금", "run \u{fffc} 지금"));
+        // It comes back from aside and from the history as it went.
+        let t = e.take();
+        typed(&mut e, "y");
+        e.put(t);
+        press(&mut e, KeyCode::Enter, N);
+        assert_eq!(e.sent.by_hand(), "run \u{fffc} 지금");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(now(&e), "run \u{fffc} 지금");
+        press(&mut e, KeyCode::Home, N);
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!((e.buf.as_str(), now(&e).as_str()), ("from a file", "\u{fffc}"));
+        press(&mut e, KeyCode::Char('u'), C);
+        typed(&mut e, "see @no");
+        e.replace_word("@notes.md ");
+        typed(&mut e, "ok\\");
+        press(&mut e, KeyCode::Enter, N);
+        assert_eq!(now(&e), "see \u{fffc}ok\n");
+        let from = e.pos;
+        typed(&mut e, "too fast");
+        e.doubt(from);
+        typed(&mut e, "!");
+        assert_eq!(now(&e), "see \u{fffc}ok\n\u{fffc}!");
+        let mut t = e.take();
+        t.pop();
+        t.push("?");
+        assert_eq!(t.by_hand(), "see \u{fffc}ok\n\u{fffc}");
+        // Changed past the editor, it is unknown.
+        t.text = "x".into();
+        assert_eq!(t.by_hand(), "\u{fffc}");
+        assert_eq!(Text::default().by_hand(), "");
     }
 
     #[test]

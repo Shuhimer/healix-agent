@@ -298,6 +298,115 @@ pub fn approvals(v: &Value) -> String {
     table(&["ID", "STATUS", "RISK", "SESSION", "ACTION", "REQUESTED", "EXPIRES"], &r, width())
 }
 
+fn covers(g: &Value) -> String {
+    match g["similar"].as_str() {
+        Some(s) => clean(s),
+        None => cell(&g["summary"]),
+    }
+}
+fn until(g: &Value) -> String {
+    match g["until"].as_str() {
+        Some("work") => "work ends".into(),
+        Some("withdrawn") | None => "withdrawn".into(),
+        _ => ago(&g["until"]),
+    }
+}
+
+/// What is approved in advance, and the lists that wait.
+pub fn grants(v: &Value) -> String {
+    let r = rows(&v["grants"], |g| {
+        vec![
+            short(&g["id"]),
+            state(g["status"].as_str().unwrap_or("")),
+            cell(&g["risk"]),
+            covers(g),
+            until(g),
+            match g["reach"].as_str() {
+                Some("workspace") => "directory".into(),
+                Some("subagents") => format!("{} + agents", cell(&g["session_name"])),
+                _ => cell(&g["session_name"]),
+            },
+            cell(&g["source"]),
+            cell(&g["uses"]),
+        ]
+    });
+    let head = ["ID", "STATUS", "RISK", "APPROVED", "UNTIL", "FOR", "FROM", "USED"];
+    let mut out = vec![table(&head, &r, width())];
+    out.extend(v["waiting"].as_array().into_iter().flatten().map(proposed));
+    out.join("\n\n")
+}
+
+pub fn proposed(l: &Value) -> String {
+    let r = rows(&l["items"], |i| {
+        vec![
+            cell(&i["n"]),
+            cell(&i["risk"]),
+            cell(&i["summary"]),
+            cell(&i["similar"]),
+            if i["approval"].is_null() { String::new() } else { "waiting".into() },
+            cell(&i["why"]),
+        ]
+    });
+    let t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "WHY"], &r, width());
+    format!("{}\n{t}", bold(&format!("Needs approval · list {}", short(&l["id"]))))
+}
+
+pub fn grant(g: &Value) -> String {
+    let mut g = g.clone();
+    g["approved"] = covers(&g).into();
+    g["until"] = until(&g).into();
+    fields(
+        &g,
+        &[
+            ("id", "Approval"),
+            ("status", "Status"),
+            ("approved", "Covers"),
+            ("summary", "Given for"),
+            ("risk", "Risk up to"),
+            ("until", "Until"),
+            ("reach", "Reach"),
+            ("workspace", "Directory"),
+            ("source", "From"),
+            ("granted_by", "Given by"),
+            ("created_at", "Given"),
+            ("uses", "Used"),
+            ("last_used", "Last used"),
+            ("withdrawn_by", "Withdrawn by"),
+        ],
+    )
+}
+
+/// An operation that somebody is about to approve in advance.
+pub fn operation(o: &Value, similar: bool) -> String {
+    let mut s = fields(o, &[("summary", "Action"), ("risk", "Risk"), ("reason", "Reason"), ("workspace", "Directory")]);
+    if similar {
+        s.push_str(&format!("\n{}", yellow(&format!("covers all of: {}", cell(&o["similar"])))));
+    }
+    s
+}
+
+pub fn grant_report(v: &Value) -> String {
+    let part = |title: &str, list: &Value, last: &str, key: &str| {
+        let r = rows(list, |e| {
+            vec![
+                cell(&e["risk"]),
+                state(e["status"].as_str().unwrap_or("")),
+                cell(&e["summary"]),
+                ago(if e["started_at"].is_null() { &e["requested_at"] } else { &e["started_at"] }),
+                if key == "grant_id" { short(&e[key]) } else { cell(&e[key]) },
+            ]
+        });
+        let n = list.as_array().map_or(0, Vec::len);
+        format!("{}\n{}", bold(&format!("{title}: {n}")), table(&["RISK", "STATUS", "ACTION", "WHEN", last], &r, width()))
+    };
+    [
+        part("Ran by an approval in advance", &v["ran"], "APPROVAL", "grant_id"),
+        part("Waits for approval", &v["waiting"], "REASON", "reason"),
+        part("Not done, because it was not approved", &v["not_done"], "BY", "decided_by"),
+    ]
+    .join("\n\n")
+}
+
 /// Everything a person needs to decide.
 pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     let c = &a["context"];

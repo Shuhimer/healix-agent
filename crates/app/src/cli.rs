@@ -700,6 +700,11 @@ pub enum Op {
         #[command(subcommand)]
         cmd: ApprovalCmd,
     },
+    /// Approval in advance: list, give and withdraw it
+    Grant {
+        #[command(subcommand)]
+        cmd: GrantCmd,
+    },
     /// Directories with coordination rules
     Workspace {
         #[command(subcommand)]
@@ -1036,6 +1041,86 @@ pub enum ApprovalCmd {
     Deny {
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum GrantCmd {
+    /// What is approved in advance, and lists that wait for a choice
+    List {
+        #[arg(long, short)]
+        session: Option<String>,
+        /// Also those that have ended
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        id: String,
+    },
+    /// Approve a command before it is needed
+    Add {
+        /// For this session
+        #[arg(long, short, conflicts_with = "workspace")]
+        session: Option<String>,
+        /// For all work in a directory
+        #[arg(long)]
+        workspace: Option<String>,
+        #[command(flatten)]
+        terms: Terms,
+        /// Also commands that begin in the same way
+        #[arg(long)]
+        similar: bool,
+        /// Do not show the operation and ask
+        #[arg(long)]
+        yes: bool,
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Choose from a list that the agent has proposed
+    Choose {
+        list: String,
+        /// Numbers of operations; none approves nothing
+        items: Vec<u64>,
+        /// Numbers for which similar operations are approved too
+        #[arg(long, value_delimiter = ',')]
+        similar: Vec<u64>,
+        #[command(flatten)]
+        terms: Terms,
+        /// Do not show the list and ask
+        #[arg(long)]
+        yes: bool,
+    },
+    /// End an approval at once
+    Withdraw {
+        #[arg(required_unless_present = "all")]
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+        /// With --all, only what holds for this session
+        #[arg(long, short)]
+        session: Option<String>,
+    },
+    /// What ran by an approval in advance, what waits and what was not done
+    Report {
+        #[arg(long, short)]
+        session: Option<String>,
+        #[arg(long, value_parser = past, default_value = "24h")]
+        since: String,
+    },
+}
+
+/// How long and how far an approval holds.
+#[derive(Debug, Args, Clone)]
+pub struct Terms {
+    /// Such as 8h; without it, for this work
+    #[arg(long = "for", value_parser = duration, conflicts_with_all = ["until", "until_withdrawn"])]
+    pub time: Option<u64>,
+    #[arg(long, value_parser = moment, conflicts_with = "until_withdrawn")]
+    pub until: Option<String>,
+    #[arg(long)]
+    pub until_withdrawn: bool,
+    /// Work it holds for; workspace includes schedules and monitors
+    #[arg(long, value_parser = ["session", "subagents", "workspace"])]
+    pub reach: Option<String>,
 }
 
 #[derive(Debug, Subcommand, Clone)]
