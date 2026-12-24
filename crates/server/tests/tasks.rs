@@ -486,3 +486,37 @@ async fn an_end_that_cannot_be_stored_is_told_and_stored_later() {
         s.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn who_cancels_is_heard_while_the_outcome_cannot_be_stored() {
+    for (what, refused) in
+        [("task.cancel", true), ("session.interrupt", true), ("session.stop", true), ("task.cancel", false)]
+    {
+        let h = Host::new(json!([{"error": "auth"}]), |_| {});
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "me", Role::Operator).await;
+        let ses = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+        if refused {
+            refuse(&h, "UPDATE ON agent_tasks WHEN new.state IN ('retrying','cancelled')");
+        }
+        let t = id(&act(&l, "task.submit", json!({"session": ses, "prompt": "x", "max_attempts": 3})).await);
+        until(&l, &t, &["retrying"]).await;
+        let p = if what == "task.cancel" { json!({"id": t}) } else { json!({"session": ses}) };
+        act(&l, what, p).await;
+        until(&l, &t, &["cancelled"]).await;
+        let raw = || db.row("SELECT state,attempt,not_before FROM agent_tasks WHERE id=?1", [&t]).unwrap().unwrap();
+        if refused {
+            assert_eq!(raw()["state"], "running", "{what}: not stored");
+            db.exec("DROP TRIGGER refuse", []).unwrap();
+        }
+        while get(&l, "daemon.info", json!({})).await["running_tasks"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!((&raw()["state"], &raw()["attempt"]), (&json!("cancelled"), &json!(1)), "{what}");
+        assert!(!refused || raw()["not_before"].is_null(), "{what}");
+        let state = get(&l, "session.get", json!({"session": ses})).await["state"].clone();
+        assert_eq!(state, if what == "session.stop" { "stopped" } else { "idle" }, "{what}");
+        s.shutdown().await;
+    }
+}

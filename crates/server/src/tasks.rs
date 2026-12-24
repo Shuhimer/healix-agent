@@ -45,6 +45,14 @@ fn kind_of(state: &str) -> &'static str {
     }
 }
 
+/// Who cancelled a task whose outcome would let it go on.
+fn unheard(end: &End, reason: &Mutex<Option<Stop>>) -> Option<String> {
+    match &*lock(reason) {
+        Some(Stop::Operator(by)) if !finished(end.state) => Some(by.clone()),
+        _ => None,
+    }
+}
+
 /// How the work of a task ended.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct End {
@@ -64,6 +72,9 @@ pub(crate) struct End {
     steps: Value,
     /// The task has an outcome in the database.
     recorded: bool,
+    /// A person cancelled it after the work had ended, when it would have
+    /// gone on later. That counts even if the first outcome is stored.
+    cancelled: bool,
 }
 
 impl End {
@@ -234,7 +245,7 @@ impl Server {
     fn known(&self, row: Value) -> Value {
         let ends = lock(&self.ends);
         match row["id"].as_str().and_then(|id| ends.get(id)) {
-            Some(e) if live(&row) => e.on(&row),
+            Some(e) if live(&row) || e.cancelled && !finished(row["state"].as_str().unwrap_or("")) => e.on(&row),
             _ => row,
         }
     }
@@ -323,7 +334,14 @@ impl Server {
     fn interrupt(&self, task: &str, why: Stop) -> bool {
         let running = lock(&self.running);
         let Some(r) = running.values().find(|r| r.task == task) else { return false };
-        lock(&r.reason).get_or_insert(why);
+        {
+            // What a person wants goes before a time limit or the end of the
+            // program, which may come while an outcome is being stored.
+            let mut said = lock(&r.reason);
+            if said.is_none() || !matches!(*said, Some(Stop::Operator(_))) && matches!(why, Stop::Operator(_)) {
+                *said = Some(why);
+            }
+        }
         r.cancel.cancel();
         true
     }
@@ -443,6 +461,9 @@ impl Server {
         for t in rows {
             let s = |k: &str| t[k].as_str().unwrap_or_default();
             let (id, session) = (s("id"), s("session_id"));
+            if lock(&self.ends).contains_key(id) {
+                continue; // It was cancelled, which is not stored yet.
+            }
             if self.mode == Mode::Standalone && !lock(&self.owned).contains(session) {
                 continue;
             }
@@ -587,6 +608,7 @@ impl Server {
         }
         self.doing(&info.id, "waiting_for_model", "");
         let kind = kind(&info.preset);
+        let stopped = cancel.clone();
         let mut row = t.clone();
         row["attempt"] = json!(t["attempt"].as_i64().unwrap_or(0) + 1);
         tokio::spawn(async move {
@@ -609,11 +631,10 @@ impl Server {
             });
             let r = turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!("the task crashed: {e}")));
             ui.flush();
-            let reason = lock(&reason).clone();
+            let why = lock(&reason).clone();
             let row = me.task_row(&id).unwrap_or(row);
-            let end = me.outcome(&info.id, &row, r, reason);
-            me.conclude(end, &row).await;
-            lock(&me.running).remove(&info.id);
+            let end = me.outcome(&info.id, &row, r, why);
+            me.conclude(end, &row, &reason, &stopped).await;
             if me.mode == Mode::Daemon {
                 let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
             }
@@ -738,12 +759,13 @@ impl Server {
         let (session, id) = (end.session.as_str(), end.task.as_str());
         if !end.recorded {
             let [steps, input, output] = end.used;
+            let open = if end.cancelled { format!("{LIVE},{WAITING},'paused'") } else { LIVE.into() };
             let n = self.rt.db.exec(
                 &format!(
                     "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
                      finished_at=?5, result=coalesce(?6,result), steps=steps+?7, input_tokens=input_tokens+?8,
                      output_tokens=output_tokens+?9, not_before=coalesce(?10,not_before), recovery=coalesce(?11,recovery)
-                     WHERE id=?1 AND state IN ({LIVE})"
+                     WHERE id=?1 AND state IN ({open})"
                 ),
                 params![
                     id,
@@ -760,6 +782,7 @@ impl Server {
                 ],
             )?;
             end.recorded = true;
+            end.used = [0; 3];
             lock(&self.ends).remove(id);
             if n > 0 {
                 self.announce(id, end.state)?;
@@ -769,9 +792,15 @@ impl Server {
         if self.rt.db.count("SELECT count(*) FROM sessions WHERE id=?1", [session])? == 0 {
             return Ok(()); // It was deleted.
         }
-        let was = self.rt.sessions.get(session)?.state;
-        let kept = was == "stopped" || (was == "paused" && end.state == "paused");
-        self.set_state(session, if kept { &was } else { end.idle })?;
+        {
+            // Held, so that no other task starts between the look and the change.
+            let running = lock(&self.running);
+            let state = self.rt.sessions.get(session)?.state;
+            let mine = running.get(session).is_none_or(|r| r.task == id);
+            if mine && live(&json!({"state": state})) {
+                self.rt.sessions.set_state(session, end.idle)?;
+            }
+        }
         self.changed(session, "session.updated")
     }
 
@@ -786,23 +815,40 @@ impl Server {
     }
 
     /// Store the end of a task, for a while also if that does not work at
-    /// first. Nothing else starts in the session meanwhile.
-    async fn conclude(&self, mut end: End, t: &Value) {
+    /// first, and let go of the session. Nothing else starts in it meanwhile.
+    async fn conclude(&self, mut end: End, t: &Value, reason: &Mutex<Option<Stop>>, cancel: &CancellationToken) {
         let until = Instant::now() + KEEP_TRYING;
         let mut pause = Duration::from_millis(250);
         let mut told = false;
-        while let Err(e) = self.record(&mut end) {
-            tracing::error!(task = %end.task, "recording the outcome failed: {e:#}");
-            if !std::mem::replace(&mut told, true) {
-                self.tell_end(&end, t);
+        loop {
+            // The work is over, but the person did not want it to go on later.
+            if let Some(by) = unheard(&end, reason) {
+                end.state = "cancelled";
+                end.error = redact(&format!("cancelled by {by}"));
+                (end.at, end.idle, end.not_before, end.recovery) = (now(), "idle", None, None);
+                (end.cancelled, end.recorded, told) = (true, false, false);
             }
-            if self.stop.is_cancelled() || Instant::now() >= until {
-                break;
+            let stored = self.record(&mut end);
+            if let Err(e) = &stored {
+                tracing::error!(task = %end.task, "recording the outcome failed: {e:#}");
+                if !std::mem::replace(&mut told, true) {
+                    self.tell_end(&end, t);
+                }
+            }
+            if stored.is_ok() || self.stop.is_cancelled() || Instant::now() >= until {
+                // Who cancels finds the task here, or not running any more.
+                let mut running = lock(&self.running);
+                if unheard(&end, reason).is_none() {
+                    running.remove(&end.session);
+                    return;
+                }
+                continue;
             }
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {}
                 // One last time.
                 _ = self.stop.cancelled() => {}
+                _ = cancel.cancelled(), if !cancel.is_cancelled() => {}
             }
             pause = (pause * 2).min(Duration::from_secs(10));
         }
@@ -817,6 +863,16 @@ impl Server {
     /// change in progress took effect is unknown, so such a task waits for a
     /// person; everything else continues after its last completed step.
     pub(crate) fn recover(&self, session: Option<&str>) -> Result<()> {
+        // These have ended here. Another run would do their work twice.
+        let ends: Vec<End> = lock(&self.ends).values().cloned().collect();
+        for mut end in ends.into_iter().filter(|e| session.is_none_or(|s| s == e.session)) {
+            if lock(&self.running).get(&end.session).is_some_and(|r| r.task == end.task) {
+                continue;
+            }
+            if let Err(e) = self.record(&mut end) {
+                tracing::error!(task = %end.task, "recording the outcome failed again: {e:#}");
+            }
+        }
         let rows = self.rt.db.rows(
             &format!("SELECT * FROM agent_tasks WHERE (state IN ({LIVE}) OR (state='recovering' AND recovery IS NULL)) AND (?1 IS NULL OR session_id=?1)"),
             [session],
@@ -827,12 +883,7 @@ impl Server {
             if lock(&self.running).get(sid).is_some_and(|r| r.task == id) {
                 continue;
             }
-            // It has ended here. Another run would do its work twice.
-            let end = lock(&self.ends).get(id).cloned();
-            if let Some(mut end) = end {
-                if let Err(e) = self.record(&mut end) {
-                    tracing::error!(task = %id, "recording the outcome failed again: {e:#}");
-                }
+            if lock(&self.ends).contains_key(id) {
                 continue;
             }
             if !self.claim(sid)? {
@@ -1184,6 +1235,42 @@ mod tests {
         s.recover(None).unwrap();
         assert_eq!(state(&one), "completed");
         assert!(lock(&s.ends).is_empty());
+        // Another task may run in the session by now, or a person paused it.
+        let is = |state: &str| assert_eq!(s.rt.sessions.get(&ses).unwrap().state, state);
+        let late = submit("late");
+        s.tell_end(&end(&late), &Value::Null);
+        s.rt.sessions.set_state(&ses, "running").unwrap();
+        lock(&s.running).insert(
+            ses.clone(),
+            Running {
+                task: "other".into(),
+                cancel: CancellationToken::new(),
+                reason: Default::default(),
+                session: s.session(&s.rt.sessions.get(&ses).unwrap(), &Value::Null).unwrap(),
+                ends: None,
+            },
+        );
+        s.recover(None).unwrap();
+        assert_eq!(state(&late), "completed");
+        is("running");
+        lock(&s.running).clear();
+        for (was, then) in [("running", "idle"), ("waiting_for_input", "idle"), ("paused", "paused")] {
+            let t = submit(was);
+            s.tell_end(&end(&t), &Value::Null);
+            s.rt.sessions.set_state(&ses, was).unwrap();
+            s.recover(None).unwrap();
+            assert_eq!(state(&t), "completed");
+            is(then);
+        }
+        // Cancelled when it was to be tried again, and given up as well.
+        let again = submit("again");
+        s.rt.db.exec("UPDATE agent_tasks SET state='retrying', not_before=NULL WHERE id=?1", [&again]).unwrap();
+        s.tell_end(&End { state: "cancelled", cancelled: true, ..end(&again) }, &Value::Null);
+        assert_eq!(s.task(&again).unwrap()["state"], "cancelled");
+        s.dispatch().await.unwrap();
+        assert_eq!(state(&again), "retrying", "not started");
+        s.recover(None).unwrap();
+        assert_eq!(state(&again), "cancelled");
         // What is recorded stays, whatever comes later.
         let two = submit("two");
         s.rt.db.exec("UPDATE agent_tasks SET state='cancelled' WHERE id=?1", [&two]).unwrap();
