@@ -117,6 +117,10 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+/// What the model is told after an answer that the output limit has cut. What it
+/// writes next belongs to that answer.
+pub const CUT: &str = "your output reached the length limit and was cut off. Continue, in smaller steps.";
+
 impl Runtime {
     pub fn new(config: Config, paths: Paths, db: Db) -> Result<Arc<Self>> {
         let rt = Self {
@@ -509,9 +513,7 @@ impl Runtime {
                 continued += 1;
                 self.sessions.append(
                     &s.id,
-                    &Message::notice(
-                        "your output reached the length limit and was cut off. Continue, in smaller steps.",
-                    ),
+                    &Message::notice(CUT),
                 )?;
                 continue;
             }

@@ -47,6 +47,11 @@ pub(crate) struct Running {
     pub ends: Option<(Instant, Stop)>,
 }
 
+/// The result of a task whose prompt became part of another one.
+fn joined_to(to: &str) -> String {
+    format!("joined task {to}")
+}
+
 /// A picture as it is sent.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -561,7 +566,7 @@ impl Server {
                         rt.attach_all(kind, &s, (&task, &prompt), &u, &c).await;
                     }
                 } else {
-                    rt.attach_missing(kind, &s, &task, &shown);
+                    rt.attach_missing(kind, &s, server.missing_images(&s.id, &task)?, &shown);
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
@@ -605,6 +610,31 @@ impl Server {
         }
     }
 
+    /// Pictures of a task, and of those that joined it, that are not in the
+    /// conversation although their prompt is: the program ended in between.
+    fn missing_images(&self, session: &str, id: &str) -> Result<Vec<Image>> {
+        let tasks = self.rt.db.rows(
+            "SELECT id FROM agent_tasks WHERE session_id=?1 AND started=1 AND json_extract(overrides,'$.images') IS NOT NULL
+             AND (id=?2 OR state='completed' AND result=?3) ORDER BY started_at, created_at, id",
+            params![session, id, joined_to(id)],
+        )?;
+        if tasks.is_empty() {
+            return Ok(vec![]);
+        }
+        // Also what was compacted: the model has seen that.
+        let history = self.rt.sessions.history(session)?;
+        let mut out = vec![];
+        for t in &tasks {
+            let t = self.task_row(t["id"].as_str().unwrap_or(""))?;
+            // The same picture may have come with an earlier prompt.
+            let since = t["overrides"]["entered"].as_i64().unwrap_or(0);
+            let there = |i: &Image| history.iter().any(|(q, m)| *q > since && m.images().iter().any(|h| h.same(i)));
+            let images: Vec<Image> = serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default();
+            out.extend(images.into_iter().filter(|i| !there(i)));
+        }
+        Ok(out)
+    }
+
     /// Put the prompt of a task into the conversation exactly once, even if the
     /// process dies right here. With `joined`, the task ends with that, as
     /// part of the one named. False if it is not waiting any more.
@@ -615,13 +645,19 @@ impl Server {
                 Some(to) => c.execute(
                     "UPDATE agent_tasks SET started=1, state='completed', result=?2, started_at=?3, finished_at=?3, updated_at=?3
                      WHERE id=?1 AND state='queued' AND started=0",
-                    params![id, format!("joined task {to}"), now()],
+                    params![id, joined_to(to), now()],
                 )?,
             };
             if n > 0 {
                 c.execute(
                     "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
                     params![session, serde_json::to_string(&Message::user(prompt))?, now()],
+                )?;
+                let seq = c.last_insert_rowid();
+                c.execute(
+                    "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
+                     WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",
+                    params![id, seq],
                 )?;
             }
             Ok(n > 0)

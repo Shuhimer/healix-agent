@@ -7,6 +7,7 @@ use crate::session::Session;
 use crate::tools::files::load;
 use crate::ui::{AgentEvent, Ui};
 use anyhow::{Result, bail};
+use healix_providers::Image;
 use healix_core::{sha256_hex, text};
 use healix_platform::sys::with_deadline;
 use std::fmt::Write as _;
@@ -104,13 +105,14 @@ impl Runtime {
         cancel: &CancellationToken,
     ) {
         self.attach(task, s, prompt, ui, cancel).await;
-        self.attach_sent(task, s, &ui.pictures(id), ui, false);
+        self.attach_sent(task, s, &ui.pictures(id), ui);
     }
 
-    /// Those pictures that did not get into the conversation because the
-    /// program ended just then.
-    pub fn attach_missing(&self, task: &str, s: &Session, id: &str, ui: &Arc<dyn Ui>) {
-        self.attach_sent(task, s, &ui.pictures(id), ui, true);
+    /// Add pictures that did not get into the conversation because the program
+    /// ended just then. Those that wait for the next step stay as they are.
+    pub fn attach_missing(&self, task: &str, s: &Session, mut images: Vec<Image>, ui: &Arc<dyn Ui>) {
+        images.retain(|i| !s.live().images.iter().flat_map(|m| m.images()).any(|w| w.same(i)));
+        self.attach_sent(task, s, &images, ui);
     }
 
     /// Add the files named in a person's prompt. The same rules apply as if

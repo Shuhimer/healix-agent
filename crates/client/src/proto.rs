@@ -4,6 +4,7 @@
 //! notifications for each subscription. See `docs/architecture/protocol.md`.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 pub const PROTOCOL: u32 = 1;
@@ -81,6 +82,17 @@ pub struct RpcError {
     pub data: Value,
 }
 
+/// How a word that stands for a picture in a prompt begins: `[Image #1]`.
+pub const IMAGE: &str = "[Image #";
+
+/// The numbers of such words in a text.
+pub fn image_numbers(s: &str) -> impl Iterator<Item = usize> {
+    s.split(IMAGE).skip(1).filter_map(|r| {
+        let n = r.split_once(']')?.0;
+        (n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok())?
+    })
+}
+
 pub mod code {
     pub const PARSE: i32 = -32700;
     pub const INVALID: i32 = -32600;
@@ -95,6 +107,9 @@ pub mod code {
     pub const BUSY: i32 = -32004;
     /// Not part of the protocol: the connection ended before the answer came.
     pub const LOST: i32 = 1;
+    /// Not part of the protocol: a long request that the connection did not
+    /// survive several times. `data` has its size in `mb`.
+    pub const UNSENT: i32 = 2;
 }
 
 impl RpcError {
@@ -131,9 +146,18 @@ pub fn notification(sub: &str, e: &Event) -> String {
 /// Read one line of at most [`MAX_FRAME`] bytes. `None` at the end of the
 /// stream; an incomplete last line is discarded.
 pub async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R) -> std::io::Result<Option<String>> {
+    read_frame_within(r, Duration::MAX).await
+}
+
+/// The same, but fails if nothing at all arrives for so long. A long frame may
+/// take longer on a slow line.
+pub async fn read_frame_within<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    silence: Duration,
+) -> std::io::Result<Option<String>> {
     let mut line = vec![];
     loop {
-        let buf = r.fill_buf().await?;
+        let buf = tokio::time::timeout(silence, r.fill_buf()).await??;
         if buf.is_empty() {
             return Ok(None);
         }
@@ -157,6 +181,31 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R) -> std::io::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_of_pictures() {
+        let s = "[Image #3] and [Image #12], [Image #x] [Image #] [Image #+1] [Image #1234567] [Image #4";
+        assert_eq!(image_numbers(s).collect::<Vec<_>>(), [3, 12]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_frame_is_not_a_silent_line() {
+        use tokio::io::AsyncWriteExt;
+        let (mut a, b) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                a.write_all(b"xxx").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(50)).await;
+            }
+            a.write_all(b"\npart").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut r = tokio::io::BufReader::new(b);
+        let limit = Duration::from_secs(60);
+        assert_eq!(read_frame_within(&mut r, limit).await.unwrap().unwrap().len(), 31);
+        let e = read_frame_within(&mut r, limit).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn frames_are_bounded_and_partial_lines_ignored() {

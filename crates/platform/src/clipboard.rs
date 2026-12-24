@@ -651,7 +651,10 @@ mod tests {
                     null, 2, 2, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
                 const b = $.NSPasteboard.generalPasteboard; b.clearContents;
                 if (!b.setDataForType(map.TIFFRepresentation, 'public.tiff')) throw 'not set';";
-            spec(("osascript", &["-l", "JavaScript", "-e", script]), &[]).exchange(b"", None).await.unwrap();
+            let mut set = spec(("osascript", &["-l", "JavaScript", "-e", script]), &[]);
+            // The first start on a machine can be slow.
+            set.timeout = Duration::from_secs(60);
+            set.exchange(b"", None).await.unwrap();
         }
         let Ok(Content::Picture(p)) = paste(100_000, &[]).await else { panic!("no picture") };
         assert!(p.starts_with(b"\x89PNG\r\n\x1a\n") && p[16..24] == [0, 0, 0, 2, 0, 0, 0, 2], "{p:?}");

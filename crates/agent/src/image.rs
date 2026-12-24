@@ -179,14 +179,9 @@ impl Runtime {
         Ok(image)
     }
 
-    /// Put the pictures that came with a prompt into the conversation. With
-    /// `again` only those that an interruption has kept out of it.
-    pub(crate) fn attach_sent(&self, task: &str, s: &Session, images: &[Image], ui: &Arc<dyn Ui>, again: bool) {
-        let active = if again { self.sessions.active(&s.id).unwrap_or_default() } else { vec![] };
+    /// Put the pictures that came with a prompt into the conversation.
+    pub(crate) fn attach_sent(&self, task: &str, s: &Session, images: &[Image], ui: &Arc<dyn Ui>) {
         for i in images {
-            if active.iter().flat_map(|(_, m)| m.images()).any(|a| a.hash == i.hash) {
-                continue;
-            }
             let (mut code, mut detail) = (String::new(), String::new());
             let note = match self.place(task, s, i, "the person attached", None) {
                 Ok(()) => format!("{}, {}x{}", i.mime, i.width, i.height),

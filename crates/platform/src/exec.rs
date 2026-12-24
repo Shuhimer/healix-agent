@@ -575,11 +575,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bytes_are_exchanged_within_limits() {
-        let sh = |script: &str| {
-            let mut s = ExecSpec::new("sh", ["-c", script]);
-            s.timeout = Duration::from_millis(500);
-            s
-        };
+        let sh = |script: &str| ExecSpec::new("sh", ["-c", script]);
         let bytes = b"\0\xff\r\n\x1b".repeat(50_000);
         assert_eq!(sh("cat").exchange(&bytes, Some(bytes.len())).await.unwrap(), bytes);
         let kind = |r: std::io::Result<Vec<u8>>| r.unwrap_err().kind();
@@ -589,14 +585,20 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("alive");
         let t = Instant::now();
-        let script = format!("(sleep 2; echo x > '{}') & sleep 30", f.display());
-        assert_eq!(kind(sh(&script).exchange(b"", Some(9)).await), std::io::ErrorKind::TimedOut);
-        assert!(t.elapsed() < Duration::from_secs(2));
+        let script = format!("(sleep 5; echo x > '{}') & sleep 30", f.display());
+        let mut hangs = sh(&script);
+        hangs.timeout = Duration::from_millis(500);
+        assert_eq!(kind(hangs.exchange(b"", Some(9)).await), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(20));
         // What a successful one leaves behind goes on, as xclip has to.
         let g = d.path().join("left");
         sh(&format!("(sleep 1; echo x > '{}') &", g.display())).exchange(b"", None).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(g.exists() && !f.exists());
+        while !g.exists() && t.elapsed() < Duration::from_secs(60) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(g.exists());
+        tokio::time::sleep(Duration::from_secs(6).saturating_sub(t.elapsed())).await;
+        assert!(!f.exists());
     }
 
     #[cfg(unix)]

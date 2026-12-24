@@ -10,7 +10,7 @@
 //!
 //! `when` lists substrings of the latest user text separated by `|`, `system` those of the
 //! system prompt, and `step` the number of assistant messages since that user
-//! text. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model.
+//! text. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model, `cut` the output limit.
 use crate::types::*;
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
@@ -37,6 +37,9 @@ struct Rule {
     error_times: Option<u32>,
     #[serde(default)]
     delay_ms: u64,
+    /// The answer ends at the output limit.
+    #[serde(default)]
+    cut: bool,
     #[serde(skip)]
     failures: AtomicU32,
 }
@@ -151,7 +154,11 @@ impl Provider for Mock {
             .collect();
         let input: usize = req.messages.iter().map(Message::estimate_tokens).sum();
         Ok(ChatResponse {
-            stop: if tool_calls.is_empty() { StopReason::End } else { StopReason::ToolUse },
+            stop: match rule {
+                Some(r) if r.cut => StopReason::Length,
+                _ if tool_calls.is_empty() => StopReason::End,
+                _ => StopReason::ToolUse,
+            },
             usage: Usage {
                 input: input as u64,
                 output: healix_core::text::estimate_tokens(&text) as u64 + 10,

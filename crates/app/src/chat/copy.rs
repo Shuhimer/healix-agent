@@ -6,12 +6,17 @@ use crate::view::{self, dim, red, yellow};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use healix_agent::image::{MAX_BYTES, Picture};
-use healix_client::Link;
+use healix_agent::runtime::CUT;
+use healix_client::proto::{IMAGE, code, image_numbers};
+use healix_client::{Link, RpcError};
+use healix_core::Lang;
 use healix_core::text;
 use healix_platform::clipboard::{self, Content, Problem};
 use healix_platform::shell::base64;
+use healix_providers::Message;
 use healix_tui::clip;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Bytes of the pictures of one prompt. In Base64 a request takes a little
@@ -20,17 +25,99 @@ const TOGETHER: usize = 11_000_000;
 /// Messages in one answer of the daemon. Results of tools may be long.
 const PAGE: usize = 50;
 
-/// Pictures that stand as a word in the input.
+/// Bytes of pictures that were sent and are kept for prompts that are taken
+/// from the history again.
+const KEPT: usize = 4 * TOGETHER;
+
+/// The word for a picture, and its bytes.
+pub type Given = Vec<(String, Arc<Vec<u8>>)>;
+
+/// Pictures that stand as a word in the input. A word belongs to the text that
+/// it was put into: the same word can stand in a prompt of another
+/// conversation, where it means another picture. Within a conversation no
+/// number is used twice.
 #[derive(Default)]
 pub struct Pictures {
-    list: Vec<(String, Arc<Vec<u8>>)>,
+    /// Of the text that is in the input.
+    list: Given,
+    /// Of what was being written before the history was looked at.
+    draft: Given,
+    /// An entry of the history is in the input.
+    away: bool,
+    /// Of what was sent last.
+    out: Given,
+    /// Of all that was written here before, the latest at the end.
+    sent: Given,
+    /// Entries of the history that were written in this conversation.
+    ours: HashSet<usize>,
     last: usize,
     /// The word whose content is still being read.
     reading: Option<(String, tokio::task::JoinHandle<()>)>,
+    /// What the person was told about: a word in it has no picture.
+    told: String,
+}
+
+impl Pictures {
+    /// Start with what the daemon knows and with the history as it is now.
+    pub fn begin(&mut self, last: &Value, history: &[(String, bool)]) {
+        self.seen(last.as_u64().unwrap_or(0) as usize);
+        self.ours.clear();
+        for (i, (s, _)) in history.iter().enumerate().filter(|(_, h)| h.1) {
+            self.ours.insert(i);
+            self.last = image_numbers(s).chain([self.last]).max().unwrap_or(0);
+        }
+    }
+    /// A number that somebody has used.
+    fn seen(&mut self, n: usize) {
+        self.last = self.last.max(n);
+    }
+    /// The input has this text now, which was written before.
+    pub fn recall(&mut self, s: &str, ours: bool) {
+        self.list = self.sent.iter().filter(|p| ours && s.contains(&p.0)).cloned().collect();
+    }
+    /// The text in the input is done with, and is an entry of the history.
+    fn done(&mut self, s: &str, entry: usize) {
+        self.out = self.list.iter().filter(|p| s.contains(&p.0)).cloned().collect();
+        self.sent.retain(|p| self.list.iter().all(|l| l.0 != p.0));
+        self.sent.append(&mut self.list);
+        while self.sent.iter().map(|p| p.1.len()).sum::<usize>() > KEPT {
+            self.sent.remove(0);
+        }
+        self.draft.clear();
+        self.away = false;
+        self.told.clear();
+        self.ours.insert(entry);
+        self.last = image_numbers(s).chain([self.last]).max().unwrap_or(0);
+    }
 }
 
 fn word(n: usize) -> String {
-    format!("[Image #{n}]")
+    format!("{IMAGE}{n}]")
+}
+
+/// Entered text of earlier times, and whether this conversation has it. Only
+/// for texts with pictures the file says where they were written.
+pub fn history(app: &App, session: &str) -> Vec<(String, bool)> {
+    let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
+    let entry = |l: &str| match serde_json::from_str(l).ok()? {
+        Value::String(s) => Some((s, false)),
+        v => Some((v["text"].as_str()?.to_string(), v["session"] == session)),
+    };
+    all.lines().filter_map(entry).collect()
+}
+
+/// A line of that file.
+pub fn history_line(s: &str, session: &str) -> String {
+    let pictures = image_numbers(s).next().is_some();
+    if pictures { json!({"text": s, "session": session}) } else { json!(s) }.to_string()
+}
+
+/// Why a request failed.
+pub fn why(lang: Lang, e: &RpcError) -> String {
+    match e.code {
+        code::UNSENT => lang.tf("clip.unsent", &[("mb", e.data["mb"].as_str().unwrap_or("?"))]),
+        _ => view::clean(&e.message),
+    }
 }
 
 /// Ctrl+V, or Alt+V where the terminal keeps that for itself.
@@ -56,8 +143,8 @@ fn takes_pictures(s: &str, own: impl Fn(&str) -> bool) -> bool {
 
 /// The prompt of a command that people wrote, with the pictures it was given.
 /// A template can use single arguments, and such a word has a space in it.
-pub fn with_words(prompt: &str, words: &[String]) -> String {
-    let missing = words.iter().filter(|w| !prompt.contains(w.as_str()));
+pub fn with_words(prompt: &str, given: &Given) -> String {
+    let missing = given.iter().map(|g| &g.0).filter(|w| !prompt.contains(w.as_str()));
     missing.fold(prompt.to_string(), |p, w| format!("{p}\n\n{w}"))
 }
 
@@ -66,6 +153,40 @@ impl Chat<'_> {
 
     pub(super) fn is_reading(&self) -> bool {
         self.pictures.reading.is_some()
+    }
+    /// The text in the input waits for the clipboard.
+    pub(super) fn is_incomplete(&self) -> bool {
+        self.pictures.reading.as_ref().is_some_and(|r| self.editor.buf.contains(&r.0))
+    }
+    /// Stop if the word for it is gone from the input.
+    pub(super) fn read_only_for_a_word(&mut self) {
+        let Some((w, _)) = &self.pictures.reading else { return };
+        if !self.is_incomplete() && !self.stash.as_ref().is_some_and(|s| s.contains(w)) {
+            self.stop_reading();
+        }
+    }
+
+    /// The history may have put another text into the input, which had its
+    /// entry `before`.
+    pub(super) fn turned_page(&mut self, before: usize) {
+        let at = self.editor.at();
+        if at == before {
+            return;
+        }
+        let was_away = std::mem::replace(&mut self.pictures.away, self.editor.draft().is_some());
+        let Some(draft) = self.editor.draft() else {
+            self.pictures.list = std::mem::take(&mut self.pictures.draft);
+            return;
+        };
+        if !was_away {
+            if let Some((w, work)) = self.pictures.reading.take() {
+                work.abort();
+                *draft = draft.replace(&w, "");
+            }
+            self.pictures.draft = std::mem::take(&mut self.pictures.list);
+        }
+        let ours = self.pictures.ours.contains(&at);
+        self.pictures.recall(&self.editor.buf, ours);
     }
 
     /// The key: read the clipboard. A word holds the place meanwhile.
@@ -78,12 +199,11 @@ impl Chat<'_> {
             let m = self.t(if open { "clip.not_now" } else { "chat.need_control" });
             return self.print(yellow(&m));
         }
+        // The text may be from another conversation, with words of its own.
+        let there = image_numbers(&self.unpaste(&self.editor.buf)).max().unwrap_or(0);
         let p = &mut self.pictures;
+        p.seen(there);
         p.last += 1;
-        // Such a word may have come back from an earlier visit.
-        while self.editor.buf.contains(&word(p.last)) {
-            p.last += 1;
-        }
         let name = word(p.last);
         self.editor.insert(&name);
         self.menu = None;
@@ -172,11 +292,26 @@ impl Chat<'_> {
         true
     }
 
+    /// The text in the input goes to where it was meant for, or was cleared.
+    /// The history has it as its last entry.
+    pub(super) fn done_with(&mut self, s: &str) {
+        let entry = self.editor.at().saturating_sub(1);
+        self.pictures.done(s, entry);
+    }
+    pub(super) fn others_wrote(&mut self, s: &str) {
+        self.pictures.seen(image_numbers(s).max().unwrap_or(0));
+    }
+
     fn pictures_in(&self, s: &str) -> impl Iterator<Item = &(String, Arc<Vec<u8>>)> {
         self.pictures.list.iter().filter(move |p| s.contains(&p.0))
     }
-    pub(super) fn picture_words(&self, s: &str) -> Vec<String> {
-        self.pictures_in(s).map(|p| p.0.clone()).collect()
+    /// Pictures of the command that is being sent, for the prompt that it
+    /// stands for.
+    pub(super) fn given(&self) -> Given {
+        self.pictures.out.clone()
+    }
+    pub(super) fn give(&mut self, g: Given) {
+        self.pictures.out = g;
     }
     fn weight(&self, s: &str) -> usize {
         self.pictures_in(s).map(|p| p.1.len()).sum()
@@ -187,6 +322,18 @@ impl Chat<'_> {
         let n = self.weight(s);
         let own = |c: &str| self.commands.iter().any(|w| w.0 == c);
         let key = match () {
+            _ if self.question.is_none() && takes_pictures(s, own) && self.pictures.told != s => {
+                match image_numbers(s).map(word).find(|w| self.pictures.list.iter().all(|p| p.0 != *w)) {
+                    Some(w) => {
+                        self.pictures.told = s.into();
+                        let m = self.app.lang.tf("clip.unattached", &[("picture", &w)]);
+                        self.print(yellow(&m));
+                        return false;
+                    }
+                    None if n > TOGETHER => "clip.together",
+                    None => return true,
+                }
+            }
             _ if n == 0 => return true,
             _ if self.question.is_some() || !takes_pictures(s, own) => "clip.only_prompt",
             _ if n > TOGETHER => "clip.together",
@@ -199,8 +346,8 @@ impl Chat<'_> {
 
     /// Add the pictures that a prompt names to the request that carries it.
     pub(super) fn add_pictures(&self, p: &mut Value, prompt: &str) {
-        let all: Vec<Value> =
-            self.pictures_in(prompt).map(|(name, b)| json!({"name": name, "data": base64(b)})).collect();
+        let given = self.pictures.out.iter().filter(|p| prompt.contains(&p.0));
+        let all: Vec<Value> = given.map(|(name, b)| json!({"name": name, "data": base64(b)})).collect();
         if !all.is_empty() {
             p["images"] = json!(all);
         }
@@ -216,9 +363,9 @@ impl Chat<'_> {
             return self.print(yellow(&m));
         };
         let (link, tx, id) = (self.link.clone(), self.tx.clone(), self.id.clone());
-        let (lang, scrub) = (self.app.lang, scrub(self.app));
+        let (lang, scrub, running) = (self.app.lang, scrub(self.app), self.running.is_some());
         tokio::spawn(async move {
-            let m = match answer(&link, &id, n).await {
+            let m = match answer(&link, &id, n, running).await {
                 Err(e) => Msg::Print(red(&view::clean(&e.message))),
                 Ok(Err(0)) => Msg::Print(yellow(&lang.t("copy.none"))),
                 Ok(Err(there)) => Msg::Print(yellow(&lang.tf("copy.only", &[("n", &there.to_string())]))),
@@ -234,23 +381,73 @@ impl Chat<'_> {
     }
 }
 
+/// The answers of a conversation, from the last to the first. What the agent
+/// says before it calls a tool is a remark on the way. Parts of an answer that
+/// the output limit has cut belong together.
+struct Answers {
+    /// The answer whose beginning may still come, and whether it is one.
+    open: Option<(String, bool)>,
+    /// The output limit has cut what comes next.
+    cut: bool,
+    /// The work goes on, so a cut answer at the end is not complete.
+    running: bool,
+}
+impl Answers {
+    fn new(running: bool) -> Self {
+        Self { open: None, cut: false, running }
+    }
+    /// Take the message before those that were seen. An answer, if that shows
+    /// that it is complete.
+    fn before(&mut self, m: &Message) -> Option<String> {
+        match m {
+            Message::Assistant { text, tool_calls, .. } => {
+                if std::mem::take(&mut self.cut) {
+                    let (later, whole) = self.open.take().unwrap_or((String::new(), !self.running));
+                    self.running = false;
+                    self.open = Some((format!("{text}{later}"), whole));
+                    return None;
+                }
+                let done = self.rest();
+                self.running = false;
+                self.open = Some((text.clone(), tool_calls.is_empty()));
+                done
+            }
+            m if m.is_notice() => {
+                self.cut |= *m == Message::notice(CUT);
+                None
+            }
+            // What came before belongs to something else.
+            _ => {
+                self.cut = false;
+                self.running = false;
+                self.rest()
+            }
+        }
+    }
+    fn rest(&mut self) -> Option<String> {
+        self.open.take().filter(|(t, whole)| *whole && !t.trim().is_empty()).map(|o| o.0)
+    }
+}
+
 /// The text of the Nth last answer as it was written, or how many there are.
-async fn answer(link: &Link, id: &str, n: usize) -> Result<Result<String, usize>, healix_client::RpcError> {
-    let mut seen = 0;
+async fn answer(link: &Link, id: &str, n: usize, running: bool) -> Result<Result<String, usize>, RpcError> {
+    let (mut answers, mut seen) = (Answers::new(running), 0);
     let mut p = json!({"session": id, "limit": PAGE});
     loop {
         let v = link.get("session.history", p.clone()).await?;
         let page = v.as_array().map(Vec::as_slice).unwrap_or_default();
-        for m in page.iter().rev().map(|m| &m["message"]).filter(|m| m["role"] == "assistant") {
-            // Steps that only call a tool say nothing.
-            let Some(t) = m["text"].as_str().filter(|t| !t.trim().is_empty()) else { continue };
-            seen += 1;
-            if seen == n {
-                return Ok(Ok(t.into()));
-            }
-        }
         let first = page.first().map_or(Value::Null, |m| m["seq"].clone());
-        if page.len() < PAGE || first.is_null() || first == p["before"] {
+        let last = page.len() < PAGE || first.is_null() || first == p["before"];
+        let messages = page.iter().rev().filter_map(|m| serde_json::from_value(m["message"].clone()).ok());
+        let mut found: Vec<String> = messages.filter_map(|m| answers.before(&m)).collect();
+        if last {
+            found.extend(answers.rest());
+        }
+        if n <= seen + found.len() {
+            return Ok(Ok(found.swap_remove(n - seen - 1)));
+        }
+        seen += found.len();
+        if last {
             return Ok(Err(seen));
         }
         p["before"] = first;
@@ -335,9 +532,9 @@ mod tests {
 
     #[test]
     fn a_template_loses_no_picture() {
-        let words = [word(1), word(2)];
+        let words = vec![(word(1), Arc::default()), (word(2), Arc::default())];
         assert_eq!(with_words("See [Image #2] [Image", &words), "See [Image #2] [Image\n\n[Image #1]");
-        assert_eq!(with_words("", &[]), "");
+        assert_eq!(with_words("", &vec![]), "");
     }
 
     #[test]
@@ -349,5 +546,60 @@ mod tests {
         for s in ["!ls", "/rename x", "/handoff x", "/unknown x"] {
             assert!(!takes_pictures(s, own), "{s}");
         }
+    }
+
+    #[test]
+    fn answers_are_what_ends_a_turn() {
+        let call = |t: &str| {
+            let v = json!({"role": "assistant", "text": t, "tool_calls": [{"id": "1", "name": "x", "arguments": {}}]});
+            serde_json::from_value::<Message>(v).unwrap()
+        };
+        let result = || serde_json::from_value(json!({"role": "tool", "call_id": "1", "name": "x", "content": ""})).unwrap();
+        let (say, ask, cut) = (Message::assistant, Message::user, || Message::notice(CUT));
+        let all = |running: bool, m: Vec<Message>| {
+            let mut a = Answers::new(running);
+            let mut v: Vec<String> = m.iter().rev().filter_map(|m| a.before(m)).collect();
+            v.extend(a.rest());
+            v
+        };
+        let mut m = vec![ask("a"), say("one"), ask("b"), call("I look."), result(), say("two")];
+        assert_eq!(all(false, m.clone()), ["two", "one"]);
+        // While the work goes on, only what is complete.
+        m.extend([ask("c"), call("Again."), result()]);
+        assert_eq!(all(true, m.clone()), ["two", "one"]);
+        m.extend([say("thr"), cut()]);
+        assert_eq!(all(true, m.clone()), ["two", "one"]);
+        assert_eq!(all(false, m.clone()), ["thr", "two", "one"], "stopped there");
+        // A picture may be put in between, and one part may be empty.
+        m.extend([Message::notice("a picture"), cut(), say("ee"), cut(), say(" and more")]);
+        assert_eq!(all(false, m.clone()), ["three and more", "two", "one"]);
+        // What was cut turns out to be a remark.
+        m.extend([ask("d"), say("I wri"), cut(), call("te."), result(), say("four")]);
+        assert_eq!(all(false, m), ["four", "three and more", "two", "one"]);
+        assert_eq!(all(false, vec![say("x"), cut(), ask("e"), say("y")]), ["y", "x"], "another prompt");
+    }
+
+    #[test]
+    fn a_word_means_the_picture_it_was_written_with() {
+        let mut p = Pictures::default();
+        let history = [("see [Image #7]".to_string(), false), ("see [Image #2]".into(), true)];
+        p.begin(&json!(1), &history);
+        assert_eq!(p.last, 2, "numbers of other conversations do not count");
+        p.list = vec![(word(3), Arc::new(vec![3])), (word(4), Arc::new(vec![4]))];
+        p.done("see [Image #3]", 2);
+        let words = |g: &Given| g.iter().map(|g| g.0.clone()).collect::<Vec<_>>();
+        assert_eq!((words(&p.out), words(&p.list)), (vec![word(3)], vec![]));
+        p.recall("see [Image #3]", true);
+        assert_eq!(words(&p.list), [word(3)]);
+        p.recall("see [Image #3]", false);
+        assert!(p.list.is_empty(), "the same text of another conversation");
+        // Not without end.
+        for n in 5..12 {
+            p.list = vec![(word(n), Arc::new(vec![0; TOGETHER]))];
+            p.done("", n);
+        }
+        assert_eq!(words(&p.sent), [word(8), word(9), word(10), word(11)]);
+        let l = history_line("a [Image #1]", "s");
+        assert_eq!((history_line("b", "s"), l), ("\"b\"".into(), json!({"text": "a [Image #1]", "session": "s"}).to_string()));
     }
 }

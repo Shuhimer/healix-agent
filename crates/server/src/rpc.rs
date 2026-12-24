@@ -53,8 +53,8 @@ pub const CAPABILITIES: &[&str] = &[
 /// Requests one connection may have in progress.
 const MAX_INFLIGHT: usize = 64;
 const HELLO_LIMIT: Duration = Duration::from_secs(10);
-/// A connection without any request for this long is considered dead. Clients
-/// send a ping every 15 seconds.
+/// A connection on which nothing arrives for this long is considered dead.
+/// Clients send a ping every 15 seconds, or a long request bit by bit.
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(PartialEq)]
@@ -221,8 +221,8 @@ impl Server {
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT));
         loop {
             let line = tokio::select! {
-                l = tokio::time::timeout(IDLE_LIMIT, proto::read_frame(&mut r)) => match l {
-                    Ok(Ok(Some(l))) => l,
+                l = proto::read_frame_within(&mut r, IDLE_LIMIT) => match l {
+                    Ok(Some(l)) => l,
                     _ => break,
                 },
                 _ = closed.cancelled() => break,
@@ -597,13 +597,21 @@ impl Server {
         } else {
             self.hub.latest(&filter, seq, p["since"].as_str(), if n == 0 { 5000 } else { n })?
         };
+        let history = self.rt.sessions.history(&info.id)?;
+        // Prompts that wait or were gone back over have used up numbers too.
+        let prompts = self.rt.db.rows(
+            "SELECT prompt FROM agent_tasks WHERE session_id=?1 AND prompt LIKE '%'||?2||'%'",
+            [&info.id, proto::IMAGE],
+        )?;
+        let texts = history.iter().map(|(_, m)| m.text()).chain(prompts.iter().filter_map(|p| p["prompt"].as_str()));
         Ok(json!({
+            "pictures": texts.flat_map(proto::image_numbers).max().unwrap_or(0),
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
             "tasks": self.tasks(&info.id, "active", 50)?,
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
-            "permission": info.profile, "conversation_length": self.rt.sessions.history(&info.id)?.len(),
+            "permission": info.profile, "conversation_length": history.len(),
         }))
     }
 

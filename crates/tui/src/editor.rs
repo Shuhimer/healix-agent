@@ -30,6 +30,14 @@ impl Editor {
     pub fn with_history(history: Vec<String>) -> Self {
         Self { history, ..Default::default() }
     }
+    /// Which entry of the history is shown. What is new comes after the last.
+    pub fn at(&self) -> usize {
+        self.browse.as_ref().map_or(self.history.len(), |b| b.0)
+    }
+    /// What was being written before an entry of the history was shown.
+    pub fn draft(&mut self) -> Option<&mut String> {
+        self.browse.as_mut().map(|b| &mut b.1)
+    }
     pub fn set(&mut self, s: &str) {
         self.buf = s.into();
         self.pos = s.len();
@@ -105,7 +113,7 @@ impl Editor {
             self.pos = at;
             return;
         }
-        let i = self.browse.as_ref().map_or(self.history.len(), |b| b.0);
+        let i = self.at();
         let n = if up { i.checked_sub(1) } else { Some(i + 1) };
         let Some(n) = n.filter(|n| *n <= self.history.len()) else { return };
         let draft = self.browse.take().map_or_else(|| self.buf.clone(), |b| b.1);

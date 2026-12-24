@@ -131,7 +131,7 @@ enum Msg {
     Clipboard(String, Result<Content, Problem>),
     Copied(String, Result<Put, Problem>),
     /// The prompt that such a command stands for.
-    Send(String),
+    Send(String, copy::Given),
     /// An answer to an approval or question did not arrive.
     Unsent,
     /// A command started with `!` has ended.
@@ -309,12 +309,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         )
         .await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let history = std::fs::read_to_string(app.paths.history())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
     let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
+    let history = copy::history(app, &id);
     let mut c = Chat {
         app,
         link: conn.link.clone(),
@@ -337,7 +333,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
-        editor: Editor::with_history(history),
+        editor: Editor::with_history(history.iter().map(|h| h.0.clone()).collect()),
         chord: false,
         asking_switch: false,
         last_interrupt: None,
@@ -369,6 +365,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
         }
     }
+    c.pictures.begin(&snap["pictures"], &history);
     if shown < 0 {
         c.banner(&snap);
     }
@@ -447,6 +444,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     } else if let Some(o) = c.key(k) {
                         break o;
                     }
+                    c.read_only_for_a_word();
                     c.last_key = Some(Instant::now());
                 }
                 Some(Ok(Term::Paste(s))) => {
@@ -500,7 +498,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     let m = healix_tui::clip::told(app.lang, &r, &what);
                     c.print(if r.is_ok() { dim(&m) } else { yellow(&m) });
                 }
-                Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
+                Some(Msg::Send(p, given)) => {
+                    c.give(given);
+                    c.send(&p, app.config.execution.while_busy == WhileBusy::Join);
+                }
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Branch(b)) => c.branch_read(b),
                 Some(Msg::Bar(r)) => c.program_ended(r),
@@ -588,9 +589,12 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         }
         Outcome::Edit(what) => edit(app, conn, session, what).await,
         Outcome::Past => {
-            let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match past(app) {
-                Ok(Some(t)) => d.text = t,
+            let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
+            match past(app, id) {
+                Ok(Some((t, ours))) => {
+                    d.pictures.recall(&t, ours);
+                    d.text = t;
+                }
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&format!("{e:#}")))),
             }
@@ -600,6 +604,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
             if let Some(t) = rewind::back(app, conn, session).await
                 && let Some(d) = drafts.values_mut().find(|d| d.back.is_some())
             {
+                d.pictures.recall(&t, true);
                 d.text = t;
             }
         }
@@ -609,11 +614,10 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
 }
 
 /// Let the person look for an earlier prompt.
-fn past(app: &App) -> Result<Option<String>> {
-    let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
-    let mut texts: Vec<String> = vec![];
-    for t in all.lines().rev().filter_map(|l| serde_json::from_str::<String>(l).ok()) {
-        if texts.len() < 1000 && !texts.contains(&t) {
+fn past(app: &App, session: &str) -> Result<Option<(String, bool)>> {
+    let mut texts: Vec<(String, bool)> = vec![];
+    for t in copy::history(app, session).into_iter().rev() {
+        if texts.len() < 1000 && texts.iter().all(|o| o.0 != t.0) {
             texts.push(t);
         }
     }
@@ -622,7 +626,7 @@ fn past(app: &App) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut items: Vec<crate::pick::Item> =
-        texts.iter().map(|t| crate::pick::Item::new(view::clean(t).replace(['\n', '\t'], " "), "")).collect();
+        texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.0).replace(['\n', '\t'], " "), "")).collect();
     let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
     Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
         crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
@@ -985,6 +989,7 @@ impl Chat<'_> {
                 self.info["activity"] = json!("waiting_for_model");
                 self.info["tool"] = json!("");
             }
+            "message.user" => self.others_wrote(p["text"].as_str().unwrap_or("")),
             "approval.requested" => {
                 if self.approvals.iter().all(|a| a["id"] != p["id"]) {
                     self.approvals.push_back(p.clone());
@@ -1156,7 +1161,7 @@ impl Chat<'_> {
             return None;
         }
         // What the clipboard has belongs to this prompt. It comes soon.
-        if k.code == KeyCode::Enter && k.modifiers.is_empty() && self.is_reading() {
+        if k.code == KeyCode::Enter && k.modifiers.is_empty() && self.is_incomplete() {
             return None;
         }
         // What was typed stays, a list is closed first.
@@ -1168,9 +1173,11 @@ impl Chat<'_> {
                 // Not by impatient repeating of what stopped the work.
                 let recent = self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if self.clearing() {
+                    self.stop_reading();
                     let s = self.editor.take();
                     // The arrow brings it back.
                     self.editor.remember(&s);
+                    self.done_with(&s);
                     self.last_clear = None;
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
@@ -1221,7 +1228,11 @@ impl Chat<'_> {
         if self.delete_word(k) {
             return None;
         }
+        let before = self.editor.at();
         let action = self.editor.key(k);
+        if action == Action::None {
+            self.turned_page(before);
+        }
         match k.code {
             KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => self.suggest(),
             KeyCode::Tab => {}
@@ -1403,7 +1414,7 @@ impl Chat<'_> {
 
     /// Send a change and print the answer or the error when it arrives.
     fn call(&self, method: &'static str, p: Value, show: impl Fn(Value) -> Option<String> + Send + 'static) {
-        let (link, tx) = (self.link.clone(), self.tx.clone());
+        let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
         tokio::spawn(async move {
             // A change that never left is not repeated behind the person's back.
             let m = match link.act(method, p).await {
@@ -1412,7 +1423,7 @@ impl Chat<'_> {
                     let _ = tx.send(Msg::End(Outcome::Sure(method, e)));
                     None
                 }
-                Err(e) => Some(red(&view::clean(&e.message))),
+                Err(e) => Some(red(&copy::why(lang, &e))),
             };
             if let Some(m) = m {
                 let _ = tx.send(Msg::Print(m));
@@ -1529,10 +1540,12 @@ impl Chat<'_> {
         let p = json!({"session": self.id, "name": name, "arguments": args});
         let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
         let known = self.commands.iter().any(|c| c.0 == name);
-        let pictures = self.picture_words(args);
+        let given = self.given();
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
-                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &pictures)),
+                Ok(v) => {
+                    Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given)
+                }
                 Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });
@@ -1584,6 +1597,7 @@ impl Chat<'_> {
     /// or in an empty one for the same directory.
     fn elsewhere(&self, prompt: &str, copy: bool) {
         let (link, tx, hint) = (self.link.clone(), self.tx.clone(), self.t("chat.elsewhere"));
+        let lang = self.app.lang;
         let me = self.id.clone();
         let mut p = json!({"prompt": prompt, "background": true});
         self.add_pictures(&mut p, prompt);
@@ -1596,15 +1610,15 @@ impl Chat<'_> {
             };
             let _ = tx.send(Msg::Print(match work.await {
                 Ok(v) => dim(&hint.replace("{session}", &view::short(&v["id"]))),
-                Err(e) => red(&view::clean(&e.message)),
+                Err(e) => red(&copy::why(lang, &e)),
             }));
         });
     }
 
-    fn save_history(&self, s: &str) {
+    fn save_history(&mut self, s: &str) {
         use std::io::Write;
         // Entered text may hold a secret; the file keeps what is left of it.
-        let line = json!(healix_core::redact::redact(s)).to_string();
+        let line = copy::history_line(&healix_core::redact::redact(s), &self.id);
         let mut o = std::fs::OpenOptions::new();
         o.create(true).append(true);
         #[cfg(unix)]
@@ -1612,6 +1626,7 @@ impl Chat<'_> {
         if let Ok(mut f) = o.open(self.app.paths.history()) {
             let _ = writeln!(f, "{line}");
         }
+        self.done_with(s);
     }
 
     fn slash(&mut self, line: &str) -> Option<Outcome> {
@@ -1655,6 +1670,7 @@ impl Chat<'_> {
                 let mut p = json!({"session": me, "prompt": rest, "priority": "critical"});
                 self.add_pictures(&mut p, rest);
                 let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
+                let lang = self.app.lang;
                 tokio::spawn(async move {
                     let work = async {
                         link.act("task.submit", p).await?;
@@ -1664,7 +1680,7 @@ impl Chat<'_> {
                         Ok::<_, healix_client::RpcError>(())
                     };
                     if let Err(e) = work.await {
-                        let _ = tx.send(Msg::Print(red(&view::clean(&e.message))));
+                        let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
                     }
                 });
             }
