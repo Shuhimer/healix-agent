@@ -45,6 +45,10 @@ pub struct Pictures {
     last: usize,
     /// The word whose content is still being read.
     reading: Option<(String, tokio::task::JoinHandle<()>)>,
+    /// Enter was the last key while it was read: send the prompt with it.
+    pub(super) send: bool,
+    /// The word whose picture came last.
+    latest: Option<String>,
     /// What the person was told about: a word in it has no picture.
     told: String,
 }
@@ -208,12 +212,21 @@ impl Chat<'_> {
         p.reading = Some((name, work));
     }
 
+    /// Whether the prompt that was sent before its picture was there can go now.
+    /// A text from the clipboard is seen first.
+    pub(super) fn is_ready(&mut self) -> bool {
+        let send = std::mem::take(&mut self.pictures.send);
+        send && !self.choosing()
+            && self.pictures.reading.is_none()
+            && self.pictures.latest.take().is_some_and(|w| self.editor.buf.contains(&w))
+    }
+
     /// The content for a word, unless that was deleted meanwhile.
     pub(super) fn clipboard_read(&mut self, name: String, r: Result<Content, Problem>) {
         if self.pictures.reading.as_ref().is_none_or(|r| r.0 != name) {
             return;
         }
-        self.pictures.reading = None;
+        (self.pictures.reading, self.pictures.latest) = (None, None);
         let lang = self.app.lang;
         let problem = match r {
             Ok(Content::Text(t)) => return self.swap(&name, &t),
@@ -230,6 +243,7 @@ impl Chat<'_> {
                     if weight(&self.pictures.of(text, with)) + b.len() <= TOGETHER {
                         let id = healix_core::sha256_hex(&b)[..16].to_string();
                         with.iter_mut().filter(|a| open(a)).for_each(|a| a.id = id.clone());
+                        self.pictures.latest = Some(name);
                         return self.pictures.keep(id, Arc::new(b));
                     }
                     lang.t("clip.together")

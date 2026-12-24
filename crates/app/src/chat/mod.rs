@@ -490,6 +490,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     c.last_text = c.last_key.filter(|_| k.code != KeyCode::Enter);
                 }
                 Some(Ok(Term::Paste(s))) => {
+                    c.pictures.send = false;
                     if c.choosing() && !c.approvals.is_empty() {
                         c.keep(&s);
                     } else {
@@ -535,7 +536,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
-                Some(Msg::Clipboard(word, r)) => c.clipboard_read(word, r),
+                Some(Msg::Clipboard(word, r)) => {
+                    c.clipboard_read(word, r);
+                    if c.is_ready() && let Some(o) = c.key(KeyEvent::from(KeyCode::Enter)) {
+                        break o;
+                    }
+                }
                 Some(Msg::Copied(what, r)) => {
                     healix_tui::clip::finish(&r);
                     let m = healix_tui::clip::told(app.lang, &r, &what);
@@ -1193,6 +1199,7 @@ impl Chat<'_> {
     fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
         let back = self.going_back();
         self.last_back = None;
+        self.pictures.send = false;
         if self.chord {
             self.chord = false;
             return match k.code {
@@ -1250,6 +1257,7 @@ impl Chat<'_> {
         // What the clipboard has belongs to this prompt. It comes soon.
         let newline = KeyModifiers::ALT | KeyModifiers::SHIFT;
         if k.code == KeyCode::Enter && !k.modifiers.intersects(newline) && self.is_incomplete() {
+            self.pictures.send = true;
             return None;
         }
         // What was typed stays, a list is closed first.

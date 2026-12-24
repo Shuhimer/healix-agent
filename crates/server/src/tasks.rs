@@ -682,7 +682,7 @@ impl Server {
             let row = me.task_row(&id).unwrap_or(row);
             let end = me.outcome(&info.id, &row, r, why);
             me.conclude(end, &row, &reason, &stopped).await;
-            if me.mode == Mode::Daemon {
+            if me.mode == Mode::Daemon && !lock(&me.owned).contains(&info.id) {
                 let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
             }
             me.wake.notify_one();
@@ -991,7 +991,7 @@ impl Server {
             self.rt.sessions.set_state(sid, if state == "queued" { "recovering" } else { "idle" })?;
             self.changed(sid, "session.recovered")?;
             self.rt.db.audit("system", "task.recovered", id, &json!({"class": class, "answered_calls": repaired}))?;
-            if self.mode == Mode::Daemon {
+            if self.mode == Mode::Daemon && !lock(&self.owned).contains(sid) {
                 self.rt.db.unlock(&format!("session:{sid}"), &self.owner())?;
             }
         }

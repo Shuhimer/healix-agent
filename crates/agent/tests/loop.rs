@@ -526,3 +526,18 @@ async fn searches_leave_out_what_a_rule_hides() {
     assert!(r[0].contains("shown") && !r[0].contains("hidden") && !r[1].contains(".env"), "{r:?}");
     assert!(r[2].contains("Read(./.env)") && !r[2].contains("hidden"), "{r:?}");
 }
+
+#[tokio::test]
+async fn turns_of_one_session_come_one_after_the_other() {
+    let e = env(json!([{"when": "one", "text": "FIRST", "delay_ms": 300}, {"text": "SECOND"}]), Approval::Once);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        e.turn(&s, "two").await
+    };
+    let (a, b) = tokio::join!(e.turn(&s, "one"), later);
+    assert_eq!((a.text.as_str(), b.text.as_str()), ("FIRST", "SECOND"));
+    let h = e.rt.sessions.history(&s.id).unwrap();
+    let texts: Vec<&str> = h.iter().map(|(_, m)| m.text()).collect();
+    assert_eq!(texts, ["one", "FIRST", "two", "SECOND"]);
+}
