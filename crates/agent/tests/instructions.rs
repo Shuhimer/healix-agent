@@ -4,7 +4,7 @@ use healix_agent::instructions::{self, File};
 use healix_agent::*;
 use healix_core::{Config, Paths};
 use healix_storage::Db;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 struct Env {
@@ -110,7 +110,7 @@ fn a_project_takes_nothing_in_from_outside_until_the_person_allows_it() {
 #[cfg(unix)]
 #[test]
 fn a_link_does_not_lead_outside() {
-    let link = |a: &Path, b: &Path| std::os::unix::fs::symlink(a, b).unwrap();
+    let link = |a: &PathBuf, b: &PathBuf| std::os::unix::fs::symlink(a, b).unwrap();
     let e = Env::new(&[("private/a.md", "ONE"), ("private/b.md", "TWO"), ("repo/AGENTS.md", "TOP @in.md @dir/b.md")]);
     let at = |p: &str| e.dir.path().join(p);
     link(&at("private/a.md"), &at("repo/in.md"));
