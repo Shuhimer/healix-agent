@@ -227,17 +227,18 @@ healix hooks allow      # or forbid; in a conversation /hooks allow
 ```
 
 Your yes counts for exactly these hooks, for the files of the project that their
-commands name and for everything in `.claude/hooks`, `.healix/hooks` and a directory for
-hooks that a script is in. After any change they do not run until you decide again. Files
-that a script loads from elsewhere are not found, so read it; the list warns if it cannot
-find all that a command runs. The files may have 4 MiB together. The agent asks before it
+commands run and for everything in `.claude/hooks`, `.healix/hooks` and a directory for
+hooks that a script is in. A hook that is new or has changed does not run until you decide
+again; the others go on. Files that a script loads from elsewhere are not found, so read it.
+The list warns if a command is more than simple calls of programs and scripts, because
+then not all that it runs may be compared. You can always say no. The files may have 4 MiB together. The agent asks before it
 writes to any of these places, also with edits accepted.
 
 Hooks of a project can forbid, ask and add text, but never allow. As long as you have
 never allowed them, work goes on without them, and you are told once in a session.
 `healix doctor` tells it too. If you had allowed a `PreToolUse` hook and it has changed
 since, the calls that it looked at ask you until you decide again; without a person they
-wait as approvals. Variables that programs do not inherit (`scrub_env`) and keys of models
+wait as approvals, and are judged again once somebody has decided about the hooks. Variables that programs do not inherit (`scrub_env`) and keys of models
 are not given to HTTP hooks of a project, and such a hook is not sent.
 `disableAllHooks` in your own file switches them off as well.
 

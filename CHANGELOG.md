@@ -29,7 +29,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   `permissions.defaultMode: "plan"` begins every conversation like that.
 - Hooks in the settings of a project run after you have allowed them for that directory:
   `/hooks` and `healix hooks` show them, `allow` and `forbid` decide. A change of the hooks
-  or of a script that they name asks again. They can forbid and ask, never allow. If an
+  or of a script that they run asks again for these, and the others go on. They can forbid and ask, never allow. If an
   allowed hook before calls has changed, the calls that it looked at ask you.
 - Hooks for work without a person: `Notification`, `PermissionRequest`, `PermissionDenied`,
   `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionEnd` and `StopFailure`.

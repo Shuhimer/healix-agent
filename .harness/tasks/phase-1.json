@@ -1028,7 +1028,17 @@
       "crates/core/src/settings.rs::an_address_that_can_be_misread_is_refused",
       "crates/core/src/settings.rs::a_header_in_the_clear_is_noticed",
       "crates/core/src/settings.rs::who_decides_sees_all_of_a_command",
-      "crates/core/src/text.rs::what_nobody_sees_is_made_visible"
+      "crates/core/src/text.rs::what_nobody_sees_is_made_visible",
+      "crates/agent/src/hook_files.rs::what_is_understood_has_no_warning",
+      "crates/agent/src/hook_files.rs::anything_else_has_a_warning",
+      "crates/agent/src/hook_files.rs::only_what_runs_counts",
+      "crates/agent/src/hook_files.rs::a_line_of_any_shape_is_read_soon",
+      "crates/agent/src/project_hooks.rs::a_change_concerns_only_the_hooks_that_it_is_in",
+      "crates/agent/src/project_hooks.rs::the_same_directory_has_the_same_fingerprint",
+      "crates/agent/tests/hooks.rs::what_is_unchanged_goes_on",
+      "crates/agent/tests/hooks.rs::a_no_is_always_accepted",
+      "crates/agent/tests/hooks.rs::an_answer_that_cannot_be_read_is_no_missing_one",
+      "crates/server/tests/hooks.rs::a_decision_about_the_hooks_ends_what_waits_for_it"
     ],
     "verify": [
       "cargo xtask verify"
@@ -1043,7 +1053,8 @@
       "crates/server/src/rpc.rs",
       "crates/ops/src/notify.rs",
       "crates/app/src/ops.rs",
-      "docs/adr/0055-hooks-of-a-project-and-without-a-person.md"
+      "docs/adr/0055-hooks-of-a-project-and-without-a-person.md",
+      "crates/agent/src/hook_files.rs"
     ],
     "limitations": [
       "Hooks were run on Linux only. The Windows code was checked with cargo xtask lint --target x86_64-pc-windows-gnu, nothing was run there; crates/agent/tests/hooks.rs and crates/server/tests/hooks.rs are for Unix",
@@ -1052,7 +1063,8 @@
       "Events of schedules and monitors were tested with background work and an incident, not with a schedule or a monitor that runs",
       "PreCompact is not called when only long results are shortened without a summary",
       "Changes by a program that names no path, such as a script or git checkout, are not asked about before; they are noticed by the fingerprint",
-      "Windows gives no time of change that programs cannot set, so files of hooks are hashed for each event there; this was only compiled"
+      "Windows gives no time of change that programs cannot set, so files of hooks are hashed for each event there; this was only compiled",
+      "A question in a conversation without a daemon is not withdrawn when another process decides about the hooks; the person in front of it answers it"
     ],
     "evidence": [
       "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)",

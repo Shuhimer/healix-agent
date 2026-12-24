@@ -283,6 +283,8 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     t.wait("have changed and do not run any more");
     t.line("/hooks allow");
     t.wait("Look at them first");
+    t.line("/hooks forbid");
+    t.wait("Refused for this directory");
     t.line("/hooks");
     t.wait("echo three");
     // The answer fits what was shown and nothing else.

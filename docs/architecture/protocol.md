@@ -56,7 +56,10 @@ comes as the event `shell.completed`. These need the capabilities `mcp`,
 (`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
 `fingerprint` of those that the project proposes and the files that count for it.
 `hooks.decide` carries that fingerprint and `allow` (capability `hooks`). An event `notice`
-with the `code` `hooks` tells that they do not run. `guard` in the notice and under `project`
+with the `code` `hooks` tells that they do not run. `state` counts for each hook: with a yes,
+`project` can be `changed` while hooks that are the same as before are `active`. `allow: false` needs
+no `fingerprint`. A decision ends approvals that waited because of a changed hook
+(`approval.resolved` with the status `expired`). `guard` in the notice and under `project`
 says that calls ask because an allowed hook before calls has changed. For hooks of a project
 `runs` is the whole command as it stands; clients have to show it in full and make
 characters visible that are not seen. `warnings` has `masked`, `clear` (a variable goes over

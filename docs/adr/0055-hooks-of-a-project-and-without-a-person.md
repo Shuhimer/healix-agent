@@ -23,19 +23,33 @@ hooks run; nobody is there to be asked.
 - Hooks of a project are a proposal. An operator allows all of them for one directory, in
   the conversation or with `healix hooks allow`. The answer names the fingerprint of what
   was shown. A process of the agent is an observer and cannot answer.
-- The fingerprint covers the hooks of all settings files of the project and the content of
-  the files of the project that their commands name, of all in `.claude/hooks`,
-  `.healix/hooks` and a directory for hooks that a script is in, and of `package.json`, a
-  `Makefile` or a `justfile` if the command uses one. Real paths are compared, and the main
-  repository of a linked worktree belongs to the project. Logs, locks and temporary files are left
-  out only where a command does not name them. It is computed again right before each run.
-  If it differs, the hooks do not run until somebody decides again.
+- The fingerprint covers the hooks of all settings files of the project, the files that
+  their commands run, all in `.claude/hooks`, `.healix/hooks` and a directory for hooks that a
+  script is in, and `package.json`, a `Makefile` or a `justfile` if the command uses one.
+  Real paths are compared, and the main repository of a linked worktree belongs to the
+  project. Logs, locks and temporary files are left out only where a command does not name them.
+- The answer is about all hooks that were shown, but it is kept for each: the hook, its event
+  and matcher, and what it runs. This is computed again right before each run. What is
+  unchanged goes on, and what is new or changed waits for an answer. After a pull that adds a hook,
+  the guard from before still works. The script that another hook names is no helper of this
+  one, though both are in one directory. If this one uses it all the same without naming it,
+  a new file is not noticed for it; one that was there before is.
+- Only a file that a command runs counts: the program, the script of a known interpreter,
+  and what `source` names. If all arguments counted, a formatter for `src/*.ts` would switch
+  itself off with its first edit.
+- A list of what a shell could do would never be complete. So it is the other way round: a
+  hook has no warning only if every command in its line has a form that is fully
+  understood, with literal words, `;`, `&&`, `||`, pipes and output into files, and nothing
+  else names a file of the project. On Windows each hook of the type `command` has the
+  warning, unless it has `args`.
 - Whoever decides sees all of each hook: the whole command on lines of its own, with
   matcher, condition, variables and headers. Nothing that a shell acts on is masked, and
   what nobody would see is made visible. If something is masked or not compared, it says so.
 - An address is read by the parser that the request uses. One with a user, a password, a
   backslash or characters that do not belong there is refused.
-- There is one answer for a directory. A no replaces the yes from before.
+- There is one answer for a directory. A no replaces the yes from before. It is always
+  accepted, also if something has changed since or cannot be read.
+- An answer that cannot be read from the database is not the same as none: every call asks.
 - What such a script loads from elsewhere is not found. A script can do anything with the
   rights of the person; the permission says that they trust it, not that it is harmless.
 - The agent has to ask before it writes to, moves or deletes anything that counts, also new files
@@ -59,7 +73,8 @@ calls that it would have looked at ask, also where they would be allowed, until 
 decides. The answer therefore keeps the matchers and conditions of these hooks. Without a
 person such a call waits as an approval or is refused, as others are. Other calls and
 events go on. The notice says that calls ask. A no ends it, and so does `disableAllHooks`
-in the person's own file.
+in the person's own file. When somebody decides about the hooks, such an approval is
+withdrawn and the call is judged again, by the hooks that are allowed then.
 
 ### Events
 
