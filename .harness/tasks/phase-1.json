@@ -988,16 +988,54 @@
       "A hook of the person can answer an approval, as far as the policy lets a hook allow; what is always refused stays refused, and it is recorded who answered",
       "Settings that are imported, /hooks with what is active and why not, and the guides in both languages"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/hooks.rs::hooks_of_a_project_run_only_as_they_were_allowed",
+      "crates/agent/tests/hooks.rs::the_agent_asks_before_it_changes_an_allowed_script",
+      "crates/agent/tests/hooks.rs::a_project_forbids_and_asks_but_never_allows",
+      "crates/agent/tests/hooks.rs::a_hook_of_the_person_answers_as_far_as_the_policy_lets_it",
+      "crates/agent/tests/hooks.rs::a_hook_of_the_end_cannot_go_on_for_ever",
+      "crates/agent/tests/hooks.rs::hooks_hear_of_what_went_wrong_and_of_compactions",
+      "crates/agent/tests/hooks.rs::a_hook_that_forbids_a_compaction_is_heard",
+      "crates/agent/tests/hooks.rs::what_hangs_holds_nothing_up_and_is_not_left_behind",
+      "crates/agent/tests/hooks.rs::what_a_hook_beside_the_work_adds_comes_later",
+      "crates/agent/tests/hooks.rs::an_address_hears_events_and_no_secret_is_told",
+      "crates/agent/tests/hooks.rs::an_address_that_fails_forbids_as_a_guard_and_gets_no_header_elsewhere",
+      "crates/agent/tests/hooks.rs::a_project_does_not_get_the_keys_of_models",
+      "crates/agent/tests/cache.rs::what_hooks_add_stands_at_the_end",
+      "crates/agent/src/project_hooks.rs::the_files_of_a_command_are_found",
+      "crates/server/tests/hooks.rs::only_an_operator_allows_the_hooks_of_a_project",
+      "crates/server/tests/hooks.rs::hooks_hear_of_what_needs_a_person",
+      "crates/server/tests/hooks.rs::a_hook_that_hangs_does_not_hold_the_daemon",
+      "crates/app/tests/person.rs::hooks_of_a_project_run_when_a_person_allows_them",
+      "crates/core/src/settings.rs::hooks_over_http_show_no_credentials",
+      "crates/core/src/settings.rs::hooks_of_a_project_are_read_by_themselves",
+      "crates/core/src/foreign.rs::claude_code"
+    ],
     "verify": [
       "cargo xtask verify"
     ],
     "files": [
       "crates/agent/src/hooks.rs",
-      "crates/core/src/settings.rs"
+      "crates/agent/src/project_hooks.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/agent/src/context.rs",
+      "crates/core/src/settings.rs",
+      "crates/server/src/tasks.rs",
+      "crates/server/src/rpc.rs",
+      "crates/ops/src/notify.rs",
+      "crates/app/src/ops.rs",
+      "docs/adr/0055-hooks-of-a-project-and-without-a-person.md"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "Hooks were run on Linux only. The Windows code was checked with cargo xtask lint --target x86_64-pc-windows-gnu, nothing was run there; crates/agent/tests/hooks.rs and crates/server/tests/hooks.rs are for Unix",
+      "HTTP hooks were tried with a server on this machine without TLS, not with a real service",
+      "What a script of a project loads from elsewhere is not found, so a change of it does not ask again",
+      "Events of schedules and monitors were tested with background work and an incident, not with a schedule or a monitor that runs",
+      "PreCompact is not called when only long results are shortened without a summary"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)"
+    ]
   }
 ]
