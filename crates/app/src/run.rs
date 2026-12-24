@@ -302,7 +302,9 @@ async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool, lang: healix_core::
 }
 
 async fn answer(conn: &Conn, session: &str, q: &Value, tty: bool) -> Result<()> {
-    let text = if tty { question(&format!("{} >", view::cell(&q["question"]))).await } else { None };
+    // A plan is the result here; nobody follows what would come after it.
+    let text =
+        if tty && !q["plan"].is_object() { question(&format!("{} >", view::cell(&q["question"]))).await } else { None };
     let _ = conn.link.act("question.answer", json!({"session": session, "question": q["id"], "text": text})).await;
     Ok(())
 }

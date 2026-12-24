@@ -111,7 +111,8 @@ async fn serve(c: Case) -> (String, Log) {
             } else {
                 json!({"content": "Next file.", "tool_calls": calls})
             };
-            let results = all.last().unwrap()["role"] == "tool";
+            // At the last step a request to report follows them.
+            let results = all[all.len() - 2..].iter().any(|m| m["role"] == "tool");
             seen.lock().unwrap().push(Request { text, summary, refused, results });
             let (status, out) = if n == c.blocked {
                 ("413 Payload Too Large", json!({"error": "too large"}))

@@ -23,11 +23,33 @@ versions follow [Semantic Versioning](https://semver.org/).
   while it works. Ctrl+T hides them, `/steps` shows all with their results. Open
   steps come back when a session is opened again, `/rewind` brings back their
   earlier state, and a copy of a conversation has steps of its own.
+- Planning: with `/plan` or Shift+Tab nothing is changed until you agree to a plan. The
+  agent looks around, shows the whole plan, and works after your yes with the
+  permissions from before, or with edits accepted if you choose that.
+  `permissions.defaultMode: "plan"` begins every conversation like that.
 - The dashboard shows the current step of a session, and the program of the status
   line gets it as `healix.steps`.
 
+### Changed
+
+- `permissions.defaultMode: "plan"` still permits no changes by itself. To have plans
+  carried out, set `healix.policy.plan` to `true`; `init --policy plan` and `config import`
+  do that. 0.1.3 refuses a file with that key.
+- Permitting a session more takes control of it. Any operator can still permit less.
+- With `acceptEdits`, `interactive` counts as more than `supervised`: work that the daemon
+  starts by itself cannot be raised to it.
+- A task that waits for an answer takes no place from other tasks.
+- Hooks and the program of the status line are told the mode `plan` only while planning,
+  and `dontAsk` for a session that only reads.
+
 ### Fixed
 
+- A subagent never does more than the session that started it may do at that moment, also
+  after a restart of the session or of the daemon and for prompts sent to it directly.
+  Other sessions cannot reach it.
+- `session restart` also applies to a task that runs, and forgets what was allowed.
+- Two questions in one answer of the agent are asked one after the other. The first was lost.
+- Keys in an answer to a question are masked in the events.
 - With the Korean interface, reasons of approvals, states, activities, results
   and notices of a conversation are in Korean. Logs and JSON stay English.
 - The selected row of the dashboard is one even bar that can be read.

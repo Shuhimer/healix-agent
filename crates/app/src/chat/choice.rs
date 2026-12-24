@@ -14,6 +14,8 @@ pub enum Reply {
     Always,
     Deny,
     Answer(String),
+    /// About a plan: `accept_edits`, `yes` or `no`.
+    Plan(&'static str),
 }
 
 pub struct Choice {
@@ -28,7 +30,7 @@ pub struct Choice {
 }
 
 impl Choice {
-    fn new(id: &Value, rows: Vec<(String, Reply)>) -> Self {
+    pub(super) fn of(id: &Value, rows: Vec<(String, Reply)>) -> Self {
         let id = id.as_str().unwrap_or("").to_string();
         Self { id, rows, at: 0, shown: Instant::now(), armed: false, sent: false }
     }
@@ -38,7 +40,7 @@ impl Choice {
             rows.push((t("chat.choice.always"), Reply::Always));
         }
         rows.push((t("chat.choice.deny"), Reply::Deny));
-        let mut c = Self::new(&a["id"], rows);
+        let mut c = Self::of(&a["id"], rows);
         // Enter alone must not start what is dangerous.
         if !matches!(a["risk"].as_str(), Some("R0" | "R1" | "R2" | "R3")) {
             c.at = c.rows.len() - 1;
@@ -48,10 +50,13 @@ impl Choice {
     pub fn question(q: &Value) -> Option<Self> {
         let all = q["options"].as_array()?.iter().filter_map(Value::as_str);
         let rows: Vec<_> = all.map(|o| (clean(o).replace('\n', " "), Reply::Answer(o.into()))).collect();
-        (!rows.is_empty()).then(|| Self::new(&q["id"], rows))
+        (!rows.is_empty()).then(|| Self::of(&q["id"], rows))
     }
     pub fn is_approval(&self) -> bool {
-        !matches!(self.rows[0].1, Reply::Answer(_))
+        !matches!(self.rows[0].1, Reply::Answer(_) | Reply::Plan(_))
+    }
+    pub fn is_plan(&self) -> bool {
+        matches!(self.rows[0].1, Reply::Plan(_))
     }
     /// Whether a key is meant for the list. `last` is when the one before came.
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
@@ -69,7 +74,7 @@ impl Choice {
             // The same keys while a Korean keyboard layout is active.
             'y' | 'ㅛ' | '예' | '네' => to(Reply::Approve),
             'a' | 'ㅁ' => to(Reply::Always),
-            'n' | 'ㅜ' => to(Reply::Deny),
+            'n' | 'ㅜ' => to(Reply::Deny).or(to(Reply::Plan("no"))),
             c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
         };
         self.at = at.unwrap_or(self.at);
@@ -82,7 +87,7 @@ impl Choice {
             let l = format!("{} {}. {label}", if here { "›" } else { " " }, n + 1);
             let l = crate::markdown::wrap(&l, width, 5);
             lines.push(match (here, reply) {
-                (true, Reply::Deny) => l.lines().map(red).collect::<Vec<_>>().join("\n"),
+                (true, Reply::Deny | Reply::Plan("no")) => l.lines().map(red).collect::<Vec<_>>().join("\n"),
                 (true, _) => l.lines().map(cyan).collect::<Vec<_>>().join("\n"),
                 _ => l,
             });

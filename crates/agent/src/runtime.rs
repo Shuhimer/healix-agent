@@ -2,12 +2,13 @@
 use crate::context;
 use crate::external::External;
 use crate::mcp::Mcp;
-use crate::policy::{Decision, PolicyEngine, Risk};
+use crate::policy::{Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::tools::FILE_EDITS;
+use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
@@ -117,6 +118,14 @@ enum Prep {
     Answer(ToolOutput),
 }
 
+/// What the model hears of a call that the policy denied.
+fn refusal(reason: &str, s: &Session) -> String {
+    if reason == READ_ONLY && s.planning() {
+        return PLANNING_DENIED.into();
+    }
+    format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way.")
+}
+
 /// What the model is told after an answer that the output limit has cut. What it
 /// writes next belongs to that answer.
 pub const CUT: &str = "your output reached the length limit and was cut off. Continue, in smaller steps.";
@@ -172,7 +181,12 @@ impl Runtime {
     /// Prepare a stored session for use, repairing an interrupted turn.
     pub fn open_with(&self, info: &SessionInfo, incident: Option<String>, depth: u8) -> Result<Arc<Session>> {
         self.sessions.repair(&info.id)?;
-        let live = Live { activated: self.sessions.loaded(&info.id)?, ..Default::default() };
+        let live = Live {
+            activated: self.sessions.loaded(&info.id)?,
+            auto_edits: self.config.policy.auto_accept_edits,
+            ..Default::default()
+        };
+        live.planning.store(info.planning, Relaxed);
         Ok(Arc::new(Session {
             id: info.id.clone(),
             workspace: info.workspace.clone().into(),
@@ -307,7 +321,11 @@ impl Runtime {
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
         let (mut without, mut refusal, mut for_good) = (HashSet::<i64>::new(), String::new(), false);
-        s.live().task = task.into();
+        {
+            let mut live = s.live();
+            live.task = task.into();
+            (live.plan, live.waited) = (None, Duration::ZERO);
+        }
         loop {
             if cancel.is_cancelled() {
                 self.place_images(s)?;
@@ -324,7 +342,9 @@ impl Runtime {
                 Some(StopKind::StepBudget)
             } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens || self.over_budget(s)? {
                 Some(StopKind::TokenBudget)
-            } else if started.elapsed() >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs)) {
+            } else if started.elapsed().saturating_sub(s.live().waited)
+                >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs))
+            {
                 Some(StopKind::TimeBudget)
             } else if out.stop == StopKind::Loop {
                 Some(StopKind::Loop)
@@ -549,6 +569,15 @@ impl Runtime {
             };
             // At once: the results promise them, and this process may end.
             self.place_images(s)?;
+            let plan = s.live().plan.take();
+            if let Some(plan) = plan {
+                // Nobody can decide on it here, so it is what this turn gives.
+                self.sessions.append(&s.id, &Message::assistant(&plan))?;
+                ui.event(AgentEvent::Text { delta: plan.clone() });
+                ui.event(AgentEvent::Message { text: plan.clone() });
+                out.text = plan;
+                return Ok(out);
+            }
             if looping {
                 out.stop = StopKind::Loop;
             }
@@ -619,7 +648,14 @@ impl Runtime {
         let mut batch: Vec<Prepared> = vec![];
         let max = self.config.agent.max_identical_calls;
         s.live().calls = calls.len();
+        // What was thought of together with a plan does not know the answer.
+        let mut proposed = false;
         for call in calls {
+            if proposed {
+                let m = "NOT EXECUTED: a plan was proposed before this call. Decide anew with the answer to it.";
+                batch.push(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) });
+                continue;
+            }
             let key = format!("{} {}", call.name, call.arguments);
             let n = repeats.entry(key).or_default();
             *n += 1;
@@ -642,6 +678,7 @@ impl Runtime {
                 }
                 self.prepare(s, call, ui, cancel).await?
             };
+            proposed = p.call.name == PROPOSE && matches!(p.outcome, Prep::Run { .. }) && s.planning();
             let alone = matches!(&p.outcome, Prep::Run { mutates, tool, .. } if *mutates || tool.in_order);
             batch.push(p);
             if alone || batch.len() >= self.config.agent.max_parallel_tools {
@@ -734,8 +771,13 @@ impl Runtime {
                 &json!({"summary": summary, "risk": a.risk, "profile": s.permission(), "detail": extra}),
             )
         };
+        // Asked anew each time, because the answer may change meanwhile.
+        let judge = || match s.planning() {
+            true => self.policy.decide_planning(&tool.name, &a, &s.workspace),
+            false => self.policy.decide(&tool.name, &a, s.permission(), &s.workspace),
+        };
         let decision = if self.tool_allowed(s, &tool.name) {
-            self.policy.decide(&tool.name, &a, s.permission(), &s.workspace)
+            judge()
         } else {
             Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) }
         };
@@ -749,9 +791,7 @@ impl Runtime {
         let decision = self.policy.conclude(decision, hook, a.risk);
         let denied = match decision {
             Decision::Allow => None,
-            Decision::Deny { reason } => {
-                Some(format!("DENIED by policy: {reason}. Do not try to achieve the same effect another way."))
-            }
+            Decision::Deny { reason } => Some(refusal(&reason, s)),
             Decision::Ask { risk, reason, always } => {
                 let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
                 let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
@@ -762,6 +802,13 @@ impl Runtime {
                 }
             }
         };
+        // A hook or a person may have taken their time, and planning or a lower
+        // level may have begun meanwhile. What was allowed before does not
+        // count then.
+        let denied = denied.or_else(|| match judge() {
+            Decision::Deny { reason } => Some(refusal(&reason, s)),
+            _ => None,
+        });
         if let Some(why) = denied {
             record("denied", "")?;
             audit("tool.denied", json!(why))?;

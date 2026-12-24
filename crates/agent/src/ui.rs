@@ -106,12 +106,29 @@ pub enum Approval {
     Unavailable,
 }
 
+/// What became of a plan. Whoever answers has already changed the mode of the
+/// session; the tool only tells the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAnswer {
+    Agreed,
+    /// Planning goes on, with what should be different.
+    Declined(String),
+    /// A person ended planning in another way and did not decide on the plan.
+    Left,
+    /// Nobody is there to decide. The plan is the result.
+    Unavailable,
+}
+
 #[async_trait]
 pub trait Ui: Send + Sync {
     fn event(&self, event: AgentEvent);
     async fn approve(&self, request: &ApprovalRequest) -> Approval;
     /// `None` when no operator is available.
     async fn ask(&self, question: &str, options: &[String]) -> Option<String>;
+    /// Show a plan and wait for a person to decide on it.
+    async fn propose(&self, _plan: &str) -> PlanAnswer {
+        PlanAnswer::Unavailable
+    }
     /// What people added to this work since it began: identifier and text.
     fn additions(&self) -> Vec<(String, String)> {
         vec![]

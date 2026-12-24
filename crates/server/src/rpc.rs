@@ -1,5 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
-use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, cap, lock, name_of};
+use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
 use healix_agent::undo::{Discard, Order, What};
@@ -47,6 +47,7 @@ pub const CAPABILITIES: &[&str] = &[
     "accept_edits",
     "providers.reload",
     "rewind",
+    "plan",
     "images",
 ];
 
@@ -103,6 +104,7 @@ fn access(method: &str) -> Option<Access> {
         | "agent.cancel"
         | "approval.resolve"
         | "question.answer"
+        | "plan.answer"
         | "workspace.add"
         | "workspace.remove"
         | "process.stop"
@@ -619,7 +621,7 @@ impl Server {
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
-            "permission": info.profile, "conversation_length": history.len(),
+            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": history.len(),
         }))
     }
 
@@ -712,7 +714,7 @@ impl Server {
                 v
             }
             "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
-            "session.update" => self.update_session(p)?,
+            "session.update" => self.update_session(conn, p)?,
             "session.history" => {
                 let i = session()?;
                 let before = p["before"].as_i64().unwrap_or(i64::MAX);
@@ -741,7 +743,7 @@ impl Server {
                 let kind = if i.kind == "subagent" { "subagent" } else { crate::tasks::kind(&i.preset) };
                 let images = self.rt.router.capabilities(i.settings.model.as_deref(), kind).is_ok_and(|c| c.images);
                 let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active), images);
-                let open = lock(&self.open).get(&i.id).cloned();
+                let open = self.opened(&i.id);
                 // Without a model there is no window to compare with.
                 let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
                 json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
@@ -814,8 +816,7 @@ impl Server {
                     bail!("the session is archived; restore it first");
                 }
                 if method == "session.restart" {
-                    // Forget loaded tools and permissions given for the session.
-                    lock(&self.open).remove(&i.id);
+                    self.forget_choices(&i.id)?;
                 }
                 if matches!(i.state.as_str(), "paused" | "stopped" | "failed") {
                     self.set_state(&i.id, "idle")?;
@@ -853,6 +854,7 @@ impl Server {
                 self.stop_processes(&i.id).await;
                 lock(&self.open).remove(&i.id);
                 self.rt.sessions.delete(&i.id)?;
+                lock(&self.planning).remove(&i.id);
                 self.hub.emit("", None, "session.deleted", json!({"id": i.id, "name": i.label()}));
                 json!({"deleted": i.id, "workspace_kept": i.workspace})
             }
@@ -876,11 +878,13 @@ impl Server {
                     return Ok(json!({"handoff": doc}));
                 }
                 let to = if s("to").is_empty() {
+                    let (permission, planning) = self.mode_now(&from)?;
                     let mut c: CreateSession = CreateSession {
                         name: p["name"].as_str().map(String::from),
                         profile: if s("profile").is_empty() { from.preset.clone() } else { s("profile").into() },
                         cwd: from.workspace.clone(),
-                        permission: Some(from.profile),
+                        permission: Some(permission),
+                        planning: Some(planning),
                         ..Default::default()
                     };
                     c.model = from.settings.model.clone();
@@ -1048,6 +1052,13 @@ impl Server {
                 self.check_control(conn, &i.id)?;
                 self.answer(&i.id, s("question"), p["text"].as_str().map(String::from))?;
                 json!({})
+            }
+
+            "plan.answer" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                self.answer_plan(&i, p, &conn.user)?;
+                self.summary(&self.rt.sessions.get(&i.id)?)?
             }
 
             "workspace.list" => json!(self.workspaces()?),
@@ -1298,8 +1309,36 @@ impl Server {
         Ok(())
     }
 
-    fn update_session(&self, p: &Value) -> Result<Value> {
+    /// Whether a change of the mode could permit more than applies now. That
+    /// takes control of the session. Anybody who may work with it can lower
+    /// what it may do, because stopping something must not have to wait.
+    fn permits_more(&self, i: &healix_agent::SessionInfo, p: &Value) -> Result<bool> {
+        let leaves = p["planning"] == false || p["accept_edits"] == false && p["permission"].is_null();
+        if p["accept_edits"] == true || i.planning && leaves {
+            return Ok(true);
+        }
+        let now = if i.planning { Profile::ReadOnly } else { i.profile };
+        Ok(match &p["permission"] {
+            Value::Null => false,
+            want => {
+                let want: Profile = serde_json::from_value(want.clone()).context("permission")?;
+                self.cap(want, now) != want
+            }
+        })
+    }
+
+    fn update_session(&self, conn: &Conn, p: &Value) -> Result<Value> {
+        let level = !p["permission"].is_null() || p["accept_edits"].is_boolean();
+        if level && p["planning"] == true {
+            bail!("choose planning or a permission, not both");
+        }
+        // One change of the mode after the other, and none beside an answer
+        // to a plan.
+        let _one = lock(&self.modes);
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        if self.permits_more(&i, p)? {
+            self.check_control(conn, &i.id)?;
+        }
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
             self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
@@ -1340,25 +1379,39 @@ impl Server {
             let want: Profile = serde_json::from_value(p["permission"].clone()).context("permission")?;
             let c = &self.rt.config.policy;
             let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
-            if cap(want, ceiling) != want {
+            if self.cap(want, ceiling) != want {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
             }
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
         }
-        if !p["permission"].is_null() || p["accept_edits"].is_boolean() {
+        if p["planning"] == true {
+            self.begin_planning(&i)?;
+        }
+        if level {
             // Applies at once, also to a task that runs.
             let new = self.rt.sessions.get(&i.id)?;
             let fixed = self.workspace_policy(&new.workspace)? == "read_only";
-            if let Some(o) = lock(&self.open).get(&i.id) {
-                o.live().permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
-                o.live().accept_edits = false;
+            let open = self.opened(&i.id);
+            if let Some(s) = &open {
+                let mut live = s.live();
+                live.permission = Some(if fixed { Profile::ReadOnly } else { new.profile });
+                live.accept_edits = false;
             }
             if p["accept_edits"] == true {
                 self.adopt(&i.id)?;
-                let open = lock(&self.open).get(&i.id).cloned();
-                let open = open.map_or_else(|| self.session(&new, &Value::Null), Ok)?;
+                let open = open.map_or_else(|| self.open_session(&new, &Value::Null), Ok)?;
                 open.live().accept_edits = true;
             }
+        }
+        if i.planning && (level || p["planning"] == false) {
+            // Another mode ends planning; without one it is as before. Only
+            // now, so that nothing runs with a level that nobody chose.
+            // What was accepted before is remembered by the open session, and
+            // so ends with this process.
+            let before = || self.opened(&i.id).is_some_and(|o| o.live().accept_edits);
+            let edits = if level { p["accept_edits"] == true } else { before() };
+            self.end_planning(&i.id, edits)?;
+            self.close_plan(&i.id);
         }
         self.changed(&i.id, "session.updated")?;
         self.summary(&self.rt.sessions.get(&i.id)?)

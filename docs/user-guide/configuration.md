@@ -65,10 +65,25 @@ without one would be less safe than what the file asks for.
 | --- | --- |
 | `default` | `interactive`: asks before changes |
 | `acceptEdits` | the same, but edits in the workspace do not ask |
-| `plan` | `read_only` |
+| `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies, if `healix.policy.plan` is `true`; without that key it is `read_only`, so that a yes changes nothing. |
 | `auto` | `autonomous`: bounded changes in the workspace run, more asks |
 | `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
 | `dontAsk` | what would ask is refused |
+
+For a session that never changes anything, set `healix.policy.profile` to `read_only`
+and leave `defaultMode` out. Up to 0.1.3 `plan` meant that, whatever the profile was. A
+file from then still permits no changes. To have plans carried out, say so:
+
+```json
+{"permissions": {"defaultMode": "plan"}, "healix": {"policy": {"plan": true}}}
+```
+
+`healix init --policy plan` and `healix config import` do that. `healix doctor` and
+`healix config validate` say when the key is missing. HEALIX 0.1.3 does not know it and
+refuses such a file with its name; remove the key before you go back to that version.
+
+With `acceptEdits` the profile `interactive` edits without asking, so it permits more than
+`supervised`.
 
 ### Permission rules
 
@@ -166,7 +181,7 @@ jq -r '"\(.model.display_name) in \(.workspace.current_dir) \(.context_window.us
 | `context_window` | `used_percentage` and `remaining_percentage` (`null` before the first answer), `context_window_size`, `total_input_tokens`, `total_output_tokens` |
 | `cost` | only `total_duration_ms` |
 | `remote` | `name`, if the session is on another computer |
-| `healix` | `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens`; `steps` with `done`, `total` and `current`, if there are any |
+| `healix` | `permission`, `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens`; `steps` with `done`, `total` and `current`, if there are any |
 
 Other fields of Claude Code are missing or `null`, above all `cost.total_cost_usd`:
 prices are not known here. Colors are kept, everything else that controls a
@@ -339,6 +354,7 @@ See [SECURITY.md](../../SECURITY.md).
 | `deny_paths` | `["**/.ssh/**", "**/.gnupg/**", "**/.aws/credentials", "/etc/shadow*", "**/id_rsa*", "**/id_ed25519*"]  ` | Paths (globs) the agent may neither read nor write. |
 | `restrict_reads` | `false` | Restrict file reads to the workspace, `write_paths` and artifacts. |
 | `auto_accept_edits` | `false` | Do not prompt for file edits inside the workspace. |
+| `plan` | `false` | New conversations begin with planning. |
 | `commands` | `[]` | Commands an operator classifies explicitly. First match wins. |
 | `allow_hosts` | `[]` | Hosts network tools may reach (globs); empty means any public host. |
 | `allow_private_hosts` | `true` | Allow network tools to reach loopback and private addresses. |
@@ -374,7 +390,7 @@ A list of objects.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `max_sessions` | `64` |  |
-| `max_running_tasks` | `6` |  |
+| `max_running_tasks` | `6` | A task that waits for an answer to a question or a plan does not count. After the answer it waits until there is room. |
 | `reserved_tasks` | `2` | Slots only `critical` and `high` tasks may use. |
 | `max_queued_tasks` | `500` |  |
 | `max_llm_requests` | `8` | Simultaneous requests across all model providers. |

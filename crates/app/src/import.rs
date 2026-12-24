@@ -298,9 +298,11 @@ pub fn command(app: &App, o: &Import) -> Result<i32> {
         return Ok(0);
     }
     let kept = if mine.exists() { Some(crate::local::keep(&mine)?) } else { None };
-    let mut absent = vec![];
+    let (mut absent, mut plans) = (vec![], false);
     app.edit_config(|doc| {
+        let mode = doc["permissions"]["defaultMode"].clone();
         left.extend(foreign::apply(doc, &refs, allow));
+        plans = healix_core::settings::carry_out_plans(doc, &mode);
         absent = missing(doc);
         Ok(())
     })?;
@@ -312,6 +314,9 @@ pub fn command(app: &App, o: &Import) -> Result<i32> {
     }
     if !after.is_empty() {
         t.push_str(&format!("\n{}", left_text(lang, &after).trim_end()));
+    }
+    if plans {
+        t.push_str(&format!("\n{}", lang.t("init.plans")));
     }
     for m in &absent {
         t.push_str(&format!("\n{}", yellow(&lang.tf("init.missing_key", &[("problem", m)]))));

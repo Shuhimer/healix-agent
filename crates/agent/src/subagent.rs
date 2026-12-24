@@ -117,7 +117,8 @@ impl Subagents {
         let info = rt.sessions.create_with(crate::session::NewSession {
             kind: "subagent".into(),
             workspace: parent.workspace.clone(),
-            profile: parent.profile,
+            // Of a parent that plans, the child stays read-only for good.
+            profile: parent.permission(),
             parent: Some(parent.id.clone()),
             preset: "coding".into(),
             // Same tool restrictions and model as the parent.
@@ -126,6 +127,7 @@ impl Subagents {
         })?;
         let session = rt.open_with(&info, parent.incident.clone(), parent.depth + 1)?;
         session.live().turn = parent.live().turn.clone();
+        session.follow(parent);
         let id = format!("agent_{}", &info.id[info.id.len() - 6..]);
         let cancel = parent_cancel.child_token();
         let status = AgentStatus {
@@ -193,6 +195,45 @@ impl Subagents {
         });
     }
 
+    /// Fails unless `caller` started this subagent, or one of its subagents
+    /// did. Another session may permit it more than the caller has.
+    pub fn own(&self, rt: &Runtime, caller: &Session, id: &str) -> Result<()> {
+        match self.below(rt, caller)?.iter().any(|a| a.id == id) {
+            true => Ok(()),
+            false => bail!("this session has no subagent {id:?}"),
+        }
+    }
+
+    /// Those that work for a session, also indirectly.
+    pub fn below(&self, rt: &Runtime, caller: &Session) -> Result<Vec<AgentStatus>> {
+        let below = rt.sessions.below(&caller.id)?;
+        Ok(self.list().into_iter().filter(|a| below.contains(&a.session)).collect())
+    }
+
+    /// `parent` was opened anew: what it started before follows it from now on.
+    pub fn follow(&self, parent: &Session) {
+        for c in self.map().values().filter(|c| c.status.parent == parent.id) {
+            c.session.follow(parent);
+        }
+    }
+
+    /// Take back what was allowed for these sessions, or only one scope of it.
+    pub fn forget(&self, sessions: &[String], scope: Option<&str>) {
+        for c in self.map().values().filter(|c| sessions.contains(&c.status.session)) {
+            let mut live = c.session.live();
+            match scope {
+                Some(s) => drop(live.allowed.remove(s)),
+                None => live.allowed.clear(),
+            }
+        }
+    }
+
+    /// The open session of a subagent that this process started. There must
+    /// not be a second one that knows other limits.
+    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
+        self.map().values().find(|c| c.status.session == id).map(|c| c.session.clone())
+    }
+
     /// Give a child further instructions; restarts it if it had finished.
     pub fn message(
         &self,
@@ -202,7 +243,18 @@ impl Subagents {
         id: &str,
         text: &str,
     ) -> Result<AgentStatus> {
+        self.own(rt, parent, id)?;
         let mut map = self.map();
+        // The caller may have been opened anew since it started this one.
+        let mut at = id.to_string();
+        while let Some(c) = map.get(&at) {
+            if c.status.parent == parent.id {
+                c.session.follow(parent);
+                break;
+            }
+            let Some((up, _)) = map.iter().find(|(_, x)| x.status.session == c.status.parent) else { break };
+            at = up.clone();
+        }
         let Some(c) = map.get_mut(id) else { bail!("no subagent {id:?}") };
         if c.status.state == "running" {
             c.queue.push(text.into());

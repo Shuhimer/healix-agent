@@ -56,6 +56,9 @@ pub struct Assessment {
     pub analyzed: bool,
     /// Files that a command may refer to.
     pub mentions: Vec<PathBuf>,
+    /// Leaves something for people or for later work, such as an incident,
+    /// though it changes nothing that is being worked on.
+    pub lasting: bool,
     /// The host, agent or skill that the call is about.
     pub target: Option<String>,
 }
@@ -74,11 +77,16 @@ impl Assessment {
             script: None,
             analyzed: false,
             mentions: vec![],
+            lasting: false,
             target: None,
         }
     }
     pub fn mutating(mut self, yes: bool) -> Self {
         self.mutates = yes;
+        self
+    }
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
         self
     }
     pub fn reads(mut self, p: PathBuf) -> Self {
@@ -135,6 +143,8 @@ struct Known {
     restrictions: (Vec<String>, Vec<String>),
 }
 
+/// Why the read-only profile refuses a change.
+pub(crate) const READ_ONLY: &str = "the read-only profile allows no changes";
 pub const KV_PAUSED: &str = "emergency_pause";
 pub const KV_REMEDIATION_OFF: &str = "remediation_disabled";
 
@@ -283,6 +293,17 @@ impl PolicyEngine {
         !is_under(p, &self.worktrees) && self.protected.iter().any(|d| is_under(p, d))
     }
 
+    /// The decision while a session plans. Then even what `read_only` permits
+    /// is denied if it changes or leaves something: a process that is stopped,
+    /// a memory, a schedule, a message to somebody.
+    pub fn decide_planning(&self, tool: &str, a: &Assessment, workspace: &Path) -> Decision {
+        match self.decide(tool, a, Profile::ReadOnly, workspace) {
+            Decision::Deny { reason } => Decision::Deny { reason },
+            _ if a.mutates || a.lasting => Decision::Deny { reason: READ_ONLY.into() },
+            d => d,
+        }
+    }
+
     pub fn decide(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
         let deny = |reason: String| Decision::Deny { reason };
         if !self.tool_available(tool) {
@@ -330,7 +351,7 @@ impl PolicyEngine {
         }
         let low = risk <= Risk::R1 && a.writes.is_empty();
         if profile == Profile::ReadOnly && !low {
-            return deny("the read-only profile allows no changes".into());
+            return deny(READ_ONLY.into());
         }
         if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
             let reason = "changes the settings of an agent".into();

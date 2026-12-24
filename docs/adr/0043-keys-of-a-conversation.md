@@ -14,7 +14,8 @@ sentence could approve what appeared a moment before.
 - Approvals are lists. The list takes keys only after half a second without any;
   earlier ones go back to the text that was being typed. Letters and numbers only
   move, Enter confirms. For R4, and for a class that is not known, it starts at no.
-- Shift+Tab goes through asking, accepting edits, and read only. `autonomous` is not
+- Shift+Tab goes through asking, accepting edits, and planning ([ADR 50](0050-planning.md);
+  read only until 0.1.3). `autonomous` is not
   among them, because a key can be hit by accident.
 - Accepting edits is remembered by the daemon like an approval for the session: in
   memory, up to R2, not for subagents. The policy decides as before; this answers

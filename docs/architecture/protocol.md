@@ -30,7 +30,7 @@ client that expects another `server_id` must stop there. Clients look at
 | model | `list`, with `online` also what the services offer |
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
-| approval, question | `list`, `get`, `resolve`; `question.answer` |
+| approval, question | `list`, `get`, `resolve`; `question.answer`, `plan.answer` |
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
 
@@ -64,6 +64,18 @@ any. `session.redo` brings back what was discarded. With `data.reason` =
 `unsettled` an earlier going back was interrupted and the files cannot be put back
 yet (`data.why`); no task starts in the session until then. `session.leave_files`
 ends that and leaves the files as they are.
+
+`session.update` with `planning` begins or ends planning (capability `plan`); a
+`permission` ends it as well. Of a subagent `permission` is never more than that of the
+session above it. Meanwhile a session says `planning`, `permission` is
+`read_only`, and `permission_after` is what applies afterwards. A plan is a question
+with `plan`: its `text`, `fingerprint`, `permission_after`, `can_accept_edits`,
+`asks_after` (whether edits are asked about after a yes, with the rules of the settings) and `limited_by` (the setting that
+keeps a yes from having an effect). What permits more needs control of the session.
+`plan.answer` repeats the `id` and `fingerprint` with `answer` = `yes`, `accept_edits` or
+`no`, and `text` for what should be different. `question.answer` never agrees to a plan;
+without a text it says that nobody is there. `input.resolved` tells the answer in `plan`,
+or `left` and `closed` if there was none.
 
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a

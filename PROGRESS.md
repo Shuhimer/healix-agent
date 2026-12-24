@@ -32,7 +32,9 @@ From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
 2026-12-23. The person chose 1, 2, 3 and 7 for 0.1.4 (tasks A-13 to A-16); the rest
 is not decided. They added the parts of `/context` (A-17, done) and approval in
 advance for work that goes on while nobody is there (A-18), and asked to check the
-context and the cache over long work (A-19). All of this is 0.1.4.
+context and the cache over long work (A-19). On
+2026-12-24 they added what a project already has for other agents, instructions
+and subagents (A-20), and hooks for work without a person (A-21). All of this is 0.1.4.
 
 1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
 2. `/copy` for the last answer or a block of code, and pictures from the clipboard.

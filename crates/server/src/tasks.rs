@@ -1,10 +1,10 @@
 //! Prompts as durable tasks: queueing, dispatching, running, recovery.
-use crate::server::{Activity, Mode, Question, Server, lock};
+use crate::server::{Activity, Mode, Question, Reply, Server, lock};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::image::Picture;
 use healix_agent::session::Session;
-use healix_agent::{AgentEvent, Approval, ApprovalRequest, StopKind, TurnOutcome, Ui};
+use healix_agent::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
@@ -191,6 +191,10 @@ impl Server {
             bail!("work cannot be delegated deeper than {} levels", limits.max_delegation_depth);
         }
         self.adopt(&info.id)?;
+        if info.kind == "subagent" {
+            // Refused now if nobody knows what limits it.
+            self.session(&info, &Value::Null)?;
+        }
         // Derived from the request, so that a repeated request is one task.
         let id = match &p.request_id {
             Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
@@ -529,6 +533,10 @@ impl Server {
             if s("state") == "scheduled" || s("state") == "waiting_for_dependency" {
                 self.mark(id, "queued", "")?;
             }
+            if self.rt.subagents.working(&[session.into()]).is_some() {
+                // Its own work comes first; two would mix up the conversation.
+                continue;
+            }
             let priority = Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8);
             let mut reserved = {
                 let running = lock(&self.running);
@@ -536,7 +544,8 @@ impl Server {
                 let slots =
                     if urgent { limits.max_running_tasks } else { limits.max_running_tasks - limits.reserved_tasks };
                 let pressure = !urgent && self.under_pressure.load(Ordering::Relaxed);
-                if running.len() >= slots || pressure || matches!(s("session_state"), "paused" | "stopped") {
+                if self.in_use(running.len()) >= slots || pressure || matches!(s("session_state"), "paused" | "stopped")
+                {
                     continue;
                 }
                 drop(running);
@@ -1008,8 +1017,13 @@ impl Server {
             }
             all.remove(session).context("question")?
         };
-        self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": text}));
-        let _ = q.answer.send(text);
+        let shown = text.as_deref().map(redact);
+        self.hub.emit(session, None, "input.resolved", json!({"id": q.id, "text": shown}));
+        match q.reply {
+            Reply::Text(answer) => drop(answer.send(text)),
+            // From a client that does not know plans. It never agrees.
+            Reply::Plan(p) => drop(p.answer.send(text.map_or(PlanAnswer::Unavailable, PlanAnswer::Declined))),
+        }
         Ok(())
     }
 }
@@ -1042,7 +1056,7 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
                 "executing"
             }
         }
-        "ask_user" => "waiting_for_input",
+        "ask_user" | "plan_propose" => "waiting_for_input",
         t if t.starts_with("process_") => "executing",
         t if t.starts_with("monitor_") => "monitoring",
         t if t.starts_with("incident_") || t == "remediate" => "investigating",
@@ -1240,21 +1254,42 @@ impl Ui for HubUi {
     async fn ask(&self, question: &str, options: &[String]) -> Option<String> {
         let s = self.server.upgrade()?;
         let (answer, rx) = tokio::sync::oneshot::channel();
-        let q = Question { id: new_id("qst"), question: question.into(), options: options.to_vec(), answer };
+        let q = Question {
+            id: new_id("qst"),
+            question: question.into(),
+            options: options.to_vec(),
+            reply: Reply::Text(answer),
+        };
         let payload = json!({"id": q.id, "question": question, "options": options});
         lock(&s.questions).insert(self.session.clone(), q);
         self.flush();
         self.emit(&s, "input.requested", payload);
         self.wait(&s, "waiting_for_input");
+        let away = s.step_aside(&self.task);
         drop(s);
-        rx.await.ok().flatten()
+        let answer = rx.await.ok().flatten();
+        away.back().await;
+        answer
+    }
+
+    async fn propose(&self, plan: &str) -> PlanAnswer {
+        let Some(s) = self.server.upgrade() else { return PlanAnswer::Unavailable };
+        self.flush();
+        s.propose(&self.session, &self.task, plan, |s| self.wait(s, "waiting_for_input")).await.unwrap_or_else(|e| {
+            tracing::error!("showing a plan: {e:#}");
+            PlanAnswer::Unavailable
+        })
     }
 }
 
 /// Session, question and options of an open question.
 impl Question {
     pub(crate) fn json(&self) -> Value {
-        json!({"id": self.id, "question": self.question, "options": self.options})
+        let mut v = json!({"id": self.id, "question": self.question, "options": self.options});
+        if let Reply::Plan(p) = &self.reply {
+            v["plan"] = p.json();
+        }
+        v
     }
 }
 

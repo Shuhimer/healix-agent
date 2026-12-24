@@ -3,6 +3,7 @@ mod agent;
 mod exec;
 pub(crate) mod files;
 mod net;
+pub mod plan;
 
 pub use exec::quote;
 pub use exec::{assess_exec, assess_shell};
@@ -14,7 +15,9 @@ use crate::tool::Registry;
 pub const FILE_EDITS: &str = "file edits";
 
 pub fn register(r: &Registry) {
-    for t in files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()) {
+    for t in
+        files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()).chain([plan::tool()])
+    {
         r.add(t);
     }
 }

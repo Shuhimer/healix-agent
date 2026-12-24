@@ -33,7 +33,9 @@ wrote into the configuration run by themselves within their limits.
 The person at a session can accept edits inside the workspace for that session
 (Shift+Tab), which is the same as approving the first edit for the whole session,
 but never covers files elsewhere. It ends with the daemon and is not passed on to
-subagents. Switching to read only applies to the running task at once.
+subagents. Switching to read only or to planning applies to the running task and its
+subagents at once. Permitting more takes control of the session; any operator can lower it.
+Only a person's answer to the plan, or a changed mode, ends planning ([ADR 50](docs/adr/0050-planning.md)).
 
 A session may ask for less than the policy grants, never for more. Subagents
 and sessions started by sessions have at most the rights of the one that

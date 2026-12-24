@@ -31,6 +31,9 @@ pub struct Shared {
     /// What has no effect here, and why.
     #[serde(skip)]
     pub notes: Vec<String>,
+    /// `defaultMode` is `plan`, and nothing says that plans are carried out.
+    #[serde(skip)]
+    pub plans_only: bool,
     /// What must be corrected before the file can be used.
     #[serde(skip)]
     pub problems: Vec<String>,
@@ -186,6 +189,19 @@ pub fn parse(src: &str, path: &Path) -> Result<Config, ConfigError> {
     // From the text again, so that errors carry line numbers.
     let f: File = serde_json::from_str(src).map_err(err)?;
     let mut c = apply(f);
+    let mode = &all["permissions"]["defaultMode"];
+    if mode == "plan" && all[OWN]["policy"]["plan"] != true && all[OWN]["policy"]["profile"] != "read_only" {
+        // Up to 0.1.3 this mode meant that nothing may be changed, whatever the
+        // profile was. No file from then has the other key, so only that one
+        // says that somebody knows what a yes to a plan leads to.
+        c.policy.profile = Profile::ReadOnly;
+        c.shared.plans_only = true;
+        let m = format!(
+            "permissions.defaultMode: \"plan\" alone permits no changes, even after a yes to a plan, whatever \
+             {OWN}.policy.profile is; to have plans carried out with that profile, set {OWN}.policy.plan to true"
+        );
+        c.shared.notes.push(m);
+    }
     // From here on the keys do not appear in anything that is shown or stored.
     c.providers.values().filter_map(|p| p.api_key.as_deref()).for_each(crate::secret::register_key);
     c.shared.base = path.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -275,7 +291,8 @@ fn apply(f: File) -> Config {
     if let Some(m) = &p.default_mode {
         c.policy.profile = match m.as_str() {
             "default" | "manual" | "acceptEdits" | "dontAsk" => Profile::Interactive,
-            "plan" => Profile::ReadOnly,
+            // What applies after planning is said in our own part, see `parse`.
+            "plan" => c.policy.profile,
             "auto" => Profile::Autonomous,
             "bypassPermissions" => {
                 notes
@@ -290,6 +307,7 @@ fn apply(f: File) -> Config {
             }
         };
         c.policy.auto_accept_edits |= m == "acceptEdits";
+        c.policy.plan |= m == "plan";
         dont_ask = m == "dontAsk";
     }
     for d in &p.additional_directories {
@@ -406,6 +424,19 @@ pub fn set(doc: &mut Value, key: &[String], v: Value) -> Result<(), ConfigError>
     Ok(())
 }
 
+/// The person has just chosen to begin with planning, or takes it over from a
+/// program where that leads to work after a yes. So `doc` must also say that
+/// this is meant. `before` is what `defaultMode` was: if it was there already,
+/// it may mean that nothing is to be changed. Returns whether something was added.
+pub fn carry_out_plans(doc: &mut Value, before: &Value) -> bool {
+    let chosen = doc["permissions"]["defaultMode"] == "plan" && before != "plan";
+    if !chosen || doc[OWN]["policy"]["plan"] == true {
+        return false;
+    }
+    doc[OWN]["policy"]["plan"] = json!(true);
+    true
+}
+
 /// Take over the shared settings of another file, such as the one of Claude
 /// Code. What is already set stays; lists of rules and hooks are joined.
 /// Returns what was left out.
@@ -508,6 +539,47 @@ mod tests {
             assert!(c.shared.notes.iter().any(|n| n.contains(what)), "{what}: {:?}", c.shared.notes);
         }
         assert!(!format!("{:?}", c.shared).contains("sk-raw"));
+    }
+
+    #[test]
+    fn plan_alone_permits_no_more_than_it_did() {
+        let c = read(json!({"permissions": {"defaultMode": "plan"}}));
+        assert!(c.policy.plan && c.policy.profile == Profile::ReadOnly);
+        assert!(c.shared.notes.iter().any(|n| n.contains("healix.policy.plan")), "{:?}", c.shared.notes);
+        let with = |own: Value| read(json!({"permissions": {"defaultMode": "plan"}, "healix": {"policy": own}}));
+        // As 0.1.3 read it: the mode was stronger than the profile.
+        for profile in ["interactive", "supervised", "autonomous"] {
+            for own in [json!({"profile": profile}), json!({"profile": profile, "plan": false})] {
+                let c = with(own);
+                assert!(
+                    c.policy.plan && c.policy.profile == Profile::ReadOnly && c.shared.notes.len() == 1,
+                    "{profile}"
+                );
+            }
+            let c = with(json!({"profile": profile, "plan": true}));
+            assert!(c.policy.plan && c.policy.profile != Profile::ReadOnly && c.shared.notes.is_empty(), "{profile}");
+        }
+        assert_eq!(with(json!({"plan": true})).policy.profile, Profile::Interactive);
+        for own in [json!({"profile": "read_only"}), json!({"profile": "read_only", "plan": true})] {
+            let c = with(own);
+            assert!(c.policy.profile == Profile::ReadOnly && c.shared.notes.is_empty(), "it says so itself");
+        }
+        assert!(!read(json!({"permissions": {"defaultMode": "default"}})).policy.plan);
+    }
+
+    #[test]
+    fn who_chooses_planning_wants_plans_carried_out() {
+        let plan = json!({"permissions": {"defaultMode": "plan"}});
+        let mut doc = plan.clone();
+        assert!(carry_out_plans(&mut doc, &Value::Null));
+        assert_eq!(doc["healix"]["policy"], json!({"plan": true}));
+        assert!(!carry_out_plans(&mut doc, &Value::Null), "it is there already");
+        assert!(!carry_out_plans(&mut plan.clone(), &json!("plan")), "it was there and may mean never");
+        let mut doc = plan;
+        doc["healix"] = json!({"policy": {"profile": "read_only"}});
+        assert!(carry_out_plans(&mut doc, &Value::Null));
+        assert_eq!(doc["healix"]["policy"]["profile"], "read_only", "that stays the most");
+        assert!(!carry_out_plans(&mut json!({}), &Value::Null));
     }
 
     #[test]

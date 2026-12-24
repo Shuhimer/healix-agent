@@ -564,20 +564,93 @@
       "After the yes the mode is the one from before, or the one that was chosen, never more",
       "Without a person nothing is approved",
       "It survives leaving the chat, a restart of the daemon and compaction",
-      "An older daemon or client is told, not guessed"
+      "An older daemon or client is told, not guessed",
+      "Beginning and ending it only adds to the end of a request, so that the service can reuse its cache"
     ],
-    "status": "ready",
-    "tests": [],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/plan.rs::nothing_but_an_answer_lets_a_change_through",
+      "crates/agent/tests/plan.rs::after_the_answer_the_work_begins_and_the_beginning_stays",
+      "crates/agent/tests/plan.rs::without_a_person_the_plan_is_the_result",
+      "crates/agent/tests/plan.rs::an_approval_from_before_does_not_count",
+      "crates/agent/tests/plan.rs::planning_survives_compaction_and_opening_again",
+      "crates/agent/tests/plan.rs::subagents_plan_with_their_parent_and_never_get_more",
+      "crates/agent/tests/plan.rs::reading_a_plan_takes_no_time_from_the_work",
+      "crates/agent/tests/plan.rs::hooks_are_told_the_mode",
+      "crates/agent/tests/plan.rs::a_subagent_never_exceeds_what_is_above_it_now",
+      "crates/agent/tests/plan.rs::a_lower_level_of_its_own_stays",
+      "crates/agent/tests/plan.rs::subagents_of_another_session_are_out_of_reach",
+      "crates/agent/tests/plan.rs::a_plan_that_hides_something_is_not_shown",
+      "crates/agent/tests/plan.rs::what_changes_something_is_denied_whatever_its_risk",
+      "crates/server/tests/plan.rs::a_yes_goes_back_to_the_mode_from_before",
+      "crates/server/tests/plan.rs::a_no_says_what_to_change_and_planning_goes_on",
+      "crates/server/tests/plan.rs::only_the_answer_to_this_plan_by_an_operator_counts",
+      "crates/server/tests/plan.rs::of_two_answers_at_once_one_counts",
+      "crates/server/tests/plan.rs::a_changed_mode_closes_the_plan",
+      "crates/server/tests/plan.rs::a_cancelled_task_takes_its_plan_with_it",
+      "crates/server/tests/plan.rs::prompts_that_wait_are_planned_too",
+      "crates/server/tests/plan.rs::planning_and_its_plan_survive_the_end_of_the_daemon",
+      "crates/server/tests/plan.rs::work_without_a_person_only_plans",
+      "crates/server/tests/plan.rs::a_yes_never_gives_more_than_there_was",
+      "crates/server/tests/plan.rs::new_sessions_plan_if_the_settings_or_the_person_say_so",
+      "crates/server/tests/plan.rs::planning_reaches_a_task_that_runs",
+      "crates/server/tests/plan.rs::a_yes_that_asks_forgets_what_was_allowed_for_the_session",
+      "crates/server/tests/plan.rs::a_plan_that_waits_takes_no_place_from_others",
+      "crates/server/tests/plan.rs::more_takes_control_and_less_does_not",
+      "crates/server/tests/plan.rs::the_plan_is_there_when_its_event_is_long_gone",
+      "crates/server/tests/plan.rs::settings_that_only_read_are_named_with_the_plan",
+      "crates/server/tests/plan.rs::an_answer_does_not_show_a_key",
+      "crates/app/tests/plan.rs::a_plan_is_read_answered_and_carried_out",
+      "crates/app/tests/plan.rs::the_key_starts_and_ends_planning_and_a_plan_waits_for_its_reader",
+      "crates/app/tests/plan.rs::without_a_person_the_plan_is_what_comes_out",
+      "crates/app/tests/plan.rs::enter_for_a_text_that_was_being_written_agrees_to_nothing",
+      "crates/app/tests/plan.rs::an_open_plan_is_shown_though_its_event_is_not",
+      "crates/app/tests/plan.rs::settings_that_only_read_say_what_to_change",
+      "crates/app/tests/plan.rs::a_picture_goes_along_with_what_is_to_be_planned",
+      "crates/server/src/plan.rs::what_was_read_before_a_change_does_not_count",
+      "crates/core/src/text.rs::what_nobody_sees_is_found",
+      "crates/app/src/markdown.rs::a_plan_hides_nothing",
+      "crates/app/src/chat/plan.rs::enter_alone_never_permits_the_most",
+      "crates/core/src/settings.rs::plan_alone_permits_no_more_than_it_did",
+      "crates/core/src/settings.rs::who_chooses_planning_wants_plans_carried_out",
+      "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
+      "crates/app/tests/sessions.rs::configuration_and_diagnosis",
+      "crates/app/tests/sessions.rs::settings_are_taken_over_from_claude_code_and_from_before",
+      "crates/server/tests/plan.rs::a_subagent_started_after_a_restart_of_its_session_follows_it",
+      "crates/server/tests/plan.rs::a_restart_forgets_what_was_allowed",
+      "crates/server/tests/plan.rs::a_prompt_for_a_subagent_does_not_step_over_its_session",
+      "crates/server/tests/plan.rs::subagents_of_before_find_their_limit_after_a_restart_of_the_daemon",
+      "crates/server/tests/plan.rs::questions_of_one_answer_come_one_after_the_other",
+      "crates/server/tests/plan.rs::accepted_edits_of_the_settings_make_interactive_more_than_supervised",
+      "crates/server/tests/plan.rs::rules_that_allow_edits_count_for_what_a_yes_leads_to",
+      "crates/server/tests/plan.rs::a_report_is_not_written_while_planning",
+      "crates/server/tests/plan.rs::a_cancelled_plan_on_a_full_disk_keeps_no_place_and_no_question",
+      "crates/core/src/text.rs::emptiness_that_hides_what_stands_before_it_is_found",
+      "crates/server/src/slots.rs::a_task_with_two_questions_is_one_task",
+      "crates/agent/tests/cache.rs::planning_only_adds_to_the_end",
+      "crates/server/tests/plan.rs::planning_and_a_restart_leave_the_tools_as_they_were"
+    ],
     "verify": [
       "cargo xtask test"
     ],
     "files": [
-      "crates/agent/src",
-      "crates/server/src",
-      "crates/app/src/chat"
+      "crates/agent/src/tools/plan.rs",
+      "crates/server/src/plan.rs",
+      "crates/server/src/slots.rs",
+      "crates/app/src/chat/plan.rs",
+      "crates/storage/src/migrations/009_planning.sql",
+      "docs/adr/0050-planning.md"
     ],
-    "limitations": [],
-    "evidence": []
+    "limitations": [
+      "Only tried with the scripted model: whether a real one proposes a plan by itself is not shown",
+      "Not tried against an older daemon or client; what they get is tested through the protocol",
+      "A program that ran before planning began runs on",
+      "The dashboard shows that a session waits, not the plan itself",
+      "A subagent that gets a message from its session while a task runs in its own conversation is not kept from it"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-24: the listed tests; on the state merged with A-14, A-15 and A-17 cargo xtask verify and lint for x86_64-pc-windows-gnu"
+    ]
   },
   {
     "id": "A-14",
@@ -836,8 +909,8 @@
       "A test runs long work against a service that counts tokens and has a window, and measures what could be reused",
       "Work does not end because a service counts otherwise than estimated or has a smaller window than the settings say",
       "Instructions and tools count when it is decided whether to shorten",
-    "A refusal that has another reason does not make the conversation shorter from then on",
-    "Results that the model has not seen are not replaced by a summary",
+      "A refusal that has another reason does not make the conversation shorter from then on",
+      "Results that the model has not seen are not replaced by a summary",
       "A summary goes on from what the service has read, unless a model is named for it or it has no room there",
       "A person sees how much of the last request came from the cache"
     ],
@@ -863,5 +936,68 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-24: the listed tests and cargo xtask verify"
     ]
+  },
+  {
+    "id": "A-20",
+    "title": "Instructions and subagents that a project already has",
+    "description": "Somebody who uses another coding agent has more in a project than one file of instructions. The person asked for it on 2026-12-24 for 0.1.4.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13",
+      "A-19"
+    ],
+    "acceptance": [
+      "A file of instructions can take in others with @path, relative to itself, at most a few deep, each once, not in code; files outside the project only where the person's own file names them, or after the person allowed it",
+      "Instructions from the root of the repository down to the workspace are read, and those of directories further down when a file there is read or changed first",
+      "CLAUDE.local.md is read, and nothing suggests to commit it",
+      "What is found later is added at the end of the conversation; a request still begins like the one before",
+      "The definitions in .claude/agents and .healix/agents of the project and of the person can be used for subagents: description, prompt, tools, disallowedTools, model, permissionMode, skills",
+      "A definition never gives a subagent more than its parent and its session may do; a model that is not configured is told, and that of the session is used",
+      "/context, /memory and a list of the subagents show what was read, and what was not and why",
+      "Import of settings and the guides in both languages cover it"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/prompt.rs",
+      "crates/agent/src/tools/agent.rs"
+    ],
+    "limitations": [],
+    "evidence": []
+  },
+  {
+    "id": "A-21",
+    "title": "Hooks of a project, and for work without a person",
+    "description": "Hooks matter where nobody is there: they check, tell others and answer. The person asked for it on 2026-12-24 for 0.1.4.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "Hooks in the settings of a project run only after the person allowed them for this project; what was allowed is shown before, and a change of the hooks or of a script of the project that they name asks again",
+      "Hooks of a project can forbid, ask and tell, but not allow",
+      "Without a person, hooks that are not allowed do not run, and this is said and recorded; nothing waits for it",
+      "Events that work without a person needs exist: an approval that waits, the end of a session, a subagent and a compaction, a notification, with the names and fields of Claude Code where it has them",
+      "A hook can be an HTTP request; secrets in its headers come only from variables that are named for it, and nothing prints them",
+      "A hook that does not answer never holds up the daemon; a guard that fails forbids; a hook of the end of work cannot keep it going for ever",
+      "A hook of the person can answer an approval, as far as the policy lets a hook allow; what is always refused stays refused, and it is recorded who answered",
+      "Settings that are imported, /hooks with what is active and why not, and the guides in both languages"
+    ],
+    "status": "ready",
+    "tests": [],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/hooks.rs",
+      "crates/core/src/settings.rs"
+    ],
+    "limitations": [],
+    "evidence": []
   }
 ]

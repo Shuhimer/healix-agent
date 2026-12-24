@@ -11,7 +11,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// A session that is open in this process.
 pub struct Session {
@@ -23,7 +25,7 @@ pub struct Session {
     pub depth: u8,
     pub settings: SessionPreset,
     /// Set to stop at the next safe point between steps.
-    pub pause: std::sync::atomic::AtomicBool,
+    pub pause: AtomicBool,
     /// Shared with what replaces this one when settings change meanwhile.
     pub live: Arc<Mutex<Live>>,
 }
@@ -82,6 +84,35 @@ pub struct Live {
     /// Edits of files in the workspace need no approval, as if a person had
     /// approved the first one for the session.
     pub accept_edits: bool,
+    /// Of a subagent: the session that started it, which it never exceeds.
+    pub above: Option<Above>,
+    /// While it is set, everything is judged as read-only. Subagents share it
+    /// with their parent, so that it also holds for one that runs already.
+    pub planning: Arc<AtomicBool>,
+    /// A plan that nobody was there to decide on. It is the result of the turn.
+    pub plan: Option<String>,
+    /// How long this turn has waited for people to read a plan.
+    pub waited: Duration,
+    /// The settings let `interactive` edit files without asking.
+    pub auto_edits: bool,
+}
+
+/// What a session may do now, for the subagents that it has started.
+#[derive(Clone)]
+pub struct Above {
+    live: Arc<Mutex<Live>>,
+    profile: Profile,
+}
+/// The level of a session, limited by all that are above it.
+fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
+    let (own, above, edits) = {
+        let live = live.lock().unwrap_or_else(|e| e.into_inner());
+        if planning_counts && live.planning.load(Ordering::SeqCst) {
+            return Profile::ReadOnly;
+        }
+        (live.permission.unwrap_or(own), live.above.clone(), live.auto_edits)
+    };
+    above.map_or(own, |a| own.at_most(level(&a.live, a.profile, planning_counts), edits))
 }
 
 /// One prompt and the work on it, as the unit of undoing.
@@ -102,7 +133,21 @@ impl Turn {
 impl Session {
     /// The profile that applies now.
     pub fn permission(&self) -> Profile {
-        self.live().permission.unwrap_or(self.profile)
+        level(&self.live, self.profile, true)
+    }
+    /// The profile that applies when planning has ended.
+    pub fn permission_after(&self) -> Profile {
+        level(&self.live, self.profile, false)
+    }
+    /// Never permit more than `parent` does at the moment, and plan with it.
+    pub fn follow(&self, parent: &Session) {
+        let above = Above { live: parent.live.clone(), profile: parent.profile };
+        let planning = parent.live().planning.clone();
+        let mut live = self.live();
+        (live.above, live.planning) = (Some(above), planning);
+    }
+    pub fn planning(&self) -> bool {
+        self.live().planning.load(Ordering::SeqCst)
     }
     pub fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
@@ -134,6 +179,9 @@ pub struct SessionInfo {
     pub state: String,
     pub settings: SessionPreset,
     pub incident_id: Option<String>,
+    /// Nothing is changed until a person has agreed to a plan. `profile` is
+    /// the one from before.
+    pub planning: bool,
 }
 
 impl SessionInfo {
@@ -156,6 +204,7 @@ pub struct NewSession {
     pub preset: String,
     pub settings: SessionPreset,
     pub incident: Option<String>,
+    pub planning: bool,
 }
 
 fn profile_name(p: Profile) -> String {
@@ -196,11 +245,11 @@ impl Sessions {
         }
         let id = new_id("ses");
         self.db.exec(
-            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,title)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,coalesce(?7,''))",
+            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,planning,title)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,?13,coalesce(?7,''))",
             params![
                 id, n.parent, n.kind, n.workspace.to_string_lossy(), profile_name(n.profile), now(), n.name, n.description,
-                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident
+                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident, n.planning
             ],
         )?;
         self.get(&id)
@@ -226,6 +275,11 @@ impl Sessions {
         Ok(())
     }
 
+    pub fn set_planning(&self, id: &str, planning: bool) -> Result<()> {
+        self.db.exec("UPDATE sessions SET planning=?2 WHERE id=?1", params![id, planning])?;
+        Ok(())
+    }
+
     /// Remove a session and its conversation. Audit and incident records stay.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
@@ -233,7 +287,7 @@ impl Sessions {
         Ok(())
     }
 
-    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens";
+    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning";
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
@@ -259,6 +313,7 @@ impl Sessions {
             settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
             incident_id: r.get(19)?,
             cached_tokens: r.get::<_, i64>(20)? as u64,
+            planning: r.get(21)?,
         })
     }
 
@@ -427,6 +482,7 @@ impl Sessions {
             preset: s.preset.clone(),
             settings: s.settings.clone(),
             incident: None,
+            planning: s.planning,
         })?;
         if !history {
             return Ok(new);

@@ -140,9 +140,118 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// The line of a text where so much emptiness begins that what stands before it
+/// leaves the screen. A line with nothing but marks of Markdown is empty too.
+pub fn gap(s: &str) -> Option<usize> {
+    const LINES: usize = 5;
+    const COLUMNS: usize = 100;
+    let mark = |c: char| c.is_whitespace() || "#|`*>_~-:=+".contains(c);
+    let mut empty = 0;
+    for (i, l) in s.lines().enumerate() {
+        empty = if l.chars().all(mark) { empty + 1 } else { 0 };
+        if empty > LINES {
+            return Some(i + 1 - LINES);
+        }
+        let mut run = 0;
+        for c in l.chars() {
+            run = match c {
+                '\t' => run + 4,
+                c if c.is_whitespace() => run + c.width().unwrap_or(0).max(1),
+                _ => 0,
+            };
+            if run > COLUMNS {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// The first character of a text that a person would not see, or that changes
+/// how what is around it looks, with the number of its line. Newlines and tabs
+/// are fine. So are the joiners and selectors that emoji and some scripts need,
+/// where they belong; elsewhere they could hide something.
+pub fn unseen(s: &str) -> Option<(usize, char)> {
+    let symbol = |c: char| matches!(c, '\u{a9}' | '\u{ae}' | '\u{203c}'..='\u{3299}' | '\u{1f000}'..='\u{1faff}');
+    // Arabic to Myanmar, and Khmer: here a joiner changes the shape of letters.
+    let joining = |c: char| matches!(c, '\u{600}'..='\u{109f}' | '\u{1780}'..='\u{17ff}');
+    let (mut line, mut before) = (1, ' ');
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let next = it.peek().copied().unwrap_or(' ');
+        let fine = match c {
+            '\n' | '\t' => true,
+            '\u{200d}' if symbol(before) && symbol(next) => true,
+            '\u{200c}' | '\u{200d}' => joining(before) && joining(next),
+            '\u{fe0e}' | '\u{fe0f}' => symbol(before) || matches!(before, '0'..='9' | '#' | '*'),
+            c if c.is_control() => false,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}'
+            | '\u{ffa0}' => false,
+            '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => {
+                false
+            }
+            '\u{2800}' | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}' => false,
+            '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}' => false,
+            _ => true,
+        };
+        if !fine {
+            return Some((line, c));
+        }
+        line += usize::from(c == '\n');
+        // What follows a selector or a color of skin belongs to the symbol before.
+        if !matches!(c, '\u{fe0e}' | '\u{fe0f}') {
+            before = c;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_nobody_sees_is_found() {
+        for ok in [
+            "# 계획\n\t1. `rm -rf a` → b — done…",
+            "👩‍💻 👍🏽 ❤️‍🔥 1️⃣ ✅",
+            "می‌خواهم", // Persian with a non-joiner
+            "क्‍ष",
+            "日本語 العربية עברית",
+        ] {
+            assert_eq!(unseen(ok), None, "{ok}");
+        }
+        for (bad, line, c) in [
+            ("a\n\u{1b}]\nb", 2, '\u{1b}'),
+            ("a\u{202e}b", 1, '\u{202e}'),
+            ("a\n\nrm\u{200b} x", 3, '\u{200b}'),
+            ("ab\u{200d}c", 1, '\u{200d}'),
+            ("a\rb", 1, '\r'),
+            ("a\u{e0041}", 1, '\u{e0041}'),
+            ("a\u{fe0f}", 1, '\u{fe0f}'),
+            ("가\u{3164}나", 1, '\u{3164}'),
+            ("\u{9b}31m", 1, '\u{9b}'),
+        ] {
+            assert_eq!(unseen(bad), Some((line, c)));
+        }
+    }
+
+    #[test]
+    fn emptiness_that_hides_what_stands_before_it_is_found() {
+        let code = "fn a() {\n    if b {\n        c(\n            d\n        )\n    }\n}\n";
+        for ok in ["", "a\n\n\n\n\n\nb", &format!("a{}b", " ".repeat(100)), code, "| a | b |\n|---|---|\n| 1 | 2 |"] {
+            assert_eq!(gap(ok), None, "{ok:?}");
+        }
+        for (bad, line) in [
+            (format!("a\n{}b", "\n".repeat(6)), 2),
+            (format!("a\n{}b", " \t\n".repeat(3000)), 2),
+            (format!("a\n{}b", " ".repeat(5000)), 2),
+            (format!("a{}b", "\t".repeat(26)), 1),
+            (format!("a{}b", "\u{3000}".repeat(51)), 1),
+        ] {
+            assert_eq!(gap(&bad), Some(line));
+        }
+    }
 
     #[test]
     fn korean_counts_double_width() {

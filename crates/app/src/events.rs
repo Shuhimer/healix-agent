@@ -1,5 +1,5 @@
 //! Turns session events into terminal text.
-use crate::markdown::{markdown, wrap};
+use crate::markdown::{markdown, whole, wrap};
 use crate::show::{self, Block, Call};
 use crate::view::{bold, clean, cyan, dim, green, red, yellow};
 use healix_client::Event;
@@ -169,6 +169,29 @@ impl Printer {
                 let status = crate::view::state(&status).replace(&status, &word);
                 let by = self.lang.tf("chat.note.by", &[("who", &s("decided_by"))]);
                 format!("{} {status} {by}", dim(&self.lang.t("chat.note.approval")))
+            }
+            "input.requested" if p["plan"].is_object() => {
+                let title = format!("{} {}", yellow("?"), bold(&self.lang.t("chat.plan.title")));
+                let plan = clean(p["plan"]["text"].as_str().unwrap_or(""));
+                let plan = whole(&plan, self.width);
+                // Whoever sees only its end knows how far up it begins.
+                let rows = self.lang.tf("chat.plan.lines", &[("lines", &plan.lines().count().to_string())]);
+                let mut t = format!("{title}\n\n{plan}\n\n{}", dim(&rows));
+                if !crate::chat::plan::can_be_seen(p) {
+                    t.push_str(&format!("\n\n{}", wrap(&red(&self.lang.t("chat.plan.unseen")), self.width, 0)));
+                } else if let Some(k) = p["plan"]["limited_by"].as_str() {
+                    let value = if k == "healix.policy.plan" { "true" } else { "\"interactive\"" };
+                    let m = self.lang.tf("chat.plan.limited", &[("setting", &clean(k)), ("value", value)]);
+                    t.push_str(&format!("\n\n{}", wrap(&yellow(&m), self.width, 0)));
+                }
+                t
+            }
+            "input.resolved" if matches!(p["plan"].as_str(), Some("yes" | "accept_edits" | "no" | "left")) => {
+                let word = self.lang.t(&format!("chat.plan.was.{}", s("plan")));
+                match s("text") {
+                    t if t.is_empty() => dim(&word),
+                    t => dim(&format!("{word}: {t}")),
+                }
             }
             "input.requested" if self.live => format!("{} {}", yellow("?"), bold(&s("question"))),
             "input.requested" => {

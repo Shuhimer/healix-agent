@@ -44,7 +44,12 @@ pub(crate) struct Question {
     pub id: String,
     pub question: String,
     pub options: Vec<String>,
-    pub answer: tokio::sync::oneshot::Sender<Option<String>>,
+    pub reply: Reply,
+}
+/// Where the answer goes.
+pub(crate) enum Reply {
+    Text(tokio::sync::oneshot::Sender<Option<String>>),
+    Plan(crate::plan::Proposal),
 }
 
 /// What a session does at the moment, as far as events tell.
@@ -104,6 +109,11 @@ pub struct Server {
     /// Tasks whose end could not be stored yet.
     pub(crate) ends: Mutex<HashMap<String, crate::tasks::End>>,
     pub(crate) questions: Mutex<HashMap<String, Question>>,
+    /// Held while what a session may do changes, and taken first.
+    pub(crate) modes: Mutex<()>,
+    pub(crate) planning: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Tasks that wait for a person. Taken after `running`.
+    pub(crate) slots: Mutex<crate::slots::Slots>,
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
     /// Commands that people run in a session with `!`.
@@ -133,17 +143,6 @@ pub fn server_id(db: &Db) -> Result<String> {
     db.get("server_id")?.context("server identity")
 }
 
-/// The stricter of two permission profiles.
-pub(crate) fn cap(a: Profile, b: Profile) -> Profile {
-    let rank = |p| match p {
-        Profile::ReadOnly => 0,
-        Profile::Interactive => 1,
-        Profile::Supervised => 2,
-        Profile::Autonomous => 3,
-    };
-    if rank(a) <= rank(b) { a } else { b }
-}
-
 /// Parameters of `session.create`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -167,6 +166,8 @@ pub struct CreateSession {
     pub max_output_tokens: Option<u32>,
     pub instructions: Option<String>,
     pub permission: Option<Profile>,
+    /// Begin with planning. Without it and `permission`, the settings decide.
+    pub planning: Option<bool>,
     pub priority: Option<Priority>,
     pub memory: Option<MemoryScope>,
     pub tools: Option<Vec<String>>,
@@ -192,6 +193,9 @@ impl Server {
             reserved: Default::default(),
             ends: Default::default(),
             questions: Default::default(),
+            modes: Default::default(),
+            planning: Default::default(),
+            slots: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
             shells: Default::default(),
@@ -308,7 +312,68 @@ impl Server {
 
     /// The session as the runtime uses it, following changed settings.
     pub(crate) fn session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
+        let _one = lock(&self.modes);
+        self.open_session(info, overrides)
+    }
+
+    /// The stricter of two permission profiles.
+    pub(crate) fn cap(&self, a: Profile, b: Profile) -> Profile {
+        a.at_most(b, self.rt.config.policy.auto_accept_edits)
+    }
+
+    /// The one open session with this id, if there is one. Whoever starts or
+    /// limits anything looks at its `live`, so there is never a second.
+    pub(crate) fn opened(&self, id: &str) -> Option<Arc<Session>> {
+        let open = lock(&self.open).get(id).cloned();
+        open.or_else(|| self.rt.subagents.session(id))
+    }
+
+    /// Of a restart: what was allowed for the session. The session stays the
+    /// same, because a task and subagents may work with it. So do its loaded
+    /// tools: they permit nothing, and without them the next request would not
+    /// begin like the one before.
+    pub(crate) fn forget_choices(&self, id: &str) -> Result<()> {
+        let _one = lock(&self.modes);
+        if let Some(s) = self.opened(id) {
+            let mut live = s.live();
+            live.allowed.clear();
+            live.accept_edits = false;
+        }
+        self.rt.subagents.forget(&self.rt.sessions.below(id)?, None);
+        Ok(())
+    }
+
+    /// What a session may do now after planning, and whether it plans.
+    pub(crate) fn mode_now(&self, i: &SessionInfo) -> Result<(Profile, bool)> {
+        let s = self.session(i, &Value::Null)?;
+        Ok((s.permission_after(), s.planning()))
+    }
+
+    /// The session that a subagent works for. Without it nobody knows what
+    /// the subagent may do.
+    fn above(&self, i: &SessionInfo) -> Result<Option<Arc<Session>>> {
+        if i.kind != "subagent" {
+            return Ok(None);
+        }
+        let gone = || format!("the session that started subagent {} is gone, so nothing more runs in it", i.label());
+        let id = i.parent_id.as_deref().with_context(gone)?;
+        if let Some(s) = self.opened(id) {
+            return Ok(Some(s));
+        }
+        // By its whole id: a part or a name could be another session.
+        let up = self.rt.sessions.get(id).ok().filter(|p| p.id == id).with_context(gone)?;
+        self.open_session(&up, &Value::Null).map(Some)
+    }
+
+    /// The caller holds `modes`.
+    pub(crate) fn open_session(&self, info: &SessionInfo, overrides: &Value) -> Result<Arc<Session>> {
         let mut info = info.clone();
+        let above = self.above(&info)?;
+        // The caller may have read it a while ago.
+        let planning = self.planning_flag(&info.id);
+        let now = self.rt.sessions.get(&info.id)?;
+        planning.store(now.planning, std::sync::atomic::Ordering::SeqCst);
+        info.profile = now.profile;
         if let Some(m) = overrides["model"].as_str() {
             info.settings.model = Some(m.into());
         }
@@ -318,15 +383,18 @@ impl Server {
         if self.workspace_policy(&info.workspace)? == "read_only" {
             info.profile = Profile::ReadOnly;
         }
-        let old = lock(&self.open).get(&info.id).cloned();
+        let old = self.opened(&info.id);
         if let Some(o) = &old
             && o.settings == info.settings
             && o.profile == info.profile
             && o.workspace == Path::new(&info.workspace)
         {
+            // A subagent that this process started is not among them yet.
+            lock(&self.open).insert(info.id.clone(), o.clone());
             return Ok(o.clone());
         }
-        let mut s = self.rt.open(&info)?;
+        let (incident, depth) = above.as_ref().map_or((None, 0), |a| (a.incident.clone(), a.depth + 1));
+        let mut s = self.rt.open_with(&info, incident, depth)?;
         if let Some(o) = old {
             // Keep loaded tools, permissions given for the session and file
             // state, also for a task that still runs with the old one.
@@ -335,12 +403,17 @@ impl Server {
                 s.live = o.live.clone();
             }
         }
+        match &above {
+            Some(a) => s.follow(a),
+            None => s.live().planning = planning,
+        }
+        self.rt.subagents.follow(&s);
         lock(&self.open).insert(info.id.clone(), s.clone());
         Ok(s)
     }
 
     /// The most a session of this kind may be permitted.
-    fn ceiling(&self, kind: &str) -> Profile {
+    pub(crate) fn ceiling(&self, kind: &str) -> Profile {
         let p = &self.rt.config.policy;
         if kind == "chat" { p.profile } else { p.daemon_profile }
     }
@@ -377,12 +450,13 @@ impl Server {
         settings.deny_tools.extend(p.deny_tools.unwrap_or_default());
         let kind = if p.kind.is_empty() { "chat" } else { &p.kind };
         let ceiling = self.ceiling(kind);
-        let mut profile = settings.permission.map_or(ceiling, |x| cap(x, ceiling));
+        let mut profile = settings.permission.map_or(ceiling, |x| self.cap(x, ceiling));
+        let asked = p.permission.is_some();
         if let Some(want) = p.permission {
-            if cap(want, ceiling) != want {
+            if self.cap(want, ceiling) != want {
                 bail!("the operator's policy permits at most the {} profile", name_of(ceiling));
             }
-            profile = cap(want, profile);
+            profile = self.cap(want, profile);
         }
         let ws = self.session_dir(&p.workspace, &p.cwd)?;
         let ws = if p.worktree.is_empty() { ws } else { self.create_worktree(&ws, &p.worktree)? };
@@ -397,6 +471,7 @@ impl Server {
             preset: preset.into(),
             settings,
             incident: p.incident,
+            planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
         })?;
         self.adopt(&info.id)?;
         self.hub.emit(&info.id, None, "session.created", self.summary(&info)?);
@@ -489,7 +564,10 @@ impl Server {
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
                 json!({
                     "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
-                    "kind": s.kind, "profile": s.preset, "permission": s.profile, "accept_edits": self.accepts_edits(s), "labels": s.labels,
+                    "kind": s.kind, "profile": s.preset, "accept_edits": self.accepts_edits(s),
+                    // For a client that does not know of planning, this is what applies.
+                    "permission": if s.planning { Profile::ReadOnly } else { self.limited(s) },
+                    "planning": s.planning, "permission_after": s.planning.then_some(s.profile), "labels": s.labels,
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
                     "model": self.model_of(s), "priority": s.settings.priority,
@@ -506,10 +584,16 @@ impl Server {
             .collect())
     }
 
+    /// The profile, of a subagent not more than what is above it permits.
+    fn limited(&self, s: &SessionInfo) -> Profile {
+        let open = (s.kind == "subagent").then(|| self.opened(&s.id)).flatten();
+        open.map_or(s.profile, |o| o.permission())
+    }
+
     fn accepts_edits(&self, s: &SessionInfo) -> bool {
         s.profile != Profile::ReadOnly
-            && (self.rt.config.policy.auto_accept_edits
-                || lock(&self.open).get(&s.id).is_some_and(|o| o.live().accept_edits))
+            && !s.planning
+            && (self.rt.config.policy.auto_accept_edits || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
     }
 
     fn model_of(&self, s: &SessionInfo) -> Option<String> {

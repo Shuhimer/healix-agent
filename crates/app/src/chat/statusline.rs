@@ -308,13 +308,15 @@ impl Chat<'_> {
                 "current_usage": null,
             },
             "permission_mode": match (i["permission"].as_str(), i["accept_edits"] == true) {
-                (Some("read_only"), _) => "plan",
+                _ if self.plans() => "plan",
+                // Nobody is asked, and nothing that changes something runs.
+                (Some("read_only"), _) => "dontAsk",
                 (Some("autonomous"), _) => "auto",
                 (_, true) => "acceptEdits",
                 _ => "default",
             },
             "healix": {
-                "state": i["state"], "host": place(&self.kind), "queued": n("tasks_queued").unwrap_or(0),
+                "permission": i["permission"], "state": i["state"], "host": place(&self.kind), "queued": n("tasks_queued").unwrap_or(0),
                 "processes": n("processes").unwrap_or(0), "clients": n("clients").unwrap_or(0),
                 "cached_tokens": n("cached_tokens").unwrap_or(0), "context_tokens": n("context_tokens"),
             },
@@ -356,7 +358,12 @@ impl Chat<'_> {
                 let (key, warn) = self.permission();
                 let t = self.t(key);
                 let key = dim(&format!(" ({})", self.t("chat.mode_key")));
-                format!("{}{key}", if warn { yellow(&t) } else { dim(&t) })
+                let t = match warn {
+                    true => yellow(&t),
+                    false if self.plans() => cyan(&t),
+                    false => dim(&t),
+                };
+                format!("{t}{key}")
             }
             // What is usual needs no word.
             "state" if self.running.is_none() => match i["state"].as_str()? {
@@ -416,6 +423,7 @@ impl Chat<'_> {
     /// Name of the permission mode, and whether it asks less than usual.
     fn permission(&self) -> (&'static str, bool) {
         match (self.info["permission"].as_str(), self.info["accept_edits"] == true) {
+            _ if self.plans() => ("chat.mode.plan", false),
             (Some("read_only"), _) => ("chat.mode.read_only", false),
             (Some("autonomous"), _) => ("chat.mode.autonomous", true),
             (_, true) => ("chat.mode.accept_edits", true),
@@ -425,8 +433,9 @@ impl Chat<'_> {
 
     pub(super) fn footer(&self, width: usize) -> String {
         let mut items: Vec<&str> = self.bar.items.iter().map(String::as_str).collect();
-        // That less is asked must not be hidden by a choice of looks.
-        if !items.contains(&"mode") && self.permission().1 {
+        // That less is asked must not be hidden by a choice of looks, nor why
+        // nothing is changed.
+        if !items.contains(&"mode") && (self.permission().1 || self.plans()) {
             items.insert(0, "mode");
         }
         let mut parts: Vec<(&str, String)> = items.into_iter().filter_map(|i| Some((i, self.item(i)?))).collect();

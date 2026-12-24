@@ -147,7 +147,7 @@ pub fn scrub(app: &App) -> Vec<String> {
 fn takes_pictures(s: &str, own: impl Fn(&str) -> bool) -> bool {
     let first = s.split_whitespace().next().unwrap_or("");
     match first.strip_prefix('/').filter(|w| !w.contains('/')) {
-        Some(c) => matches!(c, "queue" | "now" | "background" | "bg" | "branch" | "side") || own(c),
+        Some(c) => matches!(c, "queue" | "now" | "background" | "bg" | "branch" | "side" | "plan") || own(c),
         None => !s.starts_with('!'),
     }
 }
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn pictures_go_only_with_prompts() {
         let own = |c: &str| c == "mine";
-        for s in ["see [Image #1]", "/queue x", "/now x", "/mine x", "/etc/hosts is wrong"] {
+        for s in ["see [Image #1]", "/queue x", "/now x", "/plan x", "/mine x", "/etc/hosts is wrong"] {
             assert!(takes_pictures(s, own), "{s}");
         }
         for s in ["!ls", "/rename x", "/handoff x", "/unknown x"] {

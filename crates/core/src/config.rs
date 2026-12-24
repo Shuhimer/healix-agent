@@ -530,6 +530,20 @@ pub enum Profile {
     Supervised,
     Autonomous,
 }
+impl Profile {
+    /// This one, or `other` if that permits less. With `auto_accept_edits`
+    /// `interactive` edits files without asking, and `supervised` still asks.
+    pub fn at_most(self, other: Self, auto_accept_edits: bool) -> Self {
+        let rank = |p| match p {
+            Self::ReadOnly => 0,
+            Self::Interactive if auto_accept_edits => 3,
+            Self::Interactive => 1,
+            Self::Supervised => 2,
+            Self::Autonomous => 4,
+        };
+        if rank(self) <= rank(other) { self } else { other }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -549,6 +563,8 @@ pub struct PolicyConfig {
     pub restrict_reads: bool,
     /// Do not prompt for file edits inside the workspace.
     pub auto_accept_edits: bool,
+    /// New conversations begin with planning.
+    pub plan: bool,
     /// Commands an operator classifies explicitly. First match wins.
     pub commands: Vec<CommandRule>,
     /// Hosts network tools may reach (globs); empty means any public host.
@@ -568,6 +584,7 @@ defaults!(PolicyConfig {
         .to_vec(),
     restrict_reads: false,
     auto_accept_edits: false,
+    plan: false,
     commands: vec![],
     allow_hosts: vec![],
     allow_private_hosts: true,
