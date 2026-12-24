@@ -2,6 +2,7 @@
 use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
+use healix_agent::aside::{self, aside};
 use healix_agent::undo::{Discard, Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
@@ -45,6 +46,7 @@ pub const CAPABILITIES: &[&str] = &[
     "models",
     "files",
     "accept_edits",
+    "instructions",
     "providers.reload",
     "rewind",
     "plan",
@@ -52,6 +54,7 @@ pub const CAPABILITIES: &[&str] = &[
     "grants",
 ];
 
+const LATE: &str = "the files of this directory did not answer in time";
 /// Requests one connection may have in progress.
 const MAX_INFLIGHT: usize = 64;
 const HELLO_LIMIT: Duration = Duration::from_secs(10);
@@ -79,7 +82,7 @@ fn access(method: &str) -> Option<Access> {
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
         | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find"
-        | "grant.list" | "grant.check" | "grant.report" => Read,
+        | "grant.list" | "grant.check" | "grant.report" | "instruction.list" | "agent.definitions" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -147,6 +150,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.shell"
         | "mcp.decide"
         | "mcp.test"
+        | "instruction.decide"
         | "provider.reload" => Write,
         _ => return None,
     })
@@ -755,8 +759,14 @@ impl Server {
                 let estimate = healix_agent::context::tokens(&healix_agent::context::assemble(&i, &active), images);
                 let open = self.opened(&i.id);
                 // Without a model there is no window to compare with.
-                let usage = healix_agent::context::usage(&self.rt, &i, open.as_deref(), kind).ok();
-                json!({"messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
+                let (rt, info) = (self.rt.clone(), i.clone());
+                let look = aside(aside::LIMIT, "list", std::path::Path::new(&i.workspace), move || {
+                    let files =
+                        healix_agent::instructions::overview(&rt, &info.id, std::path::Path::new(&info.workspace));
+                    (healix_agent::context::usage(&rt, &info, open.as_deref(), kind).ok(), files.ok())
+                });
+                let (usage, files) = look.await.unwrap_or_default();
+                json!({"instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
                     "last_request_tokens": a.context_tokens, "last_request_cached": a.context_cached, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
@@ -1161,6 +1171,29 @@ impl Server {
                 let what = json!({"workspace": dir, "fingerprint": s("fingerprint"), "allow": yes});
                 self.rt.db.audit(&format!("user:{}", conn.user), "mcp.decide", s("name"), &what)?;
                 json!({"name": s("name"), "allow": yes})
+            }
+
+            // Files with instructions, and why others are not taken in.
+            "instruction.list" => {
+                let (rt, dir, id) = (self.rt.clone(), place()?, s("session").to_string());
+                let ws = dir.clone();
+                let look = move || healix_agent::instructions::overview(&rt, &id, &dir);
+                json!(aside(aside::LIMIT, "list", &ws, look).await.context(LATE)??)
+            }
+            // Whether one outside the project may be taken in there.
+            "instruction.decide" => {
+                let yes = p["allow"].as_bool().context("allow must be true or false")?;
+                let dir = place()?;
+                let (rt, ws) = (self.rt.clone(), dir.clone());
+                let (id, print) = (s("session").to_string(), s("fingerprint").to_string());
+                let by = format!("user:{}", conn.user);
+                let answer = move || healix_agent::instructions::answer(&rt, &by, &id, &ws, &print, yes);
+                let file = aside(aside::LIMIT, "decide", &dir, answer).await.context(LATE)??;
+                json!({"path": file, "allow": yes})
+            }
+            "agent.definitions" => {
+                let (agents, left) = healix_agent::agents::known(&self.rt, &place()?).await?;
+                json!({"agents": agents, "left": left})
             }
 
             "session.changes" => json!(healix_agent::undo::changes(&self.rt, &session()?.id)?),

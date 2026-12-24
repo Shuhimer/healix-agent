@@ -10,12 +10,13 @@ const PARTS: &[(&str, &str)] = &[
     ("system", "36"),
     ("instructions", "34"),
     ("skills", "35"),
+    ("agents", "95"),
     ("tools", "33"),
     ("mcp", "93"),
     ("summary", "92"),
     ("messages", "32"),
     ("results", "96"),
-    ("images", "95"),
+    ("images", "91"),
 ];
 
 pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
@@ -92,6 +93,9 @@ pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
         last = format!("{} · {last}", last_request(lang, l as usize, n(v, "last_request_cached")));
     }
     out.push(dim(&last));
+    if v["instructions"].as_array().is_some_and(|f| !f.is_empty()) {
+        out.push(crate::ops::files(lang, &v["instructions"]));
+    }
     out.join("\n")
 }
 

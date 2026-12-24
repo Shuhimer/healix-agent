@@ -109,7 +109,7 @@ async fn person(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> (T
     (o, notes)
 }
 #[derive(Default)]
-struct Notes(Mutex<Vec<String>>, Mutex<Vec<usize>>);
+struct Notes(Mutex<Vec<String>>, Mutex<Vec<usize>>, Mutex<Vec<String>>);
 #[async_trait]
 impl Ui for Notes {
     fn event(&self, e: AgentEvent) {
@@ -117,6 +117,7 @@ impl Ui for Notes {
             AgentEvent::Attached { path, note, code, .. } => {
                 self.0.lock().unwrap().push(format!("{path} {code}: {note}"));
             }
+            AgentEvent::Notice { message } => self.2.lock().unwrap().push(message),
             AgentEvent::Compacted { .. } => self.0.lock().unwrap().push("compacted".into()),
             AgentEvent::Usage { context_tokens: n, .. } => self.1.lock().unwrap().push(n),
             _ => {}
@@ -1005,4 +1006,434 @@ async fn the_whole_request_counts_for_the_room() {
     let room = (u.window - u.reserved) as f64;
     let share = (u.shorten_at as f64 - room * 0.75) / (tools as f64 * 0.25);
     assert!((1.0..2.0).contains(&share) && (u.shorten_at as f64) < room, "{u:?}");
+}
+
+/// What the conversation of `v` says, without the instructions at its beginning.
+fn said(v: &Value) -> String {
+    v["messages"].as_array().unwrap()[1..].iter().map(Value::to_string).collect()
+}
+
+#[tokio::test]
+async fn instructions_further_down_are_told_once_at_the_end() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            Some(("new", path)) => call("write", json!({"path": path, "content": "x"})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let write = |p: &str, t: &str| {
+        std::fs::create_dir_all(ws.join(p).parent().unwrap()).unwrap();
+        std::fs::write(ws.join(p), t).unwrap();
+    };
+    for (p, t) in [
+        (".git/HEAD", ""),
+        ("AGENTS.md", "TOP RULE"),
+        ("api/AGENTS.md", "API RULE @more.md"),
+        ("api/more.md", "API MORE"),
+        ("api/x.txt", "x"),
+        ("api/v1/CLAUDE.md", "V1 RULE"),
+        ("api/v1/x.txt", "x"),
+        ("web/AGENTS.md", "WEB RULE"),
+        ("plain/x.txt", "x"),
+        (".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Looks at changes.\n---\nYou review."),
+    ] {
+        write(p, t);
+    }
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let sent = || seen.lock().unwrap().last().unwrap().clone();
+    let count = |v: &Value, w: &str| v["messages"].to_string().matches(w).count();
+
+    turn(&rt, &s, "hello").await;
+    let first = sent()["messages"][0].to_string();
+    assert!(first.contains("TOP RULE") && first.contains("- reviewer: Looks at changes."), "{first}");
+    assert!(!first.contains("API RULE"));
+    turn(&rt, &s, "open plain/x.txt").await;
+    // Told right after the result, before the model goes on.
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let v = sent();
+    assert!(last(&v).to_string().contains("V1 RULE"), "{}", said(&v));
+    assert!(said(&v).find("API RULE").unwrap() < said(&v).find("V1 RULE").unwrap(), "the nearest is last");
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "new web/new.txt").await;
+    // A definition that comes later, and rules that change or go.
+    write(".claude/agents/tester.md", "---\nname: tester\ndescription: Runs tests.\n---\nYou test.");
+    write("api/AGENTS.md", "API OTHER");
+    std::fs::remove_file(ws.join("web/AGENTS.md")).unwrap();
+    turn(&rt, &s, "go on").await;
+    turn(&rt, &s, "go on").await;
+    let v = sent();
+    for (w, n) in
+        [("API RULE", 1), ("API MORE", 1), ("API OTHER", 1), ("V1 RULE", 1), ("WEB RULE", 1), ("Runs tests.", 1)]
+    {
+        assert_eq!(count(&v, w), n, "{w}: {}", v["messages"]);
+    }
+    assert!(said(&v).contains("no longer applies") && said(&v).contains("in web/"), "{}", said(&v));
+
+    // After a restart, and in a copy.
+    let copy = rt.sessions.branch(&s.id, None, true, false).unwrap();
+    let id = s.id.clone();
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let chat = seen.lock().unwrap().clone();
+    for w in chat.windows(2) {
+        assert_eq!(goes_on(&w[0], &w[1], "conversation"), 0);
+    }
+    let copy = rt.open(&copy).unwrap();
+    turn(&rt, &copy, "open api/x.txt").await;
+    goes_on(&chat[chat.len() - 3], &sent(), "copy");
+    assert_eq!(count(&sent(), "API OTHER"), 1);
+
+    // Compacted: what was told is not in the conversation any more, but known.
+    for n in 0..6 {
+        turn(&rt, &s, &format!("go on {n}")).await;
+    }
+    let cancel = CancellationToken::new();
+    context::compact(&rt, &s, "default", Some(""), &cancel).await.unwrap().unwrap();
+    // The program ends right after it.
+    drop((s, copy, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let from = seen.lock().unwrap().len();
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "open api/v1/x.txt").await;
+    let v = sent();
+    let first = v["messages"][0].to_string();
+    assert!(first.contains("API OTHER") && first.contains("V1 RULE") && first.contains("Runs tests."), "{first}");
+    assert_eq!((count(&v, "API OTHER"), count(&v, "V1 RULE"), count(&v, "WEB RULE")), (1, 1, 0), "not told again");
+    let chat = seen.lock().unwrap()[from..].to_vec();
+    chat.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "after compacting"));
+    // What changes now is still told.
+    write("api/v1/CLAUDE.md", "V1 CHANGED");
+    turn(&rt, &s, "go on").await;
+    goes_on(&v, &sent(), "a change after compacting");
+    assert!(said(&sent()).contains("V1 CHANGED"));
+}
+
+#[tokio::test]
+async fn compacting_does_not_repeat_the_instructions_that_it_keeps() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "x").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    for n in 0..5 {
+        turn(&rt, &s, &format!("say {n}")).await;
+    }
+    turn(&rt, &s, "open api/x.txt").await;
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    for _ in 0..2 {
+        turn(&rt, &s, "open ./api/x.txt").await;
+        let v = seen.lock().unwrap().last().unwrap().clone();
+        assert!(v["messages"].to_string().contains("THE SUMMARY"));
+        assert_eq!(v["messages"].to_string().matches("API RULE").count(), 1, "{}", v["messages"]);
+    }
+    // Before the place where it was told, it is not known, and told again.
+    rewind::conversation(&rt, &s, point(&rt, &s.id, "open api/x.txt")).unwrap();
+    turn(&rt, &s, "say it").await;
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert_eq!(all().matches("API RULE").count(), 0, "{}", all());
+    turn(&rt, &s, "open api/x.txt").await;
+    assert_eq!(all().matches("API RULE").count(), 1, "{}", all());
+}
+
+#[tokio::test]
+async fn directories_without_room_are_told_once_and_a_dead_disk_holds_up_nothing() {
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("").split_once(' ') {
+        Some(("open", path)) => call("read", json!({"path": path})),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    for n in 0..7 {
+        std::fs::create_dir_all(ws.join(format!("d{n}"))).unwrap();
+        std::fs::write(ws.join(format!("d{n}/AGENTS.md")), format!("RULE {n}. {}", "long ".repeat(3000))).unwrap();
+        std::fs::write(ws.join(format!("d{n}/x.txt")), "x").unwrap();
+    }
+    std::fs::write(ws.join("AGENTS.md"), "TOP RULE").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    // Two calls hang on this disk, so that nobody asks it again until they end.
+    let disk = Dead::new(&s.workspace, &KINDS).await;
+    turn(&rt, &s, "hello").await;
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(!all().contains("TOP RULE"));
+    disk.answers().await;
+    turn(&rt, &s, "go on").await;
+    for n in 0..7 {
+        turn(&rt, &s, &format!("open d{n}/x.txt")).await;
+    }
+    turn(&rt, &s, "open d6/x.txt").await;
+    assert_eq!(all().matches("TOP RULE").count(), 1, "told when it answers again");
+    let told: Vec<usize> = (0..7).filter(|n| all().contains(&format!("RULE {n}. "))).collect();
+    assert_eq!(told, [0, 1, 2, 3], "what came first stays: {told:?}");
+    assert_eq!(all().matches("there is no room left").count(), 3, "once for each of the others");
+    let files = instructions::overview(&rt, &s.id, &ws).unwrap();
+    let left: Vec<&str> = files.iter().filter(|f| f.why == "limit").map(|f| f.path.as_str()).collect();
+    assert_eq!(left, ["d4/AGENTS.md", "d5/AGENTS.md", "d6/AGENTS.md"], "{files:?}");
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "directories"));
+}
+
+/// The notices of a turn.
+async fn heard(rt: &Arc<Runtime>, s: &Arc<session::Session>, input: &str) -> Vec<String> {
+    let ui = Arc::new(Notes::default());
+    rt.run_turn(s, input, ui.clone(), &CancellationToken::new()).await.unwrap();
+    ui.2.lock().unwrap().clone()
+}
+
+/// What is read of a project.
+const KINDS: [&str; 4] = ["instructions", "skills", "agents", "below"];
+
+/// A disk on which so many calls hang that nobody asks it again until they end.
+struct Dead(Arc<std::sync::atomic::AtomicBool>, std::path::PathBuf, Vec<&'static str>);
+impl Dead {
+    async fn new(dir: &Path, kinds: &[&'static str]) -> Self {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for kind in kinds.iter().chain(kinds) {
+            let open = open.clone();
+            let wait = move || {
+                while !open.load(SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+            assert!(aside::aside(std::time::Duration::from_millis(1), kind, dir, wait).await.is_none());
+        }
+        Self(open, dir.into(), kinds.into())
+    }
+    async fn answers(self) {
+        self.0.store(true, SeqCst);
+        for kind in &self.2 {
+            while aside::aside(aside::LIMIT, kind, &self.1, || ()).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn instructions_of_a_directory_are_told_when_the_disk_answers_again() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        match t.split_once(' ') {
+            Some(("open", path)) => call("read", json!({"path": path})),
+            _ if t.starts_with("Compact this conversation") => json!({"content": "THE SUMMARY"}),
+            _ => json!({"content": "ok"}),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    for d in ["api", "web"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+        std::fs::write(ws.join(d).join("AGENTS.md"), format!("{d} RULE")).unwrap();
+        std::fs::write(ws.join(d).join("x.txt"), "x").unwrap();
+    }
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let id = s.id.clone();
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    turn(&rt, &s, "hello").await;
+    let disk = Dead::new(&s.workspace, &["below"]).await;
+    turn(&rt, &s, "open api/x.txt").await;
+    turn(&rt, &s, "open web/x.txt").await;
+    turn(&rt, &s, "something else").await;
+    assert!(!all().contains("RULE"));
+    assert_eq!(all().matches("# Directories that do not answer").count(), 1, "{}", all());
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "while it is gone"));
+    // Neither compacting nor a restart forgets which files were used.
+    context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let from = seen.lock().unwrap().len();
+    turn(&rt, &s, "still there").await;
+    assert!(!all().contains("RULE"));
+    disk.answers().await;
+    for _ in 0..2 {
+        turn(&rt, &s, "go on").await;
+        assert_eq!((all().matches("api RULE").count(), all().matches("web RULE").count()), (1, 1), "{}", all());
+    }
+    assert!(all().contains("no longer applies:\\n# Directories that do not answer"), "{}", all());
+    let v = seen.lock().unwrap()[from..].to_vec();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "when it answers"));
+}
+
+#[tokio::test]
+async fn a_project_that_does_not_answer_takes_nothing_else_along() {
+    let (url, seen) = serve(|b| {
+        let t = last(b)["content"].as_str().unwrap_or("");
+        json!({"content": if t.starts_with("Compact this conversation") { "THE SUMMARY" } else { "ok" }})
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let write = |p: &str, t: &str| {
+        let p = dir.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    let named = |n: &str| format!("---\nname: {n}\ndescription: about {n}\n---\nDo it.\n");
+    let rt = runtime(dir.path(), &url, "");
+    let own = rt.paths.config_dir.clone();
+    std::fs::create_dir_all(own.join("agents")).unwrap();
+    std::fs::write(own.join("AGENTS.md"), "MY RULE").unwrap();
+    std::fs::write(own.join("agents/a.md"), named("my-agent")).unwrap();
+    std::fs::create_dir_all(rt.paths.user_skills()).unwrap();
+    std::fs::write(rt.paths.user_skills().join("s.md"), named("my-skill")).unwrap();
+    write("ws/AGENTS.md", "TOP RULE");
+    write("ws/.claude/agents/a.md", &named("their-agent"));
+    write("ws/.claude/skills/s.md", &named("their-skill"));
+    let mine = ["MY RULE", "my-agent", "my-skill"];
+    let theirs = ["TOP RULE", "their-agent", "their-skill"];
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    let first = || seen.lock().unwrap().last().unwrap()["messages"][0].to_string();
+    let has = |t: &str, what: &[&str]| what.iter().all(|w| t.contains(w));
+    let silent = || all().matches("# Files that do not answer").count();
+
+    // From the beginning.
+    let s = rt.create_session("chat", &ws).unwrap();
+    let disk = Dead::new(&s.workspace, &KINDS).await;
+    let mut said = heard(&rt, &s, "hello").await;
+    said.extend(heard(&rt, &s, "again").await);
+    assert!(has(&first(), &mine) && !theirs.iter().any(|t| all().contains(t)), "{}", all());
+    assert_eq!(silent(), 1, "{}", all());
+    assert_eq!(said.iter().filter(|n| n.contains("did not answer")).count(), 1, "{said:?}");
+    disk.answers().await;
+    turn(&rt, &s, "go on").await;
+    assert!(has(&all(), &theirs) && all().contains("no longer applies:\\n# Files that do not answer"), "{}", all());
+
+    // Again, and one kind only.
+    let disk = Dead::new(&s.workspace, &["skills"]).await;
+    write("ws/AGENTS.md", "TOP CHANGED");
+    let said = heard(&rt, &s, "go on").await;
+    assert_eq!((silent(), said.len()), (3, 1), "a second time is told too: {said:?} {}", all());
+    assert!(all().contains("TOP CHANGED"), "the others are still read");
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "while it is gone"));
+
+    // A new beginning has what was known, also after two in a row and a restart.
+    let more = Dead::new(&s.workspace, &["instructions", "agents", "below"]).await;
+    let person_too = Dead::new(&s.workspace, &["own instructions", "own skills", "own agents"]).await;
+    let id = s.id.clone();
+    for n in 0..5 {
+        turn(&rt, &s, &format!("say {n}")).await;
+    }
+    for _ in 0..2 {
+        context::compact(&rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap();
+    }
+    drop((s, rt));
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.open(&rt.sessions.get(&id).unwrap()).unwrap();
+    let said = heard(&rt, &s, "go on").await;
+    assert!(said.is_empty(), "it was said: {said:?}");
+    let now = ["TOP CHANGED", "their-agent", "their-skill"];
+    assert!(all().contains("THE SUMMARY") && has(&first(), &mine) && has(&first(), &now), "{}", first());
+    for d in [disk, more, person_too] {
+        d.answers().await;
+    }
+}
+
+#[tokio::test]
+async fn calls_that_touch_no_file_say_nothing_about_a_disk() {
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("").split_once(' ') {
+        Some(("open", path)) => call("read", json!({"path": path})),
+        Some(("look", for_what)) => call("glob", json!({"pattern": for_what})),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("api")).unwrap();
+    std::fs::write(ws.join("api/AGENTS.md"), "API RULE").unwrap();
+    std::fs::write(ws.join("api/x.txt"), "x").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    let count = || all().matches("# Directories that do not answer").count();
+    turn(&rt, &s, "hello").await;
+    let disk = Dead::new(&s.workspace, &["below"]).await;
+    let mut said = vec![];
+    for _ in 0..4 {
+        said.extend(heard(&rt, &s, "look *.txt").await);
+    }
+    assert_eq!((count(), said.len()), (0, 0), "nothing was missing: {said:?} {}", all());
+    turn(&rt, &s, "open api/x.txt").await;
+    for _ in 0..4 {
+        said.extend(heard(&rt, &s, "look *.txt").await);
+    }
+    assert_eq!((count(), said.len()), (1, 0), "it goes on: {said:?} {}", all());
+    disk.answers().await;
+    turn(&rt, &s, "look *.txt").await;
+    turn(&rt, &s, "look *.txt").await;
+    assert_eq!((count(), all().matches("API RULE").count()), (2, 1), "it is over, once: {}", all());
+}
+
+/// Every look at the rules of a project opens a pipe that nobody writes to.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dead_project_keeps_neither_the_person_nor_other_projects_waiting() {
+    let (url, seen) = serve(|_| json!({"content": "ok"})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |p: &str, t: &str| {
+        let p = dir.path().join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    let agent = |n: &str| format!("---\nname: {n}\ndescription: about {n}\n---\nDo it.\n");
+    let rt = runtime(dir.path(), &url, "");
+    let own = rt.paths.config_dir.clone();
+    std::fs::create_dir_all(own.join("agents")).unwrap();
+    let notes = dir.path().join("notes.md");
+    std::fs::write(own.join("AGENTS.md"), format!("MY RULE @{}", notes.display())).unwrap();
+    std::fs::write(own.join("agents/a.md"), agent("my-agent")).unwrap();
+    write("notes.md", "MY NOTES");
+    for ws in ["dead", "well"] {
+        write(&format!("{ws}/AGENTS.md"), &format!("{ws} RULE"));
+        write(&format!("{ws}/.claude/agents/a.md"), &agent(&format!("{ws}-agent")));
+    }
+    let first = || seen.lock().unwrap().last().unwrap()["messages"][0].to_string();
+    let mine = ["MY RULE", "MY NOTES", "my-agent"];
+    let (dead, well) = (dir.path().join("dead"), dir.path().join("well"));
+    let pipe = dead.join(".git");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    for n in 0..4 {
+        let s = rt.create_session("chat", &dead).unwrap();
+        turn(&rt, &s, "hello").await;
+        assert!(
+            mine.iter().all(|m| first().contains(m))
+                && !["dead RULE", "dead-agent"].iter().any(|t| first().contains(t)),
+            "{n}: {}",
+            first()
+        );
+        assert!(first().contains("# Files that do not answer"), "{n}: {}", first());
+        let s = rt.create_session("chat", &well).unwrap();
+        turn(&rt, &s, "hello").await;
+        assert!(["well RULE", "well-agent"].iter().chain(&mine).all(|m| first().contains(m)), "{n}: {}", first());
+        assert!(!first().contains("# Files that do not answer"), "{n}: {}", first());
+    }
+    // Let the calls end that still wait.
+    std::fs::rename(&pipe, dead.join("pipe")).unwrap();
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(dead.join("pipe"));
 }

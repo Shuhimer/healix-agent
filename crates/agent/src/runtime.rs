@@ -46,6 +46,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    /// Who owns a file. Only tests say something else than the system.
+    pub owner: std::sync::OnceLock<fn(&Path) -> Option<u32>>,
 }
 
 /// Optional programs worth telling the model about.
@@ -151,6 +153,7 @@ impl Runtime {
             mcp: Mcp::default(),
             external: External::new(&config, paths.config_file()),
             subagents: Subagents::default(),
+            owner: Default::default(),
             host: healix_platform::host::info(),
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
@@ -399,13 +402,8 @@ impl Runtime {
             // sent again byte for byte, so that the service finds it in its
             // cache. What changed is therefore told, not rewritten.
             let mut active = self.sessions.active(&s.id)?;
-            let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
-            let at = active.last().map_or(0, |(seq, _)| *seq);
-            let (system, changes) = prompt::prepare(self, s, latest, at, out.steps == 0)?;
-            for c in changes {
-                let m = Message::notice(&redact(&c));
-                active.push((self.sessions.append(&s.id, &m)?, m));
-            }
+            let prompt::Prepared { system, say } = prompt::prepare(self, s, &mut active, out.steps == 0).await?;
+            say.into_iter().for_each(|message| ui.event(AgentEvent::Notice { message }));
             for (_, m) in active.iter_mut().filter(|(seq, _)| without.contains(seq)) {
                 m.refuse_images();
             }
@@ -627,7 +625,7 @@ impl Runtime {
     pub fn tool_allowed(&self, s: &Session, tool: &str) -> bool {
         self.allowed_by(&s.settings, tool)
     }
-    pub(crate) fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
+    pub fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
         let hit =
             |l: &[String]| l.iter().any(|p| globset::Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
         self.policy.tool_available(tool)

@@ -52,6 +52,15 @@ it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
 
+`instruction.list` names the files with instructions for a session or a directory:
+`path`, `scope` (`person`, `project`, `below`), `from`, `state` (`read`, `cut`, `left`), `why` it was left
+(`more` stands for `bytes` others),
+and for a file outside the project its `target` and `fingerprint`, with which
+`instruction.decide` allows or refuses it. `session.context` has the same list as
+`instructions`. `agent.definitions` gives `agents`, each with `notes` about what does not
+work as written, and `left`, the files that are not used. These need the capability
+`instructions` ([ADR 54](../adr/0054-instructions-and-subagents-of-a-project.md)).
+
 `session.points` lists the prompts to which a conversation can go back, newest
 first, and the newest message (`last`). `session.rewind` takes the `point` of one,
 that `last`, and `conversation`, `files` or both. It is refused if there is a

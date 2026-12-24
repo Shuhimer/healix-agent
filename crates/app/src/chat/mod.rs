@@ -211,6 +211,9 @@ const HELP: &[(&str, &str)] = &[
     ("/report KIND", "chat.help.report"),
     ("/tools", "chat.help.tools"),
     ("/skills", "chat.help.skills"),
+    ("/agents", "chat.help.agents"),
+    ("/memory", "chat.help.files"),
+    ("/memory allow|deny FILE", "chat.help.files_decide"),
     ("/memory TEXT", "chat.help.memory"),
     ("/memory add TEXT", "chat.help.memory_add"),
     ("/memory edit|delete ID", "chat.help.memory_edit"),
@@ -299,6 +302,18 @@ struct Chat<'a> {
 
 /// Name and fingerprint. An answer counts for what the person has seen.
 type Proposed = Arc<std::sync::Mutex<HashMap<String, Value>>>;
+/// Before the name of a file, which could be that of a server.
+const FILE: &str = "file ";
+
+/// Files outside the project that the person sees now. Returns the new ones.
+fn remember(seen: &Proposed, files: &Value) -> Vec<Value> {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut new = |f: &&Value| {
+        let key = format!("{FILE}{}", f["path"].as_str().unwrap_or(""));
+        seen.insert(key, f["fingerprint"].clone()).as_ref() != Some(&f["fingerprint"])
+    };
+    files.as_array().into_iter().flatten().filter(|f| !f["fingerprint"].is_null()).filter(|f| new(f)).cloned().collect()
+}
 
 /// Where a session is, for people: `local/backend`.
 pub fn place(kind: &Kind) -> String {
@@ -863,6 +878,21 @@ impl Chat<'_> {
                         .map(|c| (view::cell(&c["name"]), view::cell(&c["description"]), view::cell(&c["hint"])))
                         .collect(),
                 ));
+            });
+        }
+        if self.can("instructions") && self.mode == "interactive" {
+            let (link, tx, me) = (link.clone(), tx.clone(), me.clone());
+            let (seen, lang) = (self.proposed.clone(), self.app.lang);
+            tokio::spawn(async move {
+                let v = link.get("instruction.list", me).await.unwrap_or_default();
+                let new = remember(&seen, &v);
+                for f in new.iter().filter(|f| f["why"] == "outside") {
+                    let cell = |k: &str| view::cell(&f[k]);
+                    // Without another file, a link itself leads outside.
+                    let from = cell(if f["from"].is_null() { "path" } else { "from" });
+                    let of = [("from", &*from), ("path", &*cell("path")), ("target", &*cell("target"))];
+                    let _ = tx.send(Msg::Print(yellow(&lang.tf("files.waiting", &of))));
+                }
             });
         }
         if self.can("mcp") && self.mode == "interactive" {
@@ -1566,12 +1596,12 @@ impl Chat<'_> {
 
     fn op(&self, op: Op) {
         let (link, tx, local) = (self.link.clone(), self.tx.clone(), !matches!(self.kind, Kind::Remote(_)));
-        let place = json!({"session": self.id});
+        let (place, lang) = (json!({"session": self.id}), self.app.lang);
         tokio::spawn(async move {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, confirm: None, write: &write, place };
+            let out = Out { json: false, confirm: None, write: &write, place, lang };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&format!("{e:#}"))));
             }
@@ -1944,12 +1974,28 @@ impl Chat<'_> {
             "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
             "schedule" | "schedules" if rest.is_empty() => return self.slash("schedule list"),
             "report" if rest.is_empty() => return self.slash("report list"),
+            "agents" if rest.is_empty() => {
+                if self.need("instructions") {
+                    let lang = self.app.lang;
+                    self.query("agent.definitions", json!({"session": me}), move |v| ops::definitions(lang, &v));
+                }
+            }
+            "memory" if matches!(rest, "" | "files") => {
+                if self.need("instructions") {
+                    let (seen, lang) = (self.proposed.clone(), self.app.lang);
+                    self.query("instruction.list", json!({"session": me}), move |v| {
+                        remember(&seen, &v);
+                        ops::files(lang, &v)
+                    });
+                }
+            }
             "memory" => match rest.split_once(char::is_whitespace).map(|(c, r)| (c, r.trim())) {
                 Some(("add", text)) => self.call("memory.save", json!({"session": me, "content": text}), |v| {
                     Some(dim(&format!("{} {}", view::cell(&v["id"]), view::cell(&v["title"]))))
                 }),
                 Some(("edit", id)) => return Some(Outcome::Edit(Edit::Memory(id.into()))),
                 Some(("delete" | "search" | "show", _)) => self.words(cmd, line),
+                Some((c @ ("allow" | "deny"), path)) => self.outside(c == "allow", path),
                 _ => self.words(cmd, &format!("memory search {rest}")),
             },
             "undo" | "redo" | "diff" if rest.is_empty() => {
@@ -2013,6 +2059,21 @@ impl Chat<'_> {
             _ => self.words(cmd, line),
         }
         None
+    }
+
+    /// Whether a file outside the project may be read, as the person saw it.
+    fn outside(&mut self, allow: bool, path: &str) {
+        if !self.need("instructions") {
+            return;
+        }
+        let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{FILE}{path}")).cloned();
+        let Some(fingerprint) = seen else {
+            let m = self.t("files.look_first");
+            return self.print(yellow(&m));
+        };
+        let done = self.t(if allow { "files.allowed" } else { "files.denied" });
+        let p = json!({"session": self.id, "fingerprint": fingerprint, "allow": allow});
+        self.call("instruction.decide", p, move |_| Some(dim(&done)));
     }
 
     fn mcp(&mut self, rest: &str, line: &str) {

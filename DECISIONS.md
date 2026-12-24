@@ -58,3 +58,4 @@ one that replaces it.
 | 0051 | [The clipboard](docs/adr/0051-the-clipboard.md) |
 | 0052 | [Steps of the current work](docs/adr/0052-steps-of-the-current-work.md) |
 | 0053 | [Approval in advance](docs/adr/0053-approval-in-advance.md) |
+| 0054 | [Instructions and subagents of a project](docs/adr/0054-instructions-and-subagents-of-a-project.md) |

@@ -33,6 +33,16 @@ versions follow [Semantic Versioning](https://semver.org/).
   a command names changes, you are asked again. If nobody answers, the rest of
   the work goes on and the open requests are the next list. `/grants` and `healix grant` list,
   add and withdraw, and `healix grant report` tells what ran, what waits and what was not done.
+- Files with instructions take in others with `@path`, as in Claude Code. They are
+  read from the root of the repository down to the workspace, and those of
+  directories further down when a file there is first read or changed.
+  `CLAUDE.local.md` is read too. A file outside the project that the project names is
+  read only after you allowed it.
+- Subagents that are described in `.claude/agents` or `.healix/agents` of a project, or in
+  `agents` beside your settings, in the format of Claude Code. A definition can take
+  permissions away but never give any. `config import` takes over your own.
+- `/memory` lists the files with instructions and `/agents` the subagents, with what is not
+  used and why; also `healix memory files` and `healix agent definitions`.
 - The dashboard shows the current step of a session, and the program of the status
   line gets it as `healix.steps`.
 
