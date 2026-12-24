@@ -647,7 +647,8 @@
       "crates/agent/tests/loop.rs::the_record_of_the_state_has_every_open_step",
       "crates/server/tests/tasks.rs::an_end_that_cannot_be_stored_is_told_and_stored_later",
       "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again",
-      "crates/tui/tests/dashboard.rs::older_events_are_those_before_the_first_with_a_number"
+      "crates/tui/tests/dashboard.rs::older_events_are_those_before_the_first_with_a_number",
+      "crates/server/tests/tasks.rs::who_cancels_is_heard_while_the_outcome_cannot_be_stored"
     ],
     "verify": [
       "cargo test -p healix-server --test steps",
@@ -672,7 +673,7 @@
       "Looking again at the running task after a lost connection has no test of its own"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (369 tests), lint for x86_64-pc-windows-gnu"
+      "Local Linux x86_64 container, 2026-12-24: cargo xtask verify (375 tests), lint for x86_64-pc-windows-gnu"
     ]
   },
   {

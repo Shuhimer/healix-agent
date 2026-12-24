@@ -178,6 +178,14 @@ async fn steps_survive_a_restart_and_shortening() {
     assert_eq!(d.now().await, "✓a ▸b ·c 1/3");
     let v = act(&d.l, "session.compact", json!({"session": d.ses})).await;
     assert_eq!((&v["compacted"], d.now().await.as_str()), (&json!(true), "✓a ▸b ·c 1/3"), "{v}");
+    // What the model knows of them is counted as part of the summary.
+    let v = get(&d.l, "session.context", json!({"session": d.ses})).await["usage"].clone();
+    let parts = v["parts"].as_array().unwrap();
+    let info = d.s.rt.sessions.get(&d.ses).unwrap();
+    assert!(info.summary.contains("[in_progress] b") && info.summary.contains("[pending] c"), "{}", info.summary);
+    let summary = parts.iter().find(|p| p["part"] == "summary").unwrap()["tokens"].as_u64().unwrap() as usize;
+    assert!(summary >= healix_core::text::estimate_tokens(&info.summary), "{v}");
+    assert_eq!(parts.iter().map(|p| p["tokens"].as_u64().unwrap()).sum::<u64>(), v["total"].as_u64().unwrap());
     // The messages that tell the earlier states are no longer in the context.
     d.say("hello").await;
     d.db().exec("UPDATE messages SET active=0", []).unwrap();
