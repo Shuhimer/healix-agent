@@ -22,6 +22,10 @@ daemon, even if the list moves meanwhile. Destructive ones ask, and for
 production hosts you type the name. Approvals show the complete operation and
 are answered one at a time.
 
+**Approving**: Enter on an approval shows the exact operation. "Approve for this work" also
+covers the same operation later in the same work. Lists and everything else about
+[approval in advance](README.md#approval-in-advance) are in the conversation.
+
 **Lost hosts** stay in the list. Their data is marked as old with its age,
 monitors become unknown, and the connection is retried. `R` retries now.
 

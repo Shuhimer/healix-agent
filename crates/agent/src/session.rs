@@ -135,7 +135,13 @@ pub struct Turn {
 impl Turn {
     pub fn new(id: &str, session: &str, prompt: &str) -> Self {
         let prompt = healix_core::redact::redact(prompt).replace(char::is_control, " ");
-        Self { id: id.into(), session: session.into(), prompt: healix_core::text::fit(prompt.trim(), 80), attended: true, unanswered: Default::default() }
+        Self {
+            id: id.into(),
+            session: session.into(),
+            prompt: healix_core::text::fit(prompt.trim(), 80),
+            attended: true,
+            unanswered: Default::default(),
+        }
     }
 }
 

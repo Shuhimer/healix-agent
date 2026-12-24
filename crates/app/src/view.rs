@@ -397,7 +397,11 @@ pub fn grant_report(v: &Value) -> String {
             ]
         });
         let n = list.as_array().map_or(0, Vec::len);
-        format!("{}\n{}", bold(&format!("{title}: {n}")), table(&["RISK", "STATUS", "ACTION", "WHEN", last], &r, width()))
+        format!(
+            "{}\n{}",
+            bold(&format!("{title}: {n}")),
+            table(&["RISK", "STATUS", "ACTION", "WHEN", last], &r, width())
+        )
     };
     [
         part("Ran by an approval in advance", &v["ran"], "APPROVAL", "grant_id"),

@@ -10,8 +10,8 @@ use crate::ui::AgentEvent;
 use anyhow::{Result, bail};
 use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex};
 use healix_platform::shell::ShellKind;
-use healix_storage::rusqlite::{self, params};
 use healix_storage::Db;
+use healix_storage::rusqlite::{self, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -52,9 +52,46 @@ pub struct Op {
 
 /// Programs that run whatever they are given.
 const ANY: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "cmd", "pwsh", "powershell", "python", "pypy", "perl", "ruby", "node",
-    "deno", "bun", "php", "lua", "osascript", "awk", "sed", "find", "ssh", "env", "sudo", "doas", "runas", "xargs",
-    "nice", "nohup", "time", "timeout", "stdbuf", "setsid", "ionice", "command", "exec", "eval", "watch", "parallel",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "cmd",
+    "pwsh",
+    "powershell",
+    "python",
+    "pypy",
+    "perl",
+    "ruby",
+    "node",
+    "deno",
+    "bun",
+    "php",
+    "lua",
+    "osascript",
+    "awk",
+    "sed",
+    "find",
+    "ssh",
+    "env",
+    "sudo",
+    "doas",
+    "runas",
+    "xargs",
+    "nice",
+    "nohup",
+    "time",
+    "timeout",
+    "stdbuf",
+    "setsid",
+    "ionice",
+    "command",
+    "exec",
+    "eval",
+    "watch",
+    "parallel",
 ];
 
 /// The words that similar commands begin with.
@@ -119,7 +156,8 @@ impl Op {
         {
             similar = Some(first);
         }
-        let lead = similar.into_iter().flat_map(|c| (1..=c.len().min(3)).map(|n| sha256_hex(json!(c[..n]).to_string())));
+        let lead =
+            similar.into_iter().flat_map(|c| (1..=c.len().min(3)).map(|n| sha256_hex(json!(c[..n]).to_string())));
         let prefix = similar.and_then(|c| prefix(c).map(|n| (n, format!("{} …", c[..n].join(" ")))));
         let whole = a.scope.as_deref() == Some(FILE_EDITS) && risk > Risk::R2;
         Self {
@@ -231,7 +269,9 @@ pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
     let (task, expires) = match n.until {
         Until::Work(_) if n.reach == "workspace" => bail!("this work is part of one session; choose a time"),
         Until::Work(Some(t)) => (Some(t), None),
-        Until::Work(None) => (Some(String::new()), Some(fmt_time(chrono::Utc::now() + chrono::Duration::hours(NEXT_HOURS)))),
+        Until::Work(None) => {
+            (Some(String::new()), Some(fmt_time(chrono::Utc::now() + chrono::Duration::hours(NEXT_HOURS))))
+        }
         Until::At(t) => match parse_time(&t) {
             Some(t) if t > chrono::Utc::now() => (None, Some(fmt_time(t))),
             _ => bail!("the time must be in the future"),
@@ -248,7 +288,8 @@ pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
         ],
     )?;
     let g = get(db, &id)?;
-    let detail = json!({"summary": op.summary, "covers": n.covers, "reach": n.reach, "until": g["until"], "source": n.source});
+    let detail =
+        json!({"summary": op.summary, "covers": n.covers, "reach": n.reach, "until": g["until"], "source": n.source});
     db.audit(&format!("user:{}", n.by), "grant.added", &id, &detail)?;
     Ok(g)
 }
@@ -304,7 +345,9 @@ pub fn withdraw(db: &Db, id: &str, by: &str) -> Result<bool> {
 
 /// The session is gone, and with it what only counted there.
 pub fn forget(db: &Db, session: &str, by: &str) -> Result<()> {
-    for g in db.rows("SELECT id FROM grants WHERE session_id=?1 AND reach<>'workspace' AND withdrawn_at IS NULL", [session])? {
+    for g in
+        db.rows("SELECT id FROM grants WHERE session_id=?1 AND reach<>'workspace' AND withdrawn_at IS NULL", [session])?
+    {
         withdraw(db, g["id"].as_str().unwrap_or(""), by)?;
     }
     db.exec("UPDATE grant_lists SET status='closed' WHERE session_id=?1 AND status='open'", [session])?;
@@ -446,7 +489,11 @@ impl Runtime {
             return Ok(Some(g));
         }
         let Some(task) = c.task.as_deref().filter(|_| c.attended && !c.subagent) else { return Ok(None) };
-        if op.tool != "run" || !op.certain || !op.grantable() || opt(args, "cwd").is_some_and(|d| place(&ctx.path(d)) != c.workspace) {
+        if op.tool != "run"
+            || !op.certain
+            || !op.grantable()
+            || opt(args, "cwd").is_some_and(|d| place(&ctx.path(d)) != c.workspace)
+        {
             return Ok(None);
         }
         let script = opt(args, "command");
@@ -461,7 +508,8 @@ impl Runtime {
             return Ok(None);
         }
         // Whoever withdrew it does not want it again in this work.
-        let known = "SELECT count(*) FROM grants WHERE task_id=?1 AND source='prompt' AND json_extract(operation,'$.line')=?2";
+        let known =
+            "SELECT count(*) FROM grants WHERE task_id=?1 AND source='prompt' AND json_extract(operation,'$.line')=?2";
         if self.db.count(known, params![task, op.line])? > 0 {
             return Ok(None);
         }
@@ -496,7 +544,12 @@ impl Runtime {
         };
         self.db.exec("UPDATE tool_executions SET grant_id=?2 WHERE id=?1", params![exec, grant])?;
         let summary = healix_core::redact::redact(&a.summary);
-        self.db.audit(&ctx.actor(), "grant.used", &grant, &json!({"tool": tool.name, "summary": summary, "risk": a.risk}))?;
+        self.db.audit(
+            &ctx.actor(),
+            "grant.used",
+            &grant,
+            &json!({"tool": tool.name, "summary": summary, "risk": a.risk}),
+        )?;
         let g = get(&self.db, &grant)?;
         let source = g["source"].as_str().unwrap_or("").to_string();
         ctx.ui.event(AgentEvent::Granted { grant, summary, source });
@@ -573,7 +626,9 @@ impl Runtime {
             } else {
                 let why = healix_core::redact::redact(call["reason"].as_str().unwrap_or(""));
                 let why = healix_core::text::strip_ansi(&why).replace(char::is_control, " ");
-                items.push(json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false}));
+                items.push(
+                    json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false}),
+                );
             }
         }
         if items.is_empty() {

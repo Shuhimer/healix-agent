@@ -20,7 +20,7 @@ healix -m local/qwen -C ~/src/api
 ```
 
 Before the agent changes something it shows the exact operation and a list: yes,
-yes also for similar operations in this session, no. Arrows and Enter choose, Esc
+yes also for similar operations in this session, yes for longer, no. Arrows and Enter choose, Esc
 means no. Keys that arrive while you are still typing something else are kept as
 your text and never taken for the answer. For dangerous operations the list
 starts at no.
@@ -48,6 +48,46 @@ earlier versions; see [permission modes](configuration.md#permission-modes).
 
 `/permissions read_only` changes nothing and proposes nothing; good for questions.
 While planning or read only, `!` commands that change something are refused too.
+
+#### Approval in advance
+
+Work can go on while nobody is there. You need not know which commands it will take: the
+agent looks at your prompt, or at the plan you agreed to, and proposes a list. HEALIX works
+out the risk of each operation itself and shows only those that would be asked about.
+
+| Key | |
+| --- | --- |
+| ↑ ↓, Space | move, choose |
+| `s` | similar ones too, such as every `cargo publish …` |
+| `t` | how long: this work, 1, 8 or 24 hours, until withdrawn |
+| `w` | where: this session, its subagents too, or all work in this directory with schedules and monitors |
+| Enter | approve what is chosen |
+| Esc | later; the work goes on, and `/grants` shows the list again |
+
+Operations of high impact (R4) are never chosen beforehand and only hold for exactly that
+command. "Yes, and for longer …" under a request offers the same keys.
+
+A command that you type in your prompt is not asked about again for this work, and a line
+says so: ``Fix the tests, then run `cargo publish` ``. It has to be the whole command as it
+is run. What you paste, complete with Tab or attach does not count, and neither does a
+sentence that forbids it, asks, or sets a condition. If that is not certain, you are asked.
+
+If nobody answers a request for 15 minutes, the agent goes on with what needs no approval.
+Everything else is collected without waiting again and is the next list. You find it when you
+open the session, or in `healix grant list`.
+
+```sh
+healix grant list                                  # what holds, and lists that wait
+healix grant add --session api --for 8h cargo publish
+healix grant add --workspace . --for 24h --similar cargo test
+healix grant choose LIST 1 3 --for 8h              # from a proposed list
+healix grant withdraw ID                           # at once; --all for all
+healix grant report                                # what ran by it, what waits, what was not done
+```
+
+In a conversation the same is `/grants`, `/grants add …`, `/grants withdraw ID`. Approvals
+in advance survive a restart of the daemon. The emergency pause, reading only, planning and
+`deny` rules win over them, and `ask` rules still ask.
 
 Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
 

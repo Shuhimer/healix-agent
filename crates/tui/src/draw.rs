@@ -1069,7 +1069,8 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                     ]));
                 }
             }
-            let need = if word.is_some() && *choice == 1 { 4 } else { 2 };
+            let approves = crate::app::approves(*choice);
+            let need = if word.is_some() && approves { 4 } else { 2 };
             let body = Rect { height: i.height.saturating_sub(need), ..i };
             *scroll = (*scroll).min((rows.len() as u16).saturating_sub(body.height));
             let more = rows.len() as u16 > body.height + *scroll;
@@ -1092,12 +1093,14 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 put(f.buffer_mut(), i.x, y, i.width, &ui.t("dash.readonly_refusal"), color(Tone::Warn));
             } else {
                 let mut x = i.x;
-                for (n, k) in ["dash.later", "dash.approve_once", "dash.deny"].iter().enumerate() {
+                let all = ["dash.later", "dash.approve_once", "dash.deny", "dash.approve_work"];
+                let shown = if crate::app::for_this_work(detail).is_some() { 4 } else { 3 };
+                for (n, k) in all.iter().take(shown).enumerate() {
                     let s = format!(" {} ", ui.t(k));
                     put(f.buffer_mut(), x, y, i.right().saturating_sub(x), &s, on(n == *choice));
                     x += text::width(&s) as u16 + 2;
                 }
-                if let Some(w) = word.as_ref().filter(|_| *choice == 1) {
+                if let Some(w) = word.as_ref().filter(|_| approves) {
                     typed(f, ui, look, i, y + 1, w, input);
                 }
             }

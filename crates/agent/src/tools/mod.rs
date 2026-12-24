@@ -16,8 +16,12 @@ use crate::tool::Registry;
 pub const FILE_EDITS: &str = "file edits";
 
 pub fn register(r: &Registry) {
-    for t in
-        files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()).chain([plan::tool(), approval::tool()])
+    for t in files::tools()
+        .into_iter()
+        .chain(exec::tools())
+        .chain(net::tools())
+        .chain(agent::tools())
+        .chain([plan::tool(), approval::tool()])
     {
         r.add(t);
     }

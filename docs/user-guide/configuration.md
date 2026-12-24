@@ -358,7 +358,7 @@ See [SECURITY.md](../../SECURITY.md).
 | `commands` | `[]` | Commands an operator classifies explicitly. First match wins. |
 | `allow_hosts` | `[]` | Hosts network tools may reach (globs); empty means any public host. |
 | `allow_private_hosts` | `true` | Allow network tools to reach loopback and private addresses. |
-| `approval_timeout_secs` | `900` |  |
+| `approval_timeout_secs` | `900` | How long work waits for an answer. After that it goes on without it, and the request stays open for a week. |
 
 ### `policy.commands`
 

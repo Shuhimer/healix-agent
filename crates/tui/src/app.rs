@@ -1702,29 +1702,32 @@ impl Ui {
                 _ => {}
             },
             Modal::Review { target, detail, choice, word, input, closed, scroll } => {
-                let typing = word.is_some() && *choice == 1;
+                let longer = for_this_work(detail);
+                let n = if longer.is_some() { 4 } else { 3 };
+                let typing = word.is_some() && approves(*choice);
                 match k.code {
-                    KeyCode::Tab | KeyCode::Right if !typing || k.code == KeyCode::Tab => *choice = (*choice + 1) % 3,
+                    KeyCode::Tab | KeyCode::Right if !typing || k.code == KeyCode::Tab => *choice = (*choice + 1) % n,
                     KeyCode::BackTab | KeyCode::Left if !typing || k.code == KeyCode::BackTab => {
-                        *choice = (*choice + 2) % 3
+                        *choice = (*choice + n - 1) % n
                     }
                     KeyCode::Enter => {
                         let decision = match *choice {
-                            1 if self.readonly || closed.is_some() => None,
-                            1 if word.as_ref().is_some_and(|w| input.buf.trim() != w) => {
+                            1 | 3 if self.readonly || closed.is_some() => None,
+                            1 | 3 if word.as_ref().is_some_and(|w| input.buf.trim() != w) => {
                                 let m = self.t("dash.not_confirmed");
                                 self.toast(m, true);
                                 return vec![];
                             }
-                            1 => Some("approve"),
+                            1 | 3 => Some("approve"),
                             2 if closed.is_none() && !self.readonly => Some("deny"),
                             _ => None,
                         };
+                        let grant = longer.filter(|_| *choice == 3);
                         let e = decision.map(|d| {
                             Effect::Call(Call {
                                 target: target.clone(),
                                 method: "approval.resolve",
-                                params: json!({"id": target.id, "fingerprint": detail["fingerprint"], "decision": d}),
+                                params: json!({"id": target.id, "fingerprint": detail["fingerprint"], "decision": d, "grant": grant}),
                                 done: format!("{}: {d}", target.host),
                             })
                         });
@@ -1874,4 +1877,18 @@ fn summary(e: &healix_client::Event) -> String {
         .unwrap_or("")
         .trim_end()
         .to_string()
+}
+
+/// Whether this choice under a request lets it run.
+pub fn approves(choice: usize) -> bool {
+    matches!(choice, 1 | 3)
+}
+
+/// The terms to approve the same for the rest of the work, if that is possible.
+/// Everything else about approval in advance is chosen in the conversation.
+pub fn for_this_work(a: &Value) -> Option<Value> {
+    let c = &a["context"];
+    let ours = c["grantable"] == true && c["caller"]["attended"] == true;
+    let reach = if c["caller"]["subagent"] == true { "subagents" } else { "session" };
+    ours.then(|| json!({"covers": "exact", "until": "work", "reach": reach}))
 }

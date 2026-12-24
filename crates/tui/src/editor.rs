@@ -363,8 +363,7 @@ mod tests {
 
     #[test]
     fn what_belongs_to_a_text_goes_where_it_goes() {
-        let text =
-            |s: &str, id: &str| Text { with: vec![Attached { word: "[1]".into(), id: id.into() }], ..s.into() };
+        let text = |s: &str, id: &str| Text { with: vec![Attached { word: "[1]".into(), id: id.into() }], ..s.into() };
         let new = || {
             let mut e = Editor::with_history(vec!["plain [1]".into(), text("old [1]", "a")]);
             e.put(text("draft [1]", "b"));

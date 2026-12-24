@@ -571,6 +571,8 @@ pub struct PolicyConfig {
     pub allow_hosts: Vec<String>,
     /// Allow network tools to reach loopback and private addresses.
     pub allow_private_hosts: bool,
+    /// How long work waits for an answer. After that it goes on without it, and
+    /// the request stays open for a week.
     pub approval_timeout_secs: u64,
 }
 defaults!(PolicyConfig {

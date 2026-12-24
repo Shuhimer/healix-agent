@@ -739,6 +739,7 @@
 "dash.cancel" = "Cancel"
 "dash.later" = "Decide later"
 "dash.approve_once" = "Approve once"
+"dash.approve_work" = "Approve for this work"
 "dash.deny" = "Deny"
 "dash.review_closed" = "No longer open: {status}"
 "dash.review_lost" = "connection lost"

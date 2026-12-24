@@ -37,6 +37,18 @@ subagents. Switching to read only or to planning applies to the running task and
 subagents at once. Permitting more takes control of the session; any operator can lower it.
 Only a person's answer to the plan, or a changed mode, ends planning ([ADR 50](docs/adr/0050-planning.md)).
 
+**Approval in advance** ([ADR 53](docs/adr/0053-approval-in-advance.md)) answers a question
+before it is asked, nothing more. The policy decides first: R5, denied paths, `deny` rules,
+the emergency pause, read only and planning refuse as before, and `ask` rules, hooks that
+ask and settings of an agent still ask. Only an operator can give one, never the agent, a
+hook, a project or a text. It is bound to the host, the directory and the session, reaches
+subagents or schedules only if you choose that, covers nothing riskier than what you saw,
+and is checked again when the call starts. R4 needs exactly the command that was shown, and
+one that is completely analyzed. A command that you typed in the prompt counts for that
+work; your client says what was typed and not pasted, and whoever can use your account can
+use such a client. Terminals that do not mark what is pasted are recognised by the speed of
+eight characters or more.
+
 A session may ask for less than the policy grants, never for more. Subagents
 and sessions started by sessions have at most the rights of the one that
 started them.
@@ -98,7 +110,7 @@ if another one answers under a known name, the connection is refused until
 
 ## Audit
 
-Decisions, approvals and changes are in an append-only log in which each entry
+Decisions, approvals, each use of an approval in advance, and changes are in an append-only log in which each entry
 contains the hash of the one before it. `healix data check` verifies it. A
 person with write access to the file could rebuild the whole chain, so export
 it (`healix --json audit`) if you must prove something to others.

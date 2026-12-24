@@ -344,7 +344,7 @@ fn trails(after: &str) -> bool {
 /// The sentence with its code taken out, and that code.
 fn code(s: &str) -> (String, Vec<&str>) {
     let parts: Vec<&str> = s.split('`').collect();
-    if parts.len() % 2 == 0 {
+    if parts.len().is_multiple_of(2) {
         return (s.into(), vec![]);
     }
     let text = parts.iter().step_by(2).copied().collect::<Vec<_>>().join(&HOLE.to_string());
@@ -362,9 +362,8 @@ fn names(p: &Piece, c: &Command) -> bool {
     if c.is(&p.text) || spans.iter().any(|s| c.is(s)) {
         return true;
     }
-    c.literal().is_some_and(|l| {
-        text.match_indices(&l).any(|(at, _)| leads(&text[..at]) && trails(&text[at + l.len()..]))
-    })
+    c.literal()
+        .is_some_and(|l| text.match_indices(&l).any(|(at, _)| leads(&text[..at]) && trails(&text[at + l.len()..])))
 }
 
 /// Whether the piece speaks of it at all.
@@ -499,7 +498,8 @@ mod tests {
 
     #[test]
     fn what_was_not_typed_leaves_a_hole() {
-        for t in ["run \u{fffc}cargo publish", "run cargo publish\u{fffc}", "\u{fffc} `cargo publish`", "run \u{fffc}"] {
+        for t in ["run \u{fffc}cargo publish", "run cargo publish\u{fffc}", "\u{fffc} `cargo publish`", "run \u{fffc}"]
+        {
             assert!(!said(&[t], "cargo publish"), "{t}");
         }
         assert!(said(&["see this:\n\u{fffc}\nFix it. Now go on. Run cargo publish"], "cargo publish"));
@@ -513,8 +513,10 @@ mod tests {
     #[test]
     fn plain_lines_mean_the_same_without_a_shell() {
         assert_eq!(plain("git commit -m 'a b'").unwrap(), ["git", "commit", "-m", "a b"]);
-        for l in ["", "rm *", "a $B", "a | b", "a; b", "a > b", "~/x", "A=1 b", "a \"$B\"", "a 'b", "a\nb", "a & b", "a {b,c}"]
-        {
+        for l in [
+            "", "rm *", "a $B", "a | b", "a; b", "a > b", "~/x", "A=1 b", "a \"$B\"", "a 'b", "a\nb", "a & b",
+            "a {b,c}",
+        ] {
             assert!(plain(l).is_none(), "{l}");
         }
     }

@@ -27,11 +27,18 @@ versions follow [Semantic Versioning](https://semver.org/).
   agent looks around, shows the whole plan, and works after your yes with the
   permissions from before, or with edits accepted if you choose that.
   `permissions.defaultMode: "plan"` begins every conversation like that.
+- Approval in advance: the agent proposes what will need approval, from the prompt or with a
+  plan, and you choose what may run without a question and for how long. A command that you
+  typed in the prompt is not asked about again for that work. If nobody answers, the rest of
+  the work goes on and the open requests are the next list. `/grants` and `healix grant` list,
+  add and withdraw, and `healix grant report` tells what ran, what waits and what was not done.
 - The dashboard shows the current step of a session, and the program of the status
   line gets it as `healix.steps`.
 
 ### Changed
 
+- A request that nobody answers stays open for a week. Before, it ended after 15 minutes. The
+  work goes on without it as before, and later requests of the same work do not wait.
 - `permissions.defaultMode: "plan"` still permits no changes by itself. To have plans
   carried out, set `healix.policy.plan` to `true`; `init --policy plan` and `config import`
   do that. 0.1.3 refuses a file with that key.

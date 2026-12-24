@@ -80,7 +80,8 @@ impl Offer {
     /// Of the request that waits, for more than this one time.
     pub fn approval(a: &Value) -> Self {
         let c = &a["context"];
-        let mut i = json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"]});
+        let mut i =
+            json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"]});
         i["n"] = json!(1);
         let mut o = Self::new(&a["id"], &a["fingerprint"], vec![Row::new(&i, true)], true);
         // The person asked for it with a key.
@@ -189,11 +190,7 @@ impl Offer {
             let head = format!("{} {mark}{} ", if here { "›" } else { " " }, r.risk);
             let l = format!("{head}{what}{extra}");
             // The whole text stands above. What is chosen here is shown in full.
-            let l = if here {
-                crate::markdown::wrap(&l, width, text::width(&head))
-            } else {
-                text::fit(&l, width)
-            };
+            let l = if here { crate::markdown::wrap(&l, width, text::width(&head)) } else { text::fit(&l, width) };
             let paint = |l: &str| match here {
                 true if risky(&r.risk) => red(l),
                 true => cyan(l),
@@ -270,8 +267,13 @@ impl Chat<'_> {
     /// The list of the session is this one now, or there is none.
     pub(super) fn set_list(&mut self, l: &Value) {
         self.list = l.clone();
-        let there: Vec<Value> =
-            l["items"].as_array().into_iter().flatten().map(|i| i["approval"].clone()).filter(|a| !a.is_null()).collect();
+        let there: Vec<Value> = l["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| i["approval"].clone())
+            .filter(|a| !a.is_null())
+            .collect();
         // What nobody waits for any more is decided with the list.
         let first = self.approvals.front().map(|a| a["id"].clone());
         self.approvals.retain(|a| !there.contains(&a["id"]));
@@ -291,7 +293,8 @@ impl Chat<'_> {
             if items.is_empty() {
                 self.list = Value::Null;
             }
-            if self.list["items"].as_array().map_or(0, Vec::len) < n && self.offer.as_ref().is_some_and(|o| !o.approval) {
+            if self.list["items"].as_array().map_or(0, Vec::len) < n && self.offer.as_ref().is_some_and(|o| !o.approval)
+            {
                 self.close_offer();
             }
         }
@@ -490,7 +493,9 @@ mod tests {
         assert_eq!(of("/queue run it", "run it"), "run it");
         assert_eq!(of("\u{fffc}run it", "run it"), "run it");
         assert_eq!(of("see \u{fffc} now", "see all\nof it now"), "see \u{fffc} now");
-        for (line, prompt) in [("\u{fffc} run it", "do not run it"), ("run it", "run that"), ("/x run it", "never run it")] {
+        for (line, prompt) in
+            [("\u{fffc} run it", "do not run it"), ("run it", "run that"), ("/x run it", "never run it")]
+        {
             assert!(of(line, prompt).starts_with(HOLE), "{line}");
         }
     }

@@ -212,6 +212,40 @@ fn an_approval_closed_elsewhere_cannot_be_answered() {
 }
 
 #[test]
+fn an_approval_can_be_for_the_whole_work() {
+    let answer = |context: Value, keys: &str| {
+        let mut ui = ui(&["local"]);
+        let a = json!({"id": "apr_1", "status": "pending", "risk": "R3", "tool": "shell", "session_id": "ses_1",
+            "fingerprint": "f", "args": {"command": "x y"}, "context": context, "requested_at": healix_core::now()});
+        live(&mut ui, "local", "srv", json!({"approvals": [a.clone()]}));
+        let e = press(&mut ui, "7 enter");
+        let Some(Effect::Fetch { target, purpose, .. }) =
+            e.into_iter().find(|e| matches!(e, Effect::Fetch { purpose: Purpose::Approval, .. }))
+        else {
+            panic!()
+        };
+        ui.fetched(&target, purpose, Ok(a));
+        let shown = shot(&mut ui, 120, 35).contains("Approve for this work");
+        let call = press(&mut ui, keys).into_iter().find_map(|e| match e {
+            Effect::Call(c) => Some(c.params),
+            _ => None,
+        });
+        (shown, call.unwrap_or_default())
+    };
+    let context = |attended: bool| json!({"summary": "x y", "grantable": true, "caller": {"attended": attended, "subagent": false}});
+    let (shown, p) = answer(context(true), "left enter");
+    let grant = json!({"covers": "exact", "until": "work", "reach": "session"});
+    assert_eq!((shown, &p["decision"], &p["grant"]), (true, &json!("approve"), &grant));
+    let (_, p) = answer(context(true), "right enter");
+    assert_eq!((&p["decision"], &p["grant"]), (&json!("approve"), &Value::Null));
+    // Nobody gave that work by hand, or an older daemon asks.
+    for c in [context(false), json!({"summary": "x y"})] {
+        let (shown, p) = answer(c, "left enter");
+        assert_eq!((shown, &p["decision"]), (false, &json!("deny")));
+    }
+}
+
+#[test]
 fn a_controlled_session_is_not_taken_silently() {
     let mut ui = ui(&["local"]);
     let mut s = session("ses_1", "db", "running");

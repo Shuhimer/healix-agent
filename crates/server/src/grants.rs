@@ -74,9 +74,10 @@ impl Server {
     pub(crate) fn settle_waiting(&self, by: &str) -> Result<()> {
         for a in self.approvals(true)? {
             let c = &a["context"];
-            let (Ok(op), Ok(who)) =
-                (serde_json::from_value::<Op>(c["operation"].clone()), serde_json::from_value::<Caller>(c["caller"].clone()))
-            else {
+            let (Ok(op), Ok(who)) = (
+                serde_json::from_value::<Op>(c["operation"].clone()),
+                serde_json::from_value::<Caller>(c["caller"].clone()),
+            ) else {
                 continue;
             };
             let Some(g) = grants::find(&self.rt.db, &self.rt.host.hostname, &who, &op)? else { continue };
@@ -116,14 +117,15 @@ impl Server {
 
     pub(crate) fn grant_list(&self, session: Option<&healix_agent::SessionInfo>, all: bool) -> Result<Value> {
         let db = &self.rt.db;
-        let (id, ws) = session.map_or((String::new(), String::new()), |i| {
-            (i.id.clone(), grants::place(Path::new(&i.workspace)))
-        });
+        let (id, ws) =
+            session.map_or((String::new(), String::new()), |i| (i.id.clone(), grants::place(Path::new(&i.workspace))));
         let mut list = grants::list(db, &id, &ws, all)?;
         for g in &mut list {
-            g["session_name"] = json!(self.rt.sessions.get(g["session_id"].as_str().unwrap_or("")).map(|s| s.label()).ok());
+            g["session_name"] =
+                json!(self.rt.sessions.get(g["session_id"].as_str().unwrap_or("")).map(|s| s.label()).ok());
         }
-        let open = db.rows("SELECT session_id FROM grant_lists WHERE status='open' AND (?1='' OR session_id=?1)", [&id])?;
+        let open =
+            db.rows("SELECT session_id FROM grant_lists WHERE status='open' AND (?1='' OR session_id=?1)", [&id])?;
         let mut waiting = vec![];
         for l in open {
             let l = self.approval_list(l["session_id"].as_str().unwrap_or(""))?;
@@ -201,7 +203,12 @@ impl Server {
             None if p["all"] == true => {
                 let i = p["session"].as_str().map(|s| self.rt.sessions.get(s)).transpose()?;
                 let v = self.grant_list(i.as_ref(), false)?;
-                v["grants"].as_array().into_iter().flatten().filter_map(|g| g["id"].as_str().map(String::from)).collect()
+                v["grants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g["id"].as_str().map(String::from))
+                    .collect()
             }
             None => bail!("name a grant"),
         };
@@ -212,7 +219,10 @@ impl Server {
                 let session = g["session_id"].as_str().unwrap_or("").to_string();
                 self.grants_changed(&session);
                 if !session.is_empty() {
-                    self.tell_grants(&session, &format!("the operator withdrew an approval in advance:\n{}", describe(&g)));
+                    self.tell_grants(
+                        &session,
+                        &format!("the operator withdrew an approval in advance:\n{}", describe(&g)),
+                    );
                 }
                 done.push(g);
             }
@@ -254,10 +264,10 @@ impl Server {
             let ok = once && i["approval"].is_string()
                 || !once
                     && match covers {
-                    "exact" => op.grantable(),
-                    "similar" => op.similar().is_some(),
-                    _ => false,
-                };
+                        "exact" => op.grantable(),
+                        "similar" => op.similar().is_some(),
+                        _ => false,
+                    };
             if !ok {
                 bail!("{} cannot be approved like that", op.summary);
             }
@@ -312,7 +322,10 @@ impl Server {
             false => format!("The operator approved in advance:\n{}", said.join("\n")),
         };
         if !not.is_empty() {
-            text.push_str(&format!("\nNot approved in advance, so it is asked about when you call it:\n{}", not.join("\n")));
+            text.push_str(&format!(
+                "\nNot approved in advance, so it is asked about when you call it:\n{}",
+                not.join("\n")
+            ));
         }
         let asked = self.opened(&session).is_some_and(|s| s.live().proposing.as_deref() == Some(id));
         db.exec("UPDATE grant_lists SET answer=?2 WHERE id=?1", params![id, text])?;

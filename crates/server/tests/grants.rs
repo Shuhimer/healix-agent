@@ -197,7 +197,8 @@ async fn only_the_same_operation_is_covered() {
     for p in ["same", "direct"] {
         assert!(!c.asks(p).await, "{p}");
     }
-    let others = ["longer", "chained", "elsewhere", "env", "input", "substitute", "started", "piped", "moved", "wrapped"];
+    let others =
+        ["longer", "chained", "elsewhere", "env", "input", "substitute", "started", "piped", "moved", "wrapped"];
     for p in others {
         assert!(c.asks(p).await, "{p}");
     }
@@ -258,10 +259,9 @@ async fn what_the_policy_wants_to_be_asked_is_asked() {
         assert!(c.asks("go").await, "{what}");
         assert!(c.asks("settings").await);
     }
-    for (what, edit) in [
-        ("rule", (|c| c.shared.deny = vec!["Bash(touch *)".into()]) as Edit),
-        ("mode", |c| c.shared.dont_ask = true),
-    ] {
+    for (what, edit) in
+        [("rule", (|c| c.shared.deny = vec!["Bash(touch *)".into()]) as Edit), ("mode", |c| c.shared.dont_ask = true)]
+    {
         let mut c = Case::new(work()).await;
         c.add("touch a.txt", json!({"until": "withdrawn"})).await.unwrap();
         edit(&mut c.h.config);
@@ -389,7 +389,8 @@ async fn subagents_only_where_it_was_said() {
     let t = c.typed("begin").await;
     until(&c.l, &t, &["waiting_for_approval"]).await;
     let a = c.pending().await[0].clone();
-    let yes = |grant: Value| json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": grant});
+    let yes =
+        |grant: Value| json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": grant});
     assert!(c.l.act("approval.resolve", yes(json!({"until": "withdrawn"}))).await.is_err());
     act(&c.l, "approval.resolve", yes(json!({"until": "withdrawn", "reach": "subagents"}))).await;
     c.done(&t).await;

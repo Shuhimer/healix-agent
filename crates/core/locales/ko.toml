@@ -739,6 +739,7 @@
 "dash.cancel" = "취소"
 "dash.later" = "나중에 결정"
 "dash.approve_once" = "한 번 승인"
+"dash.approve_work" = "이 작업 동안 승인"
 "dash.deny" = "거부"
 "dash.review_closed" = "더 이상 열려 있지 않습니다: {status}"
 "dash.review_lost" = "연결 끊김"

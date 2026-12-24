@@ -46,7 +46,8 @@ more than that. R4 has to be chosen, similar ones, more time and more reach too.
 **What a person typed** in a prompt of this work is not asked about again in this work. The
 daemon looks for it in what the client says was typed. The client leaves a hole (U+FFFC)
 where something was pasted, completed or taken from a file or a command, and the daemon
-checks that the rest is the prompt. It counts only if the command stands by itself: a line,
+checks that the rest is the prompt. Terminals that do not mark what is pasted send it at once,
+so eight or more keys without a pause are a hole too. It counts only if the command stands by itself: a line,
 a piece of code between backticks, or in a sentence of at least two words of command with
 known words around it. It does not count in or beside a sentence that forbids, doubts,
 asks or sets a condition, in a quotation, or if a later addition to the work forbids
@@ -88,6 +89,7 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | The daemon restarts with a list or a grant open | both are still there |
 | A subagent, a schedule or a message from another agent, without that reach | asked |
 | An observer or a process of the agent asks for a grant | refused |
+| Pasted into a terminal that does not mark it, or changed in an external editor | not typed, so asked |
 | Typed, but pasted in part, quoted, forbidden, conditional, or forbidden later | asked |
 | The typed grant was withdrawn, and the command comes again in the same work | asked |
 | The session is deleted | its grants and lists end; those of the workspace stay |

@@ -78,7 +78,8 @@ fn access(method: &str) -> Option<Access> {
         | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
         | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
         | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" => Read,
+        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "model.list" | "file.find"
+        | "grant.list" | "grant.check" | "grant.report" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"

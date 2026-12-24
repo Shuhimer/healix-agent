@@ -31,6 +31,7 @@ client that expects another `server_id` must stop there. Clients look at
 | task | `submit`, `list`, `get`, `logs`, `wait`, `pause`, `resume`, `cancel`, `retry`, `priority` |
 | event | `subscribe`, `unsubscribe`, `query` |
 | approval, question | `list`, `get`, `resolve`; `question.answer`, `plan.answer` |
+| grant | `list`, `check`, `add`, `withdraw`, `answer`, `report` |
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
 
@@ -77,6 +78,29 @@ keeps a yes from having an effect). What permits more needs control of the sessi
 without a text it says that nobody is there. `input.resolved` tells the answer in `plan`,
 or `left` and `closed` if there was none.
 
+The methods `grant.` and all of the following need the capability `grants`
+([ADR 53](../adr/0053-approval-in-advance.md)). `grant.check` tells for a `command`, or a
+`tool` with `arguments`, in a `session` or `workspace` what the policy says: `risk`,
+`reason`, `similar` (what similar operations are, or null) and a `fingerprint`. `grant.add`
+repeats that with the `fingerprint`. The terms are `covers` (`exact`, `similar`), `reach`
+(`session`, `subagents`, `workspace`), and `until` (`work`, `withdrawn` or a time) or
+`for_secs`. `grant.withdraw` takes an `id`, or `all`. `approval.resolve` takes the same terms
+as `grant` to approve more than this one time, if the `context` has `grantable` or `similar`.
+
+A list of operations that need approval comes as the event `grants.proposed`, as
+`approval_list` in `session.attach`, and in `waiting` of `grant.list`: `id`, `fingerprint` and
+`items` with `n`, `summary`, `risk`, `reason`, `why` (what the agent says), `similar`,
+`grantable`, and `approval` if a request waits for it. A session has one open list, which
+grows. `grant.answer` repeats `id` and `fingerprint` with `chosen` (each `n` and `covers`)
+and the terms; what was not chosen is not approved. With `later` the list stays and the work
+goes on. `grants.answered`, `grants.changed` and `grant.used` tell the rest. In a request
+that nobody answered in time, `context.deferred` is true, and the work goes on without it.
+
+`task.submit` takes `typed`: the prompt with U+FFFC in place of everything that the person
+did not type. The server ignores it if the rest is not the prompt. A command in it is not
+asked about. A client that sends `typed`, even if it is only U+FFFC, says that it can show a
+list; without it the work never waits for one.
+
 Requests that change something may carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a
 lost connection a client repeats the request with the same id, so it need not
@@ -112,7 +136,7 @@ the counts as `step`. These are not the tasks of `task.`
 ([ADR 52](../adr/0052-steps-of-the-current-work.md)).
 
 `seq` grows over all sessions of a daemon. Kinds have a prefix (`session.`,
-`task.`, `steps.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `input.`,
+`task.`, `steps.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `grant.`, `grants.`, `input.`,
 `monitor.`, `schedule.`, `incident.`, `remediation.`, `report.`, `policy.`,
 `client.`, `daemon.`, `workspace.`). Unknown kinds must be ignored. Text pieces
 (`message.delta`) are kept only until the message is complete.

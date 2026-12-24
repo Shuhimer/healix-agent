@@ -190,7 +190,10 @@ fn grants_on_the_command_line() {
     let g = e.json(&["grant", "add", "--session", "one", "--yes", "--for", "8h", "touch", "a.txt"]);
     assert_eq!((&g["session_id"], &g["covers"], &g["risk"]), (&json!(sid), &json!("exact"), &json!("R3")));
     let w = e.json(&["grant", "add", "--yes", "--until-withdrawn", "--similar", "touch d.txt"]);
-    assert_eq!((&w["reach"], &w["until"], &w["similar"]), (&json!("workspace"), &json!("withdrawn"), &json!("touch …")));
+    assert_eq!(
+        (&w["reach"], &w["until"], &w["similar"]),
+        (&json!("workspace"), &json!("withdrawn"), &json!("touch …"))
+    );
     let shown = e.ok(&["grant", "list", "--session", "one"]);
     assert!(shown.contains("touch a.txt") && shown.contains("touch …"), "{shown}");
     assert!(e.ok(&["grant", "show", g["id"].as_str().unwrap()]).contains("touch a.txt"));
