@@ -1,6 +1,6 @@
 # Progress
 
-As of 2026-12-23. Details: `cargo xtask status`, `.harness/tasks`.
+As of 2026-12-24. Details: `cargo xtask status`, `.harness/tasks`.
 
 All parts of version 0.1 are written. 0.1.3 is released on
 GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.3.md)); what is new in it
@@ -25,6 +25,21 @@ From [CI run 51368646723](.harness/evidence/2026-12-23-ci-51368646723.md).
 
 The archive and npm package for macOS x86_64 were also installed and used in CI;
 the test suites did not run there.
+
+## Proposed next
+
+From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
+2026-12-23. Nothing of it is decided.
+
+1. Plan mode as a step: a plan, a yes, then the work. Now there is only "read only".
+2. `/copy` for the last answer or a block of code, and pictures from the clipboard.
+3. The list of steps of a longer task stays visible.
+4. Colors for light terminals; editing keys of vim.
+5. Web search; now only a known address can be read.
+6. Sign-in (OAuth) for MCP servers on the network.
+7. The rest of the Korean interface: tables, refusals, questions of `run`.
+8. Costs, with prices that the person enters.
+9. A sandbox of the operating system for commands.
 
 ## Not verified
 
