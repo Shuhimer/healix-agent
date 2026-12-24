@@ -47,6 +47,7 @@ pub const CAPABILITIES: &[&str] = &[
     "accept_edits",
     "providers.reload",
     "rewind",
+    "images",
 ];
 
 /// Requests one connection may have in progress.

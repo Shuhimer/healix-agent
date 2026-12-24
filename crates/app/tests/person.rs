@@ -1132,3 +1132,209 @@ fn settings_that_cannot_be_read_are_not_replaced() {
     t.wait("settings.json");
     assert_eq!(std::fs::read(&f).unwrap(), odd);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_answer_is_copied_as_it_was_written() {
+    let e = Env::new();
+    let answer = "Try **this**:\n\n```sh\nls   -l | head\n  echo '한글'\n```\n\nor\n\n```py\nprint(1)\n```\n";
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Copies"},
+            {"when": "first", "text": "Just *plain*  text."}, {"when": "second", "text": answer}]),
+    );
+    e.daemon();
+    let (clip, path) = clipboard(&e);
+    let content = |want: &str| {
+        wait(want, || std::fs::read_to_string(clip.join("content")).ok().filter(|c| c == want));
+    };
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.line("/copy");
+    t.wait("There is no answer yet");
+    t.line("first");
+    t.wait("Just *plain*");
+    t.line("second");
+    t.wait("print(1)");
+    t.send("\x04");
+    t.exit_code();
+
+    // On a later visit the answers come from the daemon.
+    let t = with_clipboard(&e, &path, false, &["--continue"]);
+    t.wait("print(1)");
+    t.line("/copy");
+    let s = t.wait("Copy what?");
+    assert!(s.contains("The whole answer") && s.contains("sh · lines: 2") && s.contains("py · lines: 1"), "{s}");
+    t.send("\r");
+    t.wait("Copied: the answer");
+    content(answer);
+    t.line("/copy");
+    t.wait("Copy what?");
+    t.send("\x1b[B");
+    t.wait("› ls   -l | head");
+    t.send("\r");
+    t.wait("Copied: ls   -l | head");
+    content("ls   -l | head\n  echo '한글'");
+    // Without blocks there is nothing to choose.
+    t.line("/copy 2");
+    t.wait("Copied: the answer (lines: 1)");
+    content("Just *plain*  text.");
+    t.line("/copy 3");
+    t.wait("There are only 2 answers");
+    t.line("/copy x");
+    t.wait("/copy 2 for the one before");
+    let calls = std::fs::read_to_string(clip.join("calls")).unwrap();
+    assert!(!calls.contains("plain*") && !calls.contains("head") && !calls.contains("paste"), "{calls}");
+
+    // Over SSH only the terminal can, and it does not say whether it did.
+    let t = with_clipboard(&e, &path, true, &["--continue"]);
+    t.wait("print(1)");
+    t.line("/copy 2");
+    let s = t.wait("Sent to the terminal: the answer");
+    assert!(!s.contains("Copied"), "{s}");
+    assert!(t.has_written("\x1b]52;c;SnVzdCAqcGxhaW4qICB0ZXh0Lg==\x07"));
+    assert_eq!(std::fs::read_to_string(clip.join("calls")).unwrap(), calls);
+
+    // The dashboard does it in the same way.
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let d = with_clipboard(&e, &path, false, &["dashboard", "--view", "sessions"]);
+    // Events of the session are shown before the list has it.
+    d.wait("▌");
+    d.send("y");
+    d.wait("Copied: local/ses_");
+    content(&format!("local/{id}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_picture_comes_from_the_clipboard() {
+    let e = Env::new();
+    scripted(
+        &e,
+        json!([{"system": "You name conversations", "text": "Pictures"},
+            {"when": "change", "step": 0, "delay_ms": 1000,
+             "tool_calls": [{"name": "write", "arguments": {"path": "a.txt", "content": "x"}}]},
+            {"when": "change", "step": 1, "text": "Nothing changed."},
+            {"when": "", "text": "I see {{images}} of them."}]),
+    );
+    e.daemon();
+    let commands = e.work().join(".healix/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("look.md"), "---\ndescription: Looks\n---\nLook at $1").unwrap();
+    let (clip, path) = clipboard(&e);
+    let png = |width: u8| [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+    let set = |kind: &str, content: &[u8]| {
+        std::fs::write(clip.join("content"), content).unwrap();
+        std::fs::write(clip.join("kind"), kind).unwrap();
+    };
+    let read = |t: &Tui, word: &str| {
+        t.wait_until(word, |s| s.contains(word) && !s.contains("Reading the clipboard"));
+    };
+    set("picture", &png(8));
+    let mut t = with_clipboard(&e, &path, false, &[]);
+    t.wait("/help lists commands");
+    t.send("what is ");
+    t.wait("› what is");
+    assert!(!clip.join("calls").exists(), "read without the key");
+    t.send("\x16");
+    read(&t, "› what is [Image #1]");
+    // Deleted as a whole, and then it does not go along.
+    t.send("\x7f");
+    t.wait_until("no picture", |s| !s.contains("[Image"));
+    t.send("\x16");
+    read(&t, "› what is [Image #2]");
+    set("picture", &png(9));
+    t.send(" and ");
+    t.wait("#2] and");
+    t.send("\x1bv");
+    read(&t, "› what is [Image #2] and [Image #3]");
+    // They stay while the person looks at something else.
+    t.send("\x12");
+    t.wait("There are no earlier prompts");
+    t.wait("› what is [Image #2] and [Image #3]");
+    t.line("?");
+    let s = t.wait("I see 2 of them.");
+    assert!(s.contains("  [Image #2] · image/png, 8x9") && s.contains("  [Image #3] · image/png, 9x9"), "{s}");
+
+    // Only prompts take one.
+    t.send("!echo ");
+    t.send("\x16");
+    read(&t, "› !echo [Image #4]");
+    t.line("");
+    t.wait("A picture can only go with a prompt");
+    t.wait("› !echo [Image #4]");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› !echo"));
+
+    // What cannot be attached is said, and the word goes.
+    let refused = |kind: &str, content: &[u8], why: &str| {
+        set(kind, content);
+        t.send("\x16");
+        t.wait(why);
+        t.wait_until("no word", |s| !s.contains("› [Image"));
+    };
+    refused("empty", b"", "The clipboard has neither a picture nor text");
+    refused("other", b"BM", "What the clipboard has cannot be attached");
+    refused("picture", b"no picture", "cannot be attached");
+    refused("picture", &png(8)[..18], "the image is damaged");
+    let mut large = png(8);
+    large.resize(3_750_001, 0);
+    refused("picture", &large, "the image is larger than 3.75 MB");
+    set("text", "두 줄의\nplain text".as_bytes());
+    t.send("say  now\x1b[D\x1b[D\x1b[D\x1b[D");
+    t.wait("› say  now");
+    t.send("\x16");
+    t.wait_until("the text", |s| s.contains("› say 두 줄의") && s.contains("plain text now"));
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› say 두"));
+
+    // A request that comes in between sets the input aside, and the picture
+    // finds its place there.
+    set("slow", &png(7));
+    t.line("change it");
+    t.wait("› change it");
+    t.send("and this ");
+    t.send("\x16");
+    t.wait("› and this [Image #");
+    t.wait("a.txt");
+    t.wait_until("the end of reading", |s| !s.contains("Reading the clipboard") && !s.contains("› and this"));
+    t.answer("n");
+    t.wait("Nothing changed.");
+    t.wait("› and this [Image #");
+    t.line("");
+    t.wait("I see 3 of them.");
+
+    // A command of one's own takes one too, also if its text has no place for it.
+    set("picture", &png(6));
+    t.send("/look x ");
+    t.send("\x16");
+    read(&t, "› /look x [Image #");
+    t.line("");
+    t.wait("› Look at x");
+    t.wait("I see 4 of them.");
+
+    // One that does not answer holds up nothing but the prompt it belongs to.
+    set("hang", b"");
+    t.send("\x16");
+    t.wait("Reading the clipboard");
+    t.send(" typed meanwhile");
+    t.wait("] typed meanwhile");
+    t.send("\r");
+    t.wait("The clipboard does not answer");
+    t.wait("›  typed meanwhile");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("›  typed"));
+    t.send("\x04");
+    t.exit_code();
+
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let all = e.json(&["session", "export", &id]).to_string();
+    assert!(all.contains("[Image #3]") && !all.contains("iVBOR"), "{all}");
+
+    let calls = std::fs::read_to_string(clip.join("calls")).unwrap();
+    let t = with_clipboard(&e, &path, true, &["--continue"]);
+    t.wait("I see 4 of them.");
+    t.send("\x16");
+    t.wait("Over SSH the clipboard is on your own computer");
+    assert_eq!(std::fs::read_to_string(clip.join("calls")).unwrap(), calls);
+}

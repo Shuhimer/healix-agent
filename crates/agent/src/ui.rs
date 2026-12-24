@@ -114,6 +114,10 @@ pub trait Ui: Send + Sync {
     fn additions(&self) -> Vec<(String, String)> {
         vec![]
     }
+    /// Pictures that came with the prompt of a task. Their bytes are kept.
+    fn pictures(&self, _task: &str) -> Vec<healix_providers::Image> {
+        vec![]
+    }
     /// Put an addition into the conversation, or refuse it with a reason.
     /// False if it was withdrawn or taken in the meantime.
     fn settle(&self, _id: &str, _refused: Option<&str>) -> bool {

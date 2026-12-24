@@ -4,7 +4,7 @@ use common::*;
 use healix_client::Role;
 use healix_core::config::{CommandRule, Profile};
 use healix_server::Mode;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 fn sleep_risk(risk: &str) -> CommandRule {
@@ -394,4 +394,93 @@ async fn hooks_see_prompts_before_the_model_does() {
     until(&l, &id(&t), &["completed"]).await;
     let v = get(&l, "session.export", json!({"session": sid})).await["messages"].to_string();
     assert!(v.contains("fine") && !v.contains("forbidden"), "{v}");
+}
+
+#[tokio::test]
+async fn pictures_come_with_a_prompt() {
+    let slow = call("exec", sleeper(1));
+    let h = Host::new(
+        json!([
+            {"when": "work", "step": 0, "tool_calls": [slow]},
+            {"when": "broken", "step": 0, "error": "auth"},
+            {"when": "", "text": "I see {{images}} of them."}
+        ]),
+        |c| c.policy.commands.push(sleep_risk("R0")),
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    assert!(l.hello().capabilities.iter().any(|c| c == "images"));
+    let png = |width: u8| [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, width, 0, 0, 0, 9]].concat();
+    let sent = |width: u8, n: u32| json!({"name": format!("[Image #{n}]"), "data": healix_platform::shell::base64(&png(width))});
+    let new = async |name: &str| id(&act(&l, "session.create", json!({"cwd": h.a(), "name": name})).await);
+
+    let a = new("a").await;
+    let p = json!({"session": a, "prompt": "what is [Image #1]?", "images": [sent(8, 1)], "request_id": request_id()});
+    let t = get(&l, "task.submit", p.clone()).await;
+    assert_eq!(id(&get(&l, "task.submit", p).await), id(&t), "a repeated request is one task");
+    assert_eq!(until(&l, &id(&t), &["completed"]).await["result"], "I see 1 of them.");
+    let e = get(&l, "event.query", json!({"filter": {"session": a}})).await;
+    let shown: Vec<&Value> = e.as_array().unwrap().iter().filter(|e| e["kind"] == "file.attached").collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        (&shown[0]["payload"]["path"], &shown[0]["payload"]["note"]),
+        (&json!("[Image #1]"), &json!("image/png, 8x9"))
+    );
+    let export = get(&l, "session.export", json!({"session": a})).await;
+    let bytes = healix_platform::shell::base64(&png(8));
+    assert!(!e.to_string().contains(&bytes) && !export.to_string().contains(&bytes));
+
+    // Nothing is started with something else than a picture.
+    for bad in ["bm8gcGljdHVyZQ==", "?", ""] {
+        let p = json!({"session": a, "prompt": "x", "images": [{"name": "n", "data": bad}]});
+        assert!(l.act("task.submit", p).await.is_err(), "{bad}");
+    }
+    assert_eq!(get(&l, "task.list", json!({"session": a})).await.as_array().unwrap().len(), 1);
+
+    // To the task that is running.
+    let b = new("b").await;
+    let t = act(&l, "task.submit", json!({"session": b, "prompt": "work"})).await;
+    until(&l, &id(&t), &["running"]).await;
+    let p = json!({"session": b, "prompt": "and these", "join": true, "images": [sent(1, 1), sent(2, 2)]});
+    act(&l, "task.submit", p).await;
+    assert_eq!(until(&l, &id(&t), &["completed"]).await["result"], "I see 2 of them.");
+
+    // Once more after a failure, when nobody sends them again.
+    let c = new("c").await;
+    let t = act(&l, "task.submit", json!({"session": c, "prompt": "broken", "images": [sent(3, 1)]})).await;
+    until(&l, &id(&t), &["failed"]).await;
+    let t = act(&l, "task.retry", json!({"id": id(&t)})).await;
+    assert_eq!(t["overrides"]["images"][0]["width"], 3, "{t}");
+}
+
+#[tokio::test]
+async fn an_interruption_neither_loses_nor_repeats_a_picture() {
+    for lost in [false, true] {
+        let h = Host::new(
+            json!([
+                {"when": "job", "step": 0, "tool_calls": [call("exec", sleeper(2))]},
+                {"when": "job", "step": 1, "text": "I see {{images}} of them."}
+            ]),
+            |c| c.policy.commands.push(sleep_risk("R0")),
+        );
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a(), "name": "work"})).await);
+        let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
+        let image = json!({"name": "[Image #1]", "data": healix_platform::shell::base64(&png)});
+        let p = json!({"session": sid, "prompt": "job", "background": true, "images": [image]});
+        let t = act(&l, "task.submit", p).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.shutdown().await;
+        if lost {
+            // As if the program had ended right after the prompt was stored.
+            let n = s.rt.db.exec("DELETE FROM messages WHERE body LIKE '%image/png%'", []).unwrap();
+            assert_eq!(n, 1);
+        }
+        drop((l, s));
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "b", Role::Operator).await;
+        let t = until(&l, &id(&t), &["completed"]).await;
+        assert_eq!(t["result"], "I see 1 of them.", "lost: {lost}");
+    }
 }

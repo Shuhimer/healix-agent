@@ -270,7 +270,7 @@ impl Runtime {
             }
             let ok = refused.is_none();
             if ui.settle(&id, refused.as_deref()) && ok {
-                self.attach(task, s, &text, ui, cancel).await;
+                self.attach_all(task, s, (&id, &text), ui, cancel).await;
                 any = true;
             }
         }

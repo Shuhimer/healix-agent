@@ -1,6 +1,7 @@
 //! Interactive client of one session.
 
 mod choice;
+pub(crate) mod copy;
 pub mod history;
 mod menu;
 pub mod models;
@@ -21,6 +22,7 @@ use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifi
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
 use healix_core::text;
+use healix_platform::clipboard::{Content, Problem, Put};
 use healix_tui::editor::{Action, Editor};
 use menu::{Item, Menu};
 use screen::{Live, RawMode, Screen};
@@ -71,6 +73,8 @@ pub enum Outcome {
     Model,
     /// Set up another service.
     Login,
+    /// Choose what of this answer to copy.
+    Copy(String),
     /// Choose what stands under the input.
     StatusLine(String),
     Dashboard,
@@ -96,6 +100,7 @@ pub type Drafts = HashMap<String, Draft>;
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
+    pictures: copy::Pictures,
     /// Set if the person only looked away for a moment.
     back: Option<Back>,
 }
@@ -122,6 +127,9 @@ enum Msg {
     Refresh(Value),
     /// Names of the commands that people wrote themselves.
     Commands(Vec<(String, String, String)>),
+    /// What the clipboard has for this word in the input.
+    Clipboard(String, Result<Content, Problem>),
+    Copied(String, Result<Put, Problem>),
     /// The prompt that such a command stands for.
     Send(String),
     /// An answer to an approval or question did not arrive.
@@ -151,6 +159,7 @@ const HELP: &[(&str, &str)] = &[
     ("/init", "chat.help.init"),
     ("/review [WHAT]", "chat.help.review"),
     ("/export [FILE]", "chat.help.export"),
+    ("/copy [N]", "chat.help.copy"),
     ("/usage", "chat.help.usage"),
     ("!COMMAND", "chat.help.shell"),
     ("/sessions", "chat.help.sessions"),
@@ -223,6 +232,7 @@ struct Chat<'a> {
     small: bool,
     /// Long texts that stand as a word in the input.
     pastes: Vec<(String, String)>,
+    pictures: copy::Pictures,
     /// The keys are listed below the input.
     keys_shown: bool,
     /// Text of the current answer that was already shown.
@@ -319,6 +329,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         blank: false,
         small: false,
         pastes: vec![],
+        pictures: Default::default(),
         keys_shown: false,
         streamed: String::new(),
         partial: String::new(),
@@ -349,6 +360,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     };
     let mut shown = -1;
     if let Some(d) = drafts.remove(&id) {
+        c.pictures = d.pictures;
         if !d.text.is_empty() {
             c.paste(&d.text);
         }
@@ -482,6 +494,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
+                Some(Msg::Clipboard(word, r)) => c.clipboard_read(word, r),
+                Some(Msg::Copied(what, r)) => {
+                    healix_tui::clip::finish(&r);
+                    let m = healix_tui::clip::told(app.lang, &r, &what);
+                    c.print(if r.is_ok() { dim(&m) } else { yellow(&m) });
+                }
                 Some(Msg::Send(p)) => c.send(&p, app.config.execution.while_busy == WhileBusy::Join),
                 Some(Msg::Unsent) => if let Some(l) = &mut c.choice { l.sent = false },
                 Some(Msg::Branch(b)) => c.branch_read(b),
@@ -514,6 +532,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     };
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
     c.bar.stop().await;
+    c.stop_reading();
     let text = c.stash.take().unwrap_or_else(|| c.editor.buf.clone());
     let text = if text.trim().is_empty() { String::new() } else { c.unpaste(&text) };
     let back = outcome.is_aside().then(|| Back {
@@ -524,7 +543,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         proposed: c.proposed.clone(),
     });
     if !text.is_empty() || back.is_some() {
-        drafts.insert(id.clone(), Draft { text, back });
+        drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
     }
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
@@ -541,6 +560,7 @@ impl Outcome {
             Self::Edit(_)
                 | Self::Model
                 | Self::Login
+                | Self::Copy(_)
                 | Self::StatusLine(_)
                 | Self::Past
                 | Self::Rewind
@@ -555,6 +575,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
     match what {
         Outcome::Model => models::choose(app, conn, session).await,
         Outcome::Login => models::login(app, conn, session).await,
+        Outcome::Copy(answer) => copy::choose_part(app, conn, answer).await,
         Outcome::StatusLine(what) => statusline::change(app, what),
         Outcome::Edit(Edit::Prompt) => {
             // Under the whole id, which `session` need not be.
@@ -657,9 +678,9 @@ impl Chat<'_> {
         out.join("\n")
     }
     fn keys_text(&self, width: usize) -> String {
-        const KEYS: [&str; 13] = [
-            "slash", "newline", "esc", "mode", "expand", "past", "history", "editor", "shell", "cancel", "leave",
-            "chord", "redraw",
+        const KEYS: [&str; 14] = [
+            "slash", "newline", "esc", "mode", "expand", "past", "history", "editor", "picture", "shell", "cancel",
+            "leave", "chord", "redraw",
         ];
         let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
         let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
@@ -798,6 +819,9 @@ impl Chat<'_> {
                 _ => String::new(),
             };
             return yellow(&format!("{} {why}", self.t("chat.reconnecting")));
+        }
+        if self.is_reading() {
+            return dim(&self.t("clip.reading"));
         }
         let i = &self.info;
         // The list says what the keys do.
@@ -1124,7 +1148,15 @@ impl Chat<'_> {
                 _ => {}
             }
         }
+        if copy::is_key(&k) && !self.asking_switch {
+            self.read_clipboard();
+            return None;
+        }
         if self.choosing() && self.choose(k) {
+            return None;
+        }
+        // What the clipboard has belongs to this prompt. It comes soon.
+        if k.code == KeyCode::Enter && k.modifiers.is_empty() && self.is_reading() {
             return None;
         }
         // What was typed stays, a list is closed first.
@@ -1186,14 +1218,8 @@ impl Chat<'_> {
                 _ => {}
             }
         }
-        if k.code == KeyCode::Backspace && k.modifiers.is_empty() {
-            let left = &self.editor.buf[..self.editor.pos];
-            if let Some(n) = self.pastes.iter().find(|p| left.ends_with(&p.0)).map(|p| p.0.len()) {
-                let at = self.editor.pos - n;
-                self.editor.buf.replace_range(at..self.editor.pos, "");
-                self.editor.pos = at;
-                return None;
-            }
+        if self.delete_word(k) {
+            return None;
         }
         let action = self.editor.key(k);
         match k.code {
@@ -1425,6 +1451,10 @@ impl Chat<'_> {
             self.unstash();
             return self.leave(Outcome::Switch(s));
         }
+        if !self.may_send(&s) {
+            self.paste(&s);
+            return None;
+        }
         // `/etc/hosts is wrong` is a prompt, `/model openai/x` is not.
         let first = s.split_whitespace().next().unwrap_or("");
         if first.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
@@ -1467,6 +1497,7 @@ impl Chat<'_> {
     /// Give a prompt to this session: to the running task, or after it.
     fn send(&self, prompt: &str, join: bool) {
         let mut p = json!({"session": self.id, "prompt": prompt});
+        self.add_pictures(&mut p, prompt);
         // An older daemon does not know how to.
         let join = join && self.running.is_some() && self.can("tasks.join");
         if join {
@@ -1498,9 +1529,10 @@ impl Chat<'_> {
         let p = json!({"session": self.id, "name": name, "arguments": args});
         let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
         let known = self.commands.iter().any(|c| c.0 == name);
+        let pictures = self.picture_words(args);
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
-                Ok(v) => Msg::Send(v["prompt"].as_str().unwrap_or("").into()),
+                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &pictures)),
                 Err(e) if known => Msg::Print(red(&view::clean(&e.message))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });
@@ -1552,11 +1584,13 @@ impl Chat<'_> {
     /// or in an empty one for the same directory.
     fn elsewhere(&self, prompt: &str, copy: bool) {
         let (link, tx, hint) = (self.link.clone(), self.tx.clone(), self.t("chat.elsewhere"));
-        let (me, prompt) = (self.id.clone(), prompt.to_string());
+        let me = self.id.clone();
+        let mut p = json!({"prompt": prompt, "background": true});
+        self.add_pictures(&mut p, prompt);
         tokio::spawn(async move {
             let work = async {
                 let v = link.act("session.fork", json!({"session": me, "history": copy})).await?;
-                let p = json!({"session": v["id"], "prompt": prompt, "background": true});
+                p["session"] = v["id"].clone();
                 link.act("task.submit", p).await?;
                 Ok::<_, healix_client::RpcError>(v)
             };
@@ -1618,7 +1652,8 @@ impl Chat<'_> {
             "queue" if !rest.is_empty() => self.send(rest, false),
             "now" if !rest.is_empty() => {
                 // First in line, then the way is cleared.
-                let p = json!({"session": me, "prompt": rest, "priority": "critical"});
+                let mut p = json!({"session": me, "prompt": rest, "priority": "critical"});
+                self.add_pictures(&mut p, rest);
                 let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
                 tokio::spawn(async move {
                     let work = async {
@@ -1644,7 +1679,9 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
                 let lang = self.app.lang;
-                self.call("task.submit", json!({"session": me, "prompt": rest, "background": true}), move |v| {
+                let mut p = json!({"session": me, "prompt": rest, "background": true});
+                self.add_pictures(&mut p, rest);
+                self.call("task.submit", p, move |v| {
                     let state = lang.word("dash.state", &view::cell(&v["state"]));
                     Some(dim(&format!("{} {state}", view::short(&v["id"]))))
                 });
@@ -1789,6 +1826,7 @@ impl Chat<'_> {
             }
             "statusline" | "footer" => return Some(Outcome::StatusLine(rest.into())),
             "export" => self.export(rest),
+            "copy" => self.copy_answer(rest),
             "update" => return self.leave(Outcome::Update),
             "a2a" if rest.is_empty() => {
                 let t = crate::local::a2a_list(self.app).1;
@@ -2167,6 +2205,7 @@ pub async fn session_loop(
             Outcome::Edit(_)
             | Outcome::Model
             | Outcome::Login
+            | Outcome::Copy(_)
             | Outcome::StatusLine(_)
             | Outcome::Past
             | Outcome::Rewind

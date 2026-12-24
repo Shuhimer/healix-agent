@@ -2,12 +2,13 @@
 use crate::server::{Activity, Mode, Question, Server, lock};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use healix_agent::image::Picture;
 use healix_agent::session::Session;
 use healix_agent::{AgentEvent, Approval, ApprovalRequest, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text};
-use healix_providers::Message;
+use healix_providers::{Image, Message};
 use healix_storage::rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,6 +47,16 @@ pub(crate) struct Running {
     pub ends: Option<(Instant, Stop)>,
 }
 
+/// A picture as it is sent.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SentImage {
+    /// How the prompt calls it, such as `[Image #1]`.
+    pub name: String,
+    /// The file in Base64.
+    pub data: String,
+}
+
 /// Parameters of `task.submit`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -70,6 +81,11 @@ pub struct Submit {
     /// Join the task that runs in the session at its next step. If there is
     /// none, or it ends first, this is an ordinary task.
     pub join: bool,
+    /// Pictures that go to the model with the prompt.
+    pub images: Vec<SentImage>,
+    /// Those of an earlier task, whose bytes the session has.
+    #[serde(skip)]
+    pub kept: Vec<Image>,
     #[serde(skip)]
     pub origin: String,
     #[serde(skip)]
@@ -129,6 +145,12 @@ impl Server {
         for d in &p.depends_on {
             self.task_row(d)?;
         }
+        let mut pictures = vec![];
+        for i in &p.images {
+            let data = healix_platform::shell::unbase64(&i.data).context("an image is no valid Base64")?;
+            let name = text::fit(i.name.trim(), 80);
+            pictures.push((name, Picture::new(data)?.context("only PNG, JPEG, GIF and WebP images can be sent")?));
+        }
         let norm = |t: Option<String>| t.and_then(|t| parse_time(&t)).map(fmt_time);
         let priority = p.priority.unwrap_or(if p.background { info.settings.priority } else { Priority::High });
         let title =
@@ -143,6 +165,13 @@ impl Server {
         let mut overrides = json!({"model": p.model, "max_steps": p.max_steps});
         if p.join && state == "queued" && p.model.is_none() {
             overrides["join"] = json!(true);
+        }
+        let mut images = p.kept;
+        for (name, i) in &pictures {
+            images.push(self.rt.sessions.keep_sent(&info.id, name, i)?);
+        }
+        if !images.is_empty() {
+            overrides["images"] = json!(images);
         }
         let origin = match (self.mode, p.origin.is_empty()) {
             (Mode::Standalone, _) => "standalone".to_string(),
@@ -336,6 +365,7 @@ impl Server {
             timeout_secs: t["timeout_secs"].as_u64(),
             notify: Some(t["notify"] != 0),
             model: t["overrides"]["model"].as_str().map(String::from),
+            kept: serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -520,15 +550,18 @@ impl Server {
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
             let (server, task) = (me.clone(), id.clone());
             let turn = tokio::spawn(async move {
+                let shown: Arc<dyn Ui> = u.clone();
                 if let Some((prompt, origin)) = first {
-                    let u: Arc<dyn Ui> = u.clone();
+                    let u = shown;
                     rt.admit(&s, &prompt, &u, &c).await?;
                     server.enter(&s.id, &task, &prompt, &origin, None)?;
                     // Only what a person wrote names files; text from
                     // elsewhere could name any.
                     if matches!(origin.as_str(), "operator" | "standalone") {
-                        rt.attach(kind, &s, &prompt, &u, &c).await;
+                        rt.attach_all(kind, &s, (&task, &prompt), &u, &c).await;
                     }
+                } else {
+                    rt.attach_missing(kind, &s, &task, &shown);
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
@@ -832,6 +865,10 @@ impl Ui for HubUi {
                 vec![]
             }
         }
+    }
+    fn pictures(&self, task: &str) -> Vec<Image> {
+        let t = self.server.upgrade().and_then(|s| s.task_row(task).ok()).unwrap_or_default();
+        serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default()
     }
     fn settle(&self, id: &str, refused: Option<&str>) -> bool {
         let Some(s) = self.server.upgrade() else { return false };
