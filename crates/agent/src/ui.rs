@@ -45,6 +45,18 @@ pub enum AgentEvent {
         risk: String,
         reason: String,
     },
+    /// A list of operations for a person to approve in advance. With `waits`,
+    /// a tool waits for the answer.
+    Proposed {
+        list: String,
+        waits: bool,
+    },
+    /// A call was not asked about, because of this grant.
+    Granted {
+        grant: String,
+        summary: String,
+        source: String,
+    },
     Usage {
         model: String,
         /// Of the whole turn so far.

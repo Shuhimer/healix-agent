@@ -65,6 +65,11 @@ fn pick_shell(c: &ToolCtx, a: &Value) -> Result<Shell> {
     }
 }
 
+/// The kind of shell that a call uses.
+pub fn shell_kind(a: &Value, c: &ToolCtx) -> Option<healix_platform::shell::ShellKind> {
+    pick_shell(c, a).ok().map(|s| s.kind)
+}
+
 pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let script = s(a, "command");
     let (v, (commands, analyzed)) = match pick_shell(c, a) {

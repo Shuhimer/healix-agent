@@ -8,6 +8,7 @@ pub mod custom;
 pub mod external;
 pub mod find;
 pub mod hooks;
+pub mod grants;
 pub mod image;
 pub mod mcp;
 pub mod memory;
@@ -23,6 +24,7 @@ pub mod subagent;
 pub mod title;
 pub mod tool;
 pub mod tools;
+pub mod typed;
 pub mod ui;
 pub mod undo;
 

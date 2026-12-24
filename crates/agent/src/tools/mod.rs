@@ -1,12 +1,13 @@
 //! Built-in tools. Operational tools are registered by the `ops` crate.
 mod agent;
+mod approval;
 mod exec;
 pub(crate) mod files;
 mod net;
 pub mod plan;
 
 pub use exec::quote;
-pub use exec::{assess_exec, assess_shell};
+pub use exec::{assess_exec, assess_shell, shell_kind};
 pub use net::checked_client;
 
 use crate::tool::Registry;
@@ -16,7 +17,7 @@ pub const FILE_EDITS: &str = "file edits";
 
 pub fn register(r: &Registry) {
     for t in
-        files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()).chain([plan::tool()])
+        files::tools().into_iter().chain(exec::tools()).chain(net::tools()).chain(agent::tools()).chain([plan::tool(), approval::tool()])
     {
         r.add(t);
     }

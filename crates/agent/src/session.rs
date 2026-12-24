@@ -95,6 +95,8 @@ pub struct Live {
     pub plan: Option<String>,
     /// How long this turn has waited for people to read a plan.
     pub waited: Duration,
+    /// The list of operations that a tool waits for. It tells the answer.
+    pub proposing: Option<String>,
     /// The settings let `interactive` edit files without asking.
     pub auto_edits: bool,
 }
@@ -124,11 +126,16 @@ pub struct Turn {
     /// The session that a person sees.
     pub session: String,
     pub prompt: String,
+    /// A person gave this work. Schedules, monitors and other agents did not.
+    pub attended: bool,
+    /// Nobody answered a request for approval of this work, so further ones do
+    /// not hold it up. Subagents share it.
+    pub unanswered: Arc<AtomicBool>,
 }
 impl Turn {
     pub fn new(id: &str, session: &str, prompt: &str) -> Self {
         let prompt = healix_core::redact::redact(prompt).replace(char::is_control, " ");
-        Self { id: id.into(), session: session.into(), prompt: healix_core::text::fit(prompt.trim(), 80) }
+        Self { id: id.into(), session: session.into(), prompt: healix_core::text::fit(prompt.trim(), 80), attended: true, unanswered: Default::default() }
     }
 }
 

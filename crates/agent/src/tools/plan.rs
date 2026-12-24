@@ -39,7 +39,10 @@ pub fn tool() -> Tool {
         "interaction",
         PROPOSE,
         "While the session is planning: show the operator the complete plan and wait for their decision. Call it alone.",
-        json!({"plan": {"type": "string", "minLength": 1, "description": "The whole plan in Markdown"}}),
+        json!({
+            "plan": {"type": "string", "minLength": 1, "description": "The whole plan in Markdown"},
+            "approvals?": super::approval::calls("Calls of this plan that will need approval. After a yes the operator can approve them in advance"),
+        }),
     )
     .core()
     .in_order()
@@ -78,6 +81,11 @@ pub fn tool() -> Tool {
             _ = c.cancel.cancelled() => bail!("cancelled before the operator had decided. The session is still planning."),
         };
         c.session.live().waited += at.elapsed();
+        let calls = a["approvals"].as_array().filter(|c| answer == PlanAnswer::Agreed && !c.is_empty());
+        let approved = match calls {
+            Some(calls) => c.rt.propose_calls(&c, calls).await?,
+            None => String::new(),
+        };
         Ok(match answer {
             PlanAnswer::Agreed => {
                 let mode = match (c.session.permission(), c.session.live().accept_edits) {
@@ -85,7 +93,7 @@ pub fn tool() -> Tool {
                     (_, true) => "Carry it out now. Edits of files in the workspace are accepted; other changes may still need approval.",
                     _ => "Carry it out now. Changes may still need approval.",
                 };
-                ToolOutput::text(format!("The operator agreed to this plan. Planning has ended. {mode}"))
+                ToolOutput::text(format!("The operator agreed to this plan. Planning has ended. {mode}\n{approved}").trim_end())
             }
             PlanAnswer::Declined(why) if why.trim().is_empty() => ToolOutput::text(
                 "The operator did not agree to this plan and gave no reason. Planning goes on. Ask what should be different.",

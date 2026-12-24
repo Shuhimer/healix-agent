@@ -30,11 +30,7 @@ const MAX_CHANGES: i64 = 300;
 /// Keep a file as it is before `new` replaces it.
 pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &str) -> Result<i64> {
     let turn = c.session.live().turn.clone();
-    let turn = turn.unwrap_or_else(|| crate::session::Turn {
-        id: c.session.id.clone(),
-        session: c.session.id.clone(),
-        prompt: String::new(),
-    });
+    let turn = turn.unwrap_or_else(|| crate::session::Turn::new(&c.session.id, &c.session.id, ""));
     // A link stays; the file behind it changes.
     let real = real(p);
     let before = read(&real)?;

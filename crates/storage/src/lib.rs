@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/008_rewind.sql"),
     include_str!("migrations/009_planning.sql"),
     include_str!("migrations/010_short_results.sql"),
+    include_str!("migrations/011_grants.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
@@ -199,6 +200,8 @@ impl Db {
 
     // ---- approvals ----
 
+    /// Ask for one execution of exactly this action. If that is asked already,
+    /// it is the same request.
     #[allow(clippy::too_many_arguments)]
     pub fn request_approval(
         &self,
@@ -211,8 +214,15 @@ impl Db {
         reason: &str,
         ttl: Duration,
     ) -> Result<String> {
-        let id = new_id("apr");
         let expires = fmt_time(chrono::Utc::now() + ttl);
+        self.expire_approvals()?;
+        let open = "SELECT id FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending' LIMIT 1";
+        if let Some(r) = self.row(open, [session, fingerprint])? {
+            let id = r["id"].as_str().unwrap_or_default().to_string();
+            self.exec("UPDATE approvals SET expires_at=max(expires_at,?2) WHERE id=?1", [&id, &expires])?;
+            return Ok(id);
+        }
+        let id = new_id("apr");
         self.exec(
             "INSERT INTO approvals(id,session_id,incident_id,tool,args,risk,fingerprint,reason,requested_at,expires_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -411,6 +421,13 @@ impl Db {
             del("samples", "DELETE FROM samples WHERE at<?1", &ev)?;
             del("schedule_runs", "DELETE FROM schedule_runs WHERE started_at<?1 AND finished_at IS NOT NULL", &ev)?;
             del("notifications", "DELETE FROM notifications WHERE created_at<?1 AND status<>'pending'", &ev)?;
+            del("grant_lists", "DELETE FROM grant_lists WHERE created_at<?1 AND status<>'open'", &se)?;
+            del(
+                "grants",
+                "DELETE FROM grants WHERE created_at<?1 AND (withdrawn_at<?1 OR expires_at<?1 OR task_id IN
+                 (SELECT id FROM agent_tasks WHERE state IN ('completed','failed','cancelled')))",
+                &se,
+            )?;
             del("sessions", "DELETE FROM sessions WHERE updated_at<?1", &se)?;
             del("tool_executions", "DELETE FROM tool_executions WHERE started_at<?1", &se)?;
             let anchor: Option<String> = c
@@ -543,7 +560,9 @@ const JSON_COLUMNS: &[&str] = &[
     "depends_on",
     "evaluation",
     "hypotheses",
+    "items",
     "labels",
+    "operation",
     "overrides",
     "payload",
     "response",

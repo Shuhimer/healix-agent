@@ -1,0 +1,627 @@
+//! Approval in advance: what a person has decided about calls that have not
+//! come yet. The policy decides first. A grant only stands in for an answer.
+use crate::policy::{Assessment, Decision, Risk, normalize};
+use crate::runtime::{Runtime, fingerprint};
+use crate::session::Session;
+use crate::tool::{Tool, ToolCtx, opt};
+use crate::tools::FILE_EDITS;
+use crate::typed::{self, Command, plain};
+use crate::ui::AgentEvent;
+use anyhow::{Result, bail};
+use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex};
+use healix_platform::shell::ShellKind;
+use healix_storage::rusqlite::{self, params};
+use healix_storage::Db;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+/// How long a request stays open that nobody answered.
+const OPEN_DAYS: i64 = 7;
+/// How long a grant for the next work waits for it.
+const NEXT_HOURS: i64 = 24;
+/// Operations on one list.
+pub const MAX_ITEMS: usize = 50;
+
+/// A grant that still holds. `?1` is the time.
+const HOLDS: &str = "withdrawn_at IS NULL AND (expires_at IS NULL OR expires_at>?1) AND NOT EXISTS
+    (SELECT 1 FROM agent_tasks t WHERE t.id=g.task_id AND t.state IN ('completed','failed','cancelled'))";
+
+/// What a grant is compared with. Commands are only here as hashes, because
+/// they can contain secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Op {
+    /// `exec` and `shell` are the same for a plain command.
+    pub tool: String,
+    /// Of the call with all arguments.
+    fingerprint: String,
+    /// Of the command, the shell and the directory, without a time limit.
+    line: Option<String>,
+    /// Of the first word of the command, the first two and so on.
+    lead: Vec<String>,
+    /// How many of them similar commands share, and how that is shown.
+    prefix: Option<(usize, String)>,
+    scope: Option<String>,
+    /// The analysis knows all that it does.
+    certain: bool,
+    pub risk: Risk,
+    pub summary: String,
+    pub reason: String,
+}
+
+/// Programs that run whatever they are given.
+const ANY: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "cmd", "pwsh", "powershell", "python", "pypy", "perl", "ruby", "node",
+    "deno", "bun", "php", "lua", "osascript", "awk", "sed", "find", "ssh", "env", "sudo", "doas", "runas", "xargs",
+    "nice", "nohup", "time", "timeout", "stdbuf", "setsid", "ionice", "command", "exec", "eval", "watch", "parallel",
+];
+
+/// The words that similar commands begin with.
+fn prefix(argv: &[String]) -> Option<usize> {
+    let name = crate::command::base_name(argv.first()?);
+    if ANY.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) {
+        return None;
+    }
+    let sub = |i: usize| {
+        argv.get(i).is_some_and(|w| {
+            w.starts_with(|c: char| c.is_ascii_lowercase())
+                && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+        })
+    };
+    match argv.get(1).map(String::as_str) {
+        None => Some(1),
+        Some("exec" | "run") if matches!(name.as_str(), "docker" | "podman" | "kubectl") => None,
+        // The next word is what is run, or what it is done with.
+        Some("run" | "exec" | "compose" | "remote") => sub(2).then_some(3),
+        Some(_) if sub(1) => Some(2),
+        // Before the subcommand it could be any.
+        Some(w) if w.starts_with('-') => None,
+        Some(_) => Some(1),
+    }
+}
+
+impl Op {
+    pub fn of(ctx: &ToolCtx, tool: &Tool, args: &Value, a: &Assessment, risk: Risk, reason: &str) -> Self {
+        let ws = &ctx.session.workspace;
+        let runs = matches!(tool.name.as_str(), "exec" | "shell" | "process_start" | "terminal");
+        let empty = |k: &str| match &args[k] {
+            Value::Null => true,
+            Value::Object(o) => o.is_empty(),
+            v => v == "",
+        };
+        // Any of these can make something else of a harmless command.
+        let bare = runs && ["env", "stdin", "input"].into_iter().all(empty);
+        let cwd = normalize(&opt(args, "cwd").map_or_else(|| ws.clone(), |d| ctx.path(d)));
+        let script = a.script.as_deref().map(str::trim);
+        let hidden = script.is_some_and(|s| s.contains(['$', '<', '`']));
+        let certain = bare && a.analyzed && !a.commands.is_empty() && !hidden;
+        let line = bare.then(|| {
+            let words = match script {
+                None => a.commands.first().map(|c| c.1.clone()),
+                Some(s) => (crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix)).then(|| plain(s)).flatten(),
+            };
+            let what = match words {
+                Some(w) => json!(["argv", w]),
+                None => json!([script, args["shell"]]),
+            };
+            sha256_hex(json!([what, cwd]).to_string())
+        });
+        // Others beside it only read, such as `| tail`, and give it nothing.
+        let mut similar = None;
+        if certain
+            && risk <= Risk::R3
+            && cwd.starts_with(normalize(ws))
+            && let Some(((_, first), others)) = a.commands.split_first()
+            && others.iter().all(|(r, c)| {
+                *r <= Risk::R1 && !matches!(c.first().map(String::as_str), Some("cd" | "pushd" | "popd" | "chdir"))
+            })
+        {
+            similar = Some(first);
+        }
+        let lead = similar.into_iter().flat_map(|c| (1..=c.len().min(3)).map(|n| sha256_hex(json!(c[..n]).to_string())));
+        let prefix = similar.and_then(|c| prefix(c).map(|n| (n, format!("{} …", c[..n].join(" ")))));
+        let whole = a.scope.as_deref() == Some(FILE_EDITS) && risk > Risk::R2;
+        Self {
+            tool: if runs && matches!(tool.name.as_str(), "exec" | "shell") { "run".into() } else { tool.name.clone() },
+            fingerprint: fingerprint(&tool.name, args, ws),
+            line,
+            lead: lead.collect(),
+            prefix,
+            // The answer "always" does not cover high impact either.
+            scope: a.scope.clone().filter(|_| !runs && !whole && risk <= Risk::R3),
+            certain,
+            risk,
+            summary: healix_core::redact::redact(&a.summary),
+            reason: healix_core::redact::redact(reason),
+        }
+    }
+
+    /// Whether exactly this can be approved for more than one call.
+    pub fn grantable(&self) -> bool {
+        self.risk <= Risk::R3 || self.risk == Risk::R4 && self.certain
+    }
+    /// What a grant for similar operations covers, if there can be one.
+    pub fn similar(&self) -> Option<&str> {
+        self.prefix.as_ref().map(|p| p.1.as_str()).or(self.scope.as_deref())
+    }
+    fn covered_by(&self, g: &Op, covers: &str) -> bool {
+        if self.tool != g.tool || self.risk > g.risk {
+            return false;
+        }
+        match covers {
+            "exact" => {
+                self.grantable() && (self.fingerprint == g.fingerprint || self.line.is_some() && self.line == g.line)
+            }
+            "similar" => match &g.prefix {
+                Some((n, _)) => self.lead.get(n - 1).is_some_and(|l| g.lead.get(n - 1) == Some(l)),
+                None => self.scope.is_some() && self.scope == g.scope,
+            },
+            _ => false,
+        }
+    }
+    /// For people and programs. The rest is only for the comparison.
+    pub fn json(&self) -> Value {
+        json!({"tool": self.tool, "summary": self.summary, "risk": self.risk, "reason": self.reason,
+            "similar": self.similar(), "grantable": self.grantable()})
+    }
+}
+
+/// Who makes a call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Caller {
+    /// The session that a person sees.
+    pub session: String,
+    pub workspace: String,
+    pub task: Option<String>,
+    pub subagent: bool,
+    pub attended: bool,
+}
+
+impl Caller {
+    pub fn of(s: &Session) -> Self {
+        let turn = s.live().turn.clone();
+        Self {
+            session: turn.as_ref().map_or_else(|| s.id.clone(), |t| t.session.clone()),
+            workspace: place(&s.workspace),
+            attended: turn.as_ref().is_some_and(|t| t.attended),
+            task: turn.map(|t| t.id),
+            subagent: s.depth > 0,
+        }
+    }
+}
+
+pub fn place(workspace: &Path) -> String {
+    normalize(workspace).to_string_lossy().into_owned()
+}
+
+/// How far a grant reaches.
+pub const REACH: [&str; 3] = ["session", "subagents", "workspace"];
+
+#[derive(Debug, Clone)]
+pub enum Until {
+    /// The end of this work, or of the next one.
+    Work(Option<String>),
+    At(String),
+    Withdrawn,
+}
+
+pub struct New<'a> {
+    pub session: &'a str,
+    pub workspace: &'a str,
+    pub reach: &'a str,
+    pub covers: &'a str,
+    pub until: Until,
+    /// What led to it: `list`, `approval`, `command` or `prompt`.
+    pub source: &'a str,
+    pub by: &'a str,
+}
+
+/// Store a grant. The caller has made sure that a person wants it.
+pub fn add(db: &Db, host: &str, op: &Op, n: New) -> Result<Value> {
+    if !REACH.contains(&n.reach) {
+        bail!("reach must be session, subagents or workspace");
+    }
+    match n.covers {
+        "exact" if !op.grantable() => bail!("{} can only be approved each time: {}", op.summary, op.reason),
+        "similar" if op.similar().is_none() => bail!("there are no similar operations to {}", op.summary),
+        "exact" | "similar" => {}
+        _ => bail!("covers must be exact or similar"),
+    }
+    let (task, expires) = match n.until {
+        Until::Work(_) if n.reach == "workspace" => bail!("this work is part of one session; choose a time"),
+        Until::Work(Some(t)) => (Some(t), None),
+        Until::Work(None) => (Some(String::new()), Some(fmt_time(chrono::Utc::now() + chrono::Duration::hours(NEXT_HOURS)))),
+        Until::At(t) => match parse_time(&t) {
+            Some(t) if t > chrono::Utc::now() => (None, Some(fmt_time(t))),
+            _ => bail!("the time must be in the future"),
+        },
+        Until::Withdrawn => (None, None),
+    };
+    let id = new_id("grt");
+    db.exec(
+        "INSERT INTO grants(id,session_id,workspace,host,reach,task_id,tool,covers,fingerprint,operation,risk,summary,source,granted_by,created_at,expires_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            id, n.session, n.workspace, host, n.reach, task, op.tool, n.covers, op.fingerprint, serde_json::to_string(op)?,
+            op.risk.to_string(), op.summary, n.source, n.by, now(), expires
+        ],
+    )?;
+    let g = get(db, &id)?;
+    let detail = json!({"summary": op.summary, "covers": n.covers, "reach": n.reach, "until": g["until"], "source": n.source});
+    db.audit(&format!("user:{}", n.by), "grant.added", &id, &detail)?;
+    Ok(g)
+}
+
+fn public(mut g: Value) -> Value {
+    let op: Option<Op> = serde_json::from_value(g["operation"].clone()).ok();
+    g["similar"] = json!(op.as_ref().and_then(Op::similar).filter(|_| g["covers"] == "similar"));
+    g["until"] = match (&g["task_id"], &g["expires_at"]) {
+        (Value::String(_), _) => json!("work"),
+        (_, Value::Null) => json!("withdrawn"),
+        (_, t) => t.clone(),
+    };
+    if let Some(o) = g.as_object_mut() {
+        o.remove("operation");
+        o.remove("fingerprint");
+    }
+    g
+}
+
+/// Grants, the ones that hold first. Without a session, all.
+pub fn list(db: &Db, session: &str, workspace: &str, all: bool) -> Result<Vec<Value>> {
+    let sql = format!(
+        "SELECT * FROM (SELECT g.*, CASE WHEN withdrawn_at IS NOT NULL THEN 'withdrawn' WHEN {HOLDS} THEN 'active'
+           WHEN task_id IS NULL OR task_id='' THEN 'expired' ELSE 'done' END AS status FROM grants g)
+         WHERE (?2='' OR session_id=?2 OR reach='workspace' AND workspace=?3) AND (?4 OR status='active')
+         ORDER BY status='active' DESC, created_at DESC, id LIMIT 1000"
+    );
+    Ok(db.rows(&sql, params![now(), session, workspace, all])?.into_iter().map(public).collect())
+}
+
+pub fn get(db: &Db, id: &str) -> Result<Value> {
+    let mut v = list(db, "", "", true)?;
+    v.retain(|g| {
+        let own = g["id"].as_str().unwrap_or("");
+        own == id || id.len() >= 4 && own.ends_with(id)
+    });
+    match v.len() {
+        1 => Ok(v.remove(0)),
+        0 => bail!("no grant {id:?}"),
+        _ => bail!("{id:?} matches several grants"),
+    }
+}
+
+/// End a grant. False if it had ended before.
+pub fn withdraw(db: &Db, id: &str, by: &str) -> Result<bool> {
+    let sql = "UPDATE grants SET withdrawn_at=?2, withdrawn_by=?3 WHERE id=?1 AND withdrawn_at IS NULL";
+    let n = db.exec(sql, params![id, now(), by])?;
+    if n > 0 {
+        db.audit(&format!("user:{by}"), "grant.withdrawn", id, &Value::Null)?;
+    }
+    Ok(n > 0)
+}
+
+/// The session is gone, and with it what only counted there.
+pub fn forget(db: &Db, session: &str, by: &str) -> Result<()> {
+    for g in db.rows("SELECT id FROM grants WHERE session_id=?1 AND reach<>'workspace' AND withdrawn_at IS NULL", [session])? {
+        withdraw(db, g["id"].as_str().unwrap_or(""), by)?;
+    }
+    db.exec("UPDATE grant_lists SET status='closed' WHERE session_id=?1 AND status='open'", [session])?;
+    Ok(())
+}
+
+/// A person begins this work: it is the one that some grants waited for.
+pub fn begin(db: &Db, session: &str, task: &str) -> Result<()> {
+    db.exec(
+        "UPDATE grants SET task_id=?3, expires_at=NULL WHERE session_id=?2 AND task_id='' AND withdrawn_at IS NULL AND expires_at>?1",
+        params![now(), session, task],
+    )?;
+    Ok(())
+}
+
+/// The grant that covers this call, if there is one.
+pub fn find(db: &Db, host: &str, c: &Caller, op: &Op) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT id, covers, operation FROM grants g WHERE {HOLDS} AND workspace=?2 AND host=?3 AND tool=?4
+         AND (reach='workspace' OR session_id=?5 AND ?6 AND (reach='subagents' OR NOT ?7))
+         AND (task_id IS NULL OR task_id=?8) ORDER BY covers, created_at, id"
+    );
+    let p = params![now(), c.workspace, host, op.tool, c.session, c.attended, c.subagent, c.task];
+    let hit = db.rows(&sql, p)?.into_iter().find(|g| {
+        serde_json::from_value::<Op>(g["operation"].clone())
+            .is_ok_and(|o| op.covered_by(&o, g["covers"].as_str().unwrap_or("")))
+    });
+    Ok(hit.and_then(|g| g["id"].as_str().map(String::from)))
+}
+
+/// Use a grant for one call, unless it has ended at this moment.
+pub fn take(db: &Db, id: &str) -> Result<bool> {
+    let sql = format!("UPDATE grants AS g SET uses=uses+1, last_used=?1 WHERE id=?2 AND {HOLDS}");
+    Ok(db.exec(&sql, params![now(), id])? > 0)
+}
+
+// ---- lists to choose from ----
+
+/// Put operations on the open list of a session, or begin one.
+pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Result<Value> {
+    let id = db.tx(|c| {
+        let open = c.query_row(
+            "SELECT id, items FROM grant_lists WHERE session_id=?1 AND status='open'",
+            [session],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        );
+        let (id, mut items) = match open {
+            Ok((id, items)) => (id, serde_json::from_str::<Vec<Value>>(&items)?),
+            Err(rusqlite::Error::QueryReturnedNoRows) => (new_id("lst"), vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut n = items.iter().filter_map(|i| i["n"].as_u64()).max().unwrap_or(0);
+        for mut i in new {
+            let same = |x: &Value| x["op"]["fingerprint"] == i["op"]["fingerprint"];
+            if let Some(old) = items.iter_mut().find(|x| same(x)) {
+                // It waits now, and was only expected before.
+                if !i["approval"].is_null() {
+                    old["approval"] = i["approval"].take();
+                }
+            } else if items.len() < MAX_ITEMS {
+                n += 1;
+                i["n"] = json!(n);
+                items.push(i);
+            }
+        }
+        let items = json!(items).to_string();
+        c.execute(
+            "INSERT INTO grant_lists(id,session_id,task_id,items,fingerprint,created_at) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id, items=excluded.items, fingerprint=excluded.fingerprint, answer=NULL",
+            params![id, session, task, items, sha256_hex(format!("{id}\n{items}").as_bytes()), now()],
+        )?;
+        Ok(id)
+    })?;
+    db.row("SELECT * FROM grant_lists WHERE id=?1", [id])?.ok_or_else(|| anyhow::anyhow!("the list is gone"))
+}
+
+/// The open list of a session, without what was decided elsewhere meanwhile.
+pub fn open_list(db: &Db, session: &str) -> Result<Option<Value>> {
+    let Some(mut l) = db.row("SELECT * FROM grant_lists WHERE session_id=?1 AND status='open'", [session])? else {
+        return Ok(None);
+    };
+    let mut items = l["items"].as_array().cloned().unwrap_or_default();
+    items.retain(|i| match i["approval"].as_str() {
+        Some(a) => db.approval_status(a).is_ok_and(|s| s == "pending"),
+        None => true,
+    });
+    if items.is_empty() {
+        db.exec("UPDATE grant_lists SET status='closed' WHERE id=?1 AND status='open'", [l["id"].as_str()])?;
+        return Ok(None);
+    }
+    l["items"] = json!(items);
+    Ok(Some(l))
+}
+
+/// A list as people see it.
+pub fn shown(l: &Value) -> Value {
+    let items = l["items"].as_array().into_iter().flatten().map(|i| {
+        let mut v = serde_json::from_value::<Op>(i["op"].clone()).map_or(Value::Null, |o| o.json());
+        for k in ["n", "why", "approval"] {
+            v[k] = i[k].clone();
+        }
+        // Only this one call can be approved.
+        if i["once"] == true {
+            (v["grantable"], v["similar"]) = (json!(false), Value::Null);
+        }
+        v
+    });
+    json!({"id": l["id"], "session": l["session_id"], "task": l["task_id"], "fingerprint": l["fingerprint"],
+        "items": items.collect::<Vec<_>>(), "created_at": l["created_at"]})
+}
+
+/// Whether somebody may be there who can answer a list: a person gave this
+/// work in a program that can show one.
+fn followed(db: &Db, c: &Caller) -> Result<bool> {
+    Ok(c.attended
+        && !c.subagent
+        && db.count(
+            "SELECT count(*) FROM agent_tasks WHERE id=?1 AND background=0 AND json_extract(overrides,'$.typed') IS NOT NULL",
+            [&c.task],
+        )? > 0)
+}
+
+/// What people typed for a piece of work, in that order.
+fn typed_for(db: &Db, task: &str) -> Result<Vec<String>> {
+    let rows = db.rows(
+        "SELECT json_extract(overrides,'$.typed') AS text FROM agent_tasks WHERE id=?1 OR started=1 AND result='joined task '||?1
+         ORDER BY id<>?1, started_at, created_at, id",
+        [task],
+    )?;
+    Ok(rows.iter().filter_map(|r| r["text"].as_str().map(String::from)).collect())
+}
+
+impl Runtime {
+    /// The grant for a call that the policy would ask about.
+    pub(crate) fn granted(&self, ctx: &ToolCtx, op: &Op, args: &Value) -> Result<Option<String>> {
+        let c = Caller::of(&ctx.session);
+        let host = &self.host.hostname;
+        if let Some(g) = find(&self.db, host, &c, op)? {
+            return Ok(Some(g));
+        }
+        let Some(task) = c.task.as_deref().filter(|_| c.attended && !c.subagent) else { return Ok(None) };
+        if op.tool != "run" || !op.certain || !op.grantable() || opt(args, "cwd").is_some_and(|d| place(&ctx.path(d)) != c.workspace) {
+            return Ok(None);
+        }
+        let script = opt(args, "command");
+        let argv = match script {
+            Some(s) => plain(s).filter(|_| crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix)),
+            None => {
+                let first = opt(args, "program").unwrap_or("").to_string();
+                Some(std::iter::once(first).chain(crate::tool::strings(args, "args")).collect())
+            }
+        };
+        if !typed::named(&typed_for(&self.db, task)?, &Command { script, argv: &argv.unwrap_or_default() }) {
+            return Ok(None);
+        }
+        // Whoever withdrew it does not want it again in this work.
+        let known = "SELECT count(*) FROM grants WHERE task_id=?1 AND source='prompt' AND json_extract(operation,'$.line')=?2";
+        if self.db.count(known, params![task, op.line])? > 0 {
+            return Ok(None);
+        }
+        let by = healix_platform::sys::username();
+        let n = New {
+            session: &c.session,
+            workspace: &c.workspace,
+            reach: "session",
+            covers: "exact",
+            until: Until::Work(Some(task.into())),
+            source: "prompt",
+            by: &by,
+        };
+        Ok(add(&self.db, host, op, n)?["id"].as_str().map(String::from))
+    }
+
+    /// Right before a call with a grant begins: everything may have changed
+    /// since it was looked at. Says why it must not run.
+    pub(crate) fn start_granted(&self, ctx: &ToolCtx, tool: &Tool, args: &Value, exec: &str) -> Result<Option<String>> {
+        let s = &ctx.session;
+        let a = tool.assessment(args, ctx);
+        let no = |why: &str| Ok(Some(format!("NOT EXECUTED: {why}. Go on with work that needs no approval.")));
+        let op = match self.judge(s, tool, &a) {
+            Decision::Allow => return Ok(None),
+            Decision::Deny { reason } => return no(&reason),
+            Decision::Ask { always: true, .. } => return no("this has to be asked about each time now"),
+            Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason),
+        };
+        let grant = match find(&self.db, &self.host.hostname, &Caller::of(s), &op)? {
+            Some(g) if take(&self.db, &g)? => g,
+            _ => return no("the approval in advance for it has ended"),
+        };
+        self.db.exec("UPDATE tool_executions SET grant_id=?2 WHERE id=?1", params![exec, grant])?;
+        let summary = healix_core::redact::redact(&a.summary);
+        self.db.audit(&ctx.actor(), "grant.used", &grant, &json!({"tool": tool.name, "summary": summary, "risk": a.risk}))?;
+        let g = get(&self.db, &grant)?;
+        let source = g["source"].as_str().unwrap_or("").to_string();
+        ctx.ui.event(AgentEvent::Granted { grant, summary, source });
+        Ok(None)
+    }
+
+    /// Nobody answered: the request stays open and goes on the list of the
+    /// session, and the work goes on without it.
+    pub(crate) fn defer(&self, ctx: &ToolCtx, id: &str, op: &Op, once: bool, first: bool) -> Result<String> {
+        let until = fmt_time(chrono::Utc::now() + chrono::Duration::days(OPEN_DAYS));
+        self.db.exec(
+            "UPDATE approvals SET status='pending', expires_at=?2, context=json_set(context,'$.deferred',json('true'))
+             WHERE id=?1 AND status IN ('pending','expired')",
+            params![id, until],
+        )?;
+        let c = Caller::of(&ctx.session);
+        if let Some(t) = &ctx.session.live().turn {
+            t.unanswered.store(true, Ordering::SeqCst);
+        }
+        let item = json!({"op": op, "approval": id, "once": once || !op.grantable(), "why": ""});
+        let list = offer(&self.db, &c.session, c.task.as_deref(), vec![item])?;
+        ctx.ui.event(AgentEvent::Proposed { list: list["id"].as_str().unwrap_or("").into(), waits: false });
+        Ok(format!(
+            "NOT APPROVED: nobody {} request {id}. It stays open and stands on the list of the operator, and you are told \
+             when they have decided. Continue with work that needs no approval and report what is waiting.",
+            if first { "has decided on" } else { "is there to decide on" }
+        ))
+    }
+
+    /// Work out what of the calls that the model expects needs approval, and
+    /// let a person choose from it.
+    pub(crate) async fn propose_calls(&self, ctx: &ToolCtx, calls: &[Value]) -> Result<String> {
+        let c = Caller::of(&ctx.session);
+        let (mut items, mut said) = (vec![], vec![]);
+        for call in calls.iter().take(MAX_ITEMS) {
+            let name = call["tool"].as_str().unwrap_or("");
+            let args = &call["arguments"];
+            let Some(tool) = self.registry.get(name, &ctx.session.workspace) else {
+                said.push(format!("- there is no tool {name:?}"));
+                continue;
+            };
+            if let Err(e) = tool.validate(args) {
+                said.push(format!("- {name}: invalid arguments: {e}"));
+                continue;
+            }
+            let a = tool.assessment(args, ctx);
+            let about = healix_core::text::fit(&healix_core::redact::redact(&a.summary), 200);
+            let (risk, reason) = match self.judge(&ctx.session, &tool, &a) {
+                _ if !self.tool_allowed(&ctx.session, &tool.name) => {
+                    said.push(format!("- {about}: not available in this session"));
+                    continue;
+                }
+                Decision::Allow => {
+                    said.push(format!("- {about}: needs no approval"));
+                    continue;
+                }
+                Decision::Deny { reason } => {
+                    said.push(format!("- {about}: DENIED by policy: {reason}"));
+                    continue;
+                }
+                Decision::Ask { always: true, reason, .. } => {
+                    said.push(format!("- {about}: is asked about each time: {reason}"));
+                    continue;
+                }
+                Decision::Ask { risk, reason, .. } => (risk, reason),
+            };
+            let op = Op::of(ctx, &tool, args, &a, risk, &reason);
+            if !op.grantable() {
+                said.push(format!("- {about}: can only be approved when it is called: {reason}"));
+            } else if healix_core::text::unseen(&op.summary).is_some() {
+                said.push(format!("- {about}: has characters that the operator would not see"));
+            } else if self.granted(ctx, &op, args)?.is_some() {
+                said.push(format!("- {about}: is approved already"));
+            } else {
+                let why = healix_core::redact::redact(call["reason"].as_str().unwrap_or(""));
+                let why = healix_core::text::strip_ansi(&why).replace(char::is_control, " ");
+                items.push(json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false}));
+            }
+        }
+        if items.is_empty() {
+            return Ok(format!("Nothing was put on the list.\n{}", said.join("\n")));
+        }
+        let list = offer(&self.db, &c.session, c.task.as_deref(), items)?;
+        let id = list["id"].as_str().unwrap_or("").to_string();
+        let unanswered = ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(Ordering::SeqCst));
+        let waits = !unanswered && followed(&self.db, &c)?;
+        if waits {
+            ctx.session.live().proposing = Some(id.clone());
+        }
+        ctx.ui.event(AgentEvent::Proposed { list: id.clone(), waits });
+        let answer = if waits { self.wait_for_list(ctx, &id).await } else { Ok(None) };
+        ctx.session.live().proposing = None;
+        said.insert(0, match answer? {
+            Some(a) => a,
+            None => "The list was put before the operator, and nobody has decided on it yet. You are told when they do. \
+                     Go on with the work: what needs approval is asked about when you call it."
+                .into(),
+        });
+        Ok(said.join("\n"))
+    }
+
+    async fn wait_for_list(&self, ctx: &ToolCtx, id: &str) -> Result<Option<String>> {
+        let began = tokio::time::Instant::now();
+        let limit = std::time::Duration::from_secs(self.config.policy.approval_timeout_secs);
+        let answer = loop {
+            if let Some(l) = self.db.row("SELECT status, answer FROM grant_lists WHERE id=?1", [id])? {
+                if let Some(a) = l["answer"].as_str() {
+                    break Some(a.to_string());
+                }
+                if l["status"] != "open" {
+                    break Some("The operator has decided on these elsewhere.".into());
+                }
+            }
+            if began.elapsed() >= limit {
+                if let Some(t) = &ctx.session.live().turn {
+                    t.unanswered.store(true, Ordering::SeqCst);
+                }
+                break None;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+                _ = ctx.cancel.cancelled() => bail!("cancelled before the operator had decided on the list"),
+            }
+        };
+        ctx.session.live().waited += began.elapsed();
+        Ok(answer)
+    }
+}

@@ -37,6 +37,14 @@ impl Serialize for Risk {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for Risk {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let n = s.strip_prefix('R').and_then(|n| n.parse().ok()).filter(|n| *n <= 5);
+        n.map(Risk).ok_or_else(|| serde::de::Error::custom("no risk class"))
+    }
+}
+
 /// What a tool call would do, as determined by the tool from its arguments.
 #[derive(Debug, Clone)]
 pub struct Assessment {

@@ -1,8 +1,9 @@
 //! The agent loop.
 use crate::context;
 use crate::external::External;
+use crate::grants::Op;
 use crate::mcp::Mcp;
-use crate::policy::{Decision, PolicyEngine, READ_ONLY, Risk};
+use crate::policy::{Assessment, Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
@@ -20,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -114,7 +115,7 @@ struct Prepared {
     outcome: Prep,
 }
 enum Prep {
-    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String },
+    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String, granted: bool },
     Answer(ToolOutput),
 }
 
@@ -290,6 +291,10 @@ impl Runtime {
             let ok = refused.is_none();
             if ui.settle(&id, refused.as_deref()) && ok {
                 self.attach_all(task, s, (&id, &text), ui, cancel).await;
+                // Somebody is there again.
+                if let Some(t) = &s.live().turn {
+                    t.unanswered.store(false, SeqCst);
+                }
                 any = true;
             }
         }
@@ -782,10 +787,7 @@ impl Runtime {
             )
         };
         // Asked anew each time, because the answer may change meanwhile.
-        let judge = || match s.planning() {
-            true => self.policy.decide_planning(&tool.name, &a, &s.workspace),
-            false => self.policy.decide(&tool.name, &a, s.permission(), &s.workspace),
-        };
+        let judge = || self.judge(s, &tool, &a);
         let decision = if self.tool_allowed(s, &tool.name) {
             judge()
         } else {
@@ -799,16 +801,22 @@ impl Runtime {
             self.hooks(s, "PreToolUse", &tool.name, Some(&a), input, ui, cancel).await.verdict
         };
         let decision = self.policy.conclude(decision, hook, a.risk);
+        let mut granted = false;
         let denied = match decision {
             Decision::Allow => None,
             Decision::Deny { reason } => Some(refusal(&reason, s)),
             Decision::Ask { risk, reason, always } => {
+                let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason);
                 let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
                 let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
                 if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                     None
                 } else {
-                    self.ask_operator(&ctx, &tool, &call.arguments, risk, &summary, &reason, scope).await?
+                    granted = !always && self.granted(&ctx, &op, &call.arguments)?.is_some();
+                    match granted {
+                        true => None,
+                        false => self.ask_operator(&ctx, &tool, &call.arguments, &op, always, scope).await?,
+                    }
                 }
             }
         };
@@ -835,21 +843,28 @@ impl Runtime {
             summary: summary.clone(),
             risk: a.risk.to_string(),
         });
-        Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary } })
+        Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted } })
+    }
+
+    /// What the policy says about a call at this moment.
+    pub(crate) fn judge(&self, s: &Session, tool: &Tool, a: &Assessment) -> Decision {
+        match s.planning() {
+            true => self.policy.decide_planning(&tool.name, a, &s.workspace),
+            false => self.policy.decide(&tool.name, a, s.permission(), &s.workspace),
+        }
     }
 
     /// Obtain an operator's decision. `None` means approved.
-    #[allow(clippy::too_many_arguments)]
     async fn ask_operator(
         &self,
         ctx: &ToolCtx,
         tool: &Tool,
         args: &Value,
-        risk: Risk,
-        summary: &str,
-        reason: &str,
+        op: &Op,
+        always: bool,
         scope: Option<String>,
     ) -> Result<Option<String>> {
+        let (risk, summary, reason) = (op.risk, op.summary.as_str(), op.reason.as_str());
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
         if self.db.consume_approval(&fp)? {
             return Ok(None);
@@ -882,7 +897,9 @@ impl Runtime {
             healix_platform::sys::with_deadline(limit, &ctx.cancel, work).await.ok().flatten().map(|d| redact(&d))
         };
         let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
-            "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some()});
+            "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some(),
+            "operation": (!always).then_some(op), "caller": crate::grants::Caller::of(&ctx.session),
+            "grantable": !always && op.grantable(), "similar": op.similar().filter(|_| !always)});
         self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
         let me = healix_platform::sys::username();
         let answer = tokio::select! {
@@ -913,6 +930,9 @@ impl Runtime {
             risk: risk.to_string(),
             reason: reason.into(),
         });
+        if ctx.session.live().turn.as_ref().is_some_and(|t| t.unanswered.load(SeqCst)) {
+            return Ok(Some(self.defer(ctx, &id, op, always, false)?));
+        }
         // Wait for a decision made elsewhere, e.g. `approval approve`.
         loop {
             tokio::select! {
@@ -933,11 +953,7 @@ impl Runtime {
                     return Ok(None);
                 }
                 "denied" => return Ok(Some("DENIED by the operator.".into())),
-                _ => {
-                    return Ok(Some(format!(
-                        "NOT APPROVED: nobody decided request {id} in time. Continue with work that needs no approval and report what is waiting."
-                    )));
-                }
+                _ => return Ok(Some(self.defer(ctx, &id, op, always, true)?)),
             }
         }
     }
@@ -952,7 +968,25 @@ impl Runtime {
         let work = std::mem::take(batch).into_iter().map(|p| async move {
             let out = match p.outcome {
                 Prep::Answer(o) => o,
-                Prep::Run { tool, exec_id, summary, .. } => {
+                Prep::Run { tool, exec_id, summary, granted, .. } => {
+                    if granted
+                        && let Some(why) =
+                            self.start_granted(&self.ctx(s, ui, cancel, &p.call), &tool, &p.call.arguments, &exec_id)?
+                    {
+                        let sql = "UPDATE tool_executions SET status='denied', finished_at=?2 WHERE id=?1";
+                        self.db.exec(sql, params![exec_id, now()])?;
+                        ui.event(AgentEvent::ToolFinished {
+                            call_id: p.call.id.clone(),
+                            tool: tool.name.clone(),
+                            ok: false,
+                            preview: why.clone(),
+                            lines: 1,
+                            brief: String::new(),
+                            diff: false,
+                            duration_ms: 0,
+                        });
+                        return Ok((p.call, ToolOutput::text(why).error(true)));
+                    }
                     self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await?
                 }
             };
