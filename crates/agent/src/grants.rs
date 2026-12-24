@@ -45,77 +45,127 @@ pub struct Op {
     scope: Option<String>,
     /// The analysis knows all that it does.
     certain: bool,
+    /// Of the files that it names, if it may run what is in them.
+    files: Option<String>,
+    /// Of high impact, and it may read more by itself than what it names.
+    pub loads: bool,
     pub risk: Risk,
     pub summary: String,
     pub reason: String,
 }
 
-/// Programs that run whatever they are given.
-const ANY: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "ksh",
-    "cmd",
-    "pwsh",
-    "powershell",
-    "python",
-    "pypy",
-    "perl",
-    "ruby",
-    "node",
-    "deno",
-    "bun",
-    "php",
-    "lua",
-    "osascript",
-    "awk",
-    "sed",
-    "find",
-    "ssh",
-    "env",
-    "sudo",
-    "doas",
-    "runas",
-    "xargs",
-    "nice",
-    "nohup",
-    "time",
-    "timeout",
-    "stdbuf",
-    "setsid",
-    "ionice",
-    "command",
-    "exec",
-    "eval",
-    "watch",
-    "parallel",
+/// Programs whose files are only data for them.
+const DATA: &[&str] = &["touch", "mkdir", "cp", "mv", "ln", "chmod", "chown", "chgrp"];
+/// Of high impact, but they do no more than what they are told.
+const PLAIN: &[&str] = &[
+    "rm",
+    "rmdir",
+    "shred",
+    "dd",
+    "del",
+    "erase",
+    "rd",
+    "shutdown",
+    "reboot",
+    "halt",
+    "poweroff",
+    "userdel",
+    "useradd",
+    "usermod",
+    "groupdel",
+    "umount",
+    "swapoff",
+    "systemctl",
+];
+/// More of a file is not read for each call.
+const MAX_FILE: u64 = 16 << 20;
+
+/// Programs for which there are similar ones, by their first word or two, and
+/// the options with which they would do something else. Whatever starts other
+/// programs has none, and nobody can list all that do.
+type Similar = (&'static str, &'static [&'static str], &'static [&'static str]);
+const SIMILAR: &[Similar] = &[
+    ("touch", &[], &[]),
+    ("mkdir", &[], &[]),
+    ("git", &["add", "branch", "commit", "stash", "switch", "tag"], &[]),
+    ("cargo", &["add", "build", "check", "clippy", "doc", "fmt", "test"], &["--config", "--manifest-path", "-C", "-Z"]),
 ];
 
-/// The words that similar commands begin with.
+/// How many words similar commands begin with.
 fn prefix(argv: &[String]) -> Option<usize> {
-    let name = crate::command::base_name(argv.first()?);
-    if ANY.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) {
+    let (_, subs, not) = SIMILAR.iter().find(|s| argv.first().is_some_and(|a| a == s.0))?;
+    if argv.iter().any(|w| not.iter().any(|n| w.starts_with(n))) {
         return None;
     }
-    let sub = |i: usize| {
-        argv.get(i).is_some_and(|w| {
-            w.starts_with(|c: char| c.is_ascii_lowercase())
-                && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
-        })
-    };
-    match argv.get(1).map(String::as_str) {
-        None => Some(1),
-        Some("exec" | "run") if matches!(name.as_str(), "docker" | "podman" | "kubectl") => None,
-        // The next word is what is run, or what it is done with.
-        Some("run" | "exec" | "compose" | "remote") => sub(2).then_some(3),
-        Some(_) if sub(1) => Some(2),
-        // Before the subcommand it could be any.
-        Some(w) if w.starts_with('-') => None,
-        Some(_) => Some(1),
+    match subs.is_empty() {
+        true => Some(1),
+        false => argv.get(1).filter(|w| subs.contains(&w.as_str())).map(|_| 2),
     }
+}
+
+/// Whether a shell makes other words of this than those that are read.
+fn expands(script: &str, posix: bool) -> bool {
+    let mut quote = None;
+    script.chars().any(|c| match quote {
+        // A backslash can hide where the quotes end.
+        _ if c == '\\' && posix => true,
+        Some(q) => {
+            if c == q {
+                quote = None;
+            }
+            false
+        }
+        None if posix && matches!(c, '\'' | '"') => {
+            quote = Some(c);
+            false
+        }
+        None => matches!(c, '*' | '?' | '[' | '{' | '~') || !posix && matches!(c, '%' | '^'),
+    })
+}
+
+/// What is in the files that a command names, for one that may run them. Nothing
+/// if that cannot be known.
+fn contents(ctx: &ToolCtx, a: &Assessment, cwd: &Path, all: bool) -> Option<String> {
+    let ws = &ctx.session.workspace;
+    let (mut bases, mut here) = (vec![cwd.to_path_buf(), ws.clone()], cwd.to_path_buf());
+    let mut words: Vec<&str> = vec![];
+    for (_, c) in &a.commands {
+        let Some((first, rest)) = c.split_first() else { continue };
+        words.push(first);
+        if let ("cd" | "pushd", Some(d)) = (first.as_str(), rest.last()) {
+            here = crate::tool::resolve(&here, d);
+            bases.push(here.clone());
+        }
+        if all || !DATA.contains(&first.as_str()) {
+            words.extend(rest.iter().map(String::as_str));
+        }
+    }
+    let mut paths: std::collections::BTreeSet<_> =
+        if all { a.mentions.iter().cloned().collect() } else { Default::default() };
+    for w in words {
+        let value = w.split_once('=').map(|w| w.1);
+        // Such as -fx.sql and -d @x.json
+        let short = w.strip_prefix('-').and_then(|w| w.char_indices().nth(1).map(|(i, _)| &w[i..]));
+        for w in [Some(w), value, short].into_iter().flatten() {
+            let w = w.trim_start_matches('@');
+            paths.extend(bases.iter().filter(|_| !w.is_empty()).map(|b| crate::tool::resolve(b, w)));
+        }
+    }
+    let mut out = vec![];
+    for p in paths {
+        let Ok(m) = std::fs::metadata(&p) else { continue };
+        let name = p.to_string_lossy().into_owned();
+        if m.is_file() {
+            let body = if m.len() <= MAX_FILE { std::fs::read(&p).ok()? } else { return None };
+            out.push((name, sha256_hex(body)));
+        } else if !m.is_dir() {
+            if !p.starts_with("/dev") {
+                return None;
+            }
+            out.push((name, String::new()));
+        }
+    }
+    Some(sha256_hex(json!(out).to_string()))
 }
 
 impl Op {
@@ -132,11 +182,18 @@ impl Op {
         let cwd = normalize(&opt(args, "cwd").map_or_else(|| ws.clone(), |d| ctx.path(d)));
         let script = a.script.as_deref().map(str::trim);
         let hidden = script.is_some_and(|s| s.contains(['$', '<', '`']));
-        let certain = bare && a.analyzed && !a.commands.is_empty() && !hidden;
+        let posix = script.is_some() && crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix);
+        let named = risk < Risk::R4 || !script.is_some_and(|s| expands(s, posix));
+        let certain = bare && a.analyzed && !a.commands.is_empty() && !hidden && named;
+        let files = match runs && risk >= Risk::R3 {
+            true => contents(ctx, a, &cwd, risk >= Risk::R4 || hidden),
+            false => Some(String::new()),
+        };
+        let plain_one = |c: &[String]| c.first().is_some_and(|p| [DATA, PLAIN].iter().any(|l| l.contains(&p.as_str())));
         let line = bare.then(|| {
             let words = match script {
                 None => a.commands.first().map(|c| c.1.clone()),
-                Some(s) => (crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix)).then(|| plain(s)).flatten(),
+                Some(s) => posix.then(|| plain(s)).flatten(),
             };
             let what = match words {
                 Some(w) => json!(["argv", w]),
@@ -169,15 +226,21 @@ impl Op {
             // The answer "always" does not cover high impact either.
             scope: a.scope.clone().filter(|_| !runs && !whole && risk <= Risk::R3),
             certain,
+            files,
+            loads: runs && risk >= Risk::R4 && a.commands.iter().any(|(r, c)| *r > Risk::R1 && !plain_one(c)),
             risk,
             summary: healix_core::redact::redact(&a.summary),
             reason: healix_core::redact::redact(reason),
         }
     }
 
+    /// What was in the files that it names.
+    pub fn files(&self) -> Option<&str> {
+        self.files.as_deref()
+    }
     /// Whether exactly this can be approved for more than one call.
     pub fn grantable(&self) -> bool {
-        self.risk <= Risk::R3 || self.risk == Risk::R4 && self.certain
+        self.files.is_some() && (self.risk <= Risk::R3 || self.risk == Risk::R4 && self.certain)
     }
     /// What a grant for similar operations covers, if there can be one.
     pub fn similar(&self) -> Option<&str> {
@@ -189,7 +252,9 @@ impl Op {
         }
         match covers {
             "exact" => {
-                self.grantable() && (self.fingerprint == g.fingerprint || self.line.is_some() && self.line == g.line)
+                self.grantable()
+                    && self.files == g.files
+                    && (self.fingerprint == g.fingerprint || self.line.is_some() && self.line == g.line)
             }
             "similar" => match &g.prefix {
                 Some((n, _)) => self.lead.get(n - 1).is_some_and(|l| g.lead.get(n - 1) == Some(l)),
@@ -201,7 +266,7 @@ impl Op {
     /// For people and programs. The rest is only for the comparison.
     pub fn json(&self) -> Value {
         json!({"tool": self.tool, "summary": self.summary, "risk": self.risk, "reason": self.reason,
-            "similar": self.similar(), "grantable": self.grantable()})
+            "similar": self.similar(), "grantable": self.grantable(), "loads": self.loads})
     }
 }
 
@@ -280,6 +345,9 @@ pub fn add_in(c: &rusqlite::Connection, host: &str, op: &Op, n: New) -> Result<S
             Some(t) if t > chrono::Utc::now() => (None, Some(fmt_time(t))),
             _ => bail!("the time must be in the future"),
         },
+        Until::Withdrawn if op.loads => {
+            bail!("{} can read files that are not compared; choose this work or a time", op.summary)
+        }
         Until::Withdrawn => (None, None),
     };
     let id = new_id("grt");
@@ -416,6 +484,7 @@ pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Res
         for mut i in new {
             let same = |x: &Value| x["op"]["fingerprint"] == i["op"]["fingerprint"];
             if let Some(old) = items.iter_mut().find(|x| same(x)) {
+                old["op"] = i["op"].take();
                 // It waits now, and was only expected before.
                 if !i["approval"].is_null() {
                     old["approval"] = i["approval"].take();
@@ -755,19 +824,82 @@ mod tests {
     fn similar_ones_begin_with_what_is_done() {
         for (c, n) in [
             ("cargo test --all", Some(2)),
-            ("npm run build", Some(3)),
-            ("npm run", None),
-            ("docker compose up -d", Some(3)),
-            ("make", Some(1)),
-            ("./deploy.sh ./prod", Some(1)),
+            ("cargo test --config x", None),
+            ("cargo publish", None),
+            ("cargo run", None),
+            ("cargo", None),
+            ("git commit -m x", Some(2)),
             ("git -C /other push", None),
-            ("docker run x", None),
-            ("python3.12 x.py", None),
-            ("/bin/bash x.sh", None),
-            ("sudo make", None),
+            ("git push --receive-pack=x", None),
+            ("touch a", Some(1)),
+            ("./touch a", None),
+            ("make", None),
+            ("./deploy.sh ./prod", None),
         ] {
             assert_eq!(prefix(&words(c)), n, "{c}");
         }
+        for c in [
+            "npm run build",
+            "npm exec x",
+            "npx x",
+            "pnpm dlx x",
+            "yarn run x",
+            "bun x y",
+            "uv run x",
+            "poetry run x",
+            "pipenv run x",
+            "bundle exec x",
+            "busybox sh",
+            "flock l x",
+            "strace x",
+            "systemd-run x",
+            "env x",
+            "nice x",
+            "timeout 1 x",
+            "xargs x",
+            "watch x",
+            "sudo make",
+            "doas x",
+            "ssh h x",
+            "docker exec c x",
+            "docker run x",
+            "docker compose up -d",
+            "kubectl exec p x",
+            "python3.12 x.py",
+            "/bin/bash x.sh",
+            "find . -exec x",
+            "awk x",
+            "unshare x",
+            "chroot / x",
+            "gdb x",
+            "just x",
+            "mise exec x",
+            "nix run x",
+            "go run x",
+        ] {
+            assert_eq!(prefix(&words(c)), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_makes_other_words_is_seen() {
+        for s in [
+            "rm *",
+            "rm a?",
+            "rm [ab]",
+            "rm {a,b}",
+            "rm ~/x",
+            "rm a'b'*",
+            "rm a\\ b",
+            "rm \"a\\\"*\"",
+            "rm 'a' \"b\" *",
+        ] {
+            assert!(expands(s, true), "{s}");
+        }
+        for s in ["rm -rf build", "rm '*' \"[a]\" '~'", "rm \"it's\" b"] {
+            assert!(!expands(s, true), "{s}");
+        }
+        assert!(expands("del '*'", false) && expands("del %X%", false) && !expands("del C:\\x", false));
     }
 
     /// Between the look at a grant and the start of the call.

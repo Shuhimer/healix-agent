@@ -883,7 +883,7 @@ impl Runtime {
         let fp = fingerprint(&tool.name, args, &ctx.session.workspace);
         let caller = crate::grants::Caller::of(&ctx.session);
         let task = caller.task.as_deref().unwrap_or("");
-        if self.db.use_late_approval(&fp, &caller.session, caller.attended, task)? {
+        if self.db.use_late_approval(&fp, &caller.session, caller.attended, task, op.files())? {
             return Ok(Answer::Yes);
         }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
@@ -916,7 +916,7 @@ impl Runtime {
         let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
             "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some(),
             "operation": (!always).then_some(op), "caller": caller,
-            "grantable": !always && op.grantable(), "similar": op.similar().filter(|_| !always)});
+            "grantable": !always && op.grantable(), "loads": op.loads, "files": op.files(), "similar": op.similar().filter(|_| !always)});
         self.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, context.to_string()])?;
         let me = healix_platform::sys::username();
         let answer = tokio::select! {

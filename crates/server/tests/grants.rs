@@ -248,6 +248,111 @@ async fn high_impact_only_by_name_and_forbidden_never() {
 }
 
 #[tokio::test]
+async fn what_a_shell_would_change_is_not_named() {
+    let commands = ["rm -rf *", "rm -rf build/?", "rm -rf [ab]", "rm -rf {a,b}", "rm -rf ~/x", "rm -rf a\\*"];
+    let work: Vec<_> = commands.iter().enumerate().map(|(n, c)| says(&format!("work{n}"), &[sh(c)])).collect();
+    let c = Case::new(script(&work)).await;
+    for (n, command) in commands.iter().enumerate() {
+        assert!(c.add(command, json!({})).await.is_err(), "{command}");
+        assert!(c.asked(&c.typed(&format!("work{n}. Run `{command}`.")).await).await, "{command}");
+    }
+    // The program gets it as it is.
+    c.add("rm -rf 'a*'", json!({})).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_file_is_another_operation() {
+    let c = Case::with(
+        script(&[
+            says("sql", &[sh("psql --version -f x.sql")]),
+            says("short", &[sh("cd sub && psql --version -fx.sql")]),
+            says("script", &[sh("./go.sh")]),
+            says("python", &[sh("python3 go.sh")]),
+            says("own", &[sh("cp x.sql y.sql")]),
+            says("late", &[sh("./go.sh now")]),
+            says("typed", &[sh("./go.sh typed"), sh("touch b.txt"), sh("./go.sh typed")]),
+        ]),
+        |c| c.policy.approval_timeout_secs = 1,
+    )
+    .await;
+    let write = |f: &str, text: &str| {
+        let f = c.h.a().join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, text).unwrap();
+        std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    let new = || {
+        for f in ["x.sql", "sub/x.sql", "go.sh"] {
+            write(f, "true");
+        }
+    };
+    new();
+    // Whether it is asked about, without anything being done: a request that
+    // nobody answers stays open.
+    let asks = async |prompt: &str| {
+        let n = c.history().await.matches("NOT APPROVED: nobody").count();
+        c.done(&c.send(prompt, None).await).await;
+        c.history().await.matches("NOT APPROVED: nobody").count() > n
+    };
+    let commands = [
+        ("sql", "psql --version -f x.sql"),
+        ("short", "cd sub && psql --version -fx.sql"),
+        ("script", "./go.sh"),
+        ("python", "python3 go.sh"),
+    ];
+    for (what, command) in commands {
+        c.add(command, json!({"for_secs": 600})).await.unwrap();
+        assert!(!asks(what).await, "{what}");
+        for f in ["x.sql", "sub/x.sql", "go.sh"] {
+            write(f, "false");
+        }
+        assert!(asks(what).await, "{what}");
+        new();
+        assert!(!asks(what).await, "{what}: it is the same again");
+    }
+    // What is only copied may change.
+    c.add("cp x.sql y.sql", json!({"for_secs": 600})).await.unwrap();
+    assert!(!asks("own").await);
+    write("x.sql", "other");
+    assert!(!asks("own").await);
+    // Too large to be compared each time.
+    std::fs::File::create(c.h.a().join("large.sql")).unwrap().set_len(17 << 20).unwrap();
+    assert!(c.add("psql --version -f large.sql", json!({})).await.is_err());
+    // A late yes, and what was typed.
+    assert!(asks("late").await);
+    let a = c.pending().await.into_iter().find(|a| a["context"]["summary"] == "./go.sh now").unwrap();
+    act(&c.l, "approval.resolve", json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"})).await;
+    write("go.sh", "false");
+    assert!(asks("late").await);
+    let t = c.typed("typed. Run `./go.sh typed`.").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    write("go.sh", "true");
+    let shown = c.done(&t).await;
+    assert!(shown.contains("NOT APPROVED"), "{shown}");
+}
+
+#[tokio::test]
+async fn what_reads_files_of_its_own_is_never_granted_for_good() {
+    let c = Case::new(script(&[says("go", &[sh("terraform apply")])])).await;
+    let ask = |command: &str| json!({"session": c.sid, "command": command});
+    for (command, loads) in [("terraform apply", true), ("rm -rf build", false), ("touch a.txt", false)] {
+        assert_eq!(get(&c.l, "grant.check", ask(command)).await["loads"], loads, "{command}");
+        assert_eq!(c.add(command, json!({"until": "withdrawn"})).await.is_err(), loads, "{command}");
+        c.add(command, json!({"for_secs": 60})).await.unwrap();
+    }
+    act(&c.l, "grant.withdraw", json!({"all": true, "session": c.sid})).await;
+    let t = c.typed("go").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let a = c.pending().await[0].clone();
+    assert_eq!(a["context"]["loads"], true);
+    let p =
+        json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": {"until": "withdrawn"}});
+    assert!(c.l.act("approval.resolve", p).await.is_err());
+    assert_eq!(c.pending().await.len(), 1);
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+}
+
+#[tokio::test]
 async fn what_the_policy_wants_to_be_asked_is_asked() {
     let work = || script(&[says("go", &[sh("touch a.txt")]), says("settings", &[write_settings()])]);
     fn write_settings() -> Value {

@@ -251,15 +251,22 @@ impl Db {
     }
 
     /// Use up an answer that came when nobody waited for it any more: for
-    /// exactly this action, by the same kind of caller, in the work that ran in
+    /// exactly this action with the same files, by the same kind of caller, in the work that ran in
     /// that session or began next.
-    pub fn use_late_approval(&self, fingerprint: &str, session: &str, attended: bool, task: &str) -> Result<bool> {
+    pub fn use_late_approval(
+        &self,
+        fingerprint: &str,
+        session: &str,
+        attended: bool,
+        task: &str,
+        files: Option<&str>,
+    ) -> Result<bool> {
         let n = self.exec(
             "UPDATE approvals SET status='used' WHERE id=(SELECT id FROM approvals
              WHERE fingerprint=?1 AND status='approved' AND expires_at>?2 AND task_id=?3
              AND json_extract(context,'$.caller.session')=?4 AND json_extract(context,'$.caller.attended')=?5
-             ORDER BY decided_at LIMIT 1)",
-            params![fingerprint, now(), task, session, attended],
+             AND json_extract(context,'$.files')=?6 ORDER BY decided_at LIMIT 1)",
+            params![fingerprint, now(), task, session, attended, files],
         )?;
         Ok(n > 0)
     }
@@ -836,12 +843,13 @@ mod tests {
         let ask = || {
             let week = Duration::from_secs(7 * 86400);
             let id = db.request_approval("below", None, "shell", &json!({}), "R3", "fp", "", week).unwrap();
-            let c = json!({"caller": {"session": "s", "attended": true}}).to_string();
+            let c = json!({"caller": {"session": "s", "attended": true}, "files": "f"}).to_string();
             db.exec("UPDATE approvals SET context=?2 WHERE id=?1", params![id, c]).unwrap();
             assert!(db.decide_approval(&id, true, "op").unwrap());
             id
         };
-        let late = |fp: &str, s: &str, attended: bool, t: &str| db.use_late_approval(fp, s, attended, t).unwrap();
+        let late =
+            |fp: &str, s: &str, attended: bool, t: &str| db.use_late_approval(fp, s, attended, t, Some("f")).unwrap();
         let id = ask();
         assert!(!late("fp", "s", true, "t1"), "no work has begun since");
         db.begin_approved("other", true, "t0").unwrap();
@@ -852,6 +860,9 @@ mod tests {
             [("fp", "s", true, "t2"), ("fp", "s", false, "t1"), ("fp", "other", true, "t1"), ("other", "s", true, "t1")]
         {
             assert!(!late(fp, s, attended, t), "{fp} {s} {attended} {t}");
+        }
+        for files in [Some("changed"), None] {
+            assert!(!db.use_late_approval("fp", "s", true, "t1", files).unwrap(), "{files:?}");
         }
         assert!(late("fp", "s", true, "t1") && !late("fp", "s", true, "t1") && !db.use_approval(&id).unwrap());
         let id = ask();
