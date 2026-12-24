@@ -649,7 +649,7 @@
       "A subagent that gets a message from its session while a task runs in its own conversation is not kept from it"
     ],
     "evidence": [
-      "Local Linux x86_64 container, 2026-12-24: the listed tests; on the state merged with A-15 and A-17 cargo xtask verify and lint for x86_64-pc-windows-gnu"
+      "Local Linux x86_64 container, 2026-12-24: the listed tests; on the state merged with A-14, A-15 and A-17 cargo xtask verify and lint for x86_64-pc-windows-gnu"
     ]
   },
   {
