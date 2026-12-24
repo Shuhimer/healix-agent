@@ -74,7 +74,7 @@ pub fn tools() -> Vec<Tool> {
         })
         .run(|a, c| async move {
             let who = (opt(&a, "agent"), opt(&a, "role").unwrap_or("general"));
-            let (mut st, notes) = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), who, s(&a, "task"), &c.cancel)?;
+            let (mut st, notes) = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), who, s(&a, "task"), &c.cancel).await?;
             let mut failed = false;
             if a["wait"] == true {
                 st = c.rt.subagents.wait(&st.id, Duration::from_secs(3500), &c.cancel).await?;

@@ -2,6 +2,7 @@
 //! the execution loop.
 pub mod a2a;
 pub mod agents;
+pub mod aside;
 pub mod attach;
 pub mod command;
 pub mod context;

@@ -100,7 +100,7 @@ impl Subagents {
 
     /// Start a child with at most its parent's permissions, as `agent` describes
     /// it if that is given. Also returns what could not be as described.
-    pub fn spawn(
+    pub async fn spawn(
         &self,
         rt: &Arc<Runtime>,
         parent: &Session,
@@ -109,6 +109,11 @@ impl Subagents {
         task: &str,
         parent_cancel: &CancellationToken,
     ) -> Result<(AgentStatus, Vec<String>)> {
+        // What follows has to see the others that begin at the same time.
+        let described = match agent {
+            Some(name) => Some(crate::agents::named(rt, &parent.workspace, name).await?),
+            None => None,
+        };
         if parent.depth >= MAX_DEPTH {
             bail!("subagents cannot be nested deeper than {MAX_DEPTH} levels");
         }
@@ -117,7 +122,7 @@ impl Subagents {
             bail!("{running} subagents are already running; wait for one to finish");
         }
         // Of a parent that plans, the child stays read-only for good.
-        let given = Given::new(rt, parent, agent)?;
+        let given = Given::new(rt, parent, described.as_ref())?;
         let info = rt.sessions.create_with(crate::session::NewSession {
             kind: "subagent".into(),
             workspace: parent.workspace.clone(),

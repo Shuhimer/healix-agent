@@ -52,7 +52,8 @@ comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
 
 `instruction.list` names the files with instructions for a session or a directory:
-`path`, `scope` (`person`, `project`, `below`), `from`, `state` (`read`, `cut`, `left`), `why` it was left,
+`path`, `scope` (`person`, `project`, `below`), `from`, `state` (`read`, `cut`, `left`), `why` it was left
+(`more` stands for `bytes` others),
 and for a file outside the project its `target` and `fingerprint`, with which
 `instruction.decide` allows or refuses it. `session.context` has the same list as
 `instructions`. `agent.definitions` gives `agents`, each with `notes` about what does not

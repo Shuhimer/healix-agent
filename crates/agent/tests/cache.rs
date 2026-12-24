@@ -1117,3 +1117,54 @@ async fn compacting_does_not_repeat_the_instructions_that_it_keeps() {
     turn(&rt, &s, "open api/x.txt").await;
     assert_eq!(all().matches("API RULE").count(), 1, "{}", all());
 }
+
+#[tokio::test]
+async fn directories_without_room_are_told_once_and_a_dead_disk_holds_up_nothing() {
+    let (url, seen) = serve(|b| match last(b)["content"].as_str().unwrap_or("").split_once(' ') {
+        Some(("open", path)) => call("read", json!({"path": path})),
+        _ => json!({"content": "ok"}),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    for n in 0..7 {
+        std::fs::create_dir_all(ws.join(format!("d{n}"))).unwrap();
+        std::fs::write(ws.join(format!("d{n}/AGENTS.md")), format!("RULE {n}. {}", "long ".repeat(3000))).unwrap();
+        std::fs::write(ws.join(format!("d{n}/x.txt")), "x").unwrap();
+    }
+    std::fs::write(ws.join("AGENTS.md"), "TOP RULE").unwrap();
+    let rt = runtime(dir.path(), &url, "");
+    let s = rt.create_session("chat", &ws).unwrap();
+    // Two calls hang on this disk, so that nobody asks it again until they end.
+    let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..2 {
+        let open = open.clone();
+        let wait = move || {
+            while !open.load(SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        assert!(aside::aside(std::time::Duration::from_millis(1), &s.workspace, wait).await.is_none());
+    }
+    turn(&rt, &s, "hello").await;
+    let all = || seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(!all().contains("TOP RULE"));
+    open.store(true, SeqCst);
+    while aside::aside(aside::LIMIT, &s.workspace, || ()).await.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    turn(&rt, &s, "go on").await;
+    for n in 0..7 {
+        turn(&rt, &s, &format!("open d{n}/x.txt")).await;
+    }
+    turn(&rt, &s, "open d6/x.txt").await;
+    assert_eq!(all().matches("TOP RULE").count(), 1, "told when it answers again");
+    let told: Vec<usize> = (0..7).filter(|n| all().contains(&format!("RULE {n}. "))).collect();
+    assert_eq!(told, [0, 1, 2, 3], "what came first stays: {told:?}");
+    assert_eq!(all().matches("there is no room left").count(), 3, "once for each of the others");
+    let files = instructions::overview(&rt, &s.id, &ws).unwrap();
+    let left: Vec<&str> = files.iter().filter(|f| f.why == "limit").map(|f| f.path.as_str()).collect();
+    assert_eq!(left, ["d4/AGENTS.md", "d5/AGENTS.md", "d6/AGENTS.md"], "{files:?}");
+    let v = seen.lock().unwrap().clone();
+    v.windows(2).for_each(|w| _ = goes_on(&w[0], &w[1], "directories"));
+}

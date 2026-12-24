@@ -125,14 +125,14 @@ changes one.
 ### Subagents
 
 Files in `.claude/agents` and `.healix/agents`, from the root of the repository down to the
-workspace, and in `agents` beside your settings. Of the same name the one nearest
+workspace, and in `agents` beside your settings. Linked directories are not followed. Of the same name the one nearest
 to the workspace counts, and one of the project before yours.
 
 | Field | |
 | --- | --- |
 | `name`, `description` | needed; the text below them are its instructions |
 | `tools` | the only tools it gets, by the names of Claude Code or of HEALIX, `mcp__SERVER` for a server; without it, those of the session. A part of a tool, such as `Bash(git *)`, cannot be given, so that tool is missing |
-| `disallowedTools` | tools that it does not get |
+| `disallowedTools` | tools that it does not get, `*` for all. `Bash(git push *)` takes away all of Bash |
 | `model` | `provider/model` or the name of a model in your settings, or `inherit`. Anything else is told once, and the model of the session is used |
 | `permissionMode` | `default` asks before changes; `plan` and `dontAsk` permit none. `acceptEdits`, `auto` and `bypassPermissions` give nothing more |
 | `maxTurns` | steps at most |

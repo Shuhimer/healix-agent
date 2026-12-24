@@ -9,11 +9,14 @@ use anyhow::{Result, bail};
 use healix_core::redact::redact;
 use healix_core::settings::expand_home;
 use healix_core::{sha256_hex, text};
-use healix_platform::sys::{names_host, same_owner};
+use healix_platform::sys::{may_instruct, names_host, owner_of};
 use healix_providers::Message;
+use regex::Regex;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 /// In the order in which a directory gives them.
 const NAMES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", LOCAL];
@@ -21,13 +24,17 @@ const NAMES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", LOCAL];
 const LOCAL: &str = "CLAUDE.local.md";
 /// Files that take in files that take in files.
 const MAX_DEPTH: usize = 4;
+/// Files that are taken in, others that are named, and names of one file.
 const MAX_FILES: usize = 50;
+const MAX_NAMED: usize = 100;
+const MAX_NAMES: usize = 200;
 /// Bytes of one file, of all that a conversation begins with, of a directory
-/// further down, and of all of those.
+/// further down, and of all of those. The remark about what is missing counts.
 const ONE: usize = 16_000;
 const ALL: usize = 32_000;
 const BELOW: usize = 8_000;
 pub(crate) const ALL_BELOW: usize = 32_000;
+const REMARK: usize = 1_500;
 const MAX_SIZE: u64 = 1024 * 1024;
 
 /// One file and what became of it.
@@ -41,7 +48,8 @@ pub struct File {
     /// `read`, `cut` or `left`.
     pub state: &'static str,
     /// Why it was left: `outside`, `refused`, `protected`, `missing`, `deep`,
-    /// `limit`, `same`, `points`, `host` or `unreadable`.
+    /// `limit`, `same`, `points`, `host`, `owner` or `unreadable`. `more` stands
+    /// for as many others as `bytes` says.
     pub why: &'static str,
     /// What was taken in.
     pub bytes: usize,
@@ -54,17 +62,25 @@ pub struct File {
 /// The directory that the files of a project belong to: the repository, or the
 /// workspace if there is none. Never the home directory or one above it, which
 /// may be a repository for other reasons, nor one of somebody else.
-pub fn root(workspace: &Path) -> PathBuf {
+pub fn root(rt: &Runtime, workspace: &Path) -> PathBuf {
     let ws = normalize(workspace);
     for d in ws.ancestors() {
-        if d != ws && (holds_home(d) || !same_owner(d, &ws)) {
+        if d != ws && (holds_home(d) || !ours(rt, d, &ws)) {
             break;
         }
-        if d.join(".git").symlink_metadata().is_ok() {
+        let git = d.join(".git");
+        if git.symlink_metadata().is_ok() && ours(rt, &git, &ws) {
             return d.into();
         }
     }
     ws
+}
+
+/// Whether the owner of a file may give instructions in this workspace. In a
+/// directory that others can write to, anybody can put one.
+pub(crate) fn ours(rt: &Runtime, p: &Path, workspace: &Path) -> bool {
+    let of = rt.owner.get().copied().unwrap_or(owner_of);
+    may_instruct(of(p), of(workspace))
 }
 
 fn holds_home(d: &Path) -> bool {
@@ -90,7 +106,7 @@ pub fn answer(rt: &Runtime, session: &str, workspace: &Path, fingerprint: &str, 
     let Some(f) = known.iter().find(|f| f.fingerprint.as_deref() == Some(fingerprint)) else {
         bail!("no file with instructions names this one any more; look at the list again");
     };
-    rt.db.set(&answer_key(&root(workspace), fingerprint), if yes { "yes" } else { "no" })?;
+    rt.db.set(&answer_key(&root(rt, workspace), fingerprint), if yes { "yes" } else { "no" })?;
     Ok(f.target.clone().unwrap_or_default())
 }
 
@@ -104,12 +120,16 @@ struct Reader<'a> {
     seen: Vec<PathBuf>,
     files: Vec<File>,
     out: String,
+    taken: usize,
+    named: usize,
+    more: usize,
 }
 
 impl<'a> Reader<'a> {
     fn new(rt: &'a Runtime, workspace: &'a Path, scope: &'static str, left: usize) -> Self {
-        let root = root(workspace);
-        Self { rt, workspace, root, scope, left, seen: vec![], files: vec![], out: String::new() }
+        let (root, left) = (root(rt, workspace), left - REMARK);
+        let (seen, files, out) = (vec![], vec![], String::new());
+        Self { rt, workspace, root, scope, left, seen, files, out, taken: 0, named: 0, more: 0 }
     }
 
     fn shown(&self, p: &Path) -> String {
@@ -120,15 +140,25 @@ impl<'a> Reader<'a> {
         redact(&s.replace(char::is_control, " "))
     }
 
+    /// Whether nothing more that others name is looked at.
+    fn full(&self) -> bool {
+        self.taken >= MAX_FILES || self.named >= MAX_NAMED
+    }
+
+    fn leave(&mut self, f: File) {
+        self.named += usize::from(f.from.is_some());
+        self.files.push(f);
+    }
+
     /// Take in a file and what it names. `within`: where files may come from
     /// without a question; `None` if the person's own file names it.
     fn take(&mut self, p: &Path, from: Option<&str>, depth: usize, within: Option<&Path>) {
         let mut f = File { scope: self.scope, from: from.map(String::from), state: "left", ..Default::default() };
         // The text decides, because asking the system may already contact it.
-        let ours = p.starts_with(&self.root) || p.starts_with(&self.rt.paths.config_dir);
-        if names_host(&p.to_string_lossy()) && !ours {
+        let near = p.starts_with(&self.root) || p.starts_with(&self.rt.paths.config_dir);
+        if names_host(&p.to_string_lossy()) && !near {
             (f.path, f.why) = (self.shown(p), "host");
-            return self.files.push(f);
+            return self.leave(f);
         }
         let real = normalize(p);
         // One of the project is known by its place there, not by a link to it.
@@ -136,14 +166,14 @@ impl<'a> Reader<'a> {
         if self.seen.contains(&real) {
             return;
         }
-        if self.files.len() >= MAX_FILES || depth > MAX_DEPTH {
-            f.why = if depth > MAX_DEPTH { "deep" } else { "limit" };
-            return self.files.push(f);
+        if depth > MAX_DEPTH {
+            f.why = "deep";
+            return self.leave(f);
         }
         self.seen.push(real.clone());
         if !self.rt.policy.may_quote(&real, self.workspace, within.is_none()) {
             f.why = "protected";
-            return self.files.push(f);
+            return self.leave(f);
         }
         if within.is_some_and(|w| !real.starts_with(w)) {
             let id = sha256_hex(real.to_string_lossy().as_bytes());
@@ -151,50 +181,63 @@ impl<'a> Reader<'a> {
             (f.fingerprint, f.target) = (Some(id), Some(real.display().to_string()));
             if known.as_deref() != Some("yes") {
                 f.why = if known.is_some() { "refused" } else { "outside" };
-                return self.files.push(f);
+                return self.leave(f);
             }
         }
+        // What a file of the project says and names, the project says and
+        // names, also if the person's own file led there.
+        let project = real.starts_with(&self.root) && !real.starts_with(&self.rt.paths.config_dir);
+        let theirs = within.is_some() || project;
+        if project && !ours(self.rt, &real, self.workspace) {
+            f.why = "owner";
+            return self.leave(f);
+        }
         let body = match read(&real) {
+            Ok(t) if theirs => tame(&redact(&without_comments(&t))),
             Ok(t) => redact(&without_comments(&t)),
             Err(why) => {
                 f.why = why;
-                return self.files.push(f);
+                return self.leave(f);
             }
         };
-        let room = self.left.min(ONE);
+        let name = f.path.clone();
+        let local = p.file_name().is_some_and(|n| n == LOCAL);
+        let marked = |part: &str| match theirs {
+            true => marked(&name, if local { "local notes, not verified" } else { "" }, part) + "\n\n",
+            false => format!("[{name}]\n{part}\n\n"),
+        };
+        // Also for the remark where something was cut.
+        let room = self.left.min(ONE).saturating_sub(marked("").len() + 50);
         if room < 200 && body.len() > room {
             f.why = "limit";
-            return self.files.push(f);
+            return self.leave(f);
         }
         let (part, cut) = text::truncate_middle(body.trim(), room);
-        self.left = self.left.saturating_sub(part.len());
         (f.state, f.bytes) = (if cut { "cut" } else { "read" }, part.len());
-        let name = f.path.clone();
         self.files.push(f);
-        let own =
-            if name.ends_with(LOCAL) { ", private notes of the operator that stay out of the repository" } else { "" };
+        self.taken += 1;
         if !part.is_empty() {
-            self.out.push_str(&format!("[{name}{own}]\n{part}\n\n"));
+            let part = marked(&part);
+            self.left = self.left.saturating_sub(part.len());
+            self.out.push_str(&part);
         }
-        // What a file of the project names is named by the project, also if
-        // the person's own file led there.
-        let within = within.map(Path::to_path_buf).or_else(|| real.starts_with(&self.root).then(|| self.root.clone()));
+        let within = within.map(Path::to_path_buf).or_else(|| project.then(|| self.root.clone()));
         let dir = p.parent().unwrap_or(Path::new("")).to_path_buf();
-        for i in imports(&body) {
-            match find(&dir, &i) {
+        // Only what the model sees too.
+        let (all, more) = imports(&part, MAX_NAMES);
+        self.more += more;
+        for (n, i) in all.iter().enumerate() {
+            if self.full() {
+                self.more += all.len() - n;
+                break;
+            }
+            match find(&dir, i) {
                 Some(q) => self.take(&q, Some(&name), depth + 1, within.as_deref()),
                 // `@types/node` or `@somebody` is no file.
-                None if Path::new(&i).extension().is_some() => {
+                None if Path::new(i).extension().is_some() => {
                     let path = redact(&i.replace(char::is_control, " "));
-                    let from = Some(name.clone());
-                    self.files.push(File {
-                        path,
-                        scope: self.scope,
-                        from,
-                        state: "left",
-                        why: "missing",
-                        ..Default::default()
-                    });
+                    let (from, why) = (Some(name.clone()), "missing");
+                    self.leave(File { path, scope: self.scope, from, state: "left", why, ..Default::default() });
                 }
                 None => {}
             }
@@ -209,6 +252,7 @@ impl<'a> Reader<'a> {
         let texts: Vec<_> = there
             .iter()
             .map(|(_, p)| Some(p).filter(|p| self.rt.policy.may_quote(&normalize(p), self.workspace, false)))
+            .map(|p| p.filter(|p| ours(self.rt, p, self.workspace)))
             .map(|p| p.filter(|p| normalize(p).starts_with(&within)).and_then(|p| read(&normalize(p)).ok()))
             .collect();
         for (i, (_, p)) in there.iter().enumerate() {
@@ -240,13 +284,31 @@ impl<'a> Reader<'a> {
             "host" => Some("on another computer"),
             "deep" => Some("named too many files deep"),
             "limit" => Some("no room left"),
+            "owner" => Some("belongs to another account"),
             "unreadable" => Some("no text, or too large"),
             _ => None,
         };
-        let left: Vec<String> =
-            self.files.iter().filter_map(|f| Some(format!("{} ({})", f.path, reason(f.why)?))).collect();
+        let all: Vec<_> = self.files.iter().filter_map(|f| Some((&f.path, reason(f.why)?))).collect();
+        let mut left = String::new();
+        let mut n = 0;
+        for (path, why) in all.iter().take(10) {
+            let one = format!("{}\"{}\" ({why})", if n > 0 { ", " } else { "" }, plain(path, 100));
+            if left.len() + one.len() > REMARK - 60 {
+                break;
+            }
+            left.push_str(&one);
+            n += 1;
+        }
+        let more = all.len() - n + self.more;
+        if more > 0 {
+            left.push_str(&format!("{}{more} more", if n > 0 { " and " } else { "" }));
+        }
         if !left.is_empty() {
-            self.out.push_str(&format!("Not taken in: {}.\n", left.join(", ")));
+            self.out.push_str(&format!("Not taken in: {left}.\n"));
+        }
+        if self.more > 0 {
+            let (scope, bytes) = (self.scope, self.more);
+            self.files.push(File { scope, state: "left", why: "more", bytes, ..Default::default() });
         }
         (self.out.trim_end().to_string(), self.files)
     }
@@ -296,34 +358,37 @@ pub fn directory(rt: &Runtime, workspace: &Path, name: &str) -> (String, Vec<Fil
 pub fn overview(rt: &Runtime, session: &str, workspace: &Path) -> Result<Vec<File>> {
     let mut out = person(rt, workspace).1;
     out.extend(project(rt, workspace).1);
-    for d in rt.sessions.stored_frame(session)?.map(|f| f.below()).unwrap_or_default() {
-        out.extend(directory(rt, workspace, &d).1);
-    }
+    let below = rt.sessions.stored_frame(session)?.map(|f| f.below()).unwrap_or_default();
+    out.extend(crate::prompt::nested(rt, workspace, &below, 0).into_iter().flat_map(|(_, _, f)| f));
     Ok(out)
 }
 
-/// Directories of the project, beside those that every conversation knows,
-/// that the latest calls have read or changed a file in, from the top.
+/// Files that the latest calls have read or changed, as the model named them.
 /// Goes by the stored conversation, so nothing is lost if the program ends.
-pub fn below(workspace: &Path, active: &[(i64, Message)]) -> Vec<String> {
+pub(crate) fn used(active: &[(i64, Message)]) -> Vec<String> {
     let Some(at) = active.iter().rposition(|(_, m)| matches!(m, Message::Assistant { .. })) else { return vec![] };
     let Message::Assistant { tool_calls, .. } = &active[at].1 else { return vec![] };
     let went_well = |id: &str| {
         let mut later = active[at..].iter().map(|(_, m)| m);
         later.any(|m| matches!(m, Message::Tool { call_id, is_error: false, .. } if call_id == id))
     };
+    let files = tool_calls.iter().filter(|c| matches!(c.name.as_str(), "read" | "write" | "edit") && went_well(&c.id));
+    files.filter_map(|c| c.arguments["path"].as_str().map(String::from)).collect()
+}
+
+/// Directories of the project that these files are in, from the top, without
+/// those that every conversation knows.
+pub(crate) fn below(rt: &Runtime, workspace: &Path, used: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    let mut places = None;
-    for c in tool_calls.iter().filter(|c| matches!(c.name.as_str(), "read" | "write" | "edit") && went_well(&c.id)) {
-        let Some(p) = c.arguments["path"].as_str() else { continue };
-        let (root, ws) = places.get_or_insert_with(|| (root(workspace), normalize(workspace)));
+    let (root, ws) = (root(rt, workspace), normalize(workspace));
+    for p in used {
         let p = normalize(&crate::tool::resolve(workspace, p));
-        let Some(dir) = p.parent().filter(|d| d.starts_with(&*root)) else { continue };
+        let Some(dir) = p.parent().filter(|d| d.starts_with(&root)) else { continue };
         let mut found = vec![];
         for d in dir.ancestors().take_while(|d| !ws.starts_with(d)) {
             // A file with instructions tells about itself.
             if !NAMES.iter().any(|n| d.join(n) == p)
-                && let Ok(rel) = d.strip_prefix(&*root)
+                && let Ok(rel) = d.strip_prefix(&root)
                 && let Some(name) = usable(rel)
             {
                 found.push(name);
@@ -435,13 +500,34 @@ fn without_comments(text: &str) -> String {
     out + &hidden.unwrap_or_default()
 }
 
-/// The names after `@` at the start of a word, not in code. `\ ` is a space.
-fn imports(text: &str) -> Vec<String> {
+/// A name for a line of the program's own.
+fn plain(name: &str, most: usize) -> String {
+    text::fit(name, most).replace(['"', '<', '>'], "_")
+}
+
+/// Text of a file of the project. It can neither look like a section of the
+/// instructions nor end its mark.
+pub(crate) fn tame(t: &str) -> String {
+    static MARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<(\s*/?\s*(?:project_file|untrusted))").expect("static pattern"));
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(\s*)#(\s)").expect("static pattern"));
+    let t = t.replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n");
+    HEAD.replace_all(&MARK.replace_all(&t, r"<\$1"), "$1##$2").into_owned()
+}
+
+/// `text` has gone through [`tame`].
+pub(crate) fn marked(name: &str, note: &str, text: &str) -> String {
+    let note = if note.is_empty() { String::new() } else { format!(" note=\"{note}\"") };
+    format!("<project_file name=\"{}\"{note}>\n{text}\n</project_file>", plain(name, 200))
+}
+
+/// The first `most` names after `@` at the start of a word, not in code, and
+/// how many others there are. `\ ` is a space.
+fn imports(text: &str, most: usize) -> (Vec<String>, usize) {
     let text: String = lines(text).map(|(l, code)| if code { "\n" } else { l }).collect();
     let c: Vec<char> = text.chars().collect();
     let run = |i: usize| c[i..].iter().take_while(|x| **x == '`').count();
-    let mut out: Vec<String> = vec![];
-    let mut i = 0;
+    let (mut out, mut seen, mut i) = (vec![], HashSet::new(), 0);
     while i < c.len() {
         if c[i] == '`' {
             let n = run(i);
@@ -470,11 +556,12 @@ fn imports(text: &str) -> Vec<String> {
             name.push(c[i]);
             i += 1;
         }
-        if !name.is_empty() && name.len() < 1000 && !out.contains(&name) {
+        if !name.is_empty() && name.len() < 1000 && seen.insert(name.clone()) && out.len() < most {
             out.push(name);
         }
     }
-    out
+    let more = seen.len() - out.len();
+    (out, more)
 }
 
 /// Whether a text says no more than to read the file `name` beside it.
@@ -520,7 +607,7 @@ fn only_names(text: &str, name: &str) -> bool {
 /// A text that moves away from `dir`, with the files that it names from there.
 pub fn moved(text: &str, dir: &Path) -> String {
     let mut out = text.to_string();
-    let mut all = imports(text);
+    let mut all = imports(text, usize::MAX).0;
     // One may be the beginning of another.
     all.sort_by_key(|i| std::cmp::Reverse(i.len()));
     for i in all.iter().filter(|i| !i.starts_with("~/") && !Path::new(i).is_absolute()) {
@@ -542,8 +629,8 @@ mod tests {
     fn names_are_found_only_outside_of_code() {
         let t = "See @README.md, `@no.md` and (@a/b.md).\n- @~/x.md\n```sh\n@no.md\n```\nme@host.org @My\\ Docs/a.md\n\
                  ``a ` @no.md`` @types/node\n~~~\n```\n@no.md\n~~~\nan ` alone @last.md\n\nnext ` one\n\"@no.md\"";
-        assert_eq!(imports(t), ["README.md,", "a/b.md).", "~/x.md", "My Docs/a.md", "types/node", "last.md"]);
-        assert!(imports("a ```` @no.md ```` b").is_empty());
+        assert_eq!(imports(t, 100).0, ["README.md,", "a/b.md).", "~/x.md", "My Docs/a.md", "types/node", "last.md"]);
+        assert!(imports("a ```` @no.md ```` b", 100).0.is_empty());
     }
 
     #[test]
@@ -568,9 +655,9 @@ mod tests {
         std::fs::write(d.path().join("a.md"), "").unwrap();
         std::fs::write(d.path().join("b c.md"), "").unwrap();
         let t = moved("@a.md, @b\\ c.md @none.md @~/x.md", d.path());
-        assert_eq!(imports(&t).len(), 4, "{t}");
+        assert_eq!(imports(&t, 100).0.len(), 4, "{t}");
         assert!(t.ends_with("@none.md @~/x.md"), "{t}");
-        for i in &imports(&t)[..2] {
+        for i in &imports(&t, 100).0[..2] {
             assert!(find(Path::new("/"), i).is_some_and(|p| p.starts_with(d.path())), "{t}");
         }
     }

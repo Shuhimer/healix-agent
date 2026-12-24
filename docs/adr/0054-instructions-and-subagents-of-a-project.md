@@ -21,8 +21,20 @@ relative to the file, at most four files deep, not in code. If a directory has
 several, all count, unless one says the same as another or only names it.
 
 **The project** is the repository around the workspace, but never the home
-directory or one above it, nor one that belongs to somebody else. Without a
-repository it is the workspace.
+directory or one above it. Without a repository it is the workspace.
+
+**Owners.** The daemon may run as root and work in directories that others can write to.
+So `.git` of a repository around the workspace, and every file with instructions or a
+definition in the project, has to belong to the account of the daemon, to root, or to the
+owner of the workspace. Git refuses the third (`safe.directory`); here a person has chosen
+that directory, and root working in the project of a service account is the usual case. In a
+repository that several accounts write to, files of the others are left out and named. Windows
+has no such check.
+
+**Marks.** Text of a project stands between marks with the name of its file. It cannot end
+them, and its headings of the first level become second level, so that it cannot look like a section
+of the program or of the operator. The change is always the same, for the cache.
+`CLAUDE.local.md` is marked as not verified, because a repository can contain one too.
 
 **Files outside.** What a file of the project names outside of it, also through a
 link, is not read before a person said yes. The answer is kept as for servers of
@@ -37,7 +49,11 @@ the end of the conversation after a file there was read or changed with the file
 tools. Which ones is worked out from the stored conversation, so a crash loses
 nothing. The notice is stored before the frame says that it was told: twice is
 better than never. Compacting takes them into the next beginning, except those
-whose notice stays.
+whose notice stays. A directory for which there is no room is told once, by name.
+
+**Reading** happens on a thread of its own, for at most five seconds. If a mount does not answer,
+the work goes on with what is known, and the next turn tells the rest. While two calls hang,
+no more are started for that directory.
 
 **Subagents.** The names and descriptions are part of the beginning, and the model
 chooses one with `agent_spawn`. A definition can only take away. It gets the tools
@@ -45,8 +61,9 @@ that it names as far as the parent has them. `permissionMode` lowers the permiss
 does nothing: `plan`, `dontAsk` and what is unknown mean read only, `default` means
 asking, `acceptEdits`, `auto` and `bypassPermissions` have no effect. A tool that is given
 in part, `Bash(git *)`, is not given, because a part cannot be expressed per
-session and the whole would be more than was meant. If no tool is left, it does not
-start. The result is stored as the settings of its session, so it holds after a
+session and the whole would be more than was meant. Taken away in part, it is taken away
+entirely, and that is said. If none of the tools it names is left, because the session above lacks
+them or the definition itself takes them away, it does not start. The result is stored as the settings of its session, so it holds after a
 restart and for its own subagents. A model must be in the settings; otherwise that of
 the session is used, and it is said once.
 
@@ -66,4 +83,8 @@ no second.
 
 Sizes are limited: 16,000 bytes of a file, 32,000 at the beginning, where files near the
 workspace go first, 8,000 of a directory further down and 32,000 of all of those, 6,000 for
-the list of subagents.
+the list of subagents. The remark about what is missing is part of that; it names ten files and
+counts the others. At most 50 files are taken in and 100 others looked at. Of definitions there
+are at most 200 for a project and 200 for a person, and linked directories are not followed.
+
+Skills of a project are neither marked nor is their owner checked.

@@ -4,12 +4,13 @@
 //!
 //! A project is data. A definition says what a subagent is for and can take
 //! from it what the session above may do, but give it nothing.
+use crate::aside::{self, aside};
 use crate::context::RECALL;
-use crate::instructions::{read, root, within};
+use crate::instructions::{marked, ours, read, root, tame, within};
 use crate::policy::normalize;
 use crate::runtime::Runtime;
 use crate::session::Session;
-use crate::skills::front_matter;
+use crate::skills::{Skill, Skills, front_matter};
 use anyhow::{Context, Result, bail};
 use globset::Glob;
 use healix_core::config::{Profile, SessionPreset};
@@ -19,15 +20,24 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+/// Of the person and of a project each: definitions, and whatever else is in
+/// their directories.
 const MAX_FILES: usize = 200;
+const MAX_ENTRIES: usize = 5_000;
+const MAX_DIRS: usize = 200;
+/// Entries of one list in a definition, and notes about it.
+const MAX_LISTED: usize = 200;
+const MAX_NOTES: usize = 20;
 const MAX_BODY: usize = 32_000;
 /// Bytes of the list that every conversation begins with.
 const MAX_LIST: usize = 6_000;
 const MAX_SKILLS: usize = 32;
 
 /// Something in a definition that does not work here as it is written:
-/// `unused`, `tool`, `narrower`, `mode`, `model`, `skill` or `cut`.
+/// `unused`, `tool`, `narrower`, `whole`, `mode`, `model`, `skill`, `cut` or
+/// `hides`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Note {
     pub what: String,
@@ -55,8 +65,8 @@ pub struct Definition {
     body: String,
 }
 
-/// A file that is not used: `invalid`, `outside`, `protected`, `replaced` or
-/// `limit`.
+/// What is not used: `invalid`, `outside`, `protected`, `replaced`, `owner`,
+/// `link` or `limit`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Left {
     pub file: String,
@@ -114,7 +124,7 @@ fn entries(v: &[String]) -> Vec<String> {
         }
     }
     let clean = |s: String| s.trim().trim_matches(['"', '\'']).trim().to_string();
-    out.into_iter().map(clean).filter(|s| !s.is_empty()).collect()
+    out.into_iter().map(clean).filter(|s| !s.is_empty()).take(MAX_LISTED).collect()
 }
 
 /// Patterns for the tools that an entry means, or why there are none.
@@ -123,6 +133,9 @@ fn patterns(rt: &Runtime, workspace: &Path, entry: &str, deny: bool) -> Result<V
         Some((n, _)) => (n.trim(), true),
         None => (entry, false),
     };
+    if name == "*" {
+        return Ok(vec!["*".into()]);
+    }
     // What is only partly given cannot be expressed; all of it would be more
     // than was meant.
     if narrower && !deny {
@@ -162,7 +175,8 @@ fn parse(src: &str) -> Result<Definition> {
     if name.chars().count() > 100 || !name.chars().all(|c| c.is_alphanumeric() || "-_. ".contains(c)) {
         bail!("the name may have letters, digits, spaces, '-', '_' and '.', up to 100");
     }
-    let description = redact(&one("description").context("it has no description")?).replace(char::is_control, " ");
+    let description = one("description").context("it has no description")?;
+    let description = tame(&redact(&text::fit(&description, 2000)).replace(char::is_control, " "));
     let (model, mode, turns) = (one("model"), one("permissionMode"), one("maxTurns"));
     let mut list = |k: &str| fields.remove(k).map(|v| entries(&v));
     let (tools, deny, skills) = (list("tools"), list("disallowedTools"), list("skills"));
@@ -185,81 +199,160 @@ fn parse(src: &str) -> Result<Definition> {
     Ok(Definition { name, description, tools, deny, model, mode, max_turns, skills, notes, body, ..Default::default() })
 }
 
-/// The Markdown files of a directory and those below it, always in one order.
-fn files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    all.sort();
-    for p in all {
-        if out.len() > MAX_FILES {
-            return;
+/// What one search for definitions has found and may still look at.
+struct Search {
+    files: Vec<PathBuf>,
+    more: usize,
+    entries: usize,
+    dirs: usize,
+    left: Vec<Left>,
+}
+
+impl Search {
+    fn new() -> Self {
+        Self { files: vec![], more: MAX_FILES, entries: MAX_ENTRIES, dirs: MAX_DIRS, left: vec![] }
+    }
+
+    fn leave(&mut self, p: &Path, why: &'static str, detail: String) {
+        self.left.push(Left { file: shown(p), why, detail });
+    }
+
+    /// The Markdown files of a directory and those below it, always in one
+    /// order. A linked directory could lead anywhere, also back.
+    fn look(&mut self, dir: &Path, depth: usize) {
+        let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut all: Vec<_> = all.take(self.entries + 1).collect();
+        if all.len() > self.entries || self.dirs == 0 {
+            return self.leave(dir, "limit", String::new());
         }
-        if p.is_dir() {
-            if depth < 3 {
-                files(&p, depth + 1, out);
+        (self.entries, self.dirs) = (self.entries - all.len(), self.dirs - 1);
+        all.sort_by_key(|e| e.file_name());
+        for e in all {
+            let (p, kind) = (e.path(), e.file_type());
+            if kind.as_ref().is_ok_and(|k| k.is_dir()) {
+                if depth < 3 {
+                    self.look(&p, depth + 1);
+                }
+            } else if p.extension().is_some_and(|e| e == "md") {
+                if self.more == 0 {
+                    return self.leave(dir, "limit", String::new());
+                }
+                self.more -= 1;
+                self.files.push(p);
+            } else if kind.is_ok_and(|k| k.is_symlink()) && p.is_dir() && self.left.len() < MAX_FILES {
+                self.leave(&p, "link", String::new());
             }
-        } else if p.extension().is_some_and(|e| e == "md") {
-            out.push(p);
         }
     }
+}
+
+fn shown(p: &Path) -> String {
+    redact(&p.to_string_lossy().replace(char::is_control, " "))
+}
+
+/// [`discover`] beside the threads that serve everybody.
+pub async fn known(rt: &Arc<Runtime>, workspace: &Path) -> Result<(Vec<Definition>, Vec<Left>)> {
+    let (rt, ws) = (rt.clone(), workspace.to_path_buf());
+    let found = aside(aside::LIMIT, workspace, move || discover(&rt, &ws)).await;
+    found.context("the files that describe subagents cannot be read now")
+}
+
+/// The definition with this name.
+pub(crate) async fn named(rt: &Arc<Runtime>, workspace: &Path, name: &str) -> Result<Definition> {
+    let (all, _) = known(rt, workspace).await?;
+    let names: Vec<String> = all.iter().take(50).map(|d| d.name.clone()).collect();
+    all.into_iter().find(|d| d.name == name).with_context(|| {
+        let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+        format!("there is no subagent {name:?}. Known: {names}")
+    })
 }
 
 /// Every definition for a directory by its name, and the files that are not
 /// used. Of the same name the one nearest to the workspace counts, then those
 /// further up, then the person's.
 pub fn discover(rt: &Runtime, workspace: &Path) -> (Vec<Definition>, Vec<Left>) {
-    let (root, ws) = (root(workspace), normalize(workspace));
-    let mut dirs = vec![(rt.paths.config_dir.join("agents"), "person", None)];
-    let up: Vec<&Path> = ws.ancestors().take_while(|d| d.starts_with(&root)).collect();
-    for d in up.into_iter().rev() {
-        for own in [".claude".to_string(), format!(".{}", brand::BIN_NAME)] {
-            dirs.push((d.join(own).join("agents"), "project", Some(within(&root, d))));
+    let (mut found, left) = find(rt, workspace);
+    let skills = if found.iter().any(|d| !d.skills.is_empty()) { rt.skills.discover(workspace).0 } else { vec![] };
+    found.iter_mut().for_each(|d| check(rt, workspace, &skills, d));
+    (found, left)
+}
+
+/// The same without looking at what works here.
+fn find(rt: &Runtime, workspace: &Path) -> (Vec<Definition>, Vec<Left>) {
+    let (root, ws) = (root(rt, workspace), normalize(workspace));
+    let mut own = Search::new();
+    let mut project = Search::new();
+    own.look(&rt.paths.config_dir.join("agents"), 0);
+    let mut places = vec![];
+    // What is nearest is found also where there is too much.
+    for d in ws.ancestors().take_while(|d| d.starts_with(&root)) {
+        let inside = within(&root, d);
+        for name in [format!(".{}", brand::BIN_NAME), ".claude".to_string()] {
+            let dir = d.join(name).join("agents");
+            let real = normalize(&dir);
+            if !real.starts_with(&inside) {
+                project.leave(&dir, "outside", shown(&real));
+                continue;
+            }
+            project.look(&dir, 0);
+            places.push((std::mem::take(&mut project.files), "project", Some(inside.clone())));
         }
     }
+    places.push((own.files, "person", None));
     let mut found: BTreeMap<String, Definition> = BTreeMap::new();
-    let mut left = vec![];
-    for (dir, scope, within) in dirs {
-        let mut all = vec![];
-        files(&dir, 0, &mut all);
+    let mut left = own.left;
+    left.extend(project.left);
+    for (all, scope, within) in places.into_iter().rev() {
         let mut here: Vec<Definition> = vec![];
-        for (n, p) in all.into_iter().enumerate() {
-            let file = redact(&p.to_string_lossy().replace(char::is_control, " "));
-            let mut leave = |why, detail: String| left.push(Left { file: file.clone(), why, detail: redact(&detail) });
+        for p in all {
+            let file = shown(&p);
+            let mut leave = |why, detail: &str| {
+                left.push(Left { file: file.clone(), why, detail: redact(&text::fit(detail, 300)) });
+            };
             let real = normalize(&p);
-            if n >= MAX_FILES {
-                leave("limit", String::new());
-            } else if !rt.policy.may_quote(&real, workspace, within.is_none()) {
-                leave("protected", String::new());
+            if !rt.policy.may_quote(&real, workspace, within.is_none()) {
+                leave("protected", "");
             } else if within.as_ref().is_some_and(|w| !real.starts_with(w)) {
-                leave("outside", real.display().to_string());
+                leave("outside", &real.to_string_lossy());
+            } else if within.is_some() && !ours(rt, &real, workspace) {
+                leave("owner", "");
             } else {
                 match read(&real).map_err(|_| anyhow::anyhow!("no text, or too large")).and_then(|t| parse(&t)) {
-                    Err(e) => leave("invalid", format!("{e:#}")),
+                    Err(e) => leave("invalid", &format!("{e:#}")),
                     Ok(d) => match here.iter().find(|x| x.name == d.name) {
-                        Some(x) => leave("replaced", x.file.clone()),
-                        None => here.push(Definition { scope, file: file.clone(), ..d }),
+                        Some(x) => leave("replaced", &x.file),
+                        None => here.push(Definition { scope, file, ..d }),
                     },
                 }
             }
         }
-        for d in here {
+        for mut d in here {
             let detail = d.file.clone();
+            if let Some(old) = found.get(&d.name) {
+                if old.scope == "person" {
+                    d.notes.insert(0, Note { what: old.file.clone(), why: "hides" });
+                } else {
+                    // Of two in the project only the nearest matters.
+                    d.notes.extend(old.notes.iter().find(|n| n.why == "hides").cloned());
+                }
+            }
             if let Some(old) = found.insert(d.name.clone(), d) {
                 left.push(Left { file: old.file, why: "replaced", detail });
             }
         }
     }
-    let mut found: Vec<Definition> = found.into_values().collect();
-    found.iter_mut().for_each(|d| check(rt, workspace, d));
-    (found, left)
+    (found.into_values().collect(), left)
 }
 
 /// Note what does not work here as it is written.
-fn check(rt: &Runtime, workspace: &Path, d: &mut Definition) {
+fn check(rt: &Runtime, workspace: &Path, skills: &[Skill], d: &mut Definition) {
     let mut note = |what: &str, why| d.notes.push(Note { what: redact(&text::fit(what, 100)), why });
     for (list, deny) in [(d.tools.as_deref().unwrap_or(&[]), false), (&d.deny, true)] {
-        for t in list.iter().filter(|t| *t != "*") {
-            if let Err(why) = patterns(rt, workspace, t, deny) {
-                note(t, why);
+        for t in list {
+            match patterns(rt, workspace, t, deny) {
+                Err(why) => note(t, why),
+                Ok(_) if deny && t.contains('(') => note(t, "whole"),
+                Ok(_) => {}
             }
         }
     }
@@ -270,14 +363,15 @@ fn check(rt: &Runtime, workspace: &Path, d: &mut Definition) {
     if let Some(m) = d.model.as_deref().filter(|m| *m != "inherit" && d.uses.is_none()) {
         note(m, "model");
     }
-    for k in d.skills.iter().take(MAX_SKILLS).filter(|k| rt.skills.resolve(workspace, k).is_err()) {
+    for k in d.skills.iter().take(MAX_SKILLS).filter(|k| Skills::among(skills, k).is_err()) {
         note(k, "skill");
     }
+    d.notes.truncate(MAX_NOTES);
 }
 
 /// The list for the instructions of a conversation, or nothing.
 pub fn list(rt: &Runtime, workspace: &Path) -> String {
-    let (all, _) = discover(rt, workspace);
+    let (all, _) = find(rt, workspace);
     if all.is_empty() {
         return String::new();
     }
@@ -313,22 +407,13 @@ pub(crate) struct Given {
 
 impl Given {
     /// At most what `parent` has, and with a definition what that leaves.
-    pub fn new(rt: &Runtime, parent: &Session, name: Option<&str>) -> Result<Self> {
+    pub fn new(rt: &Runtime, parent: &Session, d: Option<&Definition>) -> Result<Self> {
         let mut set = parent.settings.clone();
         if let Some(at) = set.instructions.find(ROLE) {
             set.instructions.truncate(at);
         }
         let mut given = Given { settings: set, profile: parent.permission(), loaded: vec![], notes: vec![] };
-        let Some(name) = name else { return Ok(given) };
-        let ws = &parent.workspace;
-        let (all, _) = discover(rt, ws);
-        let Some(d) = all.iter().find(|d| d.name == name) else {
-            let names: Vec<&str> = all.iter().take(50).map(|d| d.name.as_str()).collect();
-            bail!(
-                "there is no subagent {name:?}. Known: {}",
-                if names.is_empty() { "none".into() } else { names.join(", ") }
-            );
-        };
+        let Some(d) = d else { return Ok(given) };
         given.apply(rt, parent, d)?;
         Ok(given)
     }
@@ -338,17 +423,38 @@ impl Given {
         let of = |l: &[String], deny| -> Vec<String> {
             l.iter().filter_map(|t| patterns(rt, ws, t, deny).ok()).flatten().collect()
         };
-        if let Some(tools) = d.tools.as_ref().filter(|t| !t.iter().any(|t| t == "*")) {
+        let named = d.tools.as_ref().filter(|t| !t.iter().any(|t| t == "*"));
+        if let Some(tools) = named {
             let want = of(tools, false);
             if want.is_empty() && !tools.is_empty() {
                 bail!("subagent {:?} was not started: no tool here is one of {}", d.name, tools.join(", "));
             }
             set.tools = narrowed(rt, parent, &want);
-            let exact = |t: &&std::sync::Arc<crate::tool::Tool>| !t.core && want.contains(&t.name);
+            for t in tools {
+                let some = |p: Vec<String>| p.iter().any(|p| p.contains('*') || rt.allowed_by(&parent.settings, p));
+                if patterns(rt, ws, t, false).is_ok_and(|p| !some(p)) {
+                    self.notes
+                        .push(format!("{:?} asks for {t:?}: the session that starts it does not have it", d.name));
+                }
+            }
+            let exact = |t: &&Arc<crate::tool::Tool>| !t.core && want.contains(&t.name);
             self.loaded = rt.registry.all(ws).iter().filter(exact).map(|t| t.name.clone()).collect();
         }
         set.deny_tools.extend(of(&d.deny, true));
         self.loaded.retain(|t| rt.allowed_by(set, t));
+        if let Some(tools) = named.filter(|t| !t.is_empty()) {
+            // Those that serve the others are not what it was meant for.
+            let helps = |t: &str| [RECALL, "tool_search", "-"].contains(&t) && !tools.iter().any(|n| n == t);
+            if !set.tools.iter().any(|t| !helps(t) && (t.contains('*') || rt.allowed_by(set, t)))
+                || set.deny_tools.iter().any(|t| t == "*")
+            {
+                bail!(
+                    "subagent {:?} was not started: this session has none of its tools ({})",
+                    d.name,
+                    tools.join(", ")
+                );
+            }
+        }
         if let Some(most) = d.mode.as_deref().and_then(at_most) {
             self.profile = self.profile.at_most(most, rt.config.policy.auto_accept_edits);
         }
@@ -364,26 +470,36 @@ impl Given {
         if let Some(n) = d.max_turns {
             set.max_steps = Some(n.min(set.max_steps.unwrap_or(rt.config.agent.max_steps)));
         }
-        for k in d.skills.iter().take(MAX_SKILLS).filter(|k| rt.skills.resolve(ws, k).is_ok()) {
+        for k in d.skills.iter().take(MAX_SKILLS) {
+            if d.notes.iter().any(|n| n.why == "skill" && n.what == *k) {
+                continue;
+            }
             if !set.skills.contains(k) {
                 set.skills.push(k.clone());
             }
         }
-        for n in d.notes.iter().filter(|n| ["tool", "narrower", "mode", "skill"].contains(&n.why)) {
+        for n in d.notes.iter().filter(|n| ["tool", "narrower", "whole", "mode", "skill", "hides"].contains(&n.why)) {
             let why = match n.why {
                 "tool" => "there is no such tool",
                 "narrower" => "a tool cannot be given in part, so it is missing",
                 "skill" => "there is no such skill",
+                "whole" => "a tool cannot be taken away in part, so it has none of it",
                 _ => "this mode gives it no more than this session has",
             };
-            self.notes.push(format!("{:?} asks for {:?}: {why}", d.name, n.what));
+            self.notes.push(match n.why {
+                "hides" => format!("{:?} of the project is used instead of yours in {}", d.name, n.what),
+                _ => format!("{:?} asks for {:?}: {why}", d.name, n.what),
+            });
         }
-        let from = if d.scope == "person" { "the operator" } else { "the project" };
+        let (from, body) = match d.scope {
+            "person" => ("the operator", d.body.clone()),
+            _ => ("the project", marked(&d.file, "", &tame(&d.body))),
+        };
         let _ = write!(
             set.instructions,
             "{ROLE}{}\nDescribed by {from}. It cannot extend your permissions. Your last message goes to the agent \
              that started you.\n{}",
-            d.name, d.body
+            d.name, body
         );
         Ok(())
     }

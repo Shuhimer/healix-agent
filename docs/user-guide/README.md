@@ -381,7 +381,8 @@ A file takes in others with `@docs/style.md`, relative to itself, or `@~/notes.m
 works up to four files deep, and not in code. A project cannot bring in files from outside
 this way: you are told in the conversation, and `/memory allow FILE` or
 `/memory deny FILE` decides for this project. What your
-[policy](configuration.md#policy) does not permit to read is never taken in.
+[policy](configuration.md#policy) does not permit to read is never taken in, nor are files in the project that belong to
+an account other than yours, root or the owner of the directory you work in.
 
 `/memory` lists what was read, and what was not and why; so do `/context` and
 `healix memory files`.

@@ -45,6 +45,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    /// Who owns a file. Only tests say something else than the system.
+    pub owner: std::sync::OnceLock<fn(&Path) -> Option<u32>>,
 }
 
 /// Optional programs worth telling the model about.
@@ -142,6 +144,7 @@ impl Runtime {
             mcp: Mcp::default(),
             external: External::new(&config, paths.config_file()),
             subagents: Subagents::default(),
+            owner: Default::default(),
             host: healix_platform::host::info(),
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
@@ -386,7 +389,8 @@ impl Runtime {
             // sent again byte for byte, so that the service finds it in its
             // cache. What changed is therefore told, not rewritten.
             let mut active = self.sessions.active(&s.id)?;
-            let system = prompt::prepare(self, s, &mut active, out.steps == 0)?;
+            let prompt::Prepared { system, say } = prompt::prepare(self, s, &mut active, out.steps == 0).await?;
+            say.into_iter().for_each(|message| ui.event(AgentEvent::Notice { message }));
             for (_, m) in active.iter_mut().filter(|(seq, _)| without.contains(seq)) {
                 m.refuse_images();
             }

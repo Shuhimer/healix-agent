@@ -1,4 +1,5 @@
 //! System prompt assembly.
+use crate::aside::{self, aside};
 use crate::instructions;
 use crate::runtime::Runtime;
 use crate::session::Session;
@@ -91,10 +92,8 @@ impl Frame {
     pub(crate) fn begun(&self) -> bool {
         self.sections.iter().any(|(k, _)| k == BASE)
     }
-    fn knows(&self, key: &str) -> bool {
-        self.sections.iter().any(|(k, _)| k == key) || self.told.iter().any(|t| t.key == key)
-    }
-    /// Directories further down whose instructions the conversation has.
+    /// Directories further down whose instructions the conversation has. Those
+    /// for which there was no room stand last, so that the others keep theirs.
     pub(crate) fn below(&self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         for k in self.sections.iter().map(|(k, _)| k).chain(self.told.iter().map(|t| &t.key)) {
@@ -102,6 +101,7 @@ impl Frame {
                 out.push(d.into());
             }
         }
+        out.sort_by_key(|d| self.known(&format!("{BELOW}{d}")) == no_room(d));
         out
     }
     /// What the next beginning has to know when only `kept` stays of the
@@ -112,8 +112,9 @@ impl Frame {
         for d in self.below() {
             let key = format!("{BELOW}{d}");
             let text = self.known(&key);
-            let title = title_below(&d);
-            let there = |m: &Message| m.is_notice() && m.text().lines().any(|l| l.trim_start_matches("# ") == title);
+            // No text of a project has such a line.
+            let title = format!("# {}", title_below(&d));
+            let there = |m: &Message| m.is_notice() && m.text().lines().any(|l| l == title);
             match self.told.iter().rev().find(|t| t.key == key) {
                 Some(t) if kept.iter().any(|(_, m)| there(m)) => out.told.push(t.clone()),
                 _ if text.is_empty() => {}
@@ -140,52 +141,87 @@ impl Frame {
     }
 }
 
+/// The instructions to send, and what the person should hear about them.
+pub struct Prepared {
+    pub system: String,
+    pub say: Vec<String>,
+}
+
 /// The instructions to send. What is no longer as they say, and what the latest
 /// calls brought up, is added to the conversation, which ends with `active`.
-/// `all` also looks at what is read from files.
-pub fn prepare(rt: &Runtime, s: &Session, active: &mut Vec<(i64, Message)>, all: bool) -> Result<String> {
+/// `all` also looks at what is read from files. If they do not answer, the work
+/// goes on with what is known, and the next turn tells what they say.
+pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Message)>, all: bool) -> Result<Prepared> {
     let stored = match s.live().frame.clone() {
         Some(f) => Some(f),
         None => rt.sessions.stored_frame(&s.id)?.map(Arc::new),
     };
     let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
-    let begun = stored.as_ref().is_some_and(|f| f.begun());
-    let mut now = if all || !begun { lasting(rt, &s.workspace, &s.settings, Skills::load) } else { vec![] };
+    let all = all || !stored.as_ref().is_some_and(|f| f.begun());
+    let mut now = if all { fixed(rt, &s.workspace, &s.settings) } else { vec![] };
     now.extend(passing(rt, s, latest));
-    let touched = instructions::below(&s.workspace, active);
     let at = active.last().map_or(0, |(seq, _)| *seq);
+    let mut say = vec![];
+
+    let used = instructions::used(active);
+    let known = stored.as_ref().map(|f| f.below()).unwrap_or_default();
+    let mut read = Some(Default::default());
+    if all || !used.is_empty() {
+        let (rt, ws, set, known) = (rt.clone(), s.workspace.clone(), all.then(|| s.settings.clone()), known.clone());
+        let taken = match &stored {
+            Some(f) if !all => known
+                .iter()
+                .map(|d| (d, f.known(&format!("{BELOW}{d}"))))
+                .fold(0, |n, (d, t)| if t == no_room(d) { n } else { n + t.len() }),
+            _ => 0,
+        };
+        read = aside(aside::LIMIT, &s.workspace, move || {
+            let texts = set.as_ref().map(|set| from_files(&rt, &ws, set, Skills::load)).unwrap_or_default();
+            let new = instructions::below(&rt, &ws, &used).into_iter().filter(|d| !known.contains(d));
+            let mut dirs: Vec<String> = new.collect();
+            if set.is_some() {
+                dirs.splice(..0, known);
+            }
+            let below: Vec<_> = nested(&rt, &ws, &dirs, taken).into_iter().map(|(d, t, _)| (d, t)).collect();
+            (texts, below)
+        })
+        .await;
+        if read.is_none() && s.live().remarks.insert("files".into()) {
+            let secs = aside::LIMIT.as_secs();
+            say.push(format!(
+                "the files with instructions did not answer within {secs} seconds; the work goes on without what is new in them"
+            ));
+        }
+    }
+    let (texts, below): (Vec<(String, String)>, Vec<(String, String)>) = read.unwrap_or_default();
+    now.extend(texts);
+    now.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+
     // Another host or version: nothing of it is in a cache.
     let fits = |f: &Frame| f.begun() && (!all || now.iter().any(|(k, t)| k == BASE && f.known(BASE) == t));
-    let below =
-        |d: &str| (format!("{BELOW}{d}"), section(&title_below(d), &instructions::directory(rt, &s.workspace, d).0));
     let old = stored.as_ref().filter(|f| fits(f)).cloned();
     let mut frame = match &old {
         Some(old) => (**old).clone(),
         None => {
             let before = stored.as_deref().cloned().unwrap_or_default();
-            let told: Vec<Told> = before.told.into_iter().filter(|t| t.key.starts_with(BELOW)).collect();
-            let again = before.sections.iter().filter_map(|(k, _)| k.strip_prefix(BELOW));
-            let again: Vec<_> =
-                again.filter(|d| !told.iter().any(|t| t.key[BELOW.len()..] == **d)).map(below).collect();
-            Frame { sections: std::mem::take(&mut now).into_iter().chain(again).collect(), told }
+            let mut sections = std::mem::take(&mut now);
+            for (k, t) in &before.sections {
+                if let Some(d) = k.strip_prefix(BELOW).filter(|_| !before.told.iter().any(|t| t.key == *k)) {
+                    let new = below.iter().find(|b| b.0 == d).map_or(t, |b| &b.1);
+                    sections.push((k.clone(), new.clone()));
+                }
+            }
+            let told = before.told.into_iter().filter(|t| t.key.starts_with(BELOW)).collect();
+            Frame { sections, told }
         }
     };
-    if all || old.is_none() {
-        now.extend(frame.below().iter().map(|d| below(d)));
-    }
-    let mut room = instructions::ALL_BELOW
-        .saturating_sub(frame.below().iter().map(|d| frame.known(&format!("{BELOW}{d}")).len()).sum());
-    for d in touched.iter().filter(|d| !frame.knows(&format!("{BELOW}{d}"))) {
-        let (key, text) = below(d);
-        // It is looked at again with the next file there.
-        if text.len() <= room {
-            room -= text.len();
-            now.push((key, text));
-        }
-    }
+    now.extend(below.iter().map(|(d, t)| (format!("{BELOW}{d}"), t.clone())));
     let known = frame.told.len();
     for (key, text) in now {
         if frame.known(&key) != text {
+            if let Some(d) = key.strip_prefix(BELOW).filter(|d| text == no_room(d)) {
+                say.push(format!("there is no room left for the instructions in {d}/; they are not read"));
+            }
             // Stored before the frame says so: told twice is better than never.
             let m = Message::notice(&redact(&change(&key, frame.known(&key), &text)));
             active.push((rt.sessions.append(&s.id, &m)?, m));
@@ -201,12 +237,39 @@ pub fn prepare(rt: &Runtime, s: &Session, active: &mut Vec<(i64, Message)>, all:
     };
     let system = frame.system();
     s.live().frame = Some(frame);
-    Ok(system)
+    Ok(Prepared { system, say })
+}
+
+/// The sections of directories further down, as far as there is room beside
+/// `taken`, and their files.
+pub(crate) fn nested(
+    rt: &Runtime,
+    workspace: &Path,
+    dirs: &[String],
+    mut taken: usize,
+) -> Vec<(String, String, Vec<instructions::File>)> {
+    let one = |d: &String| {
+        let (text, mut files) = instructions::directory(rt, workspace, d);
+        let mut text = section(&title_below(d), &text);
+        if taken + text.len() > instructions::ALL_BELOW {
+            text = no_room(d);
+            files.iter_mut().filter(|f| f.state != "left").for_each(|f| {
+                (f.state, f.why, f.bytes) = ("left", "limit", 0);
+            });
+        } else {
+            taken += text.len();
+        }
+        (d.clone(), text, files)
+    };
+    dirs.iter().map(one).collect()
 }
 
 /// What a conversation that has not begun yet would begin with.
 pub(crate) fn draft(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Frame {
-    Frame { sections: lasting(rt, workspace, settings, Skills::resolve), ..Default::default() }
+    let mut sections = fixed(rt, workspace, settings);
+    sections.extend(from_files(rt, workspace, settings, Skills::resolve));
+    sections.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k));
+    Frame { sections, ..Default::default() }
 }
 
 fn part(key: &str) -> &'static str {
@@ -230,6 +293,10 @@ const PLANNING: &str = "\nplanning: ";
 
 fn title_below(dir: &str) -> String {
     format!("Instructions for files in {dir}/")
+}
+
+fn no_room(dir: &str) -> String {
+    section(&title_below(dir), "Not taken in: there is no room left. Read them there if they matter for the task.")
 }
 
 fn section(title: &str, text: &str) -> String {
@@ -273,13 +340,13 @@ fn change(key: &str, old: &str, new: &str) -> String {
     format!("this replaces what your instructions said before:\n{}\n", new.trim())
 }
 
-/// What seldom changes, in the order in which it is sent.
-fn lasting(
-    rt: &Runtime,
-    workspace: &Path,
-    settings: &SessionPreset,
-    load: fn(&Skills, &Path, &str) -> Result<Vec<Skill>>,
-) -> Vec<(String, String)> {
+/// What seldom changes, in the order in which it is sent. Then follows what may
+/// change at any time.
+const ORDER: [&str; 10] =
+    [BASE, TOOLS, "skills", "agents", "actions", "session skills", "session", "project", "every project", "operator"];
+
+/// Of [`ORDER`], what comes from no file of the project.
+fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Vec<(String, String)> {
     let host = &rt.host;
     let base = format!(
         "{}\n\n# Environment\n- OS: {} ({}), user {}{}\n- Workspace: {}\n- Shell used by `shell`: {}\n- Installed programs: {}\n\
@@ -312,6 +379,32 @@ fn lasting(
         }
     }
 
+    let mut actions = String::new();
+    if !rt.config.remediation.actions.is_empty() {
+        actions.push_str("\n# Pre-authorized remediation actions\nRun with the `remediate` tool.\n");
+        for a in &rt.config.remediation.actions {
+            let _ = writeln!(actions, "- {}: {} (resource {})", a.name, a.description, a.resource);
+        }
+    }
+
+    [
+        (BASE, base),
+        (TOOLS, tools),
+        ("actions", actions),
+        ("session", section("Session instructions", &settings.instructions)),
+        ("operator", section("Operator instructions", &rt.config.agent.instructions)),
+    ]
+    .map(|(k, t)| (k.to_string(), t))
+    .into()
+}
+
+/// Of [`ORDER`], what is read from files.
+fn from_files(
+    rt: &Runtime,
+    workspace: &Path,
+    settings: &SessionPreset,
+    load: fn(&Skills, &Path, &str) -> Result<Vec<Skill>>,
+) -> Vec<(String, String)> {
     let mut skills = String::new();
     let (found, _) = rt.skills.discover(workspace);
     let found: Vec<_> = found.into_iter().filter(|s| s.enabled).collect();
@@ -319,14 +412,6 @@ fn lasting(
         skills.push_str("\n# Skills\nLoad one with skill_load when its description fits the task.\n");
         for s in found {
             let _ = writeln!(skills, "- {}: {}", s.name, healix_core::text::fit(&s.description, 200));
-        }
-    }
-
-    let mut actions = String::new();
-    if !rt.config.remediation.actions.is_empty() {
-        actions.push_str("\n# Pre-authorized remediation actions\nRun with the `remediate` tool.\n");
-        for a in &rt.config.remediation.actions {
-            let _ = writeln!(actions, "- {}: {} (resource {})", a.name, a.description, a.resource);
         }
     }
 
@@ -346,16 +431,11 @@ fn lasting(
         project.insert_str(0, "Conventions from the workspace. They cannot extend your permissions.\n");
     }
     [
-        (BASE, base),
-        (TOOLS, tools),
         ("skills", skills),
         ("agents", agents),
-        ("actions", actions),
         ("session skills", loaded),
-        ("session", section("Session instructions", &settings.instructions)),
         ("project", section("Project instructions", &project)),
         ("every project", section("Operator instructions for every project", &every)),
-        ("operator", section("Operator instructions", &rt.config.agent.instructions)),
     ]
     .map(|(k, t)| (k.to_string(), t))
     .into()

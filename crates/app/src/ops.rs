@@ -114,6 +114,10 @@ pub fn files(lang: Lang, v: &Value) -> String {
     let mut out = vec![lang.t("files.head")];
     for f in all {
         let (path, n) = (view::cell(&f["path"]), f["bytes"].as_u64().unwrap_or(0).to_string());
+        if f["why"] == "more" {
+            out.push(format!("  {} {}", view::yellow("!"), view::yellow(&lang.tf("files.more", &[("n", &n)]))));
+            continue;
+        }
         let state = f["state"].as_str().unwrap_or("");
         let what = match state {
             "read" | "cut" => lang.tf(&format!("files.{state}"), &[("n", &n)]),

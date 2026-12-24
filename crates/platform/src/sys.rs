@@ -200,19 +200,25 @@ pub fn uid_of(_: &str) -> Option<u32> {
     None
 }
 
-/// Whether two directories belong to the same account, as far as the system
-/// tells.
-pub fn same_owner(a: &Path, b: &Path) -> bool {
+/// The account that a file belongs to. Where that is no number, that of the
+/// system, so that nothing is refused.
+pub fn owner_of(p: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.uid() == b.uid())
+        p.metadata().ok().map(|m| m.uid())
     }
     #[cfg(not(unix))]
     {
-        let _ = (a, b);
-        true
+        let _ = p;
+        Some(0)
     }
+}
+
+/// Whether the owner of a file may tell an agent what to do in a workspace:
+/// this account, the system, or who owns the workspace that a person chose.
+pub fn may_instruct(owner: Option<u32>, workspace: Option<u32>) -> bool {
+    owner.is_some_and(|o| o == 0 || same_user(o) || workspace == Some(o))
 }
 
 /// Whether an account is the one this process runs as.

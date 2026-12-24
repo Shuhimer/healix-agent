@@ -66,7 +66,12 @@ pub fn front_matter(text: &str) -> Result<Option<(Fields, String)>> {
             // Something nested below a key without a value is not for us.
             let v = fields.entry(key.clone()).or_default();
             match v.last_mut() {
-                Some(t) => *t = format!("{t} {}", line.trim()).trim().into(),
+                Some(t) => {
+                    if !t.is_empty() {
+                        t.push(' ');
+                    }
+                    t.push_str(line.trim());
+                }
                 None if block => v.push(line.trim().into()),
                 None => {}
             }
@@ -200,6 +205,10 @@ impl Skills {
     }
     /// The same without using it.
     pub fn resolve(&self, workspace: &Path, name: &str) -> Result<Vec<Skill>> {
+        Self::among(&self.discover(workspace).0, name)
+    }
+    /// The same of those that are known already.
+    pub fn among(all: &[Skill], name: &str) -> Result<Vec<Skill>> {
         fn visit(all: &[Skill], name: &str, path: &mut Vec<String>, out: &mut Vec<Skill>) -> Result<()> {
             if out.iter().any(|s| s.name == name) {
                 return Ok(());
@@ -219,9 +228,8 @@ impl Skills {
             out.push(s.clone());
             Ok(())
         }
-        let (all, _) = self.discover(workspace);
         let mut out = vec![];
-        visit(&all, name, &mut vec![], &mut out)?;
+        visit(all, name, &mut vec![], &mut out)?;
         Ok(out)
     }
 
