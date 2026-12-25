@@ -1423,5 +1423,89 @@
       "The first run on macOS 15 (CI of pull request 19, 2b5628f): 14 of 16 tests of crates/platform/tests/sandbox.rs and 21 of 24 of crates/agent/tests/sandbox.rs passed. In the other five a directory that is open inside of a closed one could not be read; what should be closed was closed. The profile was corrected after that",
       "After the correction (7ea8e6b) both files passed on macOS 15 with x86_64 in CI. On arm64 the corrected profile has not run yet"
     ]
+  },
+  {
+    "id": "A-26",
+    "title": "Files are not damaged and long work does not end for the wrong reason",
+    "description": "A review of the agent loop found twelve faults: edits that changed the encoding or wrote the mark for hidden values, and turns that ended, waited or lost something without a reason.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [],
+    "acceptance": [
+      "The same call is refused only if nothing changed since; what goes round in a circle, and waiting without an end, still ends",
+      "Secrets stay hidden from the model, code without values is shown as it is, and no tool writes the mark for a hidden value into a file that did not have it",
+      "Encoding, byte order mark, line ends and permissions of a file stay with edits and /undo; what cannot be done without loss is refused with the reason",
+      "Only new tokens count for a turn, and a person at a limit reads how to go on",
+      "A file read in part ends at a line and says how to go on; it does not count as seen for replacing it as a whole",
+      "With another model behind it a failing one is given up soon; Retry-After counts for 429, 503 and 529, and a longer wait than the cap is not repeated",
+      "Esc ends calls to MCP servers and connecting to them",
+      "The result of a subagent reaches its parent once, as untrusted data; limits count for a conversation and for the process",
+      "Text before an interruption stays, marked as interrupted, and the order of messages stays valid",
+      "A stream that delivers has no total time limit",
+      "The model is told which call was cut off and not executed",
+      "mcp.list shows no secret of a command line or an address",
+      "What was sent before is not changed: crates/agent/tests/cache.rs and reuse.rs pass unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/turns.rs::the_same_call_after_a_change_is_no_loop",
+      "crates/agent/tests/turns.rs::what_goes_round_in_a_circle_ends",
+      "crates/agent/tests/turns.rs::waiting_is_no_loop_but_not_for_ever",
+      "crates/agent/tests/turns.rs::only_what_is_new_counts_as_tokens_of_a_turn",
+      "crates/agent/tests/turns.rs::a_person_learns_how_to_go_on_after_a_limit",
+      "crates/agent/tests/turns.rs::what_was_written_before_an_interruption_stays",
+      "crates/agent/tests/turns.rs::the_model_learns_which_call_was_cut_off",
+      "crates/agent/tests/turns.rs::a_parent_hears_once_what_its_subagent_found",
+      "crates/agent/tests/turns.rs::one_session_does_not_take_all_subagents",
+      "crates/agent/tests/turns.rs::all_sessions_together_have_a_limit_too",
+      "crates/agent/tests/files.rs::a_file_keeps_its_encoding",
+      "crates/agent/tests/files.rs::what_an_encoding_does_not_have_is_refused",
+      "crates/agent/tests/files.rs::bytes_that_are_no_text_are_not_touched",
+      "crates/agent/tests/files.rs::line_ends_stay_as_they_are",
+      "crates/agent/tests/files.rs::what_was_hidden_is_not_written_over",
+      "crates/agent/tests/files.rs::source_code_can_be_worked_on",
+      "crates/agent/tests/files.rs::a_part_of_a_private_key_shows_nothing",
+      "crates/agent/tests/files.rs::a_long_file_is_read_in_parts_without_a_hole",
+      "crates/agent/tests/files.rs::parts_and_long_lines",
+      "crates/agent/tests/files.rs::owner_mode_and_other_names_of_a_file_stay",
+      "crates/providers/tests/limits.rs::a_long_pause_is_not_waited_for",
+      "crates/providers/tests/limits.rs::a_short_pause_is_as_long_as_the_service_says",
+      "crates/providers/tests/limits.rs::text_may_come_for_longer_than_a_request_may_take",
+      "crates/providers/tests/limits.rs::what_does_not_answer_is_still_given_up",
+      "crates/providers/tests/limits.rs::esc_ends_every_kind_of_waiting",
+      "crates/agent/src/repeats.rs::only_repeats_without_a_change_count",
+      "crates/agent/src/repeats.rs::a_change_or_news_begin_anew",
+      "crates/agent/tests/external.rs::esc_ends_waiting_for_a_server",
+      "crates/agent/tests/external.rs::how_a_server_is_started_shows_no_secret",
+      "crates/providers/tests/wire.rs::the_names_of_calls_that_were_cut_off_are_kept",
+      "crates/providers/src/router.rs::another_model_is_asked_soon",
+      "crates/core/src/redact.rs::code_that_holds_no_value_stays_as_it_is",
+      "crates/core/src/redact.rs::values_in_quotes_and_in_env_files_are_hidden",
+      "crates/core/src/redact.rs::any_cut_of_a_text_can_be_read"
+    ],
+    "verify": [
+      "cargo xtask test",
+      "cargo xtask test-integration"
+    ],
+    "files": [
+      "crates/agent/src/repeats.rs",
+      "crates/agent/src/tools/body.rs",
+      "crates/platform/src/file.rs",
+      "crates/core/src/redact/assigned.rs",
+      "crates/providers/src/router.rs",
+      "docs/adr/0060-when-a-turn-ends-and-what-a-file-keeps.md"
+    ],
+    "limitations": [
+      "Services of models and MCP servers were played by local test servers and the mock provider; no real one was asked",
+      "Windows was only compiled. Other names of a file (hard links) are not noticed there, and access lists are not copied",
+      "A service that does not report its cache counts all input for max_turn_tokens",
+      "The result of a subagent that was not told yet when the process ends does not reach its parent",
+      "MCP servers are still connected before the first answer, not in the background",
+      "A task that stops at a limit is still recorded as failed by the server"
+    ],
+    "evidence": [
+      "Local Linux 6.18 x86_64 container as root, 2026-12-25: the tests of healix-core, -platform, -providers, -agent, -server and the program passed (686, 6 ignored), cargo xtask lint and harness-check too. Compiled only: cargo xtask lint --target x86_64-pc-windows-gnu",
+      "The new tests of a finding ran before the change: all of turns.rs but that of the limit for all sessions, which came later, both of external.rs, 9 of 10 of files.rs and 4 of 5 of limits.rs failed"
+    ]
   }
 ]
