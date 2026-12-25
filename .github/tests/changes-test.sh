@@ -12,7 +12,7 @@ git config commit.gpgsign false
 check() {
   git add -A
   git commit -qm change
-  got=$(GITHUB_EVENT_NAME=$1 bash "$here/changes.sh" 2> /dev/null)
+  got=$(GITHUB_EVENT_NAME=$1 GITHUB_BASE_REF=${4:-main} bash "$here/changes.sh" 2> /dev/null)
   [ "$got" = "code=$2" ] || { echo "$3: expected $2, got $got" >&2; exit 1; }
 }
 mkdir -p docs .harness/tasks src
@@ -23,6 +23,8 @@ echo 1 > .harness/tasks/t.json
 check pull_request false 'documents'
 echo 2 > docs/a.md
 check push true 'not a pull request'
+echo 4 > docs/a.md
+check pull_request true 'another base' feature
 echo 3 > docs/a.md
 echo 2 > src/a.rs
 check pull_request true 'both'

@@ -20,13 +20,11 @@ default branch:
 - Restrict deletions, and block force pushes.
 - Require a pull request before merging, with 0 approvals for now (see below). Allow squash as
   the only way to merge.
-- Require these status checks: `lint`, `test (ubuntu-24.04)`, `test (ubuntu-24.04-arm)`,
-  `test (windows-2025)`, `test (windows-11-arm)`, `dashboard-scale`, `Real SSH and Kubernetes`,
-  `package / linux-x86_64`, `package / linux-aarch64`, `package / windows-x86_64`,
-  `package / windows-aarch64`.
+- Require the status check `gate`, and no other. It fails if a job failed or was left out
+  without a reason. Jobs that were left out by name would block a pull request with nothing but documents.
 
-Leave out the jobs for macOS, because there is not always a machine, and `audit`, which
-can fail because of a report about a library on any day. Look at them by eye.
+`gate` lets a Mac pass that GitHub did not have, and does not look at `audit`, which can fail
+because of a report about a library on any day. Look at both by eye.
 
 GitHub does not let people approve their own pull request, nor those that an agent opened with
 their account. **As long as one account is used**, the number of approvals has to be 0, or nothing can be

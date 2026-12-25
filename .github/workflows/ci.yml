@@ -41,6 +41,7 @@ jobs:
       - run: cargo xtask harness-check
       - run: bash .github/tests/retry-macos.sh
       - run: bash .github/tests/changes-test.sh
+      - run: bash .github/tests/gate-test.sh
 
   test:
     needs: changes
@@ -163,3 +164,21 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     uses: ./.github/workflows/package.yml
+
+  # The one check that main has to require: jobs that were left out report
+  # other names, and count as passed.
+  gate:
+    needs: [changes, lint, test, dashboard-scale, remote, audit, package]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CODE: ${{ needs.changes.outputs.code }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
+            bash .github/tests/gate.sh "$CODE"
