@@ -501,7 +501,10 @@ impl Ops {
         let source: std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> = match w.spec.check.clone() {
             Check::Stream { command, silent_secs } => {
                 silent = silent_secs;
-                let spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
+                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
+                if w.spec.restricted() {
+                    spec = self.rt.confine_alone(spec)?;
+                }
                 let mut p = spec.spawn()?;
                 let (out, err) = (p.child.stdout.take(), p.child.stderr.take());
                 for s in [out.map(|s| Box::new(s) as Reader), err.map(|s| Box::new(s) as Reader)].into_iter().flatten()

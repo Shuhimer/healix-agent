@@ -1,0 +1,165 @@
+//! Seatbelt, by the program `sandbox-exec` that comes with macOS. Apple calls
+//! it deprecated but uses it itself, and there is nothing else for programs
+//! that are not packaged as an app.
+use super::{Resolved, Support};
+use healix_core::i18n::Said;
+use std::path::Path;
+
+/// Not looked up in `PATH`, where somebody could have put another one.
+const PROGRAM: &str = "/usr/bin/sandbox-exec";
+
+/// What is not named is refused. Above all this leaves out the services by
+/// which a program could have others started: launchd, `open`, Apple events.
+const BASE: &str = r#"(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow user-preference-read)
+(allow sysctl-read)
+(allow ipc-posix-sem)
+(allow pseudo-tty)
+(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))
+(allow mach-lookup
+  (global-name "com.apple.PowerManagement.control")
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership"))
+(allow file-read*)
+"#;
+
+/// Of Unix sockets only the one that finds the address of a name.
+const NETWORK: &str = r#"(allow system-socket)
+(allow network-outbound (remote ip))
+(allow network-inbound (local ip))
+(allow network-bind (local ip))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.networkd")
+  (global-name "com.apple.ocspd")
+  (global-name "com.apple.trustd.agent"))
+"#;
+
+/// Terminals and what programs take for granted. `ttys` are only those that
+/// this command has made itself or was given.
+const DEVICES: &str = r#"(allow file-write-data file-ioctl
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")
+  (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
+"#;
+
+/// A path as a text of the profile.
+fn quoted(p: &Path) -> String {
+    format!("\"{}\"", p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The last rule that fits decides, so what forbids comes after what allows.
+fn profile(l: &Resolved, network: bool) -> String {
+    let mut out = BASE.to_string();
+    let mut rule = |what: &str, p: &Path| out.push_str(&format!("({what} (subpath {}))\n", quoted(p)));
+    for p in &l.no_read {
+        rule("deny file-read-data", p);
+        rule("deny process-exec", p);
+    }
+    for p in &l.read {
+        rule("allow file-read* process-exec", p);
+    }
+    for (root, _) in &l.write {
+        rule("allow file-read* file-write* process-exec", root);
+    }
+    for (root, except) in &l.write {
+        for p in except {
+            // Unless something else that is open lies in it.
+            let opened: Vec<_> = l.write.iter().map(|(w, _)| w).filter(|w| w.starts_with(p) && *w != root).collect();
+            rule("deny file-write*", p);
+            for w in opened {
+                rule("allow file-write*", w);
+            }
+        }
+    }
+    for root in l.write.iter().map(|(p, _)| p).chain(&l.read) {
+        for p in l.no_read.iter().filter(|p| p.starts_with(root) && *p != root) {
+            rule("deny file-read-data", p);
+            rule("deny process-exec", p);
+            for w in l.write.iter().map(|(w, _)| w).chain(&l.read).filter(|w| w.starts_with(p)) {
+                rule("allow file-read* process-exec", w);
+            }
+        }
+    }
+    // What contains something closed cannot be moved, or that would have
+    // another name the next time.
+    for (root, except) in &l.write {
+        let mut above: Vec<&Path> = except.iter().flat_map(|p| p.ancestors().skip(1)).collect();
+        above.retain(|d| d.starts_with(root));
+        above.sort();
+        above.dedup();
+        for d in above {
+            out.push_str(&format!("(deny file-write-unlink (literal {}))\n", quoted(d)));
+        }
+    }
+    out.push_str(DEVICES);
+    if network {
+        out.push_str(NETWORK);
+    }
+    out
+}
+
+pub fn wrap(l: &Resolved, network: bool, argv: &[String]) -> Vec<String> {
+    let mut v = vec![PROGRAM.into(), "-p".into(), profile(l, network), "--".into()];
+    v.extend(argv.iter().cloned());
+    v
+}
+
+/// It cannot be used within another sandbox, so it is tried.
+pub fn probe() -> Result<Support, Said> {
+    let none = Resolved { write: vec![], no_read: vec![], read: vec![] };
+    let try_out = |script: &str| {
+        let argv = wrap(&none, false, &["/bin/sh".into(), "-c".into(), script.into()]);
+        std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output()
+    };
+    let fails = |why: String| Err(Said::new("e.sandbox_does_not_hold").with("why", why));
+    match try_out("exit 0") {
+        Err(e) => return fails(format!("{PROGRAM}: {e}")),
+        Ok(o) if !o.status.success() => return fails(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Ok(_) => {}
+    }
+    // Writing must fail where nothing may be written.
+    let f = std::env::temp_dir().join(format!("healix-sandbox-{}", std::process::id()));
+    let held = try_out(&format!("echo x > '{}'", f.display())).is_ok_and(|o| !o.status.success()) && !f.exists();
+    let _ = std::fs::remove_file(&f);
+    if !held {
+        return fails("it was accepted without effect".into());
+    }
+    Ok(Support { means: "Seatbelt", signals: true, devices: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_rule_forbids() {
+        let l = Resolved {
+            write: vec![("/w \"x".into(), vec!["/w \"x/keep".into()])],
+            no_read: vec!["/own".into(), "/w \"x/hidden".into()],
+            read: vec![],
+        };
+        let p = profile(&l, false);
+        let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("no {s} in {p}"));
+        let allow = at(r#"(allow file-read* file-write* process-exec (subpath "/w \"x"))"#);
+        assert!(at(r#"(deny file-read-data (subpath "/own"))"#) < allow, "a directory of its own is inside");
+        assert!(allow < at(r#"(deny file-write* (subpath "/w \"x/keep"))"#));
+        assert!(allow < p.rfind(r#"(deny file-read-data (subpath "/w \"x/hidden"))"#).unwrap());
+        assert!(p.contains(r#"(deny file-write-unlink (literal "/w \"x"))"#), "{p}");
+        assert!(!p.contains("network-outbound") && profile(&l, true).contains("network-outbound (remote ip)"));
+        assert!(!profile(&l, true).contains("(allow network*)"), "sockets of other programs stay closed");
+    }
+}

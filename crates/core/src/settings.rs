@@ -29,6 +29,8 @@ pub struct Shared {
     /// A program whose output is shown under the input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusCommand>,
+    #[serde(skip)]
+    pub sandbox: crate::sandbox::Sandbox,
     /// Directory that rules beginning with one slash refer to.
     #[serde(skip)]
     pub base: PathBuf,
@@ -246,12 +248,6 @@ struct Permissions {
     additional_directories: Vec<String>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Sandbox {
-    enabled: bool,
-}
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum OneOrMany {
@@ -275,7 +271,7 @@ struct File {
     cleanup_period_days: Option<u32>,
     default_shell: Option<String>,
     api_key_helper: Option<String>,
-    sandbox: Sandbox,
+    sandbox: crate::sandbox::Raw,
     minimum_version: Option<String>,
     auto_updates_channel: Option<String>,
 }
@@ -413,9 +409,12 @@ fn apply(f: File) -> Config {
     if let Some(ch) = f.auto_updates_channel.filter(|c| !matches!(c.as_str(), "latest" | "stable")) {
         notes.push(format!("autoUpdatesChannel: there is no channel {ch:?}; finished versions are used"));
     }
-    if f.sandbox.enabled {
-        // Going on without it would be less safe than what the file asks for.
-        problems.push("sandbox.enabled: there is no sandbox here; remove it, and use permissions instead".into());
+    let (sandbox, more, wrong) = crate::sandbox::read(f.sandbox, c.execution.sandbox_network);
+    // A project can switch it on, and then these say what it does too. But
+    // nobody has to correct what is not in use.
+    if sandbox.enabled {
+        notes.extend(more);
+        problems.extend(wrong);
     }
     let mut env = f.env;
     env.retain(|k, _| {
@@ -430,6 +429,15 @@ fn apply(f: File) -> Config {
         if let Err(e) = split_rule(r) {
             problems.push(format!("permissions: {e}"));
         }
+    }
+    let for_files =
+        |r: &&String| split_rule(r).is_ok_and(|(t, what)| what.is_some() && matches!(t, "Read" | "Edit" | "Write"));
+    if sandbox.enabled && p.deny.iter().any(|r| for_files(&r)) {
+        notes.push(
+            "permissions.deny: rules for files are no limits of the sandbox; for those use sandbox.filesystem.denyRead \
+             and denyWrite"
+                .into(),
+        );
     }
     let mut dont_ask = false;
     if let Some(m) = &p.default_mode {
@@ -482,6 +490,7 @@ fn apply(f: File) -> Config {
         hooks,
         hooks_off: f.disable_all_hooks,
         status_line,
+        sandbox,
         notes,
         problems,
         ..Default::default()
@@ -737,7 +746,7 @@ mod tests {
     #[test]
     fn protection_that_does_not_exist_here_is_an_error() {
         for v in [
-            json!({"sandbox": {"enabled": true}}),
+            json!({"sandbox": {"enabled": true, "filesystem": {"ask": {"write": ["/x"]}}}}),
             json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "http", "url": "x"}]}]}}),
             json!({"permissions": {"defaultMode": "delegate"}}),
         ] {

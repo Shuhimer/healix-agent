@@ -5,6 +5,8 @@ The model, risk classes, limits and how to report problems are in
 
 ## A careful daemon
 
+- `"sandbox": {"enabled": true}` on Linux and macOS
+  ([what it does](../user-guide/configuration.md#sandbox)); `healix doctor` says whether it works.
 - Its own account, not root or an administrator:
   `healix service install --system --account healix`, with a program that only
   root can replace ([installation](../installation/README.md#as-a-service)).

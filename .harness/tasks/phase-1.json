@@ -1230,5 +1230,91 @@
       "After the second review, on the same machine: cargo xtask verify with 508 tests, and the lint for Windows again (compiled only)",
       "After the merge with A-20 and the third review, on the same machine: cargo xtask verify with 560 tests, and the lint for Windows again (compiled only)"
     ]
+  },
+  {
+    "id": "A-24",
+    "title": "A sandbox of the operating system for commands",
+    "description": "Work runs around the clock without a person, and an approved command had all rights of the account. The person decided on 2026-12-25 that a sandbox belongs in 0.1.5.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "With sandbox.enabled, commands of exec, shell, process_start and terminal write only in the workspace, a temporary directory and directories named by the person; children inherit it and cannot leave it",
+      "HEALIX's own settings, database and keys can be neither read nor changed by such a command",
+      "The network is closed or open as a whole by a setting",
+      "Wanted but not available means that commands are refused with the reason, unless the person's own settings say otherwise",
+      "The policy decides as before: risk classes, deny rules, R4, R5 and grants are the same with and without it",
+      "A project or the agent cannot switch it off or widen it; a project can make it tighter",
+      "Keys of Claude Code that are not supported are named; one that would protect is an error and not ignored",
+      "doctor and the status of a workspace say whether it is active, what it covers and what the kernel cannot do",
+      "The result of a failed command says what the sandbox permitted, without claiming that it was the reason",
+      "What it does not protect from is in SECURITY.md, and what runs outside of it is decided and documented"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/platform/tests/sandbox.rs::without_a_sandbox_a_command_does_not_start",
+      "crates/platform/tests/sandbox.rs::writing_only_where_it_is_allowed",
+      "crates/platform/tests/sandbox.rs::the_files_of_the_program_are_closed",
+      "crates/platform/tests/sandbox.rs::a_workspace_that_contains_them",
+      "crates/platform/tests/sandbox.rs::what_a_person_excepts",
+      "crates/platform/tests/sandbox.rs::children_and_what_runs_in_the_background_stay_inside",
+      "crates/platform/tests/sandbox.rs::a_terminal_is_a_terminal_and_stays_inside",
+      "crates/platform/tests/sandbox.rs::the_network_is_open_or_closed_as_a_whole",
+      "crates/platform/tests/sandbox.rs::this_program_is_out_of_reach",
+      "crates/platform/tests/sandbox.rs::exchanging_bytes_and_missing_programs",
+      "crates/platform/src/sandbox/linux.rs::without_landlock_nothing_starts",
+      "crates/platform/src/sandbox/linux.rs::everything_beside_what_is_excepted",
+      "crates/platform/src/sandbox/linux.rs::a_link_in_place_of_a_directory_opens_nothing",
+      "crates/platform/src/sandbox/linux.rs::the_filter_knows_all_calls",
+      "crates/platform/src/sandbox/seatbelt.rs::the_last_rule_forbids",
+      "crates/core/src/sandbox.rs::it_refuses_unless_somebody_says_otherwise",
+      "crates/core/src/sandbox.rs::what_loosens_is_noted_and_what_protects_must_be_corrected",
+      "crates/core/src/sandbox.rs::paths_are_written_as_there",
+      "crates/core/src/sandbox.rs::a_project_can_only_tighten",
+      "crates/core/src/sandbox.rs::what_is_taken_over_works_without_correction",
+      "crates/agent/tests/sandbox.rs::wanted_but_missing_means_refused_before_anybody_is_asked",
+      "crates/agent/tests/sandbox.rs::a_person_may_prefer_no_sandbox_to_no_commands",
+      "crates/agent/tests/sandbox.rs::commands_write_only_in_the_workspace",
+      "crates/agent/tests/sandbox.rs::programs_in_the_background_too",
+      "crates/agent/tests/sandbox.rs::the_person_opens_and_closes_more",
+      "crates/agent/tests/sandbox.rs::a_project_can_close_but_not_open",
+      "crates/agent/tests/sandbox.rs::the_policy_stays_as_it_is",
+      "crates/agent/tests/sandbox.rs::a_worktree_can_commit_and_not_reach_further",
+      "crates/agent/tests/sandbox.rs::a_forged_link_to_a_repository_opens_nothing",
+      "crates/agent/tests/sandbox.rs::git_for_the_program_itself_is_limited_too",
+      "crates/agent/tests/sandbox.rs::what_a_person_wrote_runs_outside",
+      "crates/agent/tests/sandbox.rs::temporary_files_are_private_and_do_not_pile_up",
+      "crates/agent/tests/sandbox.rs::variables_with_credentials_can_be_kept_back",
+      "crates/agent/tests/sandbox.rs::it_says_what_it_covers",
+      "crates/server/tests/sandbox.rs::worktrees_and_their_status_work_in_the_sandbox",
+      "crates/ops/tests/engine.rs::monitors_of_the_agent_run_in_the_sandbox",
+      "crates/core/src/foreign.rs::the_sandbox_is_taken_over_as_far_as_it_exists"
+    ],
+    "verify": [
+      "cargo xtask test-platform",
+      "cargo xtask test-integration"
+    ],
+    "files": [
+      "crates/platform/src/sandbox.rs",
+      "crates/platform/src/sandbox/linux.rs",
+      "crates/platform/src/sandbox/seatbelt.rs",
+      "crates/core/src/sandbox.rs",
+      "crates/agent/src/sandbox.rs",
+      "docs/adr/0057-a-sandbox-of-the-operating-system.md"
+    ],
+    "limitations": [
+      "Windows has none: commands are refused there, or run without it if the person says so",
+      "The part for macOS was compiled (cargo check of crates/platform) and the text of its profile tested on Linux, but nothing was run on macOS; crates/platform/tests/sandbox.rs and crates/agent/tests/sandbox.rs run there in CI",
+      "Linux was tried on one kernel (6.18). Older ones were simulated by taking Landlock away; versions 3 to 6 of it were not tried",
+      "On Linux nothing new can be made in a directory that directly contains something closed",
+      "A network for some addresses only, autoAllowBashIfSandboxed and a way out for one command are left out",
+      "What a command leaves in the workspace, such as scripts or .git/hooks, can be run outside later"
+    ],
+    "evidence": [
+      "Local Linux 6.18 x86_64 container as root, 2026-12-25: cargo test --workspace twice with 675 tests; the tests of crates/platform/tests/sandbox.rs with real programs, sockets, terminals and signals",
+      "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl"
+    ]
   }
 ]

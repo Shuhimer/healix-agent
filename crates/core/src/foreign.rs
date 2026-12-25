@@ -555,8 +555,18 @@ fn claude(at: &Places) -> Found {
                     o.shift_remove("api_key");
                 }
             }
-            "sandbox" if v["enabled"] == true => f.leave(k, "sandbox"),
-            "sandbox" | "minimumVersion" | "autoUpdatesChannel" => {}
+            // There is none on Windows, so commands would only be refused.
+            "sandbox" if cfg!(windows) && v["enabled"] == true => f.leave(k, "sandbox"),
+            "sandbox" => {
+                let (tight, loose, left) = crate::sandbox::import(v);
+                for (to, part) in [(&mut f.shared, tight), (&mut f.loose, loose)] {
+                    if part != json!({}) {
+                        to.insert(k.clone(), part);
+                    }
+                }
+                left.into_iter().for_each(|k| f.leave(k, "sandbox_part"));
+            }
+            "minimumVersion" | "autoUpdatesChannel" => {}
             k if settings::USED.contains(&k) => {
                 f.shared.insert(k.into(), v.clone());
             }
@@ -1059,6 +1069,27 @@ mod tests {
         assert!(!text.contains("SECRETVALUE"), "{text}");
         assert_eq!(parse(&text, Path::new("/c/settings.json")).unwrap().validate(), Vec::<String>::new(), "{doc:#}");
         doc
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_sandbox_is_taken_over_as_far_as_it_exists() {
+        let h = Home::new(&[(
+            ".claude/settings.json",
+            r#"{"sandbox": {"enabled": true, "excludedCommands": ["docker *"], "filesystem":
+                {"allowWrite": ["~/build"], "denyRead": ["~/.pgpass"]}, "network": {"allowedDomains": ["a.example"]}}}"#,
+        )]);
+        let f = claude(&Places::under(h.0.path()));
+        let left: Vec<&str> = f.left.iter().filter(|l| l.why == "sandbox_part").map(|l| l.what.as_str()).collect();
+        assert_eq!(left, ["sandbox.excludedCommands", "sandbox.network.allowedDomains"]);
+        for (loose, write) in [(false, 0), (true, 1)] {
+            let mut doc = json!({});
+            apply(&mut doc, &[&f], loose);
+            let c = parse(&doc.to_string(), Path::new("/c/settings.json")).unwrap();
+            assert_eq!((c.validate(), &c.shared.notes), (vec![], &vec![]));
+            let s = &c.shared.sandbox;
+            assert!(s.enabled && !s.optional && s.tighter.deny_read.len() == 1 && s.allow_write.len() == write);
+        }
     }
 
     #[test]

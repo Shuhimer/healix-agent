@@ -146,6 +146,9 @@ pub fn loose(found: &[Found]) -> Vec<String> {
             }
         }
     }
+    for p in found.iter().filter_map(|f| f.loose.get("sandbox")) {
+        out.push(format!("sandbox.filesystem.allowWrite {}", p["filesystem"]["allowWrite"]));
+    }
     out
 }
 

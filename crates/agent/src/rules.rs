@@ -6,6 +6,7 @@
 use crate::command::{base_name, is_assignment, rough_split};
 use crate::policy::{Assessment, Risk, normalize};
 use globset::{Glob, GlobBuilder, GlobMatcher};
+use healix_core::sandbox::Tighter;
 use healix_core::settings::{Shared, expand_home, project_rules, split_rule};
 use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use regex::{Regex, RegexBuilder};
@@ -247,25 +248,37 @@ pub struct Rules {
     allow: Vec<Rule>,
     ask: Vec<Rule>,
     deny: Vec<Rule>,
+    /// What the project adds to the sandbox.
+    pub sandbox: Tighter,
 }
 
 impl Rules {
     pub fn new(shared: &Shared, workspace: &Path) -> Result<Rules, String> {
         let b = |any_depth| Bases { workspace, source: &shared.base, any_depth };
         let all = |l: &[String], any| l.iter().map(|r| Rule::parse(r, &b(any))).collect::<Result<_, _>>();
-        Ok(Rules { allow: all(&shared.allow, false)?, ask: all(&shared.ask, true)?, deny: all(&shared.deny, true)? })
+        Ok(Rules {
+            allow: all(&shared.allow, false)?,
+            ask: all(&shared.ask, true)?,
+            deny: all(&shared.deny, true)?,
+            ..Default::default()
+        })
     }
 
     /// Add what a project forbids or wants to be asked about.
     pub fn restrict(&mut self, src: &str, workspace: &Path) -> Result<(), String> {
         let (deny, ask) = project_rules(src)?;
+        let (more, vain) = healix_core::sandbox::of_project(src, workspace)?;
+        if !vain.is_empty() {
+            tracing::warn!(workspace = %workspace.display(), keys = vain.join(", "), "sandbox of a project: without effect");
+        }
+        self.sandbox.add(&more);
         self.add(&deny, &ask, workspace)
     }
 
     /// What was added by [`Rules::restrict`], as text.
-    pub fn restrictions(&self) -> (Vec<String>, Vec<String>) {
+    pub fn restrictions(&self) -> (Vec<String>, Vec<String>, Tighter) {
         let texts = |l: &[Rule]| l.iter().filter(|r| r.project).map(|r| r.text.clone()).collect();
-        (texts(&self.deny), texts(&self.ask))
+        (texts(&self.deny), texts(&self.ask), self.sandbox.clone())
     }
 
     pub fn add(&mut self, deny: &[String], ask: &[String], workspace: &Path) -> Result<(), String> {

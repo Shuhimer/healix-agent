@@ -20,7 +20,8 @@ Where meaning and safety differ, safety wins, and the documentation says so:
 - `bypassPermissions` is `auto`.
 - Files in a project only restrict. The agent works there and could write them.
 - What would protect in Claude Code but does nothing here is an error, not a
-  remark: `sandbox.enabled`, `PreToolUse` hooks of other types.
+  remark: `PreToolUse` hooks of other types, and protective parts of `sandbox` that are
+  missing here ([ADR 57](0057-a-sandbox-of-the-operating-system.md)). Until 0.1.4 that was all of it.
 - A `PreToolUse` hook without an answer refuses.
 - Values in `env` that look like credentials are ignored.
 

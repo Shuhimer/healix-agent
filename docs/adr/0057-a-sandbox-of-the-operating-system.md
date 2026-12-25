@@ -1,0 +1,134 @@
+# 0057. A sandbox of the operating system for commands
+
+Status: accepted
+
+## Situation
+
+An approved command had all rights of the account. Since approvals can be given in advance
+([ADR 53](0053-approval-in-advance.md)), commands run around the clock and nobody looks. The
+analysis of a command says what it is meant to do, not what the program really does. SPEC.md
+excluded "its own sandbox". A person decided on 2026-12-25 that one belongs in 0.1.5.
+
+What was excluded stays excluded: HEALIX invents no isolation. It asks the operating system for
+one that is there, and refuses when it is not.
+
+## Decision
+
+**It is switched on with the keys of Claude Code** (`sandbox.enabled`), off by default. Then
+`exec`, `shell`, `process_start` and `terminal` run with this, and so does all that they start:
+
+- Writing only in the workspace, a temporary directory of the session (`TMPDIR`),
+  `permissions.additionalDirectories` and `sandbox.filesystem.allowWrite`.
+- HEALIX's own files (settings, database, logs, sockets, files that `file:` references name) are
+  neither readable nor writable, except the skills, which are readable. Of the worktrees only
+  that of the session is open.
+- The usual places of credentials (`~/.ssh`, `~/.aws` …) are closed, as in Claude Code, unless
+  `credentials.preset` is `none`. Everything else is readable.
+- No network, or with `healix.execution.sandbox_network` all of it. Never Unix sockets: a
+  container service, the service manager or the daemon behind one would do things outside for
+  the command.
+
+**Fail closed.** If it is wanted and not available, commands are denied, before anybody is asked.
+`failIfUnavailable: false` in the person's own file runs them without it, and each result says
+so. This default is the opposite of Claude Code's: an old file must not mean less than it says.
+
+**It decides nothing.** The policy, grants and hooks come first and do not know whether there is
+a sandbox. No question is left out because of it.
+
+**A project can only tighten:** `enabled: true`, `denyRead`, `denyWrite` and `credentials`. As
+with deny rules, what it has closed stays closed until the program is restarted.
+
+### Linux: Landlock and seccomp
+
+Both are parts of the kernel for processes that limit themselves. They need no rights, no
+installed program and no user namespaces, and nothing can take them off again. A thread of its own limits
+itself, starts the program and ends. So the rest of HEALIX is not limited, no code runs between
+`fork` and `exec`, and it works for terminals, whose library starts programs itself.
+
+- Landlock knows only what is allowed, always with everything below. To leave something out,
+  everything beside it is allowed instead. The price: in a directory that directly contains
+  something closed, nothing new can be made, and what is made beside it later cannot be read by
+  programs that run already. HEALIX names these directories.
+- Version 3 (Linux 6.2) is the least: before it, files elsewhere could be emptied. Whether it is
+  there is tried in a thread, not read from the version of the kernel. Version 5 (6.10) adds commands to
+  devices, version 6 (6.12) signals to programs outside. What is missing is told.
+- seccomp refuses sockets, `io_uring` (which opens some past it), typing into a terminal
+  (`TIOCSTI`) and calls that change the kernel; on x86_64 also by their x32 numbers. Programs for
+  32 bit are ended.
+- An administrator gives up the rights that lead past this, such as reading the memory of others.
+
+**Not bubblewrap.** It hides better, because what is closed does not exist inside. But it
+has to be installed, and it needs user namespaces, which Ubuntu 24.04 and most containers
+refuse. A network namespace needs them as well. The sandbox would be missing where a daemon runs.
+
+### macOS: Seatbelt
+
+`/usr/bin/sandbox-exec` with a profile that forbids by default. Apple calls the program deprecated, uses
+the mechanism itself, and has nothing else for programs that are not an app. Other agents rely on it too.
+
+### Windows: not available
+
+AppContainer changes permissions of the person's files and breaks most development tools; job
+objects and restricted tokens do not keep a program from writing where the account may. Neither
+would keep the promise, so there it says "not available".
+
+## Which programs are inside
+
+| | |
+| --- | --- |
+| Commands of the agent and of subagents, and those that a person types with `!` | inside; it is the same tool |
+| Commands of monitors that the agent has created | inside, without a workspace: only the temporary directory is writable |
+| git that HEALIX runs for the state of a workspace and for new worktrees | inside if there is a sandbox. The settings of a repository name programs, and a command can write them |
+| Hooks, status line, commands for secrets | outside: a person wrote or allowed them |
+| MCP servers | outside: a person configured them, and they need their network and files |
+| Remediation actions, monitors of a person | outside: they repair the system, which is what the sandbox prevents |
+| Tools for files and the web | not programs; the policy judges each call |
+
+A linked worktree can commit: of its repository `objects`, `refs`, `logs` and its own part are
+writable, not `hooks` and `config`. The file that says where the repository is belongs to the
+workspace, so it counts only if the repository names this workspace too.
+
+## Keys that exist elsewhere and not here
+
+What would only loosen (`excludedCommands`, `allowRead`, `allowedDomains` without a network …) is
+noted and has no effect. What would protect (`ask`, wildcards within a path, `deniedDomains` with
+a network, keys that nobody knows yet) must be corrected before the file can be used, because
+somebody would rely on it.
+
+## What can go wrong
+
+Each of these has a test in `crates/platform/tests/sandbox.rs`, beside the code, or in
+`crates/{agent,server,ops}/tests`. A test that needs the sandbox fails where there is none.
+
+| State or order | What happens |
+| --- | --- |
+| No Landlock, an old one, or gone since the program began | nothing starts |
+| Accepted by an emulated kernel without effect | noticed when it is tried; refused |
+| A link in the workspace leads out, or takes the place of a directory while a command starts | closed |
+| A closed file is moved, linked, or its directory renamed, for the next command | refused |
+| Children, background, another session of processes, terminals | inside |
+| The workspace contains HEALIX's files, or is a worktree in them | those stay closed, the worktree is open |
+| The project switches it off, widens it, or takes back what it had closed | no effect |
+| A forged link to a repository | opens nothing |
+| A repository names a program for `git status`, or has a hook for checkouts | runs inside |
+| A session is deleted | its temporary files are removed when the next one needs some |
+
+## Not chosen
+
+- `autoAllowBashIfSandboxed`: to ask less because of the sandbox. A command can still destroy the
+  workspace. Grants say what need not be asked.
+- A way out for one command. Commands that need more are for the person's own terminal, or for
+  `allowWrite`.
+- A network for some addresses. It needs a proxy that every program respects or that reads
+  encrypted traffic.
+- Saying that the sandbox was the reason of a failure. Programs report it like any other refusal, so
+  the result says what applied and leaves the conclusion.
+
+## Consequences
+
+- `cargo`, `npm` and others cannot write their caches in the home directory or download, until a
+  person allows both.
+- `sudo`, `ssh-agent`, `docker`, and programs with a sandbox of their own do not work inside.
+- A project that has `enabled: true` for Claude Code has it here too. On Windows its commands are
+  refused, unless the person's own file says `failIfUnavailable: false`.
+- What a command leaves in the workspace can still be run outside later, by a person or a hook.

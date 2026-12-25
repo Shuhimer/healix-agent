@@ -188,7 +188,7 @@ impl Check {
     }
 
     /// Look once. `state` carries what must be remembered between looks.
-    /// `restricted` applies the network rules of the agent.
+    /// `restricted` applies the network rules and the sandbox of the agent.
     pub async fn look(
         &self,
         rt: &Runtime,
@@ -223,6 +223,9 @@ impl Check {
                 };
                 let dir = if cwd.is_empty() { rt.paths.data_dir.clone() } else { PathBuf::from(cwd) };
                 spec = rt.limit(spec, &dir, Some(limit.as_secs().max(1)));
+                if restricted {
+                    spec = rt.confine_alone(spec)?;
+                }
                 let o = spec.run(cancel).await?;
                 let all = text::strip_ansi(&format!("{}\n{}", o.stdout, o.stderr));
                 let last = all.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();

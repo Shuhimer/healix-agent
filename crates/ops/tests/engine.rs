@@ -728,3 +728,45 @@ async fn the_agent_as_a_check_and_events_from_before_a_crash() {
     until("both incidents", async || (r.count("SELECT count(*) FROM incidents") == 2).then_some(())).await;
     assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 0);
 }
+
+/// What the agent leaves to run by itself is no way out of the sandbox. What a
+/// person has set up is theirs.
+#[cfg(unix)]
+#[tokio::test]
+async fn monitors_of_the_agent_run_in_the_sandbox() {
+    if let Err(e) = healix_platform::sandbox::support() {
+        panic!("NOT RUN: there is no sandbox on this computer: {e}");
+    }
+    let d = dir();
+    let paths = Paths::under(&d.path().join("home"));
+    paths.ensure().unwrap();
+    let (key, out) = (d.path().join("home/key"), d.path().join("out"));
+    std::fs::write(&key, "SECRET").unwrap();
+    std::fs::create_dir(&out).unwrap();
+    let mut config = Config::default();
+    config.shared.sandbox.tighter.enabled = true;
+    let rt = Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+    let host = Arc::new(Fake::default());
+    let stop = CancellationToken::new();
+    let as_host: Arc<dyn Host> = host.clone();
+    let r = Rig { ops: Ops::new(rt, Arc::downgrade(&as_host), stop.clone()), host, stop };
+    r.ops.run().unwrap();
+    for (who, name) in [("agent:s", "a"), ("tester", "p")] {
+        let script =
+            format!("cat '{}'; echo x > \"$TMPDIR/ok\"; echo x > '{}/{name}'; exit 1", key.display(), out.display());
+        for (kind, interval) in [("command", 1), ("stream", 0)] {
+            let mut spec =
+                json!({"name": format!("{name}-{kind}"), "check": {"type": kind, "command": ["sh", "-c", script]}});
+            if interval > 0 {
+                spec["interval_secs"] = json!(interval);
+            }
+            r.ops.create_monitor(&spec, who, None).unwrap();
+        }
+    }
+    let m = r.health("p-command", "firing").await;
+    assert!(out.join("p").exists(), "{m}");
+    let m = r.health("a-command", "firing").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!out.join("a").exists() && !m.to_string().contains("SECRET"), "{m}");
+    assert!(paths.cache_dir.join("tmp/no-session/ok").exists(), "it did run");
+}

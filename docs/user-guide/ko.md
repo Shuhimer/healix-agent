@@ -202,6 +202,38 @@ healix grant report                                # 실행한 것, 기다리는
 다시 시작해도 남습니다. 긴급 정지, 읽기 전용, 계획 모드, `deny` 규칙은 미리 한 승인보다
 우선하고, `ask` 규칙은 그대로 묻습니다.
 
+## 샌드박스
+
+승인한 명령은 원래 계정의 모든 권한으로 실행됩니다. 샌드박스를 켜면 운영체제가 명령과 그 명령이
+시작한 모든 프로그램을 제한합니다. 기본은 꺼짐입니다.
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "filesystem": { "allowWrite": ["~/.cargo", "~/.npm"], "denyRead": ["~/.npmrc"] }
+  },
+  "healix": { "execution": { "sandbox_network": true } }
+}
+```
+
+- 쓰기는 작업 공간, 세션 전용 임시 디렉터리(`$TMPDIR`), `allowWrite`에 적은 곳에서만 됩니다.
+- HEALIX의 설정, 데이터베이스, 키와 `~/.ssh`, `~/.aws` 같은 인증 정보는 읽을 수도 없습니다. 그 밖의
+  파일은 읽을 수 있으니, 숨길 파일은 `denyRead`에 적으세요.
+- 네트워크는 기본으로 막혀 있습니다. `sandbox_network`를 `true`로 하면 전체가 열립니다. 주소별로 나눌
+  수는 없습니다. `docker`, `ssh-agent`, `sudo`는 안에서 동작하지 않습니다.
+- Linux 6.2 이상(Landlock)과 macOS에서 쓸 수 있고, 따로 설치할 것은 없습니다. Windows에는 없습니다.
+- 켰는데 쓸 수 없으면 명령을 거부합니다. 그래도 실행하려면 본인 설정에 `"failIfUnavailable": false`를
+  적으세요. 그러면 명령 결과마다 샌드박스 없이 실행했다고 표시합니다.
+- 승인 질문은 줄지 않습니다. 정책, 거부 규칙, R4와 R5는 그대로입니다.
+- 프로젝트 설정은 샌드박스를 켜거나 더 좁힐 수만 있고, 끄거나 넓힐 수 없습니다.
+- Linux에서는 막힌 파일이 바로 들어 있는 디렉터리에 새 파일을 만들 수 없습니다. 예를 들어 작업 공간
+  바로 아래의 `.env`를 `denyRead`에 적으면 그 자리에 새 파일이 생기지 않습니다. 하위 디렉터리는 괜찮습니다.
+
+`healix doctor`와 `healix workspace status`가 동작 여부와 범위를 알려 줍니다. 훅, MCP 서버, 상태 줄, 직접
+설정한 복구 동작과 감시는 샌드박스 밖에서 실행됩니다. 지원하는 키는 [설정 문서](configuration.md#sandbox)에,
+막지 못하는 것은 [SECURITY.md](../../SECURITY.md#the-sandbox)에 있습니다.
+
 ## 파일 첨부
 
 프롬프트에 `@src/main.rs`처럼 쓰면 파일 내용이 함께 전달됩니다. 이름에 공백이 있으면

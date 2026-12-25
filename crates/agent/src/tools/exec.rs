@@ -102,7 +102,7 @@ fn render(o: &ExecOutput) -> ToolOutput {
     ToolOutput::external(t).error(!o.success())
 }
 
-fn prepare(a: &Value, c: &ToolCtx, mut spec: ExecSpec) -> ExecSpec {
+fn prepare(a: &Value, c: &ToolCtx, mut spec: ExecSpec) -> Result<ExecSpec> {
     let cwd = opt(a, "cwd").map_or_else(|| c.session.workspace.clone(), |d| c.path(d));
     spec.stdin = opt(a, "stdin").map(String::from);
     for (k, v) in a["env"].as_object().into_iter().flatten() {
@@ -112,7 +112,17 @@ fn prepare(a: &Value, c: &ToolCtx, mut spec: ExecSpec) -> ExecSpec {
     if let Some(e) = opt(a, "encoding") {
         spec.encoding = e.into();
     }
-    spec
+    Ok(c.rt.confine(spec, &c.session.workspace, &c.session.id)?)
+}
+
+/// Say what the sandbox had to do with a result, as far as that is known.
+fn with_note(c: &ToolCtx, mut o: ToolOutput, failed: bool) -> ToolOutput {
+    let note = c.rt.sandbox_note(&c.session.workspace, failed);
+    if !note.is_empty() && !o.text.ends_with('\n') {
+        o.text.push('\n');
+    }
+    o.text.push_str(&note);
+    o
 }
 
 /// Run while forwarding output to the interface.
@@ -127,7 +137,7 @@ async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
     });
     let out = spec.run_streaming(&c.cancel, Some(tx)).await?;
     let _ = fwd.await;
-    Ok(render(&out))
+    Ok(with_note(c, render(&out), !out.success()))
 }
 
 pub fn tools() -> Vec<Tool> {
@@ -146,7 +156,7 @@ pub fn tools() -> Vec<Tool> {
         .output("[exit status] then stdout and stderr")
         .assess(assess_exec)
         .run(|a, c| async move {
-            let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")));
+            let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
             run(&c, spec).await
         }),
         Tool::new(
@@ -158,7 +168,7 @@ pub fn tools() -> Vec<Tool> {
         .output("[exit status] then stdout and stderr")
         .assess(assess_shell)
         .run(|a, c| async move {
-            let spec = prepare(&a, &c, pick_shell(&c, &a)?.command(s(&a, "command")));
+            let spec = prepare(&a, &c, pick_shell(&c, &a)?.command(s(&a, "command")))?;
             run(&c, spec).await
         }),
         Tool::new(
@@ -172,7 +182,7 @@ pub fn tools() -> Vec<Tool> {
             Assessment { mutates: true, ..x }
         })
         .run(|a, c| async move {
-            let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")));
+            let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
             let label = assess_exec(&a, &c).summary;
             Ok(ToolOutput::json(&c.rt.procs.start(spec, &label, &c.session.id, c.rt.config.execution.max_background)?))
         }),
@@ -200,7 +210,9 @@ pub fn tools() -> Vec<Tool> {
                 let st = c.rt.procs.status(id)?;
                 if !t.is_empty() || !st.running || tokio::time::Instant::now() >= end || c.cancel.is_cancelled() {
                     let state = if st.running { "running".into() } else { format!("exited with {:?}", st.exit_code) };
-                    return Ok(ToolOutput::external(format!("[{state}; next offset {next}]\n{}", healix_core::text::strip_ansi(&t))));
+                    let text = format!("[{state}; next offset {next}]\n{}", healix_core::text::strip_ansi(&t));
+                    let failed = !st.running && st.exit_code != Some(0);
+                    return Ok(with_note(&c, ToolOutput::external(text), failed));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -229,14 +241,15 @@ pub fn tools() -> Vec<Tool> {
         })
         .run(|a, c| async move {
             let argv: Vec<String> = std::iter::once(s(&a, "program").to_string()).chain(strings(&a, "args")).collect();
-            let spec = prepare(&a, &c, ExecSpec::new("", [""; 0]));
+            let spec = prepare(&a, &c, ExecSpec::new("", [""; 0]))?;
             let (input, cancel) = (s(&a, "input").to_string(), c.cancel.clone());
             let o = tokio::task::spawn_blocking(move || {
                 healix_platform::pty::run(&argv, &input, &spec, &cancel)
             })
             .await??;
             let status = if o.timed_out { "timed out".into() } else { format!("exit {:?}", o.exit_code) };
-            Ok(ToolOutput::external(format!("[{status}]\n{}", o.text)).error(o.exit_code != Some(0)))
+            let failed = o.exit_code != Some(0);
+            Ok(with_note(&c, ToolOutput::external(format!("[{status}]\n{}", o.text)).error(failed), failed))
         }),
     ]
 }

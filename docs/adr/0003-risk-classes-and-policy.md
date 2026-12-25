@@ -16,4 +16,5 @@ exact operation.
 ## Consequences
 
 More questions than a blocklist would cause. Operators can classify their own
-commands. It is no sandbox; the account's rights are the boundary.
+commands. It is no sandbox; the account's rights are the boundary, or since 0.1.5
+[a sandbox of the operating system](0057-a-sandbox-of-the-operating-system.md).

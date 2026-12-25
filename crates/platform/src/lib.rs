@@ -8,6 +8,7 @@ pub mod ipc;
 mod launchd;
 pub mod process;
 pub mod pty;
+pub mod sandbox;
 pub mod service;
 pub mod shell;
 pub mod sys;

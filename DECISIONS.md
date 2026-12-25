@@ -63,3 +63,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0053 | [Approval in advance](docs/adr/0053-approval-in-advance.md) |
 | 0054 | [Instructions and subagents of a project](docs/adr/0054-instructions-and-subagents-of-a-project.md) |
 | 0055 | [Hooks of a project, and for work without a person](docs/adr/0055-hooks-of-a-project-and-without-a-person.md) |
+| 0057 | [A sandbox of the operating system for commands](docs/adr/0057-a-sandbox-of-the-operating-system.md) |

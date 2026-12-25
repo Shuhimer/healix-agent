@@ -53,11 +53,11 @@ change. Running work continues.
 | `permissions` | see below; also `additionalDirectories` with absolute paths |
 | `hooks`, `disableAllHooks` | see below |
 | `statusLine` | see [status line](#status-line) |
+| `sandbox` | see [sandbox](#sandbox) |
 | `minimumVersion`, `autoUpdatesChannel` | see [updates](../installation/README.md#updates) |
 
 Other keys are accepted, have no effect and are named by `config validate` and
-`doctor`. `sandbox.enabled` is an error: there is no sandbox here, and going on
-without one would be less safe than what the file asks for.
+`doctor`.
 
 ### Permission modes
 
@@ -110,18 +110,84 @@ Differences that make it stricter:
 
 `deny` and `ask` also find commands inside others (`sudo`, `env`, `bash -c`),
 and files that a command names. That catches mistakes, not intent: a program
-can open what its account may open. Permissions of the operating system are the
-real limit.
+can open what its account may open. Permissions of the operating system and the
+[sandbox](#sandbox) are the real limit.
 
 ### Files in a project
 
 From `.claude/settings.json`, `.claude/settings.local.json` and the same names
-in `.healix/`, only `deny` and `ask` are used, and hooks if you
-allow them (see [below](#hooks-of-a-project)). Anybody who can change a
+in `.healix/`, only `deny` and `ask` are used, hooks if you
+allow them (see [below](#hooks-of-a-project)), and what makes the [sandbox](#sandbox) tighter. Anybody who can change a
 repository could write them, so they can make things stricter, never looser.
 New rules apply at once; removed ones after a restart. If such a file is not
 valid JSON, nothing runs until it is repaired. The agent always asks before it
 changes one.
+
+### Sandbox
+
+The operating system limits what commands of the agent can do, and everything that they start:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "filesystem": {
+      "allowWrite": ["~/.cargo", "~/.npm"],
+      "denyRead": ["~/.npmrc", "~/.kube"]
+    }
+  },
+  "healix": { "execution": { "sandbox_network": true } }
+}
+```
+
+They can write in the workspace, in a temporary directory of the session (`$TMPDIR`), and in the
+directories from `allowWrite` and `permissions.additionalDirectories`. They can read
+everything but HEALIX's own files, known places of credentials and `denyRead`. They have no
+network unless `healix.execution.sandbox_network` is `true`; then they have all of it, but
+no Unix sockets, so `docker` and `ssh-agent` do not work. Neither does `sudo`.
+
+It needs Linux 6.2 or later with Landlock, or macOS. Nothing has to be installed. On Windows it is
+not available. `healix doctor` and `healix workspace status` say whether it works, where
+commands can write and what this system cannot do.
+
+| Key | Meaning here |
+| --- | --- |
+| `enabled` | `false` unless you set it |
+| `failIfUnavailable` | `true` unless you set it, other than in Claude Code: without a sandbox commands are refused. `false` runs them without it, and each result says so |
+| `filesystem.allowWrite` | more directories that commands can change |
+| `filesystem.denyWrite`, `filesystem.denyRead` | what they cannot change, or neither read nor change, also in the workspace. This wins over `allowWrite`; but a directory in `allowWrite` that is inside of one in `denyRead` is open |
+| `credentials.preset` | `standard` closes `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.okta`, `~/.gnupg`, `~/.vault-token` and the logins of Terraform and Claude Code; `none` leaves them readable |
+| `credentials.files`, `credentials.envVars` | `path` or `name` with `mode`: files that cannot be read, variables that commands do not get. `mask` does the same as `deny` |
+
+Paths are absolute or begin with `~/`; `/**` at the end means the directory. Other wildcards do not work.
+
+Not supported:
+
+- `autoAllowBashIfSandboxed`, `excludedCommands`, `allowUnsandboxedCommands`, `filesystem.allowRead`,
+  `filesystem.disabled`, all `allow…` and `enableWeaker…` keys and those for helper programs have no effect.
+  The sandbox stays stricter than the file says, and `doctor` names them. No question is left out
+  because of the sandbox, and no command can leave it.
+- `filesystem.ask` and unknown keys are errors, because somebody would rely on them. So are `allowedDomains`,
+  `deniedDomains` and other limits of the network if `sandbox_network` is on: it is open as a whole or not at all.
+- Rules such as `Read(./.env)` in `permissions.deny` do not become limits of the sandbox. Add `denyRead`.
+
+A project can switch it on, and add `denyRead`, `denyWrite` and `credentials`, with paths from its root.
+It can neither switch it off nor open anything. What it has closed stays closed until HEALIX is restarted.
+
+If something does not work inside:
+
+- **A command fails.** Its result says what the sandbox permitted. It cannot say whether that was the
+  reason. `allowWrite` for caches in the home directory and `sandbox_network` for downloads help most often.
+- **On Linux nothing new can be made in a directory that directly contains something closed**, such as
+  the home directory as workspace, or a workspace with `denyRead` for `.env` in it. Files in
+  its other subdirectories are not affected. `healix workspace status` names these directories. Keep such files in a directory
+  of their own.
+- **Commits in a subdirectory of a repository** need `allowWrite` for its `.git`. Linked worktrees
+  can commit.
+- **Devices** other than `/dev/null` and the like, and shared memory in `/dev/shm`, are closed.
+
+Commands that you type with `!` run inside too; use a terminal of your own for what needs more. Hooks,
+MCP servers, the status line, remediation actions and monitors that you have set up run outside. [SECURITY.md](../../SECURITY.md#the-sandbox) says what the sandbox does not protect from.
 
 ### Subagents
 
@@ -340,8 +406,8 @@ not taken over is listed with the reason.
   the other program: if you log out there, the key is missing here.
 - **Logins** of a subscription (Claude, ChatGPT) belong to that program and are
   not used. You need an API key.
-- **Rules that allow** something without a question, `acceptEdits` and additional
-  directories need a separate yes, or `--allow-rules`. Rules that allow
+- **Rules that allow** something without a question, `acceptEdits`, additional
+  directories and `allowWrite` of the sandbox need a separate yes, or `--allow-rules`. Rules that allow
   everything are left out.
 - **MCP servers and hooks** start programs. They are shown, and none is started
   while importing.
@@ -457,6 +523,7 @@ Limits of one turn.
 | `max_output_bytes` | `8388608` | Bytes captured per stream; output beyond this is discarded. |
 | `max_background` | `16` |  |
 | `scrub_env` | `["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"]` | Variables removed from child environments, in addition to those named by secret references. `*` matches any suffix or prefix. |
+| `sandbox_network` | `false` | Whether commands in the [sandbox](#sandbox) have a network, as a whole. |
 
 ### `policy`
 

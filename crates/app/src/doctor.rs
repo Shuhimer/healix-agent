@@ -134,6 +134,21 @@ pub async fn check(app: &App, online: bool) -> Value {
         Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
+        match healix_agent::PolicyEngine::new(&app.config, &app.paths, db) {
+            Ok(p) => {
+                let s = p.sandbox_status(Some(&dir));
+                let status = match s["state"].as_str() {
+                    Some("off") => "info",
+                    Some("on") if s["signals"] == true && s["devices"] == true => "ok",
+                    Some("refused") => "fail",
+                    _ => "warn",
+                };
+                r.add("tools", "sandbox", status, view::sandbox(&s, lang));
+            }
+            Err(e) => r.add("tools", "sandbox", "fail", format!("{e:#}")),
+        }
+    }
+    if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
         use healix_agent::project_hooks::{Project, State, soon};
         let read = soon(&db, app.config.shared.hooks_off, &Default::default(), &dir, None, &Default::default()).await;
         let (p, state) = read.unwrap_or_else(|| (Project::default(), State::Off));

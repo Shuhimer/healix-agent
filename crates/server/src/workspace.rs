@@ -94,29 +94,40 @@ impl Server {
         let id = new_id("");
         let dir = self.rt.paths.worktrees().join(format!("{slug}{}", &id[id.len() - 9..]));
         let d = dir.to_string_lossy().into_owned();
+        // It is there before, because only this one may be written.
+        std::fs::create_dir_all(&dir)?;
+        let git = |repo: &Path, args: &[&str]| git(self.rt.confine_own(spec(repo, args), repo, Some(&dir)));
         let known = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
         let args: Vec<&str> =
             if known { vec!["worktree", "add", &d, branch] } else { vec!["worktree", "add", "-b", branch, &d] };
-        git(repo, &args).with_context(|| Said::new("e.creating_a_worktree_of").with("repo", repo.display()))?;
+        if let Err(e) = git(repo, &args) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e.context(Said::new("e.creating_a_worktree_of").with("repo", repo.display())));
+        }
         Ok(dir)
     }
 
     /// Git state of a session's directory.
     pub fn workspace_status(&self, dir: &str) -> Value {
         let p = Path::new(dir);
-        let run = |a: &[&str]| git(p, a).ok();
+        let run = |a: &[&str]| git(self.rt.confine_own(spec(p, a), p, None)).ok();
         let changes: Option<Vec<String>> =
             run(&["status", "--porcelain"]).map(|s| s.lines().take(200).map(String::from).collect());
         json!({"path": dir, "exists": p.is_dir(), "git": changes.is_some(), "dirty": changes.as_ref().map(Vec::len),
             "head": run(&["log", "-1", "--format=%h %s"]).map(|s| s.trim().to_string()),
             "branch": run(&["branch", "--show-current"]).map(|s| s.trim().to_string()),
-            "root": run(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string()), "changes": changes})
+            "root": run(&["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string()), "changes": changes,
+            "sandbox": self.rt.policy.sandbox_status(Some(p))})
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+fn spec(dir: &Path, args: &[&str]) -> ExecSpec {
     let mut spec = ExecSpec::new("git", args.iter().copied());
     spec.cwd = Some(dir.into());
+    spec
+}
+
+fn git(spec: ExecSpec) -> Result<String> {
     // Called from blocking and async contexts alike; git is quick here.
     let out = std::thread::scope(|s| {
         s.spawn(|| {
@@ -127,7 +138,11 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .unwrap_or_else(|_| Err(std::io::Error::other("git thread failed")))
     })?;
     if !out.success() {
-        bail!(Said::new("e.git").with("command", args.first().unwrap_or(&"")).with("stderr", out.stderr.trim()));
+        bail!(
+            Said::new("e.git")
+                .with("command", spec.args.first().map_or("", String::as_str))
+                .with("stderr", out.stderr.trim())
+        );
     }
     Ok(out.stdout)
 }
