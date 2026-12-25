@@ -1252,6 +1252,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "encoding_rs",
+ "nix 0.31.4",
  "regex",
  "serde",
  "serde_json",

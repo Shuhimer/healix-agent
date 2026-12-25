@@ -129,6 +129,12 @@ fn profile(l: &Resolved, network: bool, tty: Option<&Path>) -> String {
             out.push_str(&format!("(deny file-write-unlink (literal {}))\n", quoted(d)));
         }
     }
+    // Nor can what is open itself, or a link could take its place. Where
+    // something open contains it, that is for who asks for these limits.
+    let within = |p: &Path| l.write.iter().any(|(w, _)| w != p && p.starts_with(w));
+    for (root, _) in l.write.iter().filter(|(p, _)| !within(p)) {
+        out.push_str(&format!("(deny file-write-unlink (literal {}))\n", quoted(root)));
+    }
     // What does not exist yet, or is a link, by every name that it could get.
     for p in l.write.iter().flat_map(|(_, except)| except) {
         if std::fs::symlink_metadata(p).map_or(true, |m| m.is_symlink()) {
@@ -196,6 +202,11 @@ mod tests {
         assert!(allow < at(r#"(deny file-write* (subpath "/w \"x/keep"))"#));
         assert!(allow < p.rfind(r#"(deny file-read-data (subpath "/w \"x/hidden"))"#).unwrap());
         assert!(p.contains(r#"(deny file-write-unlink (literal "/w \"x"))"#), "{p}");
+        // A link cannot take the place of what is open.
+        let two = [("/a", ""), ("/a/b", ""), ("/c", "")].map(|(p, _)| (p.into(), vec![]));
+        let p2 = profile(&Resolved { write: two.into(), no_read: vec![], read: vec![] }, false, None);
+        let kept = |d: &str| p2.contains(&format!("(deny file-write-unlink (literal \"{d}\"))"));
+        assert!(kept("/a") && kept("/c") && !kept("/a/b"), "{p2}");
         assert!(!p.contains("network-outbound") && profile(&l, true, None).contains("network-outbound (remote ip)"));
         assert!(!profile(&l, true, None).contains("(allow network*)"), "sockets of other programs stay closed");
     }

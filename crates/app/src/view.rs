@@ -218,7 +218,12 @@ pub fn sandbox(v: &Value, lang: Lang) -> String {
             }
             let closed = dirs("closed");
             if !closed.is_empty() {
-                out.push(say("closed", &[("dirs", &closed.join(", "))]));
+                let (dirs, why) = (closed.join(", "), dirs("closed_by").join(", "));
+                // An earlier version does not say why.
+                out.push(match &why[..] {
+                    "" => say("closed", &[("dirs", &dirs)]),
+                    _ => say("closed_by", &[("dirs", &dirs), ("why", &why)]),
+                });
             }
             out.join("; ")
         }

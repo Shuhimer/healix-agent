@@ -271,16 +271,21 @@ fn metadata(deny: &mut BTreeMap<i64, Vec<SeccompRule>>) -> Result<(), seccompile
     use SeccompCmpOp::{MaskedEq, Ne};
     let is = |n: u8, op, v: u32| SeccompCondition::new(n, Dword, op, v.into());
     // Setuid and setgid, in the argument with this number. With `flags`, only
-    // if that has O_CREAT; otherwise the mode is whatever was there.
+    // if that makes a file; otherwise the mode is whatever was there. O_TMPFILE
+    // holds O_DIRECTORY, so only its own bit is asked for.
+    const MAKING: [u32; 2] = [libc::O_CREAT as u32, (libc::O_TMPFILE & !libc::O_DIRECTORY) as u32];
     let modes = |mode: u8, flags: Option<u8>| -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
         let mut rules = vec![];
         for bit in [libc::S_ISUID, libc::S_ISGID] {
-            let mut all = vec![is(mode, MaskedEq(bit.into()), bit)?];
-            if let Some(f) = flags {
-                let create = libc::O_CREAT as u32;
-                all.push(is(f, MaskedEq(create.into()), create)?);
+            let set = || is(mode, MaskedEq(bit.into()), bit);
+            match flags {
+                None => rules.push(SeccompRule::new(vec![set()?])?),
+                Some(f) => {
+                    for m in MAKING {
+                        rules.push(SeccompRule::new(vec![set()?, is(f, MaskedEq(m.into()), m)?])?);
+                    }
+                }
             }
-            rules.push(SeccompRule::new(all)?);
         }
         Ok(rules)
     };
@@ -315,12 +320,14 @@ fn metadata(deny: &mut BTreeMap<i64, Vec<SeccompRule>>) -> Result<(), seccompile
 
 /// Commands to a file or directory that is open for reading only, and that
 /// change it all the same.
-const CHANGING: [u32; 17] = [
+const CHANGING: [u32; 19] = [
     0x4008_6602, // FS_IOC_SETFLAGS: can be neither changed nor deleted
     0x4004_6602, // FS_IOC32_SETFLAGS
     0x401c_5820, // FS_IOC_FSSETXATTR
     0x4008_7602, // FS_IOC_SETVERSION
     0x4004_7602, // FS_IOC32_SETVERSION
+    0x4008_6604, // EXT4_IOC_SETVERSION
+    0x4004_6604, // EXT4_IOC32_SETVERSION
     0x800c_6613, // FS_IOC_SET_ENCRYPTION_POLICY
     0x4080_6685, // FS_IOC_ENABLE_VERITY: never written again
     // Subvolumes of btrfs, which come and go like directories.
@@ -476,6 +483,13 @@ mod tests {
                 std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(d.join(name)).is_ok()
             };
             assert!(make("plain", 0o755) && !make("user", 0o4755) && !make("group", 0o2755));
+            // A file without a name can get one afterwards.
+            let nameless = |mode| {
+                let f = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_TMPFILE).mode(mode).open(&d);
+                f.map(|_| ()).map_err(|e| e.raw_os_error())
+            };
+            assert_eq!(nameless(0o755), Ok(()));
+            assert_eq!([nameless(0o4755), nameless(0o2755)], [Err(Some(libc::EPERM)); 2]);
             Ok(())
         })
         .unwrap();

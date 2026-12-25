@@ -4,7 +4,9 @@ use crate::tasks::{Submit, finished};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_core::config::Priority;
+use healix_core::i18n::Said;
 use healix_ops::{Host, Ops, Prompt};
+use healix_platform::sandbox::real;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -32,7 +34,13 @@ impl Host for Server {
             }
         };
         let session = match self.rt.sessions.get(&name) {
-            Ok(s) => s,
+            // Whatever its name says now, it must be where it was left for.
+            Ok(s) => match &p.within {
+                Some(w) if real(s.workspace.as_ref()) != real(w) => {
+                    bail!(Said::new("e.sandbox_elsewhere").with("path", s.workspace).with("workspace", w.display()))
+                }
+                _ => s,
+            },
             Err(e) if p.session.as_deref().is_some_and(|s| s.starts_with("ses_")) => return Err(e),
             Err(_) => self.create_session(CreateSession {
                 name: Some(name),
@@ -43,7 +51,7 @@ impl Host for Server {
                     _ => "automation",
                 }
                 .into(),
-                cwd: p.cwd.unwrap_or_default(),
+                cwd: p.within.map(|w| w.to_string_lossy().into_owned()).or(p.cwd).unwrap_or_default(),
                 incident: p.incident.clone(),
                 ..Default::default()
             })?,

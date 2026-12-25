@@ -1302,13 +1302,19 @@
       "crates/agent/tests/sandbox.rs::protection_that_a_project_wants_in_vain_is_an_error",
       "crates/agent/tests/sandbox.rs::a_repository_whose_parts_became_links_opens_nothing",
       "crates/agent/tests/sandbox.rs::a_directory_that_became_a_link_is_refused",
+      "crates/agent/tests/sandbox.rs::broken_settings_free_nothing_where_a_sandbox_was",
+      "crates/agent/tests/sandbox.rs::the_places_are_few_and_have_an_end",
+      "crates/agent/tests/sandbox.rs::a_project_that_was_moved_stays_usable",
       "crates/agent/tests/sandbox.rs::a_workspace_that_became_a_link_is_refused",
       "crates/agent/tests/sandbox.rs::a_worktree_is_not_made_of_a_planted_repository",
       "crates/agent/tests/sandbox.rs::what_is_left_for_later_keeps_the_limits_of_its_project",
       "crates/server/tests/sandbox.rs::worktrees_and_their_status_work_in_the_sandbox",
       "crates/server/tests/sandbox.rs::broken_settings_of_a_project_do_not_free_git",
+      "crates/server/tests/sandbox.rs::work_of_the_agent_does_not_get_into_a_session_elsewhere",
       "crates/ops/tests/engine.rs::monitors_of_the_agent_run_in_the_sandbox",
       "crates/ops/tests/engine.rs::what_the_agent_leaves_for_later_keeps_the_sandbox_of_its_project",
+      "crates/ops/tests/engine.rs::a_schedule_of_the_agent_stays_with_sessions_of_its_workspace",
+      "crates/ops/tests/engine.rs::an_investigation_stays_where_the_monitor_of_the_agent_was_made",
       "crates/core/src/paths.rs::what_was_opened_to_others_is_closed_at_the_start",
       "crates/storage/src/lib.rs::a_database_that_was_opened_to_others_is_closed_again",
       "crates/core/src/foreign.rs::the_sandbox_is_taken_over_as_far_as_it_exists"
@@ -1332,14 +1338,18 @@
       "On Linux nothing new can be made in a directory that directly contains something closed",
       "A network for some addresses only, autoAllowBashIfSandboxed and a way out for one command are left out",
       "What a command leaves in the workspace, such as scripts or .git/hooks, can be run outside later",
-      "On Linux a command can change the permissions and times of every file of the account, also outside of the workspace and also of HEALIX's own database and settings, but not what is in them. HEALIX makes its own files private again at each start",
+      "On Linux a command can change the permissions and times of every file of the account, also outside of the workspace and also of HEALIX's own database and settings, but not what is in them. At each start HEALIX takes the rights of other accounts to its own files away",
+      "The second criterion was narrowed after the review of 2026-12-25. It said that the files of HEALIX can be neither read nor changed. Permissions and times are changed by calls that name a path, which Landlock does not see and a filter cannot judge, and cp, tar, git, cargo and every installer need them. So it now speaks of the contents and names the exception",
+      "Submodules, repositories with --separate-git-dir and bare ones get no worktree with the sandbox on",
+      "What an agent has left for later without a known workspace, made before the sandbox was switched on and whose session is gone, does not run any more when it needs a session",
       "What only the project asks for ends with a restart if a command has changed the settings of the project",
       "The parts for macOS about terminals, spelling and the Keychain were written without a Mac: that TLS works without com.apple.SecurityServer was not tried"
     ],
     "evidence": [
       "Local Linux 6.18 x86_64 container as root, 2026-12-25: cargo test --workspace twice with 675 tests; the tests of crates/platform/tests/sandbox.rs with real programs, sockets, terminals and signals",
       "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl",
-      "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end"
+      "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end",
+      "After a second review of 5753bc9, the same container, 2026-12-25: a test for each change, and the changes taken out one after the other made them fail, but for one that only saves a write to the database; of the profile for macOS the text alone was tested; crates/platform/tests/sandbox.rs as root and as uid 65534; cargo xtask verify to its end; the example of the guide with a real cargo build that downloads eight packages into an empty home directory, with and without the directories that it names, and npm install"
     ]
   }
 ]

@@ -61,8 +61,9 @@ itself, starts the program and ends. So the rest of HEALIX is not limited, no co
   arguments from a filter, so it seems to be missing, as before Linux 5.6.
 - **Permissions and times stay changeable, for every file of the account.** A filter sees the address of a path and not
   the path, and `cp`, `tar`, `git`, `cargo` and every installer call `chmod`. So a command can lock a person out of a
-  file elsewhere or open it to other accounts. It cannot read or change what is in it. HEALIX makes its own
-  directories, `settings.json` and database private again at each start.
+  file elsewhere or open it to other accounts. It cannot read or change what is in it. At each start HEALIX takes
+  the rights of others to its own directories, `settings.json` and database away. Only those: a command could have given them, and
+  nobody can tell whether it was the person. A group is what a person has set up, and files of another account were not opened by a command.
 - An administrator keeps four rights: to use files of others, where Landlock permits it, low ports,
   broadcasts and locked memory. Without the others he cannot read the memory of others, become
   another account, or change files that belong to one.
@@ -93,12 +94,13 @@ would keep the promise, so there it says "not available".
 | | |
 | --- | --- |
 | Commands of the agent and of subagents, and those that a person types with `!` | inside; it is the same tool |
-| Commands of monitors that the agent has created | inside, without a workspace: only the temporary directory is writable. The monitor keeps the workspace in which it was made, so what that project asks for applies |
-| Prompts that the agent leaves for later (schedules, monitors that ask it) | with a sandbox only in the workspace of the agent, because their directory is where their commands may write |
+| Commands of monitors that the agent has created | inside, without a workspace: only the temporary directory is writable. If there was a sandbox, the monitor keeps that and the workspace in which it was made, so what that project asks for applies |
+| Prompts that the agent leaves for later (schedules, monitors that ask it), investigations of what its monitors or itself reported, and work that it gives to another session | with a sandbox only in a session of the workspace of the agent, whether it exists or is made for it, because its workspace is where its commands may write. Looked at when it is stored, and again when it runs. Without a sandbox there by then, it does not run |
+| Work handed off to a new session, and subagents | they have the workspace and the permissions of the one that began them |
 | git that HEALIX runs for the state of a workspace and for new worktrees | inside, and not at all where commands are refused. The settings of a repository name programs, and a command can write them |
 | Hooks, status line, commands for secrets | outside: a person wrote or allowed them |
 | MCP servers | outside: a person configured them, and they need their network and files |
-| Remediation actions, monitors of a person | outside: they repair the system, which is what the sandbox prevents |
+| Remediation actions, monitors of a person | outside: they repair the system, which is what the sandbox prevents. The agent can choose an action, not what it does |
 | Tools for files and the web | not programs; the policy judges each call |
 
 A linked worktree can commit: of its repository `objects`, `refs`, `logs` and its own part are
@@ -113,11 +115,20 @@ The limits of a command are found anew each time, and what an earlier one has do
   its place. So HEALIX remembers in the database where commands could ever write. A link on the way to a workspace or
   to a named directory that lies in such a place is refused, with commands and the tools for files, also
   after a restart. Only the real name goes to the operating system, and if it became a link meanwhile, it opens
-  nothing. The same holds for the parts of a repository that worktrees share. Fixing the real name for good was the alternative; it would
+  nothing. The same holds for the parts of a repository that worktrees share. A link in place of a directory that was open
+  itself is the person's, who has moved it, unless what contains it was open too: no command can replace the directory that it was
+  given. What lies in a place that is known is not noted, so a command cannot fill the list; at 1000 places nothing
+  runs in a new one, and `healix data forget-places` clears it. Fixing the real name for good was the alternative; it would
   refuse links that a person changes on purpose, such as one to the current release.
 - **What closes** may be a link. Then the link and what it leads to are closed, and nobody can take the link
   away. What does not exist yet cannot be made, or whoever made it could keep a way to what is written there later.
-- **Settings of a project** that cannot be read refuse commands and HEALIX's own git alike.
+- **Settings of a project** that cannot be read refuse commands, as they did before there was a sandbox. HEALIX's own git and
+  monitors of the agent are refused only if there could have been a sandbox: the person has it on, commands were in it in
+  this workspace before (that is what the list of places tells), or the monitor was made with one. Otherwise nobody
+  ever wanted one, and a broken file changes nothing for them.
+- **What a monitor or schedule keeps** is stored only with a sandbox, because earlier versions refuse definitions with fields
+  that they do not know. An edit of the agent adds to it. An edit of a person renews it: what applies in that
+  workspace now is what counts, also if that is no sandbox.
 
 ## Keys that exist elsewhere and not here
 
@@ -142,6 +153,12 @@ Each of these has a test in `crates/platform/tests/sandbox.rs`, beside the code,
 | The link that `denyRead` names is removed or replaced; a closed file is made before the person makes it | refused |
 | `.git` of a directory in a repository is a link when a worktree is made | refused |
 | The settings of the project are broken by a command while git has a program to run | git does not run |
+| They are broken where nobody ever wanted a sandbox | as without one |
+| The agent names a session of another project for later, or somebody makes one by that name before the time has come | refused; does not run |
+| An agent without a sandbox changes a schedule that was made with one | it stays in its workspace |
+| The incident was looked into by a session elsewhere before | another session, in the workspace of the monitor |
+| A person moves a project and leaves a link | works |
+| The list of places is full | nothing runs in a new place |
 | The session of a monitor is gone, or its project has changed | the monitor stays inside |
 | Owners, special permissions, flags and attributes of files outside; limits of programs outside; kernel keys | refused |
 | Children, background, another session of processes, terminals | inside |

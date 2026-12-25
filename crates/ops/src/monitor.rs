@@ -3,7 +3,7 @@ use crate::check::{Check, Outcome, websocket};
 use crate::{Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use healix_agent::sandbox::{Origin, Sandbox};
+use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
 use healix_platform::ExecSpec;
@@ -269,9 +269,9 @@ impl Ops {
         if let Check::Agent { cwd, .. } = &mut s.check {
             *cwd = self.inside(&work, std::mem::take(cwd))?;
         }
-        // Wanted and not available counts as well.
-        s.sandbox |= !matches!(self.rt.policy.sandbox(Some(&work)), Ok(Sandbox::Off));
-        if !s.workspaces.contains(&work) {
+        // Only with a sandbox: earlier versions do not know these fields.
+        s.sandbox |= self.limited(&work);
+        if s.sandbox && !s.workspaces.contains(&work) {
             s.workspaces.push(work);
         }
         Ok(())
@@ -292,8 +292,15 @@ impl Ops {
         // An edit by the agent also puts the monitor under the agent's rules.
         s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
         s.owner_session = old.owner_session;
-        // An edit takes nothing away from what applied to it.
+        // An edit by the agent takes nothing away from what applied to it. That
+        // of a person says that what applies now is right.
         (s.workspaces, s.sandbox) = (old.workspaces, old.sandbox);
+        if !by.starts_with("agent:") {
+            s.sandbox = s.workspaces.iter().any(|w| self.limited(w));
+            if !s.sandbox {
+                s.workspaces.clear();
+            }
+        }
         self.keep_origin(&mut s, by)?;
         s.no_secrets()?;
         self.known_action(s.remediate.as_deref())?;
@@ -497,8 +504,13 @@ impl Ops {
             if host.busy() {
                 bail!(Said::new("e.the_daemon_is_busy"));
             }
+            let within = self.origin(&w.spec)?.map_or(Ok(None), |o| self.place(&o))?;
+            if let Some(work) = &within {
+                crate::same(work, &healix_agent::tool::resolve(work, cwd))?;
+            }
             let t = host
                 .prompt(Prompt {
+                    within,
                     key: format!("{}-{}", w.id, chrono::Utc::now().timestamp()),
                     name: format!("monitor: {}", w.spec.name),
                     cwd: Some(cwd.to_string()).filter(|c| !c.is_empty()),
@@ -785,10 +797,12 @@ impl Ops {
                 fingerprint: print.into(),
                 monitor: Some(spec.name.clone()),
                 started_at: since,
+                from: self.origin(spec)?,
             },
             &format!("monitor:{}", spec.name),
         )?;
         done("incident")?;
+        let from = self.origin(spec)?;
         let id = text(&i, "id").to_string();
         // The rest takes long and must not hold up the monitor.
         if let (Some(me), action, ask) =
@@ -807,7 +821,7 @@ impl Ops {
                 }
                 if ask
                     && !fixed
-                    && let Err(e) = me.investigate(&id, &who, false).await
+                    && let Err(e) = me.investigate(&id, &who, false, from).await
                 {
                     let _ = me.note(&id, "investigation", &who, &format!("not started: {e:#}"), Value::Null);
                 }

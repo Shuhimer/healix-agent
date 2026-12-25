@@ -48,11 +48,11 @@ impl Db {
             private(path)?;
         } else {
             // Any program of the account can open it to others. The files beside
-            // it get its permissions when they are made.
+            // it get its permissions when they are made. A group stays.
             for end in ["", "-wal", "-shm"] {
                 let mut p = path.as_os_str().to_owned();
                 p.push(end);
-                let _ = private(Path::new(&p));
+                healix_core::paths::close(Path::new(&p), 0o007);
             }
         }
         let db = Self::init(conn, path.into(), existed)?;
@@ -960,7 +960,7 @@ mod tests {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o666)).unwrap();
         }
         let _second = Db::open(&p).unwrap();
-        assert_eq!(files.map(|f| f.metadata().unwrap().permissions().mode() & 0o777), [0o600; 3]);
+        assert_eq!(files.map(|f| f.metadata().unwrap().permissions().mode() & 0o777), [0o660; 3]);
     }
 
     #[test]

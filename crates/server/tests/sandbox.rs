@@ -53,6 +53,76 @@ async fn worktrees_and_their_status_work_in_the_sandbox() {
     assert_eq!(st["dirty"], 1, "{st}");
 }
 
+/// A session elsewhere has other limits, or none. Its name may have been free
+/// when the agent left the work for later.
+#[tokio::test]
+async fn work_of_the_agent_does_not_get_into_a_session_elsewhere() {
+    if let Err(e) = healix_platform::sandbox::support() {
+        panic!("NOT RUN: there is no sandbox on this computer: {e}");
+    }
+    let send = |to: &str| call("session_message", json!({"session": to, "message": "do part"}));
+    let h = Host::new(
+        json!([
+            {"when": "delegate", "step": 0, "tool_calls": [call("tool_search", json!({"query": "session_message"}))]},
+            {"when": "delegate", "step": 1, "tool_calls": [send("beside"), send("elsewhere")]},
+            {"when": "delegate", "step": 2, "text": "{{last}}"},
+            {"when": "", "text": "done"}
+        ]),
+        |c| c.policy.profile = healix_core::config::Profile::Autonomous,
+    );
+    // Only the project asks for it, so there is none elsewhere.
+    std::fs::create_dir(h.a().join(".claude")).unwrap();
+    std::fs::write(h.a().join(".claude/settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    for (name, dir) in [("lead", h.a()), ("beside", h.a()), ("elsewhere", h.b()), ("schedule-x", h.b())] {
+        act(&l, "session.create", json!({"cwd": dir, "name": name, "permission": "autonomous"})).await;
+    }
+    let t = act(&l, "task.submit", json!({"session": "lead", "prompt": "delegate"})).await;
+    for _ in 0..3 {
+        if until(&l, &id(&t), &["waiting_for_approval", "completed"]).await["state"] == "completed" {
+            break;
+        }
+        for a in get(&l, "approval.list", json!({})).await.as_array().unwrap() {
+            let v = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve"});
+            act(&l, "approval.resolve", v).await;
+        }
+    }
+    let t = until(&l, &id(&t), &["completed"]).await;
+    assert!(t["result"].as_str().unwrap().contains("stays in its own workspace"), "{t}");
+    let count = |n: &str| {
+        let q = "SELECT count(*) FROM agent_tasks t JOIN sessions s ON s.id=t.session_id WHERE s.name=?1";
+        s.rt.db.count(q, [n]).unwrap()
+    };
+    assert_eq!((count("beside"), count("elsewhere")), (1, 0));
+
+    use healix_ops::{Host as _, Prompt};
+    let ask = async |key: &str, session: Option<&str>, within| {
+        let (key, session) = (key.to_string(), session.map(String::from));
+        let origin = "schedule:x".to_string();
+        s.prompt(Prompt {
+            key,
+            session,
+            within,
+            name: "schedule: x".into(),
+            text: "x".into(),
+            origin,
+            ..Default::default()
+        })
+        .await
+    };
+    for (key, name) in [("1", Some("elsewhere")), ("2", None)] {
+        let e = ask(key, name, Some(h.a())).await.unwrap_err().to_string();
+        assert!(e.contains("stays in its own workspace"), "{e}");
+    }
+    assert_eq!((count("elsewhere"), count("schedule-x")), (0, 0));
+    assert!(ask("3", Some("beside"), Some(h.a())).await.is_ok());
+    let t = ask("4", Some("new"), Some(h.a())).await.unwrap();
+    let new = s.rt.sessions.get(t["session"].as_str().unwrap()).unwrap();
+    assert_eq!(std::path::Path::new(&new.workspace), h.a());
+    assert!(ask("5", Some("elsewhere"), None).await.is_ok(), "that of a person");
+}
+
 /// A command can write the settings of the project and those of git. The first
 /// must not take the limits off the second.
 #[tokio::test]

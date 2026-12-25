@@ -111,8 +111,8 @@ impl Paths {
     }
 
     /// Create every directory, private to the current user on Unix. What is
-    /// there becomes private again: any program of the account can open it to
-    /// others, also one in the sandbox.
+    /// there is closed to others again: any program of the account can open it
+    /// to them, also one in the sandbox. What a person gave a group stays.
     pub fn ensure(&self) -> std::io::Result<()> {
         for dir in [
             &self.config_dir,
@@ -132,9 +132,9 @@ impl Paths {
         }
         // Others may have to pass through the first one, to a shared socket,
         // and the directory of that is left to who opens it.
-        close(&self.config_dir, 0o066);
+        close(&self.config_dir, 0o006);
         for p in [&self.data_dir, &self.cache_dir, &self.log_dir, &self.config_dir.join("settings.json")] {
-            close(p, 0o077);
+            close(p, 0o007);
         }
         Ok(())
     }
@@ -218,12 +218,16 @@ fn private(_dir: &Path) {
 }
 
 /// Take these permissions away. Not through a link, whose target may be for
-/// others as well.
-fn close(_p: &Path, _bits: u32) {
+/// others as well, and only from what is this account's own: nothing else could
+/// have been opened by one of its programs.
+pub fn close(_p: &Path, _bits: u32) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let Ok(m) = std::fs::symlink_metadata(_p) else { return };
+        if m.uid() != nix::unistd::geteuid().as_raw() {
+            return;
+        }
         let mode = m.permissions().mode() & 0o7777;
         if !m.is_symlink() && mode & _bits != 0 {
             let _ = std::fs::set_permissions(_p, std::fs::Permissions::from_mode(mode & !_bits));
@@ -268,8 +272,15 @@ mod tests {
             set(f, 0o777);
         }
         p.ensure().unwrap();
-        assert_eq!([&p.data_dir, &p.cache_dir, &p.log_dir].map(|d| mode(d)), [0o700; 3]);
-        assert_eq!((mode(&settings), mode(&p.config_dir), mode(&p.runtime_dir)), (0o700, 0o711, 0o777));
+        assert_eq!([&p.data_dir, &p.cache_dir, &p.log_dir].map(|d| mode(d)), [0o770; 3], "a group stays");
+        assert_eq!((mode(&settings), mode(&p.config_dir), mode(&p.runtime_dir)), (0o770, 0o771, 0o777));
+        // Only root can give a file away, and only root could close it then.
+        if nix::unistd::geteuid().is_root() {
+            set(&p.log_dir, 0o755);
+            std::os::unix::fs::chown(&p.log_dir, Some(12345), None).unwrap();
+            p.ensure().unwrap();
+            assert_eq!(mode(&p.log_dir), 0o755, "it belongs to somebody else");
+        }
         std::fs::remove_file(&settings).unwrap();
         std::os::unix::fs::symlink(&theirs, &settings).unwrap();
         p.ensure().unwrap();

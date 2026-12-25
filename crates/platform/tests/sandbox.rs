@@ -242,7 +242,7 @@ mod unix {
         assert_eq!(e.read("own/key"), "SECRET");
         // The price of it on Linux, which is told.
         let linux = cfg!(target_os = "linux");
-        assert_eq!(e.limits.closed().contains(&e.root), linux);
+        assert_eq!(e.limits.closed().iter().any(|(d, _)| *d == e.root), linux);
         assert_eq!(e.sh("echo x > ../top").await.success(), !linux);
     }
 

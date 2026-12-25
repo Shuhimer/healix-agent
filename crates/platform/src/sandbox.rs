@@ -149,13 +149,16 @@ impl Limits {
 
     /// Directories that may be changed, but where nothing new can be made
     /// directly, because something protected is inside. Only Landlock needs it.
-    pub fn closed(&self) -> Vec<PathBuf> {
-        let mut out = vec![];
+    /// Each with what that is, the first if there are several.
+    pub fn closed(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut out: Vec<(PathBuf, PathBuf)> = vec![];
         if cfg!(target_os = "linux") {
             for (root, except) in self.resolve().write {
-                for d in except.iter().flat_map(|e| e.ancestors().skip(1)).filter(|d| d.starts_with(&root)) {
-                    if !out.contains(&d.to_path_buf()) {
-                        out.push(d.into());
+                for e in &except {
+                    for d in e.ancestors().skip(1).filter(|d| d.starts_with(&root)) {
+                        if !out.iter().any(|(o, _)| o == d) {
+                            out.push((d.into(), e.clone()));
+                        }
                     }
                 }
             }

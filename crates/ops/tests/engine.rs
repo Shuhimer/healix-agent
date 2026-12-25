@@ -458,8 +458,8 @@ async fn incidents_group_escalate_and_reach_the_agent_as_evidence() {
         r.ops.incident(&id).unwrap()["timeline"].to_string().contains("disk was full").then_some(())
     })
     .await;
-    assert!(r.ops.investigate(&id, "monitor:x", false).await.is_ok());
-    assert!(r.ops.investigate(&id, "monitor:x", false).await.unwrap_err().to_string().contains("moments ago"));
+    assert!(r.ops.investigate(&id, "monitor:x", false, None).await.is_ok());
+    assert!(r.ops.investigate(&id, "monitor:x", false, None).await.unwrap_err().to_string().contains("moments ago"));
     // Nobody acknowledges.
     r.ops
         .rt
@@ -830,6 +830,14 @@ async fn what_the_agent_leaves_for_later_keeps_the_sandbox_of_its_project() {
         &a,
     );
     assert!(e.is_err());
+    // Without a sandbox nothing is stored that earlier versions do not know.
+    let stored = |table: &str, name: &str| {
+        let r = r.ops.rt.db.row(&format!("SELECT spec FROM {table} WHERE name=?1"), [name]).unwrap().unwrap();
+        ["sandbox", "workspaces"].map(|k| r["spec"][k].clone())
+    };
+    assert_eq!(stored("monitors", "in"), [json!(true), json!([ws])]);
+    assert_eq!(stored("monitors", "free"), [Value::Null, Value::Null]);
+    assert_eq!(stored("schedules", "s-sub-"), [Value::Null, Value::Null]);
     // A new start, without the session and what the project said.
     r.stop.cancel();
     r.ops.rt.db.exec("DELETE FROM sessions WHERE id=?1", [&inside]).unwrap();
@@ -841,4 +849,168 @@ async fn what_the_agent_leaves_for_later_keeps_the_sandbox_of_its_project() {
     }
     let made: Vec<_> = std::fs::read_dir(root.join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(made, ["free"]);
+    // An edit of the person says that what applies now is right.
+    let v = r.ops.update_monitor("in", &json!({"severity": "P3"}), "operator:me").unwrap();
+    assert_eq!((&v["spec"]["sandbox"], &v["spec"]["workspaces"]), (&Value::Null, &Value::Null), "{v}");
+    until("written", async || root.join("out/in").exists().then_some(())).await;
+    assert!(!root.join("out/lies").exists());
+    std::fs::write(&settings, r#"{"sandbox": {"enabled": true}}"#).unwrap();
+    let v = r.ops.update_monitor("lies", &json!({"severity": "P4"}), "operator:me").unwrap();
+    assert_eq!((&v["spec"]["sandbox"], &v["spec"]["workspaces"]), (&json!(true), &json!([ws, plain])), "{v}");
+}
+
+/// A project with a sandbox and one without, each with a session.
+#[cfg(unix)]
+struct Two {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    ws: std::path::PathBuf,
+    plain: std::path::PathBuf,
+    inside: String,
+    free: String,
+}
+#[cfg(unix)]
+impl Two {
+    fn new() -> (Self, Rig) {
+        if let Err(e) = healix_platform::sandbox::support() {
+            panic!("NOT RUN: there is no sandbox on this computer: {e}");
+        }
+        let d = dir();
+        let root = d.path().canonicalize().unwrap();
+        let (ws, plain, paths) = (root.join("ws"), root.join("plain"), Paths::under(&root.join("home")));
+        paths.ensure().unwrap();
+        for p in [&ws.join(".claude"), &plain] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(ws.join(".claude/settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
+        let mut t = Self { _dir: d, paths, ws, plain, inside: String::new(), free: String::new() };
+        let r = t.start();
+        let session = |w: &Path| r.ops.rt.create_session("chat", w).unwrap().id.clone();
+        (t.inside, t.free) = (session(&t.ws), session(&t.plain));
+        (t, r)
+    }
+    fn start(&self) -> Rig {
+        self.start_with(Config::default())
+    }
+    fn start_with(&self, mut config: Config) -> Rig {
+        config.daemon.investigation_cooldown_secs = 0;
+        let rt = Runtime::new(config, self.paths.clone(), Db::open(&self.paths.database()).unwrap()).unwrap();
+        let host = Arc::new(Fake::default());
+        *host.answer.lock().unwrap() = json!({"state": "completed", "result": "HEALTHY"});
+        let stop = CancellationToken::new();
+        let as_host: Arc<dyn Host> = host.clone();
+        Rig { ops: Ops::new(rt, Arc::downgrade(&as_host), stop.clone()), host, stop }
+    }
+}
+
+/// The session of another project has other limits, or none.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_schedule_of_the_agent_stays_with_sessions_of_its_workspace() {
+    let (t, r) = Two::new();
+    let (a, b) = (format!("agent:{}", t.inside), format!("agent:{}", t.free));
+    let beside = r.ops.rt.create_session("chat", &t.ws).unwrap().id.clone();
+    r.ops.rt.db.exec("UPDATE sessions SET name='other' WHERE id=?1", [&t.free]).unwrap();
+    let spec = |name: &str, session: &str| {
+        let action = json!({"type": "prompt", "prompt": "x", "session": session});
+        json!({"name": name, "when": {"every_secs": 3600}, "action": action})
+    };
+    for s in [t.free.as_str(), "other"] {
+        let e = r.ops.create_schedule(&spec("no", s), &a).unwrap_err().to_string();
+        assert!(e.contains("own workspace"), "{s}: {e}");
+    }
+    r.ops.create_schedule(&spec("same", &beside), &a).unwrap();
+    let mut lies = spec("lies", "not-yet");
+    lies["sandbox"] = json!(false);
+    let v = r.ops.create_schedule(&lies, &a).unwrap();
+    assert_eq!((&v["spec"]["sandbox"], &v["spec"]["action"]["cwd"]), (&json!(true), &json!(t.ws)), "{v}");
+    assert!(r.ops.update_schedule("same", &spec("same", "other"), &a).is_err());
+    // An agent without a sandbox cannot take it along either.
+    assert!(r.ops.update_schedule("same", &spec("same", "other"), &b).is_err());
+    let v = r.ops.update_schedule("same", &json!({"when": {"every_secs": 7200}, "sandbox": false}), &b).unwrap();
+    assert_eq!(v["spec"]["sandbox"], true, "{v}");
+    r.ops.create_schedule(&spec("free", "other"), &b).unwrap();
+    r.ops.create_schedule(&spec("person", "other"), "operator:me").unwrap();
+
+    // Now somebody makes a session by that name; the server looks at it with this.
+    let ran = async |r: &Rig, name: &str| {
+        let run = r.ops.run_schedule_now(name, "operator:me").unwrap();
+        let v = until(&format!("{name} has run"), async || {
+            let v = r.ops.schedule_runs(name, 9).unwrap();
+            v.into_iter().find(|x| x["id"] == run["id"] && x["status"] != "running")
+        })
+        .await;
+        let p = r.host.prompts.lock().unwrap().pop();
+        (v["status"].as_str().unwrap().to_string(), v["detail"].to_string(), p.map(|p| p.within))
+    };
+    for (name, within) in [("same", Some(&t.ws)), ("lies", Some(&t.ws)), ("free", None), ("person", None)] {
+        let (status, detail, w) = ran(&r, name).await;
+        assert_eq!((status.as_str(), w), ("completed", Some(within.cloned())), "{name}: {detail}");
+    }
+    // The session is gone and the project has no sandbox any more. A person
+    // can take it over.
+    r.stop.cancel();
+    r.ops.rt.db.exec("DELETE FROM sessions WHERE id=?1", [&t.inside]).unwrap();
+    std::fs::write(t.ws.join(".claude/settings.json"), "{}").unwrap();
+    let r = t.start();
+    let (status, detail, w) = ran(&r, "lies").await;
+    assert!(status == "failed" && detail.contains("sandbox") && w.is_none(), "{detail}");
+    r.ops.update_schedule("lies", &json!({"when": {"every_secs": 7200}}), "operator:me").unwrap();
+    assert_eq!(ran(&r, "lies").await.2, Some(None));
+}
+
+/// A monitor of the agent lets a session look into what it found.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_investigation_stays_where_the_monitor_of_the_agent_was_made() {
+    let (t, r) = Two::new();
+    r.ops.run().unwrap();
+    let monitor = |name: &str, by: &str, title: &str| {
+        let check = json!({"type": "command", "command": ["sh", "-c", format!("echo {title}; exit 1")]});
+        let m = json!({"name": name, "interval_secs": 1, "failures": 1, "on_event": "investigate", "check": check});
+        r.ops.create_monitor(&m, by, None).unwrap();
+    };
+    let next = async |r: &Rig| until("a prompt", async || r.host.prompts.lock().unwrap().pop()).await;
+    monitor("in", &format!("agent:{}", t.inside), "a");
+    let p = next(&r).await;
+    assert_eq!((p.within, p.session), (Some(t.ws.clone()), None));
+    let id = p.incident.unwrap();
+    monitor("free", &format!("agent:{}", t.free), "b");
+    assert_eq!(next(&r).await.within, None);
+    monitor("person", "operator:me", "c");
+    assert_eq!(next(&r).await.within, None);
+    // Asked for by a person, after the monitor is gone. The session that looked
+    // into it first was elsewhere.
+    r.ops.remove_monitor("in", "operator:me").unwrap();
+    until("noted", async || r.ops.incident(&id).unwrap()["session_id"].is_string().then_some(())).await;
+    r.ops.rt.db.exec("UPDATE incidents SET session_id=?2 WHERE id=?1", [&id, &t.free]).unwrap();
+    r.ops.investigate(&id, "operator:me", true, None).await.unwrap();
+    let p = next(&r).await;
+    assert_eq!(p.within, Some(t.ws.clone()));
+    assert!(p.session.unwrap().ends_with("-sandbox"));
+    // What the agent reports itself.
+    let o = healix_ops::incident::Open { title: "odd".into(), ..Default::default() };
+    let i = r.ops.open_incident(o, &format!("agent:{}", t.inside)).unwrap();
+    r.ops.investigate(i["id"].as_str().unwrap(), "operator:me", true, None).await.unwrap();
+    assert_eq!(next(&r).await.within, Some(t.ws.clone()));
+    // The person has switched it on since, and where the monitor was made is
+    // not known any more. Only a person can have it done all the same.
+    r.stop.cancel();
+    let mut config = Config::default();
+    config.shared.sandbox.tighter.enabled = true;
+    let r = t.start_with(config);
+    let o = healix_ops::incident::Open { title: "late".into(), ..Default::default() };
+    let id = r.ops.open_incident(o, "monitor:m").unwrap()["id"].as_str().unwrap().to_string();
+    let e = r.ops.investigate(&id, "monitor:m", false, Some(Default::default())).await.unwrap_err().to_string();
+    assert!(e.contains("not known"), "{e}");
+    assert!(r.ops.investigate(&id, "operator:me", true, None).await.is_ok());
+    r.ops.run().unwrap();
+    let check = json!({"type": "command", "command": ["sh", "-c", "echo gone; exit 1"]});
+    let m = json!({"name": "gone", "interval_secs": 1, "failures": 1, "on_event": "investigate", "check": check});
+    r.ops.create_monitor(&m, "agent:ses_gone", None).unwrap();
+    until("refused", async || {
+        let sql = "SELECT count(*) FROM incident_timeline WHERE actor='monitor:gone' AND message LIKE 'not started:%not known%'";
+        (r.count(sql) == 1).then_some(())
+    })
+    .await;
 }

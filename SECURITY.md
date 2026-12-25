@@ -119,7 +119,7 @@ It does not protect from:
   hardly any program works without them. It could lock you out of a file, or open one to other
   accounts of the computer. It cannot change what is in it, who owns it, its flags or its attributes, and
   cannot give a program the rights of its owner. HEALIX makes its directories, `settings.json` and its
-  database private again whenever it starts; until then they stay as a command left them.
+  database inaccessible to other accounts again whenever it starts (a group to which you gave rights keeps them); until then they stay as a command left them.
 - **Settings of a project that a command changes.** If only the project has switched the sandbox on or closed
   something, a command can edit that file. This has no effect while HEALIX runs, but after a restart. What you
   rely on belongs in your own settings.

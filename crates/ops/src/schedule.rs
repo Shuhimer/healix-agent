@@ -2,11 +2,14 @@
 use crate::{Ops, Prompt, notify, text};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use healix_agent::sandbox::Origin;
+use healix_agent::tool::resolve;
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
 use healix_storage::rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +69,9 @@ pub struct Spec {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub created_by: String,
+    /// An agent has made this with a sandbox, in the workspace that `cwd` names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
 }
 fn utc() -> String {
     "UTC".into()
@@ -176,17 +182,47 @@ impl Ops {
         )
     }
 
-    fn keep_inside(&self, s: &mut Spec, by: &str) -> Result<()> {
-        if let (Action::Prompt { cwd, .. }, Some(work)) = (&mut s.action, self.workspace_of(by)?) {
-            *cwd = Some(self.inside(&work, cwd.take().unwrap_or_default())?).filter(|c| !c.is_empty());
+    /// With a sandbox a prompt of the agent stays in its workspace: a session of
+    /// another one has other limits, or none. `old`: what the agent changes.
+    fn keep_inside(&self, s: &mut Spec, by: &str, old: Option<Spec>) -> Result<()> {
+        s.sandbox = false;
+        let (Action::Prompt { cwd, session, .. }, true) = (&mut s.action, by.starts_with("agent:")) else {
+            return Ok(());
+        };
+        let mut works: Vec<PathBuf> = vec![];
+        if let Some(Spec { sandbox: true, action: Action::Prompt { cwd: Some(c), .. }, .. }) = old {
+            works.push(c.into());
         }
+        works.extend(self.workspace_of(by)?.filter(|w| self.limited(w)));
+        for w in works {
+            *cwd = Some(crate::same(&w, &resolve(&w, cwd.as_deref().unwrap_or("")))?);
+            if let Some(i) = session.as_ref().and_then(|s| self.rt.sessions.get(s).ok()) {
+                crate::same(&w, i.workspace.as_ref())?;
+            }
+            s.sandbox = true;
+        }
+        *cwd = cwd.take().filter(|c| !c.is_empty());
         Ok(())
+    }
+
+    /// Where the session must work, if an agent has made this with a sandbox or
+    /// there is one now.
+    fn within(&self, s: &Spec, cwd: Option<&str>) -> Result<Option<PathBuf>> {
+        if !s.created_by.starts_with("agent:") {
+            return Ok(None);
+        }
+        let known = if s.sandbox { cwd.map(PathBuf::from) } else { self.workspace_of(&s.created_by)? };
+        let w = self.place(&Origin { workspaces: known.into_iter().collect(), sandbox: s.sandbox })?;
+        if let Some(w) = &w {
+            crate::same(w, &resolve(w, cwd.unwrap_or("")))?;
+        }
+        Ok(w)
     }
 
     pub fn create_schedule(&self, spec: &Value, by: &str) -> Result<Value> {
         let mut s = Spec::parse(spec)?;
         s.created_by = by.into();
-        self.keep_inside(&mut s, by)?;
+        self.keep_inside(&mut s, by, None)?;
         if let Action::Remediation { action } = &s.action {
             self.known_action(Some(action))?;
         }
@@ -210,7 +246,7 @@ impl Ops {
         }
         let mut s = Spec::parse(&v)?;
         s.created_by = by.into();
-        self.keep_inside(&mut s, by)?;
+        self.keep_inside(&mut s, by, serde_json::from_value(r["spec"].clone()).ok())?;
         if let Action::Remediation { action } = &s.action {
             self.known_action(Some(action))?;
         }
@@ -372,6 +408,7 @@ impl Ops {
         match &s.action {
             Action::Prompt { prompt, session, cwd } => {
                 let host = self.host()?;
+                let within = self.within(s, cwd.as_deref())?;
                 // The key names the attempt, so a restart finds the same task.
                 let t = host
                     .prompt(Prompt {
@@ -379,6 +416,7 @@ impl Ops {
                         session: session.clone(),
                         name: format!("schedule: {}", s.name),
                         cwd: cwd.clone(),
+                        within,
                         text: prompt.clone(),
                         origin: format!("schedule:{}", s.name),
                         ..Default::default()

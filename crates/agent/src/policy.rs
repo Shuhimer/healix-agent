@@ -261,6 +261,12 @@ impl PolicyEngine {
         rules
     }
 
+    /// Whether a project had switched the sandbox on since this program began.
+    pub(crate) fn closed_before(&self, workspace: &Path) -> bool {
+        let all = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(workspace).is_some_and(|k| k.restrictions.2.enabled)
+    }
+
     /// Whether a search must leave out this file.
     pub fn read_denied(&self, p: &Path, workspace: &Path) -> bool {
         self.path_denied(p) || self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.read_denied(p))

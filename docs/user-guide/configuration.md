@@ -132,8 +132,7 @@ The operating system limits what commands of the agent can do, and everything th
   "sandbox": {
     "enabled": true,
     "filesystem": {
-      "allowWrite": ["~/.cargo", "~/.npm"],
-      "denyWrite": ["~/.cargo/bin", "~/.cargo/config.toml"],
+      "allowWrite": ["~/.cargo/registry", "~/.cargo/git", "~/.npm"],
       "denyRead": ["~/.npmrc", "~/.kube"]
     }
   },
@@ -147,8 +146,12 @@ everything but HEALIX's own files, known places of credentials and `denyRead`. T
 network unless `healix.execution.sandbox_network` is `true`; then they have all of it, but
 no Unix sockets, so `docker` and `ssh-agent` do not work. Neither does `sudo`.
 
+The directories in `allowWrite` must exist: what is missing opens nothing. For the example, run
+`mkdir -p ~/.cargo/registry ~/.cargo/git ~/.npm` once.
+
 Open no directory from which programs are started, such as `~/.local/bin`: what a command puts there runs
-outside later, when you or a hook use its name. That is what `denyWrite` is for in the example.
+outside later, when you or a hook use its name. That is why the example does not open all of `~/.cargo`, where
+`bin` and `config.toml` are.
 
 It needs Linux 6.2 or later with Landlock, or macOS. Nothing has to be installed. On Windows it is
 not available. `healix doctor` and `healix workspace status` say whether it works, where
@@ -176,7 +179,8 @@ Not supported:
 - Rules such as `Read(./.env)` in `permissions.deny` do not become limits of the sandbox. Add `denyRead`.
 
 A project can switch it on, and add `denyRead`, `denyWrite` and `credentials`, with paths from its root.
-It can neither switch it off nor open anything. What it has closed stays closed until HEALIX is restarted;
+It can neither switch it off nor open anything. While its settings cannot be read, nothing runs, not even the git with
+which HEALIX looks at the workspace, if you have the sandbox on or commands there were in it before. What it has closed stays closed until HEALIX is restarted;
 commands can change these files, so what you rely on belongs in your own settings. If the sandbox is on
 and the project wants a protection that does not exist here, commands are refused until it is corrected.
 Its keys for the network have no effect.
@@ -187,16 +191,32 @@ If something does not work inside:
   reason. `allowWrite` for caches in the home directory and `sandbox_network` for downloads help most often.
 - **"… leads over the link …".** The workspace or a directory from `allowWrite` or
   `additionalDirectories` is behind a link that lies where commands can write, so one of them could have
-  made it. Nothing runs then. Name the place where the link leads to, or remove the link.
+  made it. Nothing runs then. Name the place where the link leads to, or remove the link. If you move a project
+  and leave a link where it was, that works, unless the directory around it was open too.
+- **"… more than HEALIX keeps in mind".** For this HEALIX notes where commands could ever write, at most 1000
+  places. `healix data forget-places` shows and clears the list. Look through these places for links that you did not make first: from
+  then on they count as yours, and broken settings of a project there no longer stop anything.
 - **On Linux nothing new can be made in a directory that directly contains something closed**, such as
   the home directory as workspace, or a workspace with `denyRead` for `.env`, whether that exists or not. Files in
-  its other subdirectories are not affected. `healix workspace status` names these directories. Keep such files in a directory
-  of their own.
+  its other subdirectories are not affected. The result of a failed command, `healix workspace status` and `healix doctor` name
+  these directories and the entry that is the reason. Keep secrets in a subdirectory of their own, such as `secrets/`, and
+  close that: then the rest of the workspace stays usable.
 - **Commits in a subdirectory of a repository** need `allowWrite` for its `.git`. Linked worktrees
   can commit.
+- **Submodules, repositories with `--separate-git-dir` and bare ones** are not supported: HEALIX makes no worktree from
+  them with the sandbox on, and commits need `allowWrite` for the directory in which git keeps their data.
+- **Work for later.** What the agent leaves for later with the sandbox on (schedules, monitors that ask it, investigations of what its
+  monitors found) or gives to another session runs only in a session of the same workspace. If there is no sandbox there any
+  more, it does not run. The commands of its monitors stay in the sandbox after you have switched it off. Whoever changes
+  such a monitor or schedule as a person (`monitor.update` and `schedule.update` of the protocol) makes what applies at that moment
+  count from then on; so does removing it and making it yourself.
 - **Owners and special permissions, on Linux.** `chown` to somebody else, `chmod u+s` or `g+s`, access lists and
-  other attributes of files are refused, also for root. `cp -a`, `install`, git, cargo and npm work. For files of
+  other attributes of files are refused, also for root. `cp -a`, `install`, git, cargo and npm work; `git init --shared`
+  does not. For files of
   others root needs `cp -r` instead of `cp -a`, and `tar --no-same-owner`.
+- **Permissions and times of all files of your account stay changeable, on Linux**, also outside of the workspace. A
+  command can lock you out of a file or open one to other accounts, but not change what is in it. At each start HEALIX
+  takes its own directories, `settings.json` and database away from others again; what you gave a group stays.
 - **Devices** other than `/dev/null` and the like, and shared memory in `/dev/shm`, are closed.
 
 Commands that you type with `!` run inside too; use a terminal of your own for what needs more. Hooks,

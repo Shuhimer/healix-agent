@@ -152,13 +152,26 @@ async fn git_runs_without_limits_only_where_commands_do() {
     assert!(e.rt.policy.sandbox_support.set(missing).is_ok());
     assert!(!git(&e).unwrap());
     // The settings of the project, which a command can write.
-    for (sandbox, text) in [(on(), "{"), (json!({}), "{"), (json!({}), r#"{"sandbox": {"enabled": "x"}}"#)] {
-        let e = env(&[], sandbox.clone(), json!({}));
+    let later = |e: &Env, sandbox| {
+        let o = sandbox::Origin { workspaces: vec![e.ws()], sandbox };
+        e.rt.confine_later(ExecSpec::new("true", [""; 0]), &o).map(|s| s.sandbox.is_some())
+    };
+    for broken in ["{", r#"{"sandbox": {"enabled": "x"}}"#] {
+        let e = env(&[], on(), json!({}));
         std::fs::create_dir(e.ws().join(".claude")).unwrap();
-        std::fs::write(e.ws().join(".claude/settings.json"), text).unwrap();
-        let why = git(&e).unwrap_err().to_string();
-        assert!(why.contains("settings of the project"), "{sandbox} {text}: {why}");
+        std::fs::write(e.ws().join(".claude/settings.json"), broken).unwrap();
+        for r in [git(&e), later(&e, false)] {
+            let why = r.unwrap_err().to_string();
+            assert!(why.contains("settings of the project"), "{broken}: {why}");
+        }
         assert_eq!(e.rt.policy.sandbox_status(Some(&e.ws()))["state"], "refused");
+        // Nobody wants a sandbox here and nobody ever did, so nothing changes.
+        let e = env(&[], json!({}), json!({}));
+        std::fs::create_dir(e.ws().join(".claude")).unwrap();
+        std::fs::write(e.ws().join(".claude/settings.json"), broken).unwrap();
+        assert!(!git(&e).unwrap() && !later(&e, false).unwrap(), "{broken}");
+        assert_eq!(e.rt.policy.sandbox_status(Some(&e.ws()))["state"], "off");
+        assert!(later(&e, true).is_err(), "made with a sandbox");
     }
     assert!(!git(&env(&[], json!({}), json!({}))).unwrap());
 }
@@ -382,6 +395,94 @@ mod unix {
         Ok(e.rt.confine(s, dir, "s")?.run(&CancellationToken::new()).await.unwrap().success())
     }
 
+    fn places(e: &Env) -> Vec<PathBuf> {
+        e.rt.db.get("sandbox_places").unwrap().map_or(vec![], |p| serde_json::from_str(&p).unwrap())
+    }
+
+    /// Only the project has it on, and one of its commands breaks the settings.
+    #[tokio::test]
+    async fn broken_settings_free_nothing_where_a_sandbox_was() {
+        needed();
+        let e = env(&[], json!({}), json!({}));
+        let repo = e.root.join("other/repo");
+        repository(&repo);
+        let tree = e.rt.paths.worktrees().join("mine");
+        git(&repo, &["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()]);
+        let status = |e: &Env, d: &Path| e.rt.confine_own(ExecSpec::new("git", ["status"]), d, None).map(|_| ());
+        for d in [e.ws(), tree.clone()] {
+            std::fs::create_dir_all(d.join(".claude")).unwrap();
+            std::fs::write(d.join(".claude/settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
+            assert!(run(&e, &d, "printf '{' > .claude/settings.json; ! touch ../out").await.unwrap());
+            assert!(status(&e, &d).is_err(), "the same process");
+        }
+        let e = again(e);
+        for d in [e.ws(), tree] {
+            assert!(status(&e, &d).is_err(), "{}", d.display());
+        }
+        assert!(e.rt.confine(ExecSpec::new("true", [""; 0]), &e.ws(), "s").is_err());
+        let free = e.root.join("other");
+        std::fs::create_dir(free.join(".claude")).unwrap();
+        std::fs::write(free.join(".claude/settings.json"), "{").unwrap();
+        assert!(status(&e, &free).is_ok(), "no sandbox was here");
+    }
+
+    /// What a command makes up does not fill the list, and a full one opens nothing.
+    #[tokio::test]
+    async fn the_places_are_few_and_have_an_end() {
+        needed();
+        let e = env(&[], on(), json!({}));
+        let ws = e.ws();
+        let forge = "mkdir -p r$$/worktrees/w r$$/objects r$$/refs r$$/logs && echo $PWD/.git > r$$/worktrees/w/gitdir \
+                     && echo gitdir: r$$/worktrees/w > .git";
+        for _ in 0..3 {
+            assert!(run(&e, &ws, forge).await.unwrap());
+        }
+        let there = "mkdir -p $TMPDIR/r/worktrees/w && echo $PWD/.git > $TMPDIR/r/worktrees/w/gitdir \
+                     && echo gitdir: $TMPDIR/r/worktrees/w > .git";
+        assert!(run(&e, &ws, there).await.unwrap() && run(&e, &ws, "true").await.unwrap());
+        assert_eq!(places(&e), std::slice::from_ref(&ws));
+        // Of a real one the directory, and of worktrees those that exist.
+        let repo = e.root.join("other/repo");
+        repository(&repo);
+        for t in ["one", "two"] {
+            let tree = e.rt.paths.worktrees().join(t);
+            git(&repo, &["worktree", "add", "-q", "-b", t, &tree.to_string_lossy()]);
+            assert!(run(&e, &tree, "true").await.unwrap());
+            std::fs::remove_dir_all(&tree).unwrap();
+        }
+        let new = e.root.join("other/new");
+        std::fs::create_dir(&new).unwrap();
+        assert!(run(&e, &new, "true").await.unwrap());
+        assert_eq!(places(&e), [new, repo.join(".git"), ws.clone()]);
+        // The outer one stands for the inner ones.
+        assert!(run(&e, &e.root.join("other"), "true").await.unwrap());
+        assert_eq!(places(&e), [e.root.join("other"), ws.clone()]);
+
+        let mut many: Vec<PathBuf> = (1..1000).map(|i| format!("/no/such/{i}").into()).collect();
+        many.push(ws.clone());
+        e.rt.db.set("sandbox_places", &serde_json::to_string(&many).unwrap()).unwrap();
+        assert!(run(&e, &ws, "true").await.unwrap(), "a known one");
+        let why = run(&e, &e.root.join("other"), "true").await.unwrap_err().to_string();
+        assert!(why.contains("1000") && why.contains("forget-places"), "{why}");
+        assert_eq!(sandbox::forget_places(&e.rt.db).unwrap().len(), 1000);
+        assert!(run(&e, &e.root.join("other"), "true").await.unwrap() && places(&e).len() == 1);
+    }
+
+    /// The person moves the project and leaves a link where it was.
+    #[tokio::test]
+    async fn a_project_that_was_moved_stays_usable() {
+        needed();
+        let e = env(&[], on(), json!({}));
+        let (ws, new) = (e.ws(), e.root.join("other/moved"));
+        assert!(run(&e, &ws, "echo x > a").await.unwrap());
+        std::fs::rename(&ws, &new).unwrap();
+        symlink(&new, &ws).unwrap();
+        assert!(run(&e, &ws, "echo x > b").await.unwrap() && new.join("b").exists());
+        // Where the link lies in a place, a command could have made it.
+        assert!(run(&e, &e.root.join("other"), "ln -s moved here").await.unwrap());
+        assert!(run(&e, &e.root.join("other/here"), "true").await.is_err());
+    }
+
     /// A session in the repository itself can write where one in a linked
     /// worktree finds the objects.
     #[tokio::test]
@@ -485,11 +586,17 @@ mod unix {
         }
         symlink(e.root.join("other"), ws.join("sub/.git")).unwrap();
         std::fs::write(ws.join("odd/.git"), format!("gitdir: {}\n", e.root.join("other").display())).unwrap();
+        git(&ws, &["init", "-q", "--bare", "bare"]);
+        git(&ws, &["init", "-q", "--separate-git-dir", "../other/kept", "apart"]);
         let new = e.rt.paths.worktrees().join("w");
         std::fs::create_dir_all(&new).unwrap();
         let of = |d: &str| e.rt.confine_own(ExecSpec::new("git", ["x"]), &ws.join(d), Some(&new));
         for d in ["sub", "odd"] {
             assert!(of(d).unwrap_err().to_string().contains(".git"), "{d}");
+        }
+        for d in ["odd", "bare", "apart"] {
+            let why = of(d).unwrap_err().to_string();
+            assert!(why.contains("does not support") && why.contains(&format!("/{d}")), "{d}: {why}");
         }
         assert_eq!(of("deep/er").unwrap().sandbox.unwrap().write, [ws.join(".git")]);
     }
@@ -616,6 +723,15 @@ mod unix {
         let v = e.rt.policy.sandbox_status(Some(&e.ws()));
         assert!(v["state"] == "on" && v["network"] == true && v["write"][0] == json!(e.ws()), "{v}");
         assert_eq!(e.rt.policy.sandbox_status(Some(&e.root))["closed"] != json!([]), cfg!(target_os = "linux"));
+        // An entry for a file that does not exist closes the directory, so it is named.
+        let env_file = e.ws().join(".env");
+        let e =
+            Env { rt: env(&[], json!({"enabled": true, "filesystem": {"denyRead": [env_file]}}), json!({})).rt, ..e };
+        let (v, note) = (e.rt.policy.sandbox_status(Some(&e.ws())), e.rt.sandbox_note(&e.ws(), true));
+        if cfg!(target_os = "linux") {
+            assert_eq!((&v["closed"], &v["closed_by"]), (&json!([e.ws()]), &json!([env_file])));
+            assert!(note.contains(&format!("protected there: {}.", env_file.display())), "{note}");
+        }
         assert_eq!(env(&[], json!({}), json!({})).rt.policy.sandbox_status(None)["state"], "off");
     }
 }

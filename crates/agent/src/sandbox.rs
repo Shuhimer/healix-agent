@@ -26,6 +26,10 @@ pub enum Sandbox {
 /// they may have left links, also before this program was started again.
 const KV_PLACES: &str = "sandbox_places";
 
+/// More than anybody works in. Then nothing runs, instead of a place being
+/// forgotten.
+const MAX_PLACES: usize = 1000;
+
 /// What belongs to a command that the agent has left for later, such as that of
 /// a monitor. It has no workspace that somebody chose for it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -69,8 +73,20 @@ impl PolicyEngine {
         let Some(w) = workspace else { return self.sandbox_with(None) };
         match self.rules(w).as_ref() {
             Ok(r) => self.sandbox_with(Some(&r.sandbox)),
-            Err(e) => Err(Said::new("e.sandbox_rules_unreadable").with("why", e)),
+            Err(e) if self.kept(w)? => Err(Said::new("e.sandbox_rules_unreadable").with("why", e)),
+            Err(_) => self.sandbox_with(None),
         }
+    }
+
+    /// Whether settings of a project that cannot be read may have asked for the
+    /// sandbox: the person has it on, or commands here were in it before, one of
+    /// which may have broken them. Otherwise nobody has ever wanted one here.
+    fn kept(&self, w: &Path) -> Result<bool, Said> {
+        if self.config.shared.sandbox.tighter.enabled || self.closed_before(w) {
+            return Ok(true);
+        }
+        let end = real(w);
+        Ok(self.places()?.iter().any(|p| w.starts_with(p) || end.starts_with(p)))
     }
 
     /// The same for what was left for later.
@@ -79,6 +95,7 @@ impl PolicyEngine {
         for w in &origin.workspaces {
             match self.rules(w).as_ref() {
                 Ok(r) => all.add(&r.sandbox),
+                Err(_) if !origin.sandbox && !self.kept(w)? => {}
                 Err(e) => return Err(Said::new("e.sandbox_rules_unreadable").with("why", e)),
             }
         }
@@ -92,10 +109,19 @@ impl PolicyEngine {
         known.map_or(Ok(vec![]), |k| serde_json::from_str(&k)).map_err(|e| bad(e.into()))
     }
 
-    /// Remember that commands will be able to write there.
-    fn remember(&self, l: &Limits) -> Result<(), Said> {
+    /// Remember that commands will be able to write there. What lies in a place
+    /// that is known adds nothing, so a command cannot fill the list. Of a
+    /// repository of worktrees its directory stands for its parts.
+    fn remember(&self, l: &Limits, workspace: Option<&Path>) -> Result<(), Said> {
+        let trees = real(&self.paths.worktrees());
+        let own: Vec<_> = l.own.iter().map(|p| real(p)).collect();
+        let common = workspace.and_then(|w| linked(&real(w))).map(|(common, _)| common);
+        let whole = |p: &PathBuf| common.iter().find(|c| p.starts_with(c)).unwrap_or(p).clone();
+        let open = |p: &PathBuf| p.starts_with(&trees) || !own.iter().any(|d| p.starts_with(d));
         let known = self.places()?;
-        if l.write.iter().all(|p| known.contains(p)) {
+        let mut new: Vec<_> = l.write.iter().chain(&l.private).map(whole).filter(open).collect();
+        new.retain(|p| !known.iter().any(|k| p.starts_with(k)));
+        if new.is_empty() {
             return Ok(());
         }
         let add = |c: &healix_storage::rusqlite::Connection| {
@@ -106,24 +132,42 @@ impl PolicyEngine {
                 Err(healix_storage::rusqlite::Error::QueryReturnedNoRows) => vec![],
                 Err(e) => return Err(e.into()),
             };
-            all.extend(l.write.iter().filter(|p| !known.contains(p)).cloned());
+            // Worktrees come and go, and only this program makes them.
+            all.retain(|p| !p.starts_with(&trees) || p.exists());
+            all.extend(new);
             all.sort();
             all.dedup();
+            // Sorted, what a place contains comes after it.
+            let mut outer: Vec<PathBuf> = vec![];
+            for p in all {
+                if !outer.iter().any(|o| p.starts_with(o)) {
+                    outer.push(p);
+                }
+            }
+            if outer.len() > MAX_PLACES {
+                return Ok(false);
+            }
             c.execute(
                 "INSERT INTO kv VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=?2, updated_at=?3",
-                [KV_PLACES, &serde_json::to_string(&all)?, &healix_core::now()],
+                [KV_PLACES, &serde_json::to_string(&outer)?, &healix_core::now()],
             )?;
-            Ok(())
+            Ok(true)
         };
-        self.db.tx(add).map_err(|e| Said::new("e.sandbox_does_not_hold").with("why", e))
+        match self.db.tx(add) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Said::new("e.sandbox_places_full").with("count", MAX_PLACES)),
+            Err(e) => Err(Said::new("e.sandbox_does_not_hold").with("why", e)),
+        }
     }
 
     /// Where something that shall be written really is. A link on the way that a
     /// command could have made is refused: it would open whatever it leads to.
-    /// Whoever means that place can name it without the link.
+    /// Whoever means that place can name it without the link. In place of a
+    /// directory that is open itself, no command can put one unless what
+    /// contains it is open too. There the person has moved something.
     fn settled(&self, name: &Path, places: &[PathBuf]) -> Result<PathBuf, Said> {
         let (links, end) = links(name);
-        match links.iter().find(|l| places.iter().any(|p| l.starts_with(p))) {
+        match links.iter().find(|l| l.parent().is_some_and(|d| places.iter().any(|p| d.starts_with(p)))) {
             None => Ok(end),
             Some(l) => Err(Said::new("e.sandbox_link")
                 .with("path", name.display())
@@ -195,12 +239,27 @@ impl PolicyEngine {
                     Ok(l) => l,
                     Err(why) => return tell("refused", why),
                 };
+                let (closed, why): (Vec<_>, Vec<_>) = l.closed().into_iter().unzip();
                 json!({"state": "on", "means": s.means, "network": l.network, "signals": s.signals,
                     "devices": s.devices, "write": l.write.iter().chain(&l.private).filter(|p| p.exists()).collect::<Vec<_>>(),
-                    "closed": l.closed()})
+                    "closed": closed, "closed_by": distinct(why)})
             }
         }
     }
+}
+
+/// Forget where commands could write, and say where that was. For a person,
+/// who has looked for links there.
+pub fn forget_places(db: &healix_storage::Db) -> anyhow::Result<Vec<PathBuf>> {
+    let known = db.get(KV_PLACES)?;
+    db.exec("DELETE FROM kv WHERE key=?1", [KV_PLACES])?;
+    Ok(known.and_then(|k| serde_json::from_str(&k).ok()).unwrap_or_default())
+}
+
+fn distinct(mut v: Vec<PathBuf>) -> Vec<PathBuf> {
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The repository of a linked worktree: the directory it shares with others
@@ -220,16 +279,22 @@ fn linked(workspace: &Path) -> Option<(PathBuf, PathBuf)> {
 /// The first one upwards counts, as for git. A command could have made it, so it
 /// must be where it seems to be.
 fn repository(at: &Path) -> Result<Option<PathBuf>, Said> {
+    let elsewhere = |p: &Path| Said::new("e.sandbox_repository_kind").with("path", p.display());
     for d in at.ancestors() {
         let git = d.join(".git");
         let bad = |why: String| Said::new("e.sandbox_repository").with("path", git.display()).with("why", why);
         match std::fs::symlink_metadata(&git) {
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                // git looks for a bare one here too.
+                if ["objects", "refs"].iter().all(|n| d.join(n).is_dir()) && d.join("HEAD").exists() {
+                    return Err(elsewhere(d));
+                }
+            }
             Err(e) => return Err(bad(e.to_string())),
             Ok(m) if m.is_dir() => return Ok(Some(git)),
             Ok(m) if m.is_file() => {
                 let common = linked(d).map(|(common, _)| common);
-                return common.map(Some).ok_or_else(|| bad("it names a repository that does not name it".into()));
+                return common.map(Some).ok_or_else(|| elsewhere(&git));
             }
             Ok(_) => return Err(bad("it is a link".into())),
         }
@@ -251,7 +316,7 @@ impl Runtime {
     fn confine_in(&self, mut spec: ExecSpec, s: Sandbox, at: Option<&Path>, id: &str) -> Result<ExecSpec, Said> {
         let Sandbox::On(_, t) = s else { return Ok(spec) };
         let mut l = self.policy.limits(&t, at)?;
-        self.policy.remember(&l)?;
+        self.policy.remember(&l, at)?;
         let tmp = self
             .temporary(id)
             .map_err(|e| Said::new("e.sandbox_does_not_hold").with("why", format!("temporary directory: {e}")))?;
@@ -277,7 +342,7 @@ impl Runtime {
         }
         if new.is_some() {
             l.write.extend(repository(&at)?);
-            self.policy.remember(&l)?;
+            self.policy.remember(&l, None)?;
         }
         spec.sandbox = Some(l);
         Ok(spec)
@@ -318,10 +383,16 @@ impl Runtime {
                 // It has run, so there were limits. Something may have changed since.
                 let l = self.policy.limits(&t, Some(workspace)).unwrap_or_default();
                 let mut more = String::new();
-                let closed = l.closed();
+                let (closed, why): (Vec<_>, Vec<_>) = l.closed().into_iter().unzip();
                 if !closed.is_empty() {
-                    let c: Vec<_> = closed.iter().take(5).map(|p| p.display().to_string()).collect();
-                    more = format!(" New files cannot be made directly in {}.", c.join(", "));
+                    let list = |v: &[PathBuf]| {
+                        v.iter().take(5).map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                    };
+                    more = format!(
+                        " New files cannot be made directly in {}, because this is protected there: {}.",
+                        list(&closed),
+                        list(&distinct(why))
+                    );
                 }
                 format!(
                     "[this ran in the sandbox: it could write only in the workspace, $TMPDIR and directories from the \
