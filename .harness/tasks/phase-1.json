@@ -1237,5 +1237,63 @@
       "After the second review, on the same machine: cargo xtask verify with 508 tests, and the lint for Windows again (compiled only)",
       "After the merge with A-20 and the third review, on the same machine: cargo xtask verify with 560 tests, and the lint for Windows again (compiled only)"
     ]
+  },
+  {
+    "id": "A-23",
+    "title": "Searching the web",
+    "description": "The agent could read only pages whose address it knew. With a service that the person has configured it can search.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "With healix.search the agent has web_search for SearXNG, Brave Search and Tavily, which returns title, address and excerpt as data from outside, limited in number and size",
+      "Without it the tool does not exist and the instructions do not mention it",
+      "The checks of web_fetch apply: allow_hosts, private hosts, permission rules, addresses that were checked; redirects are followed only within the same origin",
+      "The key reaches only the configured service and appears in no error, event, stored message or answer to the model, even if the service repeats it",
+      "WebSearch in deny and ask works; read-only and planning permit it like web_fetch",
+      "doctor says whether search is configured, and doctor --online tries it"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/search.rs::each_service_is_asked_in_its_own_way",
+      "crates/agent/tests/search.rs::only_the_wanted_domains_and_no_more_than_asked_for",
+      "crates/agent/tests/search.rs::a_refusal_is_explained_and_never_repeats_the_key",
+      "crates/agent/tests/search.rs::a_redirect_takes_neither_key_nor_query_elsewhere",
+      "crates/agent/tests/search.rs::a_broken_answer_is_an_error_and_an_empty_one_is_not",
+      "crates/agent/tests/search.rs::one_result_cannot_spoil_the_others",
+      "crates/agent/tests/search.rs::a_host_that_is_not_allowed_is_not_asked",
+      "crates/agent/tests/search.rs::a_search_can_be_cancelled_while_it_waits",
+      "crates/agent/tests/search.rs::without_a_service_there_is_no_tool",
+      "crates/agent/tests/search.rs::it_runs_where_a_page_may_be_read_and_follows_the_rules",
+      "crates/agent/src/tools/search.rs::a_domain_is_only_a_name",
+      "crates/agent/src/tools/search.rs::what_a_service_writes_stays_on_its_line_and_without_the_key",
+      "crates/agent/src/tools/search.rs::all_results_together_are_limited",
+      "crates/agent/src/rules.rs::a_search_is_restricted_by_its_name_and_its_service",
+      "crates/core/src/config.rs::a_search_service_needs_its_address_or_its_key",
+      "crates/app/tests/person.rs::doctor_says_whether_the_web_can_be_searched"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/tools/search.rs",
+      "crates/agent/src/tools/net.rs",
+      "crates/agent/src/rules.rs",
+      "crates/core/src/config.rs",
+      "crates/app/src/doctor.rs",
+      "docs/adr/0056-web-search.md"
+    ],
+    "limitations": [
+      "No real service was contacted: SearXNG, Brave Search and Tavily were imitated by a server on this machine, after their documentation",
+      "The connection was tried without TLS and without a proxy",
+      "That a library does not print the key at its most detailed log level rests on the mark of the header; no test reads such a log",
+      "If a service repeats the key in another form, for example percent-encoded, it is not recognized",
+      "A page can make the agent put something into a query, as it can into an address"
+    ],
+    "evidence": [
+      "Local Linux x86_64 container, 2026-12-25: the listed tests and cargo xtask verify with 654 tests; cargo xtask lint --target x86_64-pc-windows-gnu (compiled only)"
+    ]
   }
 ]

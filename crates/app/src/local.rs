@@ -64,7 +64,8 @@ impl App {
     pub fn effective(&self) -> Value {
         let s = &self.config.shared;
         let mut own = (*self.config).clone();
-        for k in own.providers.values_mut().filter_map(|p| p.api_key.as_mut()) {
+        let keys = own.providers.values_mut().filter_map(|p| p.api_key.as_mut());
+        for k in keys.chain(own.search.api_key.as_mut()) {
             if healix_core::secret::is_key(k) {
                 *k = "[REDACTED]".into();
             }

@@ -182,7 +182,7 @@ impl Runtime {
             paths,
             db,
         };
-        tools::register(&rt.registry);
+        tools::register(&rt.registry, &rt.config);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
     }
 

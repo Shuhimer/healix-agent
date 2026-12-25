@@ -5,6 +5,7 @@ mod exec;
 pub(crate) mod files;
 mod net;
 pub mod plan;
+pub mod search;
 
 pub use exec::quote;
 pub use exec::{as_meant, assess_exec, assess_shell, shell_kind};
@@ -15,11 +16,13 @@ use crate::tool::Registry;
 /// Scope of an approval that covers edits of files.
 pub const FILE_EDITS: &str = "file edits";
 
-pub fn register(r: &Registry) {
+/// `web_search` exists only where a service for it is configured.
+pub fn register(r: &Registry, config: &healix_core::Config) {
     for t in files::tools()
         .into_iter()
         .chain(exec::tools())
         .chain(net::tools())
+        .chain(search::tool(config))
         .chain(agent::tools())
         .chain([plan::tool(), approval::tool()])
     {

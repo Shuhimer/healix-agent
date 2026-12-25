@@ -5,6 +5,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The agent can search the web when a service is configured in `healix.search`: a SearXNG
+  server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it
+  is configured, and `doctor --online` tries it.
+- `WebSearch` works in permission rules, in subagent definitions and when settings of OpenCode
+  are taken over. A `deny` rule for `WebFetch` that covers the host of the search service also
+  forbids searching.
+
 ### Fixed
 
 - Automatic prompts use a session bound to the schedule and its workspace. A matching
@@ -25,6 +34,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   policy, hooks and approvals see it as what it is.
 - Git commands that only list, such as `git branch -a`, `git remote -v` or `git stash list`,
   are not asked about.
+- `http_request` does not take custom headers along when a redirect leads to another port, or
+  from https to http, on the same host.
 
 ## [0.1.4] - 2026-12-24
 

@@ -10,7 +10,6 @@ The order says nothing about what comes first, and nobody has taken anything yet
 
 1. OpenAI and Claude themselves (task A-01), which need a paid key, and longer work than in the
    [first runs with real models](.harness/evidence/2026-12-25-real-models.md).
-2. Web search; now only a known address can be read.
 3. A sandbox of the operating system for commands. [SPEC.md](SPEC.md) rules out one of its own
    so far, so this needs a decision first.
 4. Costs, with prices that the person enters.

@@ -401,6 +401,25 @@ healix a2a show translator       # 무엇을 할 수 있는지 확인
 외부 에이전트에 보내는 메시지는 이 컴퓨터 밖으로 나가므로 보낼 때마다 먼저
 묻습니다. 토큰은 값이 아니라 `env:이름`처럼 있는 곳만 적습니다.
 
+## 웹 검색
+
+주소를 아는 페이지는 그냥 읽을 수 있지만, 검색하려면 검색 서비스를 정해야 합니다.
+직접 운영하는 [SearXNG](https://docs.searxng.org) 서버(키 없음)나
+[Brave Search](https://brave.com/search/api/), [Tavily](https://tavily.com) 계정을 쓸 수 있습니다.
+
+```sh
+healix config set search '{"kind": "searxng", "base_url": "http://localhost:8888"}'
+healix config set search '{"kind": "tavily", "api_key": "env:TAVILY_API_KEY"}'
+healix daemon restart            # 데몬이 실행 중이면
+healix doctor --online           # 한 번 검색해서 확인
+```
+
+에이전트는 결과의 제목, 주소, 발췌를 받고 필요한 페이지를 읽습니다. 읽기 전용이나 계획
+중에도 묻지 않고 검색하며, **검색어는 그 서비스로 나갑니다**. 매번 확인하려면
+`permissions`의 `ask`에, 막으려면 `deny`에 `"WebSearch"`를 넣으세요. SearXNG 서버는
+`settings.yml`의 `search.formats`에 `json`이 있어야 합니다. 나머지는
+[설정](configuration.md#search)에 있습니다.
+
 ## 업데이트
 
 npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작할 때 물어봅니다.
