@@ -1335,6 +1335,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "healix-core",
+ "healix-platform",
  "rusqlite",
  "serde_json",
  "tempfile",

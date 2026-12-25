@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The storage library can append session records to private JSON Lines files
+  and verify each record by session, byte range and checksum. This change alone
+  does not move existing conversations.
+
 - The agent can search the web when a service is configured in `healix.search`: a SearXNG
   server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it
   is configured, and `doctor --online` tries it.

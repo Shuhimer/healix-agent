@@ -13,7 +13,12 @@
       "Processes are ended with their children on both systems"
     ],
     "status": "verified",
-    "tests": [],
+    "tests": [
+      "crates/storage/src/transcript.rs::indexed_records_survive_reopen_and_preserve_exact_json",
+      "crates/storage/src/transcript.rs::recovery_discards_only_an_unterminated_tail",
+      "crates/storage/src/transcript.rs::wrong_identity_corruption_and_invalid_ranges_are_errors",
+      "crates/platform/src/sys.rs::private_logs_reject_links_and_are_owner_only"
+    ],
     "verify": [
       "cargo xtask test",
       "cargo xtask test-platform"
@@ -25,6 +30,7 @@
     ],
     "limitations": [],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: cargo test --locked -p healix-storage -p healix-platform --lib -- transcript private_logs",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
   },

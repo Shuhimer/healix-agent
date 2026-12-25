@@ -4,6 +4,7 @@
 //! Domain queries live next to their domain logic and go through [`Db::with`].
 mod session_store;
 pub use session_store::{InlineStore, SessionStore};
+pub mod transcript;
 
 use anyhow::{Context, Result, bail};
 use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
