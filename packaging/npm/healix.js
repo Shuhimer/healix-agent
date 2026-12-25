@@ -85,8 +85,46 @@ const env = {
   HEALIX_NPM_GLOBAL: prefix ? "1" : "0",
 };
 
-// Install the version that the program chose. Returns the exit status.
-function update(code) {
+// Whether version `a` comes after `b`, as npm orders them.
+function newer(a, b) {
+  const parts = (v) => {
+    const [, numbers, pre] = /^([^-]+)-?(.*)$/.exec(v);
+    return [numbers.split("."), pre ? pre.split(".") : []];
+  };
+  const order = (x, y) => {
+    const [n, m] = [x, y].map((v) => /^\d+$/.test(v));
+    if (n && m) return Number(x) - Number(y);
+    return n !== m ? (n ? -1 : 1) : x < y ? -1 : x > y ? 1 : 0;
+  };
+  const [[an, ap], [bn, bp]] = [parts(a), parts(b)];
+  for (let i = 0; i < 3; i++) if (order(an[i], bn[i])) return order(an[i], bn[i]) > 0;
+  // A finished version comes after its candidates.
+  if (!ap.length || !bp.length) return !ap.length && bp.length > 0;
+  for (let i = 0; i < Math.min(ap.length, bp.length); i++) if (order(ap[i], bp[i])) return order(ap[i], bp[i]) > 0;
+  return ap.length > bp.length;
+}
+
+const START = /^(daemon start|service start( --system)?)$/;
+
+// What the program may ask to go on with: what was started here, a
+// conversation, or its daemon. Anything else did not come from it.
+function known(then) {
+  if (!Array.isArray(then) || !then.every((a) => typeof a === "string")) return false;
+  const own = process.argv.slice(2);
+  if (then.length === own.length && then.every((a, i) => a === own[i])) return true;
+  const rest = [...then];
+  const value = (v) => v !== undefined && /^[^-]/.test(v);
+  if (rest[0] === "--home" && value(rest[1])) rest.splice(0, 2);
+  if (START.test(rest.join(" ")) || (rest.length === 1 && rest[0] === "version")) return true;
+  if (rest[0] === "--remote" && value(rest[1])) rest.splice(0, 2);
+  else if (rest[0] === "--standalone") rest.shift();
+  return rest.length === 2 && rest[0] === "resume" && value(rest[1]);
+}
+
+// Install the version that the program chose and go on as it asked. Returns
+// the exit status. The program may have stopped its daemon for this, so what
+// follows is done with the old version too if there is no new one.
+function update(code, ended) {
   let wanted;
   try {
     wanted = JSON.parse(fs.readFileSync(request, "utf8"));
@@ -94,31 +132,42 @@ function update(code) {
   } catch {
     return code;
   }
-  if (!prefix || !VERSION.test(wanted.version)) return code;
+  const { version, wait, then } = wanted || {};
+  if (then !== undefined && !known(then)) {
+    console.error("healix: the request to update is not one of this program; nothing was done");
+    return code;
+  }
+  // Somebody ended it while it worked; its daemon belongs back all the same.
+  const go = then && (!ended || START.test(then.slice(then[0] === "--home" ? 2 : 0).join(" ")));
+  if (!ended) code = install(String(version), wait, code);
+  if (go) {
+    const again = spawnSync(find(), then, { stdio: "inherit" });
+    if (again.status) code = again.status;
+  }
+  return code;
+}
+
+function install(version, wait, code) {
+  if (!prefix || !VERSION.test(version) || !newer(version, require("../package.json").version)) return code;
   if (windows) {
     try {
       fs.closeSync(fs.openSync(exe, "r+"));
     } catch {
       // Another one still runs, such as the daemon; npm would stop half way.
-      if (!wanted.wait) return code;
+      if (!wait) return code;
       console.error("healix: the program is still in use; end the other sessions and the daemon first");
       return 1;
     }
   }
-  const args = ["install", "--global", "--prefix", prefix, "--ignore-scripts", ...quiet, `${PACKAGE}@${wanted.version}`];
+  const args = ["install", "--global", "--prefix", prefix, "--ignore-scripts", ...quiet, `${PACKAGE}@${version}`];
   const [p, a, o] = npm(args);
-  if (!wanted.wait) {
+  if (!wait) {
     spawn(p, a, { ...o, detached: true, stdio: "ignore", windowsHide: true, cwd: prefix })
       .on("error", () => {})
       .unref();
     return code;
   }
-  const r = spawnSync(p, a, { ...o, stdio: "inherit", cwd: prefix });
-  if (Array.isArray(wanted.then)) {
-    const again = spawnSync(find(), wanted.then.map(String), { stdio: "inherit" });
-    if (again.status) code = again.status;
-  }
-  return r.status === 0 ? code : 1;
+  return spawnSync(p, a, { ...o, stdio: "inherit", cwd: prefix }).status === 0 ? code : 1;
 }
 
 const child = spawn(exe, process.argv.slice(2), { stdio: "inherit", env });
@@ -130,4 +179,4 @@ child.on("error", (e) => {
 process.on("SIGINT", () => {});
 if (windows) process.on("SIGBREAK", () => {});
 else for (const s of ["SIGTERM", "SIGHUP", "SIGQUIT"]) process.on(s, () => child.kill(s));
-child.on("exit", (code, signal) => process.exit(signal ? 128 + constants.signals[signal] : update(code)));
+child.on("exit", (code, signal) => process.exit(signal ? update(128 + constants.signals[signal], true) : update(code)));
