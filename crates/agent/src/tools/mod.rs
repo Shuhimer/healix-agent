@@ -10,7 +10,7 @@ pub mod search;
 
 pub use exec::quote;
 pub use exec::{as_meant, assess_exec, assess_shell, shell_kind};
-pub use net::{checked_client, forbidden as forbidden_address};
+pub use net::{checked_addrs, checked_client, forbidden as forbidden_address};
 
 use crate::tool::Registry;
 

@@ -37,25 +37,23 @@ fn private(ip: IpAddr) -> bool {
     }
 }
 
-/// Check a URL and pin the addresses that were checked, so that a second DNS
-/// answer cannot redirect the connection.
-pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) -> Result<reqwest::Client> {
-    if !matches!(url.scheme(), "http" | "https") {
-        bail!("only http and https URLs are supported");
-    }
-    let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
+/// The addresses of a host if the policy allows each of them. `None`: only a
+/// proxy may know the name.
+pub async fn checked_addrs(
+    config: &healix_core::Config,
+    host: &str,
+    port: u16,
+) -> Result<Option<Vec<std::net::SocketAddr>>> {
     let p = &config.policy;
     if !p.allow_hosts.is_empty()
-        && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(&host)))
+        && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(host)))
     {
         bail!("{host} is not in policy.allow_hosts");
     }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let mut b = healix_providers::http_client().redirect(reqwest::redirect::Policy::none());
     let proxied = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
         .iter()
         .any(|v| std::env::var_os(v).is_some());
-    match tokio::net::lookup_host((host.as_str(), port)).await {
+    match tokio::net::lookup_host((host, port)).await {
         Ok(addrs) => {
             let addrs: Vec<_> = addrs.collect();
             for a in &addrs {
@@ -63,11 +61,25 @@ pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) ->
                     bail!("{host} resolves to {}, which the policy does not allow", a.ip());
                 }
             }
-            b = b.resolve_to_addrs(&host, &addrs);
+            Ok(Some(addrs))
         }
         // Behind a proxy, names may only resolve there.
-        Err(_) if proxied => {}
+        Err(_) if proxied => Ok(None),
         Err(e) => bail!("cannot resolve {host}: {e}"),
+    }
+}
+
+/// Check a URL and pin the addresses that were checked, so that a second DNS
+/// answer cannot redirect the connection.
+pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) -> Result<reqwest::Client> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("only http and https URLs are supported");
+    }
+    let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
+    let port = url.port_or_known_default().unwrap_or(80);
+    let mut b = healix_providers::http_client().redirect(reqwest::redirect::Policy::none());
+    if let Some(addrs) = checked_addrs(config, &host, port).await? {
+        b = b.resolve_to_addrs(&host, &addrs);
     }
     Ok(b.build()?)
 }

@@ -1,6 +1,6 @@
 //! Persistent monitors: when to look, and what a result means.
 use crate::check::{Check, Outcome, websocket};
-use crate::{Ops, Prompt, incident, lock, notify, text};
+use crate::{Maker, Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use healix_agent::sandbox::Origin;
@@ -85,6 +85,9 @@ pub struct Spec {
     pub workspaces: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox: bool,
+    /// What the session that made it was allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Maker>,
 }
 fn n2() -> u32 {
     2
@@ -227,7 +230,18 @@ impl Ops {
     }
 
     pub fn create_monitor(&self, spec: &Value, by: &str, session: Option<&str>) -> Result<Value> {
+        self.create_monitor_as(spec, by, session, None)
+    }
+    /// `maker`: the session as it is now, if one does this.
+    pub(crate) fn create_monitor_as(
+        &self,
+        spec: &Value,
+        by: &str,
+        session: Option<&str>,
+        maker: Option<Maker>,
+    ) -> Result<Value> {
         let mut s = Spec::parse(spec)?;
+        s.maker = self.maker(by, maker, None)?;
         s.created_by = by.into();
         s.owner_session = session.map(String::from);
         (s.workspaces, s.sandbox) = (vec![], false);
@@ -263,8 +277,36 @@ impl Ops {
         Ok(Some(o))
     }
 
+    /// Where its commands run if it names no directory. That of an agent never
+    /// runs between the files of this program.
+    fn dir(&self, s: &Spec) -> Result<PathBuf> {
+        let work = s.maker.as_ref().map(|m| m.workspace.clone());
+        Ok(match (work, self.origin(s)?) {
+            (Some(w), _) => w,
+            (None, Some(o)) => o.workspaces.first().cloned().unwrap_or_else(std::env::temp_dir),
+            (None, None) => self.rt.paths.data_dir.clone(),
+        })
+    }
+
     /// Note where the agent works that defines this monitor.
     fn keep_origin(&self, s: &mut Spec, by: &str) -> Result<()> {
+        if let (Some(m), true) = (&s.maker, by.starts_with("agent:")) {
+            use Check::*;
+            let (tools, what): (&[&str], _) = match &s.check {
+                Command { .. } | Stream { .. } => (&["exec", "shell", "process_start", "terminal"], "commands"),
+                Http { .. } | Tcp { .. } | Websocket { .. } => (&["web_fetch", "http_request"], "network"),
+                File { .. } | Log { .. } => (&["read", "grep"], "files"),
+                Process { .. } | Resources { .. } | Agent { .. } => (&[], ""),
+            };
+            if !tools.is_empty() && !m.may_use(&self.rt, tools) {
+                bail!(Said::new("e.session_has_no_tool").with("what", what));
+            }
+            match &mut s.check {
+                Command { cwd, .. } => *cwd = m.dir(cwd),
+                Agent { cwd, .. } => *cwd = m.dir(cwd),
+                _ => {}
+            }
+        }
         let Some(work) = self.workspace_of(by)? else { return Ok(()) };
         if let Check::Agent { cwd, .. } = &mut s.check {
             *cwd = self.inside(&work, std::mem::take(cwd))?;
@@ -278,6 +320,9 @@ impl Ops {
     }
 
     pub fn update_monitor(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
+        self.update_monitor_as(key, spec, by, None)
+    }
+    pub(crate) fn update_monitor_as(&self, key: &str, spec: &Value, by: &str, maker: Option<Maker>) -> Result<Value> {
         let row = self.find("monitors", key)?;
         let old = Self::spec_of(&row)?;
         let mut v = serde_json::to_value(&old)?;
@@ -291,6 +336,7 @@ impl Ops {
         let mut s = Spec::parse(&v)?;
         // An edit by the agent also puts the monitor under the agent's rules.
         s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
+        s.maker = if by.starts_with("agent:") { self.maker(by, maker, old.maker)? } else { old.maker };
         s.owner_session = old.owner_session;
         // An edit by the agent takes nothing away from what applied to it. That
         // of a person says that what applies now is right.
@@ -357,6 +403,7 @@ impl Ops {
                 &mut state,
                 Duration::from_secs(spec.timeout_secs),
                 self.origin(&spec)?.as_ref(),
+                &self.dir(&spec)?,
                 &self.stop,
             )
             .await;
@@ -485,7 +532,10 @@ impl Ops {
                 tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
             } else {
                 let _slot = tokio::select! { s = self.checks.acquire() => s?, _ = stop.cancelled() => return Ok(()) };
-                w.spec.check.look(&self.rt, &mut w.state, limit, self.origin(&w.spec)?.as_ref(), stop).await
+                w.spec
+                    .check
+                    .look(&self.rt, &mut w.state, limit, self.origin(&w.spec)?.as_ref(), &self.dir(&w.spec)?, stop)
+                    .await
             };
             if stop.is_cancelled() {
                 return Ok(());
@@ -511,6 +561,7 @@ impl Ops {
             let t = host
                 .prompt(Prompt {
                     within,
+                    maker: w.spec.maker.clone(),
                     key: format!("{}-{}", w.id, chrono::Utc::now().timestamp()),
                     name: format!("monitor: {}", w.spec.name),
                     cwd: Some(cwd.to_string()).filter(|c| !c.is_empty()),
@@ -560,7 +611,7 @@ impl Ops {
         let source: std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> = match w.spec.check.clone() {
             Check::Stream { command, silent_secs } => {
                 silent = silent_secs;
-                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
+                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.dir(&w.spec)?, None);
                 if let Some(o) = self.origin(&w.spec)? {
                     spec = self.rt.confine_later(spec, &o)?;
                 }
@@ -578,8 +629,9 @@ impl Ops {
             }
             Check::Websocket { url, send, .. } => {
                 let tx = tx.clone();
+                let rules = w.spec.restricted().then(|| self.rt.clone());
                 Box::pin(async move {
-                    let mut ws = websocket(&url, send.as_deref()).await?;
+                    let mut ws = websocket(&url, send.as_deref(), rules.as_deref()).await?;
                     while let Some(m) = ws.next().await {
                         let m = m?;
                         if m.is_text() {

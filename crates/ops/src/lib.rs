@@ -5,6 +5,7 @@
 pub mod check;
 pub mod incident;
 pub mod learning;
+pub mod maker;
 pub mod monitor;
 pub mod notify;
 pub mod remediate;
@@ -20,6 +21,7 @@ use healix_core::i18n::Said;
 use healix_core::now;
 use healix_platform::sandbox::real;
 use healix_storage::rusqlite::params;
+pub use maker::Maker;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,6 +56,9 @@ pub struct Prompt {
     /// The session must work here, whether it exists or is made now. For what
     /// an agent has left for later with a sandbox.
     pub within: Option<PathBuf>,
+    /// The session that left this for later. It gets no more rights than that
+    /// one had.
+    pub maker: Option<Maker>,
     pub text: String,
     pub incident: Option<String>,
     pub origin: String,

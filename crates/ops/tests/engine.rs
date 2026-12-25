@@ -1084,3 +1084,235 @@ async fn an_investigation_stays_where_the_monitor_of_the_agent_was_made() {
     })
     .await;
 }
+
+struct Someone {
+    _dir: tempfile::TempDir,
+    r: Rig,
+    s: Arc<healix_agent::session::Session>,
+}
+impl Someone {
+    fn new(edit: impl FnOnce(&mut Config)) -> Self {
+        let d = dir();
+        let root = d.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let paths = Paths::under(&root.join("home"));
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        edit(&mut config);
+        let rt = Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let host = Arc::new(Fake::default());
+        *host.answer.lock().unwrap() = json!({"state": "completed", "result": "HEALTHY"});
+        let stop = CancellationToken::new();
+        let as_host: Arc<dyn Host> = host.clone();
+        let r = Rig { ops: Ops::new(rt, Arc::downgrade(&as_host), stop.clone()), host, stop };
+        let s = r.ops.rt.create_session("chat", &ws).unwrap();
+        Self { _dir: d, r, s }
+    }
+    fn ctx(&self) -> healix_agent::ToolCtx {
+        healix_agent::ToolCtx {
+            rt: self.r.ops.rt.clone(),
+            session: self.s.clone(),
+            ui: Arc::new(healix_agent::QuietUi),
+            cancel: CancellationToken::new(),
+            call_id: "c".into(),
+        }
+    }
+    fn decide(&self, tool: &str, args: &Value, profile: healix_core::config::Profile) -> healix_agent::Decision {
+        let ws = &self.s.workspace;
+        let a = self.r.ops.rt.registry.get(tool, ws).unwrap().assessment(args, &self.ctx());
+        self.r.ops.rt.policy.decide(tool, &a, profile, ws)
+    }
+    async fn call(&self, tool: &str, args: Value) -> Result<healix_agent::ToolOutput> {
+        self.r.ops.rt.registry.get(tool, &self.s.workspace).unwrap().call(args, self.ctx()).await
+    }
+}
+
+/// A monitor does later, and over and over, what another tool does now.
+#[tokio::test]
+async fn a_monitor_of_the_agent_follows_the_rules_for_what_it_does() {
+    use healix_agent::Decision;
+    use healix_core::config::Profile;
+    let e = Someone::new(|c| {
+        c.shared.deny = vec!["Bash(ps *)".into(), "WebFetch(domain:evil.example)".into(), "Read(./secret)".into()];
+        c.shared.ask = vec!["Bash(df *)".into(), "WebFetch(domain:odd.example)".into()];
+        c.shared.allow = vec!["monitor_create".into(), "monitor_update".into()];
+    });
+    let monitor = |check: Value| json!({"name": "m", "check": check});
+    let command = |line: &str| json!({"type": "command", "command": line.split(' ').collect::<Vec<_>>()});
+    let shell = |line: &str| json!({"type": "command", "shell": line});
+    let ws = &e.s.workspace;
+    let config = e.r.ops.rt.paths.config_dir.join("settings.json");
+    std::fs::write(&config, "{}").unwrap();
+    let decide = |check: Value| e.decide("monitor_create", &monitor(check), Profile::Interactive);
+    for check in [
+        command("ps aux"),
+        shell("uptime; ps aux"),
+        json!({"type": "stream", "command": ["ps", "aux"]}),
+        json!({"type": "http", "url": "https://evil.example/x"}),
+        json!({"type": "tcp", "address": "evil.example:80"}),
+        json!({"type": "websocket", "url": "wss://EVIL.example/"}),
+        json!({"type": "log", "path": ws.join("secret")}),
+        json!({"type": "file", "path": config}),
+        json!({"type": "command", "command": ["cat", "settings.json"], "cwd": config.parent().unwrap()}),
+    ] {
+        assert!(matches!(decide(check.clone()), Decision::Deny { .. }), "{check}: {:?}", decide(check.clone()));
+    }
+    for check in [
+        command("df -h"),
+        command("touch x"),
+        shell("echo a > b"),
+        json!({"type": "http", "url": "https://odd.example/x"}),
+        json!({"type": "tcp", "address": "odd.example:80"}),
+        json!({"type": "websocket", "url": "ws://127.0.0.1:1/", "send": "x"}),
+    ] {
+        // Also where the tool itself was allowed.
+        assert!(matches!(decide(check.clone()), Decision::Ask { .. }), "{check}: {:?}", decide(check.clone()));
+        let d = e.decide("monitor_create", &monitor(check.clone()), Profile::ReadOnly);
+        let asked = matches!(d, Decision::Ask { always: true, .. });
+        assert!(asked || matches!(d, Decision::Deny { .. }), "{check}: {d:?}");
+    }
+    for check in [
+        command("uptime"),
+        shell("uptime | head -1"),
+        json!({"type": "http", "url": "http://127.0.0.1/"}),
+        json!({"type": "tcp", "address": "[::1]:80"}),
+        json!({"type": "websocket", "url": "ws://127.0.0.1:1/"}),
+        json!({"type": "log", "path": ws.join("log")}),
+        json!({"type": "resources", "cpu": 90}),
+    ] {
+        assert_eq!(decide(check.clone()), Decision::Allow, "{check}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_of_an_agents_monitor_run_in_its_workspace() {
+    let e = Someone::new(|_| {});
+    let ws = e.s.workspace.clone();
+    let make = |name: &str, check: Value| json!({"name": name, "interval_secs": 1, "check": check});
+    let pwd = json!({"type": "command", "command": ["pwd"]});
+    e.call("monitor_create", make("here", pwd.clone())).await.unwrap();
+    let sub = json!({"type": "command", "shell": "pwd", "cwd": "sub"});
+    e.call("monitor_create", make("sub", sub)).await.unwrap();
+    let stream = json!({"type": "stream", "command": ["sh", "-c", "pwd; sleep 60"]});
+    e.call("monitor_create", make("stream", stream)).await.unwrap();
+    e.r.ops.create_monitor(&make("person", pwd.clone()), "operator:me", None).unwrap();
+    // Stored before the workspace was kept, and the session is gone.
+    e.r.ops.create_monitor(&make("old", pwd), "agent:ses_gone", None).unwrap();
+    let ops = &e.r.ops;
+    let now = async |n: &str| ops.check_now(n).await.unwrap()["message"].as_str().unwrap().to_string();
+    assert_eq!(now("here").await, ws.to_string_lossy());
+    assert_eq!(now("sub").await, ws.join("sub").to_string_lossy());
+    let data = ops.rt.paths.data_dir.to_string_lossy().into_owned();
+    assert_eq!(now("person").await, data);
+    assert_ne!(now("old").await, data);
+    ops.run().unwrap();
+    until("the stream says where it is", async || {
+        let v = ops.monitor_events("stream", 9).unwrap();
+        v.iter().any(|x| x["message"].as_str() == ws.to_str()).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sockets_of_an_agents_monitor_reach_only_allowed_addresses() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    tokio::spawn(async move {
+        while l.accept().await.is_ok() {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let e = Someone::new(|c| c.policy.allow_private_hosts = false);
+    let tcp = json!({"type": "tcp", "address": format!("127.0.0.1:{port}")});
+    let ws = json!({"type": "websocket", "url": format!("ws://localhost:{port}/")});
+    let ops = &e.r.ops;
+    for (name, check) in [("tcp", &tcp), ("ws", &ws)] {
+        let spec = json!({"name": name, "timeout_secs": 2, "check": check});
+        e.call("monitor_create", spec.clone()).await.unwrap();
+        let v = ops.check_now(name).await.unwrap();
+        assert!(v["ok"] != true && v["message"].as_str().unwrap().contains("the policy does not allow"), "{v}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "{name}");
+    }
+    let spec = json!({"name": "person", "check": tcp});
+    ops.create_monitor(&spec, "operator:me", None).unwrap();
+    assert_eq!(ops.check_now("person").await.unwrap()["ok"], true, "a person may watch what they like");
+    // Never reachable, whatever the settings are.
+    let e = Someone::new(|_| {});
+    e.call("monitor_create", json!({"name": "tcp", "check": tcp})).await.unwrap();
+    assert_eq!(e.r.ops.check_now("tcp").await.unwrap()["ok"], true);
+    let meta = json!({"type": "tcp", "address": "169.254.169.254:80"});
+    e.call("monitor_create", json!({"name": "meta", "timeout_secs": 2, "check": meta})).await.unwrap();
+    let v = e.r.ops.check_now("meta").await.unwrap();
+    assert!(v["message"].as_str().unwrap().contains("the policy does not allow"), "{v}");
+}
+
+#[tokio::test]
+async fn what_a_session_leaves_keeps_its_limits() {
+    use healix_agent::Decision;
+    use healix_core::config::{Profile, SessionPreset};
+    let e = Someone::new(|_| {});
+    let ops = &e.r.ops;
+    let limited = |tools: &[&str], deny: &[&str], profile| {
+        let l = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        let i = ops.rt.sessions.create("chat", &e.s.workspace, profile, None).unwrap();
+        let settings = SessionPreset { tools: l(tools), deny_tools: l(deny), ..Default::default() };
+        let settings = serde_json::to_string(&settings).unwrap();
+        ops.rt.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", [&i.id, &settings]).unwrap();
+        format!("agent:{}", i.id)
+    };
+    let quiet = limited(&[], &["shell", "exec", "process_start", "terminal"], Profile::Autonomous);
+    let reader = limited(&["read", "monitor_*", "schedule_*"], &[], Profile::Supervised);
+    // Without the tool there is no way around it.
+    let command = json!({"name": "c", "check": {"type": "command", "command": ["uptime"]}});
+    let http = json!({"name": "h", "check": {"type": "http", "url": "http://127.0.0.1:1/"}});
+    for (by, spec) in [(&quiet, &command), (&reader, &command), (&reader, &http)] {
+        let err = ops.create_monitor(spec, by, None).unwrap_err().to_string();
+        assert!(err.contains("no tool for"), "{err}");
+    }
+    ops.create_monitor(&http, &quiet, None).unwrap();
+    let ask = json!({"name": "a", "check": {"type": "agent", "prompt": "x"}});
+    let v = ops.create_monitor(&ask, &quiet, None).unwrap();
+    assert_eq!(v["spec"]["maker"]["deny_tools"][0], "shell", "{v}");
+
+    let when = json!({"every_secs": 3600});
+    let action = json!({"type": "prompt", "prompt": "x"});
+    // It cannot say something else about itself.
+    let lies = json!({"profile": "autonomous", "workspace": "/"});
+    let spec = json!({"name": "s", "when": when, "action": action, "maker": lies});
+    let v = ops.create_schedule(&spec, &reader).unwrap();
+    let m = &v["spec"]["maker"];
+    assert_eq!((&m["profile"], &m["tools"][0]), (&json!("supervised"), &json!("read")), "{v}");
+    assert_eq!(v["spec"]["action"]["cwd"], json!(e.s.workspace));
+    // Another session that changes it adds its own limits and takes none away.
+    let v = ops.update_schedule("s", &json!({"when": {"every_secs": 60}}), &quiet).unwrap();
+    let m = &v["spec"]["maker"];
+    assert_eq!(
+        (&m["profile"], &m["tools"][0], &m["deny_tools"][0]),
+        (&json!("supervised"), &json!("read"), &json!("shell"))
+    );
+    // It comes with the prompt.
+    ops.run_schedule_now("s", "operator:me").unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    assert_eq!(p.maker.unwrap().profile, Profile::Supervised);
+    // A person takes it over, and what persons make has no limits.
+    let v = ops.update_schedule("s", &json!({"when": {"every_secs": 90}, "maker": lies}), "operator:me").unwrap();
+    assert!(v["spec"]["maker"].is_null(), "{v}");
+    let v = ops.create_monitor(
+        &json!({"name": "p", "check": {"type": "command", "command": ["uptime"]}}),
+        "operator:me",
+        None,
+    );
+    assert!(v.unwrap()["spec"]["maker"].is_null());
+
+    // Somewhere else there are other rules.
+    let at = |cwd: Value| {
+        let action = json!({"type": "prompt", "prompt": "x", "cwd": cwd});
+        e.decide("schedule_create", &json!({"name": "x", "when": when, "action": action}), Profile::Autonomous)
+    };
+    assert_eq!((at(Value::Null), at(json!(e.s.workspace))), (Decision::Allow, Decision::Allow));
+    assert!(matches!(at(json!("/")), Decision::Ask { .. }) && matches!(at(json!("sub")), Decision::Ask { .. }));
+}

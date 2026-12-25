@@ -1274,6 +1274,7 @@ dependencies = [
  "chrono-tz",
  "croner",
  "futures",
+ "globset",
  "healix-agent",
  "healix-core",
  "healix-platform",

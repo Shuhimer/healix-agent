@@ -73,6 +73,9 @@ pub struct Assessment {
     pub lasting: bool,
     /// The host, agent or skill that the call is about.
     pub target: Option<String>,
+    /// What the call has done later, as the call of another tool. All that
+    /// holds for that one holds for this one too.
+    pub inner: Option<Box<(String, Assessment)>>,
 }
 
 impl Assessment {
@@ -91,6 +94,7 @@ impl Assessment {
             mentions: vec![],
             lasting: false,
             target: None,
+            inner: None,
         }
     }
     pub fn mutating(mut self, yes: bool) -> Self {
@@ -369,6 +373,23 @@ impl PolicyEngine {
     }
 
     pub fn decide(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
+        let d = self.decide_one(tool, a, profile, workspace);
+        let Some(inner) = &a.inner else { return d };
+        // Whatever is stricter.
+        match (d, self.decide(&inner.0, &inner.1, profile, workspace)) {
+            (d @ Decision::Deny { .. }, _) | (_, d @ Decision::Deny { .. }) => d,
+            (
+                Decision::Ask { risk, reason, always },
+                Decision::Ask { risk: inner_risk, reason: inner_reason, always: inner_always },
+            ) => {
+                let reason = if inner_always || inner_risk >= risk { inner_reason } else { reason };
+                Decision::Ask { risk: risk.max(inner_risk), reason, always: always || inner_always }
+            }
+            (d @ Decision::Ask { .. }, _) | (_, d) => d,
+        }
+    }
+
+    fn decide_one(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
         let deny = |reason: String| Decision::Deny { reason };
         if !self.tool_available(tool) {
             return deny(format!("tool {tool} is disabled by the operator"));
