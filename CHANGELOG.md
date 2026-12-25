@@ -50,8 +50,27 @@ versions follow [Semantic Versioning](https://semver.org/).
 - With the interface in Korean, `healix events` and the problems listed for skills, commands,
   subagents, MCP servers and hooks are in Korean too.
 
+- A command runs without a question only if it is certain that it just reads: its words are read as the
+  shell reads them, and each program is known with exactly these options. New questions are for words made of variables,
+  options that are not known, `curl -L`, and `xargs` with names from a file. A rule in `permissions.allow` answers most of them.
+  [Why](docs/adr/0059-how-commands-are-classed.md).
+- Changing something in `.git`, or a file that the settings of the repository name, always asks. So do `git` commands in a directory that
+  only looks like a repository.
+- What the agent leaves for later has no more rights than its session: monitors, schedules, and the
+  investigations and remediations that follow. The command or address of such a monitor needs the same permission as
+  the command itself. What you set up yourself stays as it is.
+- Processes in the background that another session started ask before they are stopped or read, and memories of other
+  scopes are not changed.
+- Fewer questions: `git -C`, `git grep`, `git branch -av`, `git cat-file`, `sed -n`, `tree`, `comm`, `--version` of many
+  programs, and patterns such as `sort *.txt`.
+
 ### Fixed
 
+- Denied paths hold from the directory in which a command runs, also after `cd`, through links and for what is
+  found below a directory. The environment and memory of processes are closed.
+- Programs that the agent starts do not get the variables of the npm launcher. The launcher installs only newer versions,
+  and `healix update --restart` no longer leaves the daemon off when the update fails. Release candidates are
+  ordered as npm does.
 - Backups keep readable messages when a transcript is missing or damaged.
   They mark unreadable messages and warn with a count for each affected session.
 - Direct commands request a daemon restart when its lock prevents a schema

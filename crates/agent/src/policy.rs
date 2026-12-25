@@ -347,6 +347,11 @@ impl PolicyEngine {
             || is_of_a_process(&p)
     }
 
+    /// The same for one of many files that were found. `p` has no links.
+    pub(crate) fn found_denied(&self, p: &Path, rules: &Rules) -> bool {
+        self.denied.is_match(p) || is_of_a_process(p) || rules.read_denied(p)
+    }
+
     /// Configuration and state directories. Artifacts and logs may be read.
     fn is_secret_store(&self, p: &Path) -> bool {
         let db = self.db.path();
@@ -456,7 +461,8 @@ impl PolicyEngine {
         }
         // The next command that only reads would run what these name.
         if !a.writes.is_empty() {
-            let dirs = rules::git_dirs(workspace);
+            let mut dirs = rules::git_dirs(workspace);
+            dirs.extend(rules::git_named(workspace));
             let own = |p: &Path| rules::is_git_file(p) || dirs.iter().any(|d| is_under(p, d));
             if a.writes.iter().any(|p| own(&normalize(p)) || own(p)) {
                 let reason = "changes the settings, hooks or state of git".into();

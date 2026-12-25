@@ -424,6 +424,60 @@ pub fn git_dirs(workspace: &Path) -> Vec<PathBuf> {
     common.into_iter().chain([dir]).map(|d| normalize(&d)).collect()
 }
 
+/// The files that the settings of the repository in a workspace name: more
+/// settings, and programs that a command which only reads would run.
+pub fn git_named(workspace: &Path) -> Vec<PathBuf> {
+    const KEYS: &[&str] = &[
+        "path",
+        "hookspath",
+        "fsmonitor",
+        "external",
+        "textconv",
+        "command",
+        "cmd",
+        "clean",
+        "smudge",
+        "process",
+        "driver",
+        "program",
+        "editor",
+        "pager",
+        "sshcommand",
+        "helper",
+    ];
+    // More files with settings than anybody has.
+    const FILES: usize = 16;
+    let dirs = git_dirs(workspace).into_iter().chain([workspace.join(".git")]);
+    let mut files: Vec<PathBuf> = dirs.flat_map(|d| [d.join("config"), d.join("config.worktree")]).collect();
+    let mut out = vec![];
+    let mut at = 0;
+    while at < files.len().min(FILES) {
+        let file = files[at].clone();
+        at += 1;
+        for line in read_small(&file).unwrap_or_default().lines() {
+            let Some((key, value)) = line.rsplit(']').next().and_then(|l| l.split_once('=')) else { continue };
+            let key = key.trim().to_lowercase();
+            if !KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let value = value.trim().trim_matches('"').trim_start_matches('!');
+            for v in std::iter::once(value).chain(value.split_whitespace()).filter(|v| !v.is_empty()) {
+                for base in [file.parent().unwrap_or(workspace), workspace] {
+                    let p = normalize(&crate::tool::resolve(base, v));
+                    if key == "path" && v == value {
+                        files.push(p.clone());
+                    }
+                    // Not a place in which everything is.
+                    if !normalize(workspace).starts_with(&p) && !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,7 +492,7 @@ mod tests {
     fn shell(s: &str) -> Assessment {
         let c = Classifier { rules: &[], restricted_network: false };
         let (risk, _) = c.script(ShellKind::Posix, s);
-        let (commands, analyzed) = c.parts(ShellKind::Posix, s);
+        let (commands, analyzed) = c.parts(ShellKind::Posix, s, &crate::command::read(ShellKind::Posix, s));
         let words = s.split_whitespace().map(|w| Path::new("/ws").join(w)).collect();
         Assessment { commands, analyzed, script: Some(s.into()), mentions: words, ..Assessment::new(risk, s) }
     }

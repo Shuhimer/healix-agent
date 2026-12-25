@@ -64,6 +64,8 @@ struct Reader<'a> {
     redirect: Option<Redirect>,
     /// `&>` ends the command in some shells and not in others.
     split: bool,
+    /// This command reads a file with `<`.
+    reads: bool,
     braces: bool,
 }
 
@@ -77,6 +79,7 @@ pub fn read(script: &str, braces: bool) -> Result<Script, String> {
         flags: Word::default(),
         redirect: None,
         split: false,
+        reads: false,
         braces,
     };
     r.all()?;
@@ -111,6 +114,9 @@ impl Reader<'_> {
                 '\'' => self.single()?,
                 '"' => self.double()?,
                 '\\' => match self.it.next() {
+                    // What stands on both sides belongs together, also `$` and
+                    // what makes a command of it.
+                    Some('\n') if self.inside => self.floor("a line that goes on in the middle of a word"),
                     Some('\n') | None => {}
                     Some(c) => self.push(c, false),
                 },
@@ -141,14 +147,15 @@ impl Reader<'_> {
                     if c == '&' && self.it.peek() != Some(&'&') {
                         self.floor("starts a background job");
                     }
-                    if matches!(c, '&' | '|') && self.it.peek() == Some(&c) {
+                    if matches!(c, '&' | '|') && self.it.peek() == Some(&c) || c == '|' && self.it.peek() == Some(&'&')
+                    {
                         self.it.next();
                     }
                     self.end()?;
                     if self.redirect.is_some() {
                         return Err("redirection without a file".into());
                     }
-                    self.split = false;
+                    self.command();
                     self.out.commands.push(vec![]);
                 }
                 ' ' | '\t' => self.end()?,
@@ -162,9 +169,20 @@ impl Reader<'_> {
             }
         }
         self.end()?;
+        self.command();
         match self.redirect {
             Some(_) => Err("redirection without a file".into()),
             None => Ok(()),
+        }
+    }
+
+    /// The command is complete.
+    fn command(&mut self) {
+        self.split = false;
+        let c = self.out.commands.last_mut().expect("never empty");
+        if std::mem::take(&mut self.reads) && c.is_empty() {
+            // Some shells show a file that is given to no program.
+            c.push(Word::plain("cat"));
         }
     }
 
@@ -187,7 +205,7 @@ impl Reader<'_> {
                 Some('`') => return Err("command substitution".into()),
                 Some('$') => self.dollar(true)?,
                 Some('\\') => match self.it.next() {
-                    Some('\n') => {}
+                    Some('\n') => self.floor("a line that goes on in the middle of a word"),
                     Some(c @ ('$' | '`' | '"' | '\\')) => self.push(c, false),
                     Some(c) => {
                         self.push('\\', false);
@@ -240,6 +258,13 @@ impl Reader<'_> {
                 self.it.by_ref().take(simple.chars().count() + 2).for_each(drop);
                 name = simple;
             }
+            // One shell expands with these too.
+            Some('~' | '^' | '=' | '+' | ':') => {
+                self.floor("an expansion that does more than to insert a variable");
+                self.push('$', false);
+                (self.flags.open, self.flags.many, self.flags.vars) = (true, true, true);
+                return Ok(());
+            }
             Some('[') => {
                 self.floor("arithmetic");
                 self.push('$', false);
@@ -261,6 +286,11 @@ impl Reader<'_> {
         }
         // One shell computes what stands in the brackets.
         if self.it.peek() == Some(&'[') {
+            self.floor("a part of a variable");
+        }
+        // The same shell changes the value with letters after a colon.
+        let mut after = self.it.clone();
+        if after.next() == Some(':') && after.next().is_some_and(|c| c.is_ascii_alphabetic()) {
             self.floor("a part of a variable");
         }
         match name.as_str() {
@@ -347,6 +377,7 @@ impl Reader<'_> {
             [w] if kind == Redirect::Read && !w.vars => {
                 let w = w.clone();
                 self.out.inputs.push((at, w));
+                self.reads = true;
             }
             _ if kind == Redirect::Read => self.floor("reads a file whose name is not known"),
             _ => self.floor("writes output to a file"),

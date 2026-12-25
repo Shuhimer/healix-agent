@@ -113,8 +113,9 @@ Differences that make it stricter:
 
 What only reads runs without a rule and without a question. Programs that can also write or start
 something, such as `sort`, `find`, `sed`, `git` or `curl`, do so only with options that are known to
-be harmless. If one asks although it only reads, write `./*.x` instead of `*.x`, put `--` before the names, or
-allow it with a rule. What a monitor of the agent runs or opens needs the same permission as the command or
+be harmless. A pattern such as `*.x` asks if a file has a name that begins with `-`: write `./*.x` then. If a command asks
+although it only reads, allow it with a rule. `curl -L` asks, because a redirect can lead anywhere, and
+`curl` does not check to which address a name belongs; `web_fetch` does both without a question. What a monitor of the agent runs or opens needs the same permission as the command or
 address itself; a rule for `monitor_create` alone is not enough.
 
 `deny` and `ask` also find commands inside others (`sudo`, `env`, `bash -c`),

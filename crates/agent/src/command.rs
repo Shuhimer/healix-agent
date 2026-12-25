@@ -12,7 +12,8 @@ use globset::Glob;
 use healix_core::brand;
 use healix_core::config::{CommandRule, parse_risk};
 use healix_platform::shell::ShellKind;
-use programs::{git_command, options, wrapper};
+use programs::wrapper;
+pub use programs::{git_command, options};
 use regex::Regex;
 use std::sync::LazyLock;
 pub use words::{Script, Word};
@@ -69,7 +70,6 @@ const READ_ONLY: &[&str] = &[
     "last",
     "who",
     "w",
-    "jq",
     "sleep",
     "cd",
     "seq",
@@ -291,14 +291,11 @@ impl Classifier<'_> {
             return self.wrapped(name, o, args);
         }
         match name {
-            _ if READ_ONLY.contains(&name) => read("read-only"),
+            _ if READ_ONLY.contains(&name) => check(programs::plain_reads(name, args), read("read-only")),
             _ if DIAGNOSTIC.contains(&name) => {
-                // Without a name it takes commands from its input.
-                if name == "nslookup" && (args.is_empty() || args.iter().any(|a| a.text == "-" || !a.certain())) {
-                    return ask("reads commands");
-                }
-                (Risk::R1, format!("{name}: network diagnostic"))
+                check(programs::diagnoses(name, args), (Risk::R1, format!("{name}: network diagnostic")))
             }
+            "jq" => check(programs::jq_reads(args), read("read-only")),
             _ if HIGH_IMPACT.contains(&name) || name.starts_with("mkfs") => {
                 if matches!(name, "rm" | "del" | "rd" | "rmdir" | "shred") && args.iter().any(|a| is_root_path(&a.text))
                 {
@@ -319,16 +316,26 @@ impl Classifier<'_> {
             "printf" => {
                 let odd = |a: &Word| a.text.contains("$(") || a.text.contains('`') || a.text.contains("${");
                 match args.first() {
-                    Some(f) if f.open || f.text.starts_with('-') && f.text != "--" => ask("options are not analyzed"),
-                    _ if args.iter().any(odd) => ask("an argument that some shells run"),
+                    Some(f) if f.open || f.glob || f.text.starts_with('-') && f.text != "--" => {
+                        ask("options are not analyzed")
+                    }
+                    _ if args.iter().any(odd) || args.iter().any(|a| programs::stores(&a.text)) => {
+                        ask("an argument that some shells run")
+                    }
                     _ => read("read-only"),
                 }
             }
             "ps" => check(programs::ps_reads(args), read("read-only")),
             "find" => check(programs::find_reads(args), read("read-only")),
-            "file" | "diff" | "rg" | "dmesg" | "journalctl" | "ss" | "lsof" | "lspci" | "printenv" | "tree" => {
-                check(known().map(drop), read("read-only"))
-            }
+            "file" | "diff" | "rg" | "dmesg" | "journalctl" | "ss" | "lspci" | "printenv" | "tree" | "comm"
+            | "paste" | "shasum" => check(known().map(drop), read("read-only")),
+            "lsof" => match known() {
+                // Options can begin with this as well.
+                Ok(g) if g.operands.iter().any(|i| text(*i).starts_with('+') || args[*i].glob) => {
+                    ask("options are not analyzed")
+                }
+                r => check(r.map(drop), read("read-only")),
+            },
             "sort" => match known() {
                 Ok(g) if cfg!(windows) && g.operands.iter().any(|i| text(*i).starts_with('/')) => {
                     ask("options are not analyzed")
@@ -369,7 +376,9 @@ impl Classifier<'_> {
                 });
                 match scripts {
                     // What a variable puts there could be any command.
-                    Ok(_) if args.iter().any(|a| a.vars) => ask("a script that is not known"),
+                    Ok(s) if args.iter().any(|a| a.vars || a.many && s.contains(&a.text)) => {
+                        ask("a script that is not known")
+                    }
                     Ok(s) => check(s.iter().try_for_each(|s| programs::sed_reads(s)), read("prints changed lines")),
                     Err(why) => ask(&why),
                 }
@@ -421,7 +430,8 @@ impl Classifier<'_> {
                 match sub.text.as_str() {
                     _ if !sub.certain() => ask("a subcommand that is not known"),
                     "status" | "log" | "show" | "diff" | "rev-parse" | "ls-files" | "blame" | "describe"
-                    | "shortlog" | "rev-list" | "merge-base" | "grep" => reads(),
+                    | "shortlog" | "rev-list" | "merge-base" | "grep" | "ls-tree" | "show-ref" | "for-each-ref"
+                    | "cat-file" => reads(),
                     "branch" | "remote" | "tag" if rest.is_empty() => read("lists"),
                     "branch" | "remote" | "tag" | "stash" | "worktree" | "config"
                         if programs::git_lists(&sub.text, rest) =>
@@ -453,12 +463,28 @@ impl Classifier<'_> {
                 }
             }
             "kubectl" => {
-                let given = known();
-                let words: Vec<&Word> = match &given {
-                    Ok(g) => g.operands.iter().map(|i| &args[*i]).collect(),
-                    Err(_) => args.iter().skip_while(|a| a.text.starts_with('-')).collect(),
-                };
-                let sub = words.first().filter(|w| w.certain()).map_or("", |w| w.text.as_str());
+                // `-f` belongs to `logs`. For others it names a file with objects.
+                let before = programs::kubectl_command(args);
+                let at = before.or_else(|| args.iter().position(|a| !a.text.starts_with('-')));
+                let sub = at.map(|i| &args[i]).filter(|w| w.certain()).map_or("", |w| w.text.as_str());
+                let rest = at.map_or(&[][..], |i| &args[i + 1..]);
+                let mut o = options(name).unwrap_or_default();
+                if sub == "logs" {
+                    o.flags = "ARwpf";
+                }
+                let given = o.read(rest, false).and_then(|g| {
+                    if before.is_none() {
+                        return Err("options before the command are not analyzed".into());
+                    }
+                    if let Some(w) = args.iter().find(|w| !w.certain()) {
+                        return Err(format!("{} is not known before it runs", w.text));
+                    }
+                    match g.options.iter().any(|o| matches!(&*o.0, "o" | "output") && o.1.contains("-file")) {
+                        true => Err("the format reads or writes a file".into()),
+                        false => Ok(g),
+                    }
+                });
+                let words: Vec<&Word> = given.iter().flat_map(|g| &g.operands).map(|i| &rest[*i]).collect();
                 let low = || (Risk::R1, format!("kubectl {sub}: read-only"));
                 match sub {
                     "get" | "describe" if args.iter().any(|a| a.text.to_lowercase().contains("secret")) => {
@@ -467,7 +493,7 @@ impl Classifier<'_> {
                     "get" | "describe" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
                         check(given.map(drop), low())
                     }
-                    "rollout" if words.get(1).is_some_and(|w| matches!(w.text.as_str(), "status" | "history")) => {
+                    "rollout" if words.first().is_some_and(|w| matches!(w.text.as_str(), "status" | "history")) => {
                         check(given.map(drop), low())
                     }
                     _ => (Risk::R4, format!("kubectl {sub}: changes the cluster")),
@@ -514,8 +540,13 @@ impl Classifier<'_> {
     }
 
     pub fn script(&self, kind: ShellKind, script: &str) -> Verdict {
+        self.script_read(kind, script, &read(kind, script))
+    }
+
+    /// The same if more is known about the words than the script says.
+    pub fn script_read(&self, kind: ShellKind, script: &str, read: &Script) -> Verdict {
         match kind {
-            ShellKind::Posix => self.posix(script),
+            ShellKind::Posix => self.posix(read),
             ShellKind::PowerShell => self.powershell(script),
             ShellKind::Cmd => self.cmd(script),
         }
@@ -534,12 +565,12 @@ impl Classifier<'_> {
 
     /// The single commands of a script with their risk, and whether these are
     /// certainly all that it does.
-    pub fn parts(&self, kind: ShellKind, script: &str) -> (Vec<(Risk, Vec<String>)>, bool) {
+    pub fn parts(&self, kind: ShellKind, script: &str, read: &Script) -> (Vec<(Risk, Vec<String>)>, bool) {
         let exact = match kind {
-            ShellKind::Posix => words::read(script, true)
-                .ok()
-                .filter(|s| s.floor.is_none() && !has_control_flow(&s.commands) && !made_up(&s.commands))
-                .map(|s| s.commands),
+            ShellKind::Posix => {
+                let plain = read.floor.is_none() && !has_control_flow(&read.commands) && !made_up(read);
+                plain.then(|| read.commands.clone())
+            }
             ShellKind::PowerShell
                 if script.contains(|c| "(){}[]&<>$`=@\"'#\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) =>
             {
@@ -550,7 +581,7 @@ impl Classifier<'_> {
         };
         let known = exact.is_some();
         let all = exact.unwrap_or_else(|| {
-            let mut all = words::read(script, true).map(|s| s.commands).unwrap_or_default();
+            let mut all = self::read(ShellKind::Posix, script).commands;
             all.extend(plain_words(rough_split(script)));
             all
         });
@@ -558,20 +589,14 @@ impl Classifier<'_> {
         (all.into_iter().map(|c| (self.judge(&c).0, text(c))).collect(), known)
     }
 
-    fn posix(&self, script: &str) -> Verdict {
-        match words::read(script, true) {
-            Ok(s) => {
-                let floor = s.floor.map(|w| (Risk::R3, w)).or_else(|| {
-                    has_control_flow(&s.commands)
-                        .then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
-                });
-                let floor = floor.or_else(|| {
-                    made_up(&s.commands).then(|| (Risk::R3, "xargs: which files it is given is not known".into()))
-                });
-                self.worst(&s.commands, floor)
-            }
-            Err(why) => (Risk::R3, why),
-        }
+    /// A script that [`read`] has read.
+    fn posix(&self, s: &Script) -> Verdict {
+        let floor = s.floor.clone().map(|w| (Risk::R3, w)).or_else(|| {
+            has_control_flow(&s.commands).then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
+        });
+        let floor =
+            floor.or_else(|| made_up(s).then(|| (Risk::R3, "xargs: which files it is given is not known".into())));
+        self.worst(&s.commands, floor)
     }
 
     fn powershell(&self, script: &str) -> Verdict {
@@ -622,6 +647,8 @@ impl Classifier<'_> {
             let safe = SAFE.contains(&w.as_str()) || w == "sort" && cfg!(windows);
             // This one can install.
             let gets = w.starts_with("get-") && w != "get-credential" && !w.starts_with("get-windowsupdate");
+            // With other signs it is the path of a program.
+            let gets = gets && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
             let v = if safe || gets {
                 (Risk::R0, "read-only cmdlet".into())
             } else if matches!(w.as_str(), "test-netconnection" | "test-connection" | "resolve-dnsname") {
@@ -699,34 +726,63 @@ pub fn reads_listed(commands: &[Vec<Word>]) -> bool {
 }
 
 /// Whether the names for such a program can be any.
-fn made_up(commands: &[Vec<Word>]) -> bool {
-    reads_listed(commands) && !commands.iter().all(|c| lists_names(c) || listed_reader(c))
+fn made_up(s: &Script) -> bool {
+    let c = &s.commands;
+    reads_listed(c) && !(s.inputs.is_empty() && c.iter().all(|c| lists_names(c) || listed_reader(c)))
 }
 
 /// Whether a command writes only names that it found, or takes some away from
-/// those it is given. Anything else could make up the name of any file.
+/// those it is given. Anything else could make up the name of any file, so
+/// here only options are known that leave the names as they are.
 fn lists_names(c: &[Word]) -> bool {
+    const fn o(flags: &'static str, values: &'static str, long: &'static str) -> programs::Options {
+        programs::Options { flags, values, maybe: "", long, apart: false }
+    }
+    const LS: programs::Options = o("1aAdfprRStuUcLhkvXx", "", "all almost-all directory reverse recursive");
+    const GREP: programs::Options = o(
+        "lLrRiIvwxEFGPsqzZ",
+        "em",
+        "files-with-matches files-without-match recursive ignore-case invert-match word-regexp line-regexp \
+         extended-regexp fixed-strings perl-regexp no-messages null regexp= include= exclude= exclude-dir= max-count=",
+    );
+    const RG: programs::Options = o(
+        "liIFwxSsUuvPL0.",
+        "egtTdm",
+        "files files-with-matches files-without-match ignore-case fixed-strings word-regexp smart-case case-sensitive \
+         multiline hidden no-ignore no-ignore-vcs unrestricted follow glob= iglob= type= type-not= max-depth= regexp= \
+         null pcre2 no-messages sort= invert-match",
+    );
+    const LS_FILES: programs::Options =
+        o("cdmosz", "x", "cached deleted modified others exclude-standard exclude= full-name error-unmatch");
+    const GIT_DIFF: programs::Options = o("z", "", "name-only cached staged diff-filter=");
     let args = &c[1..];
-    let short =
-        |x: char| args.iter().any(|a| a.text.starts_with('-') && !a.text.starts_with("--") && a.text.contains(x));
-    let long = |l: &[&str]| args.iter().any(|a| l.contains(&a.text.as_str()));
-    let words = || args.iter().filter(|a| !a.text.starts_with('-')).count();
-    let list = ["--files-with-matches", "--files-without-match", "--files", "--name-only"];
+    let given = |o: programs::Options| o.read(args, false).ok();
+    let only =
+        |g: &programs::Given| ["l", "L", "files", "files-with-matches", "files-without-match"].iter().any(|n| g.has(n));
     match base_name(&c[0].text).as_str() {
-        "ls" | "cd" | "true" | "xargs" => true,
+        "cd" | "true" => true,
+        "ls" => given(LS).is_some(),
+        // What this runs is given the names.
+        "xargs" => wrapper("xargs").and_then(|o| inner("xargs", o, args)).is_some_and(|at| lists_names(&args[at..])),
         "find" => !args.iter().any(|a| a.text.starts_with("-printf") || a.text == "-ls"),
-        "grep" | "egrep" | "fgrep" => {
-            short('l') || long(&list) || words() <= 1 && !short('r') && !short('R') && !short('f')
-        }
-        "rg" => short('l') || long(&list),
-        "git" => git_command(args).is_some_and(|at| match args[at].text.as_str() {
-            "ls-files" => true,
-            "grep" => short('l') || long(&list),
-            "diff" | "show" => long(&list),
-            _ => false,
+        "grep" | "egrep" | "fgrep" => given(GREP).is_some_and(|g| {
+            let names = usize::from(!g.has("e") && !g.has("regexp"));
+            only(&g) || g.operands.len() <= names && !g.has("r") && !g.has("R") && !g.has("recursive")
         }),
-        "sort" | "uniq" => words() == 0,
-        "head" | "tail" => args.iter().all(|a| a.text.starts_with('-') || a.text.parse::<u32>().is_ok()),
+        "rg" => given(RG).is_some_and(|g| only(&g)),
+        "git" => git_command(args).is_some_and(|at| {
+            let rest = &args[at + 1..];
+            match args[at].text.as_str() {
+                "ls-files" => LS_FILES.read(rest, false).is_ok(),
+                "grep" => GREP.read(rest, false).is_ok_and(|g| only(&g)),
+                // Other versions have names that nobody can look at here.
+                "diff" => GIT_DIFF.read(rest, false).is_ok_and(|g| g.has("name-only") && g.operands.is_empty()),
+                _ => false,
+            }
+        }),
+        "sort" => given(o("rnufVbdhz", "", "")).is_some_and(|g| g.operands.is_empty()),
+        "uniq" => given(o("udz", "", "")).is_some_and(|g| g.operands.is_empty()),
+        "head" | "tail" => given(o("0123456789q", "n", "lines=")).is_some_and(|g| g.operands.is_empty()),
         _ => false,
     }
 }
@@ -739,7 +795,9 @@ fn plain_words(commands: Vec<Vec<String>>) -> Vec<Vec<Word>> {
 /// can be read at all.
 pub fn read(kind: ShellKind, script: &str) -> Script {
     let commands = match kind {
-        ShellKind::Posix => return words::read(script, true).unwrap_or_default(),
+        ShellKind::Posix => {
+            return words::read(script, true).unwrap_or_else(|why| Script { floor: Some(why), ..Default::default() });
+        }
         ShellKind::PowerShell => words::read_powershell(script).unwrap_or_default(),
         ShellKind::Cmd => cmd_words(script).0,
     };
@@ -905,7 +963,6 @@ mod tests {
             ("git branch --list -D old", 3),
             ("git branch --list -m old", 3),
             ("git branch --list --edit-description", 3),
-            ("git branch -av", 3),
             ("git tag new", 3),
             ("git tag -l -d old", 3),
             ("git tag -n new", 3),
@@ -1140,6 +1197,155 @@ mod tests {
         "curl --unix-socket /run/docker.sock http://x",
         "curl http://a http://b",
         "curl -sfo/etc/x http://a",
+        // It goes where the answer says.
+        "curl -L http://10.0.0.1/",
+        "curl -sL http://host/",
+        "curl --location http://host/",
+        // A line that goes on where it ends.
+        "echo \"$\\\n(touch p)\"",
+        "echo \"$\\\n{x:=y}\"",
+        "echo $\\\n(touch p)",
+        "cat \"$HOME\\\nX\"",
+        "cat $HOME\\\nX",
+        "echo \"`\\\nid`\"",
+        "find . -del\\\nete",
+        "find . \"-del\\\nete\"",
+        "ls #\\\ntouch p",
+        // Forms of one shell.
+        "cat $~x",
+        "cat $^x",
+        "cat $=x",
+        "cat $+x",
+        "cat $HOME:h",
+        "cat ${HOME}:h",
+        // Values that look like the end of the options.
+        "git grep -e -- -O./x.sh",
+        "git grep -e -- --open-files-in-pager=./x.sh",
+        "git diff --no-index -S -- --output=FILE a b",
+        "git blame -S -- --output=FILE a",
+        "git log -G -- --output=FILE",
+        "git log -- --output=FILE",
+        "git log --format=%GK",
+        "git log --pretty='%h %G?'",
+        "git for-each-ref --format='%(signature)'",
+        "git branch --format='%(contents:signature)'",
+        "git cat-file --textconv HEAD:x",
+        "git cat-file --filters HEAD:x",
+        "git cat-file --batch --filters",
+        "git show-ref --exclude-existing",
+        "git ls-tree --unknown HEAD",
+        "git log -Z",
+        "git branch -avD x",
+        "git branch -avm x",
+        "git branch -av new",
+        "git branch --sort=x new",
+        "git tag --sort=x new",
+        "git tag -n3 new",
+        "git tag -nx",
+        "git tag --contains x -d y",
+        // Names from data.
+        "xargs cat < list",
+        "ls | xargs cat < list",
+        "grep . < list | xargs cat",
+        "sort --files0-from=list",
+        "sort --files0-from list",
+        "wc --files0-from=list",
+        "du --files0=list",
+        "file -f list",
+        "file --files-from=list",
+        "strings @list",
+        "strings *",
+        "git ls-files --format=/etc/x | xargs cat",
+        "git ls-files --format /etc/x | xargs cat",
+        "git diff --name-only --line-prefix=/etc/ | xargs cat",
+        "git diff --name-only --dst-prefix=/etc/ | xargs cat",
+        "git diff --name-only a b | xargs cat",
+        "git grep -l --line-prefix=/ x | xargs cat",
+        "git show --name-only | xargs cat",
+        "ls --time-style=+/etc/x -l | xargs cat",
+        "ls -l | xargs cat",
+        "ls -Q | xargs cat",
+        "ls | xargs echo /etc/x | xargs cat",
+        "ls | xargs -I{} echo /etc/{} | xargs cat",
+        "find . | grep -o x | xargs cat",
+        "grep -l --label=/etc/x . | xargs cat",
+        "rg -l --path-separator=x y | xargs cat",
+        "rg -l --replace=x y | xargs cat",
+        "find . | head -c 5 | xargs cat",
+        // Clusters.
+        "kubectl -f get apply",
+        "kubectl -f get delete -f x",
+        "kubectl --server x get pods",
+        "kubectl get s?crets",
+        "kubectl get $X",
+        "kubectl get -f http://x",
+        "kubectl get -k dir",
+        "kubectl logs -k dir",
+        "kubectl describe --filename=x",
+        "kubectl get pods -o go-template-file=x",
+        "kubectl get pods -ocustom-columns-file=x",
+        "kubectl -ojson get pods",
+        // Programs and their environment.
+        "ps -uroot e",
+        "ps -furoot e",
+        "ps -u root e",
+        "ps -Csleep e",
+        "ps -C sleep e",
+        "ps -xC sleep",
+        "ps -xe",
+        "ps -ve",
+        "ps -eTL",
+        "ps -e -u",
+        "ps -e -u nobody_there",
+        "ps -u jenkins",
+        "ps -u go -o time",
+        "ps -eo pid -u nobody",
+        "ps --user o e",
+        "ps --sort pid e",
+        "ps axe",
+        "ps -o pid,environ",
+        "ps -oenviron",
+        "ps --format environ",
+        // Diagnostic programs.
+        "dig -f FILE @host",
+        "dig -fFILE @host",
+        "dig -4f FILE @host",
+        "dig -k key host",
+        "dig *",
+        "ping -f host",
+        "mtr -F list",
+        "mtr --filename=list",
+        "host --unknown x",
+        "nslookup -x host",
+        "nslookup host -",
+        "traceroute --unknown host",
+        // More.
+        "printf '%n' x",
+        "printf '%5n' x",
+        "printf '%%%n' x",
+        "printf %ln x",
+        "printf * x",
+        "lspci -M x -O y",
+        "rg -z x",
+        "rg --search-zip x",
+        "file -z x",
+        "file -S x",
+        "lsof -k x",
+        "lsof +m x",
+        "jq -f x",
+        "jq --from-file x",
+        "jq -L d .",
+        "jq 'import \"a\" as $x; .' f",
+        "jq 'include \"a\"; .' f",
+        "jq --rawfile a b .",
+        "ls | xargs jq .",
+        "getent shadow",
+        "getent gshadow x",
+        "comm --unknown a b",
+        "paste -x a",
+        "shasum --unknown a",
+        "sed s/a*/b/ f",
+        "git config --get *",
         // `git`.
         "git -c core.fsmonitor=./x status",
         "git --git-dir=x status",
@@ -1334,7 +1540,51 @@ mod tests {
             ("curl localhost:8080/health", 1),
             ("curl HTTP://example.com", 1),
             ("curl -I http://127.0.0.1/", 1),
-            ("curl -L http://10.0.0.1/", 1),
+            // Fewer questions, where it is certain.
+            ("git branch -av", 0),
+            ("git branch -vva", 0),
+            ("git branch --contains HEAD", 0),
+            ("git branch -r --merged main", 0),
+            ("git branch --sort=-committerdate", 0),
+            ("git tag --sort=-v:refname", 0),
+            ("git tag -n3", 0),
+            ("git tag --contains HEAD", 0),
+            ("git ls-tree -r --name-only HEAD", 1),
+            ("git show-ref --heads", 1),
+            ("git for-each-ref --sort=-committerdate --format='%(refname)' refs/heads", 1),
+            ("git cat-file -p HEAD:x", 1),
+            ("git cat-file -t HEAD", 1),
+            ("git blame -L1,5 -w x", 1),
+            ("git log -5 -p -M -U3", 1),
+            ("git log -S foo -- x", 1),
+            ("comm -12 a b", 0),
+            ("paste -d, a b", 0),
+            ("shasum -a 256 x", 0),
+            ("ls |& cat", 0),
+            ("jq -r '.a | .b' x", 0),
+            ("jq --arg a b '.x == $a' f", 0),
+            ("cat x \\\n  y", 0),
+            ("echo \"cost: $\"", 0),
+            ("echo \"$HOME: $PWD\"", 0),
+            ("printf '100%% of %s\\n' x", 0),
+            ("ps -ax -o pid,comm", 0),
+            ("ps -aux", 0),
+            ("ps auxf --sort=-rss", 0),
+            ("ps aux --sort -rss", 0),
+            ("ps -eLf", 0),
+            ("ps -u root -o pid,time", 0),
+            ("ps -C sleep -o pid", 0),
+            ("ps -u postgres", 0),
+            ("dig +short example.com MX @1.1.1.1", 1),
+            ("ping -c 3 -W 2 example.com", 1),
+            ("nslookup -type=mx example.com", 1),
+            ("traceroute -n example.com", 1),
+            ("mtr -rwc 5 example.com", 1),
+            ("lspci -nn", 0),
+            ("wc -l --total=never x", 0),
+            ("kubectl --namespace x --context=c describe pod y", 1),
+            ("kubectl logs -f pod -n x", 1),
+            ("kubectl get pods -o jsonpath='{.items}'", 1),
             ("git -C dir status", 1),
             ("git --no-pager log --oneline -5", 1),
             ("git --no-pager -C dir diff --stat", 1),
@@ -1390,6 +1640,12 @@ mod tests {
             (PowerShell, "ls # x\nrm y", 3),
             (PowerShell, "Get-WindowsUpdate -Install", 3),
             (PowerShell, "Get-Credential", 3),
+            (PowerShell, "get-x\\run.ps1", 3),
+            (PowerShell, "get-x/evil.exe", 3),
+            (PowerShell, "get-x.ps1", 3),
+            (PowerShell, "get-x:y", 3),
+            (Cmd, "tasklist /s host", 3),
+            (Cmd, "findstr /f:list x", 3),
             (Cmd, "sort x /O y", 3),
             (Cmd, "sort x /o y", 3),
             (Cmd, "dir >nulx", 3),

@@ -3,17 +3,19 @@
 //! This holds the list of denied paths and the rules for files against what
 //! can be read in a command. It is no guarantee: a program may open any file
 //! that its user may open, and only a sandbox prevents that.
-use crate::command::{Script, Word, base_name, names_only, reads_listed, unwrapped};
+use crate::command::{Script, Word, base_name, git_command, names_only, options, reads_listed, unwrapped};
 use crate::policy::normalize;
 use crate::tool::{ToolCtx, resolve};
 use globset::GlobBuilder;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// More directories or names than anybody can overlook.
 const MAX_BASES: usize = 24;
 const MAX_NAMES: usize = 1000;
 const MAX_SEEN: usize = 20_000;
+/// Files below a directory that are compared with what is denied.
+const MAX_BELOW: usize = 50_000;
 
 #[derive(Default)]
 pub struct Named {
@@ -21,6 +23,11 @@ pub struct Named {
     pub mentions: BTreeSet<PathBuf>,
     /// Why the command cannot count as harmless.
     pub ask: Option<String>,
+    /// Words that cannot become an option, though they begin with a pattern:
+    /// the numbers of the command and of the word.
+    pub settled: Vec<(usize, usize)>,
+    /// Directories that were looked through.
+    seen: BTreeSet<(PathBuf, bool)>,
 }
 
 /// `script`: the commands as a shell sees them. `raw`: words of a text that
@@ -36,8 +43,15 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
     let mut bases = vec![start];
     let raw: Vec<Vec<Word>> = raw.iter().map(|c| c.iter().map(Word::plain).collect()).collect();
     let exact = script.commands.len();
-    for (n, words) in script.commands.iter().chain(&raw).enumerate() {
-        let words = skip_command(words);
+    let listed = reads_listed(&script.commands);
+    for (n, all) in script.commands.iter().chain(&raw).enumerate() {
+        let certain = n < exact;
+        for (at, w) in all.iter().enumerate().filter(|(_, w)| certain && w.open && w.glob && !w.vars) {
+            if w.text.starts_with(['*', '?', '[']) && bases.iter().all(|b| no_options(b)) {
+                out.settled.push((n, at));
+            }
+        }
+        let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
         let name = base_name(&program.text);
         if matches!(name.as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location") {
@@ -47,6 +61,9 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
                 out.ask("cd: the directory before is not known");
             }
             let found = out.places(&to, &bases, false);
+            if certain && found.iter().any(|d| of_another_program(d)) {
+                out.ask("a file that only the program itself can tell");
+            }
             // Shells go back over a link the way they came.
             let back = found.iter().map(|d| lexical(d)).collect::<Vec<_>>();
             for d in found.into_iter().chain(back) {
@@ -62,41 +79,144 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
             }
             continue;
         }
+        // The program that is run in the end, such as by `nice`.
+        let run: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
+        let mut last = &run[..];
+        while let Some(inner) = unwrapped(last) {
+            last = inner;
+        }
+        let words = &words[words.len() - last.len()..];
+        let name = base_name(&last[0]);
         let mut here = bases.clone();
         if name == "git" {
-            for d in args.windows(2).take_while(|w| w[0].text.starts_with('-') || w[1].text.starts_with('-')) {
+            for d in words[1..].windows(2).take_while(|w| w[0].text.starts_with('-') || w[1].text.starts_with('-')) {
                 if d[0].text == "-C" {
                     here = out.places(&d[1], &here, false);
                     out.reads.extend(here.iter().cloned());
                     out.mentions.extend(here.iter().cloned());
                 }
             }
-            if n < exact && here.iter().any(|d| odd_repository(d)) {
+            if certain && here.iter().any(|d| odd_repository(d)) {
                 out.ask("git: a repository without a working tree, whose settings anybody may have written");
             }
         }
-        let inputs = script.inputs.iter().filter(|i| i.0 == n && n < exact).map(|i| &i.1);
+        let inputs: Vec<&Word> = script.inputs.iter().filter(|i| i.0 == n && certain).map(|i| &i.1).collect();
         let quiet = names_only(&name);
-        for w in args.iter().chain(inputs) {
+        for w in args.iter().chain(inputs.iter().copied()) {
             out.word(w, &here, quiet);
+            if !certain || quiet {
+                continue;
+            }
+            let value = w.text.split_once('=').map(|v| Word { text: v.1.into(), ..w.clone() });
+            // Before and after a pattern is replaced.
+            let own = [Some(w), value.as_ref()].into_iter().flatten().any(|w| {
+                here.iter().any(|b| of_another_program(&resolve(b, &w.text)))
+                    || out.places(w, &here, true).iter().any(|p| of_another_program(p))
+            });
+            if own {
+                out.ask("a file that only the program itself can tell");
+            }
+        }
+        if !certain {
+            continue;
         }
         // What they read is not named, but found below a directory.
-        let run: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
-        if n < exact && (reads_listed(&script.commands) || recursive(&run)) {
-            let dirs = args.iter().flat_map(|a| out.places(a, &here, true)).chain(here.iter().cloned());
-            let hidden = !(name == "rg" && !run.iter().any(|w| shows_hidden(w)));
-            if let Some(d) = dirs.collect::<Vec<_>>().iter().find(|d| holds_secrets(c, d, hidden)) {
-                let why = format!("reads everything below {}, where secrets are", d.display());
-                out.ask(&why);
-            }
+        let named: Vec<PathBuf> =
+            words[1..].iter().flat_map(|a| out.places(a, &here, true)).filter(|d| d.is_dir()).collect();
+        let search = search(&name, words, &named, &here);
+        if !listed && search == Search::Nothing {
+            continue;
+        }
+        let hidden = !(name == "rg" && !last.iter().any(|w| shows_hidden(w)));
+        let own = if listed || search == Search::Here { &here[..] } else { &[] };
+        if let Some(d) = named.iter().chain(own).find(|d| holds_secrets(c, d, hidden)) {
+            let why = format!("reads everything below {}, where secrets are", d.display());
+            out.ask(&why);
+            continue;
+        }
+        // `ls` and what only takes names away say the names of one directory.
+        let below = |w: &String| w.starts_with('-') && w.contains(['R', 'r']);
+        let deep = search != Search::Nothing || matches!(name.as_str(), "find" | "git") || last.iter().any(below);
+        let from = name == "find" && last.get(1).is_some_and(|w| !w.starts_with('-'));
+        let how = Look { links: listed || follows(&name, last), names: listed, hidden, strict: name != "rg" || listed };
+        for d in &named {
+            out.look(c, d, deep, how);
+        }
+        for d in own {
+            out.look(c, d, deep && !from, how);
         }
     }
     out
 }
 
+/// How to look through a directory.
+#[derive(Clone, Copy)]
+struct Look {
+    /// Links are followed.
+    links: bool,
+    /// The names go to `xargs`, which takes them apart at blanks.
+    names: bool,
+    hidden: bool,
+    /// Too many files are a reason to ask.
+    strict: bool,
+}
+
 impl Named {
     fn ask(&mut self, why: &str) {
         self.ask.get_or_insert_with(|| why.into());
+    }
+
+    /// Whether a denied file is below a directory, or a name that leads to one.
+    fn look(&mut self, c: &ToolCtx, dir: &Path, deep: bool, how: Look) {
+        let dir = normalize(dir);
+        if self.ask.is_some() || !self.seen.insert((dir.clone(), deep)) {
+            return;
+        }
+        let rules = c.rt.policy.rules(&c.session.workspace);
+        let Ok(rules) = rules.as_ref() else { return };
+        let (mut dirs, mut seen) = (vec![dir], 0);
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                seen += 1;
+                if seen > MAX_BELOW {
+                    if how.strict {
+                        self.ask("more names than are looked at");
+                    }
+                    return;
+                }
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !how.hidden && name.starts_with('.') {
+                    continue;
+                }
+                let (path, kind) = (e.path(), e.file_type().ok());
+                let link = kind.is_some_and(|k| k.is_symlink());
+                let leads = || {
+                    let to = normalize(&path);
+                    c.rt.policy.read_denied(&to, &c.session.workspace)
+                        || of_another_program(&path)
+                        || holds_secrets(c, &to, true)
+                };
+                if c.rt.policy.found_denied(&path, rules) || link && how.links && leads() {
+                    let why = format!("reads everything below {}, where secrets are", dir.display());
+                    return self.ask(&why);
+                }
+                if !kind.is_some_and(|k| k.is_dir()) {
+                    continue;
+                }
+                let end = name.rsplit(char::is_whitespace).next().unwrap_or("");
+                if how.names
+                    && name.contains(char::is_whitespace)
+                    && (end.is_empty() || end == ".." || name.contains(['"', '\'', '\\']))
+                {
+                    return self.ask("xargs: which files it is given is not known");
+                }
+                // What is in there is changed only with approval.
+                if deep && name != ".git" {
+                    dirs.push(path);
+                }
+            }
+        }
     }
 
     /// Where a word leads from each of these directories.
@@ -208,27 +328,128 @@ fn matching(base: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
     Some(found)
 }
 
-/// Whether a program reads the files below a directory that it is given.
-fn recursive(command: &[String]) -> bool {
-    let (mut c, mut name) = (command, base_name(&command[0]));
-    while let Some(inner) = unwrapped(c) {
-        (c, name) = (inner, base_name(&inner[0]));
-    }
+/// Which directories a program reads that are not named file by file.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Nothing,
+    /// Those that it is given.
+    Named,
+    /// Perhaps also the one where it runs.
+    Here,
+}
+
+/// `named`: the directories among the words of `c`.
+fn search(name: &str, c: &[Word], named: &[PathBuf], here: &[PathBuf]) -> Search {
+    let args = &c[1..];
     let short = |letters: &str| {
-        c.iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(|x| letters.contains(x)))
+        args.iter()
+            .any(|w| w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(|x| letters.contains(x)))
     };
-    let long = |names: &[&str]| c.iter().any(|w| w.starts_with("--") && names.iter().any(|n| n.starts_with(&w[2..])));
-    match name.as_str() {
-        "rg" => !c.iter().any(|w| w == "--files"),
-        "grep" | "egrep" | "fgrep" => {
-            short("rRd")
-                || long(&["recursive", "dereference-recursive", "directories"])
-                || c.iter().any(|w| w.starts_with("--directories"))
+    let long = |names: &[&str]| {
+        let given = |t: &str| t.strip_prefix("--").map(|t| t.split('=').next().unwrap_or("").to_string());
+        args.iter().filter_map(|w| given(&w.text)).any(|w| !w.is_empty() && names.iter().any(|n| n.starts_with(&w)))
+    };
+    // Whether something to search stands after what to search for.
+    let where_ = || {
+        options(name).and_then(|o| o.read(args, false).ok()).is_some_and(|g| {
+            let what = ["e", "f", "regexp", "file", "files"].iter().any(|o| g.has(o));
+            g.operands.len() > usize::from(!what)
+        })
+    };
+    let searches = || if where_() { Search::Named } else { Search::Here };
+    match name {
+        "rg" if !args.iter().any(|w| w.text == "--files") => searches(),
+        "grep" | "egrep" | "fgrep" if short("rRd") || long(&["recursive", "dereference-recursive", "directories"]) => {
+            searches()
         }
-        "diff" => short("r") || long(&["recursive"]),
-        "findstr" => c.iter().any(|w| w.to_lowercase().contains("/s")),
+        // It compares the files in two directories also without `-r`.
+        "diff" if !named.is_empty() => Search::Named,
+        "findstr" if args.iter().any(|w| w.text.to_lowercase().contains("/s")) => Search::Here,
+        "git" => match git_command(args).map(|at| args[at].text.as_str()) {
+            Some("grep") if long(&["no-index", "untracked"]) => Search::Here,
+            Some("diff") if long(&["no-index"]) => Search::Named,
+            // Outside the repository it compares any files.
+            Some("diff" | "grep") => {
+                let own: Vec<PathBuf> = here.iter().map(|h| normalize(h)).collect();
+                let inside = |d: &PathBuf| own.iter().any(|h| normalize(d).starts_with(h));
+                if named.iter().all(inside) { Search::Nothing } else { Search::Named }
+            }
+            _ => Search::Nothing,
+        },
+        _ => Search::Nothing,
+    }
+}
+
+/// Whether a program goes over links that it finds.
+fn follows(name: &str, c: &[String]) -> bool {
+    let short = |x: char| c.iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(x));
+    match name {
+        "grep" | "egrep" | "fgrep" => short('R') || c.iter().any(|w| w.starts_with("--d")),
+        "rg" => short('L') || c.iter().any(|w| w == "--follow"),
+        "diff" | "git" => !c.iter().any(|w| w == "--no-dereference"),
+        "findstr" => true,
         _ => false,
     }
+}
+
+/// Whether no name in a directory begins like an option.
+fn no_options(dir: &Path) -> bool {
+    let Ok(names) = std::fs::read_dir(dir) else { return false };
+    let mut seen = 0;
+    for e in names {
+        seen += 1;
+        if seen > MAX_SEEN || e.map_or(true, |e| e.file_name().to_string_lossy().starts_with('-')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a path goes through what `/proc` shows of a program, such as its
+/// directory or its open files. For `self` that is another program here than
+/// for the command, so nobody can say which file it is.
+fn of_another_program(p: &Path) -> bool {
+    // These tell about the program and contain nothing else.
+    const PLAIN: &str = "status stat statm limits mounts mountinfo mountstats cgroup cmdline comm io sched maps smaps \
+        smaps_rollup oom_score oom_score_adj loginuid sessionid wchan schedstat uid_map gid_map";
+    let mut rest: Vec<std::ffi::OsString> = p.components().rev().map(|c| c.as_os_str().to_owned()).collect();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(&part);
+        // The input and the output of the command itself.
+        let own = ["/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/0", "/dev/fd/1", "/dev/fd/2"];
+        if own.iter().any(|o| at == Path::new(o)) && rest.is_empty() {
+            return false;
+        }
+        let mut names = at.strip_prefix("/proc").into_iter().flat_map(Path::components).map(Component::as_os_str);
+        if let Some(who) = names.next().map(|n| n.to_string_lossy().into_owned()) {
+            let number = who.chars().all(|c| c.is_ascii_digit()) || who.contains(['*', '?', '[']);
+            if number || who == "self" || who == "thread-self" {
+                let next = rest.last().map(|n| n.to_string_lossy().into_owned());
+                return match (next, rest.len()) {
+                    (None, _) => !number,
+                    // Only tables of connections.
+                    (Some(n), _) if n == "net" => false,
+                    (Some(n), 1) => !PLAIN.split_whitespace().any(|p| p == n),
+                    _ => true,
+                };
+            }
+        }
+        if let Ok(to) = std::fs::read_link(&at) {
+            links += 1;
+            if links > 40 {
+                return true;
+            }
+            at.pop();
+            rest.extend(to.components().rev().map(|c| c.as_os_str().to_owned()));
+        }
+    }
+    false
 }
 
 /// Options of `rg` that make it look into hidden directories.
@@ -258,14 +479,19 @@ fn holds_secrets(c: &ToolCtx, dir: &Path, hidden: bool) -> bool {
 }
 
 /// Whether `git` would take a directory above this one for a repository
-/// though it has no `.git`. Files there are written like any others, and its
+/// though it is no `.git`. Files there are written like any others, and its
 /// settings can name programs that run.
 fn odd_repository(dir: &Path) -> bool {
+    let is = |d: &Path| d.symlink_metadata().is_ok();
+    // As `git` recognizes one. What else belongs to it can be elsewhere.
+    let repository =
+        |d: &Path| is(&d.join("HEAD")) && (is(&d.join("commondir")) || is(&d.join("objects")) && is(&d.join("refs")));
     for d in normalize(dir).ancestors() {
-        if d.join(".git").symlink_metadata().is_ok() {
+        let own = d.join(".git");
+        if own.is_file() || repository(&own) {
             return false;
         }
-        if d.join("HEAD").symlink_metadata().is_ok() && d.join("objects").is_dir() && d.join("refs").is_dir() {
+        if repository(d) {
             return true;
         }
     }

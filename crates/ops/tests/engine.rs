@@ -1251,6 +1251,68 @@ async fn sockets_of_an_agents_monitor_reach_only_allowed_addresses() {
     assert!(v["message"].as_str().unwrap().contains("the policy does not allow"), "{v}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn what_follows_an_event_keeps_the_limits_of_the_session() {
+    use healix_core::config::{Profile, SessionPreset};
+    let action = json!({"name": "fix", "command": ["true"], "verify": ["true"], "resource": "x"});
+    let e = Someone::new(|c| {
+        c.remediation.actions = vec![serde_json::from_value(action).unwrap()];
+        c.daemon.investigation_cooldown_secs = 0;
+    });
+    let ops = &e.r.ops;
+    ops.run().unwrap();
+    let limited = |deny: &[&str]| {
+        let i = ops.rt.sessions.create("chat", &e.s.workspace, Profile::Supervised, None).unwrap();
+        let deny_tools = deny.iter().map(|s| s.to_string()).collect();
+        let settings = serde_json::to_string(&SessionPreset { deny_tools, ..Default::default() }).unwrap();
+        ops.rt.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", [&i.id, &settings]).unwrap();
+        format!("agent:{}", i.id)
+    };
+    let quiet = limited(&["remediate", "incident_*"]);
+    let check = json!({"type": "command", "command": ["false"]});
+    let spec = |name: &str, more: Value| {
+        let mut v = json!({"name": name, "interval_secs": 1, "failures": 1, "check": check});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    for more in [json!({"remediate": "fix"}), json!({"on_event": "investigate"})] {
+        let err = ops.create_monitor(&spec("m", more.clone()), &quiet, None).unwrap_err().to_string();
+        assert!(err.contains("no tool for"), "{err}");
+        // Neither later, in one that a person has made.
+        ops.create_monitor(&spec("p", json!({"interval_secs": 3600})), "operator:me", None).unwrap();
+        assert!(ops.update_monitor("p", &more, &quiet).unwrap_err().to_string().contains("no tool for"));
+        ops.remove_monitor("p", "operator:me").unwrap();
+    }
+    // The investigation has the limits.
+    let able = limited(&["shell"]);
+    ops.create_monitor(&spec("able", json!({"on_event": "investigate"})), &able, None).unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    let m = p.maker.expect("limits");
+    assert_eq!((m.profile, m.deny_tools), (Profile::Supervised, vec!["shell".to_string()]));
+    assert_eq!(p.cwd, Some(e.s.workspace.to_string_lossy().into_owned()));
+    // Also if the incident has a session already. One that may do more is left.
+    let id = p.incident.unwrap();
+    let sessions = [(e.s.id.as_str(), false), (able.trim_start_matches("agent:"), true)];
+    for (begun, (session, goes_on)) in (1..).zip(sessions) {
+        // The last one is complete, so nothing changes the incident any more.
+        let sql = "SELECT count(*) FROM incident_timeline WHERE kind='investigation'";
+        until("noted", async || (e.r.count(sql) >= begun).then_some(())).await;
+        ops.remove_monitor("able", "operator:me").unwrap();
+        e.r.host.prompts.lock().unwrap().clear();
+        ops.rt.db.exec("UPDATE incidents SET session_id=?2 WHERE id=?1", [id.as_str(), session]).unwrap();
+        ops.create_monitor(&spec("able", json!({"on_event": "investigate", "cooldown_secs": 0})), &able, None).unwrap();
+        let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+        assert_eq!((p.incident.as_ref(), p.session.as_deref()), (Some(&id), goes_on.then_some(session)));
+        assert!(p.maker.is_some());
+    }
+    ops.remove_monitor("able", "operator:me").unwrap();
+    e.r.host.prompts.lock().unwrap().clear();
+    ops.create_monitor(&spec("person", json!({"on_event": "investigate"})), "operator:me", None).unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    assert!(p.maker.is_none() && p.cwd.is_none());
+}
+
 #[tokio::test]
 async fn what_a_session_leaves_keeps_its_limits() {
     use healix_agent::Decision;

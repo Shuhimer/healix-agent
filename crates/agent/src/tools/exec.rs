@@ -55,11 +55,12 @@ fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, n: Named, sco
 pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
-    let v = classifier(c).argv(prog, &args);
+    let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
+    let read = Script { commands: vec![words], ..Default::default() };
+    let v = with_input(a, &read, classifier(c).argv(prog, &args));
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
     let commands = vec![(v.0, command)];
-    let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
-    let n = named(c, opt(a, "cwd"), &Script { commands: vec![words], ..Default::default() }, &[]);
+    let n = named(c, opt(a, "cwd"), &read, &[]);
     let x = assess(c, with_env(a, v), shown, n, format!("exec:{prog}"), !has_env(a));
     Assessment { commands, ..x }
 }
@@ -68,6 +69,14 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
 fn with_env(a: &Value, v: (Risk, String)) -> (Risk, String) {
     if has_env(a) && v.0 < Risk::R3 {
         return (Risk::R3, "sets environment variables".into());
+    }
+    v
+}
+
+/// The input can name files as well.
+fn with_input(a: &Value, read: &Script, v: (Risk, String)) -> (Risk, String) {
+    if opt(a, "stdin").is_some() && v.0 < Risk::R3 && crate::command::reads_listed(&read.commands) {
+        return (Risk::R3, "xargs: which files it is given is not known".into());
     }
     v
 }
@@ -99,20 +108,25 @@ pub fn shell_kind(a: &Value, c: &ToolCtx) -> Option<healix_platform::shell::Shel
 pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let script = s(a, "command");
     let kind = pick_shell(c, a).map(|s| s.kind);
-    let (v, (commands, analyzed)) = match &kind {
-        Ok(k) => (classifier(c).script(*k, script), classifier(c).parts(*k, script)),
-        Err(e) => ((Risk::R3, e.to_string()), Default::default()),
-    };
-    let read = kind.map(|k| crate::command::read(k, script)).unwrap_or_default();
+    let mut read = kind.as_ref().map(|k| crate::command::read(*k, script)).unwrap_or_default();
     let raw: Vec<Vec<String>> = script
         .split(['|', ';', '&', '\n', '(', ')', '`'])
         .map(|c| c.split(|c: char| c.is_whitespace() || "'\"<>".contains(c)))
         .map(|c| c.filter(|w| !w.is_empty()).map(String::from).collect())
         .collect();
     let n = named(c, opt(a, "cwd"), &read, &raw);
+    for (command, word) in &n.settled {
+        read.commands[*command][*word].open = false;
+    }
+    let (v, (commands, analyzed)) = match &kind {
+        Ok(k) => (classifier(c).script_read(*k, script, &read), classifier(c).parts(*k, script, &read)),
+        Err(e) => ((Risk::R3, e.to_string()), Default::default()),
+    };
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
-    let x = assess(c, with_env(a, v), script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
+    let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
+    let x =
+        assess(c, with_env(a, with_input(a, &read, v)), script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
     Assessment { commands, script: Some(script.into()), ..x }
 }
 

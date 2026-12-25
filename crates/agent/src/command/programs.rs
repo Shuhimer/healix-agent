@@ -140,7 +140,7 @@ pub fn options(name: &str) -> Option<Options> {
             "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort human-numeric-sort \
              ignore-nonprinting month-sort numeric-sort random-sort reverse version-sort sort= check merge stable \
              unique zero-terminated key= field-separator= buffer-size= parallel= batch-size= random-source= \
-             files0-from= debug help version",
+             debug help version",
         ),
         "uniq" => o(
             "cdDiuz",
@@ -149,10 +149,10 @@ pub fn options(name: &str) -> Option<Options> {
              check-chars= help version",
         ),
         "file" => o(
-            "bikLhNnprsSz0EvI",
-            "fFmeP",
+            "bikLhNnprs0EvI",
+            "FmeP",
             "brief mime mime-type mime-encoding dereference no-dereference raw keep-going no-pad no-buffer \
-             preserve-date special-files uncompress print0 extension apple separator= files-from= magic-file= \
+             preserve-date special-files print0 extension apple separator= magic-file= \
              exclude= parameter= help version",
         ),
         "diff" => Options {
@@ -170,7 +170,7 @@ pub fn options(name: &str) -> Option<Options> {
             )
         },
         "rg" => o(
-            "acFHhiIlLnNopPqsSuUvVwxz.0",
+            "acFHhiIlLnNopPqsSuUvVwx.0",
             "ABCEefgjmMrtTd",
             "after-context= before-context= context= auto-hybrid-regex binary block-buffered byte-offset \
              case-sensitive color= colors= column context-separator= count count-matches crlf debug dfa-size-limit= \
@@ -184,7 +184,7 @@ pub fn options(name: &str) -> Option<Options> {
              no-invert-match no-json no-line-buffered no-line-number no-messages no-mmap no-multiline \
              no-multiline-dotall no-one-file-system no-pcre2 no-pcre2-unicode no-require-git no-search-zip no-stats \
              no-text no-trim no-unicode null null-data one-file-system only-matching passthru path-separator= pcre2 \
-             pretty quiet regex-size-limit= regexp= replace= search-zip smart-case sort= sortr= sort-files stats \
+             pretty quiet regex-size-limit= regexp= replace= smart-case sort= sortr= sort-files stats \
              stop-on-nonmatch text threads= trace trim type= type-add= type-clear= type-list type-not= unrestricted \
              version vimgrep with-filename word-regexp",
         ),
@@ -215,9 +215,37 @@ pub fn options(name: &str) -> Option<Options> {
              tos cgroup context contexts bpf ipv4 ipv6 packet tcp mptcp sctp udp dccp raw unix tipc vsock xdp \
              family= query= socket= help version",
         ),
-        "lsof" => Options { maybe: "iTFsrgfL", ..o("abClnNOPRtUVwXhvo?", "cdpuSk", "") },
-        "lspci" => o("tvnkbxmPD", "sdipM", "version"),
-        "top" => o("bcHiSs1", "dnpuUwoeE", ""),
+        "lsof" => Options { maybe: "iTFsrgfLS", ..o("abClnNOPRtUVwXhvo?", "cdpu", "") },
+        "lspci" => o("tvnkbxmPD", "sdip", "version"),
+        "top" => Options { maybe: "w", ..o("bcHiSs1", "dnpuUoeE", "") },
+        // Any other option of it only reads as well. This is for telling
+        // options from names.
+        "grep" | "egrep" | "fgrep" => o(
+            "0123456789EFGPivwxyzcLloqsbHhnTZaIrRU",
+            "efmABCdD",
+            "extended-regexp fixed-strings basic-regexp perl-regexp regexp= file= ignore-case no-ignore-case \
+             invert-match word-regexp line-regexp count color colour files-without-match files-with-matches \
+             max-count= only-matching quiet silent no-messages byte-offset with-filename no-filename label= \
+             line-number initial-tab null after-context= before-context= context= text binary-files= devices= \
+             directories= exclude= exclude-from= exclude-dir= include= recursive dereference-recursive \
+             line-buffered null-data",
+        ),
+        "comm" => o("123iz", "", "check-order nocheck-order output-delimiter= total zero-terminated help version"),
+        "paste" => o("sz", "d", "delimiters= serial zero-terminated help version"),
+        "shasum" => o("bctUqsw", "a", "algorithm= binary check text UNIVERSAL quiet status ignore-missing warn strict"),
+        // Not `-f` of `dig` and `-F` of `mtr`, which read what to ask from a file.
+        "ping" | "ping6" => o("46aAbBdDhLnOqrRUvV", "cgGIilmMpQsStTwW", ""),
+        "dig" => o("46hmruv", "bcpqtx", ""),
+        "host" => o("aCdilrsTvVwU46", "cNRtWm", ""),
+        "traceroute" => o("46dFIinrTUA", "fgmNqstwzp", ""),
+        "tracert" => o("46dRn", "hwSj", ""),
+        "tracepath" => o("nb46V", "lmp", ""),
+        "mtr" => o(
+            "46rwnbzTuCjl",
+            "csiofm",
+            "report report-wide report-cycles= no-dns show-ips aslookup json csv raw tcp udp interval= max-ttl= first-ttl= \
+             psize= port= address= version help",
+        ),
         "hostname" => {
             o("fiIsdaAyv", "", "fqdn long ip-address all-ip-addresses short domain alias all-fqdns help version")
         }
@@ -251,6 +279,7 @@ pub fn options(name: &str) -> Option<Options> {
             "all full failed plain no-legend legend no-pager user system quiet recursive reverse after before value \
              type= state= lines= output= property= show-types timestamp help version",
         ),
+        // `-f` of `ps` takes a value and that of `logs` none.
         "docker" | "podman" => Options {
             maybe: "f",
             ..o(
@@ -260,19 +289,17 @@ pub fn options(name: &str) -> Option<Options> {
                  follow digests no-stream",
             )
         },
-        "kubectl" => Options {
-            maybe: "f",
-            ..o(
-                "ARwpi",
-                "nlocL",
-                "namespace= context= cluster= selector= output= container= all-namespaces all-containers \
-                 field-selector= filename= watch watch-only show-labels show-kind show-managed-fields sort-by= \
-                 no-headers label-columns= ignore-not-found recursive chunk-size= previous follow tail= since= \
-                 since-time= timestamps prefix max-log-requests= limit-bytes= show-events containers \
-                 api-group= api-version= namespaced verbs= categories= cached client short revision= \
-                 request-timeout= timeout= output-watch-events subresource= help",
-            )
-        },
+        // `-f` is a file with objects for all but `logs`.
+        "kubectl" => o(
+            "ARwp",
+            "nlocL",
+            "namespace= context= cluster= selector= output= container= all-namespaces all-containers \
+             field-selector= watch watch-only show-labels show-kind show-managed-fields sort-by= \
+             no-headers label-columns= ignore-not-found recursive chunk-size= previous follow tail= since= \
+             since-time= timestamps prefix max-log-requests= limit-bytes= show-events containers \
+             api-group= api-version= namespaced verbs= categories= cached client short revision= \
+             request-timeout= timeout= output-watch-events subresource= help",
+        ),
         _ => return None,
     })
 }
@@ -315,30 +342,98 @@ pub fn find_reads(args: &[Word]) -> Result<(), String> {
     Ok(())
 }
 
-/// `ps` can show the environment of other programs.
+/// The options of `kubectl` before the subcommand. Others, such as `-f`, would
+/// take the word after them, which looks like the subcommand here.
+pub fn kubectl_command(args: &[Word]) -> Option<usize> {
+    const BEFORE: Options = o("", "n", "namespace= context= cluster=");
+    BEFORE.read(args, true).ok()?.operands.first().copied()
+}
+
+/// `ps` can show the environment of other programs. Its options come in two
+/// ways, and if one way fails it reads the whole line in the other.
 pub fn ps_reads(args: &[Word]) -> Result<(), String> {
-    // What has its value in the next word.
-    let takes = |w: &str| match w.starts_with('-') {
-        true => w.ends_with(['o', 'O', 'p', 'u', 'U', 'C', 'g', 'G', 't', 's', 'q']),
-        false => w.ends_with(['o', 'O', 'p', 'U', 't', 'k', 'q']),
-    };
-    let (mut value, mut first) = (false, true);
-    for w in args {
-        if !w.certain() && w.text != "$$" {
-            return Err(format!("{} is not known before it runs", w.text));
+    const FLAGS: &str = "aAcdefFHjlLmMNPTwyZ";
+    // Of one system only; on others they make the first way fail.
+    const ODD: &str = "xrhvSX";
+    const VALUES: &str = "CgGoOpqstuUkn";
+    const BSD_FLAGS: &str = "aAcfghHjlLmnrSTuvwxXZ";
+    const BSD_VALUES: &str = "oOpUtkq";
+    const LONG: &str = "no-headers no-heading headers forest cumulative deselect version help";
+    const LONG_VALUES: &str =
+        "sort format pid ppid quick-pid cols columns width rows lines user User group Group tty sid";
+    let list = |l: &str, t: &str| l.split_whitespace().any(|x| x == t);
+    let shows = || "shows the environment of programs".to_string();
+    if let Some(w) = args.iter().find(|w| !w.certain() && w.text != "$$") {
+        return Err(format!("{} is not known before it runs", w.text));
+    }
+    let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+    // Whether the line is certainly right as it is read first.
+    let mut sure = true;
+    // Words that are letters in the other way, and whether these can move
+    // where the values are.
+    let (mut letter_e, mut moves, mut threads) = (false, false, 0);
+    let mut at = 0;
+    while at < text.len() {
+        let t = text[at];
+        at += 1;
+        if t.contains("env") {
+            return Err(shows());
         }
-        let t = w.text.as_str();
-        let environment = match t.strip_prefix('-') {
-            Some(o) if !o.starts_with('-') => o.contains('E') || o.contains("env"),
-            Some(o) => o.contains("env"),
-            None if value => t.contains("env"),
-            None => !t.contains(|c: char| c.is_ascii_digit()) && t.contains(['e', 'E']),
+        if let Some(l) = t.strip_prefix("--") {
+            let (name, value) = l.split_once('=').map_or((l, None), |(n, v)| (n, Some(v)));
+            if list(LONG_VALUES, name) {
+                let value = value.or_else(|| {
+                    at += 1;
+                    text.get(at - 1).copied()
+                });
+                sure &= value.is_some()
+                    && matches!(name, "sort" | "format" | "pid" | "ppid" | "cols" | "columns" | "width");
+                if value.is_some_and(|v| v.contains("env")) {
+                    return Err(shows());
+                }
+            } else if !list(LONG, name) {
+                return Err(format!("--{name} is not known to be harmless"));
+            }
+            continue;
+        }
+        let (letters, flags, values) = match t.strip_prefix('-') {
+            Some(l) => (l, FLAGS, VALUES),
+            None if t == "$$" || t.chars().all(|c| c.is_ascii_digit() || c == ',') => continue,
+            None => (t, BSD_FLAGS, BSD_VALUES),
         };
-        if environment {
-            return Err("shows the environment of programs".into());
+        for (i, c) in letters.char_indices() {
+            if values.contains(c) {
+                // The rest of the word is the value, or else the next word.
+                let mut value = &letters[i + 1..];
+                if value.is_empty() {
+                    value = text.get(at).copied().unwrap_or("");
+                    sure &= !value.is_empty();
+                    at += 1;
+                }
+                if !BSD_VALUES.contains(c) {
+                    let at = value.find(|c| BSD_VALUES.contains(c));
+                    letter_e |= value[..at.unwrap_or(value.len())].contains(['e', 'E']);
+                    moves |= at.is_some_and(|at| at + 1 == value.len());
+                }
+                if value.contains("env") {
+                    return Err(shows());
+                }
+                let number = value == "$$" || value.chars().all(|c| c.is_ascii_digit() || c == ',');
+                sure &= matches!(c, 'C' | 'o' | 'O' | 'k' | 'n') || number || c == 'u' && value == "root";
+                break;
+            }
+            if !flags.contains(c) && !(t.starts_with('-') && ODD.contains(c)) {
+                return Err(if matches!(c, 'e' | 'E') { shows() } else { format!("-{c} is not known to be harmless") });
+            }
+            sure &= flags.contains(c);
+            letter_e |= c == 'e';
+            threads += usize::from("HLmT".contains(c));
         }
-        value = !t.starts_with("--") && (t.starts_with('-') || first) && takes(t);
-        first = false;
+    }
+    // A name that nobody has makes the first reading fail, and so do two ways
+    // to show threads.
+    if (!sure || threads > 1) && (letter_e || moves && text.iter().any(|t| t.contains('e'))) {
+        return Err(shows());
     }
     Ok(())
 }
@@ -500,12 +595,98 @@ pub fn sed_reads(script: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `curl` only asks one web server for something, and shows it.
+/// Whether an option of a program that otherwise only reads lets it take names
+/// or commands from a file, or shows what nobody should see.
+pub fn plain_reads(name: &str, args: &[Word]) -> Result<(), String> {
+    let names = "takes names from a file".to_string();
+    for w in args {
+        let t = w.text.to_lowercase();
+        // Also shortened, such as `--files0`.
+        let list = t.split('=').next().is_some_and(|n| n.len() > 2 && "--files0-from".starts_with(n));
+        let first = w.glob && t.starts_with(['*', '?', '[']);
+        match name {
+            "wc" | "du" if list => return Err(names),
+            "strings" if t.starts_with('@') || first => return Err(names),
+            "getent" if !w.certain() || t.contains("shadow") => return Err("reads secrets".into()),
+            "findstr" if t.starts_with(['/', '-']) && t.contains(['f', 'g']) && t.contains(':') => return Err(names),
+            "tasklist" | "systeminfo" if t.starts_with(['/', '-']) && t[1..].starts_with(['s', 'u', 'p']) => {
+                return Err("opens a network connection".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `printf` stores something in a variable, whose name some shells
+/// compute.
+pub fn stores(format: &str) -> bool {
+    let mut it = format.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '%' {
+            while it.next_if(|c| c.is_ascii_digit() || "-+ #'0.*$hlLqjzt".contains(*c)).is_some() {}
+            if it.next() == Some('n') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `jq` without modules and other files with programs.
+pub fn jq_reads(args: &[Word]) -> Result<(), String> {
+    const JQ: Options = o(
+        "cCMrjaSsnReh",
+        "",
+        "compact-output color-output monochrome-output raw-output raw-output0 join-output ascii-output sort-keys slurp \
+         null-input raw-input exit-status tab unbuffered stream seq help version",
+    );
+    let mut rest = vec![];
+    let mut it = args.iter();
+    while let Some(w) = it.next() {
+        if matches!(w.text.as_str(), "--arg" | "--argjson") && w.certain() {
+            // Two words, whatever they are.
+            if it.by_ref().take(2).filter(|w| !w.many).count() < 2 {
+                return Err(format!("{} is not known before it runs", w.text));
+            }
+            continue;
+        }
+        rest.push(w.clone());
+    }
+    let given = JQ.read(&rest, false)?;
+    let filter = given.operands.first().map(|i| &rest[*i]);
+    if let Some(f) = filter.filter(|f| f.many || f.text.contains("import") || f.text.contains("include")) {
+        return Err(format!("{} is not known before it runs", f.text));
+    }
+    Ok(())
+}
+
+/// Whether a diagnostic program only asks the hosts that are named.
+pub fn diagnoses(name: &str, args: &[Word]) -> Result<(), String> {
+    if let Some(w) = args.iter().find(|w| !w.certain()) {
+        return Err(format!("{} is not known before it runs", w.text));
+    }
+    if name == "nslookup" {
+        // Without a name it takes commands from its input.
+        let (options, names): (Vec<_>, Vec<_>) = args.iter().map(|a| a.text.as_str()).partition(|a| a.starts_with('-'));
+        const KNOWN: &str = "type querytype query q port timeout retry class debug nodebug";
+        let known = |o: &&str| KNOWN.split_whitespace().any(|k| o[1..].split('=').next() == Some(k));
+        return match options.iter().find(|o| !known(o)) {
+            Some(o) if *o != "-" => Err(format!("{o} is not known to be harmless")),
+            None if !names.is_empty() => Ok(()),
+            _ => Err("reads commands".into()),
+        };
+    }
+    options(name).unwrap_or_default().read(args, false).map(drop)
+}
+
+/// Whether `curl` only asks one web server for something, and shows it. Where
+/// a redirection leads nobody knows, so `-L` is not among the options.
 pub fn curl_reads(args: &[Word]) -> Result<(), String> {
     const CURL: Options = o(
-        "sSfLIivk46",
+        "sSfIivk46",
         "mwo",
-        "silent show-error fail location head include insecure compressed verbose max-time= connect-timeout= \
+        "silent show-error fail head include insecure compressed verbose max-time= connect-timeout= \
          write-out= retry= retry-delay= output=",
     );
     let given = CURL.read(args, false)?;
@@ -606,29 +787,76 @@ const GIT_LONG: &str = "abbrev abbrev-commit abbrev-ref absolute-git-dir after a
     untracked untracked-files use-mailmap verbose verify walk-reflogs with-tree word-diff word-diff-regex word-regexp \
     ws-error-highlight";
 
+/// The letters of a subcommand without and with a value. A value ends the word.
+fn git_letters(sub: &str) -> (&'static str, &'static str) {
+    match sub {
+        "grep" => ("hHiIvwEGFPnlLzcpWqaor0123456789", "efmABC"),
+        "status" => ("sbvzu", "uM"),
+        "shortlog" => ("nsecEFPi", "w"),
+        "blame" => ("bcflntsewph0123456789", "LSMC"),
+        "ls-files" => ("cdmosiuktvfrz", "xX"),
+        "describe" | "rev-parse" => ("q", ""),
+        "merge-base" => ("a", ""),
+        "ls-tree" => ("drtlz", ""),
+        "show-ref" => ("dqs", ""),
+        "for-each-ref" => ("", ""),
+        "cat-file" => ("ptes", ""),
+        _ => ("puszRabwniEFPgcmqtrW0123456789", "UBMCDlSGOILX"),
+    }
+}
+
+/// Options of the subcommands that show references and objects.
+fn git_more(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "ls-tree" => "name-only name-status object-only long full-name full-tree abbrev format",
+        "show-ref" => "head heads branches tags verify exists dereference hash abbrev quiet",
+        "for-each-ref" => {
+            "count sort format points-at merged no-merged contains no-contains ignore-case omit-empty exclude \
+             include-root-refs"
+        }
+        // `--textconv` and `--filters` run programs.
+        "cat-file" => "batch batch-check batch-all-objects buffer unordered follow-symlinks allow-unknown-type",
+        _ => return None,
+    })
+}
+
+/// Whether a format makes `git` run the program that checks signatures.
+fn signs(t: &str) -> bool {
+    t.contains("%G") || t.contains("signature")
+}
+
 /// Whether a subcommand of `git` with these words after it only reads. What
 /// the configuration of the repository runs is not judged here.
 pub fn git_reads(sub: &str, args: &[Word]) -> Result<(), String> {
-    let end = args.iter().position(|a| a.text == "--" && a.certain()).unwrap_or(args.len());
-    let args = &args[..end];
     if let Some(w) = args.iter().find(|w| w.open) {
         return Err(format!("{} can become an option; write ./ or -- before it", w.text));
     }
-    let long: std::collections::HashSet<&str> = GIT_LONG.split_whitespace().collect();
+    static LONG: LazyLock<std::collections::HashSet<&str>> = LazyLock::new(|| GIT_LONG.split_whitespace().collect());
+    let more = git_more(sub);
+    let long = |n: &str| more.map_or_else(|| LONG.contains(n), |m| m.split_whitespace().any(|x| x == n));
+    let (flags, values) = git_letters(sub);
+    // Every word that looks like an option counts as one, also behind `--`,
+    // which could be the value of the option before it.
     for w in args {
-        let Some(l) = w.text.strip_prefix('-').filter(|l| !l.is_empty()) else { continue };
+        let Some(l) = w.text.strip_prefix('-').filter(|l| !l.is_empty() && *l != "-") else { continue };
         let Some(l) = l.strip_prefix('-') else {
-            // Only `git grep` has a letter that runs a program, in any place.
-            let letters = l.split(['e', 'f']).next().unwrap_or("");
-            if sub == "grep" && letters.contains('O') {
-                return Err("-O runs a program".into());
+            for c in l.chars() {
+                if values.contains(c) {
+                    break;
+                }
+                if !flags.contains(c) {
+                    return Err(format!("-{c} is not known to be harmless"));
+                }
             }
             continue;
         };
         let name = l.split_once('=').map_or(l, |l| l.0);
-        let off = name.strip_prefix("no-").is_some_and(|n| long.contains(n) || matches!(n, "ext-diff" | "textconv"));
-        if !off && !long.contains(name) {
+        let off = name.strip_prefix("no-").is_some_and(|n| long(n) || matches!(n, "ext-diff" | "textconv"));
+        if !off && !long(name) {
             return Err(format!("--{name} is not known to be harmless"));
+        }
+        if signs(l) {
+            return Err(format!("--{l} is not known to be harmless"));
         }
     }
     Ok(())
@@ -639,12 +867,19 @@ pub fn git_reads(sub: &str, args: &[Word]) -> Result<(), String> {
 /// after `--list`. Each flag is known to change nothing, so one that is not
 /// listed here asks.
 pub fn git_lists(sub: &str, args: &[Word]) -> bool {
-    if args.iter().any(|a| a.open) {
+    if args.iter().any(|a| a.open || sub == "config" && !a.certain()) {
         return false;
     }
     let (flags, names): (Vec<&str>, Vec<&str>) = args.iter().map(|a| a.text.as_str()).partition(|a| a.starts_with('-'));
+    if args.iter().any(|a| signs(&a.text)) {
+        return false;
+    }
+    // With one of these it lists, and names are patterns.
+    const FINDS: &[&str] = &["--contains", "--no-contains", "--merged", "--no-merged", "--points-at"];
+    let finds = |f: &str| FINDS.contains(&f.split_once('=').map_or(f, |f| f.0));
+    let shapes = |f: &str| f.starts_with("--sort=") || f.starts_with("--format=") || f == "--ignore-case";
     let known: &[&str] = match sub {
-        "branch" => &["-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current"],
+        "branch" => &["--all", "--remotes", "--verbose", "--list", "--show-current"],
         "tag" => &["-l", "--list"],
         "remote" => &["-v", "--verbose"],
         "stash" => return names == ["list"] && flags.is_empty(),
@@ -680,6 +915,13 @@ pub fn git_lists(sub: &str, args: &[Word]) -> bool {
         _ => return false,
     };
     // Before git 2.x `branch -l` made a branch with a log, so it takes no name.
-    let pattern = flags.contains(&"--list") || sub == "tag" && flags.contains(&"-l");
-    flags.iter().all(|f| known.contains(f)) && (names.is_empty() || pattern)
+    let letters = |f: &str| {
+        sub == "branch" && !f.starts_with("--") && f.len() > 1 && f[1..].chars().all(|c| "arvl".contains(c))
+            || sub == "tag" && f.strip_prefix("-n").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+    };
+    let lists = matches!(sub, "branch" | "tag");
+    let pattern =
+        flags.contains(&"--list") || sub == "tag" && flags.contains(&"-l") || lists && flags.iter().any(|f| finds(f));
+    flags.iter().all(|f| known.contains(f) || letters(f) || lists && (finds(f) || shapes(f)))
+        && (names.is_empty() || pattern)
 }

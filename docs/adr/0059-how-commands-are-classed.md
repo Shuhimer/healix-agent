@@ -21,25 +21,33 @@ A question too many is a nuisance, one too few cannot be taken back.
 known: its text, whether an expansion could make another word or several words of it, whether it is a pattern.
 Expansion that can only be a value (`$HOME`, `$PWD`) stays readable. Forms that are not known, those
 that run or assign something, control flow and redirection into files are at least R3.
-In PowerShell and `cmd` everything that is not plain text or a simple quoted text is R3,
+A line that goes on in the middle of a word is R3 as well, because the reader would see two parts of what the shell sees
+as one. In PowerShell and `cmd` everything that is not plain text or a simple quoted text is R3,
 because no reader for them was written and tried.
 
 ### Judging a program
 
-1. Few programs are harmless with **any** argument. Only these are low without looking further, and
+1. Few programs are harmless with **any** argument, but for the few options with which they take names from a file. Only these are low without looking further, and
    only these (and `echo` and the like) may follow `xargs`, which adds words that nobody has seen.
-   A program that shows contents is low after `xargs` only if the names come from a program that finds files.
+   A program that shows contents is low after `xargs` only if the names come from a program that finds files,
+   with options that leave the names as they are, and not from a file or the input of the call.
 2. For the others there is a **list of options that are known to be harmless**
    (`command/programs.rs`). An option that is not on it, also a shortened one or one of a newer version, is
-   R3. A list of dangerous options would be wrong with each new version of a program.
+   R3. A list of dangerous options would be wrong with each new version of a program. What looks like an option of
+   `git` counts as one also behind `--`, which can be the value of the option before it. Where a program has two ways to read its
+   options (`ps`), both have to be harmless.
 3. Languages of programs (`sed`, `find`, `awk`) are low only in the forms that can be read here;
    `awk` is not read at all.
 4. `git` is low for commands that show something, also with `-C DIR` and `--no-pager`, without
    options that start a program. Configuration of a repository can name programs, so *writing* it is what asks:
    everything inside `.git`, a `.git` file and the directories that it leads to, like the settings of an
-   agent. A directory that looks like a bare repository without being the one of the workspace asks too.
+   agent, and the files of the workspace that the settings of its repository name. A directory that `git` takes for a
+   repository without being called `.git` asks too, because a clone can contain one.
 5. `curl` is low for what the web tool would do: `http` or `https`, plain addresses that the policy allows,
-   no writing, no files, no configuration.
+   no writing, no files, no configuration. It does not follow redirects (`-L`) without a question, because nobody knows
+   where they lead. An address that is closed is recognized as a number or a known name. The name of another
+   host is not looked up, because asking the name server would already tell somebody something before the policy decided; so a name
+   that stands for a closed address is not noticed. With restricted addresses `curl` asks in any case.
 6. Classes that an operator wrote apply only to words that are certain.
 
 A rule that allows (`Bash(npm run *)`) counts only for a line that could be taken apart, and looks
@@ -49,7 +57,12 @@ command in every form that it may have.
 ### Files that a command names
 
 Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`.
-Patterns are expanded. A command that reads everything below a directory with closed files asks.
+Patterns are expanded; one that comes first in a word asks only if a name in the directory begins with `-` or the directory cannot be listed.
+A command that reads everything below a directory is compared with the files that are there: a closed one, a link to
+one that is followed, a name that `xargs` would take for two, or more files than are looked at (50,000) ask. For `rg`, which leaves out what
+`.gitignore` names, too many files are no reason to ask.
+Paths through `/proc/self` and the directories and open files of a process ask, because they are something else for the
+command than for HEALIX.
 The environment and memory of processes (`/proc/*/environ`, `mem`) are closed, because variables with keys
 that programs do not get can be read there.
 
@@ -59,7 +72,8 @@ that programs do not get can be read there.
   same (`exec`, `shell`, `http_request`, `read`). The stricter of the two answers counts, so
   allowing `monitor_create` does not allow its command. Its commands run in the
   workspace of the session, and its TCP and WebSocket connections go only to addresses that the policy allows,
-  which are checked when it connects.
+  which are checked when it connects. It can name a remediation or an investigation only if the session has the tools for
+  that (`remediate`, `incident_update`), and the investigation gets the limits of the session.
 - Schedules and monitors of a session keep who made them (`maker` in the stored definition):
   permission, tools and workspace. The session that does the work has at most that. If one of that name
   has more, a new one is made; if it was named by the agent, the work is refused. A session
@@ -71,8 +85,7 @@ that programs do not get can be read there.
 
 ## Consequences
 
-- Some ordinary commands ask that did not: patterns without `./` or `--` before them for programs whose
-  options matter (`sort *.txt`), words made of variables, options that are not on a list. Mostly an
+- Some ordinary commands ask that did not: words made of variables, `curl -L`, options that are not on a list. Mostly an
   `allow` rule, a class in `policy.commands` or approval in advance answers that; not where a file with
   secrets may be read.
 - Others do not ask any more: `git -C`, `git grep`, `sed -n`, `tree`, `--version`.
@@ -80,6 +93,9 @@ that programs do not get can be read there.
   adds a line to the tables of tests in `command.rs`.
 - Work left for later before this decision has no `maker`. It goes on as it did, because its
   rights are not known.
+- What was looked up can change before the command runs. Only the sandbox prevents that.
+- Not followed: files outside the repository that its settings name (they are outside the workspace and ask for that reason), and names
+  from the history of `git`.
 - It stays an analysis of text. A program that was approved, and what a build tool or a repository from
   elsewhere brings along, does what it wants; [the sandbox](0058-a-sandbox-of-the-operating-system.md) limits it.
 

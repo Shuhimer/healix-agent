@@ -63,7 +63,8 @@ A session may ask for less than the policy grants, never for more. Subagents
 and sessions started by sessions have at most the rights of the one that
 started them. So has the work that a session leaves for later: its schedules and monitors keep
 its permission, tools and workspace, also when they name another session. The command or
-address of such a monitor is judged by the same rules as if the agent used it now. What you
+address of such a monitor is judged by the same rules as if the agent used it now, and an investigation that
+it starts has the same limits. What you
 set up yourself is not limited by this, and neither is what sessions left before this rule.
 
 ## The agent and its own controls
@@ -77,8 +78,10 @@ is on: in it these files cannot be opened. The environment and memory of
 processes under `/proc` are refused in the same way.
 
 Writing inside `.git` with the file tools always asks, because `git` runs programs that its settings
-and hooks name, also for commands that only show something. A repository that you
-copied or unpacked together with its `.git` can bring such settings along; a clone cannot.
+and hooks name, also for commands that only show something. So does writing a file of the
+workspace that these settings name. A repository that you copied or unpacked together with its `.git`
+can bring such settings along. A clone has none of its own, but can contain a directory that `git` takes for a
+repository; `git` commands in such a directory ask.
 
 Settings files of agents in a project (`.claude`, `.healix`) are used only as
 far as they forbid or ask, and changing them always asks. What is allowed comes

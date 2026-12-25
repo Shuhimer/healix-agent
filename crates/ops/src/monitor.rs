@@ -301,6 +301,15 @@ impl Ops {
             if !tools.is_empty() && !m.may_use(&self.rt, tools) {
                 bail!(Said::new("e.session_has_no_tool").with("what", what));
             }
+            // What follows an event is no way around it either.
+            for (follows, tool, what) in [
+                (s.remediate.is_some(), "remediate", "remediation"),
+                (s.on_event == OnEvent::Investigate, "incident_update", "incidents"),
+            ] {
+                if follows && !m.may_use(&self.rt, &[tool]) {
+                    bail!(Said::new("e.session_has_no_tool").with("what", what));
+                }
+            }
             match &mut s.check {
                 Command { cwd, .. } => *cwd = m.dir(cwd),
                 Agent { cwd, .. } => *cwd = m.dir(cwd),
@@ -861,6 +870,7 @@ impl Ops {
             (self.me.upgrade(), spec.remediate.clone(), spec.on_event == OnEvent::Investigate)
         {
             let who = format!("monitor:{}", spec.name);
+            let maker = spec.maker.clone();
             tokio::spawn(async move {
                 let mut fixed = false;
                 if let Some(a) = action {
@@ -873,7 +883,7 @@ impl Ops {
                 }
                 if ask
                     && !fixed
-                    && let Err(e) = me.investigate(&id, &who, false, from).await
+                    && let Err(e) = me.investigate_as(&id, &who, false, from, maker).await
                 {
                     let _ = me.note(&id, "investigation", &who, &format!("not started: {e:#}"), Value::Null);
                 }

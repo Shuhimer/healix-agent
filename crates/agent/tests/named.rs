@@ -144,6 +144,12 @@ fn a_denied_file_is_found_from_where_the_command_runs() {
     ] {
         assert_eq!(e.shell(s), Asks, "{s}");
     }
+    // What is denied is also found in the workspace itself.
+    for s in ["grep -rn key .", "grep -rn key", "find . -name x | xargs cat", "rg --hidden key", "ls | xargs cat"] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    std::fs::remove_dir_all(e.s.workspace.join(".ssh")).unwrap();
+    std::fs::remove_file(e.s.workspace.join("link")).unwrap();
     for s in [
         "cat notes",
         "cat ./*",
@@ -201,6 +207,156 @@ fn the_environment_of_programs_is_not_shown() {
     }
     assert_eq!(e.decide("read", json!({"path": "/proc/self/environ"})), Refused);
     assert_eq!(e.shell("cat /proc/meminfo /proc/self/status"), Runs);
+
+    // What belongs to the program itself is something else for the daemon.
+    std::os::unix::fs::symlink("/proc/self/cwd", e.s.workspace.join("me")).unwrap();
+    std::os::unix::fs::symlink("/proc/self", e.s.workspace.join("self")).unwrap();
+    for s in [
+        "cat /proc/self/cwd/x",
+        "cat /proc/self/root/etc/hostname",
+        // A number that is open would lead to a file of this test.
+        "cat /proc/self/fd/977",
+        "cat /proc/thread-self/cwd/x",
+        "cat < /proc/self/cwd/x",
+        "cd /proc/self/cwd && cat x",
+        "cd /proc/self && cat cwd/x",
+        "cd /proc && cat self/cwd/x",
+        "cat me/x",
+        "cat self/root/x",
+        "cat /pro?/self/cwd/x",
+        "cat m?/x",
+        "cat /dev/fd/977",
+        "cat /proc/*/cwd/x",
+        "grep --file=/proc/self/cwd/x y",
+        &format!("cat /proc/{pid}/cwd/x"),
+        &format!("cat /proc/{pid}/task/{pid}/root/x"),
+    ] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    for cwd in ["/proc/self/cwd", "me"] {
+        assert_eq!(e.decide("exec", json!({"program": "cat", "args": ["x"], "cwd": cwd})), Asks, "{cwd}");
+    }
+    for s in
+        ["cat /dev/stdin", "cat /proc/net/tcp /proc/mounts", "ls /proc/self/fd", &format!("cat /proc/{pid}/cmdline")]
+    {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_search_does_not_go_where_secrets_are() {
+    let e = env(|c| c.shared.deny = vec!["Read(./closed/**)".into()]);
+    let ws = &e.s.workspace;
+    let conf = e.config();
+    for d in ["src", "links", "closed", "odd/a ", "clean"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    for f in ["src/x", "closed/x", "clean/a b"] {
+        std::fs::write(ws.join(f), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(format!("{conf}/settings.json"), ws.join("links/s")).unwrap();
+    for s in [
+        format!("git diff --no-index {conf} src"),
+        format!("git -C src diff --no-index {conf} ."),
+        format!("git diff {conf} src"),
+        format!("git grep --no-index x {conf}"),
+        format!("cd {conf} && git grep --no-index x"),
+        format!("git -C {conf} grep --no-index x"),
+        format!("diff {conf} src"),
+        // A rule of the project, and a link.
+        "grep -r x .".into(),
+        "grep -r x closed".into(),
+        "rg x".into(),
+        "find closed -type f | xargs cat".into(),
+        "find links | xargs cat".into(),
+        "ls links | xargs cat".into(),
+        "grep -R x links".into(),
+        "rg -L x links".into(),
+        // `xargs` takes such a name for two.
+        "find odd | xargs cat".into(),
+    ] {
+        assert_eq!(e.shell(&s), Asks, "{s}");
+    }
+    for s in [
+        "grep -r x src",
+        "rg x src",
+        "grep -r x links",
+        "find src | xargs cat",
+        "find clean | xargs cat",
+        "git diff --no-index src clean",
+        "diff -r src clean",
+        "git diff src",
+    ] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn names_from_the_input_are_not_known() {
+    let e = env(|_| {});
+    let exec = |program: &str, args: &[&str], stdin: Option<&str>| {
+        let mut a = json!({"program": program, "args": args});
+        if let Some(i) = stdin {
+            a["stdin"] = json!(i);
+        }
+        e.decide("exec", a)
+    };
+    assert_eq!(exec("xargs", &["cat"], Some("/etc/x")), Asks);
+    assert_eq!(exec("nice", &["xargs", "cat"], Some("/etc/x")), Asks);
+    assert_eq!(exec("xargs", &["ls"], Some("/etc/x")), Runs);
+    assert_eq!(exec("cat", &[], Some("x")), Runs);
+    for (s, did) in [("xargs cat", Asks), ("ls | xargs cat", Asks), ("wc -l", Runs)] {
+        assert_eq!(e.decide("shell", json!({"command": s, "stdin": "/etc/x"})), did, "{s}");
+    }
+    assert_eq!(e.shell("xargs cat < list"), Asks);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pattern_asks_only_if_a_name_could_be_an_option() {
+    let e = env(|_| {});
+    let ws = &e.s.workspace;
+    for d in ["bad", "good"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+        std::fs::write(ws.join(d).join("a.txt"), "x").unwrap();
+    }
+    std::fs::write(ws.join("bad/--output=x.txt"), "x").unwrap();
+    let forms =
+        ["rg foo *.txt", "sort *.txt", "diff *.txt b", "git diff *.txt", "find *", "ls; sort ?.txt", "sort [a-z].txt"];
+    for s in forms {
+        assert_eq!(e.shell(&format!("cd good && {s}")), Runs, "{s}");
+        assert_eq!(e.decide("shell", json!({"command": s, "cwd": "good"})), Runs, "{s}");
+        assert_eq!(e.decide("shell", json!({"command": s, "cwd": "bad"})), Asks, "{s}");
+        // One of them is enough.
+        assert_eq!(e.shell(&format!("cd good; cd ../bad; {s}")), Asks, "{s}");
+        assert_eq!(e.decide("shell", json!({"command": s, "cwd": "missing"})), Asks, "{s}");
+    }
+    for s in ["sort $X*.txt", "sed *.txt", "printf *", "strings *", "uniq *", "git branch *", "kubectl get *"] {
+        assert_eq!(e.decide("shell", json!({"command": s, "cwd": "good"})), Asks, "{s}");
+    }
+}
+
+#[test]
+fn files_that_the_settings_of_git_name_are_changed_only_with_approval() {
+    let e = env(|c| c.policy.auto_accept_edits = true);
+    let ws = &e.s.workspace;
+    let write = |p: &str| e.decide("write", json!({"path": p, "content": "x"}));
+    std::fs::create_dir_all(ws.join(".git")).unwrap();
+    for p in ["shared.gitconfig", "more", "hooks/pre-commit", "tools/diff.sh", "watch"] {
+        assert_eq!(write(p), Runs, "{p}");
+    }
+    let config = "[include]\n\tpath = ../shared.gitconfig\n[core]\n hooksPath = hooks\n fsmonitor = ./watch\n\
+                  [diff \"x\"]\n\ttextconv = tools/diff.sh --plain\n[core] editor = .\n";
+    std::fs::write(ws.join(".git/config"), config).unwrap();
+    std::fs::write(ws.join("shared.gitconfig"), "[include]\npath = more\n").unwrap();
+    for p in ["shared.gitconfig", "more", "hooks/pre-commit", "tools/diff.sh", "watch"] {
+        assert_eq!(write(p), Asks, "{p}");
+    }
+    for p in ["src/x", "tools/other", "README"] {
+        assert_eq!(write(p), Runs, "{p}");
+    }
 }
 
 #[test]
@@ -233,9 +389,27 @@ fn git_is_configured_only_with_approval() {
 fn a_repository_made_of_plain_files_is_not_trusted() {
     let e = env(|_| {});
     let ws = &e.s.workspace;
-    for d in ["bare/objects", "bare/refs", "bare/sub", "good/.git", "good/objects", "good/refs"] {
+    for d in
+        ["bare/objects", "bare/refs", "bare/sub", "good/.git/objects", "good/.git/refs", "good/objects", "good/refs"]
+    {
         std::fs::create_dir_all(ws.join(d)).unwrap();
     }
+    std::fs::write(ws.join("good/.git/HEAD"), "ref: refs/heads/x").unwrap();
+    // `git` passes over a `.git` that is no repository, and takes a directory
+    // whose objects are elsewhere.
+    for d in ["passed/.git", "passed/objects", "passed/refs", "a/b", "sub/.git"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    for f in ["passed/HEAD", "a/HEAD", "sub/.git/HEAD", "sub/HEAD"] {
+        std::fs::write(ws.join(f), "ref: refs/heads/x").unwrap();
+    }
+    for f in ["a/commondir", "sub/.git/commondir", "sub/commondir"] {
+        std::fs::write(ws.join(f), "../elsewhere").unwrap();
+    }
+    for s in ["git -C a diff", "cd a && git status", "git -C a/b log", "git -C passed log", "time git -C a diff"] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    assert_eq!(e.shell("git -C sub log"), Runs);
     std::fs::write(ws.join("bare/HEAD"), "ref: refs/heads/x").unwrap();
     std::fs::write(ws.join("good/HEAD"), "x").unwrap();
     for s in ["git -C bare log", "cd bare && git log", "git -C bare/sub status", "git -C bare -C sub status"] {
