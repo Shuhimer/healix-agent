@@ -534,8 +534,9 @@ pub async fn with_deadline<T: Send + 'static>(
 /// Open one regular file below a trusted data directory. The last directory
 /// component and the filename must not be links. Writers create missing files.
 pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow::Result<std::fs::File> {
+    use healix_core::i18n::Said;
     use std::fs::{DirBuilder, OpenOptions};
-    anyhow::ensure!(Path::new(name).file_name() == Some(name), "invalid log filename");
+    anyhow::ensure!(Path::new(name).file_name() == Some(name), Said::new("e.log_name"));
     if append && root.symlink_metadata().is_err() {
         let mut dir = DirBuilder::new();
         #[cfg(unix)]
@@ -556,7 +557,7 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
         let m = file.metadata()?;
         anyhow::ensure!(
             m.is_file() && m.nlink() == 1 && m.uid() == nix::unistd::geteuid().as_raw() && m.mode() & 0o077 == 0,
-            "expected a private log file"
+            Said::new("e.log_private")
         );
         if append && m.len() == 0 {
             // Persist the directory entry before the first record can be indexed.
@@ -573,7 +574,7 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
         let dir = root.symlink_metadata()?;
         anyhow::ensure!(
             dir.is_dir() && dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            "invalid log directory"
+            Said::new("e.log_directory")
         );
         // New files inherit the ACL of the private data directory.
         let file = OpenOptions::new()
@@ -591,7 +592,10 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
         }
         anyhow::ensure!(info.nNumberOfLinks == 1, Said::new("e.log_private"));
         let m = file.metadata()?;
-        anyhow::ensure!(m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "invalid log file");
+        anyhow::ensure!(
+            m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            Said::new("e.log_file")
+        );
         Ok(file)
     }
 }

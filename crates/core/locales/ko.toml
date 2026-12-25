@@ -2255,3 +2255,8 @@
 "dash.state.refused" = "거부됨"
 "local.converted" = "메시지 {n}건의 저장 방식을 변경했습니다."
 "help.Convert conversation storage with the daemon stopped" = "데몬을 중지한 상태에서 대화 저장 방식을 변경합니다"
+
+"e.log_name" = "로그 파일 이름이 올바르지 않습니다"
+"e.log_private" = "소유자만 접근할 수 있는 일반 로그 파일이 필요합니다"
+"e.log_directory" = "로그 디렉터리가 올바르지 않습니다"
+"e.log_file" = "로그 파일이 올바르지 않습니다"

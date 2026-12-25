@@ -2255,3 +2255,8 @@
 "dash.state.refused" = "refused"
 "local.converted" = "Converted {n} messages."
 "help.Convert conversation storage with the daemon stopped" = "Convert conversation storage with the daemon stopped"
+
+"e.log_name" = "invalid log filename"
+"e.log_private" = "expected a private log file"
+"e.log_directory" = "invalid log directory"
+"e.log_file" = "invalid log file"
