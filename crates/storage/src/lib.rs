@@ -832,6 +832,50 @@ mod tests {
         assert!(after > 100 && lost > 50, "it was not all empty: {after}, {lost}");
     }
 
+    /// Compare opening the same file before and after the one-time upgrade.
+    /// Copying the fixture and closing the connection are outside the timers.
+    #[test]
+    #[ignore = "manual SQLite timing, see docs/operations/performance.md"]
+    fn session_baseline_open() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.db");
+        before_rewind(&seed, 1, &[(3000, 300, 1000), (10, 1, 1)]);
+        let body = json!({"role":"user","text":"한글".repeat(170)}).to_string();
+        Connection::open(&seed).unwrap().execute("UPDATE messages SET body=?1", [&body]).unwrap();
+        let mut upgrade = vec![];
+        let mut reopen = vec![];
+        for n in 0..11 {
+            let path = dir.path().join(format!("sample-{n}.db"));
+            std::fs::copy(&seed, &path).unwrap();
+            let start = Instant::now();
+            let db = Db::open(&path).unwrap();
+            upgrade.push(start.elapsed());
+            assert_eq!(db.schema_version().unwrap(), latest_version());
+            assert!(path.with_extension(format!("pre-v{}.bak", latest_version())).exists());
+            drop(db);
+
+            let start = Instant::now();
+            let db = Db::open(&path).unwrap();
+            reopen.push(start.elapsed());
+            assert_eq!(db.count("SELECT count(*) FROM messages", []).unwrap(), 3010);
+            assert_eq!(db.count("SELECT count(*) FROM file_changes", []).unwrap(), 301);
+            assert_eq!(db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 1001);
+        }
+        println!(
+            "SQLite {} on {}-{}, schema v{}",
+            rusqlite::version(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            latest_version()
+        );
+        for (label, mut times) in [("v7 upgrade with backup", upgrade), ("current open", reopen)] {
+            times.sort_unstable();
+            println!("{label} n={} median={:?} max={:?}", times.len(), times[times.len() / 2], times.last().unwrap());
+        }
+    }
+
     #[test]
     fn a_long_conversation_does_not_hold_up_the_start() {
         let dir = tempfile::tempdir().unwrap();
