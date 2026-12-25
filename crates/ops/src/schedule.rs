@@ -260,41 +260,92 @@ impl Ops {
         self.resume_runs()?;
         loop {
             tokio::select! { _ = self.stop.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
-            let due = self.rt.db.rows("SELECT * FROM schedules WHERE enabled=1 AND next_run<=?1", [now()])?;
+            let due = self.rt.db.rows(
+                "SELECT id,name,created_at,updated_at,next_run,spec AS definition
+                 FROM schedules WHERE enabled=1 AND next_run<=?1",
+                [now()],
+            )?;
             for r in due {
                 if let Err(e) = self.due(&r) {
                     tracing::error!(schedule = text(&r, "name"), "{e:#}");
-                    self.rt.db.exec("UPDATE schedules SET enabled=0 WHERE id=?1", [text(&r, "id")])?;
                 }
             }
         }
     }
 
     fn due(&self, r: &Value) -> Result<()> {
-        let s: Spec = serde_json::from_value(r["spec"].clone())?;
+        enum Claim {
+            Stale,
+            Recorded,
+            Start,
+        }
+        let definition = text(r, "definition");
         let id = text(r, "id");
-        let due = parse_time(text(r, "next_run")).context("next_run")?;
         let t = Utc::now();
-        let next = s.next(t, parse_time(text(r, "created_at")).unwrap_or(due))?;
-        // Move on first: whatever happens next, this time comes only once.
-        self.rt.db.exec(
-            "UPDATE schedules SET next_run=?2, last_run=?3, enabled=CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END WHERE id=?1 AND next_run=?4",
-            params![id, next.map(fmt_time), now(), text(r, "next_run")],
-        )?;
-        if (t - due).num_seconds() > LATE && s.misfire == Misfire::Skip {
-            self.finished_run(r, due, "skipped", "missed while the daemon was not running")?;
-        } else if self.start_run(r, due)?.is_none() {
-            self.finished_run(r, due, "skipped", "the previous run had not ended")?;
+        let plan = || -> Result<_> {
+            let s: Spec = serde_json::from_str(definition)?;
+            let due = parse_time(text(r, "next_run")).context("next_run")?;
+            let next = s.next(t, parse_time(text(r, "created_at")).unwrap_or(due))?;
+            Ok((s, due, next))
+        };
+        let (s, due, next) = match plan() {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Quarantine only invalid definitions. Storage errors must leave the time due.
+                self.rt.db.exec(
+                    "UPDATE schedules SET enabled=0 WHERE id=?1 AND enabled=1 AND next_run=?2 AND updated_at=?3 AND spec=?4",
+                    params![id, text(r, "next_run"), text(r, "updated_at"), definition],
+                )?;
+                return Err(e);
+            }
+        };
+        let run = new_id("run");
+        let claim = self.rt.db.tx(|c| {
+            // A schedule may have been edited, disabled or claimed since the scan.
+            let changed = c.execute(
+                "UPDATE schedules SET next_run=?2, last_run=?3, enabled=CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END
+                 WHERE id=?1 AND enabled=1 AND next_run=?4 AND updated_at=?5 AND spec=?6",
+                params![id, next.map(fmt_time), fmt_time(t), text(r, "next_run"), text(r, "updated_at"), definition],
+            )?;
+            if changed == 0 {
+                return Ok(Claim::Stale);
+            }
+            // A manual run can occupy the same millisecond.
+            let (recorded, active): (bool, bool) = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND due_at=?2),
+                        EXISTS(SELECT 1 FROM schedule_runs WHERE schedule_id=?1 AND status='running')",
+                params![id, fmt_time(due)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if recorded {
+                return Ok(Claim::Recorded);
+            }
+            let skip = if (t - due).num_seconds() > LATE && s.misfire == Misfire::Skip {
+                Some("missed while the daemon was not running")
+            } else if active {
+                Some("the previous run had not ended")
+            } else {
+                None
+            };
+            let status = if skip.is_some() { "skipped" } else { "running" };
+            let written = c.execute(
+                "INSERT INTO schedule_runs(id,schedule_id,due_at,status,detail,started_at,finished_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?4='skipped' THEN ?6 END)",
+                params![run, id, fmt_time(due), status, skip.unwrap_or_default(), fmt_time(t)],
+            )?;
+            anyhow::ensure!(written == 1, "schedule run was not recorded");
+            Ok(if skip.is_some() { Claim::Recorded } else { Claim::Start })
+        })?;
+        match claim {
+            Claim::Stale => return Ok(()),
+            Claim::Recorded => {}
+            Claim::Start => {
+                let me = self.me.upgrade().context("shutting down")?;
+                let sid = id.to_owned();
+                tokio::spawn(async move { me.execute_run(&s, &sid, &run, 1).await });
+            }
         }
         self.schedule_changed(id, "schedule.updated", "", "")?;
-        Ok(())
-    }
-
-    fn finished_run(&self, r: &Value, due: DateTime<Utc>, status: &str, detail: &str) -> Result<()> {
-        self.rt.db.exec(
-            "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,detail,started_at,finished_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-            params![new_id("run"), text(r, "id"), fmt_time(due), status, detail, now()],
-        )?;
         Ok(())
     }
 
