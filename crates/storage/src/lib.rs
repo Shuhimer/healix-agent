@@ -2,6 +2,9 @@
 //! locks, retention, backup and integrity checks.
 //!
 //! Domain queries live next to their domain logic and go through [`Db::with`].
+mod session_store;
+pub use session_store::{InlineStore, SessionStore};
+
 use anyhow::{Context, Result, bail};
 use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
 pub use rusqlite;
@@ -31,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    store: Arc<dyn SessionStore>,
     path: PathBuf,
 }
 
@@ -63,7 +67,7 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
-        let db = Self { conn: Arc::new(Mutex::new(conn)), path };
+        let db = Self { conn: Arc::new(Mutex::new(conn)), path, store: Arc::new(InlineStore) };
         db.migrate(existed)?;
         Ok(db)
     }

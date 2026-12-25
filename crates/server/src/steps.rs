@@ -32,15 +32,14 @@ impl Server {
         }
         let live = crate::tasks::LIVE;
         // A prompt that joined other work never had an attempt of its own.
+        let last = db.last_prompt_at(session, |body| Ok(serde_json::from_str::<Message>(body)?.is_request()))?;
         let work = db.row(
             &format!(
                 "SELECT started_at, state IN ({live}) live FROM agent_tasks WHERE session_id=?1 AND attempt>0
-                 AND (state IN ({live}) OR started_at<=(
-                   SELECT max(created_at) FROM messages WHERE session_id=?1 AND role='user' AND rewound IS NULL
-                   AND substr(json_extract(body,'$.text'),1,length(?2))<>?2))
+                 AND (state IN ({live}) OR started_at<=?2)
                  ORDER BY live DESC, started_at DESC LIMIT 1"
             ),
-            [session, Message::NOTICE],
+            (session, last),
         )?;
         let runs = work.as_ref().is_some_and(|w| w["live"] == 1);
         let since = work.as_ref().and_then(|w| w["started_at"].as_str()).unwrap_or("9999");

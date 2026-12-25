@@ -16,6 +16,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The session server and agent now use the same storage interface for conversation
+  history, including shorter context, branches, pictures and rewinds.
+
 - With the interface in Korean, `healix events` and the problems listed for skills, commands,
   subagents, MCP servers and hooks are in Korean too.
 

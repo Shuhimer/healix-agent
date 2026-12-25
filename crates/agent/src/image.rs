@@ -260,8 +260,7 @@ impl Sessions {
 
     /// Store that the service did not accept the pictures of a message.
     pub(crate) fn refuse_images(&self, seq: i64, m: &Message) -> Result<()> {
-        self.db.exec("UPDATE messages SET body=?2 WHERE seq=?1", params![seq, serde_json::to_string(m)?])?;
-        Ok(())
+        self.db.replace_message(seq, &serde_json::to_string(m)?)
     }
 }
 

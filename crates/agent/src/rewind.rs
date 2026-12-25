@@ -95,7 +95,7 @@ impl Back {
 
     /// Make the conversation what it was before the prompt. `restored` are
     /// files that were taken back with it. True if nothing is left of it.
-    pub fn apply(&self, c: &Connection, restored: &[String]) -> Result<bool> {
+    pub fn apply(&self, store: &dyn healix_storage::SessionStore, c: &Connection, restored: &[String]) -> Result<bool> {
         let (id, seq, t) = (&self.session, self.seq, now());
         let at: String = c.query_row(
             "SELECT created_at FROM messages WHERE session_id=?1 AND seq=?2 AND rewound IS NULL",
@@ -116,7 +116,7 @@ impl Back {
             "UPDATE messages SET rewound=?3 WHERE session_id=?1 AND seq>=?2 AND rewound IS NULL",
             params![id, seq, t],
         )?;
-        crate::steps::back_to(c, id, &at)?;
+        crate::steps::back_to(store, c, id, &at)?;
         c.execute(
             "UPDATE tool_executions SET rewound=?3 WHERE session_id=?1 AND started_at>=?2 AND rewound IS NULL",
             params![id, at, t],
@@ -141,7 +141,7 @@ impl Back {
             |r| r.get(0),
         )?;
         if self.work {
-            crate::undo::note(c, id, &notice(c, id, seq, &at, restored)?)?;
+            crate::undo::note(store, c, id, &notice(c, id, seq, &at, restored)?)?;
         }
         Ok(empty)
     }
@@ -164,7 +164,7 @@ impl Back {
 /// Take only the conversation back. Nothing may run in the session.
 pub fn conversation(rt: &Runtime, s: &Session, seq: i64) -> Result<()> {
     let b = Back::new(rt, &s.id, seq)?;
-    let empty = rt.db.tx(|c| b.apply(c, &[]))?;
+    let empty = rt.db.tx(|c| b.apply(rt.db.session_store(), c, &[]))?;
     Back::forget(s, empty);
     Ok(())
 }
