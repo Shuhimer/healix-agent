@@ -1,14 +1,15 @@
 # Progress
 
-As of 2026-12-24. Details: `cargo xtask status`, `.harness/tasks`.
+As of 2026-12-25. Details: `cargo xtask status`, `.harness/tasks`.
 
-All parts of version 0.1 are written. 0.1.3 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-23-npm-0.1.3.md)); what is new in it
+All parts of version 0.1 are written. 0.1.4 is released on
+GitHub and npm ([evidence](.harness/evidence/2026-12-25-npm-0.1.4.md)); what is new in it
 is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-From [CI run 51629812849](.harness/evidence/2026-12-24-ci-51629812849.md), the code of 0.1.4.
+From CI run 51679365555, the commit of 0.1.4. What such a run covers and does not:
+[evidence](.harness/evidence/2026-12-24-ci-51629812849.md).
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
@@ -25,13 +26,6 @@ From [CI run 51629812849](.harness/evidence/2026-12-24-ci-51629812849.md), the c
 
 The archive and npm package for macOS x86_64 were also installed and used in CI;
 the test suites did not run there.
-
-## 0.1.4, ready but not released
-
-The person fixed its scope on 2026-12-24: planning (A-13), clipboard (A-14), steps (A-15),
-the rest of the Korean interface (A-16), `/context` (A-17), approval in advance (A-18),
-context and cache over long work (A-19), instructions and subagents of a project (A-20),
-hooks for work without a person (A-21).
 
 ## Proposed next
 

@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-24",
+  "updated": "2026-12-25",
   "phase": 6,
   "task": "A-16",
   "known_issues": [
@@ -15,11 +15,11 @@
     "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP, MSI, npm",
     "Windows 11 aarch64": "The same",
     "Windows 10": "Not tried",
-    "npm registry": "0.1.3 published without a token; installed and updated from there on Linux x86_64",
+    "npm registry": "0.1.4 published without a token; installed and updated from 0.1.3 there on Linux x86_64",
     "Real language models": "Not tried"
   },
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.4 is prepared in main (A-13 to A-21). The person starts the workflow Release on main in the browser; then check the draft, they publish it, then check npm and the update from 0.1.3. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
+  "next_action": "0.1.4 is released. The scope of the next version is for the person to choose; proposals are in PROGRESS.md. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
 }
