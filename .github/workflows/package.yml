@@ -16,7 +16,6 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin }
           - { name: macos-x86_64, os: macos-15-intel, target: x86_64-apple-darwin }
           - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
           - { name: windows-aarch64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
@@ -72,3 +71,15 @@ jobs:
           name: healix-${{ matrix.name }}
           path: dist/
           if-no-files-found: error
+
+  # PRs build this artifact inside the native test job in ci.yml.
+  macos-aarch64:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+        with: { key: aarch64-apple-darwin }
+      - uses: ./.github/actions/package-macos-arm
+        with: { target: aarch64-apple-darwin }

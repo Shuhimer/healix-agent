@@ -24,6 +24,7 @@ jobs:
       - run: cargo xtask fmt --check
       - run: cargo xtask lint
       - run: cargo xtask harness-check
+      - run: bash .github/tests/retry-macos.sh
 
   test:
     strategy:
@@ -31,7 +32,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Allow both original 45-minute budgets on the shared PR runner.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && matrix.os == 'macos-15' && 90 || 45 }}
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
@@ -81,6 +83,11 @@ jobs:
           cargo test --locked -p healix --test service --no-run
           t=$(ls -t target/debug/deps/service-* | grep -v '\.d$' | head -1)
           sudo HEALIX_TEST_DISPOSABLE=1 "$t" --ignored --nocapture
+
+      - name: Package and install on the same macOS ARM64 runner
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && matrix.os == 'macos-15' }}
+        timeout-minutes: 45
+        uses: ./.github/actions/package-macos-arm
 
   dashboard-scale:
     runs-on: ubuntu-24.04

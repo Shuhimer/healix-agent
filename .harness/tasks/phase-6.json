@@ -19,6 +19,11 @@
       "cargo xtask test-install"
     ],
     "files": [
+      ".github/actions/package-macos-arm/action.yml",
+      ".github/workflows/ci.yml",
+      ".github/workflows/package.yml",
+      ".github/workflows/retry-macos.yml",
+      ".github/tests/retry-macos.sh",
       "xtask/src/package.rs",
       "scripts",
       "packaging"
@@ -28,6 +33,7 @@
       "Windows 10 and 11 were not tried"
     ],
     "evidence": [
+      "Linux x86_64: actionlint 1.7.9 and bash .github/tests/retry-macos.sh with simulated GitHub responses. Native ARM64 packaging requires GitHub CI.",
       "Local Linux x86_64 container, 2026-12-22: tar.gz installed, upgraded, rolled back, removed; deb with dpkg",
       "GitHub Actions run 51120436360 (2026-12-22): all packages on Linux x86_64, Linux aarch64 and Windows Server 2025"
     ]

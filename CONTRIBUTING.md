@@ -89,9 +89,12 @@ Windows, packages, SSH and Kubernetes. It takes about 25 minutes.
 
 - A failure is not run again until it passes. Read the log; a test that fails
   sometimes is an error in the test or in the program.
-- **macOS:** GitHub sometimes has no free machine and cancels the job after about 15 minutes.
-  Run it again once. If there is still none, merge without it and say so in
-  the pull request. A job that ran on macOS and failed is a failure like any other.
+- **macOS** PRs build and install the ARM64 package on the test runner. Release
+  builds still require all six packages. For an open PR from this repository,
+  CI can retry a single cancelled macOS job once if no runner or step was
+  recorded and everything else passed or was skipped. Check the attempt number
+  before retrying by hand. If a machine is still unavailable, document it in
+  the PR when merging without macOS. Investigate any test or build failure.
 
 ## Never
 

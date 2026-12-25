@@ -25,7 +25,7 @@ default branch:
   `package / linux-x86_64`, `package / linux-aarch64`, `package / windows-x86_64`,
   `package / windows-aarch64`.
 
-Leave out the three jobs for macOS, because there is not always a machine, and `audit`, which
+Leave out the jobs for macOS, because there is not always a machine, and `audit`, which
 can fail because of a report about a library on any day. Look at them by eye.
 
 GitHub does not let people approve their own pull request, nor those that an agent opened with
@@ -33,6 +33,19 @@ their account. **As long as one account is used**, the number of approvals has t
 merged. With the second account set it to 1, dismiss approvals when new commits are pushed, and
 take the paragraph about one account out of [CONTRIBUTING.md](../../CONTRIBUTING.md), its Korean
 version and [AGENTS.md](../../AGENTS.md).
+
+## macOS availability
+
+PRs request one Apple silicon runner for both tests and packaging. The shared job
+has 90 minutes of execution time, including up to 45 minutes for packaging.
+A push to main, a manual build and a release keep separate ARM64 packaging.
+The release draft depends on all six packages.
+
+The retry workflow takes effect on the default branch. Its Actions write token
+is confined to a job that reads GitHub metadata and retries one unassigned
+macOS job. It never checks out the PR. A cancelled workflow, a newer commit,
+a fork or a second attempt is ineligible. Missing runner and step records are
+an indication of scheduling trouble, not a definitive diagnosis.
 
 ## Other settings
 

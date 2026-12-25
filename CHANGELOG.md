@@ -20,6 +20,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Pull requests build and test the macOS ARM64 package on the same machine.
+  CI can retry one cancelled macOS job without a recorded runner or steps.
+
 - The session server and agent now use the same storage interface for conversation
   history, including shorter context, branches, pictures and rewinds.
 
