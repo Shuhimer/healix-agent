@@ -1420,7 +1420,8 @@
       "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end",
       "After a second review of 5753bc9, the same container, 2026-12-25: a test for each change, and the changes taken out one after the other made them fail, but for one that only saves a write to the database; of the profile for macOS the text alone was tested; crates/platform/tests/sandbox.rs as root and as uid 65534; cargo xtask verify to its end; the example of the guide with a real cargo build that downloads eight packages into an empty home directory, with and without the directories that it names, and npm install",
       "After a third review and merging main (7ff018f), the same container, 2026-12-25: cargo xtask verify with 733 tests. The review repeated the ways out that were found before and none was open",
-      "The first run on macOS 15 (CI of pull request 19, 2b5628f): 14 of 16 tests of crates/platform/tests/sandbox.rs and 21 of 24 of crates/agent/tests/sandbox.rs passed. In the other five a directory that is open inside of a closed one could not be read; what should be closed was closed. The profile was corrected after that"
+      "The first run on macOS 15 (CI of pull request 19, 2b5628f): 14 of 16 tests of crates/platform/tests/sandbox.rs and 21 of 24 of crates/agent/tests/sandbox.rs passed. In the other five a directory that is open inside of a closed one could not be read; what should be closed was closed. The profile was corrected after that",
+      "After the correction (7ea8e6b) both files passed on macOS 15 with x86_64 in CI. On arm64 the corrected profile has not run yet"
     ]
   }
 ]

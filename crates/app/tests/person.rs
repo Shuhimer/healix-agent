@@ -1362,6 +1362,8 @@ fn a_bad_status_line_program_harms_nothing() {
     set(&format!("trap '' TERM; echo $$ > '{}'; sleep 300 & wait; sleep 300", pid.display()));
     let p = common::wait("the program", || std::fs::read_to_string(&pid).ok()?.trim().parse::<i32>().ok());
     t.line("hello");
+    // While it works, leaving would have to be confirmed.
+    t.wait_until("the end", |s| s.contains("I heard you") && !s.contains("Esc interrupts"));
     t.line("/exit");
     assert_eq!(t.exit_code(), 0);
     let alive = |p: i32| {
