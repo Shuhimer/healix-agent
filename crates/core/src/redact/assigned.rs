@@ -309,7 +309,7 @@ impl Assignment<'_> {
                 ')' => closed += 1,
                 '(' if closed > 0 => closed -= 1,
                 '(' => {
-                    let quotes = |q: char| lead[i..].matches(q).count() % 2 == 0;
+                    let quotes = |q: char| lead[i..].matches(q).count().is_multiple_of(2);
                     return lead[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
                         && quotes('"')
                         && quotes('\'');
