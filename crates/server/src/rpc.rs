@@ -27,6 +27,7 @@ pub const CAPABILITIES: &[&str] = &[
     "summary",
     "events.resume",
     "snapshot",
+    "snapshot.task_pages",
     "agents",
     "approvals",
     "processes",
@@ -77,16 +78,15 @@ fn access(method: &str) -> Option<Access> {
         "ping" | "daemon.info" | "daemon.health" | "daemon.snapshot" | "daemon.logs" | "session.list"
         | "session.get" | "session.history" | "session.export" | "session.attach" | "session.detach"
         | "session.context" | "session.summary" | "session.profiles" | "client.list" | "event.subscribe"
-        | "event.unsubscribe" | "event.query" | "task.list" | "task.get" | "task.wait" | "task.logs" | "agent.list"
-        | "agent.get" | "approval.list" | "approval.get" | "workspace.list" | "workspace.get" | "workspace.status"
-        | "process.list" | "process.output" | "provider.list" | "resource.snapshot" | "tool.list" | "skill.list"
-        | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
-        | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
-        | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list" | "model.list"
-        | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list" | "agent.definitions" => {
-            Read
-        }
+        | "event.unsubscribe" | "event.query" | "task.list" | "task.page" | "task.get" | "task.wait" | "task.logs"
+        | "agent.list" | "agent.get" | "approval.list" | "approval.get" | "workspace.list" | "workspace.get"
+        | "workspace.status" | "process.list" | "process.output" | "provider.list" | "resource.snapshot"
+        | "tool.list" | "skill.list" | "memory.search" | "memory.get" | "policy.status" | "monitor.list"
+        | "monitor.get" | "monitor.logs" | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get"
+        | "report.list" | "report.get" | "notification.list" | "learning.list" | "learning.get" | "audit.list"
+        | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
+        | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
+        | "agent.definitions" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -655,11 +655,16 @@ impl Server {
         let sessions = self.summaries(&self.sessions(p["archived"] == true)?)?;
         let limit = p["tasks"].as_u64().unwrap_or(500).min(10_000) as usize;
         let mut v = json!({
-            "seq": seq, "at": now(), "info": self.info()?, "sessions": sessions, "tasks": self.tasks("", "", limit)?,
+            "seq": seq, "at": now(), "info": self.info()?, "sessions": sessions,
             "agents": self.rt.subagents.list(), "approvals": self.approvals(true)?,
             "providers": self.rt.router.stats(), "resources": self.resources(), "usage": self.usage()?,
         });
         self.ops_snapshot(&mut v)?;
+        if p["task_summaries"] == true {
+            self.task_page(&mut v, &Value::Null, limit)?;
+        } else {
+            v["tasks"] = Value::Array(self.tasks("", "", limit)?);
+        }
         Ok(v)
     }
 
@@ -1010,6 +1015,11 @@ impl Server {
                 json!(self.hub.latest(&f, before, p["since"].as_str(), limit(200, 5000))?)
             }
 
+            "task.page" => {
+                let mut v = json!({});
+                self.task_page(&mut v, &p["cursor"], limit(1000, 10_000))?;
+                v
+            }
             "task.list" => {
                 let sid = if s("session").is_empty() { String::new() } else { session()?.id };
                 json!(self.tasks(&sid, s("state"), limit(200, 10_000))?)

@@ -17,6 +17,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Refusals and answers cut short after three continuations fail the task. Partial text stays
   available.
 - Cancelling or pausing queued work prevents a stale dispatch decision from starting it.
+- The dashboard loads task summaries in pages and fetches details separately, keeping long
+  task results out of the initial snapshot.
 
 ## [0.1.4] - 2026-12-24
 

@@ -340,6 +340,65 @@ impl Server {
         t
     }
 
+    /// Dashboard rows in a stable order, with one extra row for continuation.
+    /// Never load prompts, results, overrides or dependencies for this view.
+    pub(crate) fn task_page(&self, out: &mut Value, cursor: &Value, limit: usize) -> Result<()> {
+        let fetch = limit.min(1001);
+        let limit = limit.min(1000);
+        out["tasks"] = json!([]);
+        if limit == 0 {
+            return Ok(());
+        }
+        // Leave room for the JSON-RPC envelope, newline and the continuation key.
+        let budget = healix_client::proto::MAX_FRAME - 4096;
+        let mut used = serde_json::to_vec(out)?.len();
+        if used > budget {
+            bail!(Said::new("err.too_long"));
+        }
+        let (live, created, id) = if cursor.is_null() {
+            (2, String::new(), String::new())
+        } else {
+            serde_json::from_value::<(i64, String, String)>(cursor.clone())?
+        };
+        let rows = self.rt.db.rows(
+            &format!(
+                "SELECT t.id, t.session_id AS session, coalesce(s.name,substr(s.id,-8)) AS session_name,
+                        substr(t.title,1,160) AS title, substr(t.origin,1,120) AS origin, substr(t.error,1,160) AS error,
+                        t.state, t.priority, t.attempt, t.created_at, t.updated_at, t.started_at, t.finished_at,
+                        t.state IN ({LIVE}) AS is_live
+                 FROM agent_tasks t JOIN sessions s ON s.id=t.session_id
+                 WHERE (t.state IN ({LIVE}), t.created_at, t.id) <= (?1,?2,?3)
+                 ORDER BY is_live DESC, t.created_at DESC, t.id DESC LIMIT ?4"
+            ),
+            params![live, created, id, fetch as i64],
+        )?;
+        let mut items = Vec::with_capacity(limit);
+        for row in rows {
+            let mut t = self.known(row);
+            let live = t["is_live"].as_i64().unwrap_or_default();
+            if let Some(o) = t.as_object_mut() {
+                o.remove("is_live");
+                // An end that was not yet stored may supply both fields.
+                o.remove("result");
+            }
+            t["error"] = json!(t["error"].as_str().unwrap_or("").chars().take(160).collect::<String>());
+            t["priority"] = json!(Priority::from_level(t["priority"].as_u64().unwrap_or(2) as u8));
+            if t["state"] == "running" {
+                let a = lock(&self.activity).get(t["session"].as_str().unwrap_or("")).cloned().unwrap_or_default();
+                let op = if a.tool.is_empty() { a.activity } else { a.tool };
+                t["operation"] = json!(op.chars().take(100).collect::<String>());
+            }
+            used += serde_json::to_vec(&t)?.len() + 1;
+            if items.len() == limit || used > budget {
+                out["tasks_next"] = json!([live, t["created_at"], t["id"]]);
+                break;
+            }
+            items.push(t);
+        }
+        out["tasks"] = Value::Array(items);
+        Ok(())
+    }
+
     pub fn tasks(&self, session: &str, state: &str, limit: usize) -> Result<Vec<Value>> {
         let rows = self.rt.db.rows(
             &format!(

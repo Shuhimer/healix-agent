@@ -534,7 +534,7 @@ pub fn cell(h: &Host, kind: Kind, v: &Value, key: &str) -> (String, Tone) {
             }
         }
         "tasks" | "clients" | "attempt" | "restarts" if kind != Kind::Host => {
-            plain(num(&v[if key == "attempt" { "attempts" } else { key }], ""))
+            plain(num(&v[if key == "attempt" && v[key].is_null() { "attempts" } else { key }], ""))
         }
         "incidents" => {
             let n = h.count(Kind::Incident, open_incident);

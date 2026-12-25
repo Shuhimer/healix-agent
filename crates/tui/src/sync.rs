@@ -2,9 +2,9 @@
 use crate::model::Update;
 use async_trait::async_trait;
 use healix_client::transport::{ConnectError, Connector};
-use healix_client::{Feed, Filter, Link};
+use healix_client::{Feed, Filter, Link, RpcError};
 use healix_platform::ipc::Stream;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -35,6 +35,34 @@ impl Connector for Limited {
 /// Snapshots that correct whatever events could not express.
 const CHECK_EVERY: u32 = 12;
 
+/// Keep the initial event cursor until all task pages have arrived. Changes
+/// during the reads will be replayed on top of the assembled snapshot.
+async fn snapshot(link: &Link) -> Result<Value, RpcError> {
+    const LIMIT: usize = 5000;
+    let hello = link.hello();
+    if !hello.capabilities.iter().any(|c| c == "snapshot.task_pages") {
+        // Older daemons return prompt and result text for every task.
+        return link.get("daemon.snapshot", json!({"tasks":500})).await;
+    }
+    let mut snap = link.get("daemon.snapshot", json!({"tasks":LIMIT, "task_summaries":true})).await?;
+    let mut cursor = snap["tasks_next"].take();
+    let tasks = snap["tasks"].as_array_mut().ok_or_else(RpcError::lost)?;
+    while !cursor.is_null() && tasks.len() < LIMIT {
+        let remaining = LIMIT - tasks.len();
+        let mut page = link.get("task.page", json!({"cursor":cursor, "limit":remaining})).await?;
+        cursor = page["tasks_next"].take();
+        let rows = page["tasks"].as_array_mut().ok_or_else(RpcError::lost)?;
+        if rows.is_empty() && !cursor.is_null() {
+            return Err(RpcError::lost());
+        }
+        tasks.extend(rows.drain(..).take(remaining));
+    }
+    if link.hello().instance_id != hello.instance_id {
+        return Err(RpcError::lost());
+    }
+    Ok(snap)
+}
+
 /// Feeds `tx` until the link is closed. A full channel slows this host's
 /// stream down; the daemon keeps what was not yet delivered.
 pub async fn run(
@@ -62,7 +90,7 @@ pub async fn run(
             for n in link.take_notices() {
                 send(Update::Notice(n)).await.ok()?;
             }
-            let snap = match link.get("daemon.snapshot", json!({"tasks": 5000})).await {
+            let snap = match snapshot(&link).await {
                 Ok(v) => v,
                 Err(e) => {
                     send(Update::Problem(e.message)).await.ok()?;
