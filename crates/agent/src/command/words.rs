@@ -1,0 +1,488 @@
+//! Reading a command line as the shell will.
+//!
+//! What a shell makes of a word before the program sees it is noted at the
+//! word. What this reader does not follow gives the whole script a floor, or
+//! is an error; it never guesses that something is harmless.
+use std::iter::Peekable;
+use std::str::Chars;
+
+/// One word of a command, with what is not known about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Word {
+    pub text: String,
+    /// The program may get something that begins differently, such as an
+    /// option: `$x`, `"$x"`, `*.c`.
+    pub open: bool,
+    /// The program may get several words or none.
+    pub many: bool,
+    /// Depends on a variable other than `HOME` and `PWD`.
+    pub vars: bool,
+    /// Has a pattern that the shell compares with names of files.
+    pub glob: bool,
+}
+
+impl Word {
+    /// A word that nothing interprets.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ..Default::default() }
+    }
+    /// Whether the program gets exactly this.
+    pub fn certain(&self) -> bool {
+        !(self.open || self.many || self.vars || self.glob)
+    }
+}
+
+/// The simple commands of a script.
+#[derive(Debug, Default)]
+pub struct Script {
+    pub commands: Vec<Vec<Word>>,
+    /// Files that are read with `<`, and the number of the command.
+    pub inputs: Vec<(usize, Word)>,
+    /// A construct that prevents a low-risk classification.
+    pub floor: Option<String>,
+}
+
+/// More words than anybody writes with braces.
+const MAX_BRACES: usize = 256;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Redirect {
+    Read,
+    Write,
+    /// `>&` and `<&`, which take a number, but `>&` also a file.
+    Copy,
+}
+
+struct Reader<'a> {
+    it: Peekable<Chars<'a>>,
+    out: Script,
+    /// The word so far, and which characters stand there unquoted.
+    word: Vec<(char, bool)>,
+    inside: bool,
+    /// What variables do to the word.
+    flags: Word,
+    redirect: Option<Redirect>,
+    /// `&>` ends the command in some shells and not in others.
+    split: bool,
+    braces: bool,
+}
+
+/// `braces`: do what the shell does with `{a,b}`.
+pub fn read(script: &str, braces: bool) -> Result<Script, String> {
+    let mut r = Reader {
+        it: script.chars().peekable(),
+        out: Script { commands: vec![vec![]], ..Default::default() },
+        word: vec![],
+        inside: false,
+        flags: Word::default(),
+        redirect: None,
+        split: false,
+        braces,
+    };
+    r.all()?;
+    let mut out = r.out;
+    // The numbers of the inputs count only commands that are left.
+    let kept: Vec<usize> = out
+        .commands
+        .iter()
+        .scan(0, |n, c| {
+            let at = *n;
+            *n += usize::from(!c.is_empty());
+            Some(at)
+        })
+        .collect();
+    out.inputs.iter_mut().for_each(|i| i.0 = kept[i.0]);
+    out.commands.retain(|c| !c.is_empty());
+    Ok(out)
+}
+
+impl Reader<'_> {
+    fn floor(&mut self, why: &str) {
+        self.out.floor.get_or_insert_with(|| why.into());
+    }
+    fn push(&mut self, c: char, bare: bool) {
+        self.inside = true;
+        self.word.push((c, bare));
+    }
+
+    fn all(&mut self) -> Result<(), String> {
+        while let Some(c) = self.it.next() {
+            match c {
+                '\'' => self.single()?,
+                '"' => self.double()?,
+                '\\' => match self.it.next() {
+                    Some('\n') | None => {}
+                    Some(c) => self.push(c, false),
+                },
+                '`' => return Err("command substitution".into()),
+                '$' => self.dollar(false)?,
+                '(' | ')' => return Err("subshell".into()),
+                '#' if !self.inside => {
+                    while self.it.peek().is_some_and(|c| *c != '\n') {
+                        self.it.next();
+                    }
+                }
+                '>' | '<' => {
+                    // A digit directly before the operator is a descriptor.
+                    if self.inside && self.word.iter().all(|(c, bare)| *bare && c.is_ascii_digit()) {
+                        self.word.clear();
+                        self.inside = false;
+                    }
+                    self.end()?;
+                    self.operator(c)?;
+                }
+                '&' if self.it.peek() == Some(&'>') => {
+                    self.end()?;
+                    self.it.next();
+                    self.operator('>')?;
+                    self.split = true;
+                }
+                '&' | '|' | ';' | '\n' => {
+                    if c == '&' && self.it.peek() != Some(&'&') {
+                        self.floor("starts a background job");
+                    }
+                    if matches!(c, '&' | '|') && self.it.peek() == Some(&c) {
+                        self.it.next();
+                    }
+                    self.end()?;
+                    if self.redirect.is_some() {
+                        return Err("redirection without a file".into());
+                    }
+                    self.split = false;
+                    self.out.commands.push(vec![]);
+                }
+                ' ' | '\t' => self.end()?,
+                c => {
+                    // Shells and languages differ in what separates words.
+                    if c.is_whitespace() || c.is_control() {
+                        self.floor("an unusual character between words");
+                    }
+                    self.push(c, true);
+                }
+            }
+        }
+        self.end()?;
+        match self.redirect {
+            Some(_) => Err("redirection without a file".into()),
+            None => Ok(()),
+        }
+    }
+
+    fn single(&mut self) -> Result<(), String> {
+        self.inside = true;
+        loop {
+            match self.it.next() {
+                Some('\'') => return Ok(()),
+                Some(c) => self.push(c, false),
+                None => return Err("unterminated quote".into()),
+            }
+        }
+    }
+
+    fn double(&mut self) -> Result<(), String> {
+        self.inside = true;
+        loop {
+            match self.it.next() {
+                Some('"') => return Ok(()),
+                Some('`') => return Err("command substitution".into()),
+                Some('$') => self.dollar(true)?,
+                Some('\\') => match self.it.next() {
+                    Some('\n') => {}
+                    Some(c @ ('$' | '`' | '"' | '\\')) => self.push(c, false),
+                    Some(c) => {
+                        self.push('\\', false);
+                        self.push(c, false);
+                    }
+                    None => return Err("unterminated quote".into()),
+                },
+                Some(c) => self.push(c, false),
+                None => return Err("unterminated quote".into()),
+            }
+        }
+    }
+
+    /// What follows a `$`.
+    fn dollar(&mut self, quoted: bool) -> Result<(), String> {
+        let first = self.word.is_empty();
+        let mut name = String::new();
+        match self.it.peek().copied() {
+            Some('(') => return Err("command substitution".into()),
+            Some('\'') if !quoted => {
+                // Here a backslash can hide the quote.
+                self.floor("a quote with escapes");
+                self.it.next();
+                self.inside = true;
+                loop {
+                    match self.it.next() {
+                        Some('\'') => return Ok(()),
+                        Some('\\') => {
+                            self.push('\\', false);
+                            self.it.next().into_iter().for_each(|c| self.push(c, false));
+                        }
+                        Some(c) => self.push(c, false),
+                        None => return Err("unterminated quote".into()),
+                    }
+                }
+            }
+            Some('"') if !quoted => {
+                self.floor("a quote that is translated");
+                return Ok(());
+            }
+            Some('{') => {
+                let simple: String = self.it.clone().skip(1).take(100).take_while(|c| *c != '}').collect();
+                if !is_name(&simple) {
+                    // It can assign, compute and run what a variable contains.
+                    self.floor("an expansion that does more than to insert a variable");
+                    self.push('$', false);
+                    (self.flags.open, self.flags.many, self.flags.vars) = (true, true, true);
+                    return Ok(());
+                }
+                self.it.by_ref().take(simple.chars().count() + 2).for_each(drop);
+                name = simple;
+            }
+            Some('[') => {
+                self.floor("arithmetic");
+                self.push('$', false);
+                return Ok(());
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                while let Some(c) = self.it.next_if(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                    name.push(c);
+                }
+            }
+            Some(c) if c.is_ascii_digit() || "?#$!@*-".contains(c) => {
+                self.it.next();
+                name.push(c);
+            }
+            _ => {
+                self.push('$', false);
+                return Ok(());
+            }
+        }
+        // One shell computes what stands in the brackets.
+        if self.it.peek() == Some(&'[') {
+            self.floor("a part of a variable");
+        }
+        match name.as_str() {
+            "HOME" | "PWD" => {}
+            // Numbers.
+            "?" | "#" | "$" | "!" => self.flags.vars = true,
+            n => {
+                self.flags.vars = true;
+                self.flags.open |= first || !quoted || n == "@";
+                self.flags.many |= !quoted || n == "@";
+            }
+        }
+        self.push('$', false);
+        name.chars().for_each(|c| self.push(c, false));
+        Ok(())
+    }
+
+    /// `c` and what belongs to it. The next word is the file.
+    fn operator(&mut self, c: char) -> Result<(), String> {
+        if self.redirect.is_some() {
+            return Err("redirection without a file".into());
+        }
+        let mut kind = if c == '<' { Redirect::Read } else { Redirect::Write };
+        match self.it.peek() {
+            Some('(') => return Err("process substitution".into()),
+            Some('<') if c == '<' => return Err("here-document".into()),
+            // Makes the file if it is not there.
+            Some('>') => {
+                self.it.next();
+                kind = Redirect::Write;
+            }
+            Some('|') if c == '>' => {
+                self.it.next();
+            }
+            Some('&') => {
+                self.it.next();
+                kind = Redirect::Copy;
+            }
+            _ => {}
+        }
+        self.redirect = Some(kind);
+        Ok(())
+    }
+
+    /// The word is complete.
+    fn end(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.inside) {
+            return Ok(());
+        }
+        let (word, flags) = (std::mem::take(&mut self.word), std::mem::take(&mut self.flags));
+        let words = match self.braces.then(|| expand(&word)) {
+            Some(Some(w)) if w.len() == 1 || !flags.vars => w,
+            None => vec![word],
+            Some(_) => {
+                self.floor("braces that are not analyzed");
+                vec![word]
+            }
+        };
+        let several = words.len() > 1;
+        let words: Vec<Word> = words
+            .into_iter()
+            // Of `{,x}` nothing is left, of `''` a word.
+            .filter(|w| !several || !w.is_empty())
+            .map(|w| finish(&w, flags.clone()))
+            .collect();
+        let at = self.out.commands.len() - 1;
+        let Some(kind) = self.redirect.take() else {
+            if self.split {
+                self.floor("a redirection that shells read differently");
+            }
+            self.out.commands[at].extend(words);
+            return Ok(());
+        };
+        let number = |t: &str| {
+            let t = t.strip_suffix('-').unwrap_or(t);
+            t.chars().all(|c| c.is_ascii_digit())
+        };
+        match words.as_slice() {
+            [w] if w.certain() && (w.text == "/dev/null" || kind == Redirect::Copy && number(&w.text)) => {}
+            // Such a name is a connection in some shells.
+            [w] if kind == Redirect::Read && w.text.starts_with("/dev/tcp/") || w.text.starts_with("/dev/udp/") => {
+                self.floor("opens a network connection");
+            }
+            [w] if kind == Redirect::Read && !w.vars => {
+                let w = w.clone();
+                self.out.inputs.push((at, w));
+            }
+            _ if kind == Redirect::Read => self.floor("reads a file whose name is not known"),
+            _ => self.floor("writes output to a file"),
+        }
+        Ok(())
+    }
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// What patterns and `~` do to a word.
+fn finish(w: &[(char, bool)], mut out: Word) -> Word {
+    let bare = |c: char| w.iter().position(|x| *x == (c, true));
+    let class = bare('[').is_some_and(|i| w[i..].contains(&(']', true)));
+    if bare('*').or(bare('?')).is_some() || class {
+        (out.glob, out.many) = (true, true);
+        out.open |= matches!(w.first(), Some(('*' | '?', true))) || class && w.first() == Some(&('[', true));
+    }
+    // The home of somebody else, or the directory before.
+    out.vars |= w.first() == Some(&('~', true)) && w.get(1).is_some_and(|c| c.0 != '/');
+    out.text = w.iter().map(|c| c.0).collect();
+    out
+}
+
+/// The words that braces make of one. `None` for forms that are not followed.
+fn expand(w: &[(char, bool)]) -> Option<Vec<Vec<(char, bool)>>> {
+    let find = |from: usize, c: char| w[from..].iter().position(|x| *x == (c, true)).map(|i| from + i);
+    let mut from = 0;
+    while let Some(open) = find(from, '{') {
+        let Some(close) = find(open, '}') else { break };
+        let inner = &w[open + 1..close];
+        if inner.contains(&('{', true)) {
+            return None;
+        }
+        let parts: Vec<Vec<(char, bool)>> = if inner.contains(&(',', true)) {
+            inner.split(|x| *x == (',', true)).map(<[_]>::to_vec).collect()
+        } else {
+            let text: String = inner.iter().map(|c| c.0).collect();
+            let Some((a, b)) = text.split_once("..") else {
+                from = close + 1;
+                continue;
+            };
+            let small = |n: &str| n.parse::<i64>().ok().filter(|n| (0..100_000).contains(n) && !text.contains("..0"));
+            let (a, b) = (small(a)?, small(b)?);
+            if a.abs_diff(b) >= MAX_BRACES as u64 || text.starts_with('0') && a != 0 {
+                return None;
+            }
+            (a.min(b)..=a.max(b)).map(|n| n.to_string().chars().map(|c| (c, false)).collect()).collect()
+        };
+        let rest = expand(&w[close + 1..])?;
+        if parts.len() * rest.len() > MAX_BRACES {
+            return None;
+        }
+        let join = |p: &Vec<(char, bool)>, r: &Vec<(char, bool)>| [&w[..open], p, r].concat();
+        return Some(parts.iter().flat_map(|p| rest.iter().map(move |r| join(p, r))).collect());
+    }
+    Some(vec![w.to_vec()])
+}
+
+/// The same for PowerShell, as far as it is plain: words, quotes without
+/// anything in them that is computed, and conditions on one property. The
+/// error is the character that is not followed.
+pub fn read_powershell(script: &str) -> Result<Vec<Vec<Word>>, char> {
+    static FILTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let r = r#"^\{\s*\$_\.\w+\s+-\w+\s+(?:'[^'\u2018-\u201f]*'|"[^"$`\u2018-\u201f]*"|[\w.]+)\s*\}"#;
+        regex::Regex::new(r).expect("static")
+    });
+    let mut out = vec![vec![]];
+    let mut word: Option<String> = None;
+    let mut at = 0;
+    let ends = |rest: &str| rest.chars().next().is_none_or(|c| " \t\r\n|;".contains(c));
+    let done = |out: &mut Vec<Vec<Word>>, word: &mut Option<String>| {
+        let Some(text) = word.take() else { return };
+        let glob = text.contains(['*', '?']);
+        let open = text.starts_with(['*', '?']);
+        out.last_mut().expect("never empty").push(Word { glob, many: glob, open, vars: false, text });
+    };
+    while let Some(c) = script[at..].chars().next() {
+        let rest = &script[at + c.len_utf8()..];
+        at += c.len_utf8();
+        match c {
+            ' ' | '\t' => done(&mut out, &mut word),
+            '|' | ';' | '\n' | '\r' => {
+                done(&mut out, &mut word);
+                out.push(vec![]);
+            }
+            '2' if word.is_none() && rest.strip_prefix(">&1").is_some_and(ends) => at += 3,
+            '\'' | '"' if word.is_none() => {
+                let (mut text, mut len, mut it) = (String::new(), 0, rest.chars().peekable());
+                loop {
+                    let x = it.next().ok_or(c)?;
+                    len += x.len_utf8();
+                    match x {
+                        // Twice stands for the character itself.
+                        x if x == c && it.peek() == Some(&c) => {
+                            it.next();
+                            len += 1;
+                            text.push(c);
+                        }
+                        x if x == c => break,
+                        // PowerShell takes these for quotes as well.
+                        '\u{2018}'..='\u{201f}' => return Err(x),
+                        '$' | '`' if c == '"' => return Err(x),
+                        x => text.push(x),
+                    }
+                }
+                at += len;
+                if !ends(&script[at..]) {
+                    return Err(c);
+                }
+                let cmd = out.last_mut().expect("never empty");
+                // In the place of a command it is a text and no command.
+                cmd.push(Word::plain(if cmd.is_empty() { format!("'{text}'") } else { text }));
+            }
+            '{' if word.is_none() => {
+                let m = FILTER.find(&script[at - 1..]).ok_or('{')?;
+                at += m.len() - 1;
+                out.last_mut().expect("never empty").push(Word::plain("FILTER"));
+            }
+            c if "(){}[]&<>$`=@\"'#".contains(c) || c.is_whitespace() || c.is_control() => return Err(c),
+            '\u{2018}'..='\u{201f}' => return Err(c),
+            c => {
+                let w = word.get_or_insert_default();
+                w.push(c);
+                // Everything after this is passed on unread.
+                if w == "--%" {
+                    return Err('%');
+                }
+            }
+        }
+    }
+    done(&mut out, &mut word);
+    out.retain(|c| !c.is_empty());
+    Ok(out)
+}

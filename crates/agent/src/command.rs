@@ -3,18 +3,24 @@
 //! This is an allowlist: only programs and argument forms known to be
 //! read-only are low risk, and everything unrecognized needs approval. It
 //! reduces prompts; it is not a sandbox. Operating system permissions are the
-//! actual boundary.
+//! actual boundary. The rule for what is not understood is in ADR 59.
+mod programs;
+mod words;
+
 use crate::policy::Risk;
 use globset::Glob;
 use healix_core::brand;
 use healix_core::config::{CommandRule, parse_risk};
 use healix_platform::shell::ShellKind;
+use programs::{git_command, options, wrapper};
 use regex::Regex;
 use std::sync::LazyLock;
+pub use words::{Script, Word};
 
 type Verdict = (Risk, String);
 
-/// Programs whose every ordinary use only reads.
+/// Programs that only read, whatever they are given. `xargs` may run these, so
+/// nothing belongs here that writes or runs something with any option.
 const READ_ONLY: &[&str] = &[
     "ls",
     "cat",
@@ -33,10 +39,7 @@ const READ_ONLY: &[&str] = &[
     "whoami",
     "id",
     "groups",
-    "ps",
     "pgrep",
-    "lsof",
-    "ss",
     "netstat",
     "vmstat",
     "iostat",
@@ -45,14 +48,10 @@ const READ_ONLY: &[&str] = &[
     "lscpu",
     "lsblk",
     "lsmod",
-    "lspci",
     "lsusb",
     "echo",
-    "printf",
     "true",
     "false",
-    "test",
-    "[",
     "pwd",
     "which",
     "cut",
@@ -62,6 +61,7 @@ const READ_ONLY: &[&str] = &[
     "dirname",
     "realpath",
     "readlink",
+    "sha512sum",
     "sha256sum",
     "sha1sum",
     "md5sum",
@@ -75,7 +75,6 @@ const READ_ONLY: &[&str] = &[
     "seq",
     "getent",
     "locale",
-    "arch",
     "tac",
     "rev",
     "column",
@@ -83,14 +82,56 @@ const READ_ONLY: &[&str] = &[
     "strings",
     "tasklist",
     "systeminfo",
-    "whoami.exe",
     "where",
     "findstr",
     "ver",
     "dir",
     "type",
     "vol",
-    "fc",
+];
+
+/// Of the programs that are low risk, those that show nothing of what is in the
+/// files they are given. For all others the names have to be known.
+const NAMES_ONLY: &[&str] = &[
+    "ls", "stat", "df", "du", "echo", "printf", "true", "false", "pwd", "which", "where", "basename", "dirname",
+    "realpath", "readlink", "seq", "sleep", "tr", "id", "groups", "pgrep", "ps", "uname", "test", "[",
+];
+
+/// Programs that say their version and end, wherever they are called. Not
+/// here: those that look into the project first to see which version of them,
+/// or which program instead of them, it wants, such as `cargo`, `npm`, `yarn`.
+const VERSIONED: &[&str] = &[
+    "git",
+    "bash",
+    "zsh",
+    "gcc",
+    "g++",
+    "cc",
+    "c++",
+    "clang",
+    "clang++",
+    "ld",
+    "make",
+    "gmake",
+    "cmake",
+    "ninja",
+    "python3",
+    "node",
+    "perl",
+    "awk",
+    "gawk",
+    "tar",
+    "docker",
+    "podman",
+    "jq",
+    "curl",
+    "wget",
+    "rg",
+    "ssh",
+    "psql",
+    "mysql",
+    "redis-cli",
+    "systemctl",
 ];
 
 /// Read-only programs that contact other hosts.
@@ -171,9 +212,6 @@ const HIGH_IMPACT: &[&str] = &[
     "sysctl",
 ];
 
-/// Programs that run their arguments as another command.
-const WRAPPERS: &[&str] = &["nice", "nohup", "time", "stdbuf", "setsid", "ionice", "command"];
-
 pub fn base_name(program: &str) -> String {
     let n = program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase();
     n.strip_suffix(".exe").unwrap_or(&n).to_string()
@@ -185,205 +223,288 @@ pub struct Classifier<'a> {
     pub restricted_network: bool,
 }
 
-/// Whether the arguments of `git branch`, `remote`, `tag` or `stash` only list.
-/// A name makes something, except as a pattern after `--list`. Each flag is
-/// known to change nothing, so one that is not listed here asks.
-fn git_lists(sub: &str, args: &[String]) -> bool {
-    let (flags, names): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|a| a.starts_with('-'));
-    let known: &[&str] = match sub {
-        "branch" => &["-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current"],
-        "tag" => &["-l", "--list"],
-        "remote" => &["-v", "--verbose"],
-        "stash" => return args == ["list"],
-        _ => return false,
-    };
-    // Before git 2.x `branch -l` made a branch with a log, so it takes no name.
-    let pattern = flags.contains(&"--list") || sub == "tag" && flags.contains(&"-l");
-    flags.iter().all(|f| known.contains(f)) && (names.is_empty() || pattern)
-}
-
 impl Classifier<'_> {
     pub fn argv(&self, program: &str, args: &[String]) -> Verdict {
-        let name = base_name(program);
+        let words: Vec<Word> =
+            std::iter::once(program).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
+        self.judge(&words)
+    }
+
+    /// One command, its program first.
+    fn judge(&self, words: &[Word]) -> Verdict {
+        let Some((program, args)) = words.split_first() else { return (Risk::R0, "read-only".into()) };
+        let name = base_name(&program.text);
         if name == brand::BIN_NAME {
             return own_command(args);
         }
         for r in self.rules {
             if self.rule_matches(r, &name, args) {
                 let risk = parse_risk(&r.risk).map_or(Risk::R3, Risk::new);
-                return (risk, format!("operator rule for {name}"));
+                // What the shell makes of a word can be more than the rule means.
+                if risk >= Risk::R3 || args.iter().all(Word::certain) {
+                    return (risk, format!("operator rule for {name}"));
+                }
             }
         }
         // A path such as ./ls or /tmp/ls is not the well-known program.
-        if program.contains(['/', '\\']) && !is_system_path(program) {
-            return (Risk::R3, format!("{program} is not in a system directory"));
+        if program.text.contains(['/', '\\']) && !is_system_path(&program.text) {
+            return (Risk::R3, format!("{} is not in a system directory", program.text));
         }
-        self.builtin(&name, args)
+        let (risk, why) = self.builtin(&name, args);
+        if risk > Risk::R1 {
+            return (risk, why);
+        }
+        // Another spelling is another program, but on systems where it is not.
+        if !cfg!(windows) && program.text.rsplit('/').next() != Some(&name) {
+            return (Risk::R3, format!("{} is not known to be read-only", program.text));
+        }
+        match args.iter().find(|a| a.vars && !NAMES_ONLY.contains(&name.as_str())) {
+            Some(a) => (Risk::R3, format!("{name}: what {} stands for is not known", a.text)),
+            None => (risk, why),
+        }
     }
 
-    fn rule_matches(&self, r: &CommandRule, name: &str, args: &[String]) -> bool {
+    fn rule_matches(&self, r: &CommandRule, name: &str, args: &[Word]) -> bool {
         base_name(&r.program) == name
             && (r.any_args && args.len() >= r.args.len() || args.len() == r.args.len())
             && r.args
                 .iter()
                 .zip(args)
-                .all(|(p, a)| p == a || Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(a)))
+                .all(|(p, a)| *p == a.text || Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(&a.text)))
     }
 
-    fn builtin(&self, name: &str, args: &[String]) -> Verdict {
-        let has = |flags: &[&str]| {
-            args.iter()
-                .find(|a| flags.iter().any(|f| *a == f || (f.starts_with("--") && a.starts_with(&format!("{f}=")))))
-        };
+    fn builtin(&self, name: &str, args: &[Word]) -> Verdict {
         let read = |why: &str| (Risk::R0, format!("{name}: {why}"));
         let ask = |why: &str| (Risk::R3, format!("{name}: {why}"));
-        let first = args.iter().find(|a| !a.starts_with('-')).map_or("", String::as_str);
-        // Options before a subcommand can change what it does.
-        let sub = if args.first().is_some_and(|a| !a.starts_with('-')) { first } else { "" };
+        // For what a check says about the words.
+        let check = |r: Result<(), String>, low: Verdict| match r {
+            Ok(()) => low,
+            Err(why) => ask(&why),
+        };
+        let known = || options(name).unwrap_or_default().read(args, false);
+        let text = |i: usize| args.get(i).map_or("", |a| a.text.as_str());
 
-        if WRAPPERS.contains(&name) {
-            return self.wrapped(args.iter().position(|a| !a.starts_with('-')), args);
+        if args.len() == 1 && text(0) == "--version" && args[0].certain() && VERSIONED.contains(&name) {
+            return read("says its version");
+        }
+        if let Some(o) = wrapper(name) {
+            return self.wrapped(name, o, args);
         }
         match name {
             _ if READ_ONLY.contains(&name) => read("read-only"),
-            _ if DIAGNOSTIC.contains(&name) => (Risk::R1, format!("{name}: network diagnostic")),
+            _ if DIAGNOSTIC.contains(&name) => {
+                // Without a name it takes commands from its input.
+                if name == "nslookup" && (args.is_empty() || args.iter().any(|a| a.text == "-" || !a.certain())) {
+                    return ask("reads commands");
+                }
+                (Risk::R1, format!("{name}: network diagnostic"))
+            }
             _ if HIGH_IMPACT.contains(&name) || name.starts_with("mkfs") => {
-                if matches!(name, "rm" | "del" | "rd" | "rmdir" | "shred") && args.iter().any(|a| is_root_path(a)) {
+                if matches!(name, "rm" | "del" | "rd" | "rmdir" | "shred") && args.iter().any(|a| is_root_path(&a.text))
+                {
                     return (Risk::R5, format!("{name}: deletes a filesystem root"));
                 }
                 (Risk::R4, format!("{name}: high impact"))
             }
-            "timeout" => {
-                // timeout [options] DURATION COMMAND
-                let d = args.iter().position(|a| !a.starts_with('-'));
-                self.wrapped(d.map(|d| d + 1).filter(|i| *i < args.len()), args)
-            }
-            "xargs" => {
-                if args.first().is_none_or(|a| a.starts_with('-')) {
-                    return ask("options are not analyzed");
-                }
-                self.wrapped(Some(0), args)
-            }
             "sudo" | "doas" | "runas" => {
-                let (r, why) = self.wrapped(args.iter().position(|a| !a.starts_with('-')), args);
+                let (r, why) = self.guess(args);
                 (r.max(Risk::R3), format!("elevated privileges; {why}"))
             }
-            "env" | "printenv" | "hostname" if args.is_empty() => read("read-only"),
-            "date" if has(&["-s", "--set"]).is_none() && !args.iter().any(|a| a.starts_with("-s")) => read("read-only"),
-            "sort"
-                if !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--o") || a.starts_with("--compress")) =>
-            {
-                read("read-only")
-            }
-            "uniq" if args.iter().filter(|a| !a.starts_with('-')).count() < 2 => read("read-only"),
-            "file" if has(&["-C", "--compile"]).is_none() => read("read-only"),
-            "diff" if !args.iter().any(|a| a.starts_with("--output")) => read("read-only"),
-            "rg" if !args.iter().any(|a| a.starts_with("--pre") || a.starts_with("--hostname-bin")) => {
-                read("read-only")
-            }
-            "find" => {
-                const ACTS: &[&str] =
-                    &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fprint0", "-fls"];
-                match has(ACTS) {
-                    Some(f) => ask(&format!("{f} acts on files")),
-                    None => read("read-only"),
+            // It compares files on Windows, and runs earlier commands in shells.
+            "fc" if cfg!(windows) => read("read-only"),
+            // With arguments it runs a program on macOS.
+            "env" | "arch" if args.is_empty() => read("read-only"),
+            "test" | "[" => check(programs::test_reads(args), read("read-only")),
+            // `-v` assigns, and some shells compute numbers.
+            "printf" => {
+                let odd = |a: &Word| a.text.contains("$(") || a.text.contains('`') || a.text.contains("${");
+                match args.first() {
+                    Some(f) if f.open || f.text.starts_with('-') && f.text != "--" => ask("options are not analyzed"),
+                    _ if args.iter().any(odd) => ask("an argument that some shells run"),
+                    _ => read("read-only"),
                 }
             }
+            "ps" => check(programs::ps_reads(args), read("read-only")),
+            "find" => check(programs::find_reads(args), read("read-only")),
+            "file" | "diff" | "rg" | "dmesg" | "journalctl" | "ss" | "lsof" | "lspci" | "printenv" | "tree" => {
+                check(known().map(drop), read("read-only"))
+            }
+            "sort" => match known() {
+                Ok(g) if cfg!(windows) && g.operands.iter().any(|i| text(*i).starts_with('/')) => {
+                    ask("options are not analyzed")
+                }
+                r => check(r.map(drop), read("read-only")),
+            },
+            // The second name is written.
+            "uniq" => match known() {
+                Ok(g) if g.operands.len() > 1 || g.operands.iter().any(|i| args[*i].many) => ask("writes a file"),
+                r => check(r.map(drop), read("read-only")),
+            },
+            "hostname" => match known() {
+                Ok(g) if !g.operands.is_empty() => ask("changes the name"),
+                r => check(r.map(drop), read("read-only")),
+            },
+            "date" => match known() {
+                Ok(g) if g.operands.iter().any(|i| !text(*i).starts_with('+') || args[*i].many) => {
+                    ask("sets the clock")
+                }
+                r => check(r.map(drop), read("read-only")),
+            },
+            "top" => match known() {
+                Ok(g) if g.has("b") => read("batch mode"),
+                _ => ask("not in batch mode"),
+            },
             "sed" => {
-                static PRINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9$]+(,[0-9$]+)?p$").expect("static"));
-                let ok = args.first().is_some_and(|a| a == "-n") && args.get(1).is_some_and(|a| PRINT.is_match(a));
-                if ok && !args[2..].iter().any(|a| a.starts_with('-')) {
-                    read("prints lines")
-                } else {
-                    ask("may edit files")
+                let scripts = known().map(|g| {
+                    let mut s: Vec<String> = g
+                        .options
+                        .iter()
+                        .filter(|o| matches!(o.0.as_str(), "e" | "expression"))
+                        .map(|o| o.1.clone())
+                        .collect();
+                    if s.is_empty() {
+                        s.extend(g.operands.first().map(|i| args[*i].text.clone()));
+                    }
+                    s
+                });
+                match scripts {
+                    // What a variable puts there could be any command.
+                    Ok(_) if args.iter().any(|a| a.vars) => ask("a script that is not known"),
+                    Ok(s) => check(s.iter().try_for_each(|s| programs::sed_reads(s)), read("prints changed lines")),
+                    Err(why) => ask(&why),
                 }
             }
-            "dmesg" if has(&["-c", "-C", "-D", "-E", "-n", "--clear", "--read-clear", "--console-level"]).is_none() => {
-                read("read-only")
-            }
-            "journalctl" => {
-                let bad = [
-                    "--vacuum",
-                    "--rotate",
-                    "--flush",
-                    "--sync",
-                    "--relinquish",
-                    "--smart",
-                    "--setup-keys",
-                    "--update-catalog",
-                ];
-                match args.iter().find(|a| bad.iter().any(|b| a.starts_with(b))) {
-                    Some(f) => ask(&format!("{f} changes the journal")),
-                    None => read("read-only"),
-                }
-            }
-            "top" if has(&["-b"]).is_some() => read("batch mode"),
             "systemctl" => {
-                let verb = first;
+                let given = known();
+                let first = args.iter().find(|a| !a.text.starts_with('-')).map_or("", |a| a.text.as_str());
+                let verb = given.as_ref().map_or(first, |g| g.operands.first().map_or("", |i| text(*i)));
                 match verb {
                     "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-timers"
-                    | "list-unit-files" | "list-dependencies" | "show" | "cat" | "" => read("read-only"),
+                    | "list-unit-files" | "list-dependencies" | "show" | "cat" | "" => {
+                        check(given.map(drop), read("read-only"))
+                    }
                     "start" | "stop" | "restart" | "reload" | "try-restart" | "reload-or-restart" | "reset-failed" => {
                         ask("changes a service")
                     }
                     _ => (Risk::R4, format!("systemctl {verb}: high impact")),
                 }
             }
-            "service" => match args.get(1).map(String::as_str) {
-                Some("status") => read("read-only"),
+            "service" => match args {
+                [n, s] if s.text == "status" && n.certain() && !n.text.contains('/') && !n.text.starts_with('-') => {
+                    read("read-only")
+                }
                 _ => ask("changes a service"),
             },
-            "sc" => match sub {
+            "sc" => match text(0) {
                 "query" | "qc" | "queryex" | "qfailure" => read("read-only"),
                 _ => (Risk::R4, "sc: changes services".into()),
             },
-            "ipconfig" if args.iter().all(|a| a.eq_ignore_ascii_case("/all")) => read("read-only"),
+            "ipconfig" if args.iter().all(|a| a.text.eq_ignore_ascii_case("/all")) => read("read-only"),
             "ip" => {
-                let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+                const SHOWS: &str = "-4 -6 -0 -s -stats -statistics -d -details -o -oneline -br -brief -c -color \
+                    -j -json -p -pretty -h -human -human-readable -r -resolve -a -all -t -timestamp -ts";
+                let known = |a: &&Word| SHOWS.split_whitespace().any(|s| s == a.text);
+                let words: Vec<&str> = args.iter().filter(|a| !known(a)).map(|a| a.text.as_str()).collect();
+                let plain = args.iter().all(Word::certain) && !words.iter().any(|w| w.starts_with('-'));
                 match words.as_slice() {
-                    [] | [_] | [_, "show" | "list" | "ls", ..] => read("read-only"),
+                    [] | [_] | [_, "show" | "list" | "ls", ..] | ["route" | "r" | "ro", "get", ..] if plain => {
+                        read("read-only")
+                    }
                     _ => (Risk::R4, "ip: changes networking".into()),
                 }
             }
-            "git" => match sub {
-                "status" | "log" | "show" | "diff" | "rev-parse" | "ls-files" | "blame" | "describe" | "shortlog"
-                    if !args.iter().any(|a| {
-                        a.starts_with("--output") || a.starts_with("--ext-diff") || a.starts_with("--textconv")
-                    }) =>
-                {
-                    (Risk::R1, "git: read-only subcommand".into())
+            "git" => {
+                let Some(at) = git_command(args) else { return ask("options before the command are not analyzed") };
+                let (sub, rest) = (&args[at], &args[at + 1..]);
+                let reads =
+                    || check(programs::git_reads(&sub.text, rest), (Risk::R1, "git: read-only subcommand".into()));
+                match sub.text.as_str() {
+                    _ if !sub.certain() => ask("a subcommand that is not known"),
+                    "status" | "log" | "show" | "diff" | "rev-parse" | "ls-files" | "blame" | "describe"
+                    | "shortlog" | "rev-list" | "merge-base" | "grep" => reads(),
+                    "branch" | "remote" | "tag" if rest.is_empty() => read("lists"),
+                    "branch" | "remote" | "tag" | "stash" | "worktree" | "config"
+                        if programs::git_lists(&sub.text, rest) =>
+                    {
+                        read("lists")
+                    }
+                    _ => ask("changes the repository"),
                 }
-                "branch" | "remote" | "tag" if args.len() == 1 => read("lists"),
-                "branch" | "remote" | "tag" | "stash" if git_lists(sub, &args[1..]) => read("lists"),
-                _ => ask("changes the repository"),
-            },
-            "docker" | "podman" => match sub {
-                "ps" | "logs" | "inspect" | "images" | "version" | "info" | "top" | "port" => {
-                    (Risk::R1, format!("{name} {sub}: read-only"))
+            }
+            "docker" | "podman" => {
+                let rest = args.get(1..).unwrap_or_default();
+                let sub = args.first().filter(|a| a.certain()).map_or("", |a| a.text.as_str());
+                let low = || (Risk::R1, format!("{name} {sub}: read-only"));
+                let given = || options(name).unwrap_or_default().read(rest, false);
+                match sub {
+                    "ps" | "logs" | "inspect" | "images" | "version" | "info" | "port" => {
+                        check(given().map(drop), low())
+                    }
+                    // After the container come the options of `ps`.
+                    "top" if rest.first().is_some_and(|c| !c.open && !c.text.starts_with('-')) => {
+                        check(programs::ps_reads(&rest[1..]), low())
+                    }
+                    "stats" => match given() {
+                        Ok(g) if g.has("no-stream") => low(),
+                        _ => ask("does not end"),
+                    },
+                    "start" | "stop" | "restart" => ask("changes a container"),
+                    _ => (Risk::R4, format!("{name} {sub}: high impact")),
                 }
-                "stats" if has(&["--no-stream"]).is_some() => (Risk::R1, format!("{name} stats: read-only")),
-                "start" | "stop" | "restart" => ask("changes a container"),
-                _ => (Risk::R4, format!("{name} {sub}: high impact")),
-            },
-            "kubectl" => match sub {
-                "get" | "describe" if args.iter().any(|a| a.to_lowercase().contains("secret")) => ask("reads secrets"),
-                "get" | "describe" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
-                    (Risk::R1, format!("kubectl {sub}: read-only"))
+            }
+            "kubectl" => {
+                let given = known();
+                let words: Vec<&Word> = match &given {
+                    Ok(g) => g.operands.iter().map(|i| &args[*i]).collect(),
+                    Err(_) => args.iter().skip_while(|a| a.text.starts_with('-')).collect(),
+                };
+                let sub = words.first().filter(|w| w.certain()).map_or("", |w| w.text.as_str());
+                let low = || (Risk::R1, format!("kubectl {sub}: read-only"));
+                match sub {
+                    "get" | "describe" if args.iter().any(|a| a.text.to_lowercase().contains("secret")) => {
+                        ask("reads secrets")
+                    }
+                    "get" | "describe" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
+                        check(given.map(drop), low())
+                    }
+                    "rollout" if words.get(1).is_some_and(|w| matches!(w.text.as_str(), "status" | "history")) => {
+                        check(given.map(drop), low())
+                    }
+                    _ => (Risk::R4, format!("kubectl {sub}: changes the cluster")),
                 }
-                "rollout" if matches!(args.get(1).map(String::as_str), Some("status" | "history")) => {
-                    (Risk::R1, "kubectl rollout status: read-only".into())
-                }
-                _ => (Risk::R4, format!("kubectl {sub}: changes the cluster")),
-            },
-            "curl" if !self.restricted_network && curl_is_get(args) => (Risk::R1, "curl: GET request".into()),
+            }
+            "curl" if self.restricted_network => ask("the policy restricts addresses; http_request follows it"),
+            "curl" => check(programs::curl_reads(args), (Risk::R1, "curl: GET request".into())),
             "kill" | "pkill" | "killall" | "taskkill" => ask("terminates processes"),
             _ => ask("not known to be read-only"),
         }
     }
 
-    fn wrapped(&self, at: Option<usize>, args: &[String]) -> Verdict {
-        match at.and_then(|i| args[i..].split_first()) {
-            Some((p, a)) => self.argv(p, a),
+    /// The command after the options of a program that runs it.
+    fn wrapped(&self, name: &str, o: programs::Options, args: &[Word]) -> Verdict {
+        if name == "command" && args.first().is_some_and(|a| a.certain() && matches!(a.text.as_str(), "-v" | "-V")) {
+            return (Risk::R0, "command: says where a program is".into());
+        }
+        let Some(at) = inner(name, o, args) else {
+            let (r, why) = self.guess(args);
+            return (r.max(Risk::R3), format!("{name}: options are not analyzed; {why}"));
+        };
+        let (risk, why) = self.judge(&args[at..]);
+        if name != "xargs" || risk > Risk::R2 {
+            return (risk, why);
+        }
+        // It adds words that nobody has seen.
+        let program = args[at].text.as_str();
+        match READ_ONLY.contains(&base_name(program).as_str()) {
+            true => (risk, why),
+            false => (Risk::R3, format!("xargs: gives {program} words that are not known")),
+        }
+    }
+
+    /// The command that probably follows options which are not understood.
+    fn guess(&self, args: &[Word]) -> Verdict {
+        match args.iter().position(|a| !a.text.starts_with('-')) {
+            Some(at) => self.judge(&args[at..]),
             None => (Risk::R3, "wrapper without a recognizable command".into()),
         }
     }
@@ -396,10 +517,10 @@ impl Classifier<'_> {
         }
     }
 
-    fn worst(&self, commands: Vec<Vec<String>>, floor: Option<Verdict>) -> Verdict {
+    fn worst(&self, commands: &[Vec<Word>], floor: Option<Verdict>) -> Verdict {
         let mut worst = floor.unwrap_or((Risk::R0, "read-only".into()));
-        for c in commands.iter().filter(|c| !c.is_empty()) {
-            let v = self.argv(&c[0], &c[1..]);
+        for c in commands {
+            let v = self.judge(c);
             if v.0 > worst.0 {
                 worst = v;
             }
@@ -411,50 +532,59 @@ impl Classifier<'_> {
     /// certainly all that it does.
     pub fn parts(&self, kind: ShellKind, script: &str) -> (Vec<(Risk, Vec<String>)>, bool) {
         let exact = match kind {
-            ShellKind::Posix => {
-                split_posix(script).ok().filter(|(c, floor)| floor.is_none() && !has_control_flow(c)).map(|(c, _)| c)
+            ShellKind::Posix => words::read(script, true)
+                .ok()
+                .filter(|s| s.floor.is_none() && !has_control_flow(&s.commands))
+                .map(|s| s.commands),
+            ShellKind::PowerShell
+                if script.contains(|c| "(){}[]&<>$`=@\"'#\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) =>
+            {
+                None
             }
-            ShellKind::PowerShell if script.contains(|c| "(){}[]&<>$`=@\"'".contains(c)) => None,
             ShellKind::Cmd if script.contains(|c| "^%()<>!\"".contains(c)) => None,
-            _ => Some(rough_split(script)),
+            _ => Some(plain_words(rough_split(script))),
         };
         let known = exact.is_some();
         let all = exact.unwrap_or_else(|| {
-            let mut all = split_posix(script).map(|(c, _)| c).unwrap_or_default();
-            all.extend(rough_split(script));
+            let mut all = words::read(script, true).map(|s| s.commands).unwrap_or_default();
+            all.extend(plain_words(rough_split(script)));
             all
         });
-        (all.into_iter().map(|c| (self.argv(&c[0], &c[1..]).0, c)).collect(), known)
+        let text = |c: Vec<Word>| c.into_iter().map(|w| w.text).collect();
+        (all.into_iter().map(|c| (self.judge(&c).0, text(c))).collect(), known)
     }
 
     fn posix(&self, script: &str) -> Verdict {
-        match split_posix(script) {
-            Ok((commands, floor)) => {
-                let floor = floor.map(|w| (Risk::R3, w)).or_else(|| {
-                    has_control_flow(&commands)
+        match words::read(script, true) {
+            Ok(s) => {
+                let floor = s.floor.map(|w| (Risk::R3, w)).or_else(|| {
+                    has_control_flow(&s.commands)
                         .then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
                 });
-                self.worst(commands, floor)
+                self.worst(&s.commands, floor)
             }
             Err(why) => (Risk::R3, why),
         }
     }
 
     fn powershell(&self, script: &str) -> Verdict {
-        static FILTER: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"\{\s*\$_\.\w+\s+-\w+\s+(?:'[^']*'|"[^"$`]*"|[\w.]+)\s*\}"#).expect("static")
-        });
-        static LITERAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"$`]*""#).expect("static"));
-        let s = FILTER.replace_all(script, "FILTER");
-        let s = LITERAL.replace_all(&s, "LITERAL").replace("2>&1", "");
-        if let Some(c) = s.chars().find(|c| "(){}[]&<>$`=@\"'".contains(*c)) {
-            // Still notice high-impact cmdlets inside complex scripts.
-            let high =
-                ["remove-", "stop-computer", "restart-computer", "format-volume", "clear-disk", "invoke-expression"];
-            let l = script.to_lowercase();
-            let r = if high.iter().any(|h| l.contains(h)) { Risk::R4 } else { Risk::R3 };
-            return (r, format!("PowerShell expression ({c}) is not analyzed"));
-        }
+        let commands = match words::read_powershell(script) {
+            Ok(c) => c,
+            Err(c) => {
+                // Still notice high-impact cmdlets inside complex scripts.
+                let high = [
+                    "remove-",
+                    "stop-computer",
+                    "restart-computer",
+                    "format-volume",
+                    "clear-disk",
+                    "invoke-expression",
+                ];
+                let l = script.to_lowercase();
+                let r = if high.iter().any(|h| l.contains(h)) { Risk::R4 } else { Risk::R3 };
+                return (r, format!("PowerShell expression ({c}) is not analyzed"));
+            }
+        };
         const SAFE: &[&str] = &[
             "select-object",
             "select-string",
@@ -473,17 +603,19 @@ impl Classifier<'_> {
             "group-object",
             "resolve-path",
             "select",
-            "sort",
             "where",
             "measure",
             "ft",
             "fl",
         ];
         let mut worst: Verdict = (Risk::R0, "read-only".into());
-        for part in s.split(['|', ';', '\n']) {
-            let words: Vec<String> = part.split_whitespace().map(String::from).collect();
-            let Some(w) = words.first().map(|w| w.to_lowercase()) else { continue };
-            let v = if SAFE.contains(&w.as_str()) || (w.starts_with("get-") && w != "get-credential") {
+        for words in &commands {
+            let w = words[0].text.to_lowercase();
+            // Elsewhere `sort` is the program, which can write.
+            let safe = SAFE.contains(&w.as_str()) || w == "sort" && cfg!(windows);
+            // This one can install.
+            let gets = w.starts_with("get-") && w != "get-credential" && !w.starts_with("get-windowsupdate");
+            let v = if safe || gets {
                 (Risk::R0, "read-only cmdlet".into())
             } else if matches!(w.as_str(), "test-netconnection" | "test-connection" | "resolve-dnsname") {
                 (Risk::R1, format!("{w}: network diagnostic"))
@@ -504,7 +636,7 @@ impl Classifier<'_> {
             } else if w.contains('-') && w.chars().next().is_some_and(char::is_alphabetic) && !w.ends_with(".exe") {
                 (Risk::R3, format!("{w}: not known to be read-only"))
             } else {
-                self.argv(&words[0], &words[1..])
+                self.judge(words)
             };
             if v.0 > worst.0 {
                 worst = v;
@@ -514,25 +646,79 @@ impl Classifier<'_> {
     }
 
     fn cmd(&self, script: &str) -> Verdict {
-        let s = script.to_lowercase().replace("2>&1", "").replace("2>nul", "").replace(">nul", "");
-        let floor = s
-            .chars()
-            .find(|c| "^%()<>!\"".contains(*c))
-            .map(|c| (Risk::R3, format!("cmd syntax ({c}) is not analyzed")));
-        let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect()).collect();
-        self.worst(commands, floor)
+        let (commands, odd) = cmd_words(script);
+        let floor = odd.map(|c| (Risk::R3, format!("cmd syntax ({c}) is not analyzed"))).or_else(|| {
+            // There `/o` names a file to write.
+            let sort = |c: &Vec<Word>| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/'));
+            commands.iter().any(sort).then(|| (Risk::R3, "sort: options are not analyzed".into()))
+        });
+        self.worst(&commands, floor)
     }
 }
 
+/// The commands of a line for `cmd`, and a character that is not followed.
+fn cmd_words(script: &str) -> (Vec<Vec<Word>>, Option<char>) {
+    static NOWHERE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|\s)(?:2>&1|[12]?>\s?nul)(\s|[&|]|$)").expect("static"));
+    let mut s = script.to_lowercase();
+    // Two of them share the space between them.
+    for _ in 0..2 {
+        s = NOWHERE.replace_all(&s, "$1$2").into_owned();
+    }
+    let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect::<Vec<_>>());
+    (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.chars().find(|c| "^%()<>!\"".contains(*c)))
+}
+
+fn plain_words(commands: Vec<Vec<String>>) -> Vec<Vec<Word>> {
+    commands.into_iter().map(|c| c.into_iter().map(Word::plain).collect()).collect()
+}
+
+/// The commands of a script with what is known about their words, as far as it
+/// can be read at all.
+pub fn read(kind: ShellKind, script: &str) -> Script {
+    let commands = match kind {
+        ShellKind::Posix => return words::read(script, true).unwrap_or_default(),
+        ShellKind::PowerShell => words::read_powershell(script).unwrap_or_default(),
+        ShellKind::Cmd => cmd_words(script).0,
+    };
+    Script { commands, ..Default::default() }
+}
+
+/// Where the command begins that `name` runs with these arguments. `None` if
+/// its options are not all known, or if there is no command.
+fn inner(name: &str, o: programs::Options, args: &[Word]) -> Option<usize> {
+    let at = *o.read(args, true).ok()?.operands.first()?;
+    // timeout [options] DURATION COMMAND
+    let at = if name == "timeout" { at + usize::from(args[at].certain()) } else { at };
+    (at < args.len() && !(name == "timeout" && !args[at - 1].certain())).then_some(at)
+}
+
+/// The command inside one that only changes how it runs, if that is certain.
+pub fn unwrapped(command: &[String]) -> Option<&[String]> {
+    let (name, rest) = command.split_first()?;
+    let args: Vec<Word> = rest.iter().map(Word::plain).collect();
+    // `command -v` runs nothing.
+    let at = inner(name, wrapper(name)?, &args)?;
+    Some(&rest[at..])
+}
+
+/// A command of `git` without what stands before the subcommand.
+pub fn git_plain(command: &[String]) -> Option<Vec<String>> {
+    let (name, rest) = command.split_first().filter(|c| base_name(c.0) == "git")?;
+    let args: Vec<Word> = rest.iter().map(Word::plain).collect();
+    let at = git_command(&args).filter(|at| *at > 0)?;
+    Some(std::iter::once(name).chain(&rest[at..]).cloned().collect())
+}
+
 /// The agent may look at its own state but not steer it from the outside.
-fn own_command(args: &[String]) -> Verdict {
-    let a: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).take(2).collect();
+fn own_command(args: &[Word]) -> Verdict {
+    let a: Vec<&str> = args.iter().map(|a| a.text.as_str()).filter(|a| !a.starts_with('-')).take(2).collect();
     let read = matches!(
         a.as_slice(),
         ["version" | "doctor", ..] | ["daemon" | "service", "status"] | [_, "list" | "show" | "logs" | "status"]
     );
     // What follows `run` is a prompt.
-    if read && a[0] != "run" {
+    if read && a[0] != "run" && args.iter().all(|a| !a.open && !a.many) {
         (Risk::R1, format!("{}: read-only command", brand::BIN_NAME))
     } else {
         (Risk::R5, format!("the agent may not operate {} itself", brand::BIN_NAME))
@@ -553,43 +739,15 @@ fn is_root_path(p: &str) -> bool {
     (t.is_empty() && p.starts_with(['/', '\\'])) || (t.len() == 2 && t.ends_with(':')) || p == "--no-preserve-root"
 }
 
-fn curl_is_get(args: &[String]) -> bool {
-    let mut it = args.iter();
-    let mut urls = 0;
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--max-time" | "--connect-timeout" | "-m" | "-w" | "--write-out" | "--retry" | "--retry-delay" => {
-                it.next();
-            }
-            "-o" | "--output" => {
-                if !matches!(it.next().map(String::as_str), Some("/dev/null" | "NUL" | "nul" | "-")) {
-                    return false;
-                }
-            }
-            "--silent" | "--show-error" | "--fail" | "--location" | "--head" | "--include" | "--insecure"
-            | "--compressed" => {}
-            s if s.starts_with("--") => return false,
-            s if s.starts_with('-') => {
-                if !s[1..].chars().all(|c| "sSfLIivk46".contains(c)) {
-                    return false;
-                }
-            }
-            s if s.starts_with('@') || s.starts_with("file:") => return false,
-            _ => urls += 1,
-        }
-    }
-    urls == 1
-}
-
-fn has_control_flow(commands: &[Vec<String>]) -> bool {
+fn has_control_flow(commands: &[Vec<Word>]) -> bool {
     const KEYWORDS: &[&str] = &[
         "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "function", "{",
-        "}", "!", "eval", "exec", "source", ".", "export", "alias", "trap", "set", "unset", "read",
+        "}", "!", "eval", "exec", "source", ".", "export", "alias", "trap", "set", "unset", "read", "fc",
     ];
     commands
         .iter()
         .filter_map(|c| c.first())
-        .any(|w| KEYWORDS.contains(&w.as_str()) || is_assignment(w) || w.contains('$'))
+        .any(|w| KEYWORDS.contains(&w.text.as_str()) || is_assignment(&w.text) || !w.certain() || w.text.contains('$'))
 }
 
 pub fn is_assignment(w: &str) -> bool {
@@ -607,103 +765,9 @@ pub fn rough_split(script: &str) -> Vec<Vec<String>> {
 /// a construct that prevents a low-risk classification.
 #[allow(clippy::type_complexity)]
 pub fn split_posix(script: &str) -> Result<(Vec<Vec<String>>, Option<String>), String> {
-    let mut commands = vec![vec![]];
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut floor = None;
-    let mut it = script.chars().peekable();
-    fn end(commands: &mut [Vec<String>], word: &mut String, in_word: &mut bool) {
-        if *in_word {
-            if let Some(c) = commands.last_mut() {
-                c.push(std::mem::take(word));
-            }
-            *in_word = false;
-        }
-    }
-    while let Some(c) = it.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                loop {
-                    match it.next() {
-                        Some('\'') => break,
-                        Some(c) => word.push(c),
-                        None => return Err("unterminated quote".into()),
-                    }
-                }
-            }
-            '"' => {
-                in_word = true;
-                loop {
-                    match it.next() {
-                        Some('"') => break,
-                        Some('`') => return Err("command substitution".into()),
-                        Some('$') if it.peek() == Some(&'(') => return Err("command substitution".into()),
-                        Some('\\') => word.extend(it.next()),
-                        Some(c) => word.push(c),
-                        None => return Err("unterminated quote".into()),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                match it.next() {
-                    Some('\n') | None => {}
-                    Some(c) => word.push(c),
-                }
-            }
-            '`' => return Err("command substitution".into()),
-            '$' if it.peek() == Some(&'(') => return Err("command substitution".into()),
-            '(' | ')' => return Err("subshell".into()),
-            '#' if !in_word => {
-                while it.peek().is_some_and(|c| *c != '\n') {
-                    it.next();
-                }
-            }
-            '>' | '<' => {
-                // A digit directly before the operator is a descriptor.
-                if in_word && word.chars().all(|c| c.is_ascii_digit()) {
-                    word.clear();
-                    in_word = false;
-                }
-                end(&mut commands, &mut word, &mut in_word);
-                if it.peek() == Some(&'(') || (c == '<' && it.peek() == Some(&'<')) {
-                    return Err("process substitution or here-document".into());
-                }
-                while it.peek().is_some_and(|c| "&>|".contains(*c)) {
-                    it.next();
-                }
-                while it.peek() == Some(&' ') {
-                    it.next();
-                }
-                let mut target = String::new();
-                while it.peek().is_some_and(|c| !c.is_whitespace() && !";|&<>".contains(*c)) {
-                    target.extend(it.next());
-                }
-                if c == '>' && !matches!(target.as_str(), "/dev/null" | "1" | "2") {
-                    floor = Some("writes output to a file".to_string());
-                }
-            }
-            '&' | '|' | ';' | '\n' => {
-                if c == '&' && it.peek() != Some(&'&') {
-                    floor = Some("starts a background job".to_string());
-                }
-                if matches!(c, '&' | '|') && it.peek() == Some(&c) {
-                    it.next();
-                }
-                end(&mut commands, &mut word, &mut in_word);
-                commands.push(vec![]);
-            }
-            c if c.is_whitespace() => end(&mut commands, &mut word, &mut in_word),
-            c => {
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    end(&mut commands, &mut word, &mut in_word);
-    commands.retain(|c| !c.is_empty());
-    Ok((commands, floor))
+    let s = words::read(script, false)?;
+    let text = |c: Vec<Word>| c.into_iter().map(|w| w.text).collect();
+    Ok((s.commands.into_iter().map(text).collect(), s.floor))
 }
 
 #[cfg(test)]
@@ -840,5 +904,429 @@ mod tests {
         assert_eq!(go(&["status", "web-1"]), Risk::R1);
         assert_eq!(go(&["status", "web-1", "--force"]), Risk::R3);
         assert_eq!(go(&["push", "web-1"]), Risk::R3);
+    }
+
+    /// Lines whose effect is hidden from a reader that is less exact than the
+    /// shell, and options that write or run something.
+    const HIDDEN: &[&str] = &[
+        // Quotes and expansion.
+        "echo $'\\'' ; touch p1 #'",
+        "echo $\"x\"",
+        "echo ${x:='$(touch p2)'} ${x@P}",
+        "echo ${x@P}",
+        "echo ${#x}",
+        "echo $[1+1]",
+        "echo $x[1]",
+        "find d1 -{delete,print}",
+        "find . -{exec,ok} touch x \\;",
+        "find . -de{lete,pth}",
+        "sort {-o,x} y",
+        "echo {a,{b,c}}",
+        "echo \u{a0}#; touch p5",
+        "echo \u{3000}#; touch p5",
+        "echo x > 1",
+        "echo x > 2",
+        "echo x 1>1",
+        "echo x &>1",
+        "echo x >&file",
+        "echo x <> file",
+        "cat <$F",
+        "cat < /dev/tcp/host/80",
+        "ls >'a b'",
+        "ls 2>/dev/null2",
+        "ls \\\n> x",
+        // Words that are known only when it runs.
+        "find . $X",
+        "sort $X f",
+        "sort \"$X\"",
+        "cat $FILE",
+        "ping $HOST",
+        "find *",
+        "find -d*",
+        "sort *",
+        "rg x *.c",
+        // Programs with arguments that nobody has seen.
+        "echo touch p6 | xargs env",
+        "echo rm | xargs",
+        "echo . -delete | xargs find",
+        "ls | xargs sort",
+        "ls | xargs -I{} sort {}",
+        "ls | xargs git status",
+        "ls | xargs curl",
+        "ls | xargs --process-slot-var=X cat",
+        "ls | xargs sh -c x",
+        // Numbers and names that shells compute.
+        "test -v 'a[$(touch p3)]'",
+        "[ -v 'a[$(touch p3)]' ]",
+        "test 'a[$(touch p3)]' -eq 0",
+        "[ x -eq 'a[`touch p3`]' ]",
+        "printf -v 'a[$(touch p4)]' x",
+        "printf %d 'a[$(touch p4)]'",
+        "$X -v",
+        // Options that write or run.
+        "sort -uo target src",
+        "sort -no target src",
+        "sort --output=target src",
+        "sort --outp=target src",
+        "sort --compress-program=./x src",
+        "sort -T dir src",
+        "sort src -o target",
+        "uniq - target",
+        "uniq src target",
+        "uniq -c src target",
+        "uniq src *",
+        "find . -fprintf f x",
+        "find . -fls f",
+        "find . -files0-from f",
+        "rg --pre ./x y",
+        "rg --hostname-bin=./x y",
+        "diff --output=x a b",
+        "file -C -m magic",
+        "journalctl --cursor-file=F",
+        "journalctl --vacuum-size=1K",
+        "journalctl --rotate",
+        "ss -D F",
+        "ss -K dst host",
+        "lsof -D bfile",
+        "lspci -O x",
+        "date -s tomorrow",
+        "date 01010000",
+        "dmesg -C",
+        "dmesg -c",
+        "dmesg -n 1",
+        "hostname new",
+        "hostname -F file",
+        "top",
+        "top -d 1",
+        "arch -x86_64 rm x",
+        "env X=1 ls",
+        "env ls",
+        "fc -s",
+        "nslookup",
+        "nslookup -",
+        "ps auxe",
+        "ps eww",
+        "ps -E",
+        "ps -eo environ",
+        "service ../../tmp/x status",
+        "service x restart",
+        "ip -batch f",
+        "ip -b f show",
+        "ip link set x down",
+        "time -o f ls",
+        "time -ao f ls",
+        "nice -n 5 touch x",
+        "nice --unknown ls",
+        "timeout $T ls",
+        "stdbuf -oL touch x",
+        "command touch x",
+        "tree -o f",
+        "tree -Lo 1 f",
+        "tree -R -H . -L 1",
+        "systemctl -H host status x",
+        "systemctl status x -M c",
+        // The configuration of a cluster names programs that run.
+        "kubectl get pods --kubeconfig=./k.yaml",
+        "kubectl --kubeconfig ./k.yaml get pods",
+        "kubectl get pods --server=http://x",
+        "kubectl get --raw /api/v1/x",
+        "kubectl cluster-info dump --output-directory=x",
+        "kubectl get secrets",
+        "kubectl get pods,Secrets",
+        "docker --config x ps",
+        "docker -H tcp://x ps",
+        "docker stats",
+        "docker top c e",
+        // `curl`.
+        "curl -w '%output{/tmp/x}text' http://host",
+        "curl -w @f http://host",
+        "curl -w@f http://host",
+        "curl FILE:///etc/passwd",
+        "curl file:///etc/passwd",
+        "curl File:/etc/passwd",
+        "curl gopher://host/x",
+        "curl ftp.host.com/x",
+        "curl http://169.254.169.254/latest/meta-data/",
+        "curl http://169.254.169.254.nip.io@169.254.169.254/",
+        "curl http://2852039166/",
+        "curl http://0xa9fea9fe/",
+        "curl http://0251.0376.0251.0376/",
+        "curl 169.254.169.254/latest",
+        "curl HTTP://169.254.169.254/",
+        "curl http://[fe80::1]/",
+        "curl http://[::ffff:169.254.169.254]/",
+        "curl http://metadata.google.internal/",
+        "curl http://METADATA.google.internal./",
+        "curl http://host/$NAME",
+        "curl http://host/${NAME}",
+        "curl http://host/{a,b}",
+        "curl http://h*st/",
+        "curl http://host/* -K f",
+        "curl -m 1* http://host/",
+        "curl 'http://host/{a,b}'",
+        "curl 'http://host/[1-9]'",
+        "curl http://user:pass@host/",
+        "curl http://host -K f",
+        "curl -K f http://host",
+        "curl -so f http://host",
+        "curl -sO http://host/x",
+        "curl -d @f http://host",
+        "curl -F a=@f http://host",
+        "curl -H @f http://host",
+        "curl -b f -c g http://host",
+        "curl -x http://p http://host",
+        "curl --unix-socket /run/docker.sock http://x",
+        "curl http://a http://b",
+        "curl -sfo/etc/x http://a",
+        // `git`.
+        "git -c core.fsmonitor=./x status",
+        "git --git-dir=x status",
+        "git --exec-path=x status",
+        "git -C dir commit -m x",
+        "git -C dir -c a=b status",
+        "git grep -O x",
+        "git grep -Oless x",
+        "git grep -nO x",
+        "git grep --open-files-in-pager x",
+        "git grep --open-files=./x y",
+        "git grep --ext-grep x",
+        "git diff --output=f",
+        "git diff --outp=f",
+        "git log --output f",
+        "git diff --ext-diff",
+        "git log --textconv -p",
+        "git log --ext-diff -p",
+        "git log --show-signature",
+        "git diff $X",
+        "git diff *",
+        "git $X",
+        "git worktree add x",
+        "git worktree list x",
+        "git worktree prune",
+        "git config --get http.x.extraheader",
+        "git config a b",
+        "git config --get-regexp .",
+        "git config --unset a",
+        "git config -f x --get a",
+        "git merge-base --unknown a b",
+        "git status --unknown",
+        // `sed`.
+        "sed 'w f' x",
+        "sed '1w f' x",
+        "sed -n '/a/w f' x",
+        "sed 's/a/b/w f' x",
+        "sed 's/a/b/gw f' x",
+        "sed 's/a/touch x/e' x",
+        "sed 's,a,b,e' x",
+        "sed '1e touch x' x",
+        "sed e x",
+        "sed 'r f' x",
+        "sed 'R f' x",
+        "sed 'W f' x",
+        "sed -e p -e 'w f' x",
+        "sed -np -e'w f' x",
+        "sed --expression='w f' x",
+        "sed -f script x",
+        "sed -nf script x",
+        "sed -ni p x",
+        "sed -i.bak p x",
+        "sed --in-place p x",
+        "sed --in-pl p x",
+        "sed '{w f\n}' x",
+        "sed 's/[/]/x/w f/' x",
+        "sed 's/[\\/]w f\\/]/x/' x",
+        "sed 'a\\\nx' x",
+        "sed '/[[:alpha:]/w f' x",
+        "sed $S x",
+        "sed p; touch x",
+        // Which program this is depends on the project.
+        "cargo --version",
+        "npm --version",
+        "./git --version",
+        "node --version x",
+        "python3 --version -c x",
+        "SORT x",
+        "ls.exe",
+    ];
+
+    #[test]
+    fn nothing_hidden_from_the_reader_is_low() {
+        let low: Vec<_> = HIDDEN
+            .iter()
+            .filter(|s| cl().script(ShellKind::Posix, s).0 < Risk::R3)
+            .map(|s| (s, cl().script(ShellKind::Posix, s)))
+            .collect();
+        assert!(low.is_empty(), "{low:#?}");
+    }
+
+    #[test]
+    fn what_people_rely_on_stays_low() {
+        let mut wrong = vec![];
+        for (s, max) in [
+            ("ls | xargs cat", 0),
+            ("ls | xargs -n1 -I{} grep -l x {}", 0),
+            ("find . -name '*.rs' -print0 | xargs -0 grep -n foo", 0),
+            ("find . -type f -name \\*.rs | xargs wc -l", 0),
+            ("find . \\( -name a -o -name b \\) -prune -o -print", 0),
+            ("find crates -maxdepth 2 -not -path './target/*' -newer x", 0),
+            ("find src -name *.rs", 0),
+            ("find $HOME/x -name y", 0),
+            ("ls *.rs", 0),
+            ("cat src/*.rs", 0),
+            ("cat {a,b}.txt", 0),
+            ("head -n 20 file{1..3}", 0),
+            ("cat < file", 0),
+            ("echo \"$X done\"", 0),
+            ("echo $? $$", 0),
+            ("echo $HOME", 0),
+            ("cd ~/x && ls", 0),
+            ("cat 'it'\\''s'", 0),
+            ("grep -E 'a|b' f", 0),
+            ("grep 'x$' f", 0),
+            ("grep -c '${x}' f", 0),
+            ("ls 2>&1 >/dev/null", 0),
+            ("ls &>/dev/null; pwd", 0),
+            ("sort -t: -k2,2n -u f", 0),
+            ("sort -rn | uniq -c | sort -rn | head", 0),
+            ("uniq -c f", 0),
+            ("sort ./*", 0),
+            ("rg -n --glob '*.rs' foo src", 0),
+            ("rg -n foo -- *.c", 0),
+            ("diff -u a b", 0),
+            ("diff -r --brief a b", 0),
+            ("file x", 0),
+            ("test -f x && echo yes || echo no", 0),
+            ("[ -d x ] && [ 3 -lt 4 ]", 0),
+            ("[ \"$X\" = y ]", 0),
+            ("printf '%s\\n' \"$X\"", 0),
+            ("date +%Y-%m-%d", 0),
+            ("date -u -d '1 day ago' +%s", 0),
+            ("journalctl -u app --since '1 hour ago' --no-pager -n 50", 0),
+            ("journalctl -xeu app", 0),
+            ("dmesg -T | tail", 0),
+            ("ss -tlnp", 0),
+            ("lsof -i :8080", 0),
+            ("lsof -nP -iTCP:8080 -sTCP:LISTEN", 0),
+            ("ps aux", 0),
+            ("ps -ef", 0),
+            ("ps -eo pid,comm,pcpu --sort=-pcpu", 0),
+            ("ps -p 12 -o pid=,args=", 0),
+            ("top -bn1 | head -20", 0),
+            ("top -b -n 1", 0),
+            ("ip a", 0),
+            ("ip -br addr show dev eth0", 0),
+            ("ip route get 1.1.1.1", 0),
+            ("service nginx status", 0),
+            ("systemctl status nginx --no-pager -l", 0),
+            ("systemctl --failed", 0),
+            ("systemctl list-units --type=service --state=running", 0),
+            ("nice -n 5 ls", 0),
+            ("time ls", 0),
+            ("command -v node", 0),
+            ("timeout -k 1 5s ls", 0),
+            ("docker ps -a", 1),
+            ("docker logs --tail 100 -f c", 1),
+            ("docker stats --no-stream", 1),
+            ("kubectl get pods -A -o wide", 1),
+            ("kubectl -n x logs deploy/y --tail=50", 1),
+            ("kubectl --context c get nodes", 1),
+            ("kubectl rollout status deploy/x", 1),
+            ("curl -s https://example.com/a?b=c", 1),
+            ("curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/", 1),
+            ("curl localhost:8080/health", 1),
+            ("curl HTTP://example.com", 1),
+            ("curl -I http://127.0.0.1/", 1),
+            ("curl -L http://10.0.0.1/", 1),
+            ("git -C dir status", 1),
+            ("git --no-pager log --oneline -5", 1),
+            ("git --no-pager -C dir diff --stat", 1),
+            ("git diff HEAD~1 -- src/*.rs", 1),
+            ("git log -p -S'foo' --since='1 week'", 1),
+            ("git log --format='%h %s' --graph --all", 1),
+            ("git show HEAD:src/x.rs", 1),
+            ("git grep -n foo -- '*.rs'", 1),
+            ("git rev-list --count HEAD", 1),
+            ("git merge-base main HEAD", 1),
+            ("git rev-parse --show-toplevel --abbrev-ref HEAD", 1),
+            ("git ls-files --others --exclude-standard", 1),
+            ("git blame -L 1,5 x", 1),
+            ("git worktree list --porcelain", 0),
+            ("git config --get user.name", 0),
+            ("git status -sb", 1),
+            ("git --version", 0),
+            ("tree -L 2 -a", 0),
+            ("tree -I 'target|node_modules' src", 0),
+            ("sed -n '1,20p' f", 0),
+            ("sed -n 5p f", 0),
+            ("sed 's/a/b/g' f", 0),
+            ("sed -E 's|([a-z]+)/x|\\1|' f", 0),
+            ("sed -e 's/^ *//' -e '/^$/d'", 0),
+            ("sed -n '/start/,/end/p' f", 0),
+            ("sed '$d' f", 0),
+            ("sed 's/[[:space:]]*$//' f", 0),
+            ("node --version", 0),
+            ("python3 --version", 0),
+        ] {
+            let v = cl().script(ShellKind::Posix, s);
+            if v.0 != Risk::new(max) {
+                wrong.push(format!("{s}: {} {}", v.0, v.1));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn quotes_hide_nothing_in_other_shells() {
+        use ShellKind::*;
+        for (k, s, min) in [
+            (PowerShell, "sort.exe '/o' x y", 3),
+            (PowerShell, "sort.exe \"/o\" x y", 3),
+            (PowerShell, "find . '-delete'", 3),
+            (PowerShell, "git diff '--output=x'", 3),
+            (PowerShell, "git diff \"--output=x\"", 3),
+            (PowerShell, "'x' | Remove-Item", 4),
+            (PowerShell, "Get-Content \u{2018}a\u{2019}; x", 3),
+            (PowerShell, "Get-Content \"$(rm x)\"", 3),
+            (PowerShell, "Get-Content a\u{a0}b", 3),
+            (PowerShell, "git --% status", 3),
+            (PowerShell, "ls # x\nrm y", 3),
+            (PowerShell, "Get-WindowsUpdate -Install", 3),
+            (PowerShell, "Get-Credential", 3),
+            (Cmd, "sort x /O y", 3),
+            (Cmd, "sort x /o y", 3),
+            (Cmd, "dir >nulx", 3),
+            (Cmd, "dir 2>nul.txt", 3),
+            (Cmd, "echo x>nul & del y", 3),
+            (Cmd, "dir & echo x 2>&1y", 3),
+        ] {
+            let v = cl().script(k, s);
+            assert!(v.0 >= Risk::new(min), "{s}: {} {}", v.0, v.1);
+        }
+        for (k, s) in [
+            (PowerShell, "Get-Content 'it''s' | Select-String \"a b\""),
+            (PowerShell, "Get-ChildItem *.log 2>&1 | Measure-Object"),
+            (Cmd, "dir >nul 2>&1"),
+            (Cmd, "findstr x f 2>nul"),
+        ] {
+            assert_eq!(cl().script(k, s).0, Risk::R0, "{s}: {}", cl().script(k, s).1);
+        }
+    }
+
+    #[test]
+    fn a_rule_of_the_operator_lowers_only_certain_words() {
+        let rule = |program: &str, risk: &str| CommandRule {
+            program: program.into(),
+            args: vec!["*".into()],
+            any_args: true,
+            risk: risk.into(),
+        };
+        let rules = [rule("deploy", "R1"), rule("cat", "R4")];
+        let c = Classifier { rules: &rules, restricted_network: false };
+        let go = |s: &str| c.script(ShellKind::Posix, s).0;
+        assert_eq!(go("deploy status"), Risk::R1);
+        assert_eq!(go("deploy $X"), Risk::R3);
+        assert_eq!(go("ls | xargs deploy x"), Risk::R3);
+        // To raise it needs no certainty.
+        assert_eq!(go("cat $X"), Risk::R4);
     }
 }

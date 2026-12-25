@@ -15,7 +15,7 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Cloud metadata services live on link-local addresses and hand out
 /// credentials, so those are never reachable.
-fn forbidden(ip: IpAddr) -> bool {
+pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => v.is_link_local() || v.is_broadcast() || v.is_multicast() || v.is_unspecified(),
         IpAddr::V6(v) => {
