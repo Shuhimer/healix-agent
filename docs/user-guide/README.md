@@ -285,6 +285,9 @@ to every other request; `agent.auto_title: false` avoids those for titles.
 
 ### When the model does not answer
 
+For Chat Completions, HEALIX discards tool calls if the response ends early,
+is filtered or reaches the output limit.
+
 After a lost connection, an overload or a rate limit the request is repeated up
 to ten times, with pauses that double from half a second to a minute, or as long
 as the service asks for. Each one is shown. Then the next model in

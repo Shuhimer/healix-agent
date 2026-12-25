@@ -13,6 +13,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   verification. Schedules respect interrupted and cancelled tasks.
 - The daemon saves a due time and its run together. A stale queue entry cannot start a
   disabled or edited schedule.
+- Chat Completions discards tool calls from interrupted, filtered or truncated answers.
 
 ## [0.1.4] - 2026-12-24
 
