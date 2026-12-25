@@ -18,8 +18,8 @@ Documents only ask; GitHub enforces. Settings → Rules → Rulesets → New bra
 default branch:
 
 - Restrict deletions, and block force pushes.
-- Require a pull request before merging, with 1 approval. Dismiss approvals when new
-  commits are pushed. Allow squash as the only way to merge.
+- Require a pull request before merging, with 0 approvals for now (see below). Allow squash as
+  the only way to merge.
 - Require these status checks: `lint`, `test (ubuntu-24.04)`, `test (ubuntu-24.04-arm)`,
   `test (windows-2025)`, `test (windows-11-arm)`, `dashboard-scale`, `Real SSH and Kubernetes`,
   `package / linux-x86_64`, `package / linux-aarch64`, `package / windows-x86_64`,
@@ -29,8 +29,10 @@ Leave out the three jobs for macOS, because there is not always a machine, and `
 can fail because of a report about a library on any day. Look at them by eye.
 
 GitHub does not let people approve their own pull request, nor those that an agent opened with
-their account. **As long as there is only one person**, turn the rule on without the approval, or allow
-the administrator to bypass it.
+their account. **As long as one account is used**, the number of approvals has to be 0, or nothing can be
+merged. With the second account set it to 1, dismiss approvals when new commits are pushed, and
+take the paragraph about one account out of [CONTRIBUTING.md](../../CONTRIBUTING.md), its Korean
+version and [AGENTS.md](../../AGENTS.md).
 
 ## Other settings
 

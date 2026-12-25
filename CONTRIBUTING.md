@@ -37,6 +37,10 @@ same; what only agents need is in [AGENTS.md](AGENTS.md).
    template asks what was tested and what was not.
 6. **CI passes and one other person approves.** The approval of an AI agent does not count, and
    whoever started an agent is the author of its work and does not approve it.
+
+   **For now one GitHub account is used**, and GitHub lets nobody approve their own pull
+   request. Until there is a second one, the owner reads the pull request and merges it when CI has
+   passed; the approval is left out, nothing else.
 7. **Squash and merge.** The title of the pull request becomes the commit in
    `main`: say what changes, as in "Show the branch in the status line". Delete the branch.
 

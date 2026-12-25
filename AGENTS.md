@@ -41,7 +41,8 @@ everything else is.
 - Do not change the user's git state, publish releases or contact real systems
   to test something.
 - Nothing goes to `main` but through a pull request that passed CI and that a person other than its
-  author approved. An agent neither approves nor bypasses this.
+  author approved. While one GitHub account is used, the owner merges instead of the approval.
+  An agent neither approves nor merges by itself.
 
 ## Several at once
 
