@@ -42,11 +42,35 @@ struct Child {
     session: Arc<Session>,
     cancel: CancellationToken,
     queue: Vec<String>,
+    /// The conversation of a person or a schedule that it works for in the end.
+    root: String,
+    /// Its parent has its result.
+    told: bool,
 }
 
 #[derive(Default)]
 pub struct Subagents {
     children: Mutex<BTreeMap<String, Child>>,
+    /// Held while one is counted and begins, so that no others come between.
+    begin: Mutex<()>,
+}
+
+/// The session at the top of those that started this one.
+fn root(rt: &Runtime, session: &Session) -> Result<String> {
+    let mut id = session.id.clone();
+    for _ in 0..session.depth {
+        match rt.sessions.get(&id)?.parent_id {
+            Some(up) => id = up,
+            None => break,
+        }
+    }
+    Ok(id)
+}
+
+impl Child {
+    fn is_news(&self, parent: &str) -> bool {
+        !self.told && self.status.parent == parent && self.status.state != "running"
+    }
 }
 
 /// Passes approvals to the parent's operator but keeps the child's text out of
@@ -120,10 +144,9 @@ impl Subagents {
         if parent.depth >= MAX_DEPTH {
             bail!("subagents cannot be nested deeper than {MAX_DEPTH} levels");
         }
-        let running = self.map().values().filter(|c| c.status.state == "running").count();
-        if running >= rt.config.agent.max_subagents {
-            bail!("{running} subagents are already running; wait for one to finish");
-        }
+        let root = root(rt, parent)?;
+        let _begin = self.begin.lock().unwrap_or_else(|e| e.into_inner());
+        self.room(rt, &root)?;
         // Of a parent that plans, the child stays read-only for good.
         let given = Given::new(rt, parent, described.as_ref())?;
         let info = rt.sessions.create_with(crate::session::NewSession {
@@ -154,13 +177,22 @@ impl Subagents {
             ..Default::default()
         };
         ui.event(AgentEvent::Agent { status: status.clone() });
-        let child = Child { status: status.clone(), session: session.clone(), cancel: cancel.clone(), queue: vec![] };
+        let child = Child {
+            status: status.clone(),
+            session: session.clone(),
+            cancel: cancel.clone(),
+            queue: vec![],
+            root,
+            told: false,
+        };
         {
             let mut map = self.map();
-            let done: Vec<String> =
-                map.iter().filter(|(_, c)| c.status.state != "running").map(|(k, _)| k.clone()).collect();
+            let mut done: Vec<(bool, String)> =
+                map.iter().filter(|(_, c)| c.status.state != "running").map(|(k, c)| (!c.told, k.clone())).collect();
+            // First those whose result nobody waits for.
+            done.sort();
             if done.len() >= KEEP_FINISHED {
-                map.remove(&done[0]);
+                map.remove(&done[0].1);
             }
             map.insert(id.clone(), child);
         }
@@ -172,6 +204,61 @@ impl Subagents {
             ui.event(AgentEvent::Notice { message: n.clone() });
         }
         Ok((status, notes))
+    }
+
+    /// Whether one more may run for this conversation.
+    fn room(&self, rt: &Runtime, root: &str) -> Result<()> {
+        let map = self.map();
+        let running = || map.values().filter(|c| c.status.state == "running");
+        let (ours, all) = (running().filter(|c| c.root == root).count(), running().count());
+        if ours >= rt.config.agent.max_subagents {
+            bail!("{ours} subagents of this session are already running; wait for one to finish");
+        }
+        if all >= rt.config.agent.max_subagents_total {
+            bail!(
+                "{all} subagents are running for all sessions together, and no more are allowed; do this part yourself \
+                 or try again later"
+            );
+        }
+        Ok(())
+    }
+
+    /// The results of subagents that have finished and of which their parent
+    /// has not heard, each once. It is told; it does not have to ask.
+    pub(crate) fn news(&self, parent: &Session, max: usize) -> Vec<String> {
+        let mut map = self.map();
+        let mut new: Vec<&mut Child> = map.values_mut().filter(|c| c.is_news(&parent.id)).collect();
+        let max = max / new.len().max(1);
+        new.sort_by(|a, b| a.status.updated_at.cmp(&b.status.updated_at));
+        let tell = |c: &mut Child| {
+            c.told = true;
+            let s = &c.status;
+            let (text, cut) = healix_core::text::truncate_middle(s.result.trim(), max);
+            let what = if s.state == "cancelled" { "was cancelled" } else { &s.state };
+            let more = if cut { " It is shortened here; agent_status has all of it." } else { "" };
+            let role = healix_core::text::fit(&s.role, 60);
+            let body = if text.is_empty() {
+                "It left no result.".into()
+            } else {
+                format!("Its result:{more}\n{}", crate::prompt::untrusted(&format!("subagent {}", s.id), &text))
+            };
+            format!("your subagent {} ({role}) has finished: {what}. {body}", s.id)
+        };
+        new.into_iter().map(tell).collect()
+    }
+    pub(crate) fn has_news(&self, parent: &Session) -> bool {
+        self.map().values().any(|c| c.is_news(&parent.id))
+    }
+
+    /// `caller` has just got these results by asking.
+    pub(crate) fn told(&self, caller: &Session, results: &[AgentStatus]) {
+        let mut map = self.map();
+        for r in results.iter().filter(|r| r.parent == caller.id && r.state != "running") {
+            // Not if it has done something else since.
+            if let Some(c) = map.get_mut(&r.id).filter(|c| c.status.updated_at == r.updated_at) {
+                c.told = true;
+            }
+        }
     }
 
     fn drive(
@@ -261,6 +348,9 @@ impl Subagents {
         text: &str,
     ) -> Result<AgentStatus> {
         self.own(rt, parent, id)?;
+        let root = root(rt, parent)?;
+        let _begin = self.begin.lock().unwrap_or_else(|e| e.into_inner());
+        let room = self.room(rt, &root);
         let mut map = self.map();
         // The caller may have been opened anew since it started this one.
         let mut at = id.to_string();
@@ -280,6 +370,8 @@ impl Subagents {
         if c.cancel.is_cancelled() {
             bail!("subagent {id} was cancelled");
         }
+        room?;
+        c.told = false;
         c.status.state = "running".into();
         c.status.result.clear();
         let (session, cancel, status) = (c.session.clone(), c.cancel.clone(), c.status.clone());

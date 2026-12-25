@@ -4,6 +4,7 @@ use crate::external::External;
 use crate::grants::Op;
 use crate::mcp::Mcp;
 use crate::policy::{Assessment, Decision, PolicyEngine, READ_ONLY, Risk};
+use crate::repeats::Repeats;
 use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
@@ -20,7 +21,7 @@ use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopRea
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -158,6 +159,19 @@ fn refusal(reason: &str, s: &Session) -> String {
 /// writes next belongs to that answer.
 pub const CUT: &str = "your output reached the length limit and was cut off. Continue, in smaller steps.";
 
+/// What the model is told behind an answer that somebody interrupted.
+const INTERRUPTED: &str = "this answer was interrupted before it was complete, so what follows in it was never said.";
+
+/// What the model is told of calls that the output limit has cut.
+fn dropped(tools: &[String]) -> String {
+    let names: Vec<String> = tools.iter().map(|n| format!("`{}`", text::fit(n, 64))).collect();
+    format!(
+        "your call to {} was cut off by the output limit and was NOT executed. The same call would be cut off again: \
+         make it smaller, for example by writing the beginning of a file and adding the rest with edit.",
+        names.join(", ")
+    )
+}
+
 impl Runtime {
     pub fn new(config: Config, paths: Paths, db: Db) -> Result<Arc<Self>> {
         let rt = Self {
@@ -268,7 +282,7 @@ impl Runtime {
         if s.depth == 0 && !input.is_empty() {
             s.live().turn = Some(crate::session::Turn::new(&new_id("turn"), &s.id, input));
         }
-        self.mcp.connect_all(self, &s.workspace).await;
+        self.mcp.connect_all(self, &s.workspace, cancel).await;
         crate::a2a::offer(self);
         let r = self.run_loop(task, s, ui, cancel).await;
         if let Err(e) = &r {
@@ -365,7 +379,9 @@ impl Runtime {
             cached_tokens: 0,
             model: String::new(),
         };
-        let mut repeats: HashMap<String, u32> = HashMap::new();
+        let mut repeats = Repeats::new(cfg.max_identical_calls);
+        // Input that the service had in its cache is no new work.
+        let mut fresh = 0;
         let (mut overflow, mut continued, mut held) = (0, 0, 0);
         context::begin(s);
         let (mut told, mut bare) = (false, false);
@@ -390,7 +406,7 @@ impl Runtime {
             }
             let limit = if out.steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
                 Some(StopKind::StepBudget)
-            } else if out.input_tokens + out.output_tokens >= cfg.max_turn_tokens || self.over_budget(s)? {
+            } else if fresh >= cfg.max_turn_tokens || self.over_budget(s)? {
                 Some(StopKind::TokenBudget)
             } else if started.elapsed().saturating_sub(s.live().waited)
                 >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs))
@@ -402,14 +418,19 @@ impl Runtime {
                 None
             };
             self.checkpoint(s, "model", out.steps)?;
-            if limit.is_none() {
-                self.join(task, s, &ui, cancel).await;
+            if limit.is_none() && self.join(task, s, &ui, cancel).await {
+                repeats.news();
             }
             match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
                 Err(e) => return Err(e),
+            }
+            let found = self.subagents.news(s, self.config.agent.max_result_bytes);
+            if !found.is_empty() {
+                repeats.news();
+                s.live().inbox.extend(found);
             }
             let inbox = std::mem::take(&mut s.live().inbox);
             for n in inbox {
@@ -420,10 +441,13 @@ impl Runtime {
                 && !told
             {
                 told = true;
-                let m = format!(
+                let mut m = format!(
                     "the {l:?} limit of this turn is reached and no more tools can run. State what was done, \
                      what was verified, what remains and the next step."
                 );
+                if self.goes_on(s, l).is_some() {
+                    m.push_str(" Nothing has failed: the operator can go on from here with another message.");
+                }
                 self.sessions.append(&s.id, &Message::notice(&m))?;
             }
             // Requests only ever grow at their end. Whatever stands before is
@@ -457,23 +481,40 @@ impl Runtime {
             };
             let fell = Arc::new(AtomicBool::new(false));
             let (sink_ui, sink_fell) = (ui.clone(), fell.clone());
+            let partial = Arc::new(Mutex::new(String::new()));
+            let written = partial.clone();
+            let void = move || written.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let written = partial.clone();
             let sink = move |e: StreamEvent| match e {
-                StreamEvent::Text(delta) => sink_ui.event(AgentEvent::Text { delta }),
+                StreamEvent::Text(delta) => {
+                    written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
+                    sink_ui.event(AgentEvent::Text { delta });
+                }
                 StreamEvent::ToolCall(_) => {}
                 StreamEvent::Retry { reason, delay, attempt, max } => {
+                    void();
                     sink_ui.event(AgentEvent::TextReset);
                     let message = format!("{reason}; retry {attempt} of {max} in {:.1}s", delay.as_secs_f64());
                     sink_ui.event(AgentEvent::Notice { message });
                 }
                 StreamEvent::Fallback { from, to } => {
                     sink_fell.store(true, Relaxed);
+                    void();
                     sink_ui.event(AgentEvent::TextReset);
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
             let mut resp = match self.router.chat(task, req, &sink, cancel).await {
                 Ok(r) => r,
-                Err(ProviderError::Cancelled) => continue,
+                Err(ProviderError::Cancelled) => {
+                    // The person has seen it and may speak of it.
+                    let text = std::mem::take(&mut *partial.lock().unwrap_or_else(|e| e.into_inner()));
+                    if !text.trim().is_empty() {
+                        self.sessions.append(&s.id, &Message::assistant(&redact(text.trim_end())))?;
+                        self.sessions.append(&s.id, &Message::notice(INTERRUPTED))?;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     // The router has already asked a fallback without images,
                     // and what that one refuses says nothing about this model.
@@ -549,6 +590,7 @@ impl Runtime {
             out.output_tokens += resp.usage.output;
             out.model = resp.model.clone();
             out.cached_tokens += resp.usage.cached;
+            fresh += resp.usage.input.saturating_sub(resp.usage.cached) + resp.usage.output;
             self.sessions.add_usage(&s.id, &resp.model, &resp.usage)?;
             ui.event(AgentEvent::Usage {
                 model: resp.model.clone(),
@@ -582,7 +624,16 @@ impl Runtime {
             out.text = resp.text.clone();
             if let Some(l) = limit {
                 out.stop = l;
+                if let Some(message) = self.goes_on(s, l) {
+                    ui.event(AgentEvent::Notice { message });
+                }
                 return Ok(out);
+            }
+            if resp.stop == StopReason::Length && !resp.dropped.is_empty() {
+                self.sessions.append(&s.id, &Message::notice(&dropped(&resp.dropped)))?;
+            }
+            if resp.stop != StopReason::Length {
+                continued = 0;
             }
             if resp.stop == StopReason::Length && continued < 3 {
                 continued += 1;
@@ -597,6 +648,11 @@ impl Runtime {
             if calls.is_empty() {
                 // Somebody added something while the last answer was written.
                 if self.join(task, s, &ui, cancel).await {
+                    repeats.news();
+                    continue;
+                }
+                // Or a subagent has finished meanwhile.
+                if self.subagents.has_news(s) {
                     continue;
                 }
                 if held < 3 {
@@ -639,6 +695,23 @@ impl Runtime {
                 out.stop = StopKind::Loop;
             }
         }
+    }
+
+    /// What a person reads who can simply go on after this limit. Work that
+    /// nobody follows ends there, as does what goes round in a circle.
+    fn goes_on(&self, s: &Session, l: StopKind) -> Option<String> {
+        if s.depth > 0 || !s.live().turn.as_ref().is_some_and(|t| t.attended) {
+            return None;
+        }
+        let cfg = &self.config.agent;
+        let (key, n) = match l {
+            StopKind::StepBudget => ("limit.steps", u64::from(s.settings.max_steps.unwrap_or(cfg.max_steps))),
+            StopKind::TimeBudget => ("limit.seconds", s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs)),
+            // The budget of a session stays used up.
+            StopKind::TokenBudget if s.settings.token_budget.is_none() => ("limit.tokens", cfg.max_turn_tokens),
+            _ => return None,
+        };
+        Some(Said::new(key).with("n", n).text(self.config.language.interface()))
     }
 
     /// What this work went on without. A hook that wants it done cannot have it.
@@ -705,11 +778,10 @@ impl Runtime {
         calls: Vec<ToolCall>,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
-        repeats: &mut HashMap<String, u32>,
+        repeats: &mut Repeats,
     ) -> Result<bool> {
         let mut looping = false;
         let mut batch: Vec<Prepared> = vec![];
-        let max = self.config.agent.max_identical_calls;
         s.live().calls = calls.len();
         // What was thought of together with a plan does not know the answer.
         let mut proposed = false;
@@ -719,16 +791,9 @@ impl Runtime {
                 batch.push(Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) });
                 continue;
             }
-            let key = format!("{} {}", call.name, call.arguments);
-            let n = repeats.entry(key).or_default();
-            *n += 1;
-            looping |= *n > max * 2;
-            let p = if *n > max {
-                let m = format!(
-                    "This exact call was already made {} times in this turn. Its result will not change by repeating it. \
-                     Use a different approach, or finish and report.",
-                    *n - 1
-                );
+            let again = repeats.next(&call.name, &call.arguments);
+            looping |= again.hopeless;
+            let p = if let Some(m) = again.refused {
                 Prepared { call, outcome: Prep::Answer(ToolOutput::text(m).error(true)) }
             } else {
                 // Finish pending reads first if this one may prompt or change something.
@@ -737,7 +802,7 @@ impl Runtime {
                     !t.in_order && call.arguments.is_object() && !t.assessment(&call.arguments, &ctx).mutates
                 });
                 if !quiet {
-                    self.flush(s, &mut batch, ui, cancel).await?;
+                    self.flush(s, &mut batch, repeats, ui, cancel).await?;
                 }
                 self.prepare(s, call, ui, cancel).await?
             };
@@ -745,10 +810,10 @@ impl Runtime {
             let alone = matches!(&p.outcome, Prep::Run { mutates, tool, .. } if *mutates || tool.in_order);
             batch.push(p);
             if alone || batch.len() >= self.config.agent.max_parallel_tools {
-                self.flush(s, &mut batch, ui, cancel).await?;
+                self.flush(s, &mut batch, repeats, ui, cancel).await?;
             }
         }
-        self.flush(s, &mut batch, ui, cancel).await?;
+        self.flush(s, &mut batch, repeats, ui, cancel).await?;
         Ok(looping)
     }
 
@@ -1097,10 +1162,15 @@ impl Runtime {
         self: &Arc<Self>,
         s: &Arc<Session>,
         batch: &mut Vec<Prepared>,
+        repeats: &mut Repeats,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let work = std::mem::take(batch).into_iter().map(|p| async move {
+            let ran = match &p.outcome {
+                Prep::Run { mutates, .. } => Some(*mutates),
+                Prep::Answer(_) => None,
+            };
             let out = match p.outcome {
                 Prep::Answer(o) => o,
                 Prep::Run { tool, exec_id, summary, granted, .. } => {
@@ -1121,15 +1191,18 @@ impl Runtime {
                             diff: false,
                             duration_ms: 0,
                         });
-                        return Ok((p.call, ToolOutput::text(why).error(true)));
+                        return Ok((p.call, ToolOutput::text(why).error(true), None));
                     }
                     self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await?
                 }
             };
-            Ok::<_, anyhow::Error>((p.call, out))
+            Ok::<_, anyhow::Error>((p.call, out, ran))
         });
         for r in futures::future::join_all(work).await {
-            let (call, out) = r?;
+            let (call, out, ran) = r?;
+            if let Some(mutates) = ran {
+                repeats.done(&call.name, &call.arguments, mutates, !out.is_error, &out.text);
+            }
             self.sessions.append(
                 &s.id,
                 &Message::Tool { call_id: call.id, name: call.name, content: out.text, is_error: out.is_error },

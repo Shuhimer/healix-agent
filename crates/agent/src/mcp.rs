@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use healix_core::config::{McpServerConfig, parse_risk};
 use healix_core::i18n::Said;
 use healix_core::mcp_json;
+use healix_core::redact::{MASK, redact};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 type Client = RunningService<RoleClient, ()>;
 
@@ -66,8 +68,40 @@ pub struct Mcp {
     slots: RwLock<BTreeMap<Key, Arc<Slot>>>,
 }
 
+/// What is started or contacted, for everybody who may look. The settings may
+/// hold a key in an argument or in an address.
 fn target(c: &McpServerConfig) -> String {
-    if c.command.is_empty() { c.url.clone() } else { c.command.join(" ") }
+    let secret = |name: &str| {
+        let n = name.to_lowercase();
+        ["token", "secret", "password", "passwd", "key", "credential", "auth"].iter().any(|s| n.contains(s))
+    };
+    let mut out = vec![];
+    // Whether the argument before is an option that announces a secret.
+    let mut hide = false;
+    for a in &c.command {
+        let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
+        out.push(match value {
+            _ if hide && !a.starts_with('-') => MASK.into(),
+            _ if a.contains("://") && !a.contains(char::is_whitespace) => shown_url(a),
+            Some(_) if secret(name) => format!("{name}={MASK}"),
+            _ => a.clone(),
+        });
+        hide = value.is_none() && a.starts_with('-') && secret(name);
+    }
+    redact(&if c.command.is_empty() { shown_url(&c.url) } else { out.join(" ") })
+}
+
+/// An address without the parts that may be a secret.
+fn shown_url(s: &str) -> String {
+    // It may stand behind the name of an option.
+    let at = s.find("://").map_or(0, |i| s[..i].rfind('=').map_or(0, |e| e + 1));
+    let Ok(u) = reqwest::Url::parse(&s[at..]) else { return MASK.into() };
+    let path: Vec<&str> = u.path().split('/').map(|p| if p.len() > 15 { "…" } else { p }).collect();
+    let port = u.port().map_or(String::new(), |p| format!(":{p}"));
+    let user = if u.username().is_empty() { "" } else { "…@" };
+    let query = if u.query().is_some() { "?…" } else { "" };
+    let host = u.host_str().unwrap_or("");
+    format!("{}{}://{user}{host}{port}{}{query}", &s[..at], u.scheme(), path.join("/"))
 }
 
 /// Where the answer to an entry of a project is kept.
@@ -213,8 +247,24 @@ impl Mcp {
         Ok(().serve(t).await?)
     }
 
+    /// The same as `connect`, until somebody cancels it. That is no fault of the
+    /// server, so the next one who needs it tries at once.
+    async fn client(
+        &self,
+        rt: &Runtime,
+        workspace: &Path,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Client>> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled before MCP server {name} was connected; nothing was asked of it"),
+            r = self.connect(rt, workspace, name, false) => r,
+        }
+    }
+
     /// Return a live connection, reconnecting with backoff if necessary.
-    async fn client(&self, rt: &Runtime, workspace: &Path, name: &str, now: bool) -> Result<Arc<Client>> {
+    async fn connect(&self, rt: &Runtime, workspace: &Path, name: &str, now: bool) -> Result<Arc<Client>> {
         let ((scope, _), slot) = self.find(workspace, name)?;
         let cfg = &slot.cfg;
         let mut s = slot.server.lock().await;
@@ -260,7 +310,9 @@ impl Mcp {
             Err(e) => {
                 s.failures += 1;
                 s.retry_at = Some(Instant::now() + Duration::from_secs(2u64.pow(s.failures.min(8))));
-                let error = healix_core::redact::redact(&format!("{e:#}"));
+                let error = format!("{e:#}");
+                let error = if cfg.url.is_empty() { error } else { error.replace(&cfg.url, &shown_url(&cfg.url)) };
+                let error = redact(&error);
                 s.error = Some(error.clone());
                 s.said = e.downcast_ref::<Said>().filter(|_| error == format!("{e:#}")).cloned();
                 // The two faults that a person can correct have their own words.
@@ -279,12 +331,12 @@ impl Mcp {
     }
 
     /// Connect to every server that is not connected yet; failures are only logged.
-    pub async fn connect_all(&self, rt: &Runtime, workspace: &Path) {
+    pub async fn connect_all(&self, rt: &Runtime, workspace: &Path, cancel: &CancellationToken) {
         self.sync(rt, workspace);
         let slots = self.slots();
         let names = slots.keys().filter(|k| k.0.is_none() || k.0.as_deref() == Some(workspace));
         let all = names.map(|k| async move {
-            if let Err(e) = self.client(rt, workspace, &k.1, false).await {
+            if let Err(e) = self.client(rt, workspace, &k.1, cancel).await {
                 tracing::warn!("{e:#}");
             }
         });
@@ -294,7 +346,7 @@ impl Mcp {
     /// Start or contact one server now, for a person who wants to see it work.
     pub async fn test(&self, rt: &Runtime, workspace: &Path, name: &str) -> Result<Vec<String>> {
         self.sync(rt, workspace);
-        let c = self.client(rt, workspace, name, true).await?;
+        let c = self.connect(rt, workspace, name, true).await?;
         Ok(c.list_all_tools().await?.into_iter().map(|t| t.name.to_string()).collect())
     }
 
@@ -305,14 +357,23 @@ impl Mcp {
         server: &str,
         tool: &str,
         args: Value,
+        cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
-        let c = self.client(rt, workspace, server, false).await?;
+        let c = self.client(rt, workspace, server, cancel).await?;
         let mut p = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(o) = args {
             p = p.with_arguments(o);
         }
         // Not retried: the server may have acted before the connection broke.
-        let v = serde_json::to_value(c.call_tool(p).await?)?;
+        // Ended early, the request tells the server that nobody waits for it.
+        let r = tokio::select! {
+            r = c.call_tool(p) => r?,
+            _ = cancel.cancelled() => bail!(
+                "cancelled while waiting for MCP server {server}. It may have carried out {tool} already; look before \
+                 you call it again."
+            ),
+        };
+        let v = serde_json::to_value(r)?;
         let mut text: Vec<String> = vec![];
         for b in v["content"].as_array().into_iter().flatten() {
             text.push(match b["type"].as_str() {
@@ -334,14 +395,28 @@ impl Mcp {
         Ok(ToolOutput::external(text.join("\n")).error(v["isError"] == true))
     }
 
-    pub async fn resources(&self, rt: &Runtime, workspace: &Path, server: &str) -> Result<Value> {
-        Ok(serde_json::to_value(self.client(rt, workspace, server, false).await?.list_all_resources().await?)?)
+    pub async fn resources(
+        &self,
+        rt: &Runtime,
+        workspace: &Path,
+        server: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value> {
+        let c = self.client(rt, workspace, server, cancel).await?;
+        Ok(serde_json::to_value(until(cancel, c.list_all_resources()).await??)?)
     }
 
-    pub async fn read_resource(&self, rt: &Runtime, workspace: &Path, server: &str, uri: &str) -> Result<String> {
-        let v = serde_json::to_value(
-            self.client(rt, workspace, server, false).await?.read_resource(ReadResourceRequestParams::new(uri)).await?,
-        )?;
+    pub async fn read_resource(
+        &self,
+        rt: &Runtime,
+        workspace: &Path,
+        server: &str,
+        uri: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let c = self.client(rt, workspace, server, cancel).await?;
+        let r = until(cancel, c.read_resource(ReadResourceRequestParams::new(uri))).await??;
+        let v = serde_json::to_value(r)?;
         let parts = v["contents"].as_array().into_iter().flatten();
         Ok(parts.map(|c| c["text"].as_str().unwrap_or("[binary content]").to_string()).collect::<Vec<_>>().join("\n"))
     }
@@ -393,7 +468,7 @@ impl Mcp {
                     Some(false) => "refused",
                     Some(true) => "invalid",
                 },
-                target: healix_core::redact::redact(&e.target()),
+                target: redact(&e.target()),
                 fingerprint: Some(e.fingerprint()),
                 entry: Some(healix_core::redact::redact_json(&e.raw)),
                 ..Default::default()
@@ -419,6 +494,14 @@ impl Mcp {
                 c.cancellation_token().cancel();
             }
         }
+    }
+}
+
+/// For questions that change nothing.
+async fn until<T>(cancel: &CancellationToken, f: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        r = f => Ok(r),
+        _ = cancel.cancelled() => bail!("cancelled while waiting for the MCP server"),
     }
 }
 
@@ -448,7 +531,7 @@ fn adapt(server: &str, prefix: &str, cfg: &McpServerConfig, t: &rmcp::model::Too
         })
         .run(move |a, c| {
             let (srv, remote) = (srv.clone(), remote.clone());
-            async move { c.rt.mcp.call(&c.rt, &c.session.workspace, &srv, &remote, a).await }
+            async move { c.rt.mcp.call(&c.rt, &c.session.workspace, &srv, &remote, a, &c.cancel).await }
         }))
 }
 
@@ -464,7 +547,7 @@ pub fn resource_tools() -> Vec<Tool> {
         .output("JSON array of resources")
         .run(|a, c| async move {
             Ok(ToolOutput::external(
-                c.rt.mcp.resources(&c.rt, &c.session.workspace, s(&a, "server")).await?.to_string(),
+                c.rt.mcp.resources(&c.rt, &c.session.workspace, s(&a, "server"), &c.cancel).await?.to_string(),
             ))
         }),
         Tool::new(
@@ -476,7 +559,7 @@ pub fn resource_tools() -> Vec<Tool> {
         .risk(Risk::R1)
         .run(|a, c| async move {
             Ok(ToolOutput::external(
-                c.rt.mcp.read_resource(&c.rt, &c.session.workspace, s(&a, "server"), s(&a, "uri")).await?,
+                c.rt.mcp.read_resource(&c.rt, &c.session.workspace, s(&a, "server"), s(&a, "uri"), &c.cancel).await?,
             ))
         }),
     ]

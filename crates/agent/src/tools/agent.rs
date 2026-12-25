@@ -80,11 +80,14 @@ pub fn tools() -> Vec<Tool> {
                 st = c.rt.subagents.wait(&st.id, Duration::from_secs(3500), &c.cancel).await?;
                 failed = st.state == "failed";
             }
+            let ended = st.state != "running";
+            c.rt.subagents.told(&c.session, std::slice::from_ref(&st));
             let mut v = json!(st);
             if !notes.is_empty() {
                 v["notes"] = json!(notes);
             }
-            Ok(ToolOutput::json(&v).error(failed))
+            // What it says is the work of a model on data from anywhere.
+            Ok(ToolOutput { untrusted: ended, ..ToolOutput::json(&v).error(failed) })
         }),
         Tool::new(
             "agents", "agent_status", "Status and result of one subagent of this session, or of all.",
@@ -93,14 +96,18 @@ pub fn tools() -> Vec<Tool> {
         .output("JSON")
         .timeout(620)
         .run(|a, c| async move {
-            Ok(match opt(&a, "id") {
+            let (all, one) = match opt(&a, "id") {
                 Some(id) => {
                     c.rt.subagents.own(&c.rt, &c.session, id)?;
                     let w = Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
-                    ToolOutput::json(&c.rt.subagents.wait(id, w, &c.cancel).await?)
+                    (vec![c.rt.subagents.wait(id, w, &c.cancel).await?], true)
                 }
-                None => ToolOutput::json(&c.rt.subagents.below(&c.rt, &c.session)?),
-            })
+                None => (c.rt.subagents.below(&c.rt, &c.session)?, false),
+            };
+            c.rt.subagents.told(&c.session, &all);
+            let untrusted = all.iter().any(|a| a.state != "running");
+            let out = if one { ToolOutput::json(&all[0]) } else { ToolOutput::json(&all) };
+            Ok(ToolOutput { untrusted, ..out })
         }),
         Tool::new("agents", "agent_message", "Send a subagent further instructions.", json!({"id": string, "message": {"type": "string", "minLength": 1}}))
             .output("JSON status")

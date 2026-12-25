@@ -320,3 +320,79 @@ async fn failures_of_agents_are_told_as_they_are() {
     let (base, _) = serve(|_, _| (401, json!({}))).await;
     assert!(a2a::card(&e.rt.config, &agent(&base), &stop).await.unwrap_err().to_string().contains("token"));
 }
+
+/// Orders: Esc while a server starts, while another session waits for the same
+/// start, and while a call runs. A server that is asked again works.
+#[tokio::test(flavor = "multi_thread")]
+async fn esc_ends_waiting_for_a_server() {
+    let slow = Arc::new(Mutex::new("initialize"));
+    let at = slow.clone();
+    let (base, seen) = serve(move |p: &str, b: &Value| {
+        if b["method"] == *at.lock().unwrap() {
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        mcp(p, b)
+    })
+    .await;
+    let e = env(json!([
+        {"when": "go", "step": 0, "tool_calls": [{"name": "mcp__finder__look", "arguments": {"q": "x"}}]},
+        {"when": "list", "step": 0, "tool_calls": [{"name": "mcp_list_resources", "arguments": {"server": "finder"}}]},
+        {"text": "{{last}}"}]));
+    let c = McpServerConfig { url: format!("{base}/mcp"), ..Default::default() };
+    e.register(|v| v["mcp"]["finder"] = json!(c));
+    let run = async |input: &str| {
+        let s = e.rt.create_session("chat", &e.ws("a")).unwrap();
+        let stop = CancellationToken::new();
+        let later = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            later.cancel();
+        });
+        let start = std::time::Instant::now();
+        let o = e.rt.run_turn(&s, input, e.ui.clone(), &stop).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3), "{input}: {:?}", start.elapsed());
+        assert_eq!(o.stop, StopKind::Cancelled);
+        e.rt.sessions.history(&s.id).unwrap().last().unwrap().1.text().to_string()
+    };
+    tokio::join!(run("go"), run("go"));
+    for (method, input, said) in [("tools/call", "go", "may have"), ("resources/list", "list", "cancelled")] {
+        *slow.lock().unwrap() = "";
+        assert!(e.go("a", "go").await.contains("found \"x\""), "it was no fault of the server");
+        *slow.lock().unwrap() = method;
+        let last = run(input).await;
+        assert!(last.contains(said), "{last}");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(seen.lock().unwrap().iter().any(|(_, _, b)| b["method"] == "notifications/cancelled"), "the server knows");
+}
+
+/// Anybody who may look at the servers sees how they are started.
+#[tokio::test]
+async fn how_a_server_is_started_shows_no_secret() {
+    let e = env(json!([]));
+    healix_core::redact::register("known-secret-1");
+    let own = |cmd: &[&str], url: &str| {
+        let c = McpServerConfig {
+            command: cmd.iter().map(|s| s.to_string()).collect(),
+            url: url.into(),
+            enabled: false,
+            ..Default::default()
+        };
+        json!(c)
+    };
+    e.register(|v| {
+        v["mcp"] = json!({
+            "a": own(&["npx", "server", "--port", "8080", "--api-key", "abcd1234", "--token=efgh5678", "known-secret-1"], ""),
+            "b": own(&["srv", "-H", "Authorization: Bearer abcdefgh12345678", "https://u:pw123456@h.example/p?k=qwer1234"], ""),
+            "c": own(&[], "https://user:pw123456@h.example:8443/v1/mcp?key=qwer1234#frag5678"),
+            "d": own(&[], "https://h.example/s/T0123456789ABCDEFGHIJ/mcp"),
+        })
+    });
+    let all = e.rt.mcp.status(&e.rt, &e.ws("a")).await;
+    let shown: Vec<&str> = all.iter().map(|s| s.target.as_str()).collect();
+    for secret in ["1234", "5678", "known", "pw123", "T01234"] {
+        assert!(shown.iter().all(|t| !t.contains(secret)), "{secret}: {shown:?}");
+    }
+    assert!(shown[0].starts_with("npx server --port 8080 --api-key "), "{shown:?}");
+    assert!(shown[2].contains("h.example:8443/v1/mcp") && shown[3].contains("h.example/s/"), "{shown:?}");
+}

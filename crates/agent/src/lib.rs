@@ -19,6 +19,7 @@ pub mod memory;
 pub mod policy;
 pub mod project_hooks;
 pub mod prompt;
+mod repeats;
 pub mod rewind;
 pub mod rules;
 pub mod runtime;

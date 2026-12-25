@@ -500,7 +500,11 @@ impl SearchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Answers of the model for one prompt. After it a person can go on with
+    /// another prompt.
     pub max_steps: u32,
+    /// Tokens for one prompt that are new: input that the service did not have
+    /// in its cache, and output.
     pub max_turn_tokens: u64,
     pub max_turn_secs: u64,
     /// Fraction of the context window that triggers compaction.
@@ -511,8 +515,12 @@ pub struct AgentConfig {
     pub max_result_bytes: usize,
     pub max_parallel_tools: usize,
     /// Identical tool calls allowed in one turn before the loop guard acts.
+    /// Only repeats count between which nothing was changed.
     pub max_identical_calls: u32,
+    /// Running at once for one conversation, with those that they start.
     pub max_subagents: usize,
+    /// Running at once for all conversations of a process.
+    pub max_subagents_total: usize,
     /// Let the model write titles of sessions from their latest five prompts
     /// and answers. `model.tasks.title` can name a smaller model for it.
     pub auto_title: bool,
@@ -520,7 +528,7 @@ pub struct AgentConfig {
     pub instructions: String,
 }
 defaults!(AgentConfig {
-    max_steps: 60,
+    max_steps: 200,
     max_turn_tokens: 2_000_000,
     max_turn_secs: 3600,
     compact_at: 0.75,
@@ -529,6 +537,7 @@ defaults!(AgentConfig {
     max_parallel_tools: 6,
     max_identical_calls: 3,
     max_subagents: 4,
+    max_subagents_total: 16,
     auto_title: true,
     instructions: String::new(),
 });
