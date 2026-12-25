@@ -19,7 +19,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
-futures.workspace = true
 ratatui.workspace = true
 regex.workspace = true
 serde.workspace = true

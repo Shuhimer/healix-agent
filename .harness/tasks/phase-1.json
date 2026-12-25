@@ -318,6 +318,7 @@
       "Not looked at in terminals on macOS and Windows; there only the automated tests"
     ],
     "evidence": [
+      "2026-12-25: .harness/evidence/2026-12-25-lost-keys.md, no key lost in 743 changes of the screen on a busy Linux",
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
   },
