@@ -1525,6 +1525,8 @@
 "err.say_from" = "--from으로 가져올 대상을 지정하세요: {all}, all"
 "err.resume_terminal" = "`resume`은 터미널이 필요합니다. 스크립트에서는 `run --session 이름`을 쓰세요"
 "err.no_prompt" = "요청이 없습니다"
+"err.stdin_encoding" = "표준 입력이 UTF-8이 아니어서 요청으로 쓸 수 없습니다. 인코딩을 바꾸거나 요청에 덧붙이세요"
+"err.option_terminal" = "터미널이 필요한 옵션입니다: `{option}`"
 "err.stdin_large" = "표준 입력이 4 MiB보다 큽니다. 파일로 저장하고 요청에 그 이름을 적으세요"
 "e.transcript_directory" = "대화 기록 디렉터리가 올바르지 않습니다"
 "e.transcript_cleanup_deferred" = "대화 기록 파일 {file}을 삭제하지 못했습니다. 다음 데이터 정리 때 다시 시도합니다. {error}"

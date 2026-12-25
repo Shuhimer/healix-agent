@@ -71,6 +71,100 @@ fn watching_stays_watching_after_a_look_aside() {
     settle();
     assert!(input_is_ro(&t.screen()), "{}", t.screen());
 }
+/// Opens a session in the dashboard, which it finds by name.
+fn open(t: &Tui, name: &str, key: &str) {
+    t.send("\x1b");
+    settle();
+    t.send("/");
+    t.send(&format!("session:{name}"));
+    settle();
+    t.send("\r");
+    settle();
+    t.send(key);
+}
+fn is_in(t: &Tui, name: &str, ro: bool) {
+    let head = format!("local/{name}");
+    t.wait_until(&format!("{name}, watched: {ro}"), |s| {
+        let last = s.lines().rev().find(|l| l.starts_with("HEALIX")).unwrap_or("");
+        last.ends_with(&head) && if ro { input_is_ro(s) } else { s.contains("asks before changes") }
+    });
+}
+
+#[test]
+fn watching_outlives_a_detour_through_other_sessions() {
+    let e = Env::new();
+    e.daemon();
+    session(&e, "alpha");
+    session(&e, "beta");
+    let t = high(&e, &["attach", "--readonly", "alpha"]);
+    is_in(&t, "alpha", true);
+    // It holds for the ones that are entered from there, until control is asked for.
+    t.line("/switch beta");
+    is_in(&t, "beta", true);
+    t.line("/control");
+    is_in(&t, "beta", false);
+    t.line("/switch alpha");
+    is_in(&t, "alpha", true);
+    t.line("/switch beta");
+    is_in(&t, "beta", false);
+    t.line("/switch alpha");
+    is_in(&t, "alpha", true);
+    // Through the dashboard, where opening one asks for nothing either.
+    t.line("/dashboard");
+    t.wait("1 Overview");
+    t.send("3");
+    t.wait("3 Sessions");
+    open(&t, "beta", "\r");
+    is_in(&t, "beta", false);
+    t.send("\x02d");
+    t.wait("Back from local/beta");
+    open(&t, "alpha", "\r");
+    is_in(&t, "alpha", true);
+    t.send("\x02d");
+    t.wait("Back from local/alpha");
+    t.send("q");
+    is_in(&t, "alpha", true);
+    assert_eq!(e.json(&["session", "show", "alpha"])["controller"], Value::Null);
+
+    // In the dashboard the key says how, and a detour changes nothing of it.
+    let t = Tui::spawn(&e.home(), &e.work(), &["dashboard", "--view", "sessions"], 100, 60);
+    t.wait("3 Sessions");
+    open(&t, "alpha", "o");
+    is_in(&t, "alpha", true);
+    t.line("/switch beta");
+    is_in(&t, "beta", false);
+    t.line("/switch alpha");
+    is_in(&t, "alpha", true);
+    t.send("\x02d");
+    t.wait("Back from local/alpha");
+    open(&t, "alpha", "\r");
+    is_in(&t, "alpha", false);
+}
+
+#[test]
+fn control_that_was_refused_is_not_taken_later() {
+    let e = Env::new();
+    e.daemon();
+    session(&e, "s");
+    let first = high(&e, &["attach", "s"]);
+    first.wait("asks before changes");
+    let mut first = first;
+    let t = high(&e, &["attach", "--readonly", "s"]);
+    t.wait("(ro)");
+    t.line("/control");
+    t.wait("takeover");
+    settle();
+    first.send("\x04");
+    first.exit_code();
+    t.line("/switch nosuch");
+    t.wait("no session");
+    settle();
+    t.line("/switch nosuch");
+    t.wait_until("again", |s| s.matches("no session").count() == 2);
+    settle();
+    assert!(input_is_ro(&t.screen()), "{}", t.screen());
+}
+
 fn input_is_ro(s: &str) -> bool {
     // Only who may send something has a mode for changes.
     s.contains("(ro)") && !s.contains("asks before changes")
@@ -354,6 +448,59 @@ fn what_is_piped_goes_with_the_prompt() {
     assert!(asked(&e).contains("caf\u{fffd}"), "{}", asked(&e));
     let o = piped(&e, &["run", "too much"], &vec![b'x'; 4 * 1024 * 1024 + 1]);
     assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// `while read -r f; do healix run "explain $f"; done < list`
+#[cfg(unix)]
+#[test]
+fn a_loop_keeps_its_list() {
+    let e = Env::new();
+    e.daemon();
+    let list = e.dir.path().join("list");
+    std::fs::write(&list, "one\ntwo\nthree\n").unwrap();
+    let open = || Stdio::from(std::fs::File::open(&list).unwrap());
+    let script = r#"while read -r f; do "$0" --home "$1" run "explain $f" || exit 1; done"#;
+    let home = e.home().display().to_string();
+    let mut c = std::process::Command::new("sh");
+    let o = c.args(["-c", script, BIN, &home]).current_dir(e.work()).stdin(open()).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("standard input"), "nothing is said of it: {o:?}");
+    let prompts = || {
+        let v = e.json(&["task", "list"]);
+        let mut p: Vec<_> = v.as_array().unwrap().iter().map(|t| t["prompt"].as_str().unwrap().to_string()).collect();
+        p.sort();
+        p
+    };
+    assert_eq!(prompts(), ["explain one", "explain three", "explain two"]);
+    // A file that nobody has begun to read is for this prompt.
+    let o = e.cmd(&["run", "sum up"]).stdin(open()).output().unwrap();
+    assert!(o.status.success() && asked(&e).contains("one\ntwo\nthree"), "{}", asked(&e));
+}
+
+#[test]
+fn a_pipe_goes_on_with_the_session_that_is_named() {
+    let e = Env::new();
+    e.daemon();
+    session(&e, "first");
+    session(&e, "last");
+    e.ok(&["run", "--session", "first", "hello"]);
+    e.ok(&["run", "--session", "last", "hello"]);
+    let at = |e: &Env| e.json(&["task", "list"])[0]["session_name"].clone();
+    for (args, name) in [(&["--continue"][..], "last"), (&["--resume", "first"], "first"), (&["-c"], "first")] {
+        let o = piped(&e, args, b"go on");
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        assert_eq!((asked(&e).as_str(), at(&e)), ("go on", json!(name)), "{args:?}");
+    }
+    assert_eq!(e.json(&["session", "list"]).as_array().unwrap().len(), 2, "no new one");
+    for args in [&["--resume"][..], &["--dashboard"]] {
+        let o = piped(&e, args, b"go on");
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.code() == Some(2) && err.contains("needs a terminal"), "{args:?}: {o:?}");
+    }
+    // What cannot be a prompt is said in words.
+    let o = piped(&e, &["run"], b"caf\xe9\n");
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(2) && err.contains("standard input is not UTF-8"), "{o:?}");
 }
 
 #[test]

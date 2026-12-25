@@ -213,21 +213,19 @@ impl Chat<'_> {
             "logs" if !rest.is_empty() => return self.slash(&format!("task logs {rest}")),
             "clients" => self.op(Op::Clients { session: Some(me) }),
             "control" => {
-                // Also if the person looks away before the answer is there.
-                (self.readonly, self.follow) = (false, false);
+                self.asking += 1;
                 let take = matches!(rest, "takeover" | "--takeover" | "force");
                 let hint = self.t("chat.takeover_hint");
                 let (link, tx) = (self.link.clone(), self.tx.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = link.act("session.control", json!({"session": me, "takeover": take})).await {
-                        let _ =
-                            tx.send(Msg::Print(yellow(&format!("{} {hint}", view::clean(&e.text(view::screen()))))));
-                    }
+                    let r = link.act("session.control", json!({"session": me, "takeover": take})).await;
+                    let refusal = r.err().map(|e| format!("{} {hint}", view::clean(&e.text(view::screen()))));
+                    let _ = tx.send(Msg::Control(refusal));
                 });
             }
             "release-control" | "release" => {
                 self.mode = "read_only".into();
-                self.readonly = true;
+                (self.readonly, self.asking) = (true, 0);
                 self.call("session.release", json!({"session": me}), |_| None);
             }
             "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),

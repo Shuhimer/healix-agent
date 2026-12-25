@@ -49,6 +49,12 @@ impl Text {
             self.typed.edit(self.text.len(), usize::MAX, 0, false);
         }
     }
+    /// Another text in its place. Then nobody knows which part was typed.
+    pub fn change(&mut self, s: String) {
+        if s != self.text {
+            (self.text, self.typed) = (s, Default::default());
+        }
+    }
     /// The text with [`HOLE`] in place of everything that nobody typed.
     pub fn by_hand(&self) -> String {
         let mut out = String::new();
@@ -504,6 +510,19 @@ mod tests {
         e.pos = "/attach 백".len();
         e.replace_word("백엔드");
         assert_eq!((e.buf.as_str(), e.pos), ("/attach 백엔드 뒤", "/attach 백엔드".len()));
+    }
+
+    #[test]
+    fn a_text_that_was_changed_as_a_whole_is_not_typed() {
+        let mut e = Editor::default();
+        e.insert("[Pasted]");
+        typed(&mut e, "run it");
+        let mut t = e.take();
+        t.change("[Pasted]run it".into());
+        assert_eq!(t.by_hand(), "\u{fffc}run it", "it is the same");
+        // The paste in full: what stands where the typed part was is not typed.
+        t.change("a pasteXrun rm of somebody else, run it".into());
+        assert_eq!(t.by_hand(), "\u{fffc}");
     }
 
     #[test]

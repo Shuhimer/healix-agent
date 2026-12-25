@@ -23,15 +23,17 @@ struct Host<'a> {
     choice: Dashboard,
     me: Identity,
     drafts: Mutex<Drafts>,
+    watching: bool,
     visited: AtomicBool,
 }
 
 pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
-    look(app, o).await.map(|_| 0)
+    look(app, o, false, &mut Drafts::new()).await.map(|_| 0)
 }
 
 /// Returns whether a session was opened from it, which the terminal then shows.
-pub async fn look(app: &App, o: &Dashboard) -> Result<bool> {
+/// `watching`: with `--readonly`, which holds for these sessions too.
+pub async fn look(app: &App, o: &Dashboard, watching: bool, drafts: &mut Drafts) -> Result<bool> {
     if !App::interactive() {
         anyhow::bail!(Exit(exit::USAGE, app.lang.t("err.dash_terminal")));
     }
@@ -56,7 +58,8 @@ pub async fn look(app: &App, o: &Dashboard) -> Result<bool> {
         app,
         choice: o.clone(),
         me: app.identity("dashboard"),
-        drafts: Default::default(),
+        drafts: Mutex::new(std::mem::take(drafts)),
+        watching,
         visited: AtomicBool::new(false),
     };
     let opts = Options {
@@ -75,8 +78,9 @@ pub async fn look(app: &App, o: &Dashboard) -> Result<bool> {
         export_dir: app.paths.artifacts(),
         scrub: chat::copy::scrub(app),
     };
-    healix_tui::run(&shell, opts).await?;
-    Ok(shell.visited.into_inner())
+    let r = healix_tui::run(&shell, opts).await;
+    *drafts = shell.drafts.into_inner();
+    r.map(|()| shell.visited.into_inner())
 }
 
 #[async_trait]
@@ -159,15 +163,10 @@ impl Shell for Host<'_> {
         let app = &app;
         let kind = if host == "local" { Kind::Daemon } else { Kind::Remote(host.into()) };
         let conn = Conn::borrowed(link.clone(), kind);
-        let mut entry = Entry {
-            readonly: mode == Mode::ReadOnly,
-            follow: mode == Mode::Follow,
-            takeover: mode == Mode::Takeover,
-            tail: 100,
-            dashboard: true,
-            since: None,
-        };
+        let mut entry = Entry { dashboard: true, watching: self.watching, ..Default::default() };
         let mut drafts = self.drafts.lock().await;
+        chat::enter(&mut entry, &mut drafts, session, mode);
+        entry.tail = 100;
         self.visited.store(true, Relaxed);
         let left = chat::visit(app, &conn, session, &mut entry, &mut drafts, None).await;
         // Whatever is next, the dashboard was in between.
@@ -186,11 +185,13 @@ impl Shell for Host<'_> {
                 | Outcome::Rewind
                 | Outcome::Sure(..) => End::Back,
                 Outcome::Exit => End::Quit,
-                Outcome::Update => match crate::update::from_chat(app, &conn.kind, session).await {
-                    Ok(true) => End::Quit,
-                    Ok(false) => End::Back,
-                    Err(e) => End::Ended(format!("{e:#}")),
-                },
+                Outcome::Update => {
+                    match crate::update::from_chat(app, &conn.kind, session, chat::watched(&drafts, session)).await {
+                        Ok(true) => End::Quit,
+                        Ok(false) => End::Back,
+                        Err(e) => End::Ended(format!("{e:#}")),
+                    }
+                }
                 Outcome::Switch(s) => End::Switch(s),
                 // The host is on the dashboard; its default session is chosen there.
                 Outcome::Connect(h) => {

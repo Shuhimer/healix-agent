@@ -443,7 +443,7 @@ fn earlier_sessions_are_continued_and_tidied() {
 
     let c = e.tui(&["--resume", "first"]);
     c.wait("hello one");
-    assert_eq!(e.run(&["resume"]).status.code(), Some(1), "needs a terminal");
+    assert_eq!(e.run(&["resume"]).status.code(), Some(2), "needs a terminal");
     e.ok(&["session", "rename", "first", "two", "words"]);
     assert_eq!(e.json(&["session", "show", "first"])["title"], "two words");
     e.ok(&["session", "rename", "first", "one"]);

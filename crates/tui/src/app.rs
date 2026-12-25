@@ -31,6 +31,8 @@ pub enum Mode {
     Follow,
     /// Take control from whoever has it.
     Takeover,
+    /// As it was watched the last time. The person came from another session.
+    Before,
 }
 
 /// A change of one resource, bound to its identity when it was requested.

@@ -8,6 +8,7 @@ use crate::markdown::Markdown;
 use crate::ops;
 use crate::view::{self, dim, red, yellow};
 use anyhow::Result;
+use healix_tui::app::Mode;
 use healix_tui::editor::Text;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,6 +23,19 @@ pub struct Entry {
     pub since: Option<String>,
     /// Opened from the dashboard, which then does the switching.
     pub dashboard: bool,
+    /// `--readonly` of the command line. It holds for every session that is
+    /// entered from there, until the person asks for control in it.
+    pub watching: bool,
+    /// Control was asked for, and the answer had not come.
+    pub asked: bool,
+}
+
+/// How a session was watched when it was left.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Watched {
+    pub(super) readonly: bool,
+    pub(super) follow: bool,
+    pub(super) asked: bool,
 }
 
 /// Why the interface of a session ended.
@@ -86,11 +100,10 @@ pub struct Draft {
     pub(super) pictures: copy::Pictures,
     /// Set until the terminal shows something else.
     pub(super) back: Option<Back>,
+    /// Kept for as long as the program runs.
+    pub(super) watched: Option<Watched>,
 }
 impl Draft {
-    fn is_empty(&self) -> bool {
-        self.text.text.is_empty() && self.over.is_none() && self.back.is_none()
-    }
     /// What the cursor was in.
     fn current(&mut self) -> &mut Text {
         self.over.as_mut().map_or(&mut self.text, |o| &mut o.1)
@@ -106,27 +119,47 @@ pub(super) struct Back {
     pub(super) steps_hidden: bool,
     /// With what was written and cleared, which no file has.
     pub(super) history: Vec<Text>,
-    /// How it is watched by now, which `/control` changes.
-    pub(super) readonly: bool,
-    pub(super) follow: bool,
 }
 
 /// Decides what of a visit is left for the next one, wherever that was begun.
 ///
-/// `same`: the terminal still shows this conversation and it goes on. Then it
-/// is watched as before, and nothing is shown or taken from somebody again.
-/// Otherwise the next one starts afresh, and only texts wait in their sessions.
+/// `same`: the terminal still shows this conversation and it goes on, so nothing
+/// is shown or taken from somebody again. Otherwise the next one starts afresh.
+/// Texts wait in their sessions, and each is watched as it was the last time.
 pub fn leave(entry: &mut Entry, drafts: &mut Drafts, same: bool) {
     if same {
-        if let Some(b) = drafts.values().find_map(|d| d.back.as_ref()) {
-            (entry.readonly, entry.follow) = (b.readonly, b.follow);
-        }
         (entry.takeover, entry.tail, entry.since) = (false, 0, None);
         return;
     }
-    *entry = Entry { dashboard: entry.dashboard, ..Default::default() };
-    drafts.values_mut().for_each(|d| d.back = None);
-    drafts.retain(|_, d| !d.is_empty());
+    let (dashboard, watching) = (entry.dashboard, entry.watching);
+    *entry = Entry { dashboard, watching, readonly: watching, ..Default::default() };
+    for d in drafts.values_mut() {
+        d.back = None;
+        if d.text.text.is_empty() && d.over.is_none() {
+            d.pictures = Default::default();
+        }
+    }
+}
+
+/// A person opens a session in the dashboard. `mode` is what they chose there.
+pub fn enter(entry: &mut Entry, drafts: &mut Drafts, session: &str, mode: Mode) {
+    leave(entry, drafts, false);
+    entry.takeover = mode == Mode::Takeover;
+    let d = drafts.entry(session.into()).or_default();
+    // With `--readonly`, opening it is no request for control.
+    let has = d.watched.is_some_and(|w| w.asked || !w.readonly && !w.follow);
+    let readonly = match mode {
+        Mode::Before => return,
+        Mode::ReadOnly => true,
+        Mode::Interactive => entry.watching && !has,
+        Mode::Follow | Mode::Takeover => false,
+    };
+    d.watched = Some(Watched { readonly, follow: mode == Mode::Follow, asked: false });
+}
+
+/// Whether the person only watched a session the last time.
+pub fn watched(drafts: &Drafts, session: &str) -> bool {
+    drafts.get(session).and_then(|d| d.watched).is_some_and(|w| w.readonly && !w.asked)
 }
 
 /// Visit a session until it is left for something that is not done beside it.
@@ -140,6 +173,9 @@ pub async fn visit(
     mut raw: Option<RawMode>,
 ) -> Result<Outcome> {
     loop {
+        if let Some(w) = drafts.get(session).and_then(|d| d.watched) {
+            (entry.readonly, entry.follow, entry.asked) = (w.readonly, w.follow, w.asked);
+        }
         let outcome = run(app, conn, session, entry, drafts).await;
         drop(raw.take());
         let outcome = outcome?;
@@ -164,10 +200,7 @@ impl Chat<'_> {
         // The name of a session to go to is of no use later.
         let typed = self.asking_switch.take().unwrap_or_else(|| self.editor.take());
         let whole = |c: &Self, mut t: Text| {
-            let s = if t.text.trim().is_empty() { String::new() } else { c.unpaste(&t.text) };
-            if s != t.text {
-                (t.text, t.typed) = (s, Default::default());
-            }
+            t.change(if t.text.trim().is_empty() { String::new() } else { c.unpaste(&t.text) });
             t
         };
         let typed = whole(self, typed);
@@ -175,7 +208,7 @@ impl Chat<'_> {
             Some(t) => (whole(self, t), Some((self.covered_by(), typed))),
             None => (typed, None),
         };
-        Draft { text, over, pictures: std::mem::take(&mut self.pictures), back: None }
+        Draft { text, over, pictures: std::mem::take(&mut self.pictures), ..Default::default() }
     }
     /// The same again. What is open by now decides where it goes.
     pub(super) fn pick_up(&mut self, d: Draft) {
@@ -352,11 +385,13 @@ pub async fn session_loop(
                 eprintln!("{}", yellow(&view::clean(&m)));
                 return Ok(conn);
             }
-            Outcome::Update => match crate::update::from_chat(app, &conn.kind, &session).await {
-                Ok(true) => return Ok(conn),
-                Ok(false) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
+            Outcome::Update => {
+                match crate::update::from_chat(app, &conn.kind, &session, watched(&drafts, &session)).await {
+                    Ok(true) => return Ok(conn),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                }
+            }
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&view::error(&e))),
@@ -428,10 +463,12 @@ pub async fn session_loop(
                 },
                 Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
-            Outcome::Dashboard | Outcome::Switcher => match crate::dash::look(app, &Default::default()).await {
-                Ok(visited) => covered = visited,
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
+            Outcome::Dashboard | Outcome::Switcher => {
+                match crate::dash::look(app, &Default::default(), entry.watching, &mut drafts).await {
+                    Ok(visited) => covered = visited,
+                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                }
+            }
         }
         let same = !covered && host == place(&conn.kind) && before == session;
         leave(&mut entry, &mut drafts, same);

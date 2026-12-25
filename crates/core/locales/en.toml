@@ -1525,6 +1525,8 @@
 "err.say_from" = "say what to take over with --from: {all} or all"
 "err.resume_terminal" = "`resume` needs a terminal; use `run --session NAME` in scripts"
 "err.no_prompt" = "no prompt was given"
+"err.stdin_encoding" = "standard input is not UTF-8, so it cannot be a prompt; convert it, or put it after a prompt"
+"err.option_terminal" = "`{option}` needs a terminal"
 "err.stdin_large" = "standard input is larger than 4 MiB; write it to a file and name that in the prompt"
 "e.transcript_directory" = "invalid transcript directory"
 "e.transcript_cleanup_deferred" = "Could not remove transcript {file}. Cleanup will retry on the next prune. {error}"

@@ -9,20 +9,50 @@ use anyhow::{Result, bail};
 use healix_client::{Feed, Filter};
 use healix_core::{Lang, brand};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Seek, Write};
 use std::time::Duration;
 
+/// The latest session of this very directory, never an unrelated one.
+async fn latest(conn: &Conn) -> Result<Option<String>> {
+    let cwd = std::env::current_dir()?;
+    let v = conn.link.get("session.list", json!({})).await?;
+    let here = |x: &&Value| x["workspace"].as_str().is_some_and(|w| std::path::Path::new(w) == cwd);
+    let ours = v.as_array().into_iter().flatten().filter(|x| x["kind"] == "chat").filter(here);
+    let last = ours.max_by_key(|x| x["updated_at"].as_str().map(String::from));
+    Ok(last.and_then(|x| x["id"].as_str().map(String::from)))
+}
+/// A session to go on with, also one that was archived.
+async fn named(conn: &Conn, name: &str) -> Result<Option<String>> {
+    let v = conn.link.get("session.get", json!({"session": name})).await?;
+    chat::history::revive(conn, &v).await?;
+    Ok(v["id"].as_str().map(String::from))
+}
+
 pub async fn interactive(app: &App, s: Start) -> Result<i32> {
-    if s.resume.is_some() && !App::interactive() {
-        anyhow::bail!(app.lang.t("err.resume_terminal"));
-    }
     if !App::interactive() {
+        if s.dashboard {
+            bail!(Exit(exit::USAGE, app.lang.tf("err.option_terminal", &[("option", "--dashboard")])));
+        }
+        // There is nobody to choose one.
+        if s.resume == Some(None) {
+            bail!(Exit(exit::USAGE, app.lang.t("err.resume_terminal")));
+        }
+        let mut session = None;
+        if s.r#continue || s.resume.is_some() {
+            let conn = app.open("run").await?;
+            let found = match &s.resume {
+                Some(Some(name)) => named(&conn, name).await,
+                _ => latest(&conn).await,
+            };
+            conn.close().await;
+            session = found?;
+        }
         // `echo prompt | healix` behaves like `healix run -`.
         return run(
             app,
             Run {
                 prompt: vec![],
-                session: None,
+                session,
                 background: false,
                 stream: false,
                 wait_approvals: false,
@@ -47,25 +77,12 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
         eprintln!("{}", view::yellow(&app.lang.tf("run.no_provider", &[("program", brand::BIN_NAME)])));
     }
     let conn = app.open("terminal").await?;
-    let cwd = std::env::current_dir()?;
     let mut session = None;
     if s.r#continue || app.config.execution.auto_resume_session && plain {
-        // Only a session of this very directory, never an unrelated one.
-        let v = conn.link.get("session.list", json!({})).await?;
-        session = v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(|w| std::path::Path::new(w) == cwd))
-            .max_by_key(|x| x["updated_at"].as_str().map(String::from))
-            .and_then(|x| x["id"].as_str().map(String::from));
+        session = latest(&conn).await?;
     }
     match &s.resume {
-        Some(Some(name)) => {
-            let v = conn.link.get("session.get", json!({"session": name})).await?;
-            chat::history::revive(&conn, &v).await?;
-            session = v["id"].as_str().map(String::from);
-        }
+        Some(Some(name)) => session = named(&conn, name).await?,
         Some(None) => match chat::history::choose(app, &conn).await? {
             Some(id) => session = Some(id),
             None => {
@@ -103,7 +120,8 @@ pub async fn attach(app: &App, a: Attach) -> Result<i32> {
         takeover: a.takeover,
         tail: a.tail,
         since: a.since.clone(),
-        dashboard: false,
+        watching: a.readonly,
+        ..Default::default()
     };
     if a.follow || !App::interactive() {
         let code = follow(app, &conn, &id, &a).await;
@@ -194,6 +212,18 @@ async fn standard_input(lang: Lang, limit: Option<Duration>) -> Result<Option<Ve
     Ok(Some(all))
 }
 
+/// Whether standard input is a file that somebody else is reading as well, such
+/// as the list of a loop. What is taken from it is missing there.
+fn is_shared() -> bool {
+    #[cfg(unix)]
+    let own = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
+    #[cfg(windows)]
+    let own = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned();
+    // The copy has the same position. Pipes have none.
+    let Ok(mut f) = own.map(std::fs::File::from) else { return false };
+    f.metadata().is_ok_and(|m| m.is_file()) && f.stream_position().is_ok_and(|p| p > 0)
+}
+
 /// The words of the command line together with what is piped in.
 async fn prompt(lang: Lang, words: &[String]) -> Result<String> {
     let all = words.join(" ");
@@ -203,11 +233,12 @@ async fn prompt(lang: Lang, words: &[String]) -> Result<String> {
         if terminal && all.is_empty() {
             bail!(Exit(exit::USAGE, lang.t("err.no_prompt")));
         }
-        return Ok(String::from_utf8(standard_input(lang, None).await?.unwrap_or_default())?);
+        let input = standard_input(lang, None).await?.unwrap_or_default();
+        return Ok(String::from_utf8(input).map_err(|_| Exit(exit::USAGE, lang.t("err.stdin_encoding")))?);
     }
     let (all, limit) = match words.split_last() {
         Some((l, rest)) if l == "-" => (rest.join(" "), None),
-        _ if terminal => return Ok(all),
+        _ if terminal || is_shared() => return Ok(all),
         _ => (all, Some(SILENCE)),
     };
     let Some(input) = standard_input(lang, limit).await? else {

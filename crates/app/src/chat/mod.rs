@@ -40,8 +40,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use visit::Back;
-pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, leave, pick, session_loop, visit};
+use visit::{Back, Watched};
+pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick, session_loop, visit, watched};
 
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
@@ -54,6 +54,8 @@ enum Msg {
     Complete(String, Vec<Item>),
     Menu(String, Vec<Item>),
     Refresh(Value),
+    /// The daemon answered a request for control, perhaps with a refusal.
+    Control(Option<String>),
     /// Names of the commands that people wrote themselves.
     Commands(Vec<(String, String, String)>),
     /// What the clipboard has for this word in the input.
@@ -83,6 +85,8 @@ struct Chat<'a> {
     follow: bool,
     /// Only watching, because the person wants it so.
     readonly: bool,
+    /// Requests for control that are not answered yet.
+    asking: usize,
     from_dashboard: bool,
     /// The running task of this session.
     running: Option<(String, Instant)>,
@@ -184,7 +188,9 @@ fn environment(app: &App, kind: &Kind) -> Option<String> {
 
 /// Attach to a session and interact with it until the person leaves.
 pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &mut Drafts) -> Result<Outcome> {
-    let mode = if entry.follow {
+    let mode = if entry.asked {
+        "interactive"
+    } else if entry.follow {
         "follow"
     } else if entry.readonly {
         "read_only"
@@ -202,14 +208,17 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let (tx, mut rx) = mpsc::unbounded_channel();
     let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
     let history = copy::history(app, &id);
+    // Control that was asked for before a look aside, and is there now.
+    let given = entry.asked && snap["mode"] == "interactive";
     let mut c = Chat {
         app,
         link: conn.link.clone(),
         kind: conn.kind.clone(),
         info: snap["session"].clone(),
         mode: snap["mode"].as_str().unwrap_or("read_only").into(),
-        follow: entry.follow,
-        readonly: entry.readonly,
+        follow: entry.follow && !given,
+        readonly: entry.readonly && !given,
+        asking: 0,
         from_dashboard: entry.dashboard,
         running: None,
         seen: Printer::live(columns()).speaking(app.lang),
@@ -401,6 +410,15 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
             }
             m = rx.recv() => match m {
+                Some(Msg::Control(refusal)) => {
+                    // After `/release-control` the answer is of no use any more.
+                    if refusal.is_none() && c.asking > 0 {
+                        c.mode = "interactive".into();
+                        (c.readonly, c.follow) = (false, false);
+                    }
+                    c.asking = c.asking.saturating_sub(1);
+                    refusal.into_iter().for_each(|t| c.print(yellow(&t)));
+                }
                 Some(Msg::Print(t)) => {
                     if t.contains('\n') {
                         c.gap();
@@ -469,7 +487,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     if !matches!(outcome, Outcome::Ended(_)) {
         let mut history = c.editor.take_history();
         if !c.pastes.is_empty() {
-            history.iter_mut().for_each(|t| t.text = c.unpaste(&t.text));
+            for t in &mut history {
+                t.change(c.unpaste(&t.text));
+            }
         }
         draft.back = Some(Back {
             seq: c.seq,
@@ -479,10 +499,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             proposed: c.proposed.clone(),
             steps_hidden: c.steps.hidden,
             history,
-            readonly: c.readonly,
-            follow: c.follow,
         });
     }
+    draft.watched = Some(Watched { readonly: c.readonly, follow: c.follow, asked: c.asking > 0 });
     drafts.insert(id.clone(), draft);
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
@@ -951,7 +970,9 @@ impl Chat<'_> {
                 let mine = p["client"] == self.link.client_id();
                 if mine {
                     self.mode = "interactive".into();
-                    (self.readonly, self.follow) = (false, false);
+                    if self.asking > 0 {
+                        (self.readonly, self.follow) = (false, false);
+                    }
                 } else if !p["controller"].is_null() && self.mode == "interactive" {
                     self.mode = "read_only".into();
                     let m = self.t("chat.lost_control");

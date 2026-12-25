@@ -47,6 +47,16 @@ fn a_person_is_told_and_asked_about_a_new_version() {
     let id = then.last().unwrap().to_string();
     assert!(then[then.len() - 2] == "resume" && id.starts_with("ses_"), "{then:?}");
     std::fs::remove_file(&request).unwrap();
+    // Who only watches does so in the new version too.
+    let state_before = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let mut t = open(&["attach", "--readonly", &id]);
+    t.wait("Version 99.0.0 is available. /update");
+    t.line("/update");
+    assert_eq!(t.exit_code(), 0);
+    assert!(asked()["then"].as_array().unwrap().ends_with(&[json!("attach"), json!("--readonly"), json!(id)]));
+    std::fs::remove_file(&request).unwrap();
+    std::fs::write(&state, state_before).unwrap();
 
     // Known at the start: a question, and Enter is no.
     let mut t = open(&[]);
