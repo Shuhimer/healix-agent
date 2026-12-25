@@ -170,6 +170,19 @@ fn access(method: &str) -> Option<Access> {
     })
 }
 
+/// How often the whole database is looked at, if somebody asks for its health,
+/// and how soon again after something was wrong.
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const CHECK_AGAIN: Duration = Duration::from_secs(300);
+
+/// What came of that.
+#[derive(Default)]
+pub(crate) struct Checked {
+    problems: Vec<String>,
+    at: Option<(Instant, String)>,
+    running: bool,
+}
+
 /// Whether a change may simply be done again if the daemon ended before it had
 /// stored the answer: it sets something to what the request says, or finds by
 /// an id made from the request that it was done. In doubt it may not.
@@ -778,23 +791,89 @@ impl Server {
         });
         let left = events.len() - keep.count();
         let events = &events[left..];
-        let history = self.rt.sessions.history(&info.id)?;
-        // Prompts that wait or were gone back over have used up numbers too.
-        let prompts = self.rt.db.rows(
-            "SELECT prompt FROM agent_tasks WHERE session_id=?1 AND prompt LIKE '%'||?2||'%'",
-            [&info.id, proto::IMAGE],
-        )?;
-        let texts = history.iter().map(|(_, m)| m.text()).chain(prompts.iter().filter_map(|p| p["prompt"].as_str()));
+        let (pictures, length) = self.pictures(&info.id)?;
         Ok(json!({
-            "pictures": texts.flat_map(proto::image_numbers).max().unwrap_or(0),
+            "pictures": pictures,
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events, "events_left_out": left,
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "approval_list": self.approval_list(&info.id)?,
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
-            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": history.len(),
+            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": length,
         }))
+    }
+
+    /// The highest number of a picture in a conversation, and how many messages
+    /// it has. Reads only messages that came since somebody asked last.
+    fn pictures(&self, id: &str) -> Result<(u64, u64)> {
+        let db = &self.rt.db;
+        let known = db.row("SELECT pictures, pictures_seq FROM sessions WHERE id=?1", [id])?.unwrap_or_default();
+        let sql = "SELECT max(seq) last, count(*) n FROM messages WHERE session_id=?1 AND rewound IS NULL";
+        let now = db.row(sql, [id])?.unwrap_or_default();
+        let (seen, last) = (known["pictures_seq"].as_i64(), now["last"].as_i64().unwrap_or(0));
+        let mut most = known["pictures"].as_u64().unwrap_or(0);
+        if seen.is_none_or(|s| s < last) {
+            let new = match seen {
+                Some(s) => db.rows(
+                    "SELECT seq FROM messages WHERE session_id=?1 AND rewound IS NULL AND seq>?2 LIMIT 201",
+                    params![id, s],
+                )?,
+                None => vec![],
+            };
+            let messages = if seen.is_some() && new.len() <= 200 {
+                let one = |r: &Value| Ok(serde_json::from_str(&db.message(r["seq"].as_i64().unwrap_or(0))?)?);
+                new.iter().map(one).collect::<Result<Vec<healix_providers::Message>>>()?
+            } else {
+                self.rt.sessions.history(id)?.into_iter().map(|(_, m)| m).collect()
+            };
+            let highest = |t: &str| proto::image_numbers(t).max().unwrap_or(0) as u64;
+            most = messages.iter().map(|m| highest(m.text())).max().unwrap_or(0).max(most);
+            if seen.is_none() {
+                // Prompts that wait or were gone back over have used up numbers
+                // too. Later ones count when they are sent.
+                let sql = "SELECT prompt FROM agent_tasks WHERE session_id=?1 AND prompt LIKE '%'||?2||'%'";
+                let prompts = db.rows(sql, [id, proto::IMAGE])?;
+                most = prompts.iter().filter_map(|p| p["prompt"].as_str()).map(highest).max().unwrap_or(0).max(most);
+            }
+            db.exec(
+                "UPDATE sessions SET pictures=max(pictures,?2), pictures_seq=max(coalesce(pictures_seq,0),?3) WHERE id=?1",
+                params![id, most as i64, last],
+            )?;
+        }
+        Ok((most, now["n"].as_u64().unwrap_or(0)))
+    }
+
+    /// What was wrong with the database when it was looked at last, and when
+    /// that was. Looking reads all of it, so it is done rarely and apart.
+    async fn database_state(&self) -> (Vec<String>, Option<String>) {
+        let me = self.me.upgrade();
+        {
+            let mut c = lock(&self.checked);
+            let again = if c.problems.is_empty() { CHECK_EVERY } else { CHECK_AGAIN };
+            if !c.running
+                && c.at.as_ref().is_none_or(|(t, _)| t.elapsed() > again)
+                && let Some(me) = me
+            {
+                c.running = true;
+                tokio::task::spawn_blocking(move || {
+                    let problems = me.rt.db.integrity_apart().unwrap_or_else(|e| vec![format!("{e:#}")]);
+                    if !problems.is_empty() {
+                        tracing::error!("the database is damaged: {}", problems.join("; "));
+                    }
+                    *lock(&me.checked) = Checked { problems, at: Some((Instant::now(), now())), running: false };
+                });
+            }
+        }
+        // The first time it is worth a moment. A large one takes longer.
+        for _ in 0..100 {
+            if lock(&self.checked).at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let c = lock(&self.checked);
+        (c.problems.clone(), c.at.as_ref().map(|(_, t)| t.clone()))
     }
 
     /// Everything a dashboard shows first, in one answer. Later changes come
@@ -858,8 +937,9 @@ impl Server {
             "ping" => json!({"at": now()}),
             "daemon.info" => self.info()?,
             "daemon.health" => {
-                let problems = self.rt.db.integrity()?;
-                json!({"ok": problems.is_empty() && !self.safe_mode, "database": problems, "safe_mode": self.safe_mode,
+                let (problems, at) = self.database_state().await;
+                json!({"ok": problems.is_empty() && !self.safe_mode, "database": problems, "database_checked_at": at,
+                    "safe_mode": self.safe_mode,
                     "paused": self.rt.policy.paused(), "resources": self.resources()})
             }
             "daemon.snapshot" => self.snapshot(p)?,

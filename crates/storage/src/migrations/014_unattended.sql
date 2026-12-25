@@ -22,6 +22,11 @@ ALTER TABLE agent_tasks ADD COLUMN recoveries INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE agent_tasks ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
 UPDATE agent_tasks SET failures = min(attempt, max_attempts - 1) WHERE state = 'retrying';
 
+-- The highest number of a picture that the conversation has used, and the last
+-- message that was looked at for it. NULL means not yet.
+ALTER TABLE sessions ADD COLUMN pictures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN pictures_seq INTEGER;
+
 -- What a file monitor saw last. It can be large, so it is not part of the
 -- state that every look writes.
 CREATE TABLE monitor_files (

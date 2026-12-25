@@ -40,13 +40,22 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 return Ok(exit::UNREACHABLE);
             }
             let c = app.open_daemon(app.identity("status")).await?;
+            if alive {
+                // Only whether it answers. A probe must not cost more, nor end
+                // a daemon that is busy.
+                c.link.get("ping", json!({})).await?;
+                let mut v = json!(c.link.hello());
+                v["running"] = json!(true);
+                app.say(&v, &crate::view::daemon(&v, false));
+                return Ok(0);
+            }
             let mut v = c.link.get("daemon.info", json!({})).await?;
             let h = c.link.get("daemon.health", json!({})).await?;
             v["running"] = json!(true);
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
             app.say(&v, &crate::view::daemon(&v, false));
-            return Ok(if alive || h["ok"] == true { 0 } else { exit::FAILED });
+            return Ok(if h["ok"] == true { 0 } else { exit::FAILED });
         }
         DaemonCmd::Run { foreground, safe_mode } => {
             crate::logging(app, foreground || app.global.verbose > 0, true)?;

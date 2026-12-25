@@ -288,6 +288,10 @@ impl Server {
                 p.max_attempts.unwrap_or(1).clamp(1, 20), now()
             ],
         )?;
+        // So that nobody has to look for it in every prompt.
+        if let Some(n) = healix_client::proto::image_numbers(&p.prompt).max() {
+            self.rt.db.exec("UPDATE sessions SET pictures=max(pictures,?2) WHERE id=?1", params![info.id, n as i64])?;
+        }
         let t = self.task(&id)?;
         self.hub.emit(&info.id, Some(&id), "task.created", t.clone());
         self.wake.notify_one();

@@ -428,6 +428,25 @@ impl Db {
         Ok(kept)
     }
 
+    /// The same on a connection of its own, which only reads, so that nobody
+    /// waits for it. It reads all of the file.
+    pub fn integrity_apart(&self) -> Result<Vec<String>> {
+        if self.path == Path::new(":memory:") {
+            return self.integrity();
+        }
+        let look = || {
+            let conn = Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(Duration::from_secs(10))?;
+            Self { conn: Arc::new(Mutex::new(conn)), store: self.store.clone(), path: self.path.clone() }.integrity()
+        };
+        // A session that is deleted meanwhile takes its files along.
+        match look()? {
+            v if v.is_empty() => Ok(v),
+            _ => look(),
+        }
+    }
+
+    /// What is wrong with the file. Everybody else waits meanwhile.
     pub fn integrity(&self) -> Result<Vec<String>> {
         self.with(|c| {
             let mut out: Vec<String> =
@@ -465,7 +484,9 @@ impl Db {
     }
 
     /// Delete data older than its retention period. Incidents and their
-    /// timelines are kept.
+    /// timelines are kept. A session that is still used loses only what nobody
+    /// sees any more: messages that a person went back over, and work that has
+    /// ended, except for the last of it.
     pub fn retention(&self, event_days: u32, session_days: u32, audit_days: u32) -> Result<Value> {
         let cut = |days: u32| fmt_time(chrono::Utc::now() - chrono::Duration::days(days.into()));
         let (ev, se, au) = (cut(event_days), cut(session_days), cut(audit_days));
@@ -491,6 +512,22 @@ impl Db {
                 &se,
             )?;
             del("sessions", "DELETE FROM sessions WHERE updated_at<?1", &se)?;
+            del("messages", "DELETE FROM messages WHERE rewound<?1 AND created_at<?1", &se)?;
+            // Kept as well: what something waits for, what a grant ends with,
+            // and prompts that have used up numbers of pictures.
+            del(
+                "agent_tasks",
+                "WITH open(id) AS MATERIALIZED (SELECT d.value FROM agent_tasks w, json_each(w.depends_on) d
+                    WHERE w.state NOT IN ('completed','failed','cancelled')),
+                  recent(id) AS MATERIALIZED (SELECT id FROM (SELECT id, row_number() OVER
+                    (PARTITION BY session_id ORDER BY created_at DESC, id DESC) n FROM agent_tasks) WHERE n<=20)
+                 DELETE FROM agent_tasks WHERE finished_at<?1 AND state IN ('completed','failed','cancelled')
+                    AND id NOT IN (SELECT id FROM recent)
+                    AND id NOT IN (SELECT task_id FROM grants WHERE task_id IS NOT NULL)
+                    AND prompt NOT LIKE '%[Image #%'
+                    AND NOT EXISTS (SELECT 1 FROM open WHERE substr(agent_tasks.id,-length(open.id))=open.id)",
+                &se,
+            )?;
             del("tool_executions", "DELETE FROM tool_executions WHERE started_at<?1", &se)?;
             let anchor: Option<String> = c
                 .query_row("SELECT hash FROM audit WHERE at<?1 ORDER BY seq DESC LIMIT 1", [&au], |r| r.get(0))
@@ -955,6 +992,86 @@ mod tests {
         db.exec("DROP TRIGGER audit_no_update", []).unwrap();
         db.exec("UPDATE audit SET actor='evil' WHERE seq=3", []).unwrap();
         assert_eq!(db.verify_audit().unwrap(), Err(3));
+    }
+
+    #[test]
+    fn retention_shortens_a_session_that_stays_but_nothing_that_is_seen() {
+        let db = Db::memory().unwrap();
+        let (new, old) = (now(), "2020-01-01T00:00:00.000Z");
+        db.exec(
+            "INSERT INTO sessions(id,kind,workspace,profile,created_at,updated_at) VALUES('s','chat','/w','ask',?1,?1)",
+            [&new],
+        )
+        .unwrap();
+        let task = |id: &str, state: &str, at: &str, prompt: &str| {
+            db.exec(
+                "INSERT INTO agent_tasks(id,session_id,prompt,title,state,created_at,updated_at,finished_at)
+                 VALUES(?1,'s',?4,'',?2,?3,?3,CASE WHEN ?2 IN ('completed','failed','cancelled','interrupted') THEN ?3 END)",
+                [id, state, at, prompt],
+            )
+            .unwrap();
+        };
+        for n in 0..5 {
+            task(&format!("tsk_gone{n}"), ["completed", "failed", "cancelled"][n % 3], old, "x");
+        }
+        // A person can still let it go on, something waits for it, a grant
+        // looks at its end, or its number of a picture is taken.
+        task("tsk_interrupted", "interrupted", old, "x");
+        task("tsk_needed", "completed", old, "x");
+        task("tsk_granted", "completed", old, "x");
+        task("tsk_picture", "completed", old, "see [Image #7]");
+        task("tsk_waiting", "waiting_for_dependency", old, "x");
+        db.exec("UPDATE agent_tasks SET depends_on='[\"needed\"]' WHERE id='tsk_waiting'", []).unwrap();
+        db.exec(
+            "INSERT INTO grants(id,session_id,workspace,host,reach,task_id,tool,covers,fingerprint,operation,risk,summary,source,granted_by,created_at)
+             VALUES('g','s','','','session','tsk_granted','','exact','','','R1','','','me',?1)",
+            [&new],
+        )
+        .unwrap();
+        for n in 0..20 {
+            task(&format!("tsk_recent{n}"), "completed", &new, "x");
+        }
+        let message = |active: i64, at: &str, rewound: Option<&str>| {
+            let sql =
+                "INSERT INTO messages(session_id,role,body,active,created_at,rewound) VALUES('s','user','b',?1,?2,?3)";
+            db.exec(sql, params![active, at, rewound]).unwrap();
+        };
+        // Seen although compacted, gone back over lately, and long ago.
+        message(0, old, None);
+        message(1, old, None);
+        message(1, old, Some(&new));
+        message(1, old, Some(old));
+        db.retention(30, 180, 365).unwrap();
+        let left = db.rows("SELECT id FROM agent_tasks WHERE id NOT LIKE 'tsk_recent%' ORDER BY id", []).unwrap();
+        let left: Vec<_> = left.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(left, ["tsk_granted", "tsk_interrupted", "tsk_needed", "tsk_picture", "tsk_waiting"]);
+        assert_eq!(db.count("SELECT count(*) FROM agent_tasks", []).unwrap(), 25);
+        assert_eq!(db.count("SELECT count(*) FROM messages", []).unwrap(), 3);
+        // Of a session with few tasks, those that a client lists stay.
+        db.exec("DELETE FROM agent_tasks WHERE id LIKE 'tsk_recent%'", []).unwrap();
+        task("tsk_last", "completed", old, "x");
+        db.retention(30, 180, 365).unwrap();
+        assert_eq!(db.count("SELECT count(*) FROM agent_tasks WHERE id='tsk_last'", []).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_check_of_the_file_keeps_nobody_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("a.db")).unwrap();
+        // Somebody works with the database all the while.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = db.clone();
+        db.with(|_| {
+            std::thread::spawn(move || tx.send(other.integrity_apart()));
+            let found = rx.recv_timeout(Duration::from_secs(20)).expect("not kept waiting");
+            assert!(found.unwrap().is_empty());
+            Ok(())
+        })
+        .unwrap();
+        db.with(|c| c.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO checkpoints VALUES('none','idle',0,'','');"))
+            .unwrap();
+        assert!(db.integrity_apart().unwrap()[0].contains("foreign key"));
+        assert!(Db::memory().unwrap().integrity_apart().unwrap().is_empty());
     }
 
     #[test]

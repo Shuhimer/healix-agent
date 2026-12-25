@@ -134,6 +134,7 @@ pub struct Server {
     /// Set by the daemon while it uses too much memory: no new background work.
     pub under_pressure: AtomicBool,
     beat: Mutex<Instant>,
+    pub(crate) checked: Mutex<crate::rpc::Checked>,
     pub(crate) ops: std::sync::OnceLock<Arc<healix_ops::Ops>>,
 }
 
@@ -222,6 +223,7 @@ impl Server {
             stop: CancellationToken::new(),
             under_pressure: Default::default(),
             beat: Mutex::new(Instant::now()),
+            checked: Default::default(),
             ops: Default::default(),
             rt,
         });

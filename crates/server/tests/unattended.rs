@@ -56,6 +56,55 @@ async fn in_safe_mode_people_are_told_and_nothing_starts() {
 }
 
 #[tokio::test]
+async fn asking_for_the_health_does_not_read_the_whole_database_each_time() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "op", Role::Operator).await;
+    let mut v = json!(null);
+    for _ in 0..500 {
+        v = get(&l, "daemon.health", json!({})).await;
+        if v["database_checked_at"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!((&v["ok"], &v["database"]), (&json!(true), &json!([])), "{v}");
+    let at = v["database_checked_at"].clone();
+    assert!(at.is_string(), "{v}");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(get(&l, "daemon.health", json!({})).await["database_checked_at"], at);
+}
+
+#[tokio::test]
+async fn opening_a_session_reads_only_what_is_new() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "op", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let say = |t: &str| s.rt.sessions.append(&sid, &healix_providers::Message::user(t)).unwrap();
+    let look = async || {
+        let v = get(&l, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+        (v["pictures"].as_i64().unwrap(), v["conversation_length"].as_i64().unwrap())
+    };
+    assert_eq!(look().await, (0, 0));
+    let first = say("see [Image #3]");
+    say("and");
+    assert_eq!(look().await, (3, 2));
+    // It would fail to read this one again.
+    s.rt.db.exec("UPDATE messages SET body='damaged' WHERE seq=?1", [first]).unwrap();
+    assert_eq!(look().await, (3, 2));
+    let last = say("then [Image #5]");
+    assert_eq!(look().await, (5, 3));
+    // A number stays taken when a person goes back.
+    s.rt.db.exec("UPDATE messages SET rewound='2020' WHERE seq=?1", [last]).unwrap();
+    assert_eq!(look().await, (5, 2));
+    // Work that waits has numbers too.
+    let p = json!({"session": sid, "prompt": "[Image #9]", "not_before": "2999-01-01T00:00:00Z"});
+    act(&l, "task.submit", p).await;
+    assert_eq!(look().await, (9, 2));
+}
+
+#[tokio::test]
 async fn a_large_conversation_can_be_exported() {
     let h = Host::new(json!([]), |_| {});
     let s = h.start(Mode::Daemon).await;

@@ -189,7 +189,7 @@ impl Ops {
                 lock(&self.held).insert(id.into(), held)
             }
         };
-        !matches!(lock(&self.held).get(id), Some(_))
+        lock(&self.held).get(id).is_none()
     }
 
     /// An outage is often what an alarm is about, so serious ones are tried for

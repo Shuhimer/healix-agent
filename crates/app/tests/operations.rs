@@ -21,6 +21,19 @@ fn kill(e: &Env) {
 }
 
 #[test]
+fn a_probe_asks_only_whether_the_daemon_lives() {
+    let e = Env::new();
+    assert!(e.run(&["daemon", "start"]).status.success());
+    let v = e.json(&["daemon", "status"]);
+    assert_eq!((&v["running"], &v["healthy"]), (&json!(true), &json!(true)), "{v}");
+    let v = e.json(&["daemon", "status", "--alive"]);
+    assert_eq!((&v["running"], v["pid"].is_u64()), (&json!(true), true), "{v}");
+    assert!(v["healthy"].is_null() && v["resources"].is_null(), "nothing else was looked at: {v}");
+    kill(&e);
+    assert!(!e.run(&["daemon", "status", "--alive"]).status.success());
+}
+
+#[test]
 fn monitoring_survives_a_killed_daemon_and_ends_in_a_report() {
     let e = Env::new();
     let flag = e.dir.path().join("flag");
