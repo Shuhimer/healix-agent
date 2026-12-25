@@ -738,6 +738,54 @@ mod tests {
         Sessions { db: Db::memory().unwrap() }
     }
 
+    /// Exercise the real append and read paths, including JSON conversion.
+    #[test]
+    #[ignore = "manual SQLite timing, see docs/operations/performance.md"]
+    fn session_baseline_messages() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let open = || Sessions { db: Db::open(&path).unwrap() };
+        let s = open();
+        let id = s.create("chat", dir.path(), Profile::Supervised, None).unwrap().id;
+        let message = Message::user("한글".repeat(170));
+        let mut append = vec![];
+        let mut seq = vec![];
+        for _ in 0..3000 {
+            let start = Instant::now();
+            let n = s.append(&id, &message).unwrap();
+            append.push(start.elapsed());
+            seq.push(n);
+        }
+        s.compact(&id, seq[2899], seq[2999], "요약", None).unwrap();
+        drop(s);
+
+        let mut resume = vec![];
+        let mut history = vec![];
+        for _ in 0..11 {
+            let start = Instant::now();
+            let s = open();
+            let session = s.get(&id).unwrap();
+            let active = s.active(&id).unwrap();
+            resume.push(start.elapsed());
+            assert_eq!(session.summary, "요약");
+            assert_eq!(active.len(), 100);
+            assert_eq!(active[0].0, seq[2900]);
+
+            let start = Instant::now();
+            let all = s.history(&id).unwrap();
+            history.push(start.elapsed());
+            assert_eq!(all.len(), 3000);
+            assert_eq!(all[2900..], active);
+            assert_eq!(all[2999].1, message);
+        }
+        for (label, mut times) in [("append", append), ("resume active", resume), ("read history", history)] {
+            times.sort_unstable();
+            println!("{label} n={} median={:?} max={:?}", times.len(), times[times.len() / 2], times.last().unwrap());
+        }
+    }
+
     #[test]
     fn create_find_branch_export() {
         let s = sessions();

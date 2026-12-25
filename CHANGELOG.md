@@ -13,6 +13,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `WebSearch` works in permission rules, in subagent definitions and when settings of OpenCode
   are taken over. A `deny` rule for `WebFetch` that covers the host of the search service also
   forbids searching.
+- A [repeatable SQLite benchmark](docs/operations/performance.md#sqlite-sessions) measures
+  upgrades from schema 7, reopening, appending messages and resuming long conversations.
 
 ### Changed
 
