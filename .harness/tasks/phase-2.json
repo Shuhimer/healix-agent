@@ -19,6 +19,7 @@
       "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed",
       "crates/server/tests/sessions.rs::repeated_requests_act_once",
       "crates/server/tests/sessions.rs::permissions_never_exceed_the_policy",
+      "crates/server/src/tasks.rs::a_dispatch_snapshot_cannot_revive_cancelled_or_paused_work",
       "crates/server/tests/sessions.rs::two_processes_never_run_one_session",
       "crates/app/tests/sessions.rs::background_work_survives_detach_and_daemon_restart"
     ],
@@ -33,7 +34,8 @@
     ],
     "limitations": [],
     "evidence": [
-      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
+      "Linux x86_64, Rust 1.97.0: dispatch with a stale queue snapshot after cancellation or pause, scripted provider and local SQLite"
     ]
   },
   {

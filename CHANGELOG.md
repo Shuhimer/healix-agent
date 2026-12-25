@@ -16,6 +16,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Chat Completions discards tool calls from interrupted, filtered or truncated answers.
 - Refusals and answers cut short after three continuations fail the task. Partial text stays
   available.
+- Cancelling or pausing queued work prevents a stale dispatch decision from starting it.
 
 ## [0.1.4] - 2026-12-24
 

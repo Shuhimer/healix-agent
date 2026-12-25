@@ -355,11 +355,27 @@ impl Server {
 
     /// Change a task's state and announce it.
     pub(crate) fn mark(&self, id: &str, state: &str, error: &str) -> Result<()> {
+        self.change_state(id, state, error, false)
+    }
+
+    /// A dispatch decision is based on a snapshot. It may only change work
+    /// still in the queue, even when just updating dependencies or deadlines.
+    fn mark_waiting(&self, id: &str, state: &str, error: &str) -> Result<()> {
+        self.change_state(id, state, error, true)
+    }
+
+    fn change_state(&self, id: &str, state: &str, error: &str, waiting: bool) -> Result<()> {
         let end = finished(state).then(now);
-        self.rt.db.exec(
-            "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4, finished_at=?5 WHERE id=?1",
-            params![id, state, redact(error), now(), end],
+        let n = self.rt.db.exec(
+            &format!(
+                "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END,
+                      updated_at=?4, finished_at=?5 WHERE id=?1 AND (?6=0 OR state IN ({WAITING}))"
+            ),
+            params![id, state, redact(error), now(), end, waiting],
         )?;
+        if n == 0 {
+            return Ok(());
+        }
         // What a person decides counts from now on.
         lock(&self.ends).remove(id);
         self.announce(id, state)
@@ -415,6 +431,7 @@ impl Server {
     // ---- operator actions ----
 
     pub fn cancel_task(&self, id: &str, by: &str) -> Result<Value> {
+        let _control = lock(&self.task_control);
         let t = self.task_row(id)?;
         let id = t["id"].as_str().unwrap_or_default();
         let state = t["state"].as_str().unwrap_or("");
@@ -456,6 +473,7 @@ impl Server {
     /// Stop at the next point between two steps. A program or a model request
     /// that is running now finishes first.
     pub fn pause_task(&self, id: &str) -> Result<Value> {
+        let _control = lock(&self.task_control);
         let t = self.task_row(id)?;
         let id = t["id"].as_str().unwrap_or_default();
         match t["state"].as_str().unwrap_or("") {
@@ -477,6 +495,7 @@ impl Server {
 
     /// Continue a paused or interrupted task from its last completed step.
     pub fn resume_task(&self, id: &str) -> Result<Value> {
+        let _control = lock(&self.task_control);
         let t = self.task_row(id)?;
         let id = t["id"].as_str().unwrap_or_default();
         let state = t["state"].as_str().unwrap_or("");
@@ -570,7 +589,7 @@ impl Server {
             }
             let time = now();
             if t["deadline"].as_str().is_some_and(|d| d <= time.as_str()) {
-                self.mark(id, "failed", "the deadline passed before the task could start")?;
+                self.mark_waiting(id, "failed", "the deadline passed before the task could start")?;
                 continue;
             }
             if t["not_before"].as_str().is_some_and(|n| n > time.as_str()) {
@@ -580,17 +599,17 @@ impl Server {
                 Some(true) => {}
                 Some(false) => {
                     if s("state") != "waiting_for_dependency" {
-                        self.mark(id, "waiting_for_dependency", "")?;
+                        self.mark_waiting(id, "waiting_for_dependency", "")?;
                     }
                     continue;
                 }
                 None => {
-                    self.mark(id, "failed", "a task it depends on did not complete")?;
+                    self.mark_waiting(id, "failed", "a task it depends on did not complete")?;
                     continue;
                 }
             }
             if s("state") == "scheduled" || s("state") == "waiting_for_dependency" {
-                self.mark(id, "queued", "")?;
+                self.mark_waiting(id, "queued", "")?;
             }
             if self.rt.subagents.working(&[session.into()]).is_some() {
                 // Its own work comes first; two would mix up the conversation.
@@ -630,9 +649,7 @@ impl Server {
                     continue;
                 }
             }
-            if let Err(e) = self.launch(&t) {
-                self.mark(id, "failed", &format!("{e:#}"))?;
-            }
+            self.launch(&t)?;
         }
         Ok(())
     }
@@ -652,10 +669,31 @@ impl Server {
     }
 
     fn launch(&self, t: &Value) -> Result<()> {
+        let _control = lock(&self.task_control);
+        let id = t["id"].as_str().unwrap_or_default();
+        // The claim itself changes which steps belong to the current task.
+        let steps = self.steps_or_none(t["session_id"].as_str().unwrap_or_default());
+        let claim = self.rt.db.exec(
+            &format!("UPDATE agent_tasks SET state='running', attempt=attempt+1, started_at=coalesce(started_at,?2), updated_at=?2
+                      WHERE id=?1 AND state IN ({WAITING}) AND attempt=?3
+                      AND EXISTS (SELECT 1 FROM sessions WHERE id=agent_tasks.session_id
+                                  AND status='active' AND state NOT IN ('paused','stopped'))"),
+            params![id, now(), t["attempt"].as_i64()],
+        );
+        match claim {
+            Ok(0) => Ok(()),
+            Err(e) => self.mark_waiting(id, "failed", &format!("{e:#}")),
+            Ok(_) => match self.start_claimed(t, &steps) {
+                Ok(()) => Ok(()),
+                Err(e) => self.mark(id, "failed", &format!("{e:#}")),
+            },
+        }
+    }
+
+    fn start_claimed(&self, t: &Value, steps: &Value) -> Result<()> {
         let me = self.me.upgrade().context("shutting down")?;
         let id = t["id"].as_str().unwrap_or_default().to_string();
         let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
-        let steps = self.steps_or_none(&info.id);
         let session = self.session(&info, &t["overrides"])?;
         session.pause.store(false, Ordering::Relaxed);
         self.rt.sessions.repair(&info.id)?;
@@ -663,10 +701,6 @@ impl Server {
             let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
             (text("prompt"), text("origin"))
         });
-        self.rt.db.exec(
-            "UPDATE agent_tasks SET attempt=attempt+1, started_at=coalesce(started_at,?2) WHERE id=?1",
-            params![id, now()],
-        )?;
         let at = Instant::now();
         let deadline = t["deadline"]
             .as_str()
@@ -704,13 +738,13 @@ impl Server {
                 ends,
             },
         );
-        if let Err(e) = self.mark(&id, "running", "") {
+        if let Err(e) = self.announce(&id, "running") {
             // Nothing runs, and nothing else would ever let go of the session.
             lock(&self.running).remove(&info.id);
             return Err(e);
         }
         // What earlier work has finished is not part of this.
-        self.tell_new_steps(&info.id, &steps);
+        self.tell_new_steps(&info.id, steps);
         if let Err(e) = self.set_state(&info.id, "running") {
             lock(&self.running).remove(&info.id);
             return Err(e);
@@ -1450,6 +1484,44 @@ mod tests {
     use crate::server::{CreateSession, Options};
     use healix_core::{Config, Paths};
     use healix_storage::Db;
+
+    #[tokio::test]
+    async fn a_dispatch_snapshot_cannot_revive_cancelled_or_paused_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        // Hold the real dispatcher while stepping through one dispatch ourselves.
+        let _one = s.dispatching.lock().await;
+        for state in ["cancelled", "paused"] {
+            let t = s
+                .submit(Submit { session: session.clone(), prompt: "do not run".into(), ..Default::default() })
+                .unwrap();
+            let id = t["id"].as_str().unwrap();
+            let snapshot = s.task_row(id).unwrap();
+            assert_eq!(snapshot["state"], "queued");
+            if state == "cancelled" {
+                s.cancel_task(id, "tester").unwrap();
+            } else {
+                s.pause_task(id).unwrap();
+            }
+            s.mark_waiting(id, "queued", "").unwrap();
+            s.mark_waiting(id, "waiting_for_dependency", "").unwrap();
+            s.mark_waiting(id, "failed", "deadline").unwrap();
+            s.launch(&snapshot).unwrap();
+            let row = s.task_row(id).unwrap();
+            assert_eq!(row["state"], state);
+            assert_eq!(row["attempt"], 0);
+            assert!(row["started_at"].is_null());
+            assert!(!lock(&s.running).contains_key(&session));
+            assert_eq!(s.rt.db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn work_that_has_ended_is_recorded_and_not_done_again() {

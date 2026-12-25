@@ -428,6 +428,11 @@ healix attach 백엔드             # Ctrl+B d 로 나오면 작업은 계속됩
 healix dashboard
 ```
 
+대기 중인 작업을 `healix task pause ID`로 멈추면 `healix task resume ID`를
+실행할 때까지 시작하지 않습니다. 이미 실행 중이면 현재 단계가 끝날 때
+멈춥니다. `healix task cancel ID`로 대기 중인 작업을 취소하면 데몬이
+미리 조회한 목록에 작업이 남아 있어도 실행하지 않습니다.
+
 컴퓨터를 켜거나 로그인할 때 저절로 시작하고, 비정상 종료되면 다시 시작하게 하려면
 `healix daemon start` 대신 서비스로 등록하세요. Linux는 systemd, macOS는 launchd,
 Windows는 서비스 관리자를 씁니다.
