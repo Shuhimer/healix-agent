@@ -29,9 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+        # GitHub often has no Mac with arm64 free, and then cancels the job. A pull
+        # request is tried on Intel and on the newest macOS, main on arm64 as well.
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-26", "windows-2025", "windows-11-arm"]'
+          || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15", "macos-26", "windows-2025", "windows-11-arm"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
