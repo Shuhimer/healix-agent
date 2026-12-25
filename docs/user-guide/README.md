@@ -517,6 +517,25 @@ The agent keeps short notes that outlive sessions. They are yours to change:
 `healix memory search`, `show`, `add TEXT`, `edit ID` (in `$EDITOR`) and
 `delete ID`; in a conversation the same after `/memory`.
 
+## Searching the web
+
+The agent can read a page whose address it knows. To search, it needs a service that you
+choose: a [SearXNG](https://docs.searxng.org) server of your own, which needs no key, or an
+account with [Brave Search](https://brave.com/search/api/) or [Tavily](https://tavily.com).
+
+```sh
+healix config set search '{"kind": "searxng", "base_url": "http://localhost:8888"}'
+healix config set search '{"kind": "tavily", "api_key": "env:TAVILY_API_KEY"}'
+healix daemon restart            # if one is running
+healix doctor --online           # tries it with one search
+```
+
+Now ask for something that has to be looked up. The agent gets title, address and an excerpt
+of the results and then reads the pages that it needs. It searches without asking, also
+read-only and while planning, and **the query goes to that service**. To be asked each time,
+add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All keys are in the
+[configuration](configuration.md#search).
+
 ## Shell completion
 
 The installers set it up. Otherwise:

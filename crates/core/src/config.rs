@@ -25,6 +25,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub execution: ExecutionConfig,
     pub policy: PolicyConfig,
+    pub search: SearchConfig,
     pub daemon: DaemonConfig,
     pub storage: StorageConfig,
     pub notifications: NotificationConfig,
@@ -51,6 +52,7 @@ defaults!(Config {
     agent: Default::default(),
     execution: Default::default(),
     policy: Default::default(),
+    search: Default::default(),
     daemon: Default::default(),
     storage: Default::default(),
     notifications: Default::default(),
@@ -435,6 +437,63 @@ impl ProviderConfig {
             ProviderKind::Anthropic => "https://api.anthropic.com",
             _ => "",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchKind {
+    Searxng,
+    Brave,
+    Tavily,
+}
+
+/// Where the agent searches the web. Without `kind` it cannot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchConfig {
+    /// `searxng`, `brave` or `tavily`.
+    pub kind: Option<SearchKind>,
+    /// Needed for `searxng`; the others know their address.
+    pub base_url: String,
+    /// The key, or where it is, as for a provider. `searxng` has none.
+    pub api_key: Option<String>,
+}
+
+impl SearchConfig {
+    pub fn address(&self) -> &str {
+        match self.kind {
+            _ if !self.base_url.is_empty() => &self.base_url,
+            Some(SearchKind::Brave) => "https://api.search.brave.com/res/v1",
+            Some(SearchKind::Tavily) => "https://api.tavily.com",
+            _ => "",
+        }
+    }
+
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        let Some(kind) = self.kind else {
+            if !self.base_url.is_empty() || self.api_key.is_some() {
+                out.push("kind is missing: use searxng, brave or tavily".into());
+            }
+            return out;
+        };
+        // The address is shown, so nothing secret may be in it.
+        let plain = url::Url::parse(self.address()).is_ok_and(|u| {
+            let bare =
+                u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none();
+            matches!(u.scheme(), "http" | "https") && u.has_host() && bare
+        });
+        if !plain {
+            out.push("base_url must be an http(s) URL without a name, a password or a query".into());
+        }
+        match (&self.api_key, kind) {
+            (Some(_), SearchKind::Searxng) => out.push("searxng has no api_key; remove it".into()),
+            (Some(k), _) => out.extend(secret::validate_key(k).err().map(|e| format!("api_key: {e}"))),
+            (None, SearchKind::Searxng) => {}
+            (None, _) => out.push("api_key is missing".into()),
+        }
+        out
     }
 }
 
@@ -1022,6 +1081,9 @@ impl Config {
                 bad(format!("providers.{name}.api_key: {e}"));
             }
         }
+        for p in self.search.problems() {
+            bad(format!("search.{p}"));
+        }
         for i in self.status_line.items.iter().filter(|i| !STATUS_ITEMS.contains(&i.as_str())) {
             bad(format!("status_line.items: there is no {i:?}; use {}", STATUS_ITEMS.join(", ")));
         }
@@ -1127,6 +1189,7 @@ impl Config {
     /// Environment variables that hold credentials for this program.
     pub fn secret_env_names(&self) -> Vec<String> {
         let mut refs: Vec<&str> = self.providers.values().filter_map(|p| p.api_key.as_deref()).collect();
+        refs.extend(self.search.api_key.as_deref());
         refs.extend(self.mcp.values().filter_map(|m| m.auth_token.as_deref()));
         refs.extend(self.mcp.values().flat_map(|m| m.headers.values().map(String::as_str)));
         refs.extend(self.a2a.values().filter_map(|m| m.auth_token.as_deref()));
@@ -1228,6 +1291,35 @@ mod tests {
         }
         let c = parse("[a2a.x]\nurl='https://e.x'\nauth_token='raw-token'").unwrap();
         assert!(c.validate().iter().any(|m| m.contains("raw secrets")));
+    }
+
+    #[test]
+    fn a_search_service_needs_its_address_or_its_key() {
+        let of = |s: &str| parse(&format!("[search]\n{s}")).unwrap();
+        for good in [
+            "",
+            "kind='searxng'\nbase_url='http://localhost:8888/x/'",
+            "kind='brave'\napi_key='env:BRAVE'",
+            "kind='tavily'\napi_key='tvly-abc'\nbase_url='https://proxy.example'",
+        ] {
+            assert_eq!(of(good).validate(), Vec::<String>::new(), "{good}");
+        }
+        for bad in [
+            "base_url='http://localhost:8888'",
+            "api_key='env:X'",
+            "kind='searxng'",
+            "kind='searxng'\nbase_url='http://h'\napi_key='env:X'",
+            "kind='searxng'\nbase_url='ftp://h'",
+            "kind='searxng'\nbase_url='https://me:word@h'",
+            "kind='searxng'\nbase_url='https://h/?key=word'",
+            "kind='brave'",
+            "kind='tavily'\napi_key='two words'",
+        ] {
+            let p = of(bad).validate();
+            assert!(p.len() == 1 && p[0].starts_with("search.") && !p[0].contains("word@"), "{bad}: {p:?}");
+        }
+        assert!(parse("[search]\nkind='other'").is_err());
+        assert_eq!(of("kind='brave'\napi_key='env:BRAVE'").secret_env_names(), ["BRAVE"]);
     }
 
     #[test]

@@ -4,10 +4,12 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use globset::Glob;
 use regex::Regex;
+use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
@@ -74,27 +76,66 @@ fn host(url: &str) -> String {
     reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
 }
 
-struct Reply {
-    status: u16,
-    url: String,
-    headers: Vec<(String, String)>,
-    ctype: String,
-    body: String,
-    cut: bool,
+pub(super) struct Reply {
+    pub status: u16,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub ctype: String,
+    pub body: String,
+    pub cut: bool,
+}
+
+pub(super) struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a Value,
+    pub body: Option<String>,
+    pub secs: u64,
+    /// A header with a key. It is not printed, not even by a library.
+    pub secret: Option<(&'static str, String)>,
+    /// Follow redirects only to the same scheme, host and port. Another one is
+    /// given back as the answer.
+    pub stay: bool,
+}
+
+/// What decides about a request besides its address.
+pub(super) struct Rules<'a> {
+    pub config: &'a healix_core::Config,
+    /// Whether a permission rule forbids this host.
+    pub denied: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    pub cancel: &'a CancellationToken,
 }
 
 async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Option<String>, secs: u64) -> Result<Reply> {
-    let mut url = reqwest::Url::parse(url)?;
-    let method = reqwest::Method::from_bytes(method.as_bytes())?;
+    let denied = |host: &str| c.rt.policy.host_denied("web_fetch", host, &c.session.workspace);
+    let rules = Rules { config: &c.rt.config, denied: &denied, cancel: &c.cancel };
+    request(&rules, Request { method, url, headers, body, secs, secret: None, stay: false }).await
+}
+
+pub(super) async fn request(c: &Rules<'_>, q: Request<'_>) -> Result<Reply> {
+    let mut url = reqwest::Url::parse(q.url)?;
+    let method = reqwest::Method::from_bytes(q.method.as_bytes())?;
+    let (headers, body) = (q.headers, q.body);
+    let secret = match q.secret {
+        Some((name, key)) => {
+            let mut v = HeaderValue::from_str(&key).ok().context("the key cannot be sent in a header")?;
+            v.set_sensitive(true);
+            Some((name, v))
+        }
+        None => None,
+    };
     for _ in 0..6 {
         let host = url.host_str().unwrap_or("");
-        if c.rt.policy.host_denied("web_fetch", host, &c.session.workspace) {
+        if (c.denied)(host) {
             bail!("a permission rule forbids {host}");
         }
-        let mut r = checked_client(&c.rt.config, &url)
+        let mut r = checked_client(c.config, &url)
             .await?
             .request(method.clone(), url.clone())
-            .timeout(Duration::from_secs(secs));
+            .timeout(Duration::from_secs(q.secs));
+        if let Some((k, v)) = &secret {
+            r = r.header(*k, v.clone());
+        }
         for (k, v) in headers.as_object().into_iter().flatten() {
             r = r.header(k, v.as_str().unwrap_or(""));
         }
@@ -111,11 +152,16 @@ async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Optio
             && let Some(l) = resp.headers().get("location").and_then(|l| l.to_str().ok())
         {
             let next = url.join(l)?;
-            if next.host_str() != url.host_str() && headers.as_object().is_some_and(|h| !h.is_empty()) {
+            let origin =
+                |u: &reqwest::Url| (u.scheme().to_string(), u.host_str().map(String::from), u.port_or_known_default());
+            let leaves = q.stay && origin(&next) != origin(&url);
+            if !leaves && next.host_str() != url.host_str() && headers.as_object().is_some_and(|h| !h.is_empty()) {
                 bail!("not following a redirect to another host ({next}) with custom headers");
             }
-            url = next;
-            continue;
+            if !leaves {
+                url = next;
+                continue;
+            }
         }
         let h = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let ctype = h("content-type");
@@ -147,7 +193,7 @@ async fn send(c: &ToolCtx, method: &str, url: &str, headers: &Value, body: Optio
 }
 
 /// Reduce HTML to readable text.
-fn html_to_text(html: &str) -> String {
+pub(super) fn html_to_text(html: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         [
             (r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>", " "),

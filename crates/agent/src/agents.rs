@@ -94,6 +94,7 @@ fn same(name: &str, deny: bool) -> &'static [&'static str] {
         "Write" => &["write"],
         "WebFetch" if deny => &["web_fetch", "http_request"],
         "WebFetch" => &["web_fetch"],
+        "WebSearch" => &["web_search"],
         "Agent" | "Task" => &["agent_spawn", "agent_status", "agent_message", "agent_cancel"],
         "Skill" => &["skill_load"],
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" => {
@@ -599,15 +600,27 @@ mod tests {
     #[test]
     fn every_tool_with_a_name_of_claude_code_is_found_by_it() {
         let r = crate::tool::Registry::default();
-        crate::tools::register(&r);
+        let mut c = healix_core::Config::default();
+        c.search.kind = Some(healix_core::config::SearchKind::Searxng);
+        crate::tools::register(&r, &c);
         for t in r.all(Path::new("/")) {
             let name = crate::rules::claude_name(&t.name);
             for deny in [false, true] {
                 assert!(name == t.name || same(name, deny).contains(&t.name.as_str()), "{} is {name}", t.name);
             }
         }
-        for name in ["Bash", "Read", "Edit", "WebFetch", "Agent", "BashOutput", "KillShell", "TodoWrite", "ToolSearch"]
-        {
+        for name in [
+            "Bash",
+            "Read",
+            "Edit",
+            "WebFetch",
+            "WebSearch",
+            "Agent",
+            "BashOutput",
+            "KillShell",
+            "TodoWrite",
+            "ToolSearch",
+        ] {
             for t in same(name, false).iter().chain(same(name, true)) {
                 assert!(r.get(t, Path::new("/")).is_some(), "{t}");
             }
