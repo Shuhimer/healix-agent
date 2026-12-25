@@ -834,8 +834,11 @@ impl Server {
             "session.pause" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
-                self.set_state(&i.id, "paused")?;
-                let task = lock(&self.running).get(&i.id).map(|r| r.task.clone());
+                let task = {
+                    let _control = lock(&self.task_control);
+                    self.set_state(&i.id, "paused")?;
+                    lock(&self.running).get(&i.id).map(|r| r.task.clone())
+                };
                 if let Some(t) = task {
                     self.pause_task(&t)?;
                 }

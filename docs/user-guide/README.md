@@ -327,6 +327,11 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
+If it is already running, it pauses between steps. Use `healix task cancel ID`
+to cancel it. Once a queued task is cancelled, an earlier queue scan cannot
+start it.
+
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 
