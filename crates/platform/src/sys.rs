@@ -299,6 +299,19 @@ pub fn legacy_encoding_label() -> Option<&'static str> {
     None
 }
 
+/// Whether standard input is a file that somebody else is reading as well, such
+/// as the list of a loop. What is taken from it is missing there.
+pub fn stdin_is_shared() -> bool {
+    use std::io::Seek;
+    #[cfg(unix)]
+    let own = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
+    #[cfg(windows)]
+    let own = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned();
+    // The copy has the same position. Pipes have none.
+    let Ok(mut f) = own.map(std::fs::File::from) else { return false };
+    f.metadata().is_ok_and(|m| m.is_file()) && f.stream_position().is_ok_and(|p| p > 0)
+}
+
 /// Make the console read and write UTF-8, as every other output does.
 #[cfg(windows)]
 pub fn utf8_console() {

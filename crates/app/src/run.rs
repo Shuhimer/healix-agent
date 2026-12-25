@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use healix_client::{Feed, Filter};
 use healix_core::{Lang, brand};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Read, Seek, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
 /// The latest session of this very directory, never an unrelated one.
@@ -212,18 +212,6 @@ async fn standard_input(lang: Lang, limit: Option<Duration>) -> Result<Option<Ve
     Ok(Some(all))
 }
 
-/// Whether standard input is a file that somebody else is reading as well, such
-/// as the list of a loop. What is taken from it is missing there.
-fn is_shared() -> bool {
-    #[cfg(unix)]
-    let own = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
-    #[cfg(windows)]
-    let own = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned();
-    // The copy has the same position. Pipes have none.
-    let Ok(mut f) = own.map(std::fs::File::from) else { return false };
-    f.metadata().is_ok_and(|m| m.is_file()) && f.stream_position().is_ok_and(|p| p > 0)
-}
-
 /// The words of the command line together with what is piped in.
 async fn prompt(lang: Lang, words: &[String]) -> Result<String> {
     let all = words.join(" ");
@@ -238,7 +226,7 @@ async fn prompt(lang: Lang, words: &[String]) -> Result<String> {
     }
     let (all, limit) = match words.split_last() {
         Some((l, rest)) if l == "-" => (rest.join(" "), None),
-        _ if terminal || is_shared() => return Ok(all),
+        _ if terminal || healix_platform::sys::stdin_is_shared() => return Ok(all),
         _ => (all, Some(SILENCE)),
     };
     let Some(input) = standard_input(lang, limit).await? else {
