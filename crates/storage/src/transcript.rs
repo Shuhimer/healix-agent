@@ -8,6 +8,19 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    // Reader opens, writer opens and file syncs on the calling test thread.
+    pub(crate) static IO_COUNTS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn count(index: usize) {
+    let mut counts = IO_COUNTS.get();
+    counts[index] += 1;
+    IO_COUNTS.set(counts);
+}
+
 /// One filesystem-safe name even for imported identifiers.
 pub fn path(root: &Path, session: &str) -> PathBuf {
     root.join(format!("{}.jsonl", sha256_hex(session)))
@@ -15,6 +28,8 @@ pub fn path(root: &Path, session: &str) -> PathBuf {
 
 fn open(root: &Path, session: &str, append: bool) -> Result<File> {
     ensure!(!session.is_empty(), "missing session identifier");
+    #[cfg(test)]
+    count(usize::from(append));
     let p = path(root, session);
     healix_platform::sys::private_log(root, p.file_name().context("transcript filename")?, append)
         .with_context(|| format!("opening transcript {}", p.display()))
@@ -64,27 +79,55 @@ pub fn append(root: &Path, session: &str, body: &str) -> Result<(i64, i64)> {
 }
 
 pub(crate) fn append_after(root: &Path, session: &str, body: &str, committed: i64) -> Result<(i64, i64)> {
-    let mut file = open(root, session, true)?;
-    let offset = end(&mut file)?;
-    ensure!(offset >= u64::try_from(committed)?, "transcript truncated below committed range");
-    if offset > 0 {
-        let expected = prefix(session)?;
-        let mut head = vec![0; expected.len()];
-        file.rewind()?;
-        file.read_exact(&mut head)?;
-        ensure!(head == expected.as_bytes(), "transcript session mismatch");
+    let mut writer = Writer::open(root, session, committed)?;
+    let range = writer.append(body)?;
+    writer.finish()?;
+    Ok(range)
+}
+
+/// One destination stream for a single SQLite write transaction. Ranges
+/// returned by append are provisional until finish succeeds.
+pub(crate) struct Writer {
+    file: File,
+    session: String,
+    position: i64,
+}
+
+impl Writer {
+    pub(crate) fn open(root: &Path, session: &str, committed: i64) -> Result<Self> {
+        let mut file = open(root, session, true)?;
+        let offset = end(&mut file)?;
+        ensure!(offset >= u64::try_from(committed)?, "transcript truncated below committed range");
+        if offset > 0 {
+            let expected = prefix(session)?;
+            let mut head = vec![0; expected.len()];
+            file.rewind()?;
+            file.read_exact(&mut head)?;
+            ensure!(head == expected.as_bytes(), "transcript session mismatch");
+        }
+        if offset < file.metadata()?.len() {
+            file.set_len(offset)?;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Self { file, session: session.into(), position: i64::try_from(offset)? })
     }
-    let position = i64::try_from(offset)?;
-    let line = record(session, position, body)?;
-    let length = i64::try_from(line.len())?;
-    position.checked_add(length).context("transcript too large")?;
-    if offset < file.metadata()?.len() {
-        file.set_len(offset)?;
+
+    pub(crate) fn append(&mut self, body: &str) -> Result<(i64, i64)> {
+        let offset = self.position;
+        let line = record(&self.session, offset, body)?;
+        let length = i64::try_from(line.len())?;
+        let next = offset.checked_add(length).context("transcript too large")?;
+        self.file.write_all(line.as_bytes())?;
+        self.position = next;
+        Ok((offset, length))
     }
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    Ok((position, length))
+
+    pub(crate) fn finish(self) -> Result<i64> {
+        self.file.sync_all()?;
+        #[cfg(test)]
+        count(2);
+        Ok(self.position)
+    }
 }
 
 /// Verify the indexed range, identity and checksum and return the exact JSON.

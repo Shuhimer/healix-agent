@@ -124,9 +124,14 @@ impl App {
         self.paths.ensure()?;
         Db::open(&self.paths.database())
     }
-    pub fn runtime(&self) -> Result<Arc<Runtime>> {
+    pub fn runtime(&self, owner: Option<&healix_storage::LockedDatabase>) -> Result<Arc<Runtime>> {
         self.check()?;
-        Runtime::new((*self.config).clone(), self.paths.clone(), self.db()?)
+        self.paths.ensure()?;
+        let db = match owner {
+            Some(locked) => locked.open()?,
+            None => Db::open(&self.paths.database())?,
+        };
+        Runtime::new((*self.config).clone(), self.paths.clone(), db)
     }
 
     pub fn identity(&self, purpose: &str) -> Identity {
@@ -196,7 +201,7 @@ impl App {
     }
 
     pub async fn open_standalone(&self, me: Identity) -> Result<Conn> {
-        let server = Server::start(self.runtime()?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
+        let server = Server::start(self.runtime(None)?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
         let weak = Arc::downgrade(&server);
         let child = crate::update::by_agent();
         // A program the agent started may look, but not act as its operator.

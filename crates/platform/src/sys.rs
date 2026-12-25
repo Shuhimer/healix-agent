@@ -448,10 +448,32 @@ pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Resul
     }
 }
 
-/// Exclusive lock held for the life of the value.
+/// File lock held for the life of the value.
 pub struct FileLock(std::fs::File);
 
 impl FileLock {
+    /// A daemon or offline operation needs exclusive access. Clients preparing
+    /// to migrate may share the lock while SQLite serializes their writes.
+    pub fn database(path: &Path, shared: bool) -> std::io::Result<Option<Self>> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let f = options.open(path)?;
+        let result = if shared { f.try_lock_shared() } else { f.try_lock() };
+        match result {
+            Ok(()) => Ok(Some(Self(f))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// `None` if another process holds the lock.
     pub fn acquire(path: &Path) -> std::io::Result<Option<Self>> {
         if let Some(d) = path.parent() {
