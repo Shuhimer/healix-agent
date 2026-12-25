@@ -12,12 +12,16 @@
       "Event storms are counted, not multiplied",
       "Remediation is limited, verified and never overlaps",
       "Reports are calculated",
-      "Learned runbooks need an operator"
+      "Learned runbooks need an operator",
+      "A scheduled prompt without an explicit session keeps a private session for its workspace"
     ],
     "status": "verified",
     "tests": [
+      "crates/ops/tests/engine.rs::a_due_time_is_claimed_with_its_run_or_not_at_all",
       "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report",
-      "crates/app/tests/operations.rs::scheduled_prompts_and_investigations_are_ordinary_sessions"
+      "crates/app/tests/operations.rs::scheduled_prompts_and_investigations_are_ordinary_sessions",
+      "crates/server/tests/sessions.rs::scheduled_prompts_follow_the_schedule_and_workspace_unless_a_session_is_explicit",
+      "crates/storage/src/lib.rs::upgrade_preserves_only_unambiguous_schedule_sessions"
     ],
     "verify": [
       "cargo xtask test-operations"
@@ -29,7 +33,9 @@
       "Slack, Teams, Telegram and mail were tested against local servers, not the services"
     ],
     "evidence": [
-      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
+      "Local Linux x86_64: scheduled_prompts_follow failed on 8d5523d with identical session IDs and passed after isolation. upgrade_preserves_only passed with bundled SQLite.",
+      "Linux x86_64, Rust 1.97.0: healix-ops engine tests for atomic claims, missed runs and prompt restart passed with local SQLite and a fake host"
     ]
   }
 ]

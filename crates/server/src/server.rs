@@ -123,6 +123,9 @@ pub struct Server {
     /// Sessions this standalone process holds.
     pub(crate) owned: Mutex<HashSet<String>>,
     pub(crate) wake: Notify,
+    /// Keep operator decisions out of the gap between claiming a task in
+    /// SQLite and registering its cancellation and pause handles.
+    pub(crate) task_control: Mutex<()>,
     /// Orders dispatching decisions.
     pub(crate) dispatching: tokio::sync::Mutex<()>,
     pub(crate) inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -203,6 +206,7 @@ impl Server {
             conns: Default::default(),
             owned: Default::default(),
             wake: Notify::new(),
+            task_control: Default::default(),
             dispatching: Default::default(),
             inflight: Default::default(),
             usage: Mutex::new((Sampler::new().ok(), None)),
@@ -509,7 +513,7 @@ impl Server {
         Ok(info)
     }
 
-    fn session_dir(&self, workspace: &str, cwd: &str) -> Result<PathBuf> {
+    pub(crate) fn session_dir(&self, workspace: &str, cwd: &str) -> Result<PathBuf> {
         if !workspace.is_empty() {
             let w = self
                 .rt

@@ -347,7 +347,8 @@ pub fn parse(src: &str, path: &Path) -> Result<Config, ConfigError> {
         c.shared.notes.push(m);
     }
     // From here on the keys do not appear in anything that is shown or stored.
-    c.providers.values().filter_map(|p| p.api_key.as_deref()).for_each(crate::secret::register_key);
+    let keys = c.providers.values().filter_map(|p| p.api_key.as_deref());
+    keys.chain(c.search.api_key.as_deref()).for_each(crate::secret::register_key);
     c.shared.base = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let unused = |v: &Value, used: &[&str], prefix: &str| -> Vec<String> {
         let keys = v.as_object().into_iter().flat_map(Map::keys);

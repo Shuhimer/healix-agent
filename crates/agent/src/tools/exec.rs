@@ -6,6 +6,30 @@ use healix_platform::{ExecOutput, ExecSpec, Shell};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+/// Many models know a tool that takes a whole command line, and call `exec`
+/// like it. A line belongs to `shell`, a list is a program with arguments.
+/// This happens before anything looks at the call, so rules, hooks and people
+/// judge what will run. Whatever is not clear stays as it is and is refused.
+pub fn as_meant(name: &mut String, args: &mut Value, has: impl Fn(&str) -> bool) {
+    const OF_SHELL: &[&str] = &["command", "cwd", "env", "stdin", "timeout_secs", "encoding"];
+    let Some(a) = args.as_object_mut().filter(|a| name == "exec" && !a.contains_key("program")) else { return };
+    match a.get("command") {
+        Some(Value::String(line)) if !line.trim().is_empty() => {
+            if has("shell") && a.keys().all(|k| OF_SHELL.contains(&k.as_str())) {
+                *name = "shell".into();
+            }
+        }
+        Some(Value::Array(words)) if !a.contains_key("args") && words.iter().all(Value::is_string) => {
+            let Some((program, rest)) = words.split_first() else { return };
+            let (program, rest) = (program.clone(), rest.to_vec());
+            a.remove("command");
+            a.insert("program".into(), program);
+            a.insert("args".into(), rest.into());
+        }
+        _ => {}
+    }
+}
+
 fn classifier(c: &ToolCtx) -> Classifier<'_> {
     let p = &c.rt.config.policy;
     Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() }

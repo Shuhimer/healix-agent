@@ -5,6 +5,49 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The agent can search the web when a service is configured in `healix.search`: a SearXNG
+  server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it
+  is configured, and `doctor --online` tries it.
+- `WebSearch` works in permission rules, in subagent definitions and when settings of OpenCode
+  are taken over. A `deny` rule for `WebFetch` that covers the host of the search service also
+  forbids searching.
+
+### Changed
+
+- With the interface in Korean, `healix events` and the problems listed for skills, commands,
+  subagents, MCP servers and hooks are in Korean too.
+
+### Fixed
+
+- Automatic prompts use a session bound to the schedule and its workspace. A matching
+  display name no longer joins unrelated conversations.
+- After a restart, a change whose result never reached the conversation waits for
+  verification. Schedules respect interrupted and cancelled tasks.
+- The daemon saves a due time and its run together. A stale queue entry cannot start a
+  disabled or edited schedule.
+- Chat Completions discards tool calls from interrupted, filtered or truncated answers.
+- Refusals and answers cut short after three continuations fail the task. Partial text stays
+  available.
+- Cancelling or pausing queued work prevents a stale dispatch decision from starting it.
+- The dashboard loads task summaries in pages and fetches details separately, keeping long
+  task results out of the initial snapshot.
+- Asked what needs approval while you are away, the agent proposes the list to choose from,
+  instead of only writing it down.
+- `exec` called with a whole command line, as several models do, runs as `shell`. The
+  policy, hooks and approvals see it as what it is.
+- Git commands that only list, such as `git branch -a`, `git remote -v` or `git stash list`,
+  are not asked about.
+- `http_request` does not take custom headers along when a redirect leads to another port, or
+  from https to http, on the same host.
+- After an update the first line of a conversation and `healix status` show the new version, and
+  name that of the daemon while it is still another one.
+- A value in `.mcp.json` with a missing closing brace is not shown in the list of problems; it
+  may hold a key.
+- On a busy computer a key could be lost, or the screen stand still until the next key, when a
+  list, a conversation or the dashboard took over from another.
+
 ## [0.1.4] - 2026-12-24
 
 Work goes on while nobody is there: approval in advance, and hooks. The agent plans

@@ -232,6 +232,42 @@ fn the_dashboard_is_in_korean() {
     }
 }
 
+/// What a project's files get wrong is listed in Korean, and `events` says
+/// what happened in Korean.
+#[test]
+fn lists_of_problems_and_events_are_in_korean() {
+    let e = Env::with(KOREAN);
+    let put = |file: &str, text: &str| {
+        let file = e.work().join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    put(".claude/skills/broken.md", "---\nname: broken\n---\nDo it.\n");
+    put(".claude/commands/empty.md", "");
+    put(".claude/agents/nameless.md", "---\nname: nameless\n---\nWork.\n");
+    put(".mcp.json", r#"{"mcpServers": {"web": {"type": "sse", "url": "http://localhost:1"}}}"#);
+    put(".claude/settings.json", r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "sh big.sh"}]}]}}"#);
+    put("big.sh", &"#".repeat(5 << 20));
+    e.daemon();
+    out(&e, &["run", "hi"]);
+    out(&e, &["mcp", "approve", "web", "--yes"]);
+    let cases = [
+        (&["skill", "list"][..], "description이 필요합니다", "description is required"),
+        (&["commands"], "명령에 내용이 없습니다", "the command has no text"),
+        (&["agent", "definitions"], "설명이 없습니다", "it has no description"),
+        (&["mcp", "list"], "전송 방식은", "invalid"),
+        (&["hooks"], "MiB를 넘습니다", "MiB of files"),
+        (&["events"], "세션 생성", "session.created"),
+    ];
+    for (args, said, english) in cases {
+        let shown = out(&e, args);
+        assert!(shown.contains(said) && !shown.contains(english), "{args:?}:\n{shown}");
+    }
+    // JSON keeps the English text.
+    let v = e.json(&["agent", "definitions"]);
+    assert_eq!(v["left"][0]["detail"], "it has no description", "{v}");
+}
+
 #[test]
 fn json_output_stays_in_english() {
     let e = Env::with(KOREAN);

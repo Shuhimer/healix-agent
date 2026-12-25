@@ -2,7 +2,7 @@
 //! server is stripped of terminal control sequences first.
 use healix_core::i18n::Said;
 pub use healix_core::i18n::screen;
-use healix_core::{parse_time, text};
+use healix_core::{Lang, brand, parse_time, text};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -559,10 +559,29 @@ pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     s
 }
 
-pub fn daemon(v: &Value) -> String {
+/// The version to show where a program talks to a daemon: with the daemon of
+/// this computer that of the program, which is what an update changes; with a
+/// remote host that of its daemon. The other one is named if it differs.
+pub fn versions(lang: Lang, remote: bool, own: &str, daemon: &str) -> String {
+    let (first, other, key) = match remote {
+        true => (daemon, own, "version.with_program"),
+        false => (own, daemon, "version.with_daemon"),
+    };
+    if daemon.is_empty() || daemon == own {
+        return own.into();
+    }
+    lang.tf(key, &[("version", &clean(first)), ("other", &clean(other))])
+}
+
+pub fn daemon(v: &Value, remote: bool) -> String {
     let r = &v["resources"];
+    let ran = v["version"].as_str().unwrap_or("").to_string();
+    let mut shown = v.clone();
+    if !ran.is_empty() {
+        shown["version"] = versions(screen(), remote, brand::VERSION, &ran).into();
+    }
     let mut s = fields(
-        v,
+        &shown,
         &[
             ("hostname", "Host"),
             ("server_id", "Daemon"),
@@ -595,6 +614,11 @@ pub fn daemon(v: &Value) -> String {
                 ]
             )
         ));
+    }
+    // A newer daemon is no reason to put the older program in its place.
+    if !remote && crate::update::newer(brand::VERSION, &ran) {
+        let n = screen().tf("update.daemon_old", &[("program", brand::BIN_NAME)]);
+        s.push_str(&format!("\n{}", yellow(&n)));
     }
     s
 }
@@ -632,6 +656,19 @@ pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_version_is_that_of_the_program_and_names_another() {
+        for lang in [Lang::En, Lang::Ko] {
+            for remote in [false, true] {
+                assert_eq!(versions(lang, remote, "0.1.5", "0.1.5"), "0.1.5");
+            }
+        }
+        assert_eq!(versions(Lang::En, false, "0.1.5", "0.1.4"), "0.1.5 (daemon 0.1.4)");
+        assert_eq!(versions(Lang::Ko, false, "0.1.5", "0.1.4"), "0.1.5 (데몬 0.1.4)");
+        assert_eq!(versions(Lang::En, true, "0.1.5", "0.1.4"), "0.1.4 (this program 0.1.5)");
+        assert_eq!(versions(Lang::Ko, true, "0.1.5", "0.1.4"), "0.1.4 (이 프로그램 0.1.5)");
+    }
 
     #[test]
     fn tables_align_wide_text_and_hide_control_sequences() {

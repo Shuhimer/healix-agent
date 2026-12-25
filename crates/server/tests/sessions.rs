@@ -368,3 +368,43 @@ async fn the_room_of_a_session_is_told_before_its_first_prompt() {
     assert!(v["usage"]["total"].as_u64() > Some(200) && v["usage"]["window"].as_u64() > Some(0), "{v}");
     assert_eq!((&v["messages"], &v["last_request_tokens"]), (&json!(0), &Value::Null), "{v}");
 }
+
+#[tokio::test]
+async fn scheduled_prompts_follow_the_schedule_and_workspace_unless_a_session_is_explicit() {
+    async fn run(l: &healix_client::Link, name: &str) -> Value {
+        let run = id(&act(l, "schedule.run", json!({"name": name})).await);
+        for _ in 0..400 {
+            let runs = get(l, "schedule.runs", json!({"name": name})).await;
+            if runs[0]["status"] != "running" {
+                assert_eq!(runs[0]["status"], "completed", "{runs}");
+                let t = get(l, "task.get", json!({"id": format!("tsk_{run}-1")})).await;
+                return get(l, "session.get", json!({"session": t["session"]})).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("schedule {name} did not finish");
+    }
+
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "operator", Role::Operator).await;
+    let action = |cwd| json!({"type":"prompt","prompt":"check","cwd":cwd});
+    for name in ["api prod", "api-prod"] {
+        let spec = json!({"name":name,"when":{"every_secs":3600},"action":action(h.a())});
+        act(&l, "schedule.create", json!({"spec":spec})).await;
+    }
+    let a = run(&l, "api prod").await;
+    let b = run(&l, "api-prod").await;
+    assert_ne!(id(&a), id(&b));
+    assert_eq!(id(&run(&l, "api-prod").await), id(&b));
+
+    act(&l, "schedule.update", json!({"name":"api prod","spec":{"action":action(h.b())}})).await;
+    let moved = run(&l, "api prod").await;
+    assert_eq!(moved["workspace"], json!(h.b()));
+    assert_ne!(id(&moved), id(&a));
+    assert_eq!(id(&run(&l, "api prod").await), id(&moved));
+
+    let explicit = json!({"type":"prompt","prompt":"check","session":id(&a)});
+    act(&l, "schedule.update", json!({"name":"api-prod","spec":{"action":explicit}})).await;
+    assert_eq!(id(&run(&l, "api-prod").await), id(&a));
+}

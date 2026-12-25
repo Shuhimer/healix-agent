@@ -488,3 +488,26 @@ async fn claude_thinking_goes_with_an_image_that_goes() {
     send(&ChatRequest { images: Default::default(), ..second }).await;
     assert_eq!(blocks(&seen, 2, 1), ["text"]);
 }
+
+#[tokio::test]
+async fn only_a_finished_answer_can_request_tools() {
+    for (reason, expected) in [
+        (Value::Null, None),
+        (json!("content_filter"), Some(StopReason::Refusal)),
+        (json!("length"), Some(StopReason::Length)),
+        (json!("unknown"), Some(StopReason::Other)),
+    ] {
+        let delta = json!({"tool_calls":[{"id":"a","index":0,"function":{"name":"read","arguments":"{}"}}]});
+        let body = sse(&[json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})]);
+        let (url, _) = serve(vec![(200, "text/event-stream", body)]).await;
+        let p = create("ds", &cfg(ProviderKind::OpenaiCompatible, &url)).unwrap();
+        let response = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await;
+        if let Some(stop) = expected {
+            let r = response.unwrap();
+            assert_eq!(r.stop, stop);
+            assert!(r.tool_calls.is_empty());
+        } else {
+            assert!(matches!(response, Err(ProviderError::Network(_))));
+        }
+    }
+}

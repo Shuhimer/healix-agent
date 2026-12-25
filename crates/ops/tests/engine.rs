@@ -519,6 +519,29 @@ async fn notifications_repeat_only_as_configured_and_hide_their_address() {
     assert!(e.contains("rror"), "{e}");
 }
 
+#[tokio::test]
+async fn schedules_do_not_retry_interrupted_or_cancelled_tasks() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    for state in ["interrupted", "cancelled"] {
+        *r.host.answer.lock().unwrap() = json!({"state": state});
+        r.call(
+            "schedule.create",
+            json!({"spec": {"name": state, "when": {"every_secs": 600}, "retries": 2,
+                "action": {"type": "prompt", "prompt": "change"}}}),
+        )
+        .await;
+        r.call("schedule.run", json!({"name": state})).await;
+        until("schedule ended", async || {
+            let v = r.call("schedule.runs", json!({"name": state})).await;
+            assert_eq!(v[0]["attempt"], 1);
+            (v[0]["status"] == state).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn schedules_run_once_per_time() {
     let d = dir();
@@ -727,4 +750,51 @@ async fn the_agent_as_a_check_and_events_from_before_a_crash() {
     assert_eq!(m["summary"], "응답이 느립니다");
     until("both incidents", async || (r.count("SELECT count(*) FROM incidents") == 2).then_some(())).await;
     assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 0);
+}
+
+#[tokio::test]
+async fn a_due_time_is_claimed_with_its_run_or_not_at_all() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    let db = &r.ops.rt.db;
+    let future = fmt_time(chrono::Utc::now() + chrono::Duration::hours(1));
+    for name in ["failed", "disabled", "moved", "healthy"] {
+        r.call(
+            "schedule.create",
+            json!({"spec": {"name":name, "when":{"at":&future},
+            "action":{"type":"prompt","prompt":name}}}),
+        )
+        .await;
+    }
+    // Make all four one-shots due before starting the engine.
+    let due = now();
+    db.exec("UPDATE schedules SET next_run=?1, spec=replace(spec,?2,?1)", params![due, future]).unwrap();
+    db.with(|c| c.execute_batch(
+        "CREATE TRIGGER interrupted BEFORE INSERT ON schedule_runs
+           WHEN NEW.schedule_id=(SELECT id FROM schedules WHERE name='failed')
+           BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+         CREATE TRIGGER changed BEFORE UPDATE OF last_run ON schedules
+           WHEN OLD.name IN ('disabled','moved')
+           BEGIN
+             UPDATE schedules SET enabled=(OLD.name='moved'), next_run=CASE WHEN OLD.name='moved' THEN '2099-01-01T00:00:00.000Z' END WHERE id=OLD.id;
+             SELECT RAISE(IGNORE);
+           END;"
+    )).unwrap();
+    r.ops.run().unwrap();
+    until("scheduler completed a pass", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE status='completed'") > 0).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM schedule_runs"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM schedules WHERE name='failed' AND enabled=1 AND last_run IS NULL AND next_run IS NOT NULL"), 1);
+    db.exec("DROP TRIGGER interrupted", []).unwrap();
+    until("retry after storage recovery", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE status='completed'") == 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        r.count("SELECT count(*) FROM schedules WHERE name IN ('failed','healthy') AND enabled=0 AND next_run IS NULL"),
+        2
+    );
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 2);
 }

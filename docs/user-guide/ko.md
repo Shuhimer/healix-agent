@@ -249,6 +249,15 @@ Ctrl+D는 삭제입니다. 처음에는 현재 디렉터리의 세션만 보이�
 전환합니다. 제목은 최근 프롬프트와 응답 5건을 모델이 요약해 짓고,
 직접 바꾼 제목은 그대로 둡니다.
 
+## 중단된 작업 확인
+
+데몬이 변경 도중이나 변경 결과를 대화에 기록하기 전에 종료되면 작업은
+`interrupted` 상태로 남고 `requires_verification`이 표시됩니다. 도구가 오류를
+보고했어도 이미 파일이나 서비스가 바뀌었을 수 있습니다. `healix task show ID`로
+작업을 살펴보고 실제 변경 사항을 확인하세요. 안전하게 계속할 수 있을 때만
+`healix task resume ID`로 재개하세요. 예약 작업이 중단되거나 취소되면 해당
+회차는 자동으로 재시도하지 않습니다. 다음 예약 시각은 그대로 유지됩니다.
+
 ## 모델 바꾸기
 
 모델을 여러 개 등록해 두고 대화 중 `/model`로 골라 씁니다. 방향키로 이동하고
@@ -285,6 +294,9 @@ HEALIX는 앞부분을 바꾸지 않고 뒤에만 덧붙입니다. 캐시에서 
 캐시를 잃습니다. `agent.auto_title: false`로 제목 만들기 요청을 끌 수 있습니다.
 
 모델 서버가 응답하지 않으면 간격을 늘려 가며 최대 10번 다시 시도합니다.
+
+Chat Completions 응답이 중간에 끊기거나 필터링되거나 출력 한도에 도달하면
+해당 응답의 도구 호출은 실행하지 않습니다.
 
 ## 변경 확인과 되돌리기
 
@@ -389,6 +401,25 @@ healix a2a show translator       # 무엇을 할 수 있는지 확인
 외부 에이전트에 보내는 메시지는 이 컴퓨터 밖으로 나가므로 보낼 때마다 먼저
 묻습니다. 토큰은 값이 아니라 `env:이름`처럼 있는 곳만 적습니다.
 
+## 웹 검색
+
+주소를 아는 페이지는 그냥 읽을 수 있지만, 검색하려면 검색 서비스를 정해야 합니다.
+직접 운영하는 [SearXNG](https://docs.searxng.org) 서버(키 없음)나
+[Brave Search](https://brave.com/search/api/), [Tavily](https://tavily.com) 계정을 쓸 수 있습니다.
+
+```sh
+healix config set search '{"kind": "searxng", "base_url": "http://localhost:8888"}'
+healix config set search '{"kind": "tavily", "api_key": "env:TAVILY_API_KEY"}'
+healix daemon restart            # 데몬이 실행 중이면
+healix doctor --online           # 한 번 검색해서 확인
+```
+
+에이전트는 결과의 제목, 주소, 발췌를 받고 필요한 페이지를 읽습니다. 읽기 전용이나 계획
+중에도 묻지 않고 검색하며, **검색어는 그 서비스로 나갑니다**. 매번 확인하려면
+`permissions`의 `ask`에, 막으려면 `deny`에 `"WebSearch"`를 넣으세요. SearXNG 서버는
+`settings.yml`의 `search.formats`에 `json`이 있어야 합니다. 나머지는
+[설정](configuration.md#search)에 있습니다.
+
 ## 업데이트
 
 npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작할 때 물어봅니다.
@@ -404,6 +435,10 @@ npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작�
 
 ## 백그라운드 작업
 
+출력 한도로 답변이 끊기면 최대 세 번 이어서 답하도록 요청합니다. 그래도
+답변이 끝나지 않거나 모델이 답변을 거절하면 작업은 실패로 기록됩니다.
+받은 내용은 대화에 남고 이 작업의 성공에 의존하는 후속 작업은 실행되지 않습니다.
+
 ```sh
 healix daemon start
 healix session create 백엔드 --cwd ~/프로젝트/api
@@ -411,6 +446,11 @@ healix run --session 백엔드 --background "파서 테스트를 추가해줘"
 healix attach 백엔드             # Ctrl+B d 로 나오면 작업은 계속됩니다
 healix dashboard
 ```
+
+대기 중인 작업을 `healix task pause ID`로 멈추면 `healix task resume ID`를
+실행할 때까지 시작하지 않습니다. 이미 실행 중이면 현재 단계가 끝날 때
+멈춥니다. `healix task cancel ID`로 대기 중인 작업을 취소하면 데몬이
+미리 조회한 목록에 작업이 남아 있어도 실행하지 않습니다.
 
 컴퓨터를 켜거나 로그인할 때 저절로 시작하고, 비정상 종료되면 다시 시작하게 하려면
 `healix daemon start` 대신 서비스로 등록하세요. Linux는 systemd, macOS는 launchd,
@@ -439,6 +479,10 @@ macOS에서는 launchd의 `PATH`에는 Homebrew가 없습니다. 필요한 변�
 권한을 600으로 하세요. 자세한 내용은 [설치 안내](../installation/README.md#as-a-service)에
 있습니다.
 
+대시보드는 호스트별로 최대 5,000건의 작업 요약을 여러 번에 나누어 불러옵니다.
+작업을 열면 상세 내용을 확인할 수 있습니다. 페이지 조회를 지원하지 않는
+구형 데몬에서는 최대 500건을 불러옵니다.
+
 ## 감시와 보고서
 
 ```sh
@@ -447,6 +491,15 @@ healix schedule add 아침보고 --cron "0 9 * * 1-5" --timezone Asia/Seoul --re
 healix incident list
 healix report daily
 ```
+
+프롬프트를 예약하면 예약마다 전용 세션이 생깁니다. 작업 폴더를 바꾸면 다음 실행부터
+새 세션을 쓰고 이전 대화는 그대로 남습니다. 특정 세션에서 이어서 작업하려면
+`--session 이름`을 지정하세요.
+
+데몬은 예약 작업을 시작하기 전에 다음 실행 시각과 이번 실행 기록을 함께
+저장합니다. 건너뛴 실행도 기록합니다. 저장에 실패하면 다음 점검 때 다시
+처리합니다. 저장 전에 예약을 끄거나 시각을 변경하면 이전 예약은 실행되지
+않습니다. 저장이 끝난 뒤 예약을 바꿔도 이번 실행은 취소되지 않습니다.
 
 ## 훅
 

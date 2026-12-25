@@ -698,6 +698,68 @@ fn a_key_in_the_settings_is_used_and_not_shown() {
     assert_eq!(e.json(&["provider", "list"])[1]["credential"], "found");
 }
 
+/// The search service of the settings: what is said of it, and its key.
+#[test]
+fn doctor_says_whether_the_web_can_be_searched() {
+    let e = Env::new();
+    let search = |args: &[&str]| {
+        let o = e.run(args);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let c = v["checks"].as_array().unwrap().iter().find(|c| c["check"] == "web search").unwrap().clone();
+        (c["status"].as_str().unwrap().to_string(), c["detail"].as_str().unwrap().to_string())
+    };
+    let offline = || search(&["--json", "doctor"]);
+    let online = || search(&["--json", "doctor", "--online"]);
+    assert_eq!(offline().0, "info");
+    assert_eq!(online().0, "info", "nothing is tried");
+
+    // The service of the models knows the key and gives no results.
+    let at = service();
+    let set = |v: Value| e.run(&["config", "set", "search", &v.to_string()]);
+    assert!(!set(json!({"kind": "tavily", "base_url": at})).status.success(), "the key is missing");
+    assert!(set(json!({"kind": "tavily", "base_url": at, "api_key": "wrong-key-0123456789"})).status.success());
+    let (status, detail) = offline();
+    assert!(status == "ok" && detail.contains(&at) && detail.contains("--online"), "{detail}");
+    let (status, detail) = online();
+    assert!(status == "fail" && detail.contains("does not accept the key"), "{detail}");
+    assert!(set(json!({"kind": "tavily", "base_url": at, "api_key": "right-key-0123456789"})).status.success());
+    assert!(online().1.contains("no list of results"));
+    for a in [&["config", "show"][..], &["doctor"], &["doctor", "--online"], &["config", "validate"]] {
+        let o = e.run(a);
+        let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!t.contains("right-key"), "{a:?}: {t}");
+    }
+    assert_eq!(e.json(&["config", "show"])["healix"]["search"]["api_key"], "[REDACTED]");
+
+    let answers = empty_search();
+    assert!(set(json!({"kind": "searxng", "base_url": answers})).status.success());
+    assert_eq!(online().0, "ok");
+    e.ok(&["config", "set", "permissions.deny", r#"["WebSearch"]"#]);
+    let (status, detail) = online();
+    assert!(status == "fail" && detail.contains("a permission rule forbids"), "{detail}");
+    e.ok(&["config", "set", "permissions.deny", "[]"]);
+    e.ok(&["config", "set", "policy.deny_tools", r#"["web_*"]"#]);
+    assert_eq!(online().0, "warn");
+    e.ok(&["config", "set", "policy.deny_tools", "[]"]);
+    assert!(set(json!({"kind": "brave", "api_key": "env:HEALIX_TEST_NO_SUCH_KEY"})).status.success());
+    let (status, detail) = offline();
+    assert!(status == "fail" && detail.contains("HEALIX_TEST_NO_SUCH_KEY"), "{detail}");
+}
+
+/// A search service that finds nothing.
+fn empty_search() -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let _ = s.read(&mut [0; 8192]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n{{\"results\": []}}");
+        }
+    });
+    at
+}
+
 #[cfg(unix)]
 #[test]
 fn files_of_an_earlier_version_move_to_the_new_place() {
@@ -1820,7 +1882,8 @@ fn the_steps_of_the_work_stand_above_the_input() {
     t.line("hello there");
     assert!(!t.wait("I heard you.").contains("✓"), "nothing about steps");
     t.line("big job");
-    let s = t.wait("▸ 한글 parser 바꾸기");
+    // Until the last line is there: a screen that is being drawn has only its upper part.
+    let s = t.wait_until("the steps", |s| s.contains("▸ 한글 parser 바꾸기") && s.contains("Shift+Tab"));
     let rows: Vec<&str> = s.lines().collect();
     let at = |what: &str| rows.iter().rposition(|r| r.contains(what)).unwrap_or_else(|| panic!("no {what} in {s}"));
     assert!(

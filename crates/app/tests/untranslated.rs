@@ -46,13 +46,6 @@ const STAYS: &[&str] = &[
     // A problem of a list that the daemon writes as one text.
     "the name does not fit provider rules",
     "invalid input schema: {e}",
-    "the name may have letters, digits, spaces, '-', '_' and '.', up to 100",
-    "it has no instructions",
-    "it has no name",
-    "it has no description",
-    "no text, or too large",
-    "missing front matter (the file must start with ---)",
-    "the files that describe subagents cannot be read now",
     "subagent {:?} was not started: no tool here is one of {}",
     "subagent {:?} was not started: this session has none of its tools ({})",
     // Written into the audit and events about a hook.

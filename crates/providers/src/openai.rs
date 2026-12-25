@@ -194,8 +194,7 @@ impl Acc {
         if self.finish.is_none() && self.text.is_empty() && self.calls.is_empty() {
             return Err(ProviderError::Malformed("the response ended without any content".into()));
         }
-        let length = self.finish.as_deref() == Some("length");
-        let tool_calls: Vec<ToolCall> = self
+        let mut tool_calls: Vec<ToolCall> = self
             .calls
             .into_iter()
             .filter(|c| !c.1.is_empty())
@@ -205,7 +204,8 @@ impl Acc {
             })
             .collect();
         let stop = match self.finish.as_deref() {
-            _ if !tool_calls.is_empty() && !length => StopReason::ToolUse,
+            // Some compatible servers end tool calls with "stop".
+            Some("tool_calls" | "stop") if !tool_calls.is_empty() => StopReason::ToolUse,
             Some("stop") => StopReason::End,
             Some("length") => StopReason::Length,
             Some("content_filter") => StopReason::Refusal,
@@ -213,6 +213,9 @@ impl Acc {
             None => return Err(ProviderError::Network("the stream ended before the answer was complete".into())),
             _ => StopReason::Other,
         };
+        if stop != StopReason::ToolUse {
+            tool_calls.clear();
+        }
         let mut meta = Map::new();
         if !self.reasoning.is_empty() && !tool_calls.is_empty() {
             meta.insert("reasoning_content".into(), json!(self.reasoning));

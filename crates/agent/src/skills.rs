@@ -22,7 +22,7 @@
 use crate::policy::Risk;
 use anyhow::{Context, Result, bail};
 use healix_core::Paths;
-use healix_core::i18n::Said;
+use healix_core::i18n::{Problem, Said};
 use healix_storage::Db;
 use healix_storage::rusqlite::params;
 use serde::Serialize;
@@ -167,7 +167,7 @@ impl Skills {
 
     /// Every skill visible from a workspace, and files that could not be
     /// loaded. User skills override generated ones, project skills override both.
-    pub fn discover(&self, workspace: &Path) -> (Vec<Skill>, Vec<String>) {
+    pub fn discover(&self, workspace: &Path) -> (Vec<Skill>, Vec<Problem>) {
         let ((own, mut errors), (project, more)) = (self.own(), Self::of_project(workspace));
         errors.extend(more);
         (self.merged([own, project]), errors)
@@ -184,7 +184,7 @@ impl Skills {
     }
 
     /// Those that were generated and those of the person.
-    pub(crate) fn own(&self) -> (Vec<Skill>, Vec<String>) {
+    pub(crate) fn own(&self) -> (Vec<Skill>, Vec<Problem>) {
         let mut found = vec![];
         let mut errors = vec![];
         let generated = self.db.with(|c| {
@@ -195,7 +195,7 @@ impl Skills {
         for (content, version) in generated.unwrap_or_default() {
             match parse(&content, "generated") {
                 Ok(s) => found.push(Skill { version: version.to_string(), ..s }),
-                Err(e) => errors.push(format!("generated skill: {e:#}")),
+                Err(e) => errors.push(Problem::of(format!("generated skill: {e:#}"), &e)),
             }
         }
         let (user, more) = Self::inside(std::slice::from_ref(&self.user_dir));
@@ -204,12 +204,12 @@ impl Skills {
         (found, errors)
     }
 
-    pub(crate) fn of_project(workspace: &Path) -> (Vec<Skill>, Vec<String>) {
+    pub(crate) fn of_project(workspace: &Path) -> (Vec<Skill>, Vec<Problem>) {
         // The place of Claude Code, so that a project needs its skills once.
         Self::inside(&[workspace.join(".claude").join("skills"), Self::project_dir(workspace)])
     }
 
-    fn inside(dirs: &[PathBuf]) -> (Vec<Skill>, Vec<String>) {
+    fn inside(dirs: &[PathBuf]) -> (Vec<Skill>, Vec<Problem>) {
         let (mut found, mut errors) = (vec![], vec![]);
         for dir in dirs {
             let Ok(entries) = std::fs::read_dir(dir) else { continue };
@@ -217,7 +217,7 @@ impl Skills {
                 if p.is_dir() || p.extension().is_some_and(|e| e == "md") {
                     match read_file(&p) {
                         Ok(s) => found.push(s),
-                        Err(e) => errors.push(format!("{e:#}")),
+                        Err(e) => errors.push(Problem::of(format!("{e:#}"), &e)),
                     }
                 }
             }

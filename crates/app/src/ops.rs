@@ -49,8 +49,9 @@ pub fn commands(v: &Value) -> String {
         &all.into(),
         &[("name", "COMMAND"), ("hint", "ARGUMENTS"), ("description", "DESCRIPTION"), ("source", "SOURCE")],
     );
-    for p in v["problems"].as_array().into_iter().flatten() {
-        t.push_str(&format!("\n{}", view::yellow(&view::cell(p))));
+    for (i, p) in v["problems"].as_array().into_iter().flatten().enumerate() {
+        let p = healix_client::in_words(view::screen(), p.as_str().unwrap_or(""), &v["problems_say"][i]);
+        t.push_str(&format!("\n{}", view::yellow(&view::cell(&p.into()))));
     }
     t
 }
@@ -92,6 +93,13 @@ pub fn undone(v: &Value) -> String {
 }
 
 pub fn mcp_list(v: &Value) -> String {
+    let mut v = v.clone();
+    for s in v.as_array_mut().into_iter().flatten() {
+        if let Some(e) = s["error"].as_str() {
+            s["error"] = healix_client::in_words(view::screen(), e, &s["error_say"]).into();
+        }
+    }
+    let v = &v;
     let mut t = view::list(
         v,
         &[
@@ -184,7 +192,8 @@ pub fn definitions(lang: Lang, v: &Value) -> String {
     }
     for l in left {
         let why = lang.t(&format!("agents.why.{}", l["why"].as_str().unwrap_or("")));
-        let detail = l["detail"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" ({})", view::clean(d)));
+        let detail = l["detail"].as_str().filter(|d| !d.is_empty());
+        let detail = detail.map(|d| format!(" ({})", view::clean(&healix_client::in_words(lang, d, &l["say"]))));
         out.push(format!("  {}: {}", view::cell(&l["file"]), view::yellow(&(why + &detail.unwrap_or_default()))));
     }
     out.join("\n")
@@ -288,7 +297,8 @@ pub fn hooks_list(l: Lang, v: &Value) -> String {
         t.push_str(&view::dim(&format!("\n{}", l.tf("hooks.file", &[("file", &view::cell(f))]))));
     }
     if let Some(e) = p["problem"].as_str() {
-        t.push_str(&view::yellow(&format!("\n{}", l.tf("hooks.problem", &[("why", &view::clean(e))]))));
+        let e = view::clean(&healix_client::in_words(l, e, &p["problem_say"]));
+        t.push_str(&view::yellow(&format!("\n{}", l.tf("hooks.problem", &[("why", &e)]))));
     } else if matches!(p["state"].as_str(), Some("unapproved" | "changed")) {
         t.push_str(&view::yellow(&format!("\n{}", l.t(&format!("hooks.waiting.{}", view::cell(&p["state"]))))));
     }
@@ -719,7 +729,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         }};
     }
     match op {
-        Op::Status => get!("daemon.info", json!({}), view::daemon),
+        Op::Status => get!("daemon.info", json!({}), |v| view::daemon(v, !local)),
         Op::Session { cmd } => return session(link, cmd, local, out).await,
         Op::Tasks(l) | Op::Task { cmd: TaskCmd::List(l) } => {
             get!(

@@ -45,7 +45,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             v["running"] = json!(true);
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
-            app.say(&v, &crate::view::daemon(&v));
+            app.say(&v, &crate::view::daemon(&v, false));
             return Ok(if alive || h["ok"] == true { 0 } else { exit::FAILED });
         }
         DaemonCmd::Run { foreground, safe_mode } => {

@@ -154,6 +154,34 @@ async fn bad_calls_become_errors_the_model_can_correct() {
     }
 }
 
+/// As several models call it: `exec` with a whole line, or with one list.
+#[tokio::test]
+async fn a_command_given_to_exec_runs_as_what_was_meant() {
+    let e = env(
+        json!([
+            {"step": 0, "tool_calls": [
+                call("exec", json!({"command": "echo one | tr a-z A-Z"})),
+                call("exec", json!({"command": ["echo", "two words"]})),
+                call("exec", json!({"command": "ls && healix resume"})),
+                call("exec", json!({"command": "ls", "args": ["-l"]})),
+                call("exec", json!({"command": ["healix", "approval", "approve", "x"]}))]},
+            {"step": 1, "text": "ok"}
+        ]),
+        Approval::Once,
+    );
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    // The policy judges what runs, not what it was called.
+    assert!(!r[2].starts_with('['), "{}", r[2]);
+    assert!(r[3].contains("Invalid arguments"), "{}", r[3]);
+    assert!(r[4].contains("DENIED by policy"), "{}", r[4]);
+    #[cfg(unix)]
+    {
+        assert!(r[0].contains("ONE"), "{}", r[0]);
+        assert!(r[1].contains("two words"), "{}", r[1]);
+    }
+}
+
 #[tokio::test]
 async fn overwriting_needs_a_fresh_read() {
     let e = env(

@@ -19,6 +19,7 @@
       "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed",
       "crates/server/tests/sessions.rs::repeated_requests_act_once",
       "crates/server/tests/sessions.rs::permissions_never_exceed_the_policy",
+      "crates/server/src/tasks.rs::a_dispatch_snapshot_cannot_revive_cancelled_or_paused_work",
       "crates/server/tests/sessions.rs::two_processes_never_run_one_session",
       "crates/app/tests/sessions.rs::background_work_survives_detach_and_daemon_restart"
     ],
@@ -33,7 +34,8 @@
     ],
     "limitations": [],
     "evidence": [
-      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
+      "Linux x86_64, Rust 1.97.0: dispatch with a stale queue snapshot after cancellation or pause, scripted provider and local SQLite"
     ]
   },
   {
@@ -53,6 +55,8 @@
     "status": "verified",
     "tests": [
       "crates/server/tests/tasks.rs::after_a_crash_reads_resume_and_changes_wait_for_a_person",
+      "crates/server/tests/tasks.rs::lost_tool_results_survive_a_second_crash_during_repair",
+      "crates/ops/tests/engine.rs::schedules_do_not_retry_interrupted_or_cancelled_tasks",
       "crates/app/tests/operations.rs::repeated_crashes_lead_to_safe_mode",
       "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon"
     ],
@@ -68,6 +72,7 @@
       "systemd's watchdog and the memory limits have no end-to-end test"
     ],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: simulated lost tool replies across daemon restarts and interrupted or cancelled scheduled prompts against a local fake host.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
   },
