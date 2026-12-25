@@ -47,10 +47,21 @@ pub fn save(db: &Db, kind: &str, title: &str, content: &str, tags: &str, source:
 }
 
 pub fn update(db: &Db, id: &str, content: &str) -> Result<()> {
+    update_in(db, id, content, &[])
+}
+
+/// The same for a session, which finds only memories of the given scopes. No
+/// scope means all of them.
+pub fn update_in(db: &Db, id: &str, content: &str, scopes: &[String]) -> Result<()> {
     if content.len() > MAX_CONTENT {
         bail!(Said::new("e.a_memory_is_limited_to_bytes_store").with("max", MAX_CONTENT));
     }
-    if db.exec("UPDATE memories SET content=?2, updated_at=?3 WHERE id=?1", params![id, redact(content), now()])? == 0 {
+    let changed = db.exec(
+        "UPDATE memories SET content=?2, updated_at=?3
+         WHERE id=?1 AND (?4='[]' OR scope IN (SELECT value FROM json_each(?4)))",
+        params![id, redact(content), now(), serde_json::to_string(scopes)?],
+    )?;
+    if changed == 0 {
         bail!(Said::new("e.no_memory").with("id", format!("{:?}", id)));
     }
     Ok(())

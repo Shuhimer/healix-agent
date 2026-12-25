@@ -3,6 +3,7 @@ mod agent;
 mod approval;
 mod exec;
 pub(crate) mod files;
+mod named;
 mod net;
 pub mod plan;
 pub mod search;

@@ -64,7 +64,7 @@ impl Options {
                 let Some(v) = args.get(*at) else { return Ok(String::new()) };
                 *at += 1;
                 match v.open && v.many {
-                    true => Err(format!("{} can become an option", v.text)),
+                    true => Err(format!("{} can become an option; write ./ or -- before it", v.text)),
                     false => Ok(v.text.clone()),
                 }
             };
@@ -87,7 +87,7 @@ impl Options {
                     String::new()
                 } else if self.values.contains(c) && self.apart {
                     if !rest.is_empty() {
-                        return Err(format!("-{c} has to stand alone"));
+                        return Err(format!("-{c} is not known to be harmless"));
                     }
                     next(&mut at)?
                 } else if self.values.contains(c) || self.maybe.contains(c) {
@@ -323,7 +323,7 @@ pub fn ps_reads(args: &[Word]) -> Result<(), String> {
     let (mut value, mut first) = (false, true);
     for w in args {
         if !w.certain() && w.text != "$$" {
-            return Err(format!("{} is not known", w.text));
+            return Err(format!("{} is not known before it runs", w.text));
         }
         let t = w.text.as_str();
         let environment = match t.strip_prefix('-') {
@@ -364,7 +364,7 @@ pub fn test_reads(args: &[Word]) -> Result<(), String> {
         } else if t.starts_with('-') && !list(ONE, t) && !number(Some(w)) {
             return Err(format!("{t} is not known to be harmless"));
         } else if w.many && w.open || t.contains('[') && t.contains(['$', '`']) {
-            return Err(format!("{t} can become something else"));
+            return Err(format!("{t} is not known before it runs"));
         }
     }
     Ok(())
@@ -553,7 +553,7 @@ fn web_address(url: &str) -> Result<(), String> {
     let name = parsed.host_str().unwrap_or("").trim_matches(['[', ']']).trim_end_matches('.').to_lowercase();
     let metadata = ["metadata", "metadata.google.internal", "instance-data", "instance-data.ec2.internal"];
     if metadata.contains(&name.as_str()) || name.parse().is_ok_and(crate::tools::forbidden_address) {
-        return Err(format!("{name} is an address that hands out credentials or belongs to nobody"));
+        return Err(format!("{name} is no address for tools"));
     }
     Ok(())
 }
@@ -610,7 +610,7 @@ pub fn git_reads(sub: &str, args: &[Word]) -> Result<(), String> {
     let end = args.iter().position(|a| a.text == "--" && a.certain()).unwrap_or(args.len());
     let args = &args[..end];
     if let Some(w) = args.iter().find(|w| w.open) {
-        return Err(format!("{} can become an option; write -- before it", w.text));
+        return Err(format!("{} can become an option; write ./ or -- before it", w.text));
     }
     let long: std::collections::HashSet<&str> = GIT_LONG.split_whitespace().collect();
     for w in args {

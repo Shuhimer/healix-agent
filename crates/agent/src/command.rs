@@ -256,10 +256,10 @@ impl Classifier<'_> {
         }
         // Another spelling is another program, but on systems where it is not.
         if !cfg!(windows) && program.text.rsplit('/').next() != Some(&name) {
-            return (Risk::R3, format!("{} is not known to be read-only", program.text));
+            return (Risk::R3, format!("{}: not known to be read-only", program.text));
         }
         match args.iter().find(|a| a.vars && !NAMES_ONLY.contains(&name.as_str())) {
-            Some(a) => (Risk::R3, format!("{name}: what {} stands for is not known", a.text)),
+            Some(a) => (Risk::R3, format!("{name}: {} is not known before it runs", a.text)),
             None => (risk, why),
         }
     }
@@ -497,7 +497,7 @@ impl Classifier<'_> {
         let program = args[at].text.as_str();
         match READ_ONLY.contains(&base_name(program).as_str()) {
             true => (risk, why),
-            false => (Risk::R3, format!("xargs: gives {program} words that are not known")),
+            false => (Risk::R3, format!("{program}: gets words that are not known")),
         }
     }
 
@@ -534,7 +534,7 @@ impl Classifier<'_> {
         let exact = match kind {
             ShellKind::Posix => words::read(script, true)
                 .ok()
-                .filter(|s| s.floor.is_none() && !has_control_flow(&s.commands))
+                .filter(|s| s.floor.is_none() && !has_control_flow(&s.commands) && !made_up(&s.commands))
                 .map(|s| s.commands),
             ShellKind::PowerShell
                 if script.contains(|c| "(){}[]&<>$`=@\"'#\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) =>
@@ -560,6 +560,9 @@ impl Classifier<'_> {
                 let floor = s.floor.map(|w| (Risk::R3, w)).or_else(|| {
                     has_control_flow(&s.commands)
                         .then(|| (Risk::R3, "shell control flow, assignment or expansion".into()))
+                });
+                let floor = floor.or_else(|| {
+                    made_up(&s.commands).then(|| (Risk::R3, "xargs: which files it is given is not known".into()))
                 });
                 self.worst(&s.commands, floor)
             }
@@ -667,6 +670,61 @@ fn cmd_words(script: &str) -> (Vec<Vec<Word>>, Option<char>) {
     }
     let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect::<Vec<_>>());
     (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.chars().find(|c| "^%()<>!\"".contains(*c)))
+}
+
+/// Whether a program shows nothing of what is in the files it is given.
+pub fn names_only(name: &str) -> bool {
+    NAMES_ONLY.contains(&name)
+}
+
+/// The program that `xargs` runs, if this is one that shows files.
+fn listed_reader(c: &[Word]) -> bool {
+    let args = c.get(1..).unwrap_or_default();
+    let at = match c.first().map(|p| base_name(&p.text)) {
+        Some(n) if n == "xargs" => wrapper("xargs").and_then(|o| inner("xargs", o, args)),
+        // Such as `time xargs cat`
+        Some(n) => return wrapper(&n).and_then(|o| inner(&n, o, args)).is_some_and(|at| listed_reader(&args[at..])),
+        None => return false,
+    };
+    at.is_some_and(|at| !names_only(&base_name(&args[at].text)))
+}
+
+/// Whether a script shows files whose names come from another command.
+pub fn reads_listed(commands: &[Vec<Word>]) -> bool {
+    commands.iter().any(|c| listed_reader(c))
+}
+
+/// Whether the names for such a program can be any.
+fn made_up(commands: &[Vec<Word>]) -> bool {
+    reads_listed(commands) && !commands.iter().all(|c| lists_names(c) || listed_reader(c))
+}
+
+/// Whether a command writes only names that it found, or takes some away from
+/// those it is given. Anything else could make up the name of any file.
+fn lists_names(c: &[Word]) -> bool {
+    let args = &c[1..];
+    let short =
+        |x: char| args.iter().any(|a| a.text.starts_with('-') && !a.text.starts_with("--") && a.text.contains(x));
+    let long = |l: &[&str]| args.iter().any(|a| l.contains(&a.text.as_str()));
+    let words = || args.iter().filter(|a| !a.text.starts_with('-')).count();
+    let list = ["--files-with-matches", "--files-without-match", "--files", "--name-only"];
+    match base_name(&c[0].text).as_str() {
+        "ls" | "cd" | "true" | "xargs" => true,
+        "find" => !args.iter().any(|a| a.text.starts_with("-printf") || a.text == "-ls"),
+        "grep" | "egrep" | "fgrep" => {
+            short('l') || long(&list) || words() <= 1 && !short('r') && !short('R') && !short('f')
+        }
+        "rg" => short('l') || long(&list),
+        "git" => git_command(args).is_some_and(|at| match args[at].text.as_str() {
+            "ls-files" => true,
+            "grep" => short('l') || long(&list),
+            "diff" | "show" => long(&list),
+            _ => false,
+        }),
+        "sort" | "uniq" => words() == 0,
+        "head" | "tail" => args.iter().all(|a| a.text.starts_with('-') || a.text.parse::<u32>().is_ok()),
+        _ => false,
+    }
 }
 
 fn plain_words(commands: Vec<Vec<String>>) -> Vec<Vec<Word>> {
@@ -1148,6 +1206,36 @@ mod tests {
         "SORT x",
         "ls.exe",
     ];
+
+    #[test]
+    fn names_for_xargs_come_from_programs_that_find_them() {
+        for s in [
+            "find . -name x | grep -v y | sort | head -5 | xargs cat",
+            "rg -l foo src | xargs wc -l",
+            "grep -rl foo . | xargs -n1 head -5",
+            "git ls-files | xargs grep -n x",
+            "git diff --name-only | xargs ls -l",
+            "echo a b | xargs ls",
+        ] {
+            assert!(cl().script(ShellKind::Posix, s).0 <= Risk::R1, "{s}: {:?}", cl().script(ShellKind::Posix, s));
+        }
+        for s in [
+            "echo x | xargs cat",
+            "printf %s%s a b | xargs cat",
+            "cat list | xargs cat",
+            "sort list | xargs cat",
+            "head -1 list | xargs cat",
+            "grep x list | xargs cat",
+            "grep -h -r x | xargs cat",
+            "rg x | xargs cat",
+            "find . -printf x | xargs cat",
+            "find . | sed s/a/b/ | xargs cat",
+            "echo x | time xargs cat",
+            "xargs cat < list; tr a b",
+        ] {
+            assert_eq!(cl().script(ShellKind::Posix, s).0, Risk::R3, "{s}");
+        }
+    }
 
     #[test]
     fn nothing_hidden_from_the_reader_is_low() {

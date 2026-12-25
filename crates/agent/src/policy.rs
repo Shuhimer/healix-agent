@@ -340,6 +340,7 @@ impl PolicyEngine {
             || self.denied.is_match(&slashed)
             || familiar_path(&p).is_some_and(|p| self.denied.is_match(p))
             || self.is_secret_store(&p)
+            || is_of_a_process(&p)
     }
 
     /// Configuration and state directories. Artifacts and logs may be read.
@@ -432,6 +433,15 @@ impl PolicyEngine {
             let reason = "changes the settings of an agent".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
+        // The next command that only reads would run what these name.
+        if !a.writes.is_empty() {
+            let dirs = rules::git_dirs(workspace);
+            let own = |p: &Path| rules::is_git_file(p) || dirs.iter().any(|d| is_under(p, d));
+            if a.writes.iter().any(|p| own(&normalize(p)) || own(p)) {
+                let reason = "changes the settings, hooks or state of git".into();
+                return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+            }
+        }
         if crate::project_hooks::touches(&self.db, workspace, a) {
             let reason = "changes what a hook runs".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
@@ -455,6 +465,14 @@ impl PolicyEngine {
             Profile::Autonomous => ask(),
         }
     }
+}
+
+/// The environment or the memory of a program, also of a thread of it. That
+/// of the daemon has what no program that it starts is given.
+fn is_of_a_process(p: &Path) -> bool {
+    let mut names = p.components().rev().map(|c| c.as_os_str().to_string_lossy());
+    let what = names.next().unwrap_or_default();
+    cfg!(target_os = "linux") && matches!(&*what, "environ" | "mem") && p.starts_with("/proc") && names.count() >= 3
 }
 
 /// Like [`healix_core::settings::expand_home`], as the text of a pattern.
