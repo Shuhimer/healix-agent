@@ -484,3 +484,22 @@ fn the_memory_is_edited_in_an_editor() {
     e.ok(&["session", "summary", "s", "--set", &e.dir.path().join("new.md").to_string_lossy()]);
     assert_eq!(e.json(&["session", "summary", "s"])["summary"], "from a file");
 }
+
+#[test]
+fn conversation_storage_defaults_to_files_and_can_go_back() {
+    let e = Env::new();
+    e.ok(&["run", "hello"]);
+    let dir = e.home().join("data/sessions");
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(files(), 1);
+    assert_eq!(e.json(&["data", "check"])["ok"], true);
+    let inline = ["data", "transcripts", "inline"];
+    let n = e.json(&inline)["converted"].as_u64().unwrap();
+    assert!(n >= 2);
+    assert_eq!(files(), 0);
+    assert_eq!(e.json(&["data", "transcripts", "files"])["converted"], n);
+    assert_eq!(files(), 1);
+    e.daemon();
+    assert!(!e.run(&inline).status.success());
+    assert_eq!(files(), 1);
+}

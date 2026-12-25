@@ -913,11 +913,8 @@ impl Server {
                 )?,
             };
             if n > 0 {
-                c.execute(
-                    "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
-                    params![session, serde_json::to_string(&Message::user(prompt))?, now()],
-                )?;
-                let seq = c.last_insert_rowid();
+                let body = serde_json::to_string(&Message::user(prompt))?;
+                let seq = self.rt.db.session_store().append(c, session, "user", &body, &now())?;
                 c.execute(
                     "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
                      WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",

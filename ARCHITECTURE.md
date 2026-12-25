@@ -96,3 +96,8 @@ minutes nothing starts by itself any more (safe mode).
 standalone command may work next to it, but two processes never run the same
 session. Large outputs are files in `artifacts/`. Times are UTC. Schema changes
 are numbered SQL files in `crates/storage/src/migrations` and only go forward.
+
+New conversation bodies go to private JSON Lines files under `data/sessions`.
+SQLite stores their committed positions, order and visibility. Older inline
+messages remain readable. See [ADR 57](docs/adr/0057-session-transcripts.md)
+and the [conversion commands](docs/operations/README.md#data).

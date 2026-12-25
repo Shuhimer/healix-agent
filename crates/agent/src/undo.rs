@@ -377,6 +377,7 @@ pub fn give_up(rt: &Runtime, session: &str) -> Result<Vec<String>> {
             bail!(Said::new("e.nothing_is_unfinished_in_this_session"));
         }
         note(
+            rt.db.session_store(),
             c,
             session,
             &format!(
@@ -611,7 +612,7 @@ async fn carry_out<T>(
     rt.db
         .tx(|c| {
             record(c, session, &p, Some(&stuck))?;
-            note(c, session, &told)
+            note(rt.db.session_store(), c, session, &told)
         })
         .with_context(|| Said::new("e.this_could_not_be_recorded_changed_are").with("list", &list))?;
     bail!(
@@ -623,12 +624,9 @@ async fn carry_out<T>(
 }
 
 /// Tell the model with its next request. Only while nothing runs.
-pub fn note(c: &Connection, session: &str, text: &str) -> Result<()> {
+pub fn note(store: &dyn healix_storage::SessionStore, c: &Connection, session: &str, text: &str) -> Result<()> {
     let m = serde_json::to_string(&Message::notice(&healix_core::redact::redact(text)))?;
-    c.execute(
-        "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,'user',?2,?3)",
-        params![session, m, now()],
-    )?;
+    store.append(c, session, "user", &m, &now())?;
     Ok(())
 }
 

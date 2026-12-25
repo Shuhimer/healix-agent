@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- New conversation bodies use private JSON Lines files by default. Existing
+  conversations remain readable. Use [data transcripts](docs/operations/README.md#data)
+  to move old bodies or return to SQLite. Data backups include the message bodies.
+
 - The agent can search the web when a service is configured in `healix.search`: a SearXNG
   server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it
   is configured, and `doctor --online` tries it.
@@ -17,6 +21,12 @@ versions follow [Semantic Versioning](https://semver.org/).
   upgrades from schema 7, reopening, appending messages and resuming long conversations.
 
 ### Changed
+
+- Pull requests build and test the macOS ARM64 package on the same machine.
+  CI can retry one cancelled macOS job without a recorded runner or steps.
+
+- The session server and agent now use the same storage interface for conversation
+  history, including shorter context, branches, pictures and rewinds.
 
 - With the interface in Korean, `healix events` and the problems listed for skills, commands,
   subagents, MCP servers and hooks are in Korean too.

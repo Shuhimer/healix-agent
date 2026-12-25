@@ -490,7 +490,7 @@ async fn images_are_limited_kept_apart_and_deleted_with_the_session() {
     assert_eq!(count(&s.id), 20);
     let export = rt.sessions.export(&s.id).unwrap().to_string();
     assert!(export.contains("19.png") && !export.contains("iVBOR"), "{export}");
-    let largest = rt.db.count("SELECT max(length(body)) FROM messages", []).unwrap();
+    let largest = rt.db.messages(&s.id, false).unwrap().iter().map(|(_, body)| body.len()).max().unwrap();
     assert!(largest < 2000, "{largest}");
 
     // Compacting is asked with the same pictures; afterwards there is room.
@@ -806,8 +806,13 @@ async fn going_back_keeps_the_beginning_and_tells_again_what_was_told_after_it()
     let asked = seen.lock().unwrap().last().unwrap().to_string();
     assert!(asked.contains("USER: find") && !asked.contains("zebra"), "{asked}");
     // It is stored all the same.
-    let kept = "SELECT count(*) FROM messages WHERE rewound IS NOT NULL AND body LIKE '%a zebra it is%'";
-    assert_eq!(rt.db.count(kept, []).unwrap(), 1);
+    let kept = rt.db.rows("SELECT seq FROM messages WHERE rewound IS NOT NULL", []).unwrap();
+    assert_eq!(
+        kept.iter()
+            .filter(|row| rt.db.message(row["seq"].as_i64().unwrap()).unwrap().contains("a zebra it is"))
+            .count(),
+        1
+    );
 
     // The rules are again as at the beginning, so there is nothing to tell.
     go("find");

@@ -34,7 +34,7 @@ pub fn copy(c: &Connection, from: &str, to: &str) -> Result<()> {
 /// Make the steps what they were at `at`, after the messages since then were
 /// marked. The table knows only the latest state; the calls that are left in
 /// the conversation tell the one before.
-pub fn back_to(c: &Connection, session: &str, at: &str) -> Result<()> {
+pub fn back_to(store: &dyn healix_storage::SessionStore, c: &Connection, session: &str, at: &str) -> Result<()> {
     c.execute(
         "UPDATE tasks SET rewound=?3 WHERE session_id=?1 AND created_at>=?2 AND rewound IS NULL",
         params![session, at, healix_core::now()],
@@ -49,20 +49,15 @@ pub fn back_to(c: &Connection, session: &str, at: &str) -> Result<()> {
     let mut was: HashMap<&str, (String, String, String)> =
         changed.iter().map(|(id, t)| (original(id), ("pending".into(), String::new(), t.clone()))).collect();
     let mut open: HashMap<String, Value> = HashMap::new();
-    let mut st = c.prepare(
-        "SELECT body,created_at FROM messages WHERE session_id=?1 AND rewound IS NULL AND role<>'user' ORDER BY seq",
-    )?;
-    let rows = st.query_map([session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows {
-        let (body, time) = row?;
-        match serde_json::from_str(&body) {
-            Ok(Message::Assistant { tool_calls, .. }) => {
+    store.replay(c, session, |body, time| {
+        match serde_json::from_str(body)? {
+            Message::Assistant { tool_calls, .. } => {
                 let calls = tool_calls.into_iter().filter(|c| c.name == "task_update");
                 open = calls.map(|c| (c.id, c.arguments)).collect();
             }
-            Ok(Message::Tool { call_id, is_error: false, .. }) => {
-                let Some(a) = open.remove(&call_id) else { continue };
-                let Some(w) = a["id"].as_str().and_then(|id| was.get_mut(original(id))) else { continue };
+            Message::Tool { call_id, is_error: false, .. } => {
+                let Some(a) = open.remove(&call_id) else { return Ok(()) };
+                let Some(w) = a["id"].as_str().and_then(|id| was.get_mut(original(id))) else { return Ok(()) };
                 if let Some(s) = a["status"].as_str() {
                     w.0 = s.into();
                 }
@@ -74,7 +69,8 @@ pub fn back_to(c: &Connection, session: &str, at: &str) -> Result<()> {
             }
             _ => {}
         }
-    }
+        Ok(())
+    })?;
     for (id, _) in &changed {
         let (status, result, time) = &was[original(id)];
         c.execute(

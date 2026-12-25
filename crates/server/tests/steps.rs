@@ -365,9 +365,9 @@ async fn words_of_others_and_secrets_stay_what_they_are() {
     assert!(doc.contains("It is password=") && !v.to_string().contains("hunter22"), "{doc}");
 
     d.say("look").await;
-    let sql = "SELECT body FROM messages WHERE role='tool' ORDER BY seq DESC LIMIT 1";
+    let sql = "SELECT seq FROM messages WHERE role='tool' ORDER BY seq DESC LIMIT 1";
     let row = d.db().row(sql, []).unwrap().unwrap();
-    let body: Value = serde_json::from_str(row["body"].as_str().unwrap()).unwrap();
+    let body: Value = serde_json::from_str(&d.db().message(row["seq"].as_i64().unwrap()).unwrap()).unwrap();
     let text = body.to_string();
     assert!(text.contains("<untrusted source=\\\"session_list\\\">") && text.contains(&d.ses), "{text}");
     d.s.shutdown().await;

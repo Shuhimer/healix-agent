@@ -305,7 +305,7 @@ impl Sessions {
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
         self.db.exec("DELETE FROM sessions WHERE id=?1", [id])?;
-        Ok(())
+        self.db.clean_transcripts()
     }
 
     const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning";
@@ -383,11 +383,7 @@ impl Sessions {
         };
         let t = now();
         self.db.tx(|c| {
-            c.execute(
-                "INSERT INTO messages(session_id,role,body,created_at) VALUES(?1,?2,?3,?4)",
-                params![id, role, serde_json::to_string(m)?, t],
-            )?;
-            let seq = c.last_insert_rowid();
+            let seq = self.db.session_store().append(c, id, role, &serde_json::to_string(m)?, &t)?;
             c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
             Ok(seq)
         })
@@ -395,21 +391,15 @@ impl Sessions {
 
     /// Messages in model context, oldest first, with their sequence numbers.
     pub fn active(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        self.load(id, "coalesce(short,body)", "AND active=1")
+        self.load(id, true)
     }
     /// The complete conversation, including compacted parts, but not what a
     /// person has gone back over.
     pub fn history(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        self.load(id, "body", "")
+        self.load(id, false)
     }
-    fn load(&self, id: &str, body: &str, filter: &str) -> Result<Vec<(i64, Message)>> {
-        let rows: Vec<(i64, String)> = self.db.with(|c| {
-            c.prepare(&format!(
-                "SELECT seq,{body} FROM messages WHERE session_id=?1 AND rewound IS NULL {filter} ORDER BY seq"
-            ))?
-            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect()
-        })?;
+    fn load(&self, id: &str, active: bool) -> Result<Vec<(i64, Message)>> {
+        let rows = self.db.messages(id, active)?;
         rows.into_iter().map(|(s, b)| Ok((s, serde_json::from_str(&b)?))).collect()
     }
 
@@ -494,18 +484,14 @@ impl Sessions {
 
     /// A message as it was stored first.
     pub fn whole(&self, seq: i64) -> Result<Message> {
-        let body: String =
-            self.db.with(|c| c.query_row("SELECT body FROM messages WHERE seq=?1", [seq], |r| r.get(0)))?;
+        let body = self.db.message(seq)?;
         Ok(serde_json::from_str(&body)?)
     }
     /// What the model gets to see of these messages from now on.
     pub fn shorten(&self, id: &str, msgs: &[(i64, Message)]) -> Result<()> {
         for (seq, m) in msgs {
             let body = serde_json::to_string(m)?;
-            self.db.exec(
-                "UPDATE messages SET short=?3 WHERE session_id=?1 AND seq=?2 AND active=1",
-                params![id, seq, body],
-            )?;
+            self.db.shorten_message(id, *seq, &body)?;
         }
         Ok(())
     }
@@ -537,13 +523,8 @@ impl Sessions {
             Some(f) => serde_json::to_string(&f.copied())?,
             None => String::new(),
         };
-        self.db.tx(|c| {
-            c.execute(
-                "INSERT INTO messages(session_id,role,body,short,active,created_at)
-                 SELECT ?2,role,body,short,active,created_at FROM messages
-                 WHERE session_id=?1 AND seq<?3 AND rewound IS NULL ORDER BY seq",
-                params![s.id, new.id, end],
-            )?;
+        let copied = self.db.tx(|c| {
+            self.db.session_store().fork(c, &s.id, &new.id, end)?;
             c.execute(
                 "UPDATE sessions SET title=?2, objective=?3, summary=?4, frame=?5 WHERE id=?1",
                 params![new.id, format!("{} (branch)", s.title), s.objective, s.summary, frame],
@@ -554,12 +535,6 @@ impl Sessions {
                  SELECT ?1,max(seq),coalesce(max(CASE WHEN active=0 THEN seq END),0) FROM messages
                  WHERE session_id=?1 HAVING ?2<>'' OR min(active)=0",
                 params![new.id, s.summary],
-            )?;
-            c.execute(
-                "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1 AND hash IN (
-                   SELECT json_extract(i.value,'$.hash') FROM messages m, json_each(m.body,'$.images') i
-                   WHERE m.session_id=?2)",
-                params![s.id, new.id],
             )?;
             // Work that goes on in the original is not that of the copy.
             if !busy {
@@ -573,7 +548,11 @@ impl Sessions {
                 params![s.id, new.id],
             )?;
             Ok(())
-        })?;
+        });
+        if let Err(error) = copied {
+            self.delete(&new.id)?;
+            return Err(error);
+        }
         self.repair(&new.id)?;
         if busy {
             self.append(

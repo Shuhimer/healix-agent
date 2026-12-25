@@ -16,6 +16,8 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/storage/src/session_store.rs::fork_copies_full_messages_inline_context_and_only_referenced_images",
+      "crates/storage/src/session_store.rs::unreadable_messages_abort_replay_and_fork_without_partial_writes",
       "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed",
       "crates/server/tests/sessions.rs::repeated_requests_act_once",
       "crates/server/tests/sessions.rs::permissions_never_exceed_the_policy",
@@ -30,10 +32,12 @@
     ],
     "files": [
       "crates/server",
+      "crates/storage/src/session_store.rs",
       "crates/client"
     ],
     "limitations": [],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: local SQLite and a loopback model, 30 cache tests covering compaction, pictures and rewinds, plus 19 task and 8 step tests.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
       "Linux x86_64, Rust 1.97.0: dispatch with a stale queue snapshot after cancellation or pause, scripted provider and local SQLite"
     ]

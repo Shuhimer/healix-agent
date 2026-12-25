@@ -659,8 +659,23 @@ pub enum RemoteCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TranscriptTarget {
+    /// Move previously compacted messages only
+    Compacted,
+    /// Move all existing messages to files and use files for new messages
+    Files,
+    /// Return all messages and future writes to SQLite
+    Inline,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DataCmd {
+    /// Convert conversation storage with the daemon stopped
+    Transcripts {
+        #[arg(value_enum)]
+        target: TranscriptTarget,
+    },
     Backup {
         path: Option<PathBuf>,
     },

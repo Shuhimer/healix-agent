@@ -1,0 +1,29 @@
+name: Package macOS ARM64
+description: Build and exercise the native archive and npm package on Apple silicon
+inputs:
+  target:
+    description: Rust target for the macOS ARM64 package
+    required: false
+    default: aarch64-apple-darwin
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup target add "$TARGET"
+        cargo xtask package --target "$TARGET"
+    - name: Install, upgrade, roll back, remove
+      shell: bash
+      run: cargo xtask test-install
+    - uses: actions/setup-node@v6
+      with: { node-version: 24 }
+    - name: npm install, upgrade, remove
+      shell: bash
+      run: cargo xtask test-npm
+    - uses: actions/upload-artifact@v6
+      with:
+        name: healix-macos-aarch64
+        path: dist/
+        if-no-files-found: error

@@ -531,6 +531,75 @@ pub async fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// Open one regular file below a trusted data directory. The last directory
+/// component and the filename must not be links. Writers create missing files.
+pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow::Result<std::fs::File> {
+    use healix_core::i18n::Said;
+    use std::fs::{DirBuilder, OpenOptions};
+    anyhow::ensure!(Path::new(name).file_name() == Some(name), Said::new("e.log_name"));
+    if append && root.symlink_metadata().is_err() {
+        let mut dir = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.recursive(true).create(root)?;
+    }
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::Mode;
+        use std::fs::File;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir =
+            OpenOptions::new().read(true).custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits()).open(root)?;
+        let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+        let access = if append { OFlag::O_RDWR | OFlag::O_APPEND | OFlag::O_CREAT } else { OFlag::O_RDONLY };
+        let file = File::from(openat(&dir, Path::new(name), flags | access, Mode::from_bits_truncate(0o600))?);
+        let m = file.metadata()?;
+        anyhow::ensure!(
+            m.is_file() && m.nlink() == 1 && m.uid() == nix::unistd::geteuid().as_raw() && m.mode() & 0o077 == 0,
+            Said::new("e.log_private")
+        );
+        if append && m.len() == 0 {
+            // Persist the directory entry before the first record can be indexed.
+            dir.sync_all()?;
+            let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+        let dir = root.symlink_metadata()?;
+        anyhow::ensure!(
+            dir.is_dir() && dir.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            Said::new("e.log_directory")
+        );
+        // New files inherit the ACL of the private data directory.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(append)
+            .create(append)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root.join(name))?;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the open file owns the handle and info is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        anyhow::ensure!(info.nNumberOfLinks == 1, Said::new("e.log_private"));
+        let m = file.metadata()?;
+        anyhow::ensure!(
+            m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            Said::new("e.log_file")
+        );
+        Ok(file)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +697,37 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn private_logs_reject_hard_links() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("logs");
+        private_log(&root, "log".as_ref(), true)?;
+        std::fs::hard_link(root.join("log"), root.join("alias"))?;
+        for append in [true, false] {
+            assert!(private_log(&root, "alias".as_ref(), append).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_logs_reject_links_and_are_owner_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("logs");
+        let file = private_log(&root, "log".as_ref(), true)?;
+        assert_eq!(file.metadata()?.mode() & 0o777, 0o600);
+        symlink(root.join("log"), root.join("link"))?;
+        symlink(&root, d.path().join("alias"))?;
+        std::fs::hard_link(root.join("log"), root.join("hard"))?;
+        for append in [true, false] {
+            assert!(private_log(&root, "link".as_ref(), append).is_err());
+            assert!(private_log(&root, "hard".as_ref(), append).is_err());
+            assert!(private_log(&d.path().join("alias"), "x".as_ref(), append).is_err());
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
