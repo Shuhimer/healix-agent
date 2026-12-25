@@ -11,6 +11,20 @@ versions follow [Semantic Versioning](https://semver.org/).
   conversations remain readable. Use [data transcripts](docs/operations/README.md#data)
   to move old bodies or return to SQLite. Data backups include the message bodies.
 
+- A sandbox of the operating system for commands of the agent, off until you set
+  `sandbox.enabled`. Then commands and all that they start write only in the
+  workspace, a temporary directory and directories that you name. They can read
+  neither the settings, database and keys of HEALIX nor `~/.ssh`, `~/.aws` and the like, and have no network
+  unless you open it. It needs Linux 6.2 or later, or macOS, and no installation; Windows has
+  none. Where it is wanted and missing, commands are refused. It takes over
+  the keys of Claude Code as far as they exist here, and leaves out no question.
+- `healix doctor` and `healix workspace status` say whether the sandbox works, where
+  commands can write, and which entry keeps new files out of a directory.
+- With the sandbox, what the agent leaves for later or gives to another session stays
+  in its workspace, and the commands of its monitors stay in the sandbox. This also holds for investigations
+  of what these monitors find.
+- A link that a command could have made on the way to a workspace is refused in the sandbox.
+  `healix data forget-places` clears the list of places that this needs.
 - The agent can search the web when a service is configured in `healix.search`: a SearXNG
   server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it
   is configured, and `doctor --online` tries it.
@@ -28,6 +42,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The session server and agent now use the same storage interface for conversation
   history, including shorter context, branches, pictures and rewinds.
 
+- At each start, HEALIX takes away the rights of other accounts to its directories,
+  `settings.json` and database, also if you gave them yourself. Rights of a group stay, and so does the
+  way through `~/.healix` to a shared socket.
+- If a project has `sandbox.enabled` in its `.claude/settings.json`, it applies here now. On
+  Windows its commands are refused, unless your own settings say `"failIfUnavailable": false`.
 - With the interface in Korean, `healix events` and the problems listed for skills, commands,
   subagents, MCP servers and hooks are in Korean too.
 

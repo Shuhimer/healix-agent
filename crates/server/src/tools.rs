@@ -3,8 +3,11 @@
 use crate::server::{CreateSession, Server};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
+use healix_agent::sandbox::Sandbox;
 use healix_agent::tool::{Tool, ToolCtx, ToolOutput, opt, s};
 use healix_agent::{Assessment, Risk};
+use healix_core::i18n::Said;
+use healix_platform::sandbox::real;
 use serde_json::json;
 use std::sync::{Arc, Weak};
 
@@ -82,6 +85,14 @@ pub fn register(srv: &Arc<Server>) {
                 // Delegation must not reach more than the caller may do.
                 if srv.cap(to.profile, c.session.permission()) != to.profile {
                     bail!("session {} has more permissions than this one", to.label());
+                }
+                // Commands run there with the limits of that workspace, or none.
+                let here = &c.session.workspace;
+                if !matches!(srv.rt.policy.sandbox(Some(here)), Ok(Sandbox::Off))
+                    && real(to.workspace.as_ref()) != real(here)
+                {
+                    let e = Said::new("e.sandbox_elsewhere").with("path", &to.workspace);
+                    return Err(e.with("workspace", here.display()).into());
                 }
                 let (parent, depth) = depth(&srv, &c)?;
                 let from = srv.rt.sessions.get(&c.session.id)?.label();

@@ -3,8 +3,8 @@
 ## What protects you, in order
 
 1. **The operating system.** The agent can do what its account can do. Give a
-   daemon an account with few rights. Everything below reduces mistakes and
-   abuse; it is not a sandbox.
+   daemon an account with few rights. With `sandbox.enabled` the system also limits
+   each command, see [below](#the-sandbox). The rest reduces mistakes and abuse.
 2. **The policy engine** (`crates/agent/src/policy.rs`). It judges every tool
    call before it runs, from what the call would do. The model cannot
    influence the result, and text it reads is never an authorization.
@@ -69,7 +69,8 @@ File tools refuse the configuration, the data and log directories, the program
 itself and its service definition; commands that name them, or that would
 approve requests, resume a pause or stop the daemon, are R5. This check of
 command text can be evaded by a determined program that has already been
-approved, which is why the first line of defence is the account.
+approved, which is why the first line of defence is the account, and the sandbox if it
+is on: in it these files cannot be opened.
 
 Settings files of agents in a project (`.claude`, `.healix`) are used only as
 far as they forbid or ask, and changing them always asks. What is allowed comes
@@ -88,6 +89,48 @@ one, and no install script runs.
 `healix policy pause` stops every action of every agent at once.
 `healix policy remediation off` stops only automatic repairs. If the switch
 cannot be read, it counts as pulled.
+
+## The sandbox
+
+Off unless you set `sandbox.enabled` ([configuration](docs/user-guide/configuration.md#sandbox),
+[ADR 58](docs/adr/0058-a-sandbox-of-the-operating-system.md)). Then commands of the agent and all
+that they start write only in the workspace, a temporary directory and directories that you name.
+They can neither read HEALIX's settings, database and keys nor change what is in them (their permissions
+are another matter, see below), and have no network unless you open it. If
+the system cannot do that, commands are refused. It replaces no question and no rule.
+
+It uses Landlock and seccomp on Linux 6.2 or later and Seatbelt on macOS. There is none on Windows.
+
+It does not protect from:
+
+- **What is left in the workspace and in directories that you open.** A command can change a `Makefile`, scripts,
+  `.git/hooks` or `.git/config` there, or programs in `~/.cargo/bin` if you open `~/.cargo`, and you or an
+  allowed hook may run them later, outside.
+- **Reading.** What is not closed can be read: `~/.npmrc`, `~/.kube/config`, tokens in other places,
+  variables that `scrub_env` does not name. Without a network a command cannot send it, but the model
+  sees what a command prints, and reading a page and searching the web, which HEALIX does itself, can carry
+  something out. Add `denyRead`. Names, sizes and times of closed files stay visible.
+- **The network, once it is open.** Then a command can send what it can read to any address, also to
+  services on this computer.
+- **Everything outside of it:** hooks, MCP servers, the status line, remediation actions and monitors
+  that a person has set up, and the tools for files, which the policy judges.
+- **Using up** disk, memory or processor time.
+- **Permissions and times of files, on Linux.** A command can change those of every file of its account,
+  also outside of the workspace and also of HEALIX's files: Landlock does not know these calls, and
+  hardly any program works without them. It could lock you out of a file, or open one to other
+  accounts of the computer. It cannot change what is in it, who owns it, its flags or its attributes, and
+  cannot give a program the rights of its owner. HEALIX makes its directories, `settings.json` and its
+  database inaccessible to other accounts again whenever it starts; until then they stay as a command left them. Rights of a group stay also after a start, because
+  they may be yours: if other people share the group of your account, look at `ls -l ~/.healix`.
+- **Settings of a project that a command changes.** If only the project has switched the sandbox on or closed
+  something, a command can edit that file. This has no effect while HEALIX runs, but after a restart. What you
+  rely on belongs in your own settings.
+- **Errors of the kernel.** It is the same kernel; for hostile programs use a virtual machine.
+- **Other programs of the account.** On Linux before 6.12 a command can end them, also HEALIX;
+  `healix doctor` says so. On every Linux it can make them slower, and reach shared memory (System V) that they
+  have left open for the account.
+- **Files that you create later**, for programs that run already. What `denyRead` names cannot be
+  made by a command, and is closed for the commands that start after it exists.
 
 ## Text from outside
 
@@ -143,12 +186,13 @@ or the program.
 
 ## Known limits
 
-- No sandbox: an approved command runs with all rights of the account.
+- Without the [sandbox](#the-sandbox), which is off by default and missing on Windows, an approved
+  command runs with all rights of the account.
 - Programs that the agent starts are recognized by a mark in their environment and
   by the processes they come from, and may only watch. A program that takes pains to
   hide where it comes from, for example through a task scheduler or by removing the
-  mark and outliving those that started it, is not recognized. It has all rights of
-  the account anyway, also to the files of HEALIX.
+  mark and outliving those that started it, is not recognized. Without the sandbox it has
+  all rights of the account anyway, also to the files of HEALIX; in it, it reaches no socket.
 - On Windows, only the daemon's own account, SYSTEM and administrators can be
   let in; there is no list of operators.
 - Release files have checksums and build provenance, but no Authenticode

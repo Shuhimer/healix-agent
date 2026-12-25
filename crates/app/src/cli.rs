@@ -691,6 +691,8 @@ pub enum DataCmd {
     },
     /// Apply the retention settings now
     Prune,
+    /// Forget where commands in the sandbox could write. Look first for links there that you did not make
+    ForgetPlaces,
 }
 
 // ---- commands of a session server ----

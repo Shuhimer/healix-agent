@@ -245,6 +245,8 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     };
     assert!(doctor());
     assert_eq!(e.run(&["hooks", "allow"]).status.code(), Some(2), "needs a yes");
+    let agent = e.cmd(&["data", "forget-places"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
+    assert!(!agent.status.success(), "the agent does not say which links are the person's");
     let agent = e.cmd(&["hooks", "allow", "--yes"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
     assert!(!agent.status.success(), "not for the agent");
     assert_eq!(state(), "unapproved");
@@ -1360,6 +1362,8 @@ fn a_bad_status_line_program_harms_nothing() {
     set(&format!("trap '' TERM; echo $$ > '{}'; sleep 300 & wait; sleep 300", pid.display()));
     let p = common::wait("the program", || std::fs::read_to_string(&pid).ok()?.trim().parse::<i32>().ok());
     t.line("hello");
+    // While it works, leaving would have to be confirmed.
+    t.wait_until("the end", |s| s.contains("I heard you") && !s.contains("Esc interrupts"));
     t.line("/exit");
     assert_eq!(t.exit_code(), 0);
     let alive = |p: i32| {

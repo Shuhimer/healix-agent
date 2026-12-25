@@ -187,6 +187,49 @@ pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
         .join("\n")
 }
 
+/// Whether commands are limited, and to what. `v` is what
+/// `PolicyEngine::sandbox_status` says, perhaps on another computer.
+pub fn sandbox(v: &Value, lang: Lang) -> String {
+    let say = |key: &str, args: &[(&str, &str)]| lang.tf(&format!("sandbox.{key}"), args);
+    let text = |v: &Value| clean(v.as_str().unwrap_or(""));
+    let dirs = |k: &str| v[k].as_array().into_iter().flatten().map(text).collect::<Vec<_>>();
+    match v["state"].as_str() {
+        Some(state @ ("refused" | "without")) => {
+            let args: Vec<(&str, String)> =
+                v["why"]["args"].as_object().into_iter().flatten().map(|(k, v)| (k.as_str(), text(v))).collect();
+            let args: Vec<(&str, &str)> = args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let why = match v["why"]["key"].as_str().filter(|k| k.starts_with("e.sandbox_")) {
+                Some(k) if lang.t(k) != k => lang.tf(k, &args),
+                _ => text(&v["why"]["text"]),
+            };
+            say(state, &[("why", &why)])
+        }
+        Some("on") => {
+            let mut write = dirs("write");
+            write.push(say("temporary", &[]));
+            let network = say(if v["network"] == true { "network_on" } else { "network_off" }, &[]);
+            let on = [("means", text(&v["means"])), ("write", write.join(", ")), ("network", network)];
+            let mut out = vec![say("on", &on.each_ref().map(|(k, v)| (*k, v.as_str())))];
+            for (k, missing) in [("signals", "no_signals"), ("devices", "no_devices")] {
+                if v[k] == false {
+                    out.push(say(missing, &[]));
+                }
+            }
+            let closed = dirs("closed");
+            if !closed.is_empty() {
+                let (dirs, why) = (closed.join(", "), dirs("closed_by").join(", "));
+                // An earlier version does not say why.
+                out.push(match &why[..] {
+                    "" => say("closed", &[("dirs", &dirs)]),
+                    _ => say("closed_by", &[("dirs", &dirs), ("why", &why)]),
+                });
+            }
+            out.join("; ")
+        }
+        _ => say("off", &[]),
+    }
+}
+
 pub fn secs(n: i64) -> String {
     match n {
         ..0 => "0s".into(),

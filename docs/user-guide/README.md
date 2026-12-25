@@ -95,6 +95,9 @@ In a conversation the same is `/grants`, `/grants add …`, `/grants withdraw ID
 in advance survive a restart of the daemon. The emergency pause, reading only, planning and
 `deny` rules win over them, and `ask` rules still ask.
 
+A [sandbox](configuration.md#sandbox) limits what a command can do after you said yes. It is off until
+you set `sandbox.enabled`.
+
 Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
 
 `@src/main.rs` in a prompt gives the model that file along with it, up to a size

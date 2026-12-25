@@ -15,11 +15,14 @@ pub mod tools;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::Runtime;
+use healix_agent::sandbox::{Origin, Sandbox};
 use healix_core::i18n::Said;
 use healix_core::now;
+use healix_platform::sandbox::real;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -48,6 +51,9 @@ pub struct Prompt {
     pub schedule_id: Option<String>,
     pub name: String,
     pub cwd: Option<String>,
+    /// The session must work here, whether it exists or is made now. For what
+    /// an agent has left for later with a sandbox.
+    pub within: Option<PathBuf>,
     pub text: String,
     pub incident: Option<String>,
     pub origin: String,
@@ -81,7 +87,49 @@ pub(crate) fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
+/// With a sandbox another directory would be a way out.
+fn same(work: &Path, dir: &Path) -> Result<String> {
+    if real(dir) != real(work) {
+        bail!(Said::new("e.sandbox_elsewhere").with("path", dir.display()).with("workspace", work.display()));
+    }
+    Ok(work.to_string_lossy().into_owned())
+}
+
 impl Ops {
+    /// Where the agent works that does this, if it is one.
+    fn workspace_of(&self, by: &str) -> Result<Option<PathBuf>> {
+        let Some(session) = by.strip_prefix("agent:") else { return Ok(None) };
+        let row = self.rt.db.row("SELECT workspace FROM sessions WHERE id=?1", [session])?;
+        Ok(row.map(|r| text(&r, "workspace").into()))
+    }
+
+    /// The directory for a prompt that an agent leaves for later. It becomes the
+    /// workspace of another session, where commands may write. So with a sandbox
+    /// it is that of the agent, or this would be a way out. Not a directory in it
+    /// either, which does not have the settings of the project.
+    fn inside(&self, work: &Path, cwd: String) -> Result<String> {
+        if !self.limited(work) {
+            return Ok(cwd);
+        }
+        same(work, &healix_agent::tool::resolve(work, &cwd))
+    }
+
+    /// Whether there is a sandbox. Wanted and not available counts as well.
+    fn limited(&self, work: &Path) -> bool {
+        !matches!(self.rt.policy.sandbox(Some(work)), Ok(Sandbox::Off))
+    }
+
+    /// Where a session must work that does what an agent has left for later, or
+    /// nothing if that was made without a sandbox and there is none now. Its
+    /// commands are limited as that workspace is, so it must still be.
+    fn place(&self, o: &Origin) -> Result<Option<PathBuf>> {
+        let wanted = || o.sandbox || !matches!(self.rt.policy.sandbox(None), Ok(Sandbox::Off));
+        match o.workspaces.iter().find(|w| self.limited(w)) {
+            None if wanted() => bail!(Said::new("e.sandbox_gone")),
+            w => Ok(w.cloned()),
+        }
+    }
+
     pub fn new(rt: Arc<Runtime>, host: Weak<dyn Host>, stop: CancellationToken) -> Arc<Self> {
         let me = Arc::new_cyclic(|me| Self {
             rt,
@@ -249,7 +297,7 @@ impl Ops {
             "incident.acknowledge" => self.acknowledge(id()?, &who)?,
             "incident.note" => self.note(id()?, "note", &who, p["text"].as_str().context("text")?, Value::Null)?,
             "incident.resolve" => self.resolve(id()?, &who, p)?,
-            "incident.investigate" => self.investigate(id()?, &who, true).await?,
+            "incident.investigate" => self.investigate(id()?, &who, true, None).await?,
             "notification.list" => json!(self.rt.db.rows(
                 "SELECT id,channel,severity,title,status,attempts,last_error,created_at,delivered_at,incident_id FROM notifications ORDER BY created_at DESC LIMIT ?1",
                 [limit as i64]

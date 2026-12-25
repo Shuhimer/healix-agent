@@ -1,6 +1,7 @@
 //! Incidents and their immutable history.
 use crate::{Ops, Prompt, lock, monitor, notify, text};
 use anyhow::{Context, Result, bail};
+use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
@@ -24,6 +25,9 @@ pub struct Open {
     pub fingerprint: String,
     pub monitor: Option<String>,
     pub started_at: Option<String>,
+    /// Of the monitor of an agent that has found it.
+    #[serde(skip)]
+    pub from: Option<Origin>,
 }
 
 impl Ops {
@@ -94,6 +98,16 @@ impl Ops {
             s => bail!(Said::new("e.severity_must_be_p0_to_p4_not").with("severity", format!("{:?}", s))),
         };
         let print = if o.fingerprint.is_empty() { monitor::fingerprint(&o.service, &title) } else { o.fingerprint };
+        // With a sandbox it is known later where this came from, for whoever
+        // looks into it.
+        let from = match o.from {
+            None => self.workspace_of(by)?.map(|w| Origin { sandbox: self.limited(&w), workspaces: vec![w] }),
+            from => from,
+        };
+        let mut data = json!({});
+        if let Some(o) = from.filter(|o| o.sandbox || o.workspaces.iter().any(|w| self.limited(w))) {
+            data["from"] = json!({"workspaces": o.workspaces});
+        }
         let open = self.rt.db.row(
             "SELECT * FROM incidents WHERE fingerprint=?1 AND status<>'resolved' ORDER BY opened_at DESC LIMIT 1",
             [&print],
@@ -106,7 +120,7 @@ impl Ops {
                  status=CASE WHEN status='monitoring' THEN 'investigating' ELSE status END WHERE id=?1",
                 params![id, severity, now()],
             )?;
-            self.timeline(id, "occurrence", by, &o.description, Value::Null)?;
+            self.timeline(id, "occurrence", by, &o.description, if data == json!({}) { Value::Null } else { data })?;
             let v = self.announce(id, "incident.updated")?;
             if worse {
                 self.tell(&v, "notify.incident_updated", &o.description);
@@ -130,7 +144,8 @@ impl Ops {
             params![id, title, severity, o.service, print, o.monitor, related.as_ref().and_then(|r| r["id"].as_str()), redact(&o.description),
                 by.starts_with("operator:"), started, now()],
         )?;
-        self.timeline(&id, "opened", by, &format!("{severity} {title}"), json!({"description": o.description}))?;
+        data["description"] = json!(o.description);
+        self.timeline(&id, "opened", by, &format!("{severity} {title}"), data)?;
         if let Some(r) = related {
             self.timeline(&id, "related", "daemon", &format!("same service as {}", text(&r, "id")), Value::Null)?;
         }
@@ -310,7 +325,8 @@ impl Ops {
     }
 
     /// Give the agent an incident to look into. Automatic requests are limited.
-    pub async fn investigate(&self, key: &str, by: &str, asked: bool) -> Result<Value> {
+    /// `from`: of the monitor that wants it, if an agent has made that.
+    pub async fn investigate(&self, key: &str, by: &str, asked: bool, from: Option<Origin>) -> Result<Value> {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id").to_string();
         if i["status"] == "resolved" {
@@ -318,6 +334,28 @@ impl Ops {
         }
         let d = &self.rt.config.daemon;
         let host = self.host()?;
+        let v = self.incident(&id)?;
+        // Also if another monitor found it first, or that of the agent is gone.
+        let mut known = from.is_some();
+        let mut from = from.unwrap_or_default();
+        for t in v["timeline"].as_array().into_iter().flatten() {
+            for w in t["data"]["from"]["workspaces"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                from.workspaces.push(w.into());
+                (from.sandbox, known) = (true, true);
+            }
+        }
+        let within = match self.place(&from) {
+            _ if !known => None,
+            // A person who asks decides about it now.
+            Err(_) if asked => None,
+            w => w?,
+        };
+        let mut session = i["session_id"].as_str().map(String::from);
+        if let (Some(w), Some(s)) = (&within, &session)
+            && self.rt.sessions.get(s).is_ok_and(|s| crate::same(w, s.workspace.as_ref()).is_err())
+        {
+            session = Some(format!("incident-{}-sandbox", &id[id.len().saturating_sub(6)..]));
+        }
         if !asked {
             if host.busy() {
                 bail!(Said::new("e.the_daemon_is_short_of_memory_or"));
@@ -336,11 +374,10 @@ impl Ops {
             }
             last.insert(service, Instant::now());
         }
-        let v = self.incident(&id)?;
-        let known = self.experiences_like(&i)?;
+        let similar = self.experiences_like(&i)?;
         let facts = json!({"id": id, "title": v["title"], "severity": v["severity"], "service": v["service"], "monitor": v["monitor"],
             "started_at": v["started_at"], "occurrences": v["occurrences"], "description": v["description"], "timeline": v["timeline"],
-            "related": v["related"], "remediation_runs": v["remediation_runs"], "similar_past_incidents": known});
+            "related": v["related"], "remediation_runs": v["remediation_runs"], "similar_past_incidents": similar});
         let actions: Vec<Value> = self
             .rt
             .config
@@ -367,7 +404,8 @@ impl Ops {
         let t = host
             .prompt(Prompt {
                 key: format!("{id}-{n}"),
-                session: i["session_id"].as_str().map(String::from),
+                session,
+                within,
                 name: format!("incident: {}", tx::fit(text(&i, "title"), 60)),
                 text: text_,
                 incident: Some(id.clone()),
