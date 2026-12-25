@@ -102,6 +102,8 @@ impl Responses {
 struct Acc {
     /// Finished output items by their place.
     items: Vec<(u64, Value)>,
+    /// Names of the tools whose calls began.
+    started: Vec<String>,
     /// The closing response object.
     end: Option<Value>,
 }
@@ -114,7 +116,7 @@ fn failure(e: &Value) -> ProviderError {
         "rate_limit_exceeded" => ProviderError::RateLimited { message: m, retry_after: None },
         c if c.contains("image") => ProviderError::Invalid(m),
         "invalid_prompt" | "invalid_request_error" => ProviderError::Invalid(m),
-        _ => ProviderError::Unavailable(m),
+        _ => ProviderError::Unavailable(m.into()),
     }
 }
 
@@ -125,7 +127,9 @@ impl Acc {
                 sink(StreamEvent::Text(v["delta"].as_str().unwrap_or("").into()));
             }
             "response.output_item.added" if v["item"]["type"] == "function_call" => {
-                sink(StreamEvent::ToolCall(v["item"]["name"].as_str().unwrap_or("").into()));
+                let name = v["item"]["name"].as_str().unwrap_or("").to_string();
+                self.started.push(name.clone());
+                sink(StreamEvent::ToolCall(name));
             }
             "response.output_item.done" => {
                 self.items.push((v["output_index"].as_u64().unwrap_or(self.items.len() as u64), v["item"].clone()));
@@ -189,14 +193,17 @@ impl Acc {
             None => StopReason::End,
         };
         // Calls of an answer that was cut short may be incomplete.
-        if stop != StopReason::ToolUse {
-            tool_calls.clear();
-        }
+        let dropped = match left_out(stop, &mut tool_calls) {
+            // An item that was cut off may never be reported as done.
+            _ if stop != StopReason::ToolUse && !self.started.is_empty() => self.started,
+            names => names,
+        };
         let n = |v: &Value| v.as_u64().unwrap_or(0);
         let u = &end["usage"];
         Ok(ChatResponse {
             text,
             tool_calls,
+            dropped,
             meta: replay::record(FORMAT, model, None, parts),
             usage: Usage {
                 input: n(&u["input_tokens"]),
@@ -228,18 +235,14 @@ impl Provider for Responses {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let send = self.0.request(reqwest::Method::POST, "/responses", &req.owner).json(&self.body(req)).send();
-        let resp = tokio::select! {
-            r = send => r.map_err(ProviderError::from_reqwest)?,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        };
-        if !resp.status().is_success() {
-            return Err(ProviderError::from_response(resp).await);
-        }
+        let limit = Duration::from_secs(self.0.cfg.request_timeout_secs);
+        let until = tokio::time::Instant::now() + limit;
+        let send = self.0.request(reqwest::Method::POST, "/responses", &req.owner).json(&self.body(req));
+        let resp = sse::open(send, until, cancel).await?;
         let mut acc = Acc::default();
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         if self.0.cfg.supports_streaming {
-            sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), cancel, |data| {
+            sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
                     return Ok(());
                 }
@@ -247,10 +250,7 @@ impl Provider for Responses {
             })
             .await?;
         } else {
-            let body = tokio::select! {
-                b = resp.text() => b.map_err(ProviderError::from_reqwest)?,
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            };
+            let body = sse::whole(resp, until, cancel).await?;
             acc.whole(serde_json::from_str(&body).map_err(bad)?, sink)?;
         }
         acc.finish(&self.0.name, &req.model)

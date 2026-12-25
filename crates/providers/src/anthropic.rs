@@ -22,10 +22,8 @@ impl Anthropic {
     pub fn new(name: &str, cfg: &ProviderConfig, key: Option<String>) -> Result<Self, ProviderError> {
         let base = cfg.address().trim_end_matches('/');
         Ok(Self {
-            http: crate::http_client()
-                .timeout(Duration::from_secs(cfg.request_timeout_secs))
-                .build()
-                .map_err(ProviderError::from_reqwest)?,
+            // No limit here: it would also end an answer that is still coming.
+            http: crate::http_client().build().map_err(ProviderError::from_reqwest)?,
             base: base.strip_suffix("/v1").unwrap_or(base).to_string(),
             cfg: cfg.clone(),
             key,
@@ -227,7 +225,7 @@ impl Acc {
             "message_stop" => self.done = true,
             "error" => {
                 let msg = v["error"]["message"].as_str().unwrap_or("stream error").to_string();
-                return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg)));
+                return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg).into()));
             }
             // A complete, non-streamed message.
             "message" => {
@@ -279,11 +277,9 @@ impl Acc {
             _ => StopReason::Other,
         };
         // Calls of an answer that ended for another reason may be incomplete.
-        if stop != StopReason::ToolUse {
-            tool_calls.clear();
-        }
+        let dropped = left_out(stop, &mut tool_calls);
         let meta = replay::record(FORMAT, model, Some(prefix), parts);
-        Ok(ChatResponse { text, tool_calls, meta, usage: self.usage, stop, model: format!("{name}/{model}") })
+        Ok(ChatResponse { text, tool_calls, dropped, meta, usage: self.usage, stop, model: format!("{name}/{model}") })
     }
 }
 
@@ -308,51 +304,39 @@ impl Provider for Anthropic {
     ) -> Result<ChatResponse, ProviderError> {
         let prefixes = replay::prefixes(req);
         let mut from = Self::valid_from(req, &prefixes);
+        let limit = Duration::from_secs(self.cfg.request_timeout_secs);
+        let until = tokio::time::Instant::now() + limit;
         let resp = loop {
-            let send =
-                self.request(reqwest::Method::POST, "/v1/messages", &req.owner).json(&self.body(req, from)).send();
-            let resp = tokio::select! {
-                r = send => r.map_err(ProviderError::from_reqwest)?,
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            };
-            if resp.status().is_success() {
-                break resp;
-            }
-            match ProviderError::from_response(resp).await {
+            let send = self.request(reqwest::Method::POST, "/v1/messages", &req.owner).json(&self.body(req, from));
+            match sse::open(send, until, cancel).await {
+                Ok(resp) => break resp,
                 // For example written with a key of another account.
-                ProviderError::Invalid(m)
+                Err(ProviderError::Invalid(m))
                     if from < req.messages.len() && m.contains("signature") && m.contains("thinking") =>
                 {
                     tracing::warn!("earlier thinking was not accepted and is left out: {m}");
                     from = req.messages.len();
                 }
-                e => return Err(e),
+                Err(e) => return Err(e),
             }
         };
         let mut acc = Acc::default();
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         if self.cfg.supports_streaming {
-            sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), cancel, |data| {
+            sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
                 acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
             })
             .await?;
         } else {
-            let body = resp.text().await.map_err(ProviderError::from_reqwest)?;
+            let body = sse::whole(resp, until, cancel).await?;
             acc.apply(&serde_json::from_str(&body).map_err(bad)?, sink)?;
         }
         acc.finish(&self.name, &req.model, &prefixes[req.messages.len()])
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
-        let r = self
-            .request(reqwest::Method::GET, "/v1/models?limit=1000", "")
-            .send()
-            .await
-            .map_err(ProviderError::from_reqwest)?;
-        if !r.status().is_success() {
-            return Err(ProviderError::from_response(r).await);
-        }
-        let v: Value = r.json().await.map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        let until = tokio::time::Instant::now() + Duration::from_secs(self.cfg.request_timeout_secs);
+        let v = sse::json(self.request(reqwest::Method::GET, "/v1/models?limit=1000", ""), until).await?;
         Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
     }
 }

@@ -1318,6 +1318,7 @@ name = "healix-providers"
 version = "0.1.4"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "healix-core",
  "reqwest",
