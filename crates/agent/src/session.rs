@@ -305,7 +305,7 @@ impl Sessions {
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
         self.db.exec("DELETE FROM sessions WHERE id=?1", [id])?;
-        Ok(())
+        self.db.clean_transcripts()
     }
 
     const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning";
@@ -523,7 +523,7 @@ impl Sessions {
             Some(f) => serde_json::to_string(&f.copied())?,
             None => String::new(),
         };
-        self.db.tx(|c| {
+        let copied = self.db.tx(|c| {
             self.db.session_store().fork(c, &s.id, &new.id, end)?;
             c.execute(
                 "UPDATE sessions SET title=?2, objective=?3, summary=?4, frame=?5 WHERE id=?1",
@@ -548,7 +548,11 @@ impl Sessions {
                 params![s.id, new.id],
             )?;
             Ok(())
-        })?;
+        });
+        if let Err(error) = copied {
+            self.delete(&new.id)?;
+            return Err(error);
+        }
         self.repair(&new.id)?;
         if busy {
             self.append(

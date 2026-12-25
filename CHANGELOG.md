@@ -7,9 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- The storage library can append session records to private JSON Lines files
-  and verify each record by session, byte range and checksum. This change alone
-  does not move existing conversations.
+- New conversation bodies use private JSON Lines files by default. Existing
+  conversations remain readable. Use [data transcripts](docs/operations/README.md#data)
+  to move old bodies or return to SQLite. Data backups include the message bodies.
 
 - The agent can search the web when a service is configured in `healix.search`: a SearXNG
   server, Brave Search or Tavily. Without one, nothing changes. `healix doctor` says whether it

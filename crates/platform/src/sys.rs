@@ -582,6 +582,14 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
             .create(append)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(root.join(name))?;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the open file owns the handle and info is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        anyhow::ensure!(info.nNumberOfLinks == 1, "linked log file");
         let m = file.metadata()?;
         anyhow::ensure!(m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "invalid log file");
         Ok(file)
@@ -685,6 +693,18 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn private_logs_reject_hard_links() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("logs");
+        private_log(&root, "log".as_ref(), true)?;
+        std::fs::hard_link(root.join("log"), root.join("alias"))?;
+        for append in [true, false] {
+            assert!(private_log(&root, "alias".as_ref(), append).is_err());
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

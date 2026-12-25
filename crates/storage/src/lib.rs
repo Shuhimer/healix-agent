@@ -2,9 +2,11 @@
 //! locks, retention, backup and integrity checks.
 //!
 //! Domain queries live next to their domain logic and go through [`Db::with`].
+mod hybrid;
+pub use hybrid::TranscriptMode;
 mod session_store;
-pub use session_store::{InlineStore, SessionStore};
 pub mod transcript;
+pub use session_store::{InlineStore, SessionStore};
 
 use anyhow::{Context, Result, bail};
 use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
@@ -28,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/010_short_results.sql"),
     include_str!("migrations/011_grants.sql"),
     include_str!("migrations/012_schedule_sessions.sql"),
+    include_str!("migrations/013_transcripts.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
@@ -68,8 +71,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
-        let db = Self { conn: Arc::new(Mutex::new(conn)), path, store: Arc::new(InlineStore) };
+        let store = Arc::new(hybrid::Hybrid(hybrid::root(&path)));
+        let db = Self { conn: Arc::new(Mutex::new(conn)), path, store };
         db.migrate(existed)?;
+        if db.path == Path::new(":memory:") {
+            db.exec("DELETE FROM transcript_config", [])?;
+        }
         Ok(db)
     }
 
@@ -351,6 +358,7 @@ impl Db {
             if schema.is_some_and(|s| s != version) {
                 return Ok(false);
             }
+            hybrid::portable(&tmp, &self.path, false)?;
             // Of a backup that is replaced: SQLite would apply them to the new one.
             for f in sidecars(dest) {
                 let _ = std::fs::remove_file(f);
@@ -394,7 +402,8 @@ impl Db {
         let kept = path.with_extension(format!("replaced-{}.db", now().replace([':', '.'], "-")));
         remove_abandoned(path);
         let copied = Connection::open(from).map_err(Into::into).and_then(|c| copy(&c, &tmp));
-        if let Err(e) = copied.and_then(|_| replace(path, &tmp, &kept)) {
+        if let Err(e) = copied.and_then(|_| hybrid::portable(&tmp, from, true)).and_then(|_| replace(path, &tmp, &kept))
+        {
             remove_database(&tmp);
             return Err(e);
         }
@@ -413,6 +422,12 @@ impl Db {
             }
             Ok(out)
         })
+        .map(|mut out| {
+            if let Err(e) = self.verify_transcripts() {
+                out.push(format!("{e:#}"));
+            }
+            out
+        })
     }
 
     /// Export every table as one JSON object.
@@ -423,7 +438,11 @@ impl Db {
         out.insert("schema_version".into(), json!(self.schema_version()?));
         for t in tables {
             let name = t["name"].as_str().unwrap_or_default().to_string();
-            out.insert(name.clone(), Value::Array(self.rows(&format!("SELECT * FROM \"{name}\""), [])?));
+            let mut rows = self.rows(&format!("SELECT * FROM \"{name}\""), [])?;
+            if name == "messages" {
+                self.expand_transcripts(&mut rows)?;
+            }
+            out.insert(name, Value::Array(rows));
         }
         Ok(Value::Object(out))
     }
@@ -466,6 +485,10 @@ impl Db {
                 c.execute("INSERT OR REPLACE INTO kv VALUES('audit_anchor',?1,?2)", params![hash, now()])?;
             }
             Ok(Value::Object(out))
+        })
+        .and_then(|out| {
+            self.clean_transcripts()?;
+            Ok(out)
         })
     }
 }

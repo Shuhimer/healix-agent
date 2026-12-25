@@ -60,8 +60,13 @@ fn end(file: &mut File) -> Result<u64> {
 
 /// Append and sync a single record. The range includes the terminating LF.
 pub fn append(root: &Path, session: &str, body: &str) -> Result<(i64, i64)> {
+    append_after(root, session, body, 0)
+}
+
+pub(crate) fn append_after(root: &Path, session: &str, body: &str, committed: i64) -> Result<(i64, i64)> {
     let mut file = open(root, session, true)?;
     let offset = end(&mut file)?;
+    ensure!(offset >= u64::try_from(committed)?, "transcript truncated below committed range");
     if offset > 0 {
         let expected = prefix(session)?;
         let mut head = vec![0; expected.len()];

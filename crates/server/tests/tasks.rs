@@ -559,9 +559,14 @@ async fn an_interruption_neither_loses_nor_repeats_a_picture() {
             t = with;
         }
         let pictures = |s: &Arc<Server>| {
-            let sql = "SELECT max(seq) AS last, count(*) AS n FROM messages WHERE body LIKE '%image/png%'";
-            let r = s.rt.db.row(sql, []).unwrap().unwrap();
-            (r["last"].as_i64(), r["n"].as_i64().unwrap())
+            let pictures: Vec<_> =
+                s.rt.db
+                    .messages(&sid, false)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(_, body)| body.contains("image/png"))
+                    .collect();
+            (pictures.last().map(|(seq, _)| *seq), pictures.len() as i64)
         };
         let end = Instant::now() + Duration::from_secs(20);
         while pictures(&s).1 < 2 {

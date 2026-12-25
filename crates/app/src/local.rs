@@ -650,6 +650,20 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
 
 pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
     match cmd {
+        DataCmd::Transcripts { target } => {
+            use healix_storage::TranscriptMode;
+            let _lock = healix_platform::sys::FileLock::acquire(&app.paths.daemon_lock())?;
+            if _lock.is_none() || Local::new(&app.paths).open().await.is_ok() {
+                bail!(view::t("err.stop_daemon"));
+            }
+            let mode = match target {
+                TranscriptTarget::Compacted => TranscriptMode::Compacted,
+                TranscriptTarget::Files => TranscriptMode::Files,
+                TranscriptTarget::Inline => TranscriptMode::Inline,
+            };
+            let n = app.db()?.convert_transcripts(mode)?;
+            app.say(&json!({"converted": n}), &view::tf("local.converted", &[("n", &n.to_string())]));
+        }
         DataCmd::Backup { path } => {
             let p = path.unwrap_or_else(|| {
                 app.paths.backups().join(format!(

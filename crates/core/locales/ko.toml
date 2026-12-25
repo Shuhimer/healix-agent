@@ -2253,3 +2253,4 @@
 "dash.state.off" = "꺼짐"
 "dash.state.ready" = "준비됨"
 "dash.state.refused" = "거부됨"
+"local.converted" = "메시지 {n}건의 저장 방식을 변경했습니다."
