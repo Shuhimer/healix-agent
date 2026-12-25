@@ -335,8 +335,8 @@ impl Ops {
                 r => break r,
             }
         };
-        let (status, detail) = match &r {
-            Ok(d) => ("completed", d.clone()),
+        let (status, detail) = match r {
+            Ok(outcome) => outcome,
             Err(e) => ("failed", format!("{e:#}")),
         };
         let detail = healix_core::redact::redact(&tx::truncate_middle(&detail, 2000).0);
@@ -347,7 +347,7 @@ impl Ops {
         if let Err(e) = r {
             tracing::error!("{e:#}");
         }
-        if status == "failed" {
+        if matches!(status, "failed" | "interrupted") {
             self.notify(notify::Message {
                 severity: "P3",
                 title: ("notify.schedule_failed", vec![("name", s.name.clone())]),
@@ -359,7 +359,7 @@ impl Ops {
         let _ = self.schedule_changed(schedule, "schedule.updated", "", "");
     }
 
-    async fn perform(&self, s: &Spec, schedule: &str, run: &str, attempt: u32) -> Result<String> {
+    async fn perform(&self, s: &Spec, schedule: &str, run: &str, attempt: u32) -> Result<(&'static str, String)> {
         match &s.action {
             Action::Prompt { prompt, session, cwd } => {
                 let host = self.host()?;
@@ -377,15 +377,20 @@ impl Ops {
                     })
                     .await?;
                 let t = host.wait(text(&t, "id")).await?;
-                if t["state"] != "completed" {
-                    bail!(
-                        Said::new("e.task")
-                            .with("id", text(&t, "id"))
-                            .with("state", text(&t, "state"))
-                            .with("error", text(&t, "error"))
-                    );
+                if t["state"] == "completed" {
+                    return Ok(("completed", text(&t, "result").into()));
                 }
-                Ok(text(&t, "result").into())
+                let detail = Said::new("e.task")
+                    .with("id", text(&t, "id"))
+                    .with("state", text(&t, "state"))
+                    .with("error", text(&t, "error"));
+                // Another attempt creates another task. Respect cancellation
+                // and leave a potentially changed system for a person to check.
+                match text(&t, "state") {
+                    "interrupted" => Ok(("interrupted", detail.to_string())),
+                    "cancelled" => Ok(("cancelled", detail.to_string())),
+                    _ => bail!(detail),
+                }
             }
             Action::Report { kind } => {
                 let r = self.generate(&json!({"kind": kind})).await?;
@@ -396,7 +401,7 @@ impl Ops {
                     dedup: text(&r, "id").into(),
                     ..Default::default()
                 });
-                Ok(text(&r, "path").into())
+                Ok(("completed", text(&r, "path").into()))
             }
             Action::Remediation { action } => {
                 let r = self.remediate(action, None, &format!("schedule:{}", s.name)).await?;
@@ -408,7 +413,7 @@ impl Ops {
                             .with("detail", text(&r, "detail"))
                     );
                 }
-                Ok(text(&r, "detail").into())
+                Ok(("completed", text(&r, "detail").into()))
             }
         }
     }

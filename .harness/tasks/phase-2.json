@@ -53,6 +53,8 @@
     "status": "verified",
     "tests": [
       "crates/server/tests/tasks.rs::after_a_crash_reads_resume_and_changes_wait_for_a_person",
+      "crates/server/tests/tasks.rs::lost_tool_results_survive_a_second_crash_during_repair",
+      "crates/ops/tests/engine.rs::schedules_do_not_retry_interrupted_or_cancelled_tasks",
       "crates/app/tests/operations.rs::repeated_crashes_lead_to_safe_mode",
       "crates/app/tests/service.rs::the_service_manager_supervises_the_daemon"
     ],
@@ -68,6 +70,7 @@
       "systemd's watchdog and the memory limits have no end-to-end test"
     ],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: simulated lost tool replies across daemon restarts and interrupted or cancelled scheduled prompts against a local fake host.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
   },

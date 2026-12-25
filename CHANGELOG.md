@@ -9,6 +9,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Automatic prompts use a session bound to the schedule and its workspace. A matching
   display name no longer joins unrelated conversations.
+- After a restart, a change whose result never reached the conversation waits for
+  verification. Schedules respect interrupted and cancelled tasks.
 
 ## [0.1.4] - 2026-12-24
 

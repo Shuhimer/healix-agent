@@ -519,6 +519,29 @@ async fn notifications_repeat_only_as_configured_and_hide_their_address() {
     assert!(e.contains("rror"), "{e}");
 }
 
+#[tokio::test]
+async fn schedules_do_not_retry_interrupted_or_cancelled_tasks() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    for state in ["interrupted", "cancelled"] {
+        *r.host.answer.lock().unwrap() = json!({"state": state});
+        r.call(
+            "schedule.create",
+            json!({"spec": {"name": state, "when": {"every_secs": 600}, "retries": 2,
+                "action": {"type": "prompt", "prompt": "change"}}}),
+        )
+        .await;
+        r.call("schedule.run", json!({"name": state})).await;
+        until("schedule ended", async || {
+            let v = r.call("schedule.runs", json!({"name": state})).await;
+            assert_eq!(v[0]["attempt"], 1);
+            (v[0]["status"] == state).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn schedules_run_once_per_time() {
     let d = dir();

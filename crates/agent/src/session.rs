@@ -654,9 +654,14 @@ impl Sessions {
         self.db.with(|c| c.prepare(&sql)?.query_map([], Self::map)?.collect())
     }
 
-    /// Give every tool call an answer. A call without one was interrupted, and
-    /// whether it took effect is unknown, so it is reported, not repeated.
+    /// Give every tool call an answer, even if its output was lost.
     pub fn repair(&self, id: &str) -> Result<usize> {
+        self.repair_guarded(id, || Ok(()))
+    }
+
+    /// Persist a verification requirement before repairing any missing answer
+    /// for an operation that could have changed something.
+    pub fn repair_guarded(&self, id: &str, guard: impl FnOnce() -> Result<()>) -> Result<usize> {
         let msgs = self.active(id)?;
         let Some(at) = msgs.iter().rposition(|(_, m)| matches!(m, Message::Assistant { .. })) else { return Ok(0) };
         let Message::Assistant { tool_calls, .. } = &msgs[at].1 else { return Ok(0) };
@@ -665,17 +670,37 @@ impl Sessions {
             .filter_map(|(_, m)| if let Message::Tool { call_id, .. } = m { Some(call_id.as_str()) } else { None })
             .collect();
         let open: Vec<&ToolCall> = tool_calls.iter().filter(|c| !answered.contains(c.id.as_str())).collect();
+        let mut guard = Some(guard);
         for c in &open {
-            let started = self.db.count(
-                "SELECT count(*) FROM tool_executions WHERE session_id=?1 AND call_id=?2 AND status IN ('started','interrupted')",
-                params![id, c.id],
-            )? > 0;
-            let content = if started {
-                "INTERRUPTED: this call had started when the program stopped. Its effect is unknown. \
-                 Inspect the current state before deciding whether to repeat it."
-            } else {
-                "NOT EXECUTED: the program stopped before this call started."
+            // A provider may reuse a call id in a later answer. The execution
+            // must belong to this answer, not to an earlier or rewound turn.
+            let execution = self
+                .db
+                .row(
+                    "SELECT status,mutates FROM tool_executions WHERE session_id=?1 AND call_id=?2
+                     AND rewound IS NULL AND started_at >= (SELECT created_at FROM messages WHERE seq=?3)
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    params![id, c.id, msgs[at].0],
+                )?
+                .unwrap_or_default();
+            let content = match execution["status"].as_str() {
+                Some("ok") => {
+                    "INTERRUPTED: this call succeeded but its output was lost. Inspect the current state before deciding whether to repeat it."
+                }
+                Some("error") => {
+                    "INTERRUPTED: this call reported an error but its output was lost. It may have had effects. Inspect the current state before deciding whether to repeat it."
+                }
+                None | Some("denied") => "NOT EXECUTED: the program stopped before this call started.",
+                Some(_) => {
+                    "INTERRUPTED: this call had started when the program stopped. Its effect is unknown. Inspect the current state before deciding whether to repeat it."
+                }
             };
+            if execution["mutates"] == 1
+                && execution["status"] != "denied"
+                && let Some(check) = guard.take()
+            {
+                check()?;
+            }
             self.append(
                 id,
                 &Message::Tool { call_id: c.id.clone(), name: c.name.clone(), content: content.into(), is_error: true },
