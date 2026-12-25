@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Chat Completions discards tool calls from interrupted, filtered or truncated answers.
+
 ## [0.1.4] - 2026-12-24
 
 Work goes on while nobody is there: approval in advance, and hooks. The agent plans
