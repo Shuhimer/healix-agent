@@ -1,7 +1,7 @@
 //! Visits of sessions: how one is entered, why it was left, and what of it is
 //! left for the next one.
 use super::screen::RawMode;
-use super::{Proposed, copy, history, models, place, rewind, run, statusline};
+use super::{Chat, Proposed, copy, history, models, place, rewind, run, statusline};
 use crate::cli::NewSession;
 use crate::connect::{App, Conn, Kind};
 use crate::markdown::Markdown;
@@ -78,10 +78,23 @@ pub type Drafts = HashMap<String, Draft>;
 
 #[derive(Default)]
 pub struct Draft {
-    pub(super) text: Text,
+    /// The next prompt.
+    text: Text,
+    /// What was being written over it, and for which request: the answer to a
+    /// question. It is never taken for the prompt, nor the prompt for it.
+    over: Option<(String, Text)>,
     pub(super) pictures: copy::Pictures,
-    /// Set if the person only looked away for a moment.
+    /// Set until the terminal shows something else.
     pub(super) back: Option<Back>,
+}
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.text.text.is_empty() && self.over.is_none() && self.back.is_none()
+    }
+    /// What the cursor was in.
+    fn current(&mut self) -> &mut Text {
+        self.over.as_mut().map_or(&mut self.text, |o| &mut o.1)
+    }
 }
 /// What the terminal already shows of a session.
 pub(super) struct Back {
@@ -91,28 +104,108 @@ pub(super) struct Back {
     pub(super) md: Markdown,
     pub(super) proposed: Proposed,
     pub(super) steps_hidden: bool,
+    /// With what was written and cleared, which no file has.
+    pub(super) history: Vec<Text>,
+    /// How it is watched by now, which `/control` changes.
+    pub(super) readonly: bool,
+    pub(super) follow: bool,
 }
 
-impl Outcome {
-    /// Whether it is dealt with quickly and the same conversation goes on.
-    pub(super) fn is_aside(&self) -> bool {
-        matches!(
-            self,
-            Self::Edit(_)
-                | Self::Model
-                | Self::Login
-                | Self::Copy(_)
-                | Self::StatusLine(_)
-                | Self::Past
-                | Self::Rewind
-                | Self::Sure(..)
-        )
+/// Decides what of a visit is left for the next one, wherever that was begun.
+///
+/// `same`: the terminal still shows this conversation and it goes on. Then it
+/// is watched as before, and nothing is shown or taken from somebody again.
+/// Otherwise the next one starts afresh, and only texts wait in their sessions.
+pub fn leave(entry: &mut Entry, drafts: &mut Drafts, same: bool) {
+    if same {
+        if let Some(b) = drafts.values().find_map(|d| d.back.as_ref()) {
+            (entry.readonly, entry.follow) = (b.readonly, b.follow);
+        }
+        (entry.takeover, entry.tail, entry.since) = (false, 0, None);
+        return;
+    }
+    *entry = Entry { dashboard: entry.dashboard, ..Default::default() };
+    drafts.values_mut().for_each(|d| d.back = None);
+    drafts.retain(|_, d| !d.is_empty());
+}
+
+/// Visit a session until it is left for something that is not done beside it.
+/// `raw` was held until now, so that no key was lost.
+pub async fn visit(
+    app: &App,
+    conn: &Conn,
+    session: &str,
+    entry: &mut Entry,
+    drafts: &mut Drafts,
+    mut raw: Option<RawMode>,
+) -> Result<Outcome> {
+    loop {
+        let outcome = run(app, conn, session, entry, drafts).await;
+        drop(raw.take());
+        let outcome = outcome?;
+        if !aside(app, conn, session, &outcome, drafts).await {
+            return Ok(outcome);
+        }
+        leave(entry, drafts, true);
+        // What is typed until the conversation is back belongs to it. The
+        // terminal would act on some keys itself, such as Ctrl+V.
+        raw = RawMode::enter().ok();
+    }
+}
+
+impl Chat<'_> {
+    /// The request that covers the input.
+    fn covered_by(&self) -> String {
+        let open = self.approvals.front().or(self.question.as_ref());
+        open.and_then(|o| o["id"].as_str()).unwrap_or("").into()
+    }
+    /// All that is being written, each for its place.
+    pub(super) fn put_down(&mut self) -> Draft {
+        // The name of a session to go to is of no use later.
+        let typed = self.asking_switch.take().unwrap_or_else(|| self.editor.take());
+        let whole = |c: &Self, mut t: Text| {
+            let s = if t.text.trim().is_empty() { String::new() } else { c.unpaste(&t.text) };
+            if s != t.text {
+                (t.text, t.typed) = (s, Default::default());
+            }
+            t
+        };
+        let typed = whole(self, typed);
+        let (text, over) = match self.stash.take() {
+            Some(t) => (whole(self, t), Some((self.covered_by(), typed))),
+            None => (typed, None),
+        };
+        Draft { text, over, pictures: std::mem::take(&mut self.pictures), back: None }
+    }
+    /// The same again. What is open by now decides where it goes.
+    pub(super) fn pick_up(&mut self, d: Draft) {
+        self.pictures = d.pictures;
+        self.write(d.text);
+        if self.question.is_some() || !self.approvals.is_empty() && self.mode == "interactive" {
+            self.stash();
+        }
+        let Some((id, t)) = d.over.filter(|o| !o.1.text.is_empty()) else { return };
+        if self.stash.is_some() && id == self.covered_by() {
+            self.write(t);
+        } else {
+            // Nobody waits for it any more.
+            self.editor.remember(t);
+        }
+    }
+    fn write(&mut self, t: Text) {
+        if t.text.is_empty() {
+        } else if t.typed == Default::default() {
+            self.paste(&t.text);
+            self.editor.with = t.with;
+        } else {
+            self.editor.put(t);
+        }
     }
 }
 
 /// What is done between two visits of the same session. False if the outcome
 /// means something else.
-pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &mut Drafts) -> bool {
+async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &mut Drafts) -> bool {
     match what {
         Outcome::Model => models::choose(app, conn, session).await,
         Outcome::Login => models::login(app, conn, session).await,
@@ -121,8 +214,9 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Edit(Edit::Prompt) => {
             // Under the whole id, which `session` need not be.
             let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match crate::pick::wait(|| ops::edit(&d.text.text)) {
-                Ok(Some(t)) => (d.text.text, d.text.typed) = (t.trim_end().into(), Default::default()),
+            let text = d.current();
+            match crate::pick::wait(|| ops::edit(&text.text)) {
+                Ok(Some(t)) => (text.text, text.typed) = (t.trim_end().into(), Default::default()),
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             }
@@ -131,7 +225,7 @@ pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts
         Outcome::Past => {
             let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
             match past(app, id) {
-                Ok(Some(t)) => d.text = t,
+                Ok(Some(t)) => *d.current() = t,
                 Ok(None) => {}
                 Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             }
@@ -198,6 +292,13 @@ async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
     Ok(v["id"].as_str().unwrap_or_default().into())
 }
 
+/// The same after `/clear`, which shows nothing of what was before.
+pub async fn clear(app: &App, conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
+    let id = again(conn, session, new).await?;
+    println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
+    Ok(id)
+}
+
 /// Open the editor between two visits of a session.
 pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
     let r = match what {
@@ -222,15 +323,10 @@ pub async fn session_loop(
     let mut drafts = Drafts::new();
     let mut raw = None;
     loop {
-        let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
-        drop(raw.take());
-        entry = Entry::default();
-        if aside(app, &conn, &session, &outcome, &mut drafts).await {
-            // What is typed until the conversation is back belongs to it. The
-            // terminal would act on some keys itself, such as Ctrl+V.
-            raw = RawMode::enter().ok();
-            continue;
-        }
+        let outcome = visit(app, &conn, &session, &mut entry, &mut drafts, raw.take()).await?;
+        let (host, before) = (place(&conn.kind), session.clone());
+        // Whether another conversation was shown meanwhile.
+        let mut covered = false;
         let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));
         match outcome {
             Outcome::Detached | Outcome::Exit => {
@@ -265,14 +361,11 @@ pub async fn session_loop(
                 Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&view::error(&e))),
             },
-            Outcome::Clear => match again(&conn, &session, &new).await {
-                Ok(id) => {
-                    session = id;
-                    println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
-                }
+            Outcome::Clear => match clear(app, &conn, &session, &new).await {
+                Ok(id) => session = id,
                 Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
-            // Done above.
+            // Done beside the visit.
             Outcome::Edit(_)
             | Outcome::Model
             | Outcome::Login
@@ -301,18 +394,25 @@ pub async fn session_loop(
                     Some((h, s)) if h == "local" || app.config.remotes.contains_key(h) => (Some(h), s),
                     _ => (None, to.as_str()),
                 };
-                if let Some(h) = host.filter(|h| *h != place(&conn.kind)) {
-                    match open_host(app, h).await {
-                        Ok(c) => std::mem::replace(&mut conn, c).close().await,
-                        Err(e) => {
-                            eprintln!("{}", red(&view::clean(&view::error(&e))));
-                            continue;
+                let there = match host.filter(|h| *h != place(&conn.kind)) {
+                    Some(h) => open_host(app, h).await.map(Some),
+                    None => Ok(None),
+                };
+                match there {
+                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                    Ok(there) => {
+                        let at = there.as_ref().unwrap_or(&conn);
+                        let found = at.link.get("session.get", json!({"session": name})).await;
+                        match &found {
+                            Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
+                            Err(e) => eprintln!("{}", red(&view::clean(&e.text(view::screen())))),
+                        }
+                        // Without the session this one is not left either.
+                        if let Some(c) = there {
+                            let c = if found.is_ok() { std::mem::replace(&mut conn, c) } else { c };
+                            c.close().await;
                         }
                     }
-                }
-                match conn.link.get("session.get", json!({"session": name})).await {
-                    Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
-                    Err(e) => eprintln!("{}", red(&view::clean(&e.text(view::screen())))),
                 }
             }
             Outcome::Connect(host) => match open_host(app, &host).await {
@@ -328,9 +428,15 @@ pub async fn session_loop(
                 },
                 Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
             },
-            Outcome::Dashboard | Outcome::Switcher => {
-                crate::dash::open(app, &Default::default()).await?;
-            }
+            Outcome::Dashboard | Outcome::Switcher => match crate::dash::look(app, &Default::default()).await {
+                Ok(visited) => covered = visited,
+                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+            },
+        }
+        let same = !covered && host == place(&conn.kind) && before == session;
+        leave(&mut entry, &mut drafts, same);
+        if same {
+            raw = RawMode::enter().ok();
         }
     }
 }

@@ -213,6 +213,8 @@ impl Chat<'_> {
             "logs" if !rest.is_empty() => return self.slash(&format!("task logs {rest}")),
             "clients" => self.op(Op::Clients { session: Some(me) }),
             "control" => {
+                // Also if the person looks away before the answer is there.
+                (self.readonly, self.follow) = (false, false);
                 let take = matches!(rest, "takeover" | "--takeover" | "force");
                 let hint = self.t("chat.takeover_hint");
                 let (link, tx) = (self.link.clone(), self.tx.clone());
@@ -225,6 +227,7 @@ impl Chat<'_> {
             }
             "release-control" | "release" => {
                 self.mode = "read_only".into();
+                self.readonly = true;
                 self.call("session.release", json!({"session": me}), |_| None);
             }
             "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),

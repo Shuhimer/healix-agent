@@ -14,6 +14,7 @@ use healix_tui::rows::View;
 use healix_tui::{End, HostSpec, Options, Shell, prefs};
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -22,9 +23,15 @@ struct Host<'a> {
     choice: Dashboard,
     me: Identity,
     drafts: Mutex<Drafts>,
+    visited: AtomicBool,
 }
 
 pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
+    look(app, o).await.map(|_| 0)
+}
+
+/// Returns whether a session was opened from it, which the terminal then shows.
+pub async fn look(app: &App, o: &Dashboard) -> Result<bool> {
     if !App::interactive() {
         anyhow::bail!(Exit(exit::USAGE, app.lang.t("err.dash_terminal")));
     }
@@ -45,7 +52,13 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
         anyhow::bail!(Exit(exit::USAGE, app.lang.tf("err.no_group", &[("group", &format!("{g:?}"))])));
     }
     app.paths.ensure()?;
-    let shell = Host { app, choice: o.clone(), me: app.identity("dashboard"), drafts: Default::default() };
+    let shell = Host {
+        app,
+        choice: o.clone(),
+        me: app.identity("dashboard"),
+        drafts: Default::default(),
+        visited: AtomicBool::new(false),
+    };
     let opts = Options {
         config: c.clone(),
         lang: app.lang,
@@ -63,7 +76,7 @@ pub async fn open(app: &App, o: &Dashboard) -> Result<i32> {
         scrub: chat::copy::scrub(app),
     };
     healix_tui::run(&shell, opts).await?;
-    Ok(0)
+    Ok(shell.visited.into_inner())
 }
 
 #[async_trait]
@@ -146,7 +159,7 @@ impl Shell for Host<'_> {
         let app = &app;
         let kind = if host == "local" { Kind::Daemon } else { Kind::Remote(host.into()) };
         let conn = Conn::borrowed(link.clone(), kind);
-        let entry = Entry {
+        let mut entry = Entry {
             readonly: mode == Mode::ReadOnly,
             follow: mode == Mode::Follow,
             takeover: mode == Mode::Takeover,
@@ -155,17 +168,15 @@ impl Shell for Host<'_> {
             since: None,
         };
         let mut drafts = self.drafts.lock().await;
-        let left = loop {
-            match chat::run(app, &conn, session, &entry, &mut drafts).await {
-                Ok(o) if chat::aside(app, &conn, session, &o, &mut drafts).await => {}
-                r => break r,
-            }
-        };
+        self.visited.store(true, Relaxed);
+        let left = chat::visit(app, &conn, session, &mut entry, &mut drafts, None).await;
+        // Whatever is next, the dashboard was in between.
+        chat::leave(&mut entry, &mut drafts, false);
         match left {
             Err(e) => End::Ended(format!("{e:#}")),
             Ok(o) => match o {
                 Outcome::Detached | Outcome::Dashboard => End::Back,
-                // Handled above.
+                // Done beside the visit.
                 Outcome::Edit(_)
                 | Outcome::Model
                 | Outcome::Login
@@ -189,7 +200,10 @@ impl Shell for Host<'_> {
                 Outcome::Switcher | Outcome::History => End::Switcher,
                 Outcome::Next => End::Next,
                 Outcome::Previous => End::Previous,
-                Outcome::Clear => End::New(None),
+                Outcome::Clear => match chat::clear(app, &conn, session, &Default::default()).await {
+                    Ok(id) => End::Switch(id),
+                    Err(e) => End::Ended(format!("{e:#}")),
+                },
                 Outcome::New(n) => End::New(n),
                 Outcome::Ended(m) => End::Ended(m),
             },

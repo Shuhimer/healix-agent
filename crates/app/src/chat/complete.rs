@@ -4,6 +4,7 @@ use super::slash::HELP;
 use super::{Chat, Msg};
 use crate::connect::Kind;
 use crate::view;
+use healix_agent::find::composed;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ impl Chat<'_> {
         if word.is_empty() {
             self.quiet = false;
         }
-        if self.quiet || self.asking_switch {
+        if self.quiet || self.asking_switch.is_some() {
             self.menu = None;
             return;
         }
@@ -86,7 +87,9 @@ impl Chat<'_> {
         if word.starts_with('/') && first == word || word.starts_with('@') {
             self.quiet = false;
             self.suggest();
-        } else if self.asking_switch || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume") {
+        } else if self.asking_switch.is_some()
+            || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume")
+        {
             let (link, tx) = (self.link.clone(), self.tx.clone());
             tokio::spawn(async move {
                 let v = link.get("session.list", json!({})).await.unwrap_or_default();
@@ -112,6 +115,7 @@ impl Chat<'_> {
         tokio::task::spawn_blocking(move || {
             let (at, path) = word.strip_prefix('@').map_or(("", word.as_str()), |w| ("@", w));
             let part = path.rsplit('/').next().unwrap_or("");
+            let typed = composed(part);
             let keep = &path[..path.len() - part.len()];
             let dir = root.join(healix_core::settings::expand_home(if keep.is_empty() { "." } else { keep }));
             let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -120,7 +124,7 @@ impl Chat<'_> {
                 .flatten()
                 .take(5000)
                 .filter_map(|e| {
-                    let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
+                    let n = e.file_name().into_string().ok().filter(|n| composed(n).starts_with(&*typed))?;
                     Some(format!("{at}{keep}{n}{}", if e.path().is_dir() { "/" } else { " " }))
                 })
                 .collect();

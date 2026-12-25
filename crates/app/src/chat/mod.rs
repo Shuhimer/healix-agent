@@ -40,8 +40,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use visit::{Back, Draft};
-pub use visit::{Drafts, Edit, Entry, Outcome, aside, create, pick, session_loop};
+use visit::Back;
+pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, leave, pick, session_loop, visit};
 
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
@@ -81,6 +81,8 @@ struct Chat<'a> {
     info: Value,
     mode: String,
     follow: bool,
+    /// Only watching, because the person wants it so.
+    readonly: bool,
     from_dashboard: bool,
     /// The running task of this session.
     running: Option<(String, Instant)>,
@@ -107,7 +109,8 @@ struct Chat<'a> {
     stash: Option<Text>,
     editor: Editor,
     chord: bool,
-    asking_switch: bool,
+    /// Asking for the session to go to, and what was being typed before.
+    asking_switch: Option<Text>,
     last_interrupt: Option<Instant>,
     last_esc: Option<Instant>,
     last_clear: Option<Instant>,
@@ -206,6 +209,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         info: snap["session"].clone(),
         mode: snap["mode"].as_str().unwrap_or("read_only").into(),
         follow: entry.follow,
+        readonly: entry.readonly,
         from_dashboard: entry.dashboard,
         running: None,
         seen: Printer::live(columns()).speaking(app.lang),
@@ -223,7 +227,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         stash: None,
         editor: Editor::with_history(history.clone()),
         chord: false,
-        asking_switch: false,
+        asking_switch: None,
         last_interrupt: None,
         last_esc: None,
         last_clear: None,
@@ -254,22 +258,14 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     // The events of the snapshot do not tell of steps.
     c.seen.steps = snap["steps"].is_object();
     let mut shown = -1;
-    if let Some(d) = drafts.remove(&id) {
-        c.pictures = d.pictures;
-        if !d.text.text.is_empty() {
-            if d.text.typed == Default::default() {
-                c.paste(&d.text.text);
-                c.editor.with = d.text.with;
-            } else {
-                c.editor.put(d.text);
-            }
-        }
-        if let Some(b) = d.back {
-            shown = b.seq;
-            (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
-            c.steps.hidden = b.steps_hidden;
-        }
+    let mut draft = drafts.remove(&id).unwrap_or_default();
+    if let Some(b) = draft.back.take() {
+        shown = b.seq;
+        (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
+        c.steps.hidden = b.steps_hidden;
+        c.editor = Editor::with_history(b.history);
     }
+    c.pick_up(draft);
     c.pictures.begin(&snap["pictures"], &history);
     c.set_list(&snap["approval_list"]);
     if shown < 0 {
@@ -290,9 +286,6 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     {
         c.running = Some((t["id"].as_str().unwrap_or("").into(), Instant::now()));
     }
-    if !c.approvals.is_empty() && c.mode == "interactive" {
-        c.stash();
-    }
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
     let _raw = RawMode::enter()?;
@@ -308,15 +301,18 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         c.notice();
         let status = c.status();
         let label = c.label();
+        c.editor.indent = text::width(&text::strip_ansi(&label));
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let width = usize::from(w.max(20)) - 1;
         if c.seen.width != width {
             c.seen.width = width;
             c.md.width = width;
         }
+        c.editor.width = width;
         let partial = c.above(width, h.into());
         let placeholder = c.t("chat.placeholder");
-        let free = c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && !c.asking_switch;
+        let free =
+            c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && c.asking_switch.is_none();
         let below = match (&c.choice, &c.menu) {
             (_, None) if c.choosing() && c.offer.is_some() => {
                 c.offer.as_ref().map(|o| o.text(app.lang, width, h.into()))
@@ -469,22 +465,25 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
     c.bar.stop().await;
     c.stop_reading();
-    let mut text = c.stash.take().unwrap_or_else(|| c.editor.take());
-    let whole = if text.text.trim().is_empty() { String::new() } else { c.unpaste(&text.text) };
-    if whole != text.text {
-        (text.text, text.typed) = (whole, Default::default());
+    let mut draft = c.put_down();
+    if !matches!(outcome, Outcome::Ended(_)) {
+        let mut history = c.editor.take_history();
+        if !c.pastes.is_empty() {
+            history.iter_mut().for_each(|t| t.text = c.unpaste(&t.text));
+        }
+        draft.back = Some(Back {
+            seq: c.seq,
+            streamed: std::mem::take(&mut c.streamed),
+            partial: std::mem::take(&mut c.partial),
+            md: std::mem::take(&mut c.md),
+            proposed: c.proposed.clone(),
+            steps_hidden: c.steps.hidden,
+            history,
+            readonly: c.readonly,
+            follow: c.follow,
+        });
     }
-    let back = outcome.is_aside().then(|| Back {
-        seq: c.seq,
-        streamed: std::mem::take(&mut c.streamed),
-        partial: std::mem::take(&mut c.partial),
-        md: std::mem::take(&mut c.md),
-        proposed: c.proposed.clone(),
-        steps_hidden: c.steps.hidden,
-    });
-    if !text.text.is_empty() || back.is_some() {
-        drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
-    }
+    drafts.insert(id.clone(), draft);
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
             tokio::time::timeout(Duration::from_secs(2), c.link.get("session.detach", json!({"session": id}))).await;
@@ -761,7 +760,7 @@ impl Chat<'_> {
     }
 
     fn label(&self) -> String {
-        if self.asking_switch {
+        if self.asking_switch.is_some() {
             return yellow(&self.t("chat.switch_to"));
         }
         if self.mode != "interactive" {
@@ -952,6 +951,7 @@ impl Chat<'_> {
                 let mine = p["client"] == self.link.client_id();
                 if mine {
                     self.mode = "interactive".into();
+                    (self.readonly, self.follow) = (false, false);
                 } else if !p["controller"].is_null() && self.mode == "interactive" {
                     self.mode = "read_only".into();
                     let m = self.t("chat.lost_control");
@@ -1017,13 +1017,41 @@ impl Chat<'_> {
     fn stash(&mut self) {
         self.menu = None;
         if self.stash.is_none() {
-            self.stash = Some(self.editor.take());
+            self.stash = Some(match &mut self.asking_switch {
+                Some(t) => std::mem::take(t),
+                None => self.editor.take(),
+            });
         }
     }
     fn unstash(&mut self) {
-        if let Some(s) = self.stash.take() {
-            self.editor.put(s);
+        let Some(s) = self.stash.take() else { return };
+        let place = self.asking_switch.as_mut();
+        // An answer that nobody waits for any more is not lost.
+        let old = place.map_or_else(|| self.editor.take(), std::mem::take);
+        if !old.text.trim().is_empty() {
+            self.editor.remember(old);
         }
+        match &mut self.asking_switch {
+            Some(t) => *t = s,
+            None => self.editor.put(s),
+        }
+    }
+    /// The question for a session is over, and the input is what it was.
+    fn no_switch(&mut self) {
+        if let Some(t) = self.asking_switch.take() {
+            self.editor.put(t);
+        }
+    }
+    /// Texts that wait for the input.
+    fn waiting(&mut self) -> impl Iterator<Item = &mut Text> {
+        self.stash.iter_mut().chain(&mut self.asking_switch)
+    }
+    /// Empty the input. The arrow brings the text back.
+    fn clear_input(&mut self) {
+        self.stop_reading();
+        let s = self.editor.take();
+        self.editor.remember(s);
+        self.last_clear = None;
     }
 
     // ---- input ----
@@ -1034,7 +1062,7 @@ impl Chat<'_> {
         self.pictures.send = false;
         if self.chord {
             self.chord = false;
-            return match k.code {
+            return match healix_tui::keys::code(&k) {
                 KeyCode::Char('d') => self.leave(Outcome::Detached),
                 KeyCode::Char('n') => self.leave(Outcome::Next),
                 KeyCode::Char('p') => self.leave(Outcome::Previous),
@@ -1042,8 +1070,8 @@ impl Chat<'_> {
                 KeyCode::Char('o') => self.leave(Outcome::Dashboard),
                 KeyCode::Char('s') if self.from_dashboard => self.leave(Outcome::Switcher),
                 KeyCode::Char('s') => {
-                    self.asking_switch = true;
-                    self.stash();
+                    self.menu = None;
+                    self.asking_switch = Some(self.editor.take());
                     self.op(Slash::try_parse_from(["session", "list"]).ok()?.op);
                     None
                 }
@@ -1054,16 +1082,15 @@ impl Chat<'_> {
             self.chord = true;
             return None;
         }
-        if self.asking_switch && k.code == KeyCode::Esc {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() && k.code == KeyCode::Esc {
+            self.no_switch();
             return None;
         }
         if k.code == KeyCode::BackTab || k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT) {
             self.next_mode();
             return None;
         }
-        if k.modifiers == KeyModifiers::CONTROL && !self.asking_switch {
+        if k.modifiers == KeyModifiers::CONTROL && self.asking_switch.is_none() {
             match k.code {
                 KeyCode::Char('o') => {
                     self.expand();
@@ -1079,7 +1106,7 @@ impl Chat<'_> {
                 _ => {}
             }
         }
-        if copy::is_key(&k) && !self.asking_switch {
+        if copy::is_key(&k) && self.asking_switch.is_none() {
             self.read_clipboard();
             return None;
         }
@@ -1101,11 +1128,7 @@ impl Chat<'_> {
                 // Not by impatient repeating of what stopped the work.
                 let recent = self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if self.clearing() {
-                    self.stop_reading();
-                    let s = self.editor.take();
-                    // The arrow brings it back.
-                    self.editor.remember(s);
-                    self.last_clear = None;
+                    self.clear_input();
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
                 }
@@ -1175,7 +1198,7 @@ impl Chat<'_> {
 
     /// Nothing runs or waits for an answer, and this terminal has control.
     fn may_rewind(&self) -> bool {
-        let open = self.asking_switch || self.question.is_some() || !self.approvals.is_empty();
+        let open = self.asking_switch.is_some() || self.question.is_some() || !self.approvals.is_empty();
         self.mode == "interactive" && !self.busy() && !open && self.can("rewind")
     }
 
@@ -1213,7 +1236,7 @@ impl Chat<'_> {
     }
     /// The list is shown and takes the keys, unless something is being typed.
     fn choosing(&self) -> bool {
-        (self.choice.is_some() || self.offer.is_some()) && !self.asking_switch && self.editor.buf.is_empty()
+        (self.choice.is_some() || self.offer.is_some()) && self.asking_switch.is_none() && self.editor.buf.is_empty()
     }
     /// Text that was on its way when an approval appeared.
     fn keep(&mut self, s: &str) {
@@ -1331,13 +1354,12 @@ impl Chat<'_> {
     }
 
     fn interrupt(&mut self) -> Option<Outcome> {
-        if self.asking_switch {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() {
+            self.no_switch();
             return None;
         }
         if !self.editor.buf.is_empty() {
-            self.editor.take();
+            self.clear_input();
             return None;
         }
         if self.busy() {
@@ -1387,9 +1409,8 @@ impl Chat<'_> {
         let sent = std::mem::take(&mut self.editor.sent);
         (self.by_hand, self.burst) = (sent.by_hand(), None);
         let with = sent.with;
-        if self.asking_switch {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() {
+            self.no_switch();
             return self.leave(Outcome::Switch(s));
         }
         if !self.may_send(&s, &with) {

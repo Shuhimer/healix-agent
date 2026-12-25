@@ -1567,8 +1567,23 @@ fn a_picture_comes_from_the_clipboard() {
     t.wait("› Look at x");
     t.wait("I see 4 of them.");
 
-    // One that does not answer holds up nothing but the prompt it belongs to.
+    // A text that is left for an older prompt keeps no word for a picture that
+    // does not come any more.
     set("hang", b"");
+    t.send("half a thought ");
+    t.send("\x16");
+    t.wait("Reading the clipboard");
+    t.send("\x1b[A");
+    t.wait("› /look x [Image #");
+    t.send("!");
+    t.wait_until("changed", |s| s.contains("]!") && !s.contains("Reading the clipboard"));
+    t.send("\x1b[A");
+    let s = t.wait("› half a thought");
+    assert!(!s.contains("half a thought [Image"), "{s}");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› half"));
+
+    // One that does not answer holds up nothing but the prompt it belongs to.
     t.send("\x16");
     t.wait("Reading the clipboard");
     t.send(" typed meanwhile");

@@ -177,10 +177,11 @@ impl Chat<'_> {
     pub(super) fn tidy(&mut self) {
         let text = self.unpaste(&self.editor.buf);
         self.editor.with.retain(|a| text.contains(&a.word));
-        if let Some(s) = &mut self.stash {
+        for s in self.waiting() {
             s.with.retain(|a| s.text.contains(&a.word));
         }
-        let mut open = self.editor.with.iter().chain(self.stash.iter().flat_map(|s| &s.with));
+        let aside = self.stash.iter().chain(&self.asking_switch);
+        let mut open = self.editor.with.iter().chain(aside.flat_map(|s| &s.with));
         if self.is_reading() && !open.any(|a| a.id.is_empty()) {
             self.stop_reading();
         }
@@ -235,10 +236,10 @@ impl Chat<'_> {
                     lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)])
                 }
                 Ok(Some(_)) => {
-                    let stash = self.stash.as_mut().map(|s| (&s.text, &mut s.with));
+                    let aside = self.stash.iter_mut().chain(&mut self.asking_switch).map(|s| (&s.text, &mut s.with));
                     let here = Some((&self.editor.buf, &mut self.editor.with));
                     let open = |a: &Attached| a.word == name && a.id.is_empty();
-                    let place = here.into_iter().chain(stash).find(|p| p.1.iter().any(open));
+                    let place = here.into_iter().chain(aside).find(|p| p.1.iter().any(open));
                     let Some((text, with)) = place else { return };
                     if weight(&self.pictures.of(text, with)) + b.len() <= TOGETHER {
                         let id = healix_core::sha256_hex(&b)[..16].to_string();
@@ -278,7 +279,7 @@ impl Chat<'_> {
             return;
         }
         // A request came in between and took the input, or the history is shown.
-        for t in self.stash.iter_mut().chain(self.editor.draft()) {
+        for t in self.stash.iter_mut().chain(&mut self.asking_switch).chain(self.editor.kept()) {
             if t.with.iter().any(open) {
                 t.with.retain(|a| !open(a));
                 (t.text, t.typed) = (t.text.replace(name, &view::clean(with)), Default::default());
