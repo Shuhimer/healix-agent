@@ -64,7 +64,9 @@ fn env(calls: &[Value], sandbox: Value, own: Value) -> Env {
     Env { rt: Runtime::new(c, paths, db).unwrap(), ui, root, _dir: dir }
 }
 fn sh(c: &str) -> Value {
-    json!({"name": "shell", "arguments": {"command": c, "shell": "sh"}})
+    // On Windows whatever is there; only `echo` is used.
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    json!({"name": "shell", "arguments": {"command": c, "shell": shell}})
 }
 fn on() -> Value {
     json!({"enabled": true})

@@ -368,6 +368,10 @@ mod tests {
         }
     }
 
+    fn root() -> &'static Path {
+        Path::new(if cfg!(windows) { "C:\\p" } else { "/p" })
+    }
+
     #[test]
     fn paths_are_written_as_there() {
         for (p, want) in [("/a/b/", "/a/b"), ("//a/b", "/a/b"), ("/a/**", "/a"), ("/", "/"), ("/a/{x,y}", "/a/{x,y}")] {
@@ -378,13 +382,14 @@ mod tests {
         for p in ["", "x", "./x", "/a/*", "/no/such/[x]", "**"] {
             assert!(place(p, None).is_err(), "{p}");
         }
-        assert!(place("", Some(Path::new("/p"))).is_err());
-        assert!(place("./x/", Some(Path::new("/p"))).unwrap().ends_with("p/./x"));
+        let root = root();
+        assert!(place("", Some(root)).is_err());
+        assert_eq!(place("./x/", Some(root)), Ok(root.join("./x")));
     }
 
     #[test]
     fn a_project_can_only_tighten() {
-        let root = if cfg!(windows) { Path::new("C:\\p") } else { Path::new("/p") };
+        let root = root();
         let all = json!({"sandbox": {"enabled": false, "failIfUnavailable": false, "excludedCommands": ["x"],
             "filesystem": {"allowWrite": ["/"], "denyRead": [".env"], "denyWrite": ["conf"]},
             "credentials": {"preset": "none", "envVars": [{"name": "TOKEN", "mode": "deny"}]},
