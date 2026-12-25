@@ -19,6 +19,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Cancelling or pausing queued work prevents a stale dispatch decision from starting it.
 - The dashboard loads task summaries in pages and fetches details separately, keeping long
   task results out of the initial snapshot.
+- Asked what needs approval while you are away, the agent proposes the list to choose from,
+  instead of only writing it down.
+- `exec` called with a whole command line, as several models do, runs as `shell`. The
+  policy, hooks and approvals see it as what it is.
+- Git commands that only list, such as `git branch -a`, `git remote -v` or `git stash list`,
+  are not asked about.
 
 ## [0.1.4] - 2026-12-24
 

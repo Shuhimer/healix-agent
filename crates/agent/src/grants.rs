@@ -828,8 +828,9 @@ impl Runtime {
         let c = Caller::of(&ctx.session);
         let (mut items, mut said) = (vec![], vec![]);
         for call in calls.iter().take(MAX_ITEMS) {
-            let name = call["tool"].as_str().unwrap_or("");
-            let args = &call["arguments"];
+            let (mut name, mut args) = (call["tool"].as_str().unwrap_or("").to_string(), call["arguments"].clone());
+            crate::tools::as_meant(&mut name, &mut args, |t| self.registry.get(t, &ctx.session.workspace).is_some());
+            let (name, args) = (name.as_str(), &args);
             let Some(tool) = self.registry.get(name, &ctx.session.workspace) else {
                 said.push(format!("- there is no tool {name:?}"));
                 continue;

@@ -471,7 +471,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let resp = match self.router.chat(task, req, &sink, cancel).await {
+            let mut resp = match self.router.chat(task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => continue,
                 Err(e) => {
@@ -540,6 +540,9 @@ impl Runtime {
                     ui.event(AgentEvent::Notice { message });
                 }
                 without.clear();
+            }
+            for c in &mut resp.tool_calls {
+                crate::tools::as_meant(&mut c.name, &mut c.arguments, |t| self.registry.get(t, &s.workspace).is_some());
             }
             out.steps += 1;
             out.input_tokens += resp.usage.input;

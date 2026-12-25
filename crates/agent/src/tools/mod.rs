@@ -7,7 +7,7 @@ mod net;
 pub mod plan;
 
 pub use exec::quote;
-pub use exec::{assess_exec, assess_shell, shell_kind};
+pub use exec::{as_meant, assess_exec, assess_shell, shell_kind};
 pub use net::checked_client;
 
 use crate::tool::Registry;

@@ -26,10 +26,11 @@
       "crates/providers"
     ],
     "limitations": [
-      "No real service was contacted: no keys were available. Tests use a local server that answers like the services."
+      "OpenAI and Claude were not contacted: no keys were available. Three real models were tried by hand through openai-compatible. Tests use a local server that answers like the services."
     ],
     "evidence": [
       "Linux x86_64, local SSE server: missing, filtered, truncated and unknown finish reasons yield no executable calls.",
+      "2026-12-25: .harness/evidence/2026-12-25-real-models.md, three real models through openai-compatible; OpenAI and Claude not contacted",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
   },
@@ -54,7 +55,8 @@
       "crates/agent/tests/loop.rs::the_agent_cannot_touch_its_own_configuration_or_approve_itself",
       "crates/agent/tests/loop.rs::an_interrupted_turn_continues_without_repeating_the_action",
       "crates/agent/tests/loop.rs::compaction_keeps_objective_changes_failures_and_incidents",
-      "crates/agent/tests/loop.rs::external_text_is_marked_and_cannot_close_its_marker"
+      "crates/agent/tests/loop.rs::external_text_is_marked_and_cannot_close_its_marker",
+      "crates/agent/tests/loop.rs::a_command_given_to_exec_runs_as_what_was_meant"
     ],
     "verify": [
       "cargo test -p healix-agent"
@@ -63,7 +65,7 @@
       "crates/agent"
     ],
     "limitations": [
-      "With a scripted model. How well real models use the tools is unknown."
+      "With a scripted model. Real ones were tried only in a few short runs, see A-01."
     ],
     "evidence": [
       "Local Linux x86_64: incomplete_answers_do_not_release_dependent_work checks failed prerequisites, partial results and successful continuation with a scripted model.",
@@ -906,6 +908,7 @@
     "status": "implemented",
     "tests": [
       "crates/server/tests/grants.rs::the_policy_makes_the_list_and_a_person_chooses",
+      "crates/server/tests/grants.rs::a_line_given_to_exec_is_approved_as_what_runs",
       "crates/server/tests/grants.rs::a_plan_can_bring_its_list",
       "crates/server/tests/grants.rs::only_the_same_operation_is_covered",
       "crates/server/tests/grants.rs::high_impact_only_by_name_and_forbidden_never",
@@ -983,7 +986,7 @@
     ],
     "limitations": [
       "What was typed is what the client says; whoever can use the account can use a client that lies",
-      "Whether a real model proposes useful lists was not tried; the tests use a scripted one",
+      "Real models proposed a list in a few runs with free ones (Qwen3, Nemotron); the tests use a scripted one",
       "The dashboard can approve for this work, but shows neither lists nor grants",
       "Only a few forms of an order count as typed; most real ones are asked about. Up to R3, what stands before an order in the prompt is judged by a list of words, which cannot be complete",
       "What a tool loads by itself, such as the directory of terraform apply, or what a script starts in its turn, is not compared; such commands of high impact cannot be granted until withdrawn",
