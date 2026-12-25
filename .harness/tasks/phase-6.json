@@ -213,7 +213,8 @@
       "The tests are built once, and every layer runs programs of that build",
       "Only main writes caches",
       "A pull request with nothing but documents and work items needs no machines but those of lint",
-      "No test is left out by it"
+      "No test is left out by it",
+      "One check says whether a pull request can be merged, and fails when a job failed or was left out without a reason"
     ],
     "status": "implemented",
     "tests": [
@@ -223,12 +224,15 @@
     "verify": [
       "cargo xtask test",
       "cargo xtask test-integration",
-      "bash .github/tests/changes-test.sh"
+      "bash .github/tests/changes-test.sh",
+      "bash .github/tests/gate-test.sh"
     ],
     "files": [
       ".github/workflows/ci.yml",
       ".github/tests/changes.sh",
       ".github/tests/changes-test.sh",
+      ".github/tests/gate.sh",
+      ".github/tests/gate-test.sh",
       "xtask/src/suite.rs"
     ],
     "limitations": [

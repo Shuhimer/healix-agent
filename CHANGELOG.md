@@ -52,6 +52,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `attach --readonly` holds for the sessions you go to from there, until `/control`.
 - Pull requests build and test the macOS ARM64 package on the same machine.
   CI can retry one cancelled macOS job without a recorded runner or steps.
+- CI builds the tests once, takes no other machines for documents alone, and has one check, `gate`,
+  that says whether a pull request can be merged.
 
 - The session server and agent now use the same storage interface for conversation
   history, including shorter context, branches, pictures and rewinds.
