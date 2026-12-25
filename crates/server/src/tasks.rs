@@ -880,6 +880,12 @@ impl Server {
             (_, Some(Stop::Operator(by))) => ("cancelled", format!("cancelled by {by}")),
             (_, Some(Stop::Deadline)) => ("failed", "the deadline passed".into()),
             (_, Some(Stop::Timeout)) => ("failed", "the time limit was reached".into()),
+            (Ok(o), None) if o.stop == StopKind::Incomplete => {
+                ("failed", Said::new("reason.the_model_did_not_finish_the_answer").to_string())
+            }
+            (Ok(o), None) if o.stop == StopKind::Refused => {
+                ("failed", Said::new("reason.the_model_declined_to_answer").to_string())
+            }
             (Ok(o), None) => ("failed", format!("stopped at a limit: {}", limit_name(o.stop))),
             (Err(e), None) => {
                 let (n, max) = (t["attempt"].as_i64().unwrap_or(1), t["max_attempts"].as_i64().unwrap_or(1));
@@ -1125,7 +1131,7 @@ fn limit_name(s: StopKind) -> &'static str {
         StopKind::TimeBudget => "running time",
         StopKind::Loop => "repeated identical actions",
         StopKind::Cancelled => "cancelled",
-        StopKind::Completed | StopKind::Paused => "none",
+        StopKind::Completed | StopKind::Paused | StopKind::Incomplete | StopKind::Refused => "none",
     }
 }
 

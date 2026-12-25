@@ -2157,3 +2157,5 @@
 "cell.similar" = "비슷한 것"
 "cell.acknowledged" = "확인함"
 "dash.state.unapproved" = "승인 전"
+"reason.the_model_did_not_finish_the_answer" = "모델이 답변을 끝내지 못했습니다."
+"reason.the_model_declined_to_answer" = "모델이 답변을 거절했습니다."

@@ -218,7 +218,9 @@ impl Printer {
                 let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
                 format!("{} {}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
             }
-            "task.failed" => format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), s("error")),
+            "task.failed" => {
+                format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), self.lang.reason(&s("error")))
+            }
             "task.progress" if p["state"] == "cancelled" => format!("{} {}", yellow("■"), s("error")),
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
             "task.progress" if p["state"] == "paused" => yellow(&format!("‖ {}", self.lang.t("chat.note.paused"))),

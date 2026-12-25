@@ -12,7 +12,7 @@
 //! system prompt, and `step` the number of assistant messages since that user
 //! text. In arguments, `{{id 2}}` is the `id` in the JSON of the second result
 //! that has one. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model,
-//! `cut` the output limit.
+//! `cut` the output limit and `refuse` a refusal.
 //! With `until` the model answers when a file of that name is beside the script, so that a
 //! test decides how long it takes.
 use crate::types::*;
@@ -44,6 +44,8 @@ struct Rule {
     /// The answer ends at the output limit.
     #[serde(default)]
     cut: bool,
+    #[serde(default)]
+    refuse: bool,
     until: Option<String>,
     #[serde(skip)]
     failures: AtomicU32,
@@ -179,6 +181,7 @@ impl Provider for Mock {
         Ok(ChatResponse {
             stop: match rule {
                 Some(r) if r.cut => StopReason::Length,
+                Some(r) if r.refuse => StopReason::Refusal,
                 _ if tool_calls.is_empty() => StopReason::End,
                 _ => StopReason::ToolUse,
             },

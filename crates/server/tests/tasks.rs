@@ -723,3 +723,33 @@ async fn who_cancels_is_heard_while_the_outcome_cannot_be_stored() {
         s.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn incomplete_answers_do_not_release_dependent_work() {
+    let h = Host::new(
+        json!([
+            {"when":"cut", "cut":true, "text":"partial"},
+            {"when":"refuse","refuse":true, "text":"declined"},
+            {"when":"empty","refuse":true},
+            {"when":"recover","step":0,"cut":true,"text":"part"},
+            {"when":"recover","step":1,"text":"done"}
+        ]),
+        |_| {},
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd":h.a()})).await);
+    for (prompt, content, steps) in [("cut", "partial", 4), ("refuse", "declined", 1), ("empty", "", 1)] {
+        let t = act(&l, "task.submit", json!({"session":sid,"prompt":prompt})).await;
+        let end = until(&l, &id(&t), &["failed", "completed"]).await;
+        assert_eq!(end["state"], "failed", "{end}");
+        assert_eq!(end["steps"], steps, "{end}");
+        assert_eq!(end["result"], content);
+        assert!(end["error"].as_str().unwrap().contains(if prompt == "cut" { "did not finish" } else { "declined" }));
+        let after = act(&l, "task.submit", json!({"session":sid,"prompt":"after","depends_on":[id(&t)]})).await;
+        let blocked = until(&l, &id(&after), &["failed", "completed"]).await;
+        assert!(blocked["error"].as_str().unwrap().contains("depends"));
+    }
+    let t = act(&l, "task.submit", json!({"session":sid,"prompt":"recover"})).await;
+    assert_eq!(until(&l, &id(&t), &["failed", "completed"]).await["state"], "completed");
+}
