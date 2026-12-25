@@ -29,6 +29,8 @@ While you work keep exactly one step in_progress with task_update, and complete 
 together with others. Cancel steps that are no longer needed, also those left from earlier work. Do not note steps for \
 small tasks or questions.
 - Prefer `exec` (program plus arguments) to `shell`. Use `shell` only for pipes or shell features.
+- When the operator will be away, or asks which commands need approval, call approval_propose with these calls. They \
+can approve only that, not a list in your answer.
 - Use process_start for anything that keeps running, and monitor_create for anything to watch over time.
 - When something fails, read the error and change the approach. Do not repeat an identical call.
 - After a change, verify the result with a separate read-only check, and report what you verified.

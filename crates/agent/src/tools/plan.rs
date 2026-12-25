@@ -55,7 +55,8 @@ pub fn tool() -> Tool {
             bail!("a subagent cannot propose a plan; report it as your result instead");
         }
         if !c.session.planning() {
-            bail!("the session is not planning. Do the work, or answer with the plan if one was asked for.");
+            bail!("the session is not planning. Do the work, or answer with the plan if one was asked for. To have calls \
+                 approved in advance, use approval_propose.");
         }
         let plan = redact(&s(&a, "plan").replace("\r\n", "\n"));
         if plan.trim().is_empty() || plan.len() > MAX_BYTES {

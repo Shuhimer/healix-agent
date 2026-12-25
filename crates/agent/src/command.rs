@@ -185,6 +185,23 @@ pub struct Classifier<'a> {
     pub restricted_network: bool,
 }
 
+/// Whether the arguments of `git branch`, `remote`, `tag` or `stash` only list.
+/// A name makes something, except as a pattern after `--list`. Each flag is
+/// known to change nothing, so one that is not listed here asks.
+fn git_lists(sub: &str, args: &[String]) -> bool {
+    let (flags, names): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|a| a.starts_with('-'));
+    let known: &[&str] = match sub {
+        "branch" => &["-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current"],
+        "tag" => &["-l", "--list"],
+        "remote" => &["-v", "--verbose"],
+        "stash" => return args == ["list"],
+        _ => return false,
+    };
+    // Before git 2.x `branch -l` made a branch with a log, so it takes no name.
+    let pattern = flags.contains(&"--list") || sub == "tag" && flags.contains(&"-l");
+    flags.iter().all(|f| known.contains(f)) && (names.is_empty() || pattern)
+}
+
 impl Classifier<'_> {
     pub fn argv(&self, program: &str, args: &[String]) -> Verdict {
         let name = base_name(program);
@@ -336,7 +353,8 @@ impl Classifier<'_> {
                 {
                     (Risk::R1, "git: read-only subcommand".into())
                 }
-                "branch" | "remote" | "tag" | "stash" if args.len() == 1 && sub != "stash" => read("lists"),
+                "branch" | "remote" | "tag" if args.len() == 1 => read("lists"),
+                "branch" | "remote" | "tag" | "stash" if git_lists(sub, &args[1..]) => read("lists"),
                 _ => ask("changes the repository"),
             },
             "docker" | "podman" => match sub {
@@ -706,6 +724,14 @@ mod tests {
             ("ps aux 2>&1 | sort -k3 | head -5", 0),
             ("find . -name '*.log' -size +10M", 0),
             ("systemctl status nginx", 0),
+            ("git branch -a", 0),
+            ("git branch -r -vv", 0),
+            ("git branch --show-current", 0),
+            ("git branch --list 'fix/*'", 0),
+            ("git tag", 0),
+            ("git tag -l 'v0.*'", 0),
+            ("git remote -v", 0),
+            ("git stash list", 0),
             ("curl -sf -m 5 http://localhost:8080/health", 1),
             ("timeout 5 ping -c1 host", 1),
             ("journalctl -u app -n 100 | tail -20", 0),
@@ -746,6 +772,23 @@ mod tests {
             ("sed -i s/a/b/ f", 3),
             ("sed -n 1,5p -i f", 3),
             ("git -c core.pager=x log", 3),
+            ("git branch new", 3),
+            ("git branch -v new", 3),
+            ("git branch -a new", 3),
+            ("git branch -D old", 3),
+            ("git branch --list -D old", 3),
+            ("git branch --list -m old", 3),
+            ("git branch --list --edit-description", 3),
+            ("git branch -av", 3),
+            ("git tag new", 3),
+            ("git tag -l -d old", 3),
+            ("git tag -n new", 3),
+            ("git remote -v update", 3),
+            ("git remote show origin", 3),
+            ("git stash", 3),
+            ("git stash list -p --output=x", 3),
+            ("git stash drop", 3),
+            ("git config --list", 3),
             ("healix approval approve x", 5),
             ("HEALIX approval approve x", 5),
             ("nice healix resume", 5),

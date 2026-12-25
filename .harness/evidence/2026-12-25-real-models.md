@@ -33,3 +33,12 @@ Does not work well:
 
 Not shown: OpenAI and Claude themselves, long work, compaction, subagents, pictures, work over night.
 Several free models (GLM 5.3, Gemma 4, Particle 1) were overloaded and not tried.
+
+## After the changes for 1 to 3
+
+- 1: the same request to Nemotron, once, brought the list to choose from at once (three commands, R3), and
+  they were approved. It then went on to `npm test`, which this project does not have.
+- 2: only tested with the scripted model. The free requests of the day (50) were used up before Flint could
+  be tried again.
+- 3: `git branch -a`, `git remote -v`, `git tag -l` and `git stash list` only read by now (unit test).
+  `git config --list` is still asked about on purpose: it can show credentials.

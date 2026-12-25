@@ -28,8 +28,8 @@
       "OpenAI and Claude were not contacted: no keys were available. Three real models were tried by hand through openai-compatible. Tests use a local server that answers like the services."
     ],
     "evidence": [
-      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
-      "2026-12-25: .harness/evidence/2026-12-25-real-models.md, three real models through openai-compatible; OpenAI and Claude not contacted"
+      "2026-12-25: .harness/evidence/2026-12-25-real-models.md, three real models through openai-compatible; OpenAI and Claude not contacted",
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
   },
   {
@@ -52,7 +52,8 @@
       "crates/agent/tests/loop.rs::the_agent_cannot_touch_its_own_configuration_or_approve_itself",
       "crates/agent/tests/loop.rs::an_interrupted_turn_continues_without_repeating_the_action",
       "crates/agent/tests/loop.rs::compaction_keeps_objective_changes_failures_and_incidents",
-      "crates/agent/tests/loop.rs::external_text_is_marked_and_cannot_close_its_marker"
+      "crates/agent/tests/loop.rs::external_text_is_marked_and_cannot_close_its_marker",
+      "crates/agent/tests/loop.rs::a_command_given_to_exec_runs_as_what_was_meant"
     ],
     "verify": [
       "cargo test -p healix-agent"
@@ -61,7 +62,7 @@
       "crates/agent"
     ],
     "limitations": [
-      "With a scripted model. How well real models use the tools is unknown."
+      "With a scripted model. Real ones were tried only in a few short runs, see A-01."
     ],
     "evidence": [
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
@@ -812,17 +813,17 @@
     ],
     "status": "implemented",
     "tests": [
-      "crates/app/tests/korean.rs::commands_of_the_command_line_answer_in_korean",
-      "crates/app/tests/korean.rs::a_conversation_is_in_korean",
-      "crates/app/tests/korean.rs::the_dashboard_is_in_korean",
-      "crates/app/tests/korean.rs::json_output_stays_in_english",
-      "crates/app/tests/korean.rs::the_check_finds_english_and_passes_names",
-      "crates/app/tests/untranslated.rs::sentences_for_people_have_keys",
-      "crates/app/tests/untranslated.rs::every_sentence_that_the_daemon_names_has_its_words",
-      "crates/app/tests/untranslated.rs::the_search_knows_a_sentence_from_a_name",
-      "crates/app/src/help.rs::every_help_text_of_the_command_line_has_a_translation",
-      "crates/client/src/proto.rs::a_refusal_of_the_daemon_is_said_in_the_persons_language"
-    ],
+        "crates/app/tests/korean.rs::commands_of_the_command_line_answer_in_korean",
+        "crates/app/tests/korean.rs::a_conversation_is_in_korean",
+        "crates/app/tests/korean.rs::the_dashboard_is_in_korean",
+        "crates/app/tests/korean.rs::json_output_stays_in_english",
+        "crates/app/tests/korean.rs::the_check_finds_english_and_passes_names",
+        "crates/app/tests/untranslated.rs::sentences_for_people_have_keys",
+        "crates/app/tests/untranslated.rs::every_sentence_that_the_daemon_names_has_its_words",
+        "crates/app/tests/untranslated.rs::the_search_knows_a_sentence_from_a_name",
+        "crates/app/src/help.rs::every_help_text_of_the_command_line_has_a_translation",
+        "crates/client/src/proto.rs::a_refusal_of_the_daemon_is_said_in_the_persons_language"
+      ],
     "verify": [
       "cargo xtask test"
     ],
@@ -832,13 +833,13 @@
       "crates/tui/src"
     ],
     "limitations": [
-      "Stays English: names of commands, settings, tools, states and permission levels; JSON output, logs and the audit; tool descriptions and refusals that the model reads, so also /tools.",
-      "Stays English: errors of the operating system, of libraries, of git and of services; some inner causes of an error; lists of problems that the daemon writes as one text (hooks, skills, custom commands, instructions, MCP); notices about a replaced pod; faults of a snapshot in the dashboard.",
-      "The screen tests walk the commands on a fresh daemon with the scripted provider. Screens with monitors, incidents, pictures, login or remote hosts are covered only by the search of the sources, which looks at string literals given to printing and error calls, not at every format!, and passes over the tool refusals that only a model reads."
-    ],
+        "Stays English: names of commands, settings, tools, states and permission levels; JSON output, logs and the audit; tool descriptions and refusals that the model reads, so also /tools.",
+        "Stays English: errors of the operating system, of libraries, of git and of services; some inner causes of an error; lists of problems that the daemon writes as one text (hooks, skills, custom commands, instructions, MCP); notices about a replaced pod; faults of a snapshot in the dashboard.",
+        "The screen tests walk the commands on a fresh daemon with the scripted provider. Screens with monitors, incidents, pictures, login or remote hosts are covered only by the search of the sources, which looks at string literals given to printing and error calls, not at every format!, and passes over the tool refusals that only a model reads."
+      ],
     "evidence": [
-      "cargo xtask verify and cargo xtask lint --target x86_64-pc-windows-gnu on Linux; the Korean screens were run in a pseudo terminal with the scripted provider. Not run on Windows or macOS, and with no real provider."
-    ]
+        "cargo xtask verify and cargo xtask lint --target x86_64-pc-windows-gnu on Linux; the Korean screens were run in a pseudo terminal with the scripted provider. Not run on Windows or macOS, and with no real provider."
+      ]
   },
   {
     "id": "A-17",
@@ -903,6 +904,7 @@
     "status": "implemented",
     "tests": [
       "crates/server/tests/grants.rs::the_policy_makes_the_list_and_a_person_chooses",
+      "crates/server/tests/grants.rs::a_line_given_to_exec_is_approved_as_what_runs",
       "crates/server/tests/grants.rs::a_plan_can_bring_its_list",
       "crates/server/tests/grants.rs::only_the_same_operation_is_covered",
       "crates/server/tests/grants.rs::high_impact_only_by_name_and_forbidden_never",
@@ -980,7 +982,7 @@
     ],
     "limitations": [
       "What was typed is what the client says; whoever can use the account can use a client that lies",
-      "Whether a real model proposes useful lists was not tried; the tests use a scripted one",
+      "Real models proposed a list in a few runs with free ones (Qwen3, Nemotron); the tests use a scripted one",
       "The dashboard can approve for this work, but shows neither lists nor grants",
       "Only a few forms of an order count as typed; most real ones are asked about. Up to R3, what stands before an order in the prompt is judged by a list of words, which cannot be complete",
       "What a tool loads by itself, such as the directory of terraform apply, or what a script starts in its turn, is not compared; such commands of high impact cannot be granted until withdrawn",

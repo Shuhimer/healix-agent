@@ -199,6 +199,22 @@ async fn the_policy_makes_the_list_and_a_person_chooses() {
     assert!(c.asks("clean").await);
 }
 
+/// A model that writes a whole line into `exec` does so in its list as well.
+/// Both become the same operation, so what was approved is not asked again.
+#[tokio::test]
+async fn a_line_given_to_exec_is_approved_as_what_runs() {
+    let exec = json!({"command": "touch a.txt"});
+    let list = json!({"calls": [{"tool": "exec", "arguments": exec, "reason": "needed"}]});
+    let c = Case::new(script(&[says("begin", &[call("approval_propose", list), call("exec", exec.clone())])])).await;
+    let t = c.typed("begin").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    assert_eq!(l["items"][0]["summary"], "touch a.txt");
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await;
+    until(&c.l, &t, &["completed"]).await;
+    assert!(c.there("a.txt") && c.pending().await.is_empty());
+}
+
 #[tokio::test]
 async fn only_the_same_operation_is_covered() {
     let long = |a: Value| call("shell", a);
