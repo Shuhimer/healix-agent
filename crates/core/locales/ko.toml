@@ -2253,3 +2253,8 @@
 "dash.state.off" = "꺼짐"
 "dash.state.ready" = "준비됨"
 "dash.state.refused" = "거부됨"
+
+"e.log_name" = "로그 파일 이름이 올바르지 않습니다"
+"e.log_private" = "소유자만 접근할 수 있는 일반 로그 파일이 필요합니다"
+"e.log_directory" = "로그 디렉터리가 올바르지 않습니다"
+"e.log_file" = "로그 파일이 올바르지 않습니다"
