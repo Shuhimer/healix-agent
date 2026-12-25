@@ -1487,7 +1487,8 @@
       "A program that says nothing for three seconds needs - after the prompt"
     ],
     "evidence": [
-      "@@E"
+      "Local Linux 6.18 x86_64 container, 2026-12-25: the thirteen tests of crates/app/tests/screens.rs against 4a97588, before the changes, where twelve failed and the one for a new line passed; after them all passed",
+      "The same container: cargo xtask fmt, lint, test (306 tests), test-integration (345) and test-e2e; compiled only for Windows with cargo xtask lint --target x86_64-pc-windows-gnu"
     ]
   }
 ]
