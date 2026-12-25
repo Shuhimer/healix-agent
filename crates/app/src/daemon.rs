@@ -131,9 +131,9 @@ fn unclean_starts(app: &App, db: &healix_storage::Db) -> Result<u32> {
 
 /// Serve until asked to stop. Returns the exit status.
 pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<i32> {
-    let _lock = sys::FileLock::acquire(&app.paths.daemon_lock())?
+    let lock = healix_storage::LockedDatabase::acquire(&app.paths.database())?
         .with_context(|| view::tf("err.other_daemon", &[("dir", &app.paths.data_dir.display().to_string())]))?;
-    let rt = app.runtime()?;
+    let rt = app.runtime(Some(&lock))?;
     let d = &app.config.daemon;
     let bad = unclean_starts(app, &rt.db)?;
     let safe_mode = if bad >= d.safe_mode_after && d.safe_mode_after > 0 {

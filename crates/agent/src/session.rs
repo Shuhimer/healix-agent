@@ -772,6 +772,21 @@ mod tests {
     }
 
     #[test]
+    fn session_delete_succeeds_while_file_cleanup_is_pending() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = Sessions { db: Db::open(&dir.path().join("healix.db"))? };
+        let id = s.create("chat", dir.path(), Profile::Supervised, None)?.id;
+        s.append(&id, &Message::user("안녕"))?;
+        let file = std::fs::read_dir(dir.path().join("sessions"))?.next().unwrap()?.path();
+        std::fs::remove_file(&file)?;
+        std::fs::create_dir(&file)?;
+        s.delete(&id)?;
+        assert!(s.get(&id).is_err());
+        assert_eq!(s.db.count("SELECT count(*) FROM transcript_cleanup", [])?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn create_find_branch_export() {
         let s = sessions();
         let a = s.create("chat", Path::new("/작업"), Profile::Supervised, None).unwrap();

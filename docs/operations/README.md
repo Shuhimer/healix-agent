@@ -89,6 +89,17 @@ Use `healix data backup` for a portable database with the referenced message
 bodies included. Keep any separate artifacts too. Keep the original session
 files if you need the previous database saved during restore.
 
+If a body is missing or damaged, the backup keeps readable messages and
+marks each gap with an assistant message. Check stderr for the affected
+session IDs and counts, including in the daemon log for an automatic
+pre-upgrade backup. Keep a known good backup and the original files.
+Restoring a partial backup cannot recover missing content. Normal reads and
+conversion still report corruption. Use `healix data check` to investigate.
+
+After updating, run `healix daemon restart` if a direct command, doctor or
+`--standalone` reports that the database needs an upgrade. The running
+daemon has to release its lock before another process can upgrade the schema.
+
 Old inline messages are read in place. To convert them, take a backup, stop
 the daemon and avoid other writers. Allow space for both copies.
 
@@ -101,7 +112,9 @@ healix data check                   # verify referenced records and the database
 For rollback, use `healix data transcripts inline` with the daemon stopped.
 This keeps the new schema and returns future writes to SQLite. A conversion
 can take a long time and holds the database write lock. If file removal fails
-after conversion or deletion, the next prune retries it. Prune also applies
+after conversion or deletion, a warning identifies the file. Other files are
+still processed and the next prune retries it. A linked sessions directory
+stops cleanup. Restore the real directory before retrying. Prune also applies
 the configured retention policy.
 
 ## Stopping things
