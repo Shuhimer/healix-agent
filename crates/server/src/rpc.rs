@@ -1,5 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
-use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, lock, name_of};
+use crate::server::{AttachMode, ConnInfo, CreateSession, Gates, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
 use healix_agent::aside::{self, aside};
@@ -175,12 +175,44 @@ fn access(method: &str) -> Option<Access> {
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const CHECK_AGAIN: Duration = Duration::from_secs(300);
 
-/// What came of that.
+/// What came of that. Without `at` nothing is known yet.
 #[derive(Default)]
 pub(crate) struct Checked {
     problems: Vec<String>,
     at: Option<(Instant, String)>,
     running: bool,
+}
+
+impl Checked {
+    /// Whether the next look is due.
+    fn due(&self) -> bool {
+        let again = if self.problems.is_empty() { CHECK_EVERY } else { CHECK_AGAIN };
+        !self.running && self.at.as_ref().is_none_or(|(t, _)| t.elapsed() > again)
+    }
+
+    /// Not to be able to look is a problem as well.
+    fn look(checked: &Mutex<Self>, check: impl FnOnce() -> Result<Vec<String>>) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+        let problems = match r {
+            Ok(r) => r.unwrap_or_else(|e| vec![format!("{e:#}")]),
+            Err(_) => vec!["the check itself failed; see the log".into()],
+        };
+        if !problems.is_empty() {
+            tracing::error!("the database is damaged: {}", problems.join("; "));
+        }
+        *lock(checked) = Self { problems, at: Some((Instant::now(), now())), running: false };
+    }
+
+    /// `ok` is null as long as nobody knows.
+    fn health(&self, safe_mode: bool) -> Value {
+        let (state, ok) = match (&self.at, self.problems.is_empty()) {
+            (None, _) => ("unchecked", if safe_mode { json!(false) } else { Value::Null }),
+            (_, true) => ("ok", json!(!safe_mode)),
+            _ => ("damaged", json!(false)),
+        };
+        json!({"ok": ok, "database_state": state, "database": self.problems,
+            "database_checked_at": self.at.as_ref().map(|(_, t)| t), "safe_mode": safe_mode})
+    }
 }
 
 /// Whether a change may simply be done again if the daemon ended before it had
@@ -258,33 +290,44 @@ struct Conn {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// One part of an exported session, and with `next` where the following one
-/// begins. What is added meanwhile comes at the end.
-fn export_page(mut v: Value, cursor: &Value) -> Result<Value> {
-    let (mut used, mut full, mut next) = (0, false, json!({}));
-    for k in ["messages", "tool_executions"] {
-        let Value::Array(all) = v[k].take() else { continue };
-        let from = cursor[k].as_u64().unwrap_or(0) as usize;
-        if from > all.len() {
-            bail!(Said::new("e.the_conversation_has_changed_meanwhile"));
-        }
-        let mut page = vec![];
-        for x in all.into_iter().skip(from) {
-            let n = x.to_string().len();
-            full |= used > 0 && used + n > EXPORT_PAGE;
-            if full {
-                break;
-            }
-            used += n;
-            page.push(x);
-        }
-        next[k] = json!(from + page.len());
-        v[k] = json!(page);
+/// Keeps two requests with the same id from running side by side. What is noted
+/// for that goes with the last one, also if a handler panics.
+struct Turn<'a> {
+    gates: &'a Gates,
+    id: &'a str,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> Turn<'a> {
+    fn new(gates: &'a Gates, id: &'a str) -> Self {
+        Self { gates, id, gate: lock(gates).entry(id.into()).or_default().clone() }
     }
-    if full {
-        v["next"] = next;
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(self.gates);
+        // One is noted, one is this.
+        if Arc::strong_count(&self.gate) <= 2 {
+            all.remove(self.id);
+        }
     }
-    Ok(v)
+}
+
+/// The answer of a handler, also if there is none because it panicked. The
+/// client would wait for ever.
+async fn answered(
+    method: &str,
+    work: impl Future<Output = Result<Value, RpcError>> + Send + 'static,
+) -> Result<Value, RpcError> {
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        tracing::error!(method, "a request ended without an answer: {e}");
+        let change = access(method) == Some(Access::Write);
+        let key = if change { "e.whether_it_took_effect_is_unknown" } else { "e.the_request_ended_without_an_answer" };
+        let mut e = RpcError::said(code::FAILED, Said::new(key).with("method", method));
+        e.data["reason"] = json!(if change { "unknown_outcome" } else { "no_answer" });
+        Err(e)
+    })
 }
 
 impl Server {
@@ -366,14 +409,17 @@ impl Server {
             // Independent of the connection: an accepted change is completed.
             tokio::spawn(async move {
                 let _slot = slot;
-                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                let Ok(mut req) = serde_json::from_str::<Value>(&line) else {
                     let e = RpcError::new(code::PARSE, "not valid JSON");
                     let _ = conn.out.send(proto::response(&Value::Null, Err(e))).await;
                     return;
                 };
-                let method = req["method"].as_str().unwrap_or("");
-                let r = me.handle(&conn, method, &req["params"]).await;
-                let _ = conn.out.send(reply(&req["id"], method, r)).await;
+                drop(line);
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let (name, out) = (method.clone(), conn.out.clone());
+                let p = req.get_mut("params").map(Value::take).unwrap_or_default();
+                let r = answered(&method, async move { me.handle(&conn, &name, &p).await }).await;
+                let _ = out.send(reply(&req["id"], &method, r)).await;
             });
         }
         for t in lock(&conn.subs).values() {
@@ -496,13 +542,9 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
-        let gate = lock(&self.inflight).entry(id.into()).or_default().clone();
-        let r = {
-            let _one = gate.lock().await;
-            self.once(conn, method, id, p).await
-        };
-        lock(&self.inflight).remove(id);
-        r
+        let turn = Turn::new(&self.inflight, id);
+        let _one = turn.gate.lock().await;
+        self.once(conn, method, id, p).await
     }
 
     /// Do what a request asks unless that has been done, or may have been. The
@@ -846,23 +888,15 @@ impl Server {
 
     /// What was wrong with the database when it was looked at last, and when
     /// that was. Looking reads all of it, so it is done rarely and apart.
-    async fn database_state(&self) -> (Vec<String>, Option<String>) {
+    async fn health(&self) -> Value {
         let me = self.me.upgrade();
         {
             let mut c = lock(&self.checked);
-            let again = if c.problems.is_empty() { CHECK_EVERY } else { CHECK_AGAIN };
-            if !c.running
-                && c.at.as_ref().is_none_or(|(t, _)| t.elapsed() > again)
+            if c.due()
                 && let Some(me) = me
             {
                 c.running = true;
-                tokio::task::spawn_blocking(move || {
-                    let problems = me.rt.db.integrity_apart().unwrap_or_else(|e| vec![format!("{e:#}")]);
-                    if !problems.is_empty() {
-                        tracing::error!("the database is damaged: {}", problems.join("; "));
-                    }
-                    *lock(&me.checked) = Checked { problems, at: Some((Instant::now(), now())), running: false };
-                });
+                tokio::task::spawn_blocking(move || Checked::look(&me.checked, || me.rt.db.integrity_apart()));
             }
         }
         // The first time it is worth a moment. A large one takes longer.
@@ -872,8 +906,7 @@ impl Server {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let c = lock(&self.checked);
-        (c.problems.clone(), c.at.as_ref().map(|(_, t)| t.clone()))
+        lock(&self.checked).health(self.safe_mode)
     }
 
     /// Everything a dashboard shows first, in one answer. Later changes come
@@ -937,10 +970,10 @@ impl Server {
             "ping" => json!({"at": now()}),
             "daemon.info" => self.info()?,
             "daemon.health" => {
-                let (problems, at) = self.database_state().await;
-                json!({"ok": problems.is_empty() && !self.safe_mode, "database": problems, "database_checked_at": at,
-                    "safe_mode": self.safe_mode,
-                    "paused": self.rt.policy.paused(), "resources": self.resources()})
+                let mut v = self.health().await;
+                v["paused"] = json!(self.rt.policy.paused());
+                v["resources"] = json!(self.resources());
+                v
             }
             "daemon.snapshot" => self.snapshot(p)?,
             "daemon.logs" => json!({"lines": self.log_tail(limit(200, 5000))?}),
@@ -995,10 +1028,12 @@ impl Server {
                 json!(v)
             }
             "session.export" => {
-                let mut v = self.rt.sessions.export(&session()?.id)?;
-                if p["pages"] == true {
-                    v = export_page(v, &p["cursor"])?;
-                }
+                let id = session()?.id;
+                let v = if p["pages"] == true {
+                    self.rt.sessions.export_page(&id, &p["cursor"], EXPORT_PAGE)?
+                } else {
+                    self.rt.sessions.export(&id)?
+                };
                 // Before the work of making it presentable.
                 let size = v.to_string().len();
                 if size > proto::MAX_FRAME {
@@ -1305,9 +1340,14 @@ impl Server {
                 let mut p = p.clone();
                 // Session and first prompt in one request, so that a repeated
                 // request does not leave a second session behind.
-                if let Some(mut n) = p.as_object_mut().and_then(|o| o.remove("new_session")) {
-                    n["request_id"] = p["request_id"].clone();
-                    p["session"] = json!(self.create_session(serde_json::from_value(n)?)?.id);
+                match p.as_object_mut().and_then(|o| o.remove("new_session")) {
+                    None | Some(Value::Null) => {}
+                    Some(n @ Value::Object(_)) => {
+                        let mut n: CreateSession = serde_json::from_value(n).context("new_session")?;
+                        n.request_id = p["request_id"].as_str().map(String::from);
+                        p["session"] = json!(self.create_session(n)?.id);
+                    }
+                    Some(_) => bail!(Said::new("e.new_session_must_be_an_object")),
                 }
                 let mut t: Submit = serde_json::from_value(p)?;
                 t.session = self.rt.sessions.get(&t.session)?.id;
@@ -1811,5 +1851,51 @@ impl Server {
         let mut v: Vec<String> = t.lines().rev().take(n).map(healix_core::redact::redact).collect();
         v.reverse();
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_handler_that_panics_answers_and_leaves_nothing_behind() {
+        static GATES: std::sync::LazyLock<Gates> = std::sync::LazyLock::new(Default::default);
+        let work = |panics: bool| async move {
+            let turn = Turn::new(&GATES, "req");
+            let _one = turn.gate.lock().await;
+            tokio::task::yield_now().await;
+            assert!(!panics, "a mistake in a handler");
+            Ok(json!(1))
+        };
+        // The second waits for the first, and has its turn although that panics.
+        let (a, b) = tokio::join!(answered("session.shell", work(true)), answered("session.shell", work(false)));
+        assert_eq!(a.unwrap_err().data["reason"], "unknown_outcome");
+        assert_eq!(b.unwrap(), 1);
+        assert!(lock(&GATES).is_empty());
+        // Nothing is unknown after a question.
+        let e = answered("session.list", work(true)).await.unwrap_err();
+        assert_eq!((e.code, e.data["reason"].as_str()), (code::FAILED, Some("no_answer")));
+        assert!(lock(&GATES).is_empty());
+    }
+
+    #[test]
+    fn a_check_that_fails_is_done_again_and_not_called_healthy() {
+        let c = Mutex::new(Checked { running: true, ..Default::default() });
+        assert!(!lock(&c).due());
+        let ok = |safe_mode| lock(&c).health(safe_mode)["ok"].clone();
+        assert_eq!((ok(false), ok(true)), (Value::Null, json!(false)));
+        for check in [|| panic!("a mistake in the check"), || bail!("no such file")] as [fn() -> Result<Vec<String>>; 2]
+        {
+            Checked::look(&c, check);
+            let mut now = lock(&c);
+            let v = now.health(false);
+            assert_eq!((&v["ok"], &v["database_state"], now.running), (&json!(false), &json!("damaged"), false), "{v}");
+            now.at = Instant::now().checked_sub(CHECK_AGAIN * 2).map(|t| (t, String::new()));
+            assert!(now.due());
+            now.running = true;
+        }
+        Checked::look(&c, || Ok(vec![]));
+        assert_eq!(lock(&c).health(false)["ok"], true);
     }
 }

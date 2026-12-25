@@ -8,8 +8,9 @@ use healix_core::{new_id, now};
 use healix_providers::{Message, ToolCall, Usage};
 use healix_storage::Db;
 use healix_storage::rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +244,23 @@ fn check_name(n: &str) -> Result<()> {
 #[derive(Clone)]
 pub struct Sessions {
     pub db: Db,
+}
+
+/// How far an export in parts has come.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Exported {
+    seq: i64,
+    /// When the last tool call began, and its id.
+    tool: (String, String),
+}
+
+/// Without metadata of the provider, which may contain private reasoning.
+fn portable(m: &Message) -> Result<Value> {
+    let mut v = serde_json::to_value(m)?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("meta");
+    }
+    Ok(v)
 }
 
 impl Sessions {
@@ -592,22 +610,89 @@ impl Sessions {
     /// Portable form without provider-internal reasoning.
     pub fn export(&self, id: &str) -> Result<Value> {
         let s = self.get(id)?;
-        let messages: Vec<Value> = self
-            .history(&s.id)?
-            .into_iter()
-            .map(|(_, m)| {
-                let mut v = serde_json::to_value(m)?;
-                if let Some(o) = v.as_object_mut() {
-                    o.remove("meta");
-                }
-                Ok(v)
-            })
-            .collect::<Result<_>>()?;
+        let messages: Vec<Value> =
+            self.history(&s.id)?.into_iter().map(|(_, m)| portable(&m)).collect::<Result<_>>()?;
         let tools = self.db.rows(
-            "SELECT tool,risk,status,args,summary,duration_ms,started_at FROM tool_executions WHERE session_id=?1 AND rewound IS NULL ORDER BY started_at",
+            "SELECT tool,risk,status,args,summary,duration_ms,started_at FROM tool_executions WHERE session_id=?1 AND rewound IS NULL ORDER BY started_at,id",
             [&s.id],
         )?;
         Ok(json!({"format": 1, "session": s, "messages": messages, "tool_executions": tools}))
+    }
+
+    /// The same in parts of about `most` bytes. With `next` there is more, and
+    /// that is the `cursor` for it. What is added meanwhile comes at the end.
+    /// An error if something was gone back over that an earlier part has.
+    pub fn export_page(&self, id: &str, cursor: &Value, most: usize) -> Result<Value> {
+        let changed = || Said::new("e.the_conversation_has_changed_meanwhile");
+        let s = self.get(id)?;
+        let from: Exported = match cursor {
+            Value::Null => Exported::default(),
+            c => serde_json::from_value(c.clone()).map_err(|_| anyhow::anyhow!(changed()))?,
+        };
+        let mut to = from.clone();
+        let (mut messages, mut tools) = (vec![], vec![]);
+        let (used, full) = (Cell::new(0), Cell::new(false));
+        let fits = |v: &Value| {
+            let n = used.get() + v.to_string().len();
+            full.set(used.get() > 0 && n > most);
+            used.set(n);
+            !full.get()
+        };
+        'messages: loop {
+            let next = self.db.rows(
+                "SELECT seq FROM messages WHERE session_id=?1 AND seq>?2 AND rewound IS NULL ORDER BY seq LIMIT 200",
+                params![s.id, to.seq],
+            )?;
+            if next.is_empty() {
+                break;
+            }
+            for seq in next.iter().filter_map(|r| r["seq"].as_i64()) {
+                let m = portable(&serde_json::from_str(&self.db.message(seq)?)?)?;
+                if !fits(&m) {
+                    break 'messages;
+                }
+                to.seq = seq;
+                messages.push(m);
+            }
+        }
+        // By time and id: rows before them may be removed at any time.
+        'tools: while !full.get() {
+            let next = self.db.rows(
+                "SELECT id,started_at FROM tool_executions WHERE session_id=?1 AND (started_at,id)>(?2,?3)
+                 AND rewound IS NULL ORDER BY started_at,id LIMIT 200",
+                params![s.id, to.tool.0, to.tool.1],
+            )?;
+            if next.is_empty() {
+                break;
+            }
+            for r in next {
+                let (at, id) = (r["started_at"].as_str().unwrap_or_default(), r["id"].as_str().unwrap_or_default());
+                let sql =
+                    "SELECT tool,risk,status,args,summary,duration_ms,started_at FROM tool_executions WHERE id=?1";
+                let Some(t) = self.db.row(sql, [id])? else { continue };
+                if !fits(&t) {
+                    break 'tools;
+                }
+                to.tool = (at.into(), id.into());
+                tools.push(t);
+            }
+        }
+        // Going back takes everything from one message on. So the last one that
+        // was sent, and the last one here, tell of it.
+        let gone = self.db.count(
+            "SELECT (SELECT count(*) FROM (SELECT ?2 q UNION SELECT ?3) WHERE q>0 AND NOT EXISTS
+                (SELECT 1 FROM messages WHERE seq=q AND session_id=?1 AND rewound IS NULL))
+             + (SELECT count(*) FROM tool_executions WHERE id=?4 AND rewound IS NOT NULL)",
+            params![s.id, from.seq, to.seq, from.tool.1],
+        )?;
+        if gone > 0 {
+            bail!(changed());
+        }
+        let mut v = json!({"format": 1, "session": s, "messages": messages, "tool_executions": tools});
+        if full.get() {
+            v["next"] = json!(to);
+        }
+        Ok(v)
     }
 
     /// Record how far a turn has come. Phase `idle` means nothing is running.

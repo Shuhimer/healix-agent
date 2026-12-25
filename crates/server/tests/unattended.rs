@@ -143,6 +143,136 @@ async fn a_large_conversation_can_be_exported() {
     assert_eq!(l.export(&short).await.unwrap(), get(&l, "session.export", json!({"session": short})).await);
 }
 
+/// One page as a client asks for it.
+async fn page(l: &healix_client::Link, sid: &str, cursor: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let p = json!({"session": sid, "pages": true, "cursor": cursor});
+    l.get("session.export", p).await.map_err(|e| e.data["say"].as_str().unwrap_or("").to_string())
+}
+
+#[tokio::test]
+async fn an_export_in_pages_mixes_nothing() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "op", Role::Operator).await;
+    let make = async || id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let say = |sid: &str, t: &str| {
+        s.rt.sessions.append(sid, &healix_providers::Message::user(format!("{t} {}", "x".repeat(1_500_000)))).unwrap()
+    };
+    let first = |v: &serde_json::Value| -> Vec<String> {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.to_string().split_once(" x").unwrap().0.rsplit('"').next().unwrap().to_string())
+            .collect()
+    };
+    let gone = |from: i64, sid: &str| {
+        s.rt.db
+            .exec(
+                "UPDATE messages SET rewound='2020' WHERE seq>=?1 AND session_id=?2",
+                healix_storage::rusqlite::params![from, sid],
+            )
+            .unwrap()
+    };
+
+    // Gone back over what was sent already, and something else said since.
+    let sid = make().await;
+    let seqs: Vec<_> = ["a", "b", "c", "d"].map(|t| say(&sid, t)).into();
+    let one = page(&l, &sid, &json!(null)).await.unwrap();
+    assert_eq!(first(&one), ["a", "b"]);
+    gone(seqs[1], &sid);
+    for t in ["e", "f", "g"] {
+        say(&sid, t);
+    }
+    assert_eq!(page(&l, &sid, &one["next"]).await.unwrap_err(), "e.the_conversation_has_changed_meanwhile");
+    // Also when the retention has removed what was gone back over.
+    s.rt.db.exec("DELETE FROM messages WHERE rewound IS NOT NULL", []).unwrap();
+    assert_eq!(page(&l, &sid, &one["next"]).await.unwrap_err(), "e.the_conversation_has_changed_meanwhile");
+
+    // Behind what was sent, it is one conversation all the same. What was sent
+    // is not read again.
+    let sid = make().await;
+    let seqs: Vec<_> = ["a", "b", "c", "d"].map(|t| say(&sid, t)).into();
+    let one = page(&l, &sid, &json!(null)).await.unwrap();
+    gone(seqs[2], &sid);
+    say(&sid, "e");
+    s.rt.db.exec("UPDATE messages SET body='damaged' WHERE seq=?1", [seqs[0]]).unwrap();
+    let two = page(&l, &sid, &one["next"]).await.unwrap();
+    assert_eq!((first(&one), first(&two)), (vec!["a".into(), "b".into()], vec!["e".into()]));
+    assert!(two["next"].is_null());
+
+    // The retention removes tool calls that were sent, while others follow.
+    let sid = make().await;
+    for i in 0..7 {
+        s.rt.db.exec(
+            "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,summary,started_at) VALUES(?1||?2,?2,?1,'exec','R0',0,'{}','ok',?1||?3,?4)",
+            // Several began in the same moment.
+            [&i.to_string(), &sid, &"x".repeat(1_500_000), &format!("{}-01-01T00:00:00.000Z", 2990 + i / 3)],
+        ).unwrap();
+    }
+    let (mut cursor, mut seen) = (json!(null), vec![]);
+    loop {
+        let v = page(&l, &sid, &cursor).await.unwrap();
+        let of = |t: &serde_json::Value| t["summary"].as_str().unwrap()[..1].to_string();
+        seen.extend(v["tool_executions"].as_array().unwrap().iter().map(of));
+        s.rt.db.exec("DELETE FROM tool_executions WHERE session_id=?1 AND summary<'1'", [&sid]).unwrap();
+        cursor = v["next"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(seen, ["0", "1", "2", "3", "4", "5", "6"]);
+    // A cursor of something else is no beginning.
+    assert!(page(&l, &sid, &json!({"messages": "x"})).await.is_err());
+}
+
+/// The check of the database has to wait for its turn, as a large one takes
+/// long.
+#[test]
+fn a_database_that_nobody_has_checked_is_not_called_healthy() {
+    let rt = tokio::runtime::Builder::new_multi_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let h = Host::new(json!([]), |_| {});
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "op", Role::Operator).await;
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || wait.recv());
+        let v = get(&l, "daemon.health", json!({})).await;
+        assert!(v["ok"].is_null() && v["database_checked_at"].is_null(), "{v}");
+        assert_eq!((&v["database_state"], &v["database"]), (&json!("unchecked"), &json!([])), "{v}");
+        go_on.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        let mut v = json!(null);
+        for _ in 0..50 {
+            v = get(&l, "daemon.health", json!({})).await;
+            if !v["ok"].is_null() {
+                break;
+            }
+        }
+        assert_eq!((&v["ok"], &v["database_state"]), (&json!(true), &json!("ok")), "{v}");
+    });
+}
+
+#[tokio::test]
+async fn a_session_that_is_none_is_answered_and_makes_none() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "op", Role::Operator).await;
+    let count = || s.rt.db.count("SELECT count(*) FROM sessions", []).unwrap();
+    for n in [json!("x"), json!(5), json!([]), json!(["x"]), json!(true), json!(null), json!({"no_such": 1})] {
+        let p = json!({"new_session": n, "prompt": "hello", "request_id": request_id()});
+        let c = l.live().unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), c.call("task.submit", p)).await;
+        assert!(r.expect("an answer").is_err(), "{n}");
+        assert_eq!(count(), 0, "{n}");
+    }
+    // Without a value it is as if it had not been said.
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let p = json!({"new_session": null, "session": sid, "prompt": "hello", "not_before": "2999-01-01T00:00:00Z"});
+    assert_eq!(act(&l, "task.submit", p).await["session"], sid.as_str());
+    assert_eq!(count(), 1);
+}
+
 /// How often the command of a test has run, whatever the shell writes.
 fn runs(h: &Host) -> usize {
     std::fs::read(h.a().join("count.txt")).unwrap_or_default().iter().filter(|b| **b == b'r').count()

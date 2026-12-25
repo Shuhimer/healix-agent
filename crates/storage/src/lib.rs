@@ -1154,6 +1154,29 @@ mod tests {
     }
 
     #[test]
+    fn retention_inside_a_session_leaves_its_transcript_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("a.db")).unwrap();
+        db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('s',?1,?1)", [&now()]).unwrap();
+        let say = |t: &str| {
+            let body = json!({"role": "user", "content": t}).to_string();
+            (db.tx(|c| db.session_store().append(c, "s", "user", &body, "2020")).unwrap(), body)
+        };
+        let all = ["first", "gone", "last"].map(say);
+        assert_eq!(db.count("SELECT count(*) FROM messages WHERE body LIKE '%gone%'", []).unwrap(), 0, "in the file");
+        db.exec("UPDATE messages SET rewound='2020' WHERE seq=?1", [all[1].0]).unwrap();
+        db.retention(30, 180, 365).unwrap();
+        assert_eq!(db.count("SELECT count(*) FROM messages", []).unwrap(), 2);
+        let more = say("more");
+        assert_eq!(db.messages("s", false).unwrap(), [all[0].clone(), all[2].clone(), more]);
+        assert!(db.integrity().unwrap().is_empty() && db.integrity_apart().unwrap().is_empty());
+        // Neither a copy nor the way back needs what is gone.
+        let copy = dir.path().join("copy.db");
+        db.backup(&copy).unwrap();
+        assert_eq!(Db::open(&copy).unwrap().messages("s", false).unwrap(), db.messages("s", false).unwrap());
+    }
+
+    #[test]
     fn a_check_of_the_file_keeps_nobody_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("a.db")).unwrap();

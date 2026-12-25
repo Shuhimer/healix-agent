@@ -128,7 +128,7 @@ pub struct Server {
     pub(crate) task_control: Mutex<()>,
     /// Orders dispatching decisions.
     pub(crate) dispatching: tokio::sync::Mutex<()>,
-    pub(crate) inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) inflight: Gates,
     usage: Mutex<UsageCache>,
     pub stop: CancellationToken,
     /// Set by the daemon while it uses too much memory: no new background work.
@@ -147,6 +147,9 @@ pub fn server_id(db: &Db) -> Result<String> {
     db.exec("INSERT OR IGNORE INTO kv VALUES('server_id',?1,?2)", params![new_id("srv"), now()])?;
     db.get("server_id")?.context("server identity")
 }
+
+/// Requests in progress by their id.
+pub(crate) type Gates = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 /// Parameters of `session.create`.
 #[derive(Debug, Clone, Default, Deserialize)]
