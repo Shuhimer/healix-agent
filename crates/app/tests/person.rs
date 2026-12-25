@@ -1882,7 +1882,8 @@ fn the_steps_of_the_work_stand_above_the_input() {
     t.line("hello there");
     assert!(!t.wait("I heard you.").contains("✓"), "nothing about steps");
     t.line("big job");
-    let s = t.wait("▸ 한글 parser 바꾸기");
+    // Until the last line is there: a screen that is being drawn has only its upper part.
+    let s = t.wait_until("the steps", |s| s.contains("▸ 한글 parser 바꾸기") && s.contains("Shift+Tab"));
     let rows: Vec<&str> = s.lines().collect();
     let at = |what: &str| rows.iter().rposition(|r| r.contains(what)).unwrap_or_else(|| panic!("no {what} in {s}"));
     assert!(
