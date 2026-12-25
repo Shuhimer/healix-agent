@@ -14,6 +14,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   are taken over. A `deny` rule for `WebFetch` that covers the host of the search service also
   forbids searching.
 
+### Changed
+
+- With the interface in Korean, `healix events` and the problems listed for skills, commands,
+  subagents, MCP servers and hooks are in Korean too.
+
 ### Fixed
 
 - Automatic prompts use a session bound to the schedule and its workspace. A matching
@@ -36,6 +41,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   are not asked about.
 - `http_request` does not take custom headers along when a redirect leads to another port, or
   from https to http, on the same host.
+- After an update the first line of a conversation and `healix status` show the new version, and
+  name that of the daemon while it is still another one.
+- A value in `.mcp.json` with a missing closing brace is not shown in the list of problems; it
+  may hold a key.
 
 ## [0.1.4] - 2026-12-24
 

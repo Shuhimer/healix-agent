@@ -170,15 +170,17 @@ impl From<anyhow::Error> for RpcError {
         match e.downcast::<RpcError>() {
             Ok(e) => e,
             Err(e) => {
-                let data = e.downcast_ref::<Said>().map_or(Value::Null, |s| {
-                    let args: serde_json::Map<String, Value> =
-                        s.args.iter().map(|(k, v)| (k.to_string(), v.clone().into())).collect();
-                    serde_json::json!({"say": s.key, "args": args})
-                });
+                let data = e.downcast_ref::<Said>().map_or(Value::Null, Said::data);
                 Self { code: code::FAILED, message: format!("{e:#}"), data }
             }
         }
     }
+}
+
+/// A text that came with a name and values, such as a line of a list of what
+/// is wrong, in this language. An older server sends neither.
+pub fn in_words(lang: Lang, text: &str, say: &Value) -> String {
+    RpcError { code: code::FAILED, message: text.into(), data: say.clone() }.text(lang)
 }
 
 pub fn request(id: u64, method: &str, params: &Value) -> String {

@@ -27,6 +27,8 @@ struct Server {
     client: Option<Arc<Client>>,
     tools: usize,
     error: Option<String>,
+    /// The same as a sentence that a client can translate, if it is one.
+    said: Option<Said>,
     failures: u32,
     retry_at: Option<Instant>,
 }
@@ -43,6 +45,9 @@ pub struct McpStatus {
     pub target: String,
     pub tools: usize,
     pub error: Option<String>,
+    /// The name and values of `error`, for a client with another language.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub error_say: Value,
     /// Identifies what a person is asked about.
     pub fingerprint: Option<String>,
     /// The entry of a project as written, without known secrets.
@@ -75,7 +80,9 @@ fn answer_key(workspace: &Path, fingerprint: &str) -> String {
 /// of the entry makes it a new question.
 pub fn answer(rt: &Runtime, workspace: &Path, name: &str, fingerprint: &str, yes: bool) -> Result<()> {
     let all = mcp_json::load(workspace).map_err(anyhow::Error::msg)?;
-    let e = all.iter().find(|e| e.name == name).with_context(|| format!("no server {name:?} in {}", mcp_json::FILE))?;
+    let e = all.iter().find(|e| e.name == name).with_context(|| {
+        Said::new("e.mcp_not_in_file").with("name", format!("{:?}", name)).with("file", mcp_json::FILE)
+    })?;
     if e.fingerprint() != fingerprint {
         bail!(Said::new("e.has_changed_in_the_meantime_look_at").with("file", mcp_json::FILE));
     }
@@ -175,7 +182,8 @@ impl Mcp {
                 t = t.auth_header(healix_core::secret::resolve(r)?);
             }
             for (k, v) in &cfg.headers {
-                let mut v = HeaderValue::from_str(&value(v)?).with_context(|| format!("header {k}"))?;
+                let mut v =
+                    HeaderValue::from_str(&value(v)?).with_context(|| Said::new("e.mcp_header").with("name", k))?;
                 v.set_sensitive(true);
                 t.custom_headers.insert(HeaderName::from_bytes(k.as_bytes())?, v);
             }
@@ -254,6 +262,7 @@ impl Mcp {
                 s.retry_at = Some(Instant::now() + Duration::from_secs(2u64.pow(s.failures.min(8))));
                 let error = healix_core::redact::redact(&format!("{e:#}"));
                 s.error = Some(error.clone());
+                s.said = e.downcast_ref::<Said>().filter(|_| error == format!("{e:#}")).cloned();
                 // The two faults that a person can correct have their own words.
                 let said = match e.downcast_ref::<Said>().map(|q| (q.key, q.arg())) {
                     Some(("e.is_not_installed", program)) => {
@@ -354,6 +363,7 @@ impl Mcp {
                     "ready"
                 };
                 (st.tools, st.error) = (s.tools, s.error.clone());
+                st.error_say = s.said.as_ref().map_or(Value::Null, Said::data);
             }
             st
         };
@@ -389,10 +399,13 @@ impl Mcp {
                 ..Default::default()
             };
             if own.mcp.contains_key(&e.name) {
-                (st.state, st.error) = ("off", Some("a server of yours has this name".into()));
+                let taken = Said::new("e.mcp_same_name");
+                (st.state, st.error, st.error_say) = ("off", Some(taken.to_string()), taken.data());
             } else if answer == Some(true) {
                 let var = |n: &str| rt.config.shared.env.get(n).cloned().or_else(|| std::env::var(n).ok());
-                st.error = e.config(&var).err();
+                if let Some(p) = e.config(&var).err() {
+                    (st.error, st.error_say) = (Some(p.text.clone()), p.say());
+                }
                 st = live((Some(workspace.into()), e.name.clone()), st).await;
             }
             out.push(st);

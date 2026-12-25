@@ -6,7 +6,7 @@ use healix_agent::aside::{self, aside};
 use healix_agent::undo::{Discard, Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
-use healix_core::i18n::Said;
+use healix_core::i18n::{Problem, Said};
 use healix_core::{brand, now, text};
 use healix_platform::ipc::{Peer, Stream};
 use healix_storage::rusqlite::params;
@@ -1193,7 +1193,8 @@ impl Server {
             }
             "command.list" => {
                 let (commands, problems) = healix_agent::custom::discover(&self.rt, &place()?);
-                json!({"commands": commands, "problems": problems})
+                let (problems, say) = Problem::listed(&problems);
+                json!({"commands": commands, "problems": problems, "problems_say": say})
             }
             // Names only, for completing `@name` in a prompt.
             "file.find" => {
@@ -1333,7 +1334,8 @@ impl Server {
             "skill.list" => {
                 let dir = session().map(|s| s.workspace).unwrap_or_default();
                 let (skills, problems) = self.rt.skills.discover(std::path::Path::new(&dir));
-                json!({"skills": skills, "problems": problems})
+                let (problems, say) = Problem::listed(&problems);
+                json!({"skills": skills, "problems": problems, "problems_say": say})
             }
             "memory.search" => {
                 let scopes = match session() {

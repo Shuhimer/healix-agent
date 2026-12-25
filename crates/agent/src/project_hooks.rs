@@ -10,7 +10,7 @@ use crate::policy::{Assessment, Risk, normalize};
 use crate::rules::{project_files, read_small, roots};
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, bail};
-use healix_core::i18n::Said;
+use healix_core::i18n::{Problem, Said};
 use healix_core::settings::{Hook, HookGroup, project_hooks};
 use healix_core::{mcp_json, now, sha256_hex};
 use healix_platform::sys::Stamp;
@@ -87,7 +87,7 @@ pub struct Project {
     /// Of the settings and the files. Empty as long as nothing was compared.
     pub fingerprint: String,
     pub notes: Vec<String>,
-    pub problem: Option<String>,
+    pub problem: Option<Problem>,
     off: bool,
     /// Hooks before calls that a person has allowed and that do not run now.
     pub(crate) lost: Vec<HookGroup>,
@@ -124,9 +124,9 @@ impl Limit {
     pub fn new(time: Duration, cancel: &CancellationToken) -> Self {
         Self { until: Instant::now() + time, cancel: cancel.clone() }
     }
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), Problem> {
         match self.cancel.is_cancelled() || Instant::now() > self.until {
-            true => Err("reading what the hooks run takes too long".into()),
+            true => Err(Said::new("e.hooks_too_slow").into()),
             false => Ok(()),
         }
     }
@@ -137,12 +137,12 @@ impl Limit {
 pub struct Hashes(Mutex<HashMap<PathBuf, (Stamp, String)>>);
 impl Hashes {
     /// The hash of a file, of which `room` bytes may be read.
-    fn of(&self, f: &Path, room: &mut u64, limit: &Limit) -> Result<String, String> {
-        let error = |e: std::io::Error| format!("{}: {e}", f.display());
+    fn of(&self, f: &Path, room: &mut u64, limit: &Limit) -> Result<String, Problem> {
+        let error = |e: std::io::Error| Problem::from(format!("{}: {e}", f.display()));
         let all = || self.0.lock().unwrap_or_else(|e| e.into_inner());
         limit.check()?;
         let m = f.metadata().map_err(error)?;
-        let too_much = || format!("the hooks name more than {} MiB of files", MAX_BYTES >> 20);
+        let too_much = || Problem::from(Said::new("e.hooks_too_large").with("size", MAX_BYTES >> 20));
         *room = room.checked_sub(m.len()).filter(|_| m.is_file()).ok_or_else(too_much)?;
         let stamp = Stamp::of(&m);
         if let Some((_, h)) = all().get(f).filter(|(s, _)| Some(s) == stamp.as_ref()) {
@@ -205,7 +205,7 @@ pub async fn soon(
         _ = cancel.cancelled() => return None,
     }
     // Finding the answer of the person needs the disk as well.
-    let silent = || Project::unread("the files of this project do not answer".into());
+    let silent = || Project::unread(Said::new("e.hooks_no_answer").into());
     let (d, ws, p) = (db.clone(), workspace.to_path_buf(), silent());
     let judged = aside(FINDING, "answer about hooks", workspace, move || p.judged(&d, off, &ws)).await;
     Some(judged.unwrap_or_else(|| (Project { lost: vec![any_call()], ..silent() }, State::Invalid)))
@@ -250,7 +250,7 @@ fn propose(workspace: &Path) -> Project {
                     }));
                 }
             }
-            Err(e) => p.problem = Some(format!("{}: {e}", f.display())),
+            Err(e) => p.problem = Some(format!("{}: {e}", f.display()).into()),
         }
     }
     p.settings = sha256_hex(json!(raw).to_string());
@@ -273,7 +273,7 @@ fn walk(dir: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 impl Project {
-    fn unread(why: String) -> Self {
+    fn unread(why: Problem) -> Self {
         Self { problem: Some(why), ..Default::default() }
     }
 
@@ -288,7 +288,7 @@ impl Project {
         }
     }
 
-    fn hash(&mut self, workspace: &Path, hashes: &Hashes, limit: &Limit) -> Result<(), String> {
+    fn hash(&mut self, workspace: &Path, hashes: &Hashes, limit: &Limit) -> Result<(), Problem> {
         let at = Places::of(workspace);
         let mut named = vec![];
         for h in &mut self.hooks {
@@ -312,7 +312,7 @@ impl Project {
             for (n, f) in walk(d).enumerate() {
                 limit.check()?;
                 if n >= MAX_FILES {
-                    return Err(format!("the hooks name more than {MAX_FILES} files"));
+                    return Err(Said::new("e.hooks_too_many_files").with("max", MAX_FILES).into());
                 }
                 if f.is_file() && !is_output(&f) {
                     all.insert(normalize(&f));
@@ -325,7 +325,7 @@ impl Project {
                 self.files.insert(f.clone(), hashes.of(f, &mut room, limit)?);
             }
             if self.files.len() > MAX_FILES {
-                return Err(format!("the hooks name more than {MAX_FILES} files"));
+                return Err(Said::new("e.hooks_too_many_files").with("max", MAX_FILES).into());
             }
         }
         for (h, named) in self.hooks.iter_mut().zip(&named) {
@@ -344,8 +344,8 @@ impl Project {
     }
 }
 
-fn hash_of(v: &impl Serialize) -> Result<String, String> {
-    serde_json::to_string(v).map(sha256_hex).map_err(|e| e.to_string())
+fn hash_of(v: &impl Serialize) -> Result<String, Problem> {
+    serde_json::to_string(v).map(sha256_hex).map_err(|e| e.to_string().into())
 }
 
 fn key(workspace: &Path) -> String {
@@ -430,7 +430,7 @@ impl Project {
             Ok(a) => a.unwrap_or_default(),
             Err(e) => {
                 // Nobody knows what was allowed, so it concerns every call.
-                self.problem = Some(format!("{e:#}"));
+                self.problem = Some(Problem::of(format!("{e:#}"), &e));
                 self.lost = vec![any_call()];
                 return State::Invalid;
             }
@@ -477,7 +477,10 @@ pub fn answer(rt: &Runtime, workspace: &Path, fingerprint: &str, yes: bool, by: 
     let p = load_within(workspace, &rt.hashes, &Limit::new(READING, &CancellationToken::new()));
     if yes {
         if let Some(e) = &p.problem {
-            bail!("{e}");
+            match &e.said {
+                Some(said) => bail!(said.clone()),
+                None => bail!("{e}"),
+            }
         }
         if p.hooks.is_empty() {
             bail!(Said::new("e.the_settings_of_this_project_have_no"));
@@ -549,7 +552,8 @@ pub async fn status(rt: &Arc<Runtime>, workspace: &Path) -> Value {
     let mut v = json!({"hooks": hooks, "unused": unused.collect::<Vec<_>>(), "off": shared.hooks_off, "project": null});
     if !p.hooks.is_empty() || state != State::Off {
         v["project"] = json!({"workspace": workspace, "state": state.name(), "fingerprint": p.fingerprint,
-            "files": p.files.keys().collect::<Vec<_>>(), "problem": p.problem, "guard": !p.lost.is_empty()});
+            "files": p.files.keys().collect::<Vec<_>>(), "problem": p.problem.as_deref(),
+            "problem_say": p.problem.as_ref().map(Problem::say), "guard": !p.lost.is_empty()});
     }
     v
 }

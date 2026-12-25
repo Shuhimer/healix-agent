@@ -142,7 +142,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         let (p, state) = read.unwrap_or_else(|| (Project::default(), State::Off));
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
             let why = match &p.problem {
-                Some(e) => e.clone(),
+                Some(e) => healix_client::in_words(lang, e, &e.say()),
                 None => {
                     let why = lang.t(&format!("hooks.state.{}", state.name()));
                     say("hooks_unused", &[("why", &why), ("events", &p.events()), ("program", brand::BIN_NAME)])
