@@ -34,7 +34,22 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A [repeatable SQLite benchmark](docs/operations/performance.md#sqlite-sessions) measures
   upgrades from schema 7, reopening, appending messages and resuming long conversations.
 
+- `healix daemon status --alive` asks only whether the daemon answers. Use it for liveness probes.
+- P0 and P1 are repeated until somebody acknowledges, with growing pauses. If a channel takes no message
+  for a day, the other channels are told once.
+- `healix session export` and `/export` work for conversations of any size.
+
 ### Changed
+
+- P0 to P2 notifications are tried for a day. Each channel works by itself, so one that never answers
+  holds up no other, and the most severe message goes first.
+- Safe mode delivers messages, and says at once and every six hours that nothing is watched.
+- A lasting problem is investigated again if it gets worse or after growing pauses, at most five times.
+- `healix daemon status` reads the whole database at most every six hours. Until the first look
+  after a start is done it says that this is not known yet (`"healthy": null`) and ends with 0.
+- After the retention, finished tasks and messages that were gone back over are also removed from sessions
+  that are still in use.
+- Database schema 14.
 
 - Pull requests build and test the macOS ARM64 package on the same machine.
   CI can retry one cancelled macOS job without a recorded runner or steps.
@@ -51,6 +66,20 @@ versions follow [Semantic Versioning](https://semver.org/).
   subagents, MCP servers and hooks are in Korean too.
 
 ### Fixed
+
+- After a crash, a `!command` or another change that must not be repeated is never run twice. The answer
+  says that its outcome is unknown.
+- An answer that is too large is an error and no longer an endless reconnect. Outages with good
+  connections between them no longer add up until the client gives up.
+- An error inside the program over one request is answered, and leaves nothing behind that blocks the next.
+- Restarts and pauses no longer use up the recoveries and retries of a task. A process that has lost its
+  session to another stops at once.
+- Changing, disabling or removing a monitor leaves no incident behind that hides later alarms. A monitor that
+  cannot check is reported with its own severity, and again.
+- Monitors notice dead WebSocket connections, lose no log lines after a read error, and keep their interval
+  after the computer slept.
+- Programs that a monitor started end with it on Linux and macOS. The output of background processes is no
+  longer cut inside a Korean character.
 
 - Backups keep readable messages when a transcript is missing or damaged.
   They mark unreadable messages and warn with a count for each affected session.

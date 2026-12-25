@@ -169,7 +169,16 @@ leaves out the oldest events and says how many in `events_left_out`.
 With the capability `session.export_pages`, `session.export` takes `pages: true`.
 Each answer then has a part of `messages` and `tool_executions`, and `next` unless
 it is the last one. Pass `next` unchanged as `cursor` and append the lists. A page
-has about 4 MiB. Without `pages` the answer is as before, or the error.
+has about 4 MiB. Without `pages` the answer is as before, or the error. What is
+said meanwhile comes at the end. If somebody went back over something that an
+earlier page has, the next one is the error `e.the_conversation_has_changed_meanwhile`:
+begin again.
+
+### Health
+
+`daemon.health` has `database_state`: `ok`, `damaged`, or `unchecked` as long as the
+first look at the database after a start is not done. `ok` is then `null`, neither
+true nor false. In safe mode it is `false` in any case.
 
 Either side writes long lines in parts, and what arrives shows that the other side
 lives. A client gives up a request that has cost it several connections in a row,

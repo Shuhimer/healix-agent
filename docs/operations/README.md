@@ -22,7 +22,9 @@
    at any time.
 5. **Notifications** go to the channels of `healix.notifications`. They are stored
    first and retried: P0 to P2 for a day with pauses of at most 15 minutes,
-   others `max_retries` times. If a channel stays silent, the other channels
+   others `max_retries` times. Each channel works by itself, the most severe
+   message first. One that fails is tried with a single message, at least once a
+   minute, until it takes one. If a channel stays silent, the other channels
    for that severity are told once. P0 and P1 are repeated to
    `escalation_channels` until somebody acknowledges, with pauses that grow
    from `escalate_after_secs` to eight times that.
@@ -42,7 +44,11 @@ the old run from starting. Changes after the save do not cancel that run.
 
 `healix daemon status` answers 0 when healthy, 1 when not (the reason is in the
 output), 4 when it is not running; `--alive` only asks whether it answers and is
-what a liveness probe should use. Being healthy includes the whole database. The
+what a liveness probe should use. Being healthy includes the whole database. Until
+that has been read once after a start, the daemon is not called healthy: the output
+says that it is not known yet (`"healthy": null` with `--json`). The answer is 0 all the same,
+so that a script which has just started the daemon goes on; one that needs to be
+sure waits for `"healthy": true`. The
 daemon reads it for that at most every six hours, beside its other work, and says
 in `database_checked_at` of `daemon.health` when. `healix data check` looks now.
 
