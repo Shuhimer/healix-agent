@@ -2156,3 +2156,5 @@
 "cell.similar" = "similar"
 "cell.acknowledged" = "acknowledged"
 "dash.state.unapproved" = "unapproved"
+"reason.the_model_did_not_finish_the_answer" = "The model did not finish the answer."
+"reason.the_model_declined_to_answer" = "The model declined to answer."

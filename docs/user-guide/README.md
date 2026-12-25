@@ -292,6 +292,11 @@ as the service asks for. Each one is shown. Then the next model in
 lower it if you have a fallback and want it sooner. Wrong keys and invalid
 requests are not repeated.
 
+If the output limit cuts an answer short, HEALIX asks the model to continue
+up to three times. If the answer still ends early or the model declines,
+the task fails. Partial text stays in the conversation. Tasks depending on
+that answer do not run.
+
 One request without a conversation, for scripts:
 
 ```sh
