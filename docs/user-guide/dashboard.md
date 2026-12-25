@@ -3,6 +3,9 @@
 `healix dashboard` shows the local daemon and all configured remotes. It needs
 40x10 characters or more and no mouse.
 
+The dashboard loads up to 5,000 tasks per host in pages of summaries. Open a
+task to see its details. Older daemons without paging return up to 500 tasks.
+
 | Key | |
 | --- | --- |
 | `1`-`9`, `0` | overview, hosts, sessions, tasks, monitors, incidents, approvals, events, resources, agents |
