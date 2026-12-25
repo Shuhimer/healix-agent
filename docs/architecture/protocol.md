@@ -36,6 +36,23 @@ client that expects another `server_id` must stop there. Clients look at
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
 
+### Dashboard task pages
+
+With capability `snapshot.task_pages`, request `daemon.snapshot` with
+`{"tasks":5000,"task_summaries":true}`. The first page contains up to 1,000
+task summaries, with live tasks first, then newest creation time and ID first.
+Titles, origins and error previews are bounded. Fetch a selected task with
+`task.get` for its prompt, result and details.
+
+While `tasks_next` is present and non-null, pass it unchanged as `cursor` to
+`task.page` with `limit` set to the remaining number wanted. Each reply has
+`tasks` and an optional `tasks_next`. Keep the original snapshot's `seq` for
+event replay, merge by task ID and restart the snapshot if the daemon restarts.
+Both methods allow observers. Calls without `task_summaries` keep the existing
+snapshot format. On older daemons the dashboard requests 500 ordinary tasks.
+
+### Tasks and tools
+
 `task.submit` with `join` gives the prompt to the task that runs in the session
 (capability `tasks.join`). It is stored as a task of its own first. The running
 task takes it over between two steps, in one transaction with the message; if it

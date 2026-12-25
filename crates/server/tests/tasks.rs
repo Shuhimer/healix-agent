@@ -29,6 +29,10 @@ async fn approvals_are_bound_to_the_reviewed_operation() {
     until(&l, &id(&t), &["waiting_for_approval"]).await;
     let snap = get(&l, "daemon.snapshot", json!({})).await;
     assert_eq!(snap["sessions"][0]["state"], "waiting_for_approval");
+    let compact = get(&l, "daemon.snapshot", json!({"task_summaries":true})).await;
+    for key in ["id", "session", "session_name", "state", "priority", "attempt"] {
+        assert_eq!(compact["tasks"][0][key], snap["tasks"][0][key], "{key}");
+    }
     let a = &snap["approvals"][0];
     assert_eq!((a["session_name"].as_str(), a["tool"].as_str()), (Some("ops"), Some("write")));
     assert_eq!(a["context"]["workspace"], h.a().to_str().unwrap());
@@ -657,4 +661,58 @@ async fn who_cancels_is_heard_while_the_outcome_cannot_be_stored() {
         assert_eq!(state, if what == "session.stop" { "stopped" } else { "idle" }, "{what}");
         s.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn dashboard_pages_five_thousand_large_tasks_within_the_frame_limit() {
+    use healix_client::proto::{MAX_FRAME, response};
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "dashboard", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"name":"large","cwd":h.a()})).await);
+    // Same timestamps exercise the tie breaker. The old response would include
+    // 30 MB of prompts and results alone, before escaping or task metadata.
+    let body = "한글".repeat(660);
+    s.rt.db
+        .exec(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<5000)
+         INSERT INTO agent_tasks(id,session_id,title,prompt,result,state,created_at,updated_at)
+         SELECT printf('tsk_%05d',n),?1,'large',?2,?2,'completed','t','t' FROM ids",
+            healix_storage::rusqlite::params![sid, body],
+        )
+        .unwrap();
+    let l = link(&s, "viewer", Role::Observer).await;
+    assert!(l.hello().capabilities.iter().any(|c| c == "snapshot.task_pages"));
+    let legacy = get(&l, "daemon.snapshot", json!({"tasks":1})).await;
+    assert_eq!(legacy["tasks"][0]["result"], body);
+    let small = get(&l, "daemon.snapshot", json!({"tasks":1,"task_summaries":true})).await;
+    assert!(small["tasks"][0].get("prompt").is_none());
+    assert!(small["tasks_next"].is_null());
+    let mut v = get(&l, "daemon.snapshot", json!({"tasks":5000,"task_summaries":true})).await;
+    let mut count = 0;
+    assert!(v["tasks_next"].is_array());
+    loop {
+        let rows = v["tasks"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for t in rows {
+            assert_eq!(id(t), format!("tsk_{:05}", 5000 - count));
+            assert_eq!(t["session_name"], "large");
+            assert!(t.get("prompt").is_none() && t.get("result").is_none());
+            count += 1;
+        }
+        let next = v["tasks_next"].clone();
+        assert!(response(&json!(1), Ok(v)).len() < MAX_FRAME);
+        if next.is_null() {
+            break;
+        }
+        v = get(&l, "task.page", json!({"cursor":next,"limit":5000-count})).await;
+    }
+    assert_eq!(count, 5000);
+    l.close();
+    let l = link(&s, "viewer", Role::Observer).await;
+    let again = get(&l, "daemon.snapshot", json!({"tasks":5000,"task_summaries":true})).await;
+    assert_eq!(id(&again["tasks"][0]), "tsk_05000");
+    assert!(again["tasks_next"].is_array());
+    let full = get(&l, "task.get", json!({"id":"tsk_05000"})).await;
+    assert_eq!(full["result"], body);
 }
