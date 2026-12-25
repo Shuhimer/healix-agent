@@ -481,7 +481,7 @@
       "crates/agent/tests/cache.rs::the_model_of_the_running_turn_decides_about_images",
       "crates/agent/tests/cache.rs::images_that_the_model_does_not_get_take_no_room",
       "crates/agent/tests/cache.rs::images_are_limited_kept_apart_and_deleted_with_the_session",
-      "crates/app/src/chat/mod.rs::pasting_neither_contacts_a_host_nor_waits",
+      "crates/app/src/chat/complete.rs::pasting_neither_contacts_a_host_nor_waits",
       "crates/platform/src/sys.rs::paths_that_name_a_host",
       "crates/providers/tests/wire.rs::images_in_the_form_of_each_service",
       "crates/providers/tests/wire.rs::claude_thinking_goes_with_an_image_that_goes",
