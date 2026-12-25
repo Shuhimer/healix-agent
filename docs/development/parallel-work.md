@@ -1,4 +1,7 @@
-# Working in parallel
+# Working in parallel with agents
+
+For people who let AI agents work on this repository. How people share the work is in
+[CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 Parts that do not depend on each other are built at the same time by several
 agents, each in a git worktree of its own. One coordinator, the session that a
@@ -26,19 +29,19 @@ The agents are in `.claude/agents`. The model follows from how hard the task is:
 
 1. Divide by files, not by topics. Two agents must not need to change the same
    part of a file. What depends on another part waits for it.
-2. Commit and push first: a worktree starts from the default branch. Name the
-   commit that each agent has to find.
+2. Commit first: a worktree starts from the default branch. Name the commit of your branch that
+   each agent has to fast-forward to.
 3. Give out in advance what would collide: the numbers of ADRs, migrations and
    tasks.
 4. At most three builders at a time on a machine with 4 cores and 16 GB, each
    with `CARGO_BUILD_JOBS=2`. `scout` and `reviewer` do not count.
 5. A task says what is wanted, how it is recognized as done, what is out of
    bounds, and what the others are working on.
-6. Merge one branch after the other into `main`, after `reviewer` has seen it.
+6. Merge one branch after the other into your own branch, after `reviewer` has seen it.
    Run `cargo xtask verify` on the result of all merges: branches that pass alone
    may fail together.
-7. Then update CHANGELOG.md, PROGRESS.md and `.harness/state/current.json`. Only
-   the coordinator changes these, pushes, and watches CI.
+7. Then add to CHANGELOG.md, push, open the pull request and watch CI. Only the coordinator does
+   this. `reviewer` does not replace the approval of a person.
 
 ## How a builder works
 

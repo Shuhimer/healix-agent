@@ -1,6 +1,7 @@
 # Progress
 
-As of 2026-12-25. Details: `cargo xtask status`, `.harness/tasks`.
+As of 2026-12-25, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
+ Details: `cargo xtask status`, `.harness/tasks`.
 
 All parts of version 0.1 are written. 0.1.4 is released on
 GitHub and npm ([evidence](.harness/evidence/2026-12-25-npm-0.1.4.md)); what is new in it
@@ -26,19 +27,6 @@ From CI run 51679365555, the commit of 0.1.4. What such a run covers and does no
 
 The archive and npm package for macOS x86_64 were also installed and used in CI;
 the test suites did not run there.
-
-## Proposed next
-
-From a comparison with Claude Code, Codex, Gemini CLI and Copilot CLI on
-2026-12-23, without what is in 0.1.4. Nothing here is decided.
-
-1. Colors for light terminals; editing keys of vim.
-2. Web search; now only a known address can be read.
-3. Sign-in (OAuth) for MCP servers on the network.
-4. Costs, with prices that the person enters.
-5. A sandbox of the operating system for commands.
-6. What is still English with a Korean interface: many lines of `healix events`, causes from
-   git and MCP servers, lists of problems in hooks and subagents.
 
 ## Not verified
 

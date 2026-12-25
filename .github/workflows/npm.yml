@@ -3,7 +3,7 @@
 # here. Versions that npm already has are skipped, so it can run again.
 #
 # npm trusts this workflow by name (trusted publishing), so there is no token;
-# see docs/operations/release.md.
+# see RELEASE.md.
 name: npm
 on:
   release:
@@ -50,7 +50,7 @@ jobs:
             console.log(ok ? `trusted      ${name}` : `NOT trusted  ${name} (${r.status} ${JSON.stringify(String(body.message ?? "")).slice(0, 200)})`);
           }
           if (missing) {
-            console.log(`::error::${missing} packages do not trust this workflow; see docs/operations/release.md`);
+            console.log(`::error::${missing} packages do not trust this workflow; see RELEASE.md`);
             process.exit(1);
           }
           EOF

@@ -21,5 +21,5 @@
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.4 is released. The scope of the next version is for the person to choose; proposals are in PROGRESS.md. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
+  "next_action": "0.1.4 is released. The scope of the next version is for the person to choose; proposals are in ROADMAP.md. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
 }

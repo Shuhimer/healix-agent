@@ -6,9 +6,10 @@ everything else is.
 
 ## Start here
 
-1. `cargo xtask status`: where the work stands and the next action.
-2. [SPEC.md](SPEC.md): what is wanted. [ARCHITECTURE.md](ARCHITECTURE.md): how it is built.
-3. `.harness/tasks/*.json`: work items with acceptance criteria.
+1. [CONTRIBUTING.md](CONTRIBUTING.md): how everybody works here. This file adds what agents need.
+2. `cargo xtask status`: where the work stands and the next action.
+3. [SPEC.md](SPEC.md): what is wanted. [ARCHITECTURE.md](ARCHITECTURE.md): how it is built.
+4. `.harness/tasks/*.json`: work items with acceptance criteria.
 
 ## Commands
 
@@ -19,7 +20,7 @@ everything else is.
 | `cargo xtask test`, `test-integration`, `test-e2e` | by layer |
 | `cargo xtask test-sessions`, `-daemon`, `-attach`, `-background`, `-recovery`, `-remote`, `-platform`, `-operations`, `-dashboard...` | by subject |
 | `cargo xtask lint --target x86_64-pc-windows-gnu` | Windows code, from Linux |
-| `cargo xtask verify` | what must pass before a commit |
+| `cargo xtask verify` | what must pass before a push |
 | `cargo xtask package`, `test-install`, `test-npm` | release files, and installing them |
 
 ## Rules
@@ -39,6 +40,8 @@ everything else is.
 - A decision that others will ask about gets a file in `docs/adr`.
 - Do not change the user's git state, publish releases or contact real systems
   to test something.
+- Nothing goes to `main` but through a pull request that passed CI and that a person other than its
+  author approved. An agent neither approves nor bypasses this.
 
 ## Several at once
 
@@ -47,6 +50,10 @@ by how hard the task is: [parallel work](docs/development/parallel-work.md).
 
 ## When you finish something
 
-Update the task in `.harness/tasks` with evidence, `.harness/state/current.json`
-with the next action, [PROGRESS.md](PROGRESS.md) and [CHANGELOG.md](CHANGELOG.md),
-then run `cargo xtask verify`.
+Update the task in `.harness/tasks` with evidence and [CHANGELOG.md](CHANGELOG.md), run
+`cargo xtask verify`, and open a pull request with
+[its template](.github/pull_request_template.md) if the person wants one.
+
+[PROGRESS.md](PROGRESS.md) and `.harness/state/current.json` follow with a release: several
+people change this repository, and these files would collide in every pull request.
+A test that cannot pass is recorded there at once.

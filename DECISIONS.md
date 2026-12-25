@@ -3,6 +3,9 @@
 Each file says why something is the way it is. Change a decision by adding a new
 one that replaces it.
 
+Write one when somebody will ask later why it is not done differently. Sections: Situation,
+Decision, Not chosen, Consequences. Take the next free number in `main` and add it here.
+
 | | Decision |
 | --- | --- |
 | 0001 | [One executable, several crates](docs/adr/0001-modular-monolith.md) |
