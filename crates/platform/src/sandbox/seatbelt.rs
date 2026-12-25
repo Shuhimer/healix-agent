@@ -56,8 +56,8 @@ const DEVICES: &str = r#"(deny file-read-data file-write* file-ioctl (regex #"^/
 (allow file-write-data file-ioctl
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")
   (literal "/dev/dtracehelper"))
-(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
-(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
+(allow file-read* file-read-data file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-read* file-read-data file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+") (extension "com.apple.sandbox.pty")))
 "#;
 
 /// A path as a text of the profile.
@@ -85,7 +85,9 @@ fn any_case(p: &Path) -> String {
     format!("(regex #\"^{}(/|$)\")", p.to_string_lossy().chars().map(one).collect::<String>())
 }
 
-/// The last rule that fits decides, so what forbids comes after what allows.
+/// The last rule that fits decides, so what forbids comes after what allows. But
+/// `file-read*` does not take back what forbids `file-read-data`, although that is
+/// a part of it: what opens something inside of a closed place names both.
 fn profile(l: &Resolved, network: bool, tty: Option<&Path>) -> String {
     let mut out = BASE.to_string();
     let mut rule = |what: &str, p: &Path| out.push_str(&format!("({what} (subpath {}))\n", quoted(p)));
@@ -94,10 +96,10 @@ fn profile(l: &Resolved, network: bool, tty: Option<&Path>) -> String {
         rule("deny process-exec", p);
     }
     for p in &l.read {
-        rule("allow file-read* process-exec", p);
+        rule("allow file-read* file-read-data process-exec", p);
     }
     for (root, _) in &l.write {
-        rule("allow file-read* file-write* process-exec", root);
+        rule("allow file-read* file-read-data file-write* process-exec", root);
     }
     for (root, except) in &l.write {
         for p in except {
@@ -114,7 +116,7 @@ fn profile(l: &Resolved, network: bool, tty: Option<&Path>) -> String {
             rule("deny file-read-data", p);
             rule("deny process-exec", p);
             for w in l.write.iter().map(|(w, _)| w).chain(&l.read).filter(|w| w.starts_with(p)) {
-                rule("allow file-read* process-exec", w);
+                rule("allow file-read* file-read-data process-exec", w);
             }
         }
     }
@@ -143,7 +145,7 @@ fn profile(l: &Resolved, network: bool, tty: Option<&Path>) -> String {
     }
     out.push_str(DEVICES);
     for t in tty.into_iter().chain(tty.map(|_| Path::new("/dev/tty"))) {
-        out.push_str(&format!("(allow file-read* file-write* file-ioctl (literal {}))\n", quoted(t)));
+        out.push_str(&format!("(allow file-read* file-read-data file-write* file-ioctl (literal {}))\n", quoted(t)));
     }
     if network {
         out.push_str(NETWORK);
@@ -197,7 +199,7 @@ mod tests {
         };
         let p = profile(&l, false, None);
         let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("no {s} in {p}"));
-        let allow = at(r#"(allow file-read* file-write* process-exec (subpath "/w \"x"))"#);
+        let allow = at(r#"(allow file-read* file-read-data file-write* process-exec (subpath "/w \"x"))"#);
         assert!(at(r#"(deny file-read-data (subpath "/own"))"#) < allow, "a directory of its own is inside");
         assert!(allow < at(r#"(deny file-write* (subpath "/w \"x/keep"))"#));
         assert!(allow < p.rfind(r#"(deny file-read-data (subpath "/w \"x/hidden"))"#).unwrap());
@@ -207,6 +209,10 @@ mod tests {
         let p2 = profile(&Resolved { write: two.into(), no_read: vec![], read: vec![] }, false, None);
         let kept = |d: &str| p2.contains(&format!("(deny file-write-unlink (literal \"{d}\"))"));
         assert!(kept("/a") && kept("/c") && !kept("/a/b"), "{p2}");
+        // What opens again after something was closed names the data as well.
+        for l in p.lines().skip_while(|l| !l.starts_with("(deny file-read-data")).filter(|l| l.contains("file-read*")) {
+            assert!(l.contains("file-read-data"), "{l}");
+        }
         assert!(!p.contains("network-outbound") && profile(&l, true, None).contains("network-outbound (remote ip)"));
         assert!(!profile(&l, true, None).contains("(allow network*)"), "sockets of other programs stay closed");
     }

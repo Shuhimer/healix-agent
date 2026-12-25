@@ -1402,7 +1402,7 @@
     ],
     "limitations": [
       "Windows has none: commands are refused there, or run without it if the person says so",
-      "The part for macOS was compiled (cargo check of crates/platform) and the text of its profile tested on Linux, but nothing was run on macOS; crates/platform/tests/sandbox.rs and crates/agent/tests/sandbox.rs run there in CI",
+      "The part for macOS was written without a Mac. It runs only in CI, on macOS 15 with arm64: crates/platform/tests/sandbox.rs and crates/agent/tests/sandbox.rs",
       "Linux was tried on one kernel (6.18). Older ones were simulated by taking Landlock away; versions 3 to 6 of it were not tried",
       "On Linux nothing new can be made in a directory that directly contains something closed",
       "A network for some addresses only, autoAllowBashIfSandboxed and a way out for one command are left out",
@@ -1419,7 +1419,8 @@
       "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl",
       "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end",
       "After a second review of 5753bc9, the same container, 2026-12-25: a test for each change, and the changes taken out one after the other made them fail, but for one that only saves a write to the database; of the profile for macOS the text alone was tested; crates/platform/tests/sandbox.rs as root and as uid 65534; cargo xtask verify to its end; the example of the guide with a real cargo build that downloads eight packages into an empty home directory, with and without the directories that it names, and npm install",
-      "After a third review and merging main (7ff018f), the same container, 2026-12-25: cargo xtask verify with 733 tests. The review repeated the ways out that were found before and none was open"
+      "After a third review and merging main (7ff018f), the same container, 2026-12-25: cargo xtask verify with 733 tests. The review repeated the ways out that were found before and none was open",
+      "The first run on macOS 15 (CI of pull request 19, 2b5628f): 14 of 16 tests of crates/platform/tests/sandbox.rs and 21 of 24 of crates/agent/tests/sandbox.rs passed. In the other five a directory that is open inside of a closed one could not be read; what should be closed was closed. The profile was corrected after that"
     ]
   }
 ]
