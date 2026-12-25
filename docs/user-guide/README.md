@@ -321,6 +321,12 @@ If nothing at all has come after 3 seconds, the prompt goes without it and
 standard error says so; a `-` at the end waits as long as it takes. Without a
 prompt, the input is the prompt. More than 4 MiB is refused.
 
+In a loop such as `while read -r f; do healix run "explain $f"; done < list` the list
+stays with the loop. If a pipe feeds the loop, write `healix run "explain $f" < /dev/null`,
+or the first `run` takes the rest of it.
+
+`echo "go on" | healix --continue`, or `--resume NAME`, gives the prompt to that session.
+
 `exec` is another name for `run`. Options of a new session, such as `-m`, `-C` and
 `--permission`, can stand before or after `run`. An option that a command has no use
 for is an error, and so is changing the permission or the directory of an
@@ -350,7 +356,7 @@ healix session create api --cwd ~/src/api
 healix run --session api --background "add tests for the parser"
 healix task list
 healix task submit -s api "update the changelog" --after TASK
-healix attach api --readonly     # only watch
+healix attach api --readonly     # only watch, also what you switch to, until /control
 healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```

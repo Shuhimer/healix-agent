@@ -1436,7 +1436,7 @@
     "acceptance": [
       "What is piped into run is added to its prompt as data; a pipe that stays silent holds nobody up, and that is said",
       "An option before a command counts or is an error, and none is ignored; the same for options that an existing session cannot take",
-      "Who only watches still only watches after a look at something else, and control is not taken again",
+      "Who only watches still only watches after a look at something else or a visit of other sessions, and control is not taken again",
       "A prompt that is being written never lands in the answer to a question, nor the answer in the prompt",
       "After a look aside, or an order that failed, nothing of the conversation is printed twice, from the dashboard too",
       "The arrows move by the rows that are seen, wide characters included, and a text is not lost by changing an older prompt or by Ctrl+C",
@@ -1459,6 +1459,11 @@
       "crates/app/tests/screens.rs::a_silent_pipe_holds_nobody_up",
       "crates/app/tests/screens.rs::options_before_a_command_count_or_are_refused",
       "crates/app/tests/screens.rs::who_forgets_run_is_told_so",
+      "crates/app/tests/screens.rs::watching_outlives_a_detour_through_other_sessions",
+      "crates/app/tests/screens.rs::control_that_was_refused_is_not_taken_later",
+      "crates/app/tests/screens.rs::a_loop_keeps_its_list",
+      "crates/app/tests/screens.rs::a_pipe_goes_on_with_the_session_that_is_named",
+      "crates/tui/src/editor.rs::a_text_that_was_changed_as_a_whole_is_not_typed",
       "crates/tui/src/editor.rs::arrows_go_through_the_rows_that_are_seen",
       "crates/tui/src/editor.rs::nothing_done_to_an_old_entry_loses_the_draft",
       "crates/tui/src/keys.rs::a_korean_layout_has_the_same_keys",
@@ -1488,7 +1493,8 @@
     ],
     "evidence": [
       "Local Linux 6.18 x86_64 container, 2026-12-25: the thirteen tests of crates/app/tests/screens.rs against 4a97588, before the changes, where twelve failed and the one for a new line passed; after them all passed",
-      "The same container: cargo xtask fmt, lint, test (306 tests), test-integration (345) and test-e2e; compiled only for Windows with cargo xtask lint --target x86_64-pc-windows-gnu"
+      "The same container: cargo xtask fmt, lint, test (306 tests), test-integration (345) and test-e2e; compiled only for Windows with cargo xtask lint --target x86_64-pc-windows-gnu",
+      "After a review and merging main (53c8eff), the same container: the four new tests of crates/app/tests/screens.rs failed on 53c8eff and pass now; cargo test --workspace with 780 tests, none failed; cargo xtask fmt, lint and harness-check; compiled only for Windows"
     ]
   }
 ]

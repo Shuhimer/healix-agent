@@ -548,7 +548,7 @@ Limits of one turn.
 | --- | --- | --- |
 | `default_mode` | `"auto"` | `auto`, `standalone` or `daemon`; see the user guide. |
 | `auto_start_daemon` | `false` |  |
-| `auto_resume_session` | `false` | Continue the latest session of the current directory instead of starting a new one. |
+| `auto_resume_session` | `false` | Continue the latest session of the current directory instead of starting a new one. Not with an option for a new session, such as `-m`, `-C` or `--permission`. |
 | `while_busy` | `"join"` | What Enter does while the agent works: `join` gives the text to the running task at its next step, `queue` runs it afterwards. |
 | `shell` | `"auto"` | `auto`, or a shell name reported by `doctor`. |
 | `encoding` | `"auto"` | `auto`, or an encoding label such as `euc-kr`. |
@@ -784,7 +784,7 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | --- | --- | --- |
 | `enabled` | `true` |  |
 | `default_view` | `"overview"` | `overview`, `hosts`, `sessions`, `tasks`, `monitors`, `incidents`, `approvals`, `events`, `resources` or `agents`. |
-| `startup_dashboard` | `false` | Open the dashboard when the program is started without a command. |
+| `startup_dashboard` | `false` | Open the dashboard when the program is started without a command. Not with `--continue`, `--resume` or an option for a new session, such as `-m` or `-C`. |
 | `auto_connect` | `true` |  |
 | `remember_layout` | `true` |  |
 | `remember_selection` | `true` |  |
