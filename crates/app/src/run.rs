@@ -7,9 +7,10 @@ use crate::ops;
 use crate::view;
 use anyhow::{Result, bail};
 use healix_client::{Feed, Filter};
-use healix_core::brand;
+use healix_core::{Lang, brand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
+use std::time::Duration;
 
 pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     if s.resume.is_some() && !App::interactive() {
@@ -31,8 +32,10 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
         )
         .await;
     }
+    // What was asked for goes before what is usual.
+    let plain = s.resume.is_none() && !s.r#continue && s.new.given().is_empty();
     if s.dashboard
-        || s.resume.is_none()
+        || plain
             && app.config.dashboard.enabled
             && app.config.dashboard.startup_dashboard
             && app.global.remote.is_none()
@@ -46,7 +49,7 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     let conn = app.open("terminal").await?;
     let cwd = std::env::current_dir()?;
     let mut session = None;
-    if s.r#continue || app.config.execution.auto_resume_session && s.new.cwd.is_none() && s.new.workspace.is_none() {
+    if s.r#continue || app.config.execution.auto_resume_session && plain {
         // Only a session of this very directory, never an unrelated one.
         let v = conn.link.get("session.list", json!({})).await?;
         session = v
@@ -148,16 +151,82 @@ async fn follow(app: &App, conn: &Conn, id: &str, a: &Attach) -> Result<i32> {
     }
 }
 
-pub async fn run(app: &App, r: Run) -> Result<i32> {
-    let mut prompt = r.prompt.join(" ");
-    let piped = !std::io::stdin().is_terminal();
-    if prompt == "-" || prompt.is_empty() {
-        if !piped && prompt.is_empty() {
-            bail!(Exit(exit::USAGE, app.lang.t("err.no_prompt")));
+/// More than this is no prompt.
+const MOST: usize = 4 * 1024 * 1024;
+/// A pipe that nobody writes to may have been inherited, and stay open for good.
+const SILENCE: Duration = Duration::from_secs(3);
+
+/// All of standard input. Nothing if not even a beginning came within `limit`;
+/// what has begun is waited for.
+async fn standard_input(lang: Lang, limit: Option<Duration>) -> Result<Option<Vec<u8>>> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    // It may never come back, and the end of the program does not wait for it.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let mut b = vec![0; 64 * 1024];
+            let r = match stdin.read(&mut b) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(0) => return,
+                r => r.map(|n| b[..n].to_vec()),
+            };
+            let failed = r.is_err();
+            if tx.blocking_send(r).is_err() || failed {
+                return;
+            }
         }
-        prompt.clear();
-        std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut prompt)?;
+    });
+    let mut next = match limit {
+        Some(t) => match tokio::time::timeout(t, rx.recv()).await {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        },
+        None => rx.recv().await,
+    };
+    let mut all = vec![];
+    while let Some(r) = next {
+        all.extend(r?);
+        if all.len() > MOST {
+            bail!(Exit(exit::USAGE, lang.t("err.stdin_large")));
+        }
+        next = rx.recv().await;
     }
+    Ok(Some(all))
+}
+
+/// The words of the command line together with what is piped in.
+async fn prompt(lang: Lang, words: &[String]) -> Result<String> {
+    let all = words.join(" ");
+    let terminal = std::io::stdin().is_terminal();
+    let note = |k: &str| eprintln!("{}", view::yellow(&lang.t(k)));
+    if all.is_empty() || all == "-" {
+        if terminal && all.is_empty() {
+            bail!(Exit(exit::USAGE, lang.t("err.no_prompt")));
+        }
+        return Ok(String::from_utf8(standard_input(lang, None).await?.unwrap_or_default())?);
+    }
+    let (all, limit) = match words.split_last() {
+        Some((l, rest)) if l == "-" => (rest.join(" "), None),
+        _ if terminal => return Ok(all),
+        _ => (all, Some(SILENCE)),
+    };
+    let Some(input) = standard_input(lang, limit).await? else {
+        note("run.stdin_silent");
+        return Ok(all);
+    };
+    let text = String::from_utf8_lossy(&input);
+    if text.trim().is_empty() {
+        return Ok(all);
+    }
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        note("run.stdin_encoding");
+    }
+    // It is what the prompt is about, and orders nothing by itself.
+    Ok(format!("{all}\n\n{}", healix_agent::prompt::untrusted("standard input", text.trim_end())))
+}
+
+pub async fn run(app: &App, r: Run) -> Result<i32> {
+    let prompt = prompt(app.lang, &r.prompt).await?;
     if prompt.trim().is_empty() {
         bail!(Exit(exit::USAGE, app.lang.t("e.prompt_empty")));
     }

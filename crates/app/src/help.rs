@@ -3,7 +3,7 @@
 use crate::view;
 use clap::builder::StyledStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, Command, CommandFactory};
 use healix_core::Lang;
 use healix_core::i18n::screen;
 
@@ -82,6 +82,27 @@ fn argument(a: Arg) -> Arg {
     }
 }
 
+/// Two parts of a command line that do not go together.
+pub fn conflict(c: &Command, (option, other): crate::cli::Conflict) -> clap::Error {
+    let mut e = clap::Error::new(ErrorKind::ArgumentConflict).with_cmd(c);
+    e.insert(ContextKind::InvalidArg, ContextValue::String(option.into()));
+    e.insert(ContextKind::PriorArg, ContextValue::String(other));
+    e
+}
+
+/// For a prompt that was given without a command, as other agents take it.
+pub fn hint(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
+    if e.kind() != ErrorKind::InvalidSubcommand || e.get(ContextKind::SuggestedSubcommand).is_some() {
+        return None;
+    }
+    // Of a command that exists, a part is unknown.
+    let known = crate::cli::Cli::command().ignore_errors(true).try_get_matches_from(args);
+    if known.is_ok_and(|m| m.subcommand_name().is_some()) {
+        return None;
+    }
+    Some(view::tf("err.cli.prompt", &[("program", healix_core::brand::BIN_NAME)]))
+}
+
 /// What was wrong with a command line, or nothing for what clap says well
 /// enough by itself (help and version).
 pub fn refusal(e: &clap::Error) -> Option<String> {
@@ -100,6 +121,7 @@ pub fn refusal(e: &clap::Error) -> Option<String> {
         ErrorKind::InvalidSubcommand => "err.cli.unknown_command",
         ErrorKind::MissingRequiredArgument => "err.cli.missing",
         ErrorKind::MissingSubcommand => "err.cli.missing_command",
+        ErrorKind::ArgumentConflict if get(ContextKind::PriorArg) == arg => "err.cli.twice",
         ErrorKind::ArgumentConflict => "err.cli.conflict",
         ErrorKind::InvalidValue if value.is_empty() => "err.cli.no_value",
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => "err.cli.value",
@@ -134,7 +156,6 @@ pub fn refusal(e: &clap::Error) -> Option<String> {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Slash};
-    use clap::CommandFactory;
 
     fn texts(c: &Command, out: &mut Vec<String>) {
         let own = [c.get_about(), c.get_long_about(), c.get_after_help()];
