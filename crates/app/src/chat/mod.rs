@@ -830,7 +830,12 @@ impl Chat<'_> {
         self.print(format!(
             "{} {}  {}/{}{env}",
             bold(healix_core::brand::DISPLAY_NAME),
-            dim(&h.version),
+            dim(&view::versions(
+                self.app.lang,
+                matches!(self.kind, Kind::Remote(_)),
+                healix_core::brand::VERSION,
+                &h.version
+            )),
             cyan(&place(&self.kind)),
             bold(&view::cell(&s["name"])),
         ));

@@ -354,7 +354,7 @@ impl Runtime {
         if known.is_ok_and(|n| n > 0) {
             return;
         }
-        let detail = json!({"state": state.name(), "events": p.events(), "problem": p.problem, "guard": guard, "since": p.since});
+        let detail = json!({"state": state.name(), "events": p.events(), "problem": p.problem.as_deref(), "guard": guard, "since": p.since});
         if let Err(e) = self.db.audit(&format!("agent:{}", s.id), "hooks.skipped", &s.id, &detail) {
             tracing::error!("{e:#}");
         }

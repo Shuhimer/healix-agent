@@ -16,10 +16,6 @@ The order says nothing about what comes first, and nobody has taken anything yet
 4. Costs, with prices that the person enters.
 5. Sign-in (OAuth) for MCP servers on the network.
 6. Colors for light terminals; editing keys of vim.
-7. The first line of a conversation shows the version of the daemon. After an update that is
-   the old one until the daemon is restarted, which confuses.
-8. What is still English with a Korean interface: many lines of `healix events`, causes from
-   git and MCP servers, lists of problems in hooks and subagents.
 
 ## Inside
 

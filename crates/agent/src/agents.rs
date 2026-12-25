@@ -14,6 +14,7 @@ use crate::skills::{Skill, Skills, front_matter};
 use anyhow::{Context, Result, bail};
 use globset::Glob;
 use healix_core::config::{Profile, SessionPreset};
+use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{brand, text};
 use serde::Serialize;
@@ -72,6 +73,10 @@ pub struct Left {
     pub file: String,
     pub why: &'static str,
     pub detail: String,
+    /// The name and values of the sentence in `detail`, for a client with
+    /// another language.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    pub say: serde_json::Value,
 }
 
 /// Tools here that do what one of Claude Code does. More of them if they are
@@ -166,22 +171,22 @@ fn at_most(mode: &str) -> Option<Profile> {
 }
 
 fn parse(src: &str) -> Result<Definition> {
-    let (mut fields, body) = front_matter(src)?.context("missing front matter (the file must start with ---)")?;
+    let (mut fields, body) = front_matter(src)?.context(Said::new("e.agent_no_front_matter"))?;
     let mut one = |k: &str| {
         let v = fields.remove(k).map(|v| v.join(" ").trim().to_string());
         v.filter(|v| !v.is_empty())
     };
-    let name = one("name").context("it has no name")?;
+    let name = one("name").context(Said::new("e.agent_no_name"))?;
     if name.chars().count() > 100 || !name.chars().all(|c| c.is_alphanumeric() || "-_. ".contains(c)) {
-        bail!("the name may have letters, digits, spaces, '-', '_' and '.', up to 100");
+        bail!(Said::new("e.agent_name_chars"));
     }
-    let description = one("description").context("it has no description")?;
+    let description = one("description").context(Said::new("e.agent_no_description"))?;
     let description = tame(&redact(&text::fit(&visible(&description), 2000)).replace(char::is_control, " "));
     let (model, mode, turns) = (one("model"), one("permissionMode"), one("maxTurns"));
     let mut list = |k: &str| fields.remove(k).map(|v| entries(&v));
     let (tools, deny, skills) = (list("tools"), list("disallowedTools"), list("skills"));
     if body.is_empty() {
-        bail!("it has no instructions");
+        bail!(Said::new("e.agent_no_instructions"));
     }
     let mut notes = vec![];
     let max_turns = turns.as_deref().and_then(|t| t.parse().ok()).filter(|n| *n > 0);
@@ -214,7 +219,7 @@ impl Search {
     }
 
     fn leave(&mut self, p: &Path, why: &'static str, detail: String) {
-        self.left.push(Left { file: shown(p), why, detail });
+        self.left.push(Left { file: shown(p), why, detail, say: Default::default() });
     }
 
     /// The Markdown files of a directory and those below it, always in one
@@ -254,7 +259,7 @@ fn shown(p: &Path) -> String {
 pub async fn known(rt: &Arc<Runtime>, workspace: &Path) -> Result<(Vec<Definition>, Vec<Left>)> {
     let (rt, ws) = (rt.clone(), workspace.to_path_buf());
     let found = aside(aside::LIMIT, "definitions", workspace, move || discover(&rt, &ws)).await;
-    found.context("the files that describe subagents cannot be read now")
+    found.context(Said::new("e.agents_unreadable"))
 }
 
 /// The definition with this name.
@@ -325,7 +330,8 @@ fn read_all(
     for p in all {
         let file = shown(&p);
         let mut leave = |why, detail: &str| {
-            left.push(Left { file: file.clone(), why, detail: redact(&text::fit(detail, 300)) });
+            let detail = redact(&text::fit(detail, 300));
+            left.push(Left { file: file.clone(), why, detail, say: Default::default() });
         };
         let real = normalize(&p);
         let free = match within {
@@ -339,8 +345,16 @@ fn read_all(
         } else if within.is_some() && !ours(rt, &real, workspace) {
             leave("owner", "");
         } else {
-            match read(&real).map_err(|_| anyhow::anyhow!("no text, or too large")).and_then(|t| parse(&t)) {
-                Err(e) => leave("invalid", &format!("{e:#}")),
+            match read(&real).map_err(|_| anyhow::Error::new(Said::new("e.agent_unreadable"))).and_then(|t| parse(&t)) {
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    leave("invalid", &why);
+                    // Its values are not masked, so none go out if the text had to be.
+                    let said = e.downcast_ref::<Said>().filter(|_| redact(&why) == why);
+                    if let (Some(l), Some(s)) = (left.last_mut(), said) {
+                        l.say = s.data();
+                    }
+                }
                 Ok(d) => match here.iter().find(|x| x.name == d.name) {
                     Some(x) => leave("replaced", &x.file),
                     None => here.push(Definition { scope, file, ..d }),
@@ -368,7 +382,7 @@ fn merged(all: impl IntoIterator<Item = Found>) -> (Vec<Definition>, Vec<Left>) 
                 }
             }
             if let Some(old) = found.insert(d.name.clone(), d) {
-                left.push(Left { file: old.file, why: "replaced", detail });
+                left.push(Left { file: old.file, why: "replaced", detail, say: Default::default() });
             }
         }
     }
@@ -563,7 +577,7 @@ fn narrowed(rt: &Runtime, parent: &Session, want: &[String]) -> Vec<String> {
 
 /// Whether a file is a definition, for taking it over from another agent.
 pub fn valid(file: &Path) -> Result<()> {
-    parse(&read(file).map_err(|_| anyhow::anyhow!("no text, or too large"))?).map(drop)
+    parse(&read(file).map_err(|_| Said::new("e.agent_unreadable"))?).map(drop)
 }
 
 #[cfg(test)]

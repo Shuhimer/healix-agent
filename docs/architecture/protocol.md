@@ -162,6 +162,13 @@ place. The `args` `state` and `reason` are codes and sentences that the client
 words itself. Other fields of `data` (`controller`, `reason`, `why`, `files`) are
 as before.
 
+Lists of what is wrong carry the same beside the English text, as an object of
+`say` and `args` or `null`: `problems_say`, in the order of `problems`, of
+`command.list` and `skill.list`; `problem_say` under `project` of `hooks.list`;
+`error_say` of an entry of `mcp.list`; `say` of an entry of `left` of
+`agent.definitions`. A server or client that does not know them leaves the
+English text.
+
 ## Events
 
 `event.subscribe` takes a filter (`session`, `task`, `kinds`, `exclude`) and

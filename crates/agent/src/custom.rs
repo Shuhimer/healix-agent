@@ -9,7 +9,7 @@
 use crate::runtime::Runtime;
 use crate::skills::front_matter;
 use anyhow::{Context, Result, bail};
-use healix_core::i18n::Said;
+use healix_core::i18n::{Problem, Said};
 use regex::{Captures, Regex};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ fn read(file: &Path, name: String) -> Result<Custom> {
 }
 
 /// Read a directory with at most two levels below it.
-fn scan(dir: &Path, prefix: &str, found: &mut BTreeMap<String, Custom>, problems: &mut Vec<String>) {
+fn scan(dir: &Path, prefix: &str, found: &mut BTreeMap<String, Custom>, problems: &mut Vec<Problem>) {
     for p in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).take(1000) {
         let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         if stem.is_empty() || !stem.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)) || stem.starts_with('.') {
@@ -91,7 +91,7 @@ fn scan(dir: &Path, prefix: &str, found: &mut BTreeMap<String, Custom>, problems
                 Ok(c) => {
                     found.insert(c.name.clone(), c);
                 }
-                Err(e) => problems.push(format!("{}: {e:#}", p.display())),
+                Err(e) => problems.push(Problem::of(format!("{}: {e:#}", p.display()), &e)),
             }
         }
     }
@@ -99,7 +99,7 @@ fn scan(dir: &Path, prefix: &str, found: &mut BTreeMap<String, Custom>, problems
 
 /// Every command for a directory. Later places win: built in, skills, the
 /// person's own, the project's.
-pub fn discover(rt: &Runtime, workspace: &Path) -> (Vec<Custom>, Vec<String>) {
+pub fn discover(rt: &Runtime, workspace: &Path) -> (Vec<Custom>, Vec<Problem>) {
     let mut found: BTreeMap<String, Custom> = BUILT_IN
         .iter()
         .map(|(n, d, h, b)| {
