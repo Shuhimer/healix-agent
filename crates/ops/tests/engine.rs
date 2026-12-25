@@ -1154,6 +1154,75 @@ async fn an_alarm_outlasts_an_outage_and_then_takes_another_way() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_channel_that_never_answers_holds_up_only_itself() {
+    let d = dir();
+    let (good, got) = webhook(0).await;
+    // It takes every connection and says nothing.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!("http://{}/", l.local_addr().unwrap());
+    let taken = Arc::new(Mutex::new(vec![]));
+    let all = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            all.lock().unwrap().push(s);
+        }
+    });
+    let r = Rig::new(d.path(), &channels(d.path(), &silent, &good, "P4"));
+    let to = |channel: &str, severity, name: &str| {
+        r.ops.notify(healix_ops::notify::Message { channels: vec![channel.into()], ..alarm(severity, name) })
+    };
+    for n in 0..45 {
+        to("hook", "P2", &format!("old{n}"));
+    }
+    r.ops.run().unwrap();
+    until("the first try", async || (!taken.lock().unwrap().is_empty()).then_some(())).await;
+    to("boss", "P2", "fresh");
+    until("the other channel", async || (times(&got, "fresh") == 1).then_some(())).await;
+    assert_eq!(taken.lock().unwrap().len(), 1, "one message tries it, not all");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_that_fails_is_tried_with_one_message_and_then_takes_all() {
+    let d = dir();
+    let (url, got) = webhook(1).await;
+    let r = Rig::new(d.path(), &channel(d.path(), &url));
+    for n in 0..45 {
+        r.ops.notify(alarm("P2", &format!("old{n}")));
+    }
+    r.ops.run().unwrap();
+    until("a failure", async || (r.count("SELECT count(*) FROM notifications WHERE attempts>0") > 0).then_some(()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(got.lock().unwrap().is_empty(), "one message tries it, not twenty");
+    r.ops.notify(alarm("P1", "worse"));
+    // The one that failed waits for its own time.
+    until("all others", async || {
+        (r.count("SELECT count(*) FROM notifications WHERE status='delivered'") >= 45).then_some(())
+    })
+    .await;
+    let got = got.lock().unwrap();
+    let at = got.iter().position(|m| m["title"].as_str().unwrap().contains("worse"));
+    assert!(at.is_some_and(|n| n < 30), "the more severe one first: {at:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_that_waited_too_long_for_a_channel_take_another_way_together() {
+    let d = dir();
+    let (good, got) = webhook(0).await;
+    let cfg = format!("[notifications]\nmax_retries = 1\n{}", channels(d.path(), &dead().await, &good, "P0"));
+    let r = Rig::new(d.path(), &cfg);
+    for n in 0..20 {
+        r.ops.notify(alarm("P2", &format!("old{n}")));
+    }
+    r.ops.rt.db.exec("UPDATE notifications SET created_at=?1", [ago(25 * 3600)]).unwrap();
+    r.ops.notify(alarm("P2", "fresh"));
+    r.ops.run().unwrap();
+    until("the other way", async || (times(&got, "old") == 20).then_some(())).await;
+    assert_eq!(times(&got, "fresh"), 0);
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE channel='hook' AND status='pending'"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn channels_that_all_fail_do_not_tell_each_other_for_ever() {
     let d = dir();
     let cfg = format!("[notifications]\nmax_retries = 0\n{}", channels(d.path(), &dead().await, &dead().await, "P4"));
