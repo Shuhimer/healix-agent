@@ -1,16 +1,20 @@
 //! Messages to people. Stored first, then delivered with retries.
-use crate::{Ops, text};
+use crate::{Ops, lock, text};
 use anyhow::{Context, Result, bail};
 use healix_core::config::{ChannelConfig, ChannelKind, parse_severity};
 use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::secret::resolve;
-use healix_core::{Lang, brand, fmt_time, new_id, now, text as tx};
+use healix_core::{Lang, brand, fmt_time, new_id, now, parse_time, text as tx};
 use healix_platform::ExecSpec;
-use healix_storage::rusqlite::params;
+use healix_storage::rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long a serious message (P0 to P2) is tried, and the longest pause.
+const TRY_FOR: chrono::Duration = chrono::Duration::hours(24);
+const LONGEST_PAUSE: i64 = 900;
 
 #[derive(Debug, Clone, Default)]
 pub struct Message {
@@ -23,6 +27,22 @@ pub struct Message {
     pub dedup: String,
     /// Only these channels; empty means by severity.
     pub channels: Vec<String>,
+    /// How long `dedup` counts, if not as configured.
+    pub window: Option<Duration>,
+}
+
+/// What the database does not know of a message, because it could not be
+/// written.
+#[derive(Clone, Copy)]
+pub(crate) enum Held {
+    /// It has been sent and must not be sent again.
+    Sent,
+    /// It failed. The next attempt is not before this time.
+    Until(Instant),
+}
+
+fn pause(tries: u64) -> i64 {
+    5i64.saturating_mul(1 << tries.min(8)).min(LONGEST_PAUSE)
 }
 
 impl Ops {
@@ -50,7 +70,8 @@ impl Ops {
             json!({"severity": m.severity, "title": redact(&l.tf(m.title.0, &args)), "incident_id": m.incident}),
         );
         self.tell_hooks(m, &l.tf(m.title.0, &args), &body);
-        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(c.dedup_secs as i64));
+        let window = m.window.map_or(c.dedup_secs, |w| w.as_secs());
+        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(window as i64));
         for (name, ch) in &c.channels {
             let wanted = if m.channels.is_empty() {
                 level <= parse_severity(&ch.min_severity).unwrap_or(4)
@@ -101,13 +122,16 @@ impl Ops {
 
     pub(crate) async fn notification_engine(self: Arc<Self>) -> Result<()> {
         loop {
-            let due = self.rt.db.rows(
-                "SELECT * FROM notifications WHERE status='pending' AND next_attempt<=?1 ORDER BY severity, created_at LIMIT 20",
-                [now()],
+            let wait = lock(&self.held).len() as i64;
+            let mut due = self.rt.db.rows(
+                "SELECT * FROM notifications WHERE status='pending' AND next_attempt<=?1 ORDER BY severity, created_at LIMIT ?2",
+                params![now(), 20 + wait],
             )?;
+            due.retain(|n| !matches!(lock(&self.held).get(text(n, "id")), Some(Held::Until(t)) if *t > Instant::now()));
             // One slow channel must not hold up the others.
-            futures::future::join_all(due.iter().map(|n| self.deliver(n))).await;
-            if due.is_empty() {
+            let noted = futures::future::join_all(due.iter().map(|n| self.deliver(n))).await;
+            // Also after an error: trying again at once would not mend it.
+            if noted.iter().all(|n| !n) {
                 tokio::select! {
                     _ = self.stop.cancelled() => return Ok(()),
                     _ = self.outbox.notified() => {}
@@ -120,15 +144,23 @@ impl Ops {
         }
     }
 
-    async fn deliver(&self, n: &Value) {
+    /// Whether the outcome could be stored.
+    async fn deliver(&self, n: &Value) -> bool {
         let (id, channel) = (text(n, "id"), text(n, "channel"));
         let tries = n["attempts"].as_u64().unwrap_or(0) + 1;
-        let r = match self.rt.config.notifications.channels.get(channel) {
+        let known = self.rt.config.notifications.channels.get(channel);
+        let sent = matches!(lock(&self.held).get(id), Some(Held::Sent));
+        let r = match known {
+            _ if sent => Ok(()),
             Some(c) => match tokio::time::timeout(Duration::from_secs(30), self.send(c, n)).await {
                 Ok(r) => r,
                 Err(_) => Err(anyhow::anyhow!("no answer within 30s")),
             },
             None => Err(anyhow::anyhow!("the channel is no longer configured")),
+        };
+        let held = match r {
+            Ok(()) => Held::Sent,
+            Err(_) => Held::Until(Instant::now() + Duration::from_secs(pause(tries) as u64)),
         };
         let r = match r {
             Ok(()) => self.rt.db.exec(
@@ -136,20 +168,76 @@ impl Ops {
                 params![id, tries as i64, now()],
             ),
             Err(e) => {
-                let max = u64::from(self.rt.config.notifications.max_retries);
-                let status = if tries > max { "failed" } else { "pending" };
-                let wait = 5i64.saturating_mul(1 << tries.min(8)).min(900);
-                let next = fmt_time(chrono::Utc::now() + chrono::Duration::seconds(wait));
+                let over = known.is_none() || self.given_up(n, tries);
+                let next = fmt_time(chrono::Utc::now() + chrono::Duration::seconds(pause(tries)));
                 tracing::warn!(channel, tries, "notification not delivered: {e:#}");
-                self.rt.db.exec(
-                    "UPDATE notifications SET status=?2, attempts=?3, next_attempt=?4, last_error=?5 WHERE id=?1",
-                    params![id, status, tries as i64, next, redact(&format!("{e:#}"))],
-                )
+                self.rt.db.tx(|c| {
+                    if over && n["relayed"] != 1 && level(n) <= 2 {
+                        self.relay(c, n)?;
+                    }
+                    Ok(c.execute(
+                        "UPDATE notifications SET status=?2, attempts=?3, next_attempt=?4, last_error=?5 WHERE id=?1",
+                        params![id, if over { "failed" } else { "pending" }, tries as i64, next, redact(&format!("{e:#}"))],
+                    )?)
+                })
             }
         };
-        if let Err(e) = r {
-            tracing::error!("{e:#}");
+        match r {
+            Ok(_) => lock(&self.held).remove(id),
+            Err(e) => {
+                tracing::error!("what became of a notification cannot be stored: {e:#}");
+                lock(&self.held).insert(id.into(), held)
+            }
+        };
+        !matches!(lock(&self.held).get(id), Some(_))
+    }
+
+    /// An outage is often what an alarm is about, so serious ones are tried for
+    /// a day. Without any retries in the configuration there are none.
+    fn given_up(&self, n: &Value, tries: u64) -> bool {
+        let max = u64::from(self.rt.config.notifications.max_retries);
+        let old = || parse_time(text(n, "created_at")).is_none_or(|t| chrono::Utc::now() - t > TRY_FOR);
+        tries > max && (max == 0 || level(n) > 2 || old())
+    }
+
+    /// Tell those that another channel reaches. Which hear of it: the channels
+    /// for this severity, or any if there is none. A channel that had the
+    /// message itself hears only once a day that the other one is silent.
+    fn relay(&self, c: &Connection, n: &Value) -> Result<()> {
+        let from = text(n, "channel");
+        let others = || self.rt.config.notifications.channels.iter().filter(|(k, c)| *k != from && c.enabled);
+        let mut to: Vec<_> =
+            others().filter(|(_, c)| level(n) <= parse_severity(&c.min_severity).unwrap_or(4)).collect();
+        if to.is_empty() {
+            // The log reaches nobody who does not look.
+            to = others().collect();
+            to.sort_by_key(|(_, c)| matches!(c.kind, ChannelKind::Console));
+            to.truncate(1);
         }
+        for (name, ch) in to {
+            let has = |key: &str, since: &str| -> Result<bool> {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM notifications WHERE channel=?1 AND dedup_key=?2 AND created_at>=?3)",
+                    [name, key, since],
+                    |r| r.get(0),
+                )?)
+            };
+            let mut key = format!("undelivered:{}", text(n, "id"));
+            let near = parse_time(text(n, "created_at")).map(|t| fmt_time(t - chrono::Duration::minutes(5)));
+            if !text(n, "dedup_key").is_empty() && has(text(n, "dedup_key"), &near.unwrap_or_default())? {
+                key = format!("undelivered:{from}");
+            }
+            if has(&key, &fmt_time(chrono::Utc::now() - TRY_FOR))? {
+                continue;
+            }
+            let title = self.lang(ch).tf("notify.undelivered", &[("channel", from), ("title", text(n, "title"))]);
+            c.execute(
+                "INSERT INTO notifications(id,channel,severity,title,body,dedup_key,incident_id,next_attempt,created_at,relayed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,1)",
+                params![new_id("ntf"), name, text(n, "severity"), title, text(n, "body"), key, n["incident_id"].as_str(), now()],
+            )?;
+        }
+        Ok(())
     }
 
     pub async fn test_channel(&self, name: &str) -> Result<Value> {
@@ -240,6 +328,10 @@ impl Ops {
             }
         }
     }
+}
+
+fn level(n: &Value) -> u8 {
+    parse_severity(text(n, "severity")).unwrap_or(4)
 }
 
 /// URLs of chat services contain their credentials, so errors never show them.

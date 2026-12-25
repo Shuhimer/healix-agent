@@ -136,10 +136,7 @@ impl Ops {
         if let Some(why) = self.refusal(&a)? {
             self.move_to(&id, i, "refused", &why)?;
             if let Some(i) = i {
-                let v = self.find("incidents", i)?;
-                if v["escalated"] != 1 {
-                    self.escalate_one(&v, &why)?;
-                }
+                self.escalate_repair(i, &why)?;
             }
             return result(self);
         }
@@ -164,10 +161,7 @@ impl Ops {
         if let Some(i) = i
             && r["state"] != "succeeded"
         {
-            let v = self.find("incidents", i)?;
-            if v["escalated"] != 1 {
-                self.escalate_one(&v, &format!("{name}: {} {}", text(&r, "state"), text(&r, "detail")))?;
-            }
+            self.escalate_repair(i, &format!("{name}: {} {}", text(&r, "state"), text(&r, "detail")))?;
         }
         Ok(r)
     }
@@ -251,7 +245,7 @@ impl Ops {
         }
         self.move_to(id, i, "needs_attention", &format!("interrupted, and the resource is not well: {m}"))?;
         if let Some(i) = i {
-            self.escalate_one(&self.find("incidents", i)?, "a remediation was interrupted")?;
+            self.escalate_repair(i, "a remediation was interrupted")?;
         }
         Ok(())
     }

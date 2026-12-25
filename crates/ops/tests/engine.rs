@@ -1084,3 +1084,371 @@ async fn an_investigation_stays_where_the_monitor_of_the_agent_was_made() {
     })
     .await;
 }
+
+// ---- when nobody watches ----
+
+fn ago(secs: i64) -> String {
+    fmt_time(chrono::Utc::now() - chrono::Duration::seconds(secs))
+}
+/// Two channels: `hook`, and `boss`, which takes only what `least` allows.
+fn channels(d: &Path, hook: &str, boss: &str, least: &str) -> String {
+    let second = d.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    channel(d, hook)
+        + &channel(&second, boss)
+            .replace("channels.hook", "channels.boss")
+            .replace("type", &format!("min_severity = '{least}'\ntype"))
+}
+async fn dead() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}/hook-secret-path", l.local_addr().unwrap())
+}
+/// One round of the upkeep has ended.
+async fn upkept(r: &Rig) {
+    let n = r.count("SELECT count(*) FROM samples");
+    r.ops.run().unwrap();
+    until("upkeep", async || (r.count("SELECT count(*) FROM samples") > n).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+/// End this daemon, so that the next `Rig` is the one after a restart.
+async fn end(r: Rig) {
+    r.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+fn alarm(severity: &'static str, name: &str) -> healix_ops::notify::Message {
+    healix_ops::notify::Message {
+        severity,
+        title: ("notify.monitor", vec![("monitor", name.into())]),
+        body: format!("about {name}"),
+        dedup: name.into(),
+        ..Default::default()
+    }
+}
+fn times(got: &Mutex<Vec<Value>>, what: &str) -> usize {
+    got.lock().unwrap().iter().filter(|m| m["title"].as_str().unwrap().contains(what)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_outlasts_an_outage_and_then_takes_another_way() {
+    let d = dir();
+    let (good, got) = webhook(0).await;
+    let r = Rig::new(d.path(), &channels(d.path(), &dead().await, &good, "P0"));
+    r.ops.notify(alarm("P2", "serious"));
+    r.ops.notify(alarm("P3", "minor"));
+    // It has been tried for hours.
+    r.ops.rt.db.exec("UPDATE notifications SET attempts=40, created_at=?1", [ago(20 * 3600)]).unwrap();
+    r.ops.run().unwrap();
+    let row = |n: &str| r.ops.rt.db.row("SELECT * FROM notifications WHERE dedup_key=?1", [n]).unwrap().unwrap();
+    until("the minor one is given up", async || (row("minor")["status"] == "failed").then_some(())).await;
+    let s = until("another try", async || Some(row("serious")).filter(|s| s["attempts"] == 41)).await;
+    assert_eq!(s["status"], "pending", "{s}");
+    let next = healix_core::parse_time(s["next_attempt"].as_str().unwrap()).unwrap();
+    assert!(next <= chrono::Utc::now() + chrono::Duration::minutes(15), "{s}");
+    assert!(got.lock().unwrap().is_empty());
+    // After a day the other channel is told, although it wants only P0.
+    let sql = "UPDATE notifications SET created_at=?1, next_attempt=?1 WHERE dedup_key='serious'";
+    r.ops.rt.db.exec(sql, [ago(25 * 3600)]).unwrap();
+    until("another way", async || (times(&got, "serious") == 1).then_some(())).await;
+    assert_eq!(row("serious")["status"], "failed");
+    assert!(got.lock().unwrap()[0].to_string().contains("about serious"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_that_all_fail_do_not_tell_each_other_for_ever() {
+    let d = dir();
+    let cfg = format!("[notifications]\nmax_retries = 0\n{}", channels(d.path(), &dead().await, &dead().await, "P4"));
+    let r = Rig::started(d.path(), &cfg);
+    for n in ["one", "two", "three"] {
+        r.ops.notify(alarm("P0", n));
+    }
+    let open = "SELECT count(*) FROM notifications WHERE status='pending'";
+    until("all given up", async || {
+        (r.count("SELECT count(*) FROM notifications") > 6 && r.count(open) == 0).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Both had the messages, so each is told once that the other is silent.
+    assert_eq!((r.count("SELECT count(*) FROM notifications"), r.count(open)), (8, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_nobody_takes_is_repeated_but_not_by_a_restart() {
+    let d = dir();
+    let (url, got) = webhook(0).await;
+    let cfg = format!("[notifications]\nescalate_after_secs = 600\n{}", channel(d.path(), &url));
+    let r = Rig::new(d.path(), &cfg);
+    let new = json!({"title": "Payment fails", "severity": "P1", "service": "pay"});
+    let id = r.call("incident.create", new).await["id"].as_str().unwrap().to_string();
+    // A failed repair is told as well and is not that nobody has taken it.
+    r.ops.rt.db.exec("UPDATE incidents SET escalated=1, opened_at=?1", [ago(700)]).unwrap();
+    upkept(&r).await;
+    until("told", async || (times(&got, "Escalated") == 1).then_some(())).await;
+    end(r).await;
+    let r = Rig::new(d.path(), &cfg);
+    upkept(&r).await;
+    assert_eq!(times(&got, "Escalated"), 1, "a restart is no reason");
+    end(r).await;
+    let later = |r: &Rig, secs| r.ops.rt.db.exec("UPDATE incidents SET escalated_at=?1", [ago(secs)]).unwrap();
+    // Each pause is longer than the one before.
+    for (secs, told) in [(700, 1), (1300, 2)] {
+        let r = Rig::new(d.path(), &cfg);
+        later(&r, secs);
+        upkept(&r).await;
+        until("told again", async || (times(&got, "Escalated") >= told).then_some(())).await;
+        assert_eq!(times(&got, "Escalated"), told);
+        end(r).await;
+    }
+    let r = Rig::new(d.path(), &cfg);
+    r.call("incident.acknowledge", json!({"id": id})).await;
+    later(&r, 9000);
+    upkept(&r).await;
+    assert_eq!(times(&got, "Escalated"), 2, "somebody has taken it");
+}
+
+/// A command monitor that is well while `f` exists.
+fn watching(name: &str, f: &Path, on_event: &str) -> Value {
+    json!({"name": name, "check": {"type": "command", "command": exists(f)}, "interval_secs": 1, "failures": 1,
+        "cooldown_secs": 0, "severity": "P2", "on_event": on_event})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incident_closes_although_its_monitor_was_changed_meanwhile() {
+    let d = dir();
+    let f = d.path().join("well");
+    let r = Rig::started(d.path(), "");
+    let open = || r.count("SELECT count(*) FROM incidents WHERE status<>'resolved'");
+    let state = |n: i64| {
+        let open = &open;
+        async move { until("incidents", async || (open() == n).then_some(())).await }
+    };
+    r.monitor(watching("m", &f, "incident")).await;
+    state(1).await;
+    // Off for maintenance, repaired, and on again.
+    r.call("monitor.disable", json!({"name": "m"})).await;
+    std::fs::write(&f, "").unwrap();
+    r.call("monitor.enable", json!({"name": "m"})).await;
+    state(0).await;
+    std::fs::remove_file(&f).unwrap();
+    state(1).await;
+    r.call("monitor.update", json!({"name": "m", "spec": {"name": "n"}})).await;
+    r.health("n", "firing").await;
+    assert_eq!(open(), 1, "still the same problem");
+    std::fs::write(&f, "").unwrap();
+    state(0).await;
+    // The daemon ended after it had stored that all is well, and before the rest.
+    std::fs::remove_file(&f).unwrap();
+    state(1).await;
+    end(r).await;
+    std::fs::write(&f, "").unwrap();
+    let r = Rig::new(d.path(), "");
+    r.ops.rt.db.exec("UPDATE monitors SET state=json_set(state,'$.firing',json('false'))", []).unwrap();
+    r.ops.run().unwrap();
+    until("closed", async || (r.count("SELECT count(*) FROM incidents WHERE status<>'resolved'") == 0).then_some(()))
+        .await;
+    // Nobody will see the recovery any more. It stays for a person, and does
+    // not hide what a later monitor of that name finds.
+    std::fs::remove_file(&f).unwrap();
+    until("again", async || (r.count("SELECT count(*) FROM incidents WHERE status<>'resolved'") == 1).then_some(()))
+        .await;
+    let i = r.ops.incidents(false, None).unwrap().remove(0);
+    r.call("monitor.remove", json!({"name": "n"})).await;
+    let i = r.ops.incident(i["id"].as_str().unwrap()).unwrap();
+    assert!(i["status"] != "resolved" && i["timeline"].to_string().contains("removed"), "{i}");
+    r.monitor(watching("n", &f, "incident")).await;
+    until("its own", async || (r.count("SELECT count(*) FROM incidents WHERE status<>'resolved'") == 2).then_some(()))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lasting_problem_is_investigated_with_growing_pauses() {
+    let d = dir();
+    let f = d.path().join("well");
+    let r = Rig::started(d.path(), "[daemon]\ninvestigation_cooldown_secs = 0\n");
+    r.monitor(watching("m", &f, "investigate")).await;
+    let seen = || r.count("SELECT coalesce(max(occurrences),0) FROM incidents");
+    let prompts = || r.host.prompts.lock().unwrap().len();
+    let more = async || {
+        let n = seen();
+        until("it goes on", async || (seen() >= n + 2).then_some(())).await;
+    };
+    until("the first", async || (prompts() == 1).then_some(())).await;
+    more().await;
+    assert_eq!(prompts(), 1);
+    // Its history has become long.
+    let id = r.ops.incidents(false, None).unwrap()[0]["id"].as_str().unwrap().to_string();
+    for n in 0..100 {
+        r.ops.note(&id, "findings", "agent", &format!("{n} {}", "x".repeat(4000)), Value::Null).unwrap();
+    }
+    let back = |secs| r.ops.rt.db.exec("UPDATE incidents SET investigated_at=?1", [ago(secs)]).unwrap();
+    back(2 * 3600);
+    until("the second", async || (prompts() == 2).then_some(())).await;
+    let size = r.host.prompts.lock().unwrap()[1].text.len();
+    assert!(size < 60_000, "{size}");
+    back(2 * 3600);
+    more().await;
+    assert_eq!(prompts(), 2, "the pause has grown");
+    r.call("monitor.update", json!({"name": "m", "spec": {"severity": "P1"}})).await;
+    until("it is worse", async || (prompts() == 3).then_some(())).await;
+    r.ops.rt.db.exec("UPDATE incidents SET investigations=99", []).unwrap();
+    back(400 * 24 * 3600);
+    more().await;
+    assert_eq!(prompts(), 3, "there is a maximum");
+    let i = r.ops.incident(&id).unwrap();
+    assert!(i["timeline"].as_array().unwrap().iter().filter(|t| t["kind"] == "investigation").count() < 6, "{i}");
+    assert_eq!(r.count("SELECT count(*) FROM incidents"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_cannot_be_read_for_a_moment_loses_nothing() {
+    let d = dir();
+    let (log, aside) = (d.path().join("a.log"), d.path().join("aside"));
+    std::fs::write(&log, "old\n").unwrap();
+    let r = Rig::started(d.path(), "");
+    r.monitor(json!({"name": "log", "check": {"type": "log", "path": log}, "interval_secs": 1, "on_event": "record"}))
+        .await;
+    r.health("log", "ok").await;
+    // A directory can be opened as a file at most, and never read.
+    std::fs::rename(&log, &aside).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    r.health("log", "error").await;
+    std::fs::write(&aside, "old\nwritten meanwhile\n").unwrap();
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&aside, &log).unwrap();
+    until("the line", async || {
+        (r.count("SELECT count(*) FROM events WHERE message='written meanwhile'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE message='old'"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_cannot_be_written_multiplies_nothing_and_stops_nothing() {
+    let d = dir();
+    let (url, got) = webhook(0).await;
+    let cfg = format!(
+        "[storage]\nartifact_quota_mb = 0\n[notifications]\nescalate_after_secs = 1\n{}",
+        channel(d.path(), &url)
+    );
+    let r = Rig::new(d.path(), &cfg);
+    let refuse = |name: &str, what: &str| {
+        r.ops.rt.db.exec(&format!("CREATE TRIGGER {name} {what} BEGIN SELECT RAISE(ABORT,'full'); END"), []).unwrap();
+    };
+    let allow = |name: &str| r.ops.rt.db.exec(&format!("DROP TRIGGER {name}"), []).unwrap();
+    // Neither repeating alarms nor making room waits for the statistics.
+    let artifact = r.ops.rt.paths.artifacts().join("old");
+    std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    std::fs::write(&artifact, "x").unwrap();
+    refuse("no_samples", "BEFORE INSERT ON samples");
+    refuse("no_retention", "BEFORE DELETE ON samples");
+    r.ops.rt.db.exec("INSERT INTO events(id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at) VALUES('e','m','line','P4','x','x','recorded','2000','2000')", []).unwrap();
+    refuse("no_removal", "BEFORE DELETE ON events");
+    r.call("incident.create", json!({"title": "Payment fails", "severity": "P0"})).await;
+    r.ops.rt.db.exec("UPDATE incidents SET opened_at=?1", [ago(60)]).unwrap();
+    // The message is sent, and that cannot be noted.
+    refuse("no_note", "BEFORE UPDATE ON notifications");
+    r.ops.run().unwrap();
+    until("escalated", async || (times(&got, "Escalated") >= 1).then_some(())).await;
+    until("room", async || (!artifact.exists()).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((times(&got, "Escalated"), times(&got, "opened")), (1, 1));
+    allow("no_note");
+    until("noted", async || {
+        (r.count("SELECT count(*) FROM notifications WHERE status='delivered'") == 2).then_some(())
+    })
+    .await;
+    assert_eq!(got.lock().unwrap().len(), 2, "not sent again");
+    // The end of a run is stored as soon as that is possible.
+    refuse("no_end", "BEFORE UPDATE OF status ON schedule_runs");
+    r.call(
+        "schedule.create",
+        json!({"spec": {"name": "p", "when": {"every_secs": 600}, "action": {"type": "prompt", "prompt": "x"}}}),
+    )
+    .await;
+    r.call("schedule.run", json!({"name": "p"})).await;
+    until("it ran", async || (r.host.prompts.lock().unwrap().len() == 1).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    allow("no_end");
+    until("its end", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE status='completed'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_engine_leaves_runs_alone_that_still_run() {
+    let d = dir();
+    let ok = d.path().join("ok");
+    std::fs::write(&ok, "").unwrap();
+    let r = Rig::started(d.path(), &action("slow", &slow(&ok), &slow(&ok), ""));
+    r.call(
+        "schedule.create",
+        json!({"spec": {"name": "p", "when": {"every_secs": 600}, "action": {"type": "remediation", "action": "slow"}}}),
+    )
+    .await;
+    r.call("schedule.run", json!({"name": "p"})).await;
+    let db = &r.ops.rt.db;
+    db.exec("ALTER TABLE schedules RENAME TO away", []).unwrap();
+    until("the engine ended", async || (r.emitted("error") > 0).then_some(())).await;
+    db.exec("ALTER TABLE away RENAME TO schedules", []).unwrap();
+    until("the run ended", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE status<>'running'") == 1).then_some(())
+    })
+    .await;
+    let run = &r.call("schedule.runs", json!({"name": "p"})).await[0];
+    assert_eq!(run["status"], "completed", "{run}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blind_monitor_is_told_with_its_own_severity_and_again() {
+    let d = dir();
+    let (url, got) = webhook(0).await;
+    let cfg = channel(d.path(), &url).replace("type", "min_severity = 'P1'\ntype");
+    let r = Rig::started(d.path(), &cfg);
+    r.monitor(json!({"name": "m", "check": {"type": "command", "command": ["no-such-program-hx"]}, "interval_secs": 1, "severity": "P0"})).await;
+    until("told", async || (times(&got, "cannot check") == 1).then_some(())).await;
+    end(r).await;
+    let broken = |r: &Rig| r.count("SELECT json_extract(state,'$.broken') FROM monitors");
+    for (secs, told) in [(60, 1), (2 * 3600, 2), (2 * 3600, 2)] {
+        let r = Rig::new(d.path(), &cfg);
+        let sql = "UPDATE monitors SET state=json_set(state,'$.broken_told.at',?1)";
+        r.ops.rt.db.exec(sql, [ago(secs)]).unwrap();
+        // So that the same message is not left out as a repetition.
+        r.ops.rt.db.exec("UPDATE notifications SET created_at=?1", [ago(secs)]).unwrap();
+        let n = broken(&r);
+        r.ops.run().unwrap();
+        until("two more looks", async || (broken(&r) >= n + 2).then_some(())).await;
+        until("told", async || (times(&got, "cannot check") >= told).then_some(())).await;
+        assert_eq!(times(&got, "cannot check"), told, "after {secs}s");
+        end(r).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_of_a_monitor_are_written_only_when_they_change() {
+    let d = dir();
+    let dir_ = d.path().join("many");
+    std::fs::create_dir(&dir_).unwrap();
+    std::fs::write(dir_.join("a"), "").unwrap();
+    let r = Rig::started(d.path(), "");
+    r.monitor(json!({"name": "f", "check": {"type": "file", "path": dir_}, "interval_secs": 1, "on_event": "record"}))
+        .await;
+    let runs = |r: &Rig| r.count("SELECT coalesce(json_extract(state,'$.runs'),0) FROM monitors");
+    until("a look", async || (runs(&r) >= 1).then_some(())).await;
+    assert_eq!(r.count("SELECT json_extract(state,'$.files') IS NULL FROM monitors"), 1);
+    r.ops.rt.db.exec("CREATE TABLE written(n)", []).unwrap();
+    for on in ["INSERT", "UPDATE"] {
+        let sql = format!("CREATE TRIGGER w{on} AFTER {on} ON monitor_files BEGIN INSERT INTO written VALUES(1); END");
+        r.ops.rt.db.exec(&sql, []).unwrap();
+    }
+    let n = runs(&r);
+    until("more looks", async || (runs(&r) >= n + 2).then_some(())).await;
+    assert_eq!(r.count("SELECT count(*) FROM written"), 0);
+    end(r).await;
+    // What happens while the daemon is down is noticed.
+    std::fs::write(dir_.join("b"), "").unwrap();
+    let r = Rig::started(d.path(), "");
+    let e = until("the event", async || r.call("monitor.logs", json!({"name": "f"})).await.get(0).cloned()).await;
+    assert!(e["message"].as_str().unwrap().starts_with("created"), "{e}");
+    assert_eq!(r.count("SELECT count(*) FROM events"), 1);
+}

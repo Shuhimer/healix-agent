@@ -54,11 +54,14 @@ impl Host {
         Paths::under(&self.dir.path().join("home"))
     }
     pub async fn start(&self, mode: Mode) -> Arc<Server> {
+        self.start_in(Options { mode, safe_mode: false }).await
+    }
+    pub async fn start_in(&self, opts: Options) -> Arc<Server> {
         let paths = self.paths();
         paths.ensure().unwrap();
         let db = Db::open(&paths.database()).unwrap();
         let rt = Runtime::new(self.config.clone(), paths, db).unwrap();
-        Server::start(rt, Options { mode, safe_mode: false }).await.unwrap()
+        Server::start(rt, opts).await.unwrap()
     }
 }
 
