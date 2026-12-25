@@ -46,6 +46,14 @@ impl Db {
         let conn = Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
         if !existed {
             private(path)?;
+        } else {
+            // Any program of the account can open it to others. The files beside
+            // it get its permissions when they are made.
+            for end in ["", "-wal", "-shm"] {
+                let mut p = path.as_os_str().to_owned();
+                p.push(end);
+                let _ = private(Path::new(&p));
+            }
         }
         let db = Self::init(conn, path.into(), existed)?;
         if existed {
@@ -937,6 +945,22 @@ mod tests {
             std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         v.sort();
         v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_was_opened_to_others_is_closed_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("healix.db");
+        let first = Db::open(&p).unwrap();
+        first.set("k", "v").unwrap();
+        let files = ["healix.db", "healix.db-wal", "healix.db-shm"].map(|f| dir.path().join(f));
+        for f in &files {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let _second = Db::open(&p).unwrap();
+        assert_eq!(files.map(|f| f.metadata().unwrap().permissions().mode() & 0o777), [0o600; 3]);
     }
 
     #[test]

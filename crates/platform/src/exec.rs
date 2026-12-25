@@ -73,7 +73,7 @@ impl ExecSpec {
             if !elsewhere && crate::which(&self.program).is_none() {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
-            argv = l.wrap(&argv)?;
+            argv = l.wrap(&argv, None)?;
         }
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);

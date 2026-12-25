@@ -15,11 +15,14 @@ pub mod tools;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::Runtime;
+use healix_agent::sandbox::Sandbox;
 use healix_core::i18n::Said;
 use healix_core::now;
+use healix_platform::sandbox::real;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -80,6 +83,28 @@ pub(crate) fn text<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 impl Ops {
+    /// Where the agent works that does this, if it is one.
+    fn workspace_of(&self, by: &str) -> Result<Option<PathBuf>> {
+        let Some(session) = by.strip_prefix("agent:") else { return Ok(None) };
+        let row = self.rt.db.row("SELECT workspace FROM sessions WHERE id=?1", [session])?;
+        Ok(row.map(|r| text(&r, "workspace").into()))
+    }
+
+    /// The directory for a prompt that an agent leaves for later. It becomes the
+    /// workspace of another session, where commands may write. So with a sandbox
+    /// it is that of the agent, or this would be a way out. Not a directory in it
+    /// either, which does not have the settings of the project.
+    fn inside(&self, work: &Path, cwd: String) -> Result<String> {
+        if matches!(self.rt.policy.sandbox(Some(work)), Ok(Sandbox::Off)) {
+            return Ok(cwd);
+        }
+        let dir = healix_agent::tool::resolve(work, &cwd);
+        if !cwd.is_empty() && real(&dir) != real(work) {
+            bail!(Said::new("e.sandbox_elsewhere").with("path", dir.display()).with("workspace", work.display()));
+        }
+        Ok(work.to_string_lossy().into_owned())
+    }
+
     pub fn new(rt: Arc<Runtime>, host: Weak<dyn Host>, stop: CancellationToken) -> Arc<Self> {
         let me = Arc::new_cyclic(|me| Self {
             rt,

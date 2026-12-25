@@ -16,6 +16,11 @@ mod seatbelt;
 
 /// What a command and everything that it starts may do. Reading is allowed
 /// but for what is named here, writing only where it is named.
+///
+/// What opens something for writing is named without links ([`real`]). A name
+/// that has become a link since then opens nothing, because an earlier command
+/// may have made it. What closes something may be a link. Then it closes the
+/// link as well, or another command could take that away.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Limits {
     /// Directories and files that may be changed.
@@ -77,6 +82,32 @@ pub fn real(p: &Path) -> PathBuf {
     p
 }
 
+/// The links that a name leads over, each named without other links, and where
+/// it ends. As in [`real`], the last parts need not exist.
+pub fn links(p: &Path) -> (Vec<PathBuf>, PathBuf) {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.into());
+    let mut todo: Vec<PathBuf> = p.components().rev().map(|c| PathBuf::from(c.as_os_str())).collect();
+    let (mut at, mut links) = (PathBuf::new(), vec![]);
+    while let Some(c) = todo.pop() {
+        if c.as_os_str() == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&c);
+        match std::fs::read_link(&next) {
+            // More than any system follows: a circle, which ends nowhere.
+            Ok(_) if links.len() > 64 => break,
+            Ok(to) => {
+                links.push(next);
+                // An absolute one begins anew, because `join` does.
+                todo.extend(to.components().rev().map(|c| PathBuf::from(c.as_os_str())));
+            }
+            Err(_) => at = next,
+        }
+    }
+    (links, real(&at))
+}
+
 /// `Limits` with real names and without what cancels itself.
 #[derive(Debug)]
 struct Resolved {
@@ -89,27 +120,29 @@ struct Resolved {
 
 impl Limits {
     fn resolve(&self) -> Resolved {
-        let all = |l: &[PathBuf]| -> Vec<PathBuf> { l.iter().map(|p| real(p)).collect() };
-        let (own, no_write) = (all(&self.own), all(&self.no_write));
-        // What does not exist cannot be read either.
-        let hidden: Vec<PathBuf> = all(&self.no_read).into_iter().filter(|p| p.exists()).collect();
+        let mut links = vec![];
+        let mut closed = |l: &[PathBuf]| -> Vec<PathBuf> {
+            let ways = l.iter().map(|p| self::links(p));
+            ways.map(|(l, end)| (links.extend(l), end).1).collect()
+        };
+        let (own, no_write, mut hidden) = (closed(&self.own), closed(&self.no_write), closed(&self.no_read));
         let within = |p: &Path, l: &[PathBuf]| l.iter().any(|d| p.starts_with(d));
+        let opened = |l: &[PathBuf]| -> Vec<PathBuf> {
+            l.iter().filter(|p| p.exists() && real(p) == **p && !within(p, &no_write)).cloned().collect()
+        };
+        let (mut shared, private) = (opened(&self.write), opened(&self.private));
+        shared.retain(|p| !within(p, &own));
+        // What does not exist cannot be read. But a command could make it, and
+        // keep a way to what is written there later.
+        hidden.retain(|p| p.exists() || within(p, &shared) || within(p, &private));
         let inside = |root: &Path| -> Vec<PathBuf> {
             // What cannot be read cannot be moved to where it could be.
-            let closed = own.iter().chain(&no_write).chain(hidden.iter().filter(|d| *d != root));
+            let closed = own.iter().chain(&no_write).chain(&links).chain(hidden.iter().filter(|d| *d != root));
             closed.filter(|d| d.starts_with(root)).cloned().collect()
         };
-        let mut write = vec![];
-        for p in all(&self.write) {
-            if p.exists() && !within(&p, &own) && !within(&p, &no_write) {
-                write.push((p.clone(), inside(&p)));
-            }
-        }
-        for p in all(&self.private) {
-            if p.exists() && !within(&p, &no_write) {
-                write.push((p.clone(), inside(&p).into_iter().filter(|d| *d != p).collect()));
-            }
-        }
+        let mut write: Vec<_> = shared.iter().map(|p| (p.clone(), inside(p))).collect();
+        write.extend(private.iter().map(|p| (p.clone(), inside(p).into_iter().filter(|d| d != p).collect())));
+        let all = |l: &[PathBuf]| -> Vec<PathBuf> { l.iter().map(|p| real(p)).collect() };
         let read = all(&self.read).into_iter().filter(|p| p.exists() && !within(p, &hidden)).collect();
         Resolved { write, read, no_read: own.iter().chain(&hidden).cloned().collect() }
     }
@@ -139,11 +172,13 @@ impl Limits {
         linux::start(self, tty, start)
     }
 
-    /// The program and arguments that start `argv` with these limits.
+    /// The program and arguments that start `argv` with these limits. `tty` is
+    /// the terminal that it gets.
     #[cfg(target_os = "macos")]
-    pub(crate) fn wrap(&self, argv: &[String]) -> io::Result<Vec<String>> {
+    pub(crate) fn wrap(&self, argv: &[String], tty: Option<&Path>) -> io::Result<Vec<String>> {
         support().map_err(io::Error::other)?;
-        Ok(seatbelt::wrap(&self.resolve(), self.network, argv))
+        let why = |e: io::Error| io::Error::other(Said::new("e.sandbox_does_not_hold").with("why", e));
+        seatbelt::wrap(&self.resolve(), self.network, tty, argv).map_err(why)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

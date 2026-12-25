@@ -1,5 +1,6 @@
 //! The authority on what may run. The model proposes; this module decides.
 use crate::rules::{self, Rules};
+use crate::sandbox::Sandbox;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use healix_core::config::{Config, Profile};
 use healix_core::i18n::Said;
@@ -404,11 +405,18 @@ impl PolicyEngine {
         if let Some(r) = rules.denies(tool, a) {
             return deny(format!("the rule {r} forbids it"));
         }
-        // Before anybody is asked about a command that would not run.
-        if (!a.commands.is_empty() || a.script.is_some())
-            && let Err(e) = self.sandbox_with(Some(&rules.sandbox))
-        {
-            return deny(e.to_string());
+        // Before anybody is asked about a command that would not run. Where a
+        // command may have put a link, the workspace is not what it was either.
+        let command = !a.commands.is_empty() || a.script.is_some();
+        if command || !a.writes.is_empty() {
+            let refused = match self.sandbox_with(Some(&rules.sandbox)) {
+                Ok(Sandbox::On(_, t)) => self.limits(&t, Some(workspace)).err(),
+                Err(e) if command => Some(e),
+                _ => None,
+            };
+            if let Some(e) = refused {
+                return deny(e.to_string());
+            }
         }
         let low = risk <= Risk::R1 && a.writes.is_empty();
         if profile == Profile::ReadOnly && !low {

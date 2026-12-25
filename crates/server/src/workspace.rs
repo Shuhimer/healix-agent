@@ -96,7 +96,14 @@ impl Server {
         let d = dir.to_string_lossy().into_owned();
         // It is there before, because only this one may be written.
         std::fs::create_dir_all(&dir)?;
-        let git = |repo: &Path, args: &[&str]| git(self.rt.confine_own(spec(repo, args), repo, Some(&dir)));
+        let git = |repo: &Path, args: &[&str]| git(self.rt.confine_own(spec(repo, args), repo, Some(&dir))?);
+        // Whether git may run here at all is no answer to a question.
+        if let Err(e) = self.rt.confine_own(spec(repo, &[]), repo, Some(&dir)) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(
+                anyhow::Error::from(e).context(Said::new("e.creating_a_worktree_of").with("repo", repo.display()))
+            );
+        }
         let known = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
         let args: Vec<&str> =
             if known { vec!["worktree", "add", &d, branch] } else { vec!["worktree", "add", "-b", branch, &d] };
@@ -110,7 +117,8 @@ impl Server {
     /// Git state of a session's directory.
     pub fn workspace_status(&self, dir: &str) -> Value {
         let p = Path::new(dir);
-        let run = |a: &[&str]| git(self.rt.confine_own(spec(p, a), p, None)).ok();
+        // Where commands are refused there is no answer, but the reason in `sandbox`.
+        let run = |a: &[&str]| git(self.rt.confine_own(spec(p, a), p, None).ok()?).ok();
         let changes: Option<Vec<String>> =
             run(&["status", "--porcelain"]).map(|s| s.lines().take(200).map(String::from).collect());
         json!({"path": dir, "exists": p.is_dir(), "git": changes.is_some(), "dirty": changes.as_ref().map(Vec::len),

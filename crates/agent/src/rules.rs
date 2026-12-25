@@ -275,10 +275,11 @@ impl Rules {
         self.add(&deny, &ask, workspace)
     }
 
-    /// What was added by [`Rules::restrict`], as text.
+    /// What was added by [`Rules::restrict`], as text. Without what cannot be
+    /// used, or correcting it would not help.
     pub fn restrictions(&self) -> (Vec<String>, Vec<String>, Tighter) {
         let texts = |l: &[Rule]| l.iter().filter(|r| r.project).map(|r| r.text.clone()).collect();
-        (texts(&self.deny), texts(&self.ask), self.sandbox.clone())
+        (texts(&self.deny), texts(&self.ask), Tighter { unusable: vec![], ..self.sandbox.clone() })
     }
 
     pub fn add(&mut self, deny: &[String], ask: &[String], workspace: &Path) -> Result<(), String> {

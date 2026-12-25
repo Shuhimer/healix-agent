@@ -102,9 +102,82 @@ mod unix {
             "unix" => UnixStream::connect(&arg).is_ok(),
             "datagram" => UnixDatagram::pair().and_then(|(a, _)| a.send_to(b"x", &arg)).is_ok(),
             "pair" => UnixStream::pair().is_ok(),
+            "terminal" => std::fs::File::open("/dev/tty").is_ok(),
+            // Reading would wait for keys, so only whether it may be opened.
+            "keys" => std::fs::File::open(&arg).is_ok(),
+            "typing" => {
+                [("/dev/tty", 0), (arg.as_str(), 0), ("", 0), ("", 1), ("", 2)].iter().any(|(p, fd)| type_into(p, *fd))
+            }
+            #[cfg(target_os = "linux")]
+            "attribute" => {
+                use std::os::fd::AsRawFd;
+                let f = std::fs::File::open(&arg).unwrap();
+                // SAFETY: the name and the value end with a zero or have a length.
+                0 == unsafe { libc::fsetxattr(f.as_raw_fd(), c"user.x".as_ptr(), c"y".as_ptr().cast(), 1, 0) }
+            }
+            #[cfg(target_os = "linux")]
+            "flags" => {
+                use std::os::fd::AsRawFd;
+                let f = std::fs::File::open(&arg).unwrap();
+                // FS_IOC_SETFLAGS with FS_NODUMP_FL, which any owner may set.
+                let flags: libc::c_long = 0x40;
+                // SAFETY: the kernel reads one number.
+                0 == unsafe { libc::ioctl(f.as_raw_fd(), 0x4008_6602, &raw const flags) }
+            }
             w => panic!("{w}"),
         };
         println!("RESULT {ok}");
+    }
+
+    /// Type a character into a terminal, that of a path or one that is open.
+    fn type_into(path: &str, fd: i32) -> bool {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).ok();
+        if !path.is_empty() && file.is_none() {
+            return false;
+        }
+        let fd = file.as_ref().map_or(fd, |f| f.as_raw_fd());
+        // SAFETY: the kernel reads one character.
+        0 == unsafe { libc::ioctl(fd, libc::TIOCSTI as _, c"#".as_ptr()) }
+    }
+
+    /// Not a test by itself: a person's terminal, in which this program runs a
+    /// command that belongs to it but was not given it.
+    #[tokio::test]
+    async fn in_a_terminal() {
+        if std::env::var("SANDBOX_TERMINAL").is_err() {
+            return;
+        }
+        let mut e = env();
+        e.limits.network = true;
+        let tty = std::process::Command::new("tty").stdin(std::process::Stdio::inherit()).output().unwrap();
+        let tty = String::from_utf8(tty.stdout).unwrap().trim().to_string();
+        assert!(tty.starts_with("/dev/"), "{tty}");
+        assert!(std::fs::File::open("/dev/tty").is_ok(), "there is one");
+        for what in ["terminal", "keys", "typing"] {
+            assert!(!e.inside(what, &tty).await, "{what}");
+        }
+        for s in ["echo SEEN > /dev/tty".to_string(), format!("echo SEEN > {tty}")] {
+            e.fails(&s).await;
+        }
+        println!("TERMINAL CLOSED");
+    }
+
+    /// Only a program with a terminal can have one that is reached.
+    #[tokio::test]
+    async fn the_terminal_of_the_person_is_out_of_reach() {
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let mut spec = ExecSpec::new("", [""; 0]);
+        spec.env = vec![("SANDBOX_TERMINAL".into(), "1".into())];
+        spec.timeout = Duration::from_secs(60);
+        let argv = [me, "unix::in_a_terminal".into(), "--exact".into(), "--nocapture".into()];
+        let run = move || healix_platform::pty::run(&argv, "", &spec, &CancellationToken::new());
+        let o = tokio::task::spawn_blocking(run).await.unwrap().unwrap();
+        assert!(
+            o.text.contains("TERMINAL CLOSED") && !o.text.contains("SEEN\n") && o.exit_code == Some(0),
+            "{}",
+            o.text
+        );
     }
 
     #[tokio::test]
@@ -202,6 +275,161 @@ mod unix {
         // Forbidden wins over allowed.
         e.limits.no_write = vec![e.root.clone()];
         e.fails("echo x > free/y").await;
+    }
+
+    /// An earlier command may have put a link where something was open.
+    #[tokio::test]
+    async fn a_name_that_has_become_a_link_opens_nothing() {
+        let mut e = env();
+        std::fs::create_dir(e.root.join("ws/build")).unwrap();
+        e.limits.write.push(e.root.join("ws/build"));
+        e.works("echo x > build/a && rm -r build && ln -s ../other build").await;
+        for s in ["echo x > build/file", "echo x > ../other/new", "echo x > build/new"] {
+            e.fails(s).await;
+        }
+        e.works("rm build && mkdir build && echo x > build/a").await;
+        assert_eq!(e.read("other/file"), "PUBLIC");
+        assert_eq!(std::fs::read_dir(e.root.join("other")).unwrap().count(), 1);
+    }
+
+    /// What is closed by the name of a link stays closed without the link.
+    #[tokio::test]
+    async fn a_link_to_something_closed_stays_too() {
+        let mut e = env();
+        for (f, text) in [("ws/src/secret", "HIDDEN"), ("ws/free/real/key", "HIDDEN")] {
+            std::fs::create_dir_all(e.root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(e.root.join(f), text).unwrap();
+        }
+        symlink("src/secret", e.root.join("ws/link")).unwrap();
+        symlink("link", e.root.join("ws/second")).unwrap();
+        symlink("free/real", e.root.join("ws/dir")).unwrap();
+        e.limits.no_read = vec![e.root.join("ws/second"), e.root.join("ws/dir/key")];
+        let look = "cat link second dir/key src/secret free/real/key";
+        for s in [look, "rm second", "rm link", "ln -sf ../other/file link", "mv dir dir2", "rm dir", "mv link x"] {
+            e.fails(s).await;
+        }
+        let o = e.sh(look).await;
+        assert!(!o.stdout.contains("HIDDEN"), "{o:?}");
+        assert!(e.root.join("ws/dir").is_symlink() && e.root.join("ws/second").is_symlink());
+        // One that leads out of the workspace, from where nothing else is closed.
+        symlink("../../other/file", e.root.join("ws/free/out")).unwrap();
+        e.limits.no_read = vec![e.root.join("ws/free/out")];
+        for s in ["cat free/out", "rm free/out", "mv free/out src/", "cat ../other/file"] {
+            let o = e.sh(s).await;
+            assert!(!o.success() && !o.stdout.contains("PUBLIC"), "{s}: {o:?}");
+        }
+    }
+
+    /// Whoever makes it first could keep a way to what comes later.
+    #[tokio::test]
+    async fn what_is_closed_before_it_exists() {
+        let mut e = env();
+        e.limits.no_read = vec![e.root.join("ws/free/.env"), e.root.join("ws/free/conf/key"), e.root.join("nowhere/x")];
+        for s in [
+            "echo x > free/.env",
+            "echo x > src/x && ln src/x free/.env",
+            "ln -s ../src/x free/.env",
+            "mkdir free/.env",
+            "mkdir -p free/conf && echo x > free/conf/key",
+            "mv free free2",
+        ] {
+            e.fails(s).await;
+        }
+        if cfg!(target_os = "macos") {
+            // The disk takes them for one name.
+            e.fails("echo x > free/.ENV").await;
+        }
+        e.works("echo x > src/y").await;
+        std::fs::write(e.root.join("ws/free/.env"), "HIDDEN").unwrap();
+        let o = e.sh("cat free/.env").await;
+        assert!(!o.success() && !o.stdout.contains("HIDDEN"), "{o:?}");
+    }
+
+    /// The system knows how a name is written on the disk.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn another_spelling_is_closed_too() {
+        let mut e = env();
+        std::fs::write(e.root.join("ws/src/Secret"), "HIDDEN").unwrap();
+        e.limits.no_read = vec![e.root.join("WS/SRC/SECRET")];
+        if !e.root.join("WS").exists() {
+            return println!("NOT CHECKED: this disk tells small from capital letters");
+        }
+        for s in ["cat src/Secret", "cat SRC/SECRET", "mv src/Secret x"] {
+            let o = e.sh(s).await;
+            assert!(!o.success() && !o.stdout.contains("HIDDEN"), "{s}: {o:?}");
+        }
+    }
+
+    /// Landlock does not see what changes a file without opening it for writing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owners_flags_and_special_rights_of_files_stay() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let e = env();
+        let file = e.root.join("other/file");
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+        // On a system where an ordinary program can do it, so that this says something.
+        let outside = async |what: &str| {
+            let mut free = env();
+            free.root = e.root.clone();
+            let me = std::env::current_exe().unwrap();
+            let mut s = ExecSpec::new(me.to_string_lossy(), ["unix::inside", "--exact", "--nocapture"]);
+            let arg = e.root.join("own/key").to_string_lossy().into_owned();
+            s.env = vec![("SANDBOX_TRY".into(), what.into()), ("SANDBOX_ARG".into(), arg)];
+            s.run(&CancellationToken::new()).await.unwrap().stdout.contains("RESULT true")
+        };
+        for what in ["attribute", "flags"] {
+            if !outside(what).await {
+                println!("NOT CHECKED: this file system has no {what}");
+            }
+            assert!(!e.inside(what, &file.to_string_lossy()).await, "{what}");
+        }
+        std::fs::write(e.root.join("ws/f"), "x").unwrap();
+        let before = file.metadata().unwrap();
+        for f in ["../other/file", "f"] {
+            for s in ["chmod u+s", "chmod g+s", "chmod 6755", "chmod 2700", "chown 12345", "chgrp 12345"] {
+                e.fails(&format!("{s} {f}")).await;
+            }
+        }
+        let after = file.metadata().unwrap();
+        assert_eq!((before.uid(), before.gid(), before.mode()), (after.uid(), after.gid(), after.mode()));
+        if nix::unistd::geteuid().is_root() {
+            // Of the administrator only the files of his own account are left.
+            std::os::unix::fs::chown(&file, Some(12345), Some(12345)).unwrap();
+            for s in ["chmod 777", "chown 0:0", "touch -d 2001-01-01"] {
+                e.fails(&format!("{s} ../other/file")).await;
+            }
+            e.fails("setpriv --reuid=12345 --clear-groups chmod 777 ../other/file").await;
+        }
+        // Without this hardly any program works. SECURITY.md says so.
+        e.works("chmod 750 f && touch -d 2001-01-01 f && cp -a f g && cp -a src src2 && test -d src2").await;
+        e.works("mkdir -m 700 m && tar cf t.tar f m && mkdir out && tar xpf t.tar -C out && test -x out/f").await;
+        e.works("install -m 755 f h && mv h src/ && ln -s f l && cp -a l l2 && test -L l2").await;
+        if healix_platform::which("git").is_some() {
+            let who = "-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false";
+            e.works(&format!("git init -q r && cp f r/ && cd r && git add f && git {who} commit -q -m x && git gc -q"))
+                .await;
+        }
+    }
+
+    /// A program outside that may use no more time is ended.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn limits_of_programs_outside_stay() {
+        let e = env();
+        if healix_platform::which("prlimit").is_none() {
+            panic!("NOT RUN: there is no prlimit on this computer");
+        }
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let limits = || std::fs::read_to_string(format!("/proc/{}/limits", other.id())).unwrap();
+        let before = limits();
+        e.sh(&format!("prlimit --pid {} --cpu=1:1", other.id())).await;
+        let after = limits();
+        let _ = (other.kill(), other.wait());
+        assert_eq!(before, after);
+        // A program may limit itself, and look at others.
+        e.works("ulimit -n 64 && prlimit --core=0 true && prlimit --pid $$ --nofile").await;
     }
 
     #[tokio::test]

@@ -176,9 +176,17 @@ impl Ops {
         )
     }
 
+    fn keep_inside(&self, s: &mut Spec, by: &str) -> Result<()> {
+        if let (Action::Prompt { cwd, .. }, Some(work)) = (&mut s.action, self.workspace_of(by)?) {
+            *cwd = Some(self.inside(&work, cwd.take().unwrap_or_default())?).filter(|c| !c.is_empty());
+        }
+        Ok(())
+    }
+
     pub fn create_schedule(&self, spec: &Value, by: &str) -> Result<Value> {
         let mut s = Spec::parse(spec)?;
         s.created_by = by.into();
+        self.keep_inside(&mut s, by)?;
         if let Action::Remediation { action } = &s.action {
             self.known_action(Some(action))?;
         }
@@ -202,6 +210,7 @@ impl Ops {
         }
         let mut s = Spec::parse(&v)?;
         s.created_by = by.into();
+        self.keep_inside(&mut s, by)?;
         if let Action::Remediation { action } = &s.action {
             self.known_action(Some(action))?;
         }

@@ -11,8 +11,9 @@ use landlock::{
 };
 use nix::fcntl::{AT_FDCWD, OFlag, OpenHow, ResolveFlag, openat2};
 use seccompiler::{
-    BpfProgram, SeccompAction, SeccompCmpArgLen::Dword, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
-    TargetArch,
+    BpfProgram, SeccompAction,
+    SeccompCmpArgLen::{Dword, Qword},
+    SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
 };
 use std::collections::BTreeMap;
 use std::io;
@@ -56,7 +57,7 @@ pub fn probe() -> Result<Support, Said> {
     let abi = abi().ok_or_else(old)?;
     // An emulated kernel may accept everything and do nothing.
     let holds = in_thread(|| {
-        ruleset(abi).map_err(io::Error::other).and_then(|r| enter(r, &filter(false)?))?;
+        ruleset(abi).map_err(io::Error::other).and_then(|r| enter(r, &filters(false)?))?;
         let closed = |e: Option<io::Error>| e.is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
         Ok(closed(std::fs::File::open("/").err()) && closed(std::net::UdpSocket::bind("127.0.0.1:0").err()))
     });
@@ -79,29 +80,22 @@ pub fn start<T: Send>(l: &Limits, tty: Option<&Path>, start: impl FnOnce() -> T 
     in_thread(|| {
         let abi = abi().ok_or_else(|| io::Error::other("no Landlock"))?;
         let r = rules(&l.resolve(), abi, tty).map_err(why)?;
-        enter(r, &filter(l.network)?).map_err(why)?;
+        enter(r, &filters(l.network)?).map_err(why)?;
         Ok(start())
     })
 }
 
-/// Rights of the administrator that lead past the rest: to the memory of other
-/// programs, which Landlock leaves to who has these, and to the kernel.
-const TAKEN: [u32; 12] = [
-    12, // CAP_NET_ADMIN
-    13, // CAP_NET_RAW
-    16, // CAP_SYS_MODULE
-    17, // CAP_SYS_RAWIO
-    19, // CAP_SYS_PTRACE
-    21, // CAP_SYS_ADMIN
-    22, // CAP_SYS_BOOT
-    25, // CAP_SYS_TIME
-    27, // CAP_MKNOD
-    34, // CAP_SYSLOG
-    38, // CAP_PERFMON
-    39, // CAP_BPF
+/// What stays of the rights of an administrator. Everything else leads past the
+/// rest: to the memory, files and lives of other programs, which Landlock
+/// leaves to who has these rights, to other accounts, and to the kernel.
+const KEPT: [u32; 4] = [
+    1,  // CAP_DAC_OVERRIDE: a workspace may belong to somebody else. Landlock still decides.
+    10, // CAP_NET_BIND_SERVICE
+    11, // CAP_NET_BROADCAST
+    14, // CAP_IPC_LOCK
 ];
 
-/// Give up `TAKEN`, for this thread and what it starts.
+/// Give up all but `KEPT`, for this thread and what it starts.
 fn drop_rights() -> io::Result<()> {
     #[repr(C)]
     struct Header {
@@ -113,7 +107,9 @@ fn drop_rights() -> io::Result<()> {
         // SAFETY: these take numbers only.
         last(unsafe { libc::prctl(what, a, b, 0, 0) }.into())
     };
-    for c in TAKEN.map(libc::c_ulong::from) {
+    // Rights that a later kernel adds are among them.
+    let taken = || (0..64u32).filter(|c| !KEPT.contains(c));
+    for c in taken().map(libc::c_ulong::from) {
         // A kernel that does not know the right does not give it either.
         let there = prctl(libc::PR_CAPBSET_READ, c, 0).unwrap_or(0) == 1;
         // Without this an administrator would get it back with the next program.
@@ -127,7 +123,7 @@ fn drop_rights() -> io::Result<()> {
     // SAFETY: header and data have the form of version 3 of this call, and
     // process 0 is this thread.
     last(unsafe { libc::syscall(libc::SYS_capget, &raw mut h, now.as_mut_ptr()) })?;
-    for c in TAKEN {
+    for c in taken() {
         now[c as usize / 32].iter_mut().for_each(|set| *set &= !(1 << (c % 32)));
     }
     // SAFETY: as above. What is not permitted cannot be ambient.
@@ -136,13 +132,13 @@ fn drop_rights() -> io::Result<()> {
 }
 
 /// Limit this thread, for good.
-fn enter(r: RulesetCreated, filter: &BpfProgram) -> io::Result<()> {
+fn enter(r: RulesetCreated, filters: &[BpfProgram; 3]) -> io::Result<()> {
     drop_rights()?;
     let status = r.restrict_self().map_err(io::Error::other)?;
     if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
         return Err(io::Error::other("Landlock was not enforced completely"));
     }
-    seccompiler::apply_filter(filter).map_err(io::Error::other)
+    filters.iter().try_for_each(|f| seccompiler::apply_filter(f).map_err(io::Error::other))
 }
 
 fn rules(l: &Resolved, abi: ABI, tty: Option<&Path>) -> io::Result<RulesetCreated> {
@@ -227,10 +223,123 @@ fn carve(root: &Path, except: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+fn filters(network: bool) -> io::Result<[BpfProgram; 3]> {
+    // `openat2` hides from a filter what it is asked for. Programs that find it
+    // missing, as before Linux 5.6, use the older calls.
+    let missing = [libc::SYS_openat2];
+    // Attributes are more than names of a person's choice: access lists are among
+    // them. `install` and `cp` do without if the disk has none.
+    let without = [
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        libc::SYS_removexattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        463, // setxattrat
+        466, // removexattrat
+    ];
+    let all = |calls: &[i64]| calls.iter().map(|n| (*n, vec![])).collect();
+    Ok([program(all(&missing), libc::ENOSYS)?, program(all(&without), libc::ENOTSUP)?, filter(network)?])
+}
+
+/// These calls fail with this error, all others work.
+fn program(deny: BTreeMap<i64, Vec<SeccompRule>>, error: i32) -> io::Result<BpfProgram> {
+    #[cfg(target_arch = "x86_64")]
+    let deny = {
+        // The same calls by their second number (x32), where ioctl has its own.
+        const X32: i64 = 0x4000_0000;
+        let second = |n| if n == libc::SYS_ioctl { 514 } else { n } | X32;
+        let twice = |(n, rules): (i64, Vec<SeccompRule>)| [(second(n), rules.clone()), (n, rules)];
+        deny.into_iter().flat_map(twice).collect::<BTreeMap<_, _>>()
+    };
+    #[cfg(target_arch = "x86_64")]
+    let arch = TargetArch::x86_64;
+    #[cfg(target_arch = "aarch64")]
+    let arch = TargetArch::aarch64;
+    // Programs for another architecture (32 bit) are ended.
+    SeccompFilter::new(deny, SeccompAction::Allow, SeccompAction::Errno(error as u32), arch)
+        .and_then(TryInto::try_into)
+        .map_err(io::Error::other)
+}
+
+/// What changes a file without opening it for writing, so that Landlock does
+/// not see it. Changing the mode and the times stays possible, because hardly any
+/// program works without: only what gives a file the rights of its owner is
+/// refused.
+fn metadata(deny: &mut BTreeMap<i64, Vec<SeccompRule>>) -> Result<(), seccompiler::BackendError> {
+    use SeccompCmpOp::{MaskedEq, Ne};
+    let is = |n: u8, op, v: u32| SeccompCondition::new(n, Dword, op, v.into());
+    // Setuid and setgid, in the argument with this number. With `flags`, only
+    // if that has O_CREAT; otherwise the mode is whatever was there.
+    let modes = |mode: u8, flags: Option<u8>| -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+        let mut rules = vec![];
+        for bit in [libc::S_ISUID, libc::S_ISGID] {
+            let mut all = vec![is(mode, MaskedEq(bit.into()), bit)?];
+            if let Some(f) = flags {
+                let create = libc::O_CREAT as u32;
+                all.push(is(f, MaskedEq(create.into()), create)?);
+            }
+            rules.push(SeccompRule::new(all)?);
+        }
+        Ok(rules)
+    };
+    // Programs that copy files say again who owns them. That is no change.
+    let (user, group) = (nix::unistd::geteuid().as_raw(), nix::unistd::getegid().as_raw());
+    let owner = |at: u8| -> Result<Vec<SeccompRule>, seccompiler::BackendError> {
+        let other = |n, id| SeccompRule::new(vec![is(n, Ne, id)?, is(n, Ne, u32::MAX)?]);
+        Ok(vec![other(at, user)?, other(at + 1, group)?])
+    };
+    deny.insert(libc::SYS_fchown, owner(1)?);
+    deny.insert(libc::SYS_fchownat, owner(2)?);
+    deny.insert(libc::SYS_fchmod, modes(1, None)?);
+    deny.insert(libc::SYS_fchmodat, modes(2, None)?);
+    deny.insert(452, modes(2, None)?); // fchmodat2
+    deny.insert(libc::SYS_mknodat, modes(2, None)?);
+    deny.insert(libc::SYS_openat, modes(3, Some(2))?);
+    #[cfg(target_arch = "x86_64")]
+    {
+        deny.insert(libc::SYS_chown, owner(1)?);
+        deny.insert(libc::SYS_lchown, owner(1)?);
+        deny.insert(libc::SYS_chmod, modes(1, None)?);
+        deny.insert(libc::SYS_creat, modes(1, None)?);
+        deny.insert(libc::SYS_mknod, modes(1, None)?);
+        deny.insert(libc::SYS_open, modes(2, Some(1))?);
+    }
+    // file_setattr, and files by a number instead of a path.
+    for n in [469, libc::SYS_open_by_handle_at] {
+        deny.insert(n, vec![]);
+    }
+    Ok(())
+}
+
+/// Commands to a file or directory that is open for reading only, and that
+/// change it all the same.
+const CHANGING: [u32; 17] = [
+    0x4008_6602, // FS_IOC_SETFLAGS: can be neither changed nor deleted
+    0x4004_6602, // FS_IOC32_SETFLAGS
+    0x401c_5820, // FS_IOC_FSSETXATTR
+    0x4008_7602, // FS_IOC_SETVERSION
+    0x4004_7602, // FS_IOC32_SETVERSION
+    0x800c_6613, // FS_IOC_SET_ENCRYPTION_POLICY
+    0x4080_6685, // FS_IOC_ENABLE_VERITY: never written again
+    // Subvolumes of btrfs, which come and go like directories.
+    0x5000_9401, // SNAP_CREATE
+    0x5000_940e, // SUBVOL_CREATE
+    0x5000_940f, // SNAP_DESTROY
+    0x5000_9417, // SNAP_CREATE_V2
+    0x5000_9418, // SUBVOL_CREATE_V2
+    0x4008_941a, // SUBVOL_SETFLAGS
+    0x5000_943f, // SNAP_DESTROY_V2
+    0xc0c8_9425, // SET_RECEIVED_SUBVOL
+    libc::TIOCSTI as u32,
+    libc::TIOCLINUX as u32,
+];
+
 /// A list of what is refused. Everything else is a matter of Landlock.
 fn filter(network: bool) -> io::Result<BpfProgram> {
     let is = |n: u8, op, v: i64| SeccompCondition::new(n, Dword, op, v as u32 as u64);
-    let build = || -> Result<BpfProgram, seccompiler::BackendError> {
+    let build = || -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::BackendError> {
         use SeccompCmpOp::{Eq, MaskedEq, Ne};
         let mut deny: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         // Unix sockets lead to programs that would do things for the command
@@ -255,11 +364,18 @@ fn filter(network: bool) -> io::Result<BpfProgram> {
         );
         // It opens sockets past this list.
         deny.insert(libc::SYS_io_uring_setup, vec![]);
-        // Typing into the terminal in which this program runs.
-        let typing = [libc::TIOCSTI, libc::TIOCLINUX];
-        let typing: Vec<_> =
-            typing.into_iter().map(|t| SeccompRule::new(vec![is(1, Eq, t as i64)?])).collect::<Result<_, _>>()?;
-        deny.insert(libc::SYS_ioctl, typing.clone());
+        // Also typing into the terminal in which this program runs.
+        let changing = CHANGING.into_iter().map(|c| SeccompRule::new(vec![is(1, Eq, c.into())?]));
+        deny.insert(libc::SYS_ioctl, changing.collect::<Result<_, _>>()?);
+        metadata(&mut deny)?;
+        // Limits of another program: one of no time ends it. The number of a
+        // process may be its own, but nobody here can tell. Asking is allowed.
+        let others = vec![is(0, Ne, 0)?, SeccompCondition::new(2, Qword, Ne, 0)?];
+        deny.insert(libc::SYS_prlimit64, vec![SeccompRule::new(others)?]);
+        // The keys that the kernel keeps for the account.
+        for n in [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl] {
+            deny.insert(n, vec![]);
+        }
         // For the administrator, who could change the kernel itself.
         for n in [
             libc::SYS_init_module,
@@ -272,23 +388,9 @@ fn filter(network: bool) -> io::Result<BpfProgram> {
         ] {
             deny.insert(n, vec![]);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            // The same calls by their second number (x32), where ioctl has its own.
-            const X32: i64 = 0x4000_0000;
-            for (n, rules) in deny.clone() {
-                deny.insert(n | X32, rules);
-            }
-            deny.insert(514 | X32, typing);
-        }
-        #[cfg(target_arch = "x86_64")]
-        let arch = TargetArch::x86_64;
-        #[cfg(target_arch = "aarch64")]
-        let arch = TargetArch::aarch64;
-        // Programs for another architecture (32 bit) are ended.
-        SeccompFilter::new(deny, SeccompAction::Allow, SeccompAction::Errno(libc::EPERM as u32), arch)?.try_into()
+        Ok(deny)
     };
-    build().map_err(io::Error::other)
+    program(build().map_err(io::Error::other)?, libc::EPERM)
 }
 
 #[cfg(test)]
@@ -349,8 +451,31 @@ mod tests {
         let l = Resolved { write: vec![(d.join("ws"), vec![])], no_read: vec![], read: vec![] };
         let r = rules(&l, abi().expect("NOT RUN: no Landlock"), None).unwrap();
         in_thread(|| {
-            enter(r, &filter(false)?)?;
+            enter(r, &filters(false)?)?;
             assert!(std::fs::write(d.join("ws/x"), "x").is_err() && std::fs::write(d.join("outside/x"), "x").is_err());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn errno() -> i32 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    /// A file can also begin with the rights of its owner.
+    #[test]
+    fn no_file_is_made_with_the_rights_of_its_owner() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        let l = Resolved { write: vec![(d.clone(), vec![])], no_read: vec![], read: vec![] };
+        let r = rules(&l, abi().expect("NOT RUN: no Landlock"), None).unwrap();
+        in_thread(|| {
+            enter(r, &filters(false)?)?;
+            let make = |name: &str, mode| {
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(d.join(name)).is_ok()
+            };
+            assert!(make("plain", 0o755) && !make("user", 0o4755) && !make("group", 0o2755));
             Ok(())
         })
         .unwrap();
@@ -360,7 +485,7 @@ mod tests {
     #[test]
     fn the_filter_knows_all_calls() {
         in_thread(|| {
-            enter(ruleset(abi().expect("NOT RUN: no Landlock")).map_err(io::Error::other)?, &filter(false)?)?;
+            enter(ruleset(abi().expect("NOT RUN: no Landlock")).map_err(io::Error::other)?, &filters(false)?)?;
             let call = |n: i64, a: i64, b: i64| {
                 // SAFETY: calls that open or do nothing; the pointers are null.
                 let r = unsafe { libc::syscall(n, a, b, 0, 0) };
@@ -378,6 +503,35 @@ mod tests {
             // The upper half is ignored by the kernel, so it must not matter here.
             assert_eq!(call(libc::SYS_ioctl, 0, libc::TIOCSTI as i64 | 1 << 40), refused);
             assert_eq!(call(libc::SYS_bpf, 0, 0), refused);
+            for n in [libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl, libc::SYS_open_by_handle_at] {
+                assert_eq!(call(n, 0, 0), refused, "{n}");
+            }
+            for c in CHANGING {
+                assert_eq!(call(libc::SYS_ioctl, 0, c.into()), refused, "{c:x}");
+            }
+            for n in [libc::SYS_setxattr, libc::SYS_lremovexattr, 463, 466] {
+                assert_eq!(call(n, 0, 0), (-1, Some(libc::ENOTSUP)), "{n}");
+            }
+            assert_eq!(call(469, 0, 0), refused);
+            // As before Linux 5.6, so that programs use the calls that can be judged.
+            assert_eq!(call(libc::SYS_openat2, 0, 0), (-1, Some(libc::ENOSYS)));
+            // Of a file that is not open: refused before anybody looks for it.
+            let none = |r: (i64, Option<i32>)| r == (-1, Some(libc::EBADF));
+            for mode in [0o4755, 0o2755, 0o6000] {
+                assert_eq!(call(libc::SYS_fchmod, 999, mode), refused, "{mode:o}");
+            }
+            assert!(none(call(libc::SYS_fchmod, 999, 0o1777)));
+            let me = i64::from(nix::unistd::geteuid().as_raw());
+            assert_eq!(call(libc::SYS_fchown, 999, me + 1), refused);
+            // SAFETY: nothing is open with this number.
+            unsafe {
+                assert_eq!((libc::fchown(999, u32::MAX, u32::MAX), errno()), (-1, libc::EBADF));
+                assert_eq!((libc::fchown(999, me as u32, u32::MAX), errno()), (-1, libc::EBADF));
+                assert_eq!(
+                    (libc::fchown(999, u32::MAX, nix::unistd::getegid().as_raw() + 1), errno()),
+                    (-1, libc::EPERM)
+                );
+            }
             #[cfg(target_arch = "x86_64")]
             for n in [libc::SYS_socket, libc::SYS_io_uring_setup, 514] {
                 let second = if n == 514 { libc::TIOCSTI as i64 } else { 1 };

@@ -1242,7 +1242,7 @@
     ],
     "acceptance": [
       "With sandbox.enabled, commands of exec, shell, process_start and terminal write only in the workspace, a temporary directory and directories named by the person; children inherit it and cannot leave it",
-      "HEALIX's own settings, database and keys can be neither read nor changed by such a command",
+      "The contents of HEALIX's own settings, database and keys can be neither read nor changed by such a command. Exception on Linux, named in the limitations: permissions and times of files can be changed",
       "The network is closed or open as a whole by a setting",
       "Wanted but not available means that commands are refused with the reason, unless the person's own settings say otherwise",
       "The policy decides as before: risk classes, deny rules, R4, R5 and grants are the same with and without it",
@@ -1264,11 +1264,21 @@
       "crates/platform/tests/sandbox.rs::the_network_is_open_or_closed_as_a_whole",
       "crates/platform/tests/sandbox.rs::this_program_is_out_of_reach",
       "crates/platform/tests/sandbox.rs::exchanging_bytes_and_missing_programs",
+      "crates/platform/tests/sandbox.rs::a_name_that_has_become_a_link_opens_nothing",
+      "crates/platform/tests/sandbox.rs::a_link_to_something_closed_stays_too",
+      "crates/platform/tests/sandbox.rs::what_is_closed_before_it_exists",
+      "crates/platform/tests/sandbox.rs::another_spelling_is_closed_too",
+      "crates/platform/tests/sandbox.rs::owners_flags_and_special_rights_of_files_stay",
+      "crates/platform/tests/sandbox.rs::limits_of_programs_outside_stay",
+      "crates/platform/tests/sandbox.rs::the_terminal_of_the_person_is_out_of_reach",
       "crates/platform/src/sandbox/linux.rs::without_landlock_nothing_starts",
       "crates/platform/src/sandbox/linux.rs::everything_beside_what_is_excepted",
       "crates/platform/src/sandbox/linux.rs::a_link_in_place_of_a_directory_opens_nothing",
       "crates/platform/src/sandbox/linux.rs::the_filter_knows_all_calls",
+      "crates/platform/src/sandbox/linux.rs::no_file_is_made_with_the_rights_of_its_owner",
       "crates/platform/src/sandbox/seatbelt.rs::the_last_rule_forbids",
+      "crates/platform/src/sandbox/seatbelt.rs::what_a_profile_cannot_name_is_refused",
+      "crates/platform/src/sandbox/seatbelt.rs::terminals_are_closed_but_for_its_own",
       "crates/core/src/sandbox.rs::it_refuses_unless_somebody_says_otherwise",
       "crates/core/src/sandbox.rs::what_loosens_is_noted_and_what_protects_must_be_corrected",
       "crates/core/src/sandbox.rs::paths_are_written_as_there",
@@ -1288,8 +1298,19 @@
       "crates/agent/tests/sandbox.rs::temporary_files_are_private_and_do_not_pile_up",
       "crates/agent/tests/sandbox.rs::variables_with_credentials_can_be_kept_back",
       "crates/agent/tests/sandbox.rs::it_says_what_it_covers",
+      "crates/agent/tests/sandbox.rs::git_runs_without_limits_only_where_commands_do",
+      "crates/agent/tests/sandbox.rs::protection_that_a_project_wants_in_vain_is_an_error",
+      "crates/agent/tests/sandbox.rs::a_repository_whose_parts_became_links_opens_nothing",
+      "crates/agent/tests/sandbox.rs::a_directory_that_became_a_link_is_refused",
+      "crates/agent/tests/sandbox.rs::a_workspace_that_became_a_link_is_refused",
+      "crates/agent/tests/sandbox.rs::a_worktree_is_not_made_of_a_planted_repository",
+      "crates/agent/tests/sandbox.rs::what_is_left_for_later_keeps_the_limits_of_its_project",
       "crates/server/tests/sandbox.rs::worktrees_and_their_status_work_in_the_sandbox",
+      "crates/server/tests/sandbox.rs::broken_settings_of_a_project_do_not_free_git",
       "crates/ops/tests/engine.rs::monitors_of_the_agent_run_in_the_sandbox",
+      "crates/ops/tests/engine.rs::what_the_agent_leaves_for_later_keeps_the_sandbox_of_its_project",
+      "crates/core/src/paths.rs::what_was_opened_to_others_is_closed_at_the_start",
+      "crates/storage/src/lib.rs::a_database_that_was_opened_to_others_is_closed_again",
       "crates/core/src/foreign.rs::the_sandbox_is_taken_over_as_far_as_it_exists"
     ],
     "verify": [
@@ -1310,11 +1331,15 @@
       "Linux was tried on one kernel (6.18). Older ones were simulated by taking Landlock away; versions 3 to 6 of it were not tried",
       "On Linux nothing new can be made in a directory that directly contains something closed",
       "A network for some addresses only, autoAllowBashIfSandboxed and a way out for one command are left out",
-      "What a command leaves in the workspace, such as scripts or .git/hooks, can be run outside later"
+      "What a command leaves in the workspace, such as scripts or .git/hooks, can be run outside later",
+      "On Linux a command can change the permissions and times of every file of the account, also outside of the workspace and also of HEALIX's own database and settings, but not what is in them. HEALIX makes its own files private again at each start",
+      "What only the project asks for ends with a restart if a command has changed the settings of the project",
+      "The parts for macOS about terminals, spelling and the Keychain were written without a Mac: that TLS works without com.apple.SecurityServer was not tried"
     ],
     "evidence": [
       "Local Linux 6.18 x86_64 container as root, 2026-12-25: cargo test --workspace twice with 675 tests; the tests of crates/platform/tests/sandbox.rs with real programs, sockets, terminals and signals",
-      "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl"
+      "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl",
+      "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs"
     ]
   }
 ]

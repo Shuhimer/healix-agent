@@ -133,6 +133,7 @@ The operating system limits what commands of the agent can do, and everything th
     "enabled": true,
     "filesystem": {
       "allowWrite": ["~/.cargo", "~/.npm"],
+      "denyWrite": ["~/.cargo/bin", "~/.cargo/config.toml"],
       "denyRead": ["~/.npmrc", "~/.kube"]
     }
   },
@@ -145,6 +146,9 @@ directories from `allowWrite` and `permissions.additionalDirectories`. They can 
 everything but HEALIX's own files, known places of credentials and `denyRead`. They have no
 network unless `healix.execution.sandbox_network` is `true`; then they have all of it, but
 no Unix sockets, so `docker` and `ssh-agent` do not work. Neither does `sudo`.
+
+Open no directory from which programs are started, such as `~/.local/bin`: what a command puts there runs
+outside later, when you or a hook use its name. That is what `denyWrite` is for in the example.
 
 It needs Linux 6.2 or later with Landlock, or macOS. Nothing has to be installed. On Windows it is
 not available. `healix doctor` and `healix workspace status` say whether it works, where
@@ -172,18 +176,27 @@ Not supported:
 - Rules such as `Read(./.env)` in `permissions.deny` do not become limits of the sandbox. Add `denyRead`.
 
 A project can switch it on, and add `denyRead`, `denyWrite` and `credentials`, with paths from its root.
-It can neither switch it off nor open anything. What it has closed stays closed until HEALIX is restarted.
+It can neither switch it off nor open anything. What it has closed stays closed until HEALIX is restarted;
+commands can change these files, so what you rely on belongs in your own settings. If the sandbox is on
+and the project wants a protection that does not exist here, commands are refused until it is corrected.
+Its keys for the network have no effect.
 
 If something does not work inside:
 
 - **A command fails.** Its result says what the sandbox permitted. It cannot say whether that was the
   reason. `allowWrite` for caches in the home directory and `sandbox_network` for downloads help most often.
+- **"… leads over the link …".** The workspace or a directory from `allowWrite` or
+  `additionalDirectories` is behind a link that lies where commands can write, so one of them could have
+  made it. Nothing runs then. Name the place where the link leads to, or remove the link.
 - **On Linux nothing new can be made in a directory that directly contains something closed**, such as
-  the home directory as workspace, or a workspace with `denyRead` for `.env` in it. Files in
+  the home directory as workspace, or a workspace with `denyRead` for `.env`, whether that exists or not. Files in
   its other subdirectories are not affected. `healix workspace status` names these directories. Keep such files in a directory
   of their own.
 - **Commits in a subdirectory of a repository** need `allowWrite` for its `.git`. Linked worktrees
   can commit.
+- **Owners and special permissions, on Linux.** `chown` to somebody else, `chmod u+s` or `g+s`, access lists and
+  other attributes of files are refused, also for root. `cp -a`, `install`, git, cargo and npm work. For files of
+  others root needs `cp -r` instead of `cp -a`, and `tar --no-same-owner`.
 - **Devices** other than `/dev/null` and the like, and shared memory in `/dev/shm`, are closed.
 
 Commands that you type with `!` run inside too; use a terminal of your own for what needs more. Hooks,

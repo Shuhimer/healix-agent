@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use healix_agent::Runtime;
+use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::text;
 use healix_platform::ExecSpec;
@@ -188,16 +189,16 @@ impl Check {
     }
 
     /// Look once. `state` carries what must be remembered between looks.
-    /// `restricted` applies the network rules and the sandbox of the agent.
+    /// `origin` applies the network rules and the sandbox of the agent.
     pub async fn look(
         &self,
         rt: &Runtime,
         state: &mut Value,
         limit: Duration,
-        restricted: bool,
+        origin: Option<&Origin>,
         cancel: &CancellationToken,
     ) -> Outcome {
-        let work = self.look_inner(rt, state, limit, restricted, cancel);
+        let work = self.look_inner(rt, state, limit, origin, cancel);
         match tokio::time::timeout(limit + Duration::from_secs(5), work).await {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => Outcome::Broken(format!("{e:#}")),
@@ -210,7 +211,7 @@ impl Check {
         rt: &Runtime,
         state: &mut Value,
         limit: Duration,
-        restricted: bool,
+        origin: Option<&Origin>,
         cancel: &CancellationToken,
     ) -> Result<Outcome> {
         use Outcome::*;
@@ -223,8 +224,8 @@ impl Check {
                 };
                 let dir = if cwd.is_empty() { rt.paths.data_dir.clone() } else { PathBuf::from(cwd) };
                 spec = rt.limit(spec, &dir, Some(limit.as_secs().max(1)));
-                if restricted {
-                    spec = rt.confine_alone(spec)?;
+                if let Some(o) = origin {
+                    spec = rt.confine_later(spec, o)?;
                 }
                 let o = spec.run(cancel).await?;
                 let all = text::strip_ansi(&format!("{}\n{}", o.stdout, o.stderr));
@@ -286,7 +287,7 @@ impl Check {
             }
             Self::Http { url, status, contains, headers } => {
                 let url = reqwest::Url::parse(url)?;
-                let client = if restricted {
+                let client = if origin.is_some() {
                     healix_agent::tools::checked_client(&rt.config, &url).await?
                 } else {
                     healix_providers::http_client().redirect(reqwest::redirect::Policy::limited(5)).build()?

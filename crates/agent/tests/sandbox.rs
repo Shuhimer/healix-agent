@@ -115,7 +115,7 @@ async fn wanted_but_missing_means_refused_before_anybody_is_asked() {
     assert!(e.asked().is_empty() && !e.ws().join("made").exists());
     // Also for who comes past the policy.
     let spec = || ExecSpec::new("touch", ["made"]);
-    assert!(e.rt.confine(spec(), &e.ws(), "s").is_err() && e.rt.confine_alone(spec()).is_err());
+    assert!(e.rt.confine(spec(), &e.ws(), "s").is_err() && e.rt.confine_later(spec(), &Default::default()).is_err());
     assert_eq!(e.rt.policy.sandbox_status(Some(&e.ws()))["state"], "refused");
     // Files are a matter of the policy, not of the sandbox.
     let e = env(&[json!({"name": "write", "arguments": {"path": "x", "content": "y"}})], on(), json!({}));
@@ -141,9 +141,61 @@ async fn a_person_may_prefer_no_sandbox_to_no_commands() {
     assert!(e.go().await[0].contains("DENIED") && !e.ws().join("made").exists());
 }
 
+/// git runs what the settings of a repository name, so it is a command as well.
+#[tokio::test]
+async fn git_runs_without_limits_only_where_commands_do() {
+    let git = |e: &Env| e.rt.confine_own(ExecSpec::new("git", ["status"]), &e.ws(), None).map(|s| s.sandbox.is_some());
+    let e = env(&[], on(), json!({}));
+    assert!(e.rt.policy.sandbox_support.set(missing).is_ok());
+    assert!(git(&e).is_err(), "wanted and not there");
+    let e = env(&[], json!({"enabled": true, "failIfUnavailable": false}), json!({}));
+    assert!(e.rt.policy.sandbox_support.set(missing).is_ok());
+    assert!(!git(&e).unwrap());
+    // The settings of the project, which a command can write.
+    for (sandbox, text) in [(on(), "{"), (json!({}), "{"), (json!({}), r#"{"sandbox": {"enabled": "x"}}"#)] {
+        let e = env(&[], sandbox.clone(), json!({}));
+        std::fs::create_dir(e.ws().join(".claude")).unwrap();
+        std::fs::write(e.ws().join(".claude/settings.json"), text).unwrap();
+        let why = git(&e).unwrap_err().to_string();
+        assert!(why.contains("settings of the project"), "{sandbox} {text}: {why}");
+        assert_eq!(e.rt.policy.sandbox_status(Some(&e.ws()))["state"], "refused");
+    }
+    assert!(!git(&env(&[], json!({}), json!({}))).unwrap());
+}
+
+/// The person has switched it on, and the project relies on something that
+/// does not exist here.
+#[tokio::test]
+async fn protection_that_a_project_wants_in_vain_is_an_error() {
+    let calls = [sh("echo x > made")];
+    let bad = json!({"sandbox": {"filesystem": {"denyRead": ["**/*.pem"]}}}).to_string();
+    let run = async |sandbox: Value, project: &str| {
+        let e = env(&calls, sandbox, json!({}));
+        if cfg!(windows) {
+            let here = || Ok(healix_platform::sandbox::Support { means: "x", signals: true, devices: true });
+            assert!(e.rt.policy.sandbox_support.set(here).is_ok());
+        }
+        std::fs::create_dir(e.ws().join(".claude")).unwrap();
+        std::fs::write(e.ws().join(".claude/settings.json"), project).unwrap();
+        let r = e.go().await.remove(0);
+        (e, r)
+    };
+    let (e, r) = run(on(), &bad).await;
+    assert!(r.contains("DENIED") && r.contains("*.pem") && !e.ws().join("made").exists(), "{r}");
+    assert!(e.asked().is_empty());
+    // Once it is corrected it works, without a new start.
+    std::fs::write(e.ws().join(".claude/settings.json"), r#"{"sandbox": {"filesystem": {"denyRead": ["a.pem"]}}}"#)
+        .unwrap();
+    assert!(e.rt.policy.sandbox(Some(&e.ws())).is_ok());
+    // Nobody wants a sandbox, so nothing is said about it.
+    let (e, r) = run(json!({}), &bad).await;
+    assert!(e.ws().join("made").exists(), "{r}");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[tokio::test]
     async fn commands_write_only_in_the_workspace() {
@@ -317,6 +369,160 @@ mod unix {
         assert!(!repo.join(".git/hooks/post-commit").exists() && !trees.join("beside/f").exists(), "{r:?}");
     }
 
+    /// The same settings and files after a new start of the program.
+    fn again(e: Env) -> Env {
+        let text = std::fs::read_to_string(e.rt.paths.config_file()).unwrap();
+        let c = settings::parse(&text, &e.rt.paths.config_file()).unwrap();
+        let rt = Runtime::new(c, e.rt.paths.clone(), Db::open(&e.rt.paths.database()).unwrap()).unwrap();
+        Env { rt, ..e }
+    }
+    async fn run(e: &Env, dir: &Path, c: &str) -> Result<bool, Said> {
+        let mut s = ExecSpec::new("sh", ["-c", c]);
+        s.cwd = Some(dir.into());
+        Ok(e.rt.confine(s, dir, "s")?.run(&CancellationToken::new()).await.unwrap().success())
+    }
+
+    /// A session in the repository itself can write where one in a linked
+    /// worktree finds the objects.
+    #[tokio::test]
+    async fn a_repository_whose_parts_became_links_opens_nothing() {
+        needed();
+        let e = env(&[], on(), json!({}));
+        let repo = e.root.join("other/repo");
+        repository(&repo);
+        let tree = e.rt.paths.worktrees().join("mine");
+        git(&repo, &["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()]);
+        let out = e.root.join("other").display().to_string();
+        let commit = "echo $$ > f && git add f && git commit -q -m x";
+        assert!(run(&e, &tree, commit).await.unwrap());
+        for part in ["objects", "refs", "logs"] {
+            let swap = format!("mv .git/{part} .git/old && ln -s {out} .git/{part}");
+            assert!(run(&e, &repo, &swap).await.unwrap(), "{part}");
+            assert!(!run(&e, &tree, &format!("echo x > {out}/from-{part}")).await.unwrap());
+            assert!(!run(&e, &tree, &format!("echo x > {out}/file")).await.unwrap());
+            assert!(run(&e, &repo, &format!("rm .git/{part} && mv .git/old .git/{part}")).await.unwrap());
+        }
+        assert!(run(&e, &tree, commit).await.unwrap(), "as before");
+        assert_eq!(std::fs::read_to_string(e.root.join("other/file")).unwrap(), "PUBLIC");
+        assert_eq!(std::fs::read_dir(e.root.join("other")).unwrap().count(), 2);
+    }
+
+    /// What a person has opened lies where commands can write, and one of them
+    /// puts something else there. Also when the program is started again.
+    #[tokio::test]
+    async fn a_directory_that_became_a_link_is_refused() {
+        needed();
+        let first = env(&[], on(), json!({}));
+        let (ws, root) = (first.ws(), first.root.clone());
+        std::fs::create_dir_all(ws.join("build/deep")).unwrap();
+        let mut doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(first.rt.paths.config_file()).unwrap()).unwrap();
+        doc["sandbox"]["filesystem"] = json!({"allowWrite": [ws.join("build/deep")]});
+        doc["permissions"] = json!({"additionalDirectories": [ws.join("more")]});
+        std::fs::write(first.rt.paths.config_file(), doc.to_string()).unwrap();
+        let e = again(first);
+        let write = "echo x > build/deep/x";
+        assert!(run(&e, &ws, write).await.unwrap());
+        for (swap, back) in [
+            ("mv build old && ln -s ../other build", "rm build && mv old build"),
+            ("mv build/deep old && ln -s ../../other build/deep", "rm build/deep && mv old build/deep"),
+            ("ln -s ../other more", "rm more"),
+        ] {
+            assert!(run(&e, &ws, swap).await.unwrap(), "{swap}");
+            let look = |e: &Env| {
+                let mut s = ExecSpec::new("sh", ["-c", "echo x > ../other/new; echo x > ../other/file"]);
+                s.cwd = Some(ws.clone());
+                e.rt.confine(s, &ws, "s").map(|_| ()).unwrap_err().to_string()
+            };
+            let why = look(&e);
+            assert!(why.contains("link") && why.contains("other"), "{why}");
+            assert_eq!(e.rt.policy.sandbox_status(Some(&ws))["state"], "refused");
+            assert!(e.rt.confine_own(ExecSpec::new("git", ["status"]), &ws, None).is_err());
+            // Another process, which has only the database.
+            let c = e.rt.config.clone();
+            let other = Runtime::new(c, e.rt.paths.clone(), Db::open(&e.rt.paths.database()).unwrap());
+            assert!(other.unwrap().confine(ExecSpec::new("true", [""; 0]), &ws, "s").is_err(), "{swap}");
+            // The person puts it right.
+            let o = std::process::Command::new("sh").args(["-c", back]).current_dir(&ws).status().unwrap();
+            assert!(o.success());
+            assert!(run(&e, &ws, "true").await.unwrap());
+        }
+        assert_eq!(std::fs::read_dir(root.join("other")).unwrap().count(), 1);
+    }
+
+    /// One session works in a directory of the workspace of another.
+    #[tokio::test]
+    async fn a_workspace_that_became_a_link_is_refused() {
+        needed();
+        let calls = [json!({"name": "write", "arguments": {"path": "new", "content": "y"}}), sh("echo x > new2")];
+        let e = env(&calls, on(), json!({}));
+        let (ws, sub) = (e.ws(), e.ws().join("sub"));
+        std::fs::create_dir(&sub).unwrap();
+        assert!(run(&e, &sub, "echo x > a").await.unwrap());
+        assert!(run(&e, &ws, "rm -r sub && ln -s ../other sub").await.unwrap());
+        // The other session is gone, and the program was started again.
+        let e = again(e);
+        assert!(run(&e, &sub, "echo x > file").await.is_err());
+        // Tools for files would take what the link leads to for the workspace.
+        let r = e.go_in(&sub).await;
+        assert!(r.len() == 2 && r.iter().all(|r| r.contains("DENIED") && r.contains("link")), "{r:?}");
+        assert!(e.asked().is_empty());
+        assert_eq!(std::fs::read_dir(e.root.join("other")).unwrap().count(), 1);
+        // A link that no command could make is the person's own way of naming it.
+        symlink(e.root.join("ws"), e.root.join("short")).unwrap();
+        assert!(run(&e, &e.root.join("short"), "echo x > b").await.unwrap() && ws.join("b").exists());
+    }
+
+    /// git takes the first `.git` upwards, and so does what is opened for it.
+    #[tokio::test]
+    async fn a_worktree_is_not_made_of_a_planted_repository() {
+        needed();
+        let e = env(&[], on(), json!({}));
+        let ws = e.ws();
+        repository(&ws);
+        for d in ["sub", "odd", "deep/er"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        symlink(e.root.join("other"), ws.join("sub/.git")).unwrap();
+        std::fs::write(ws.join("odd/.git"), format!("gitdir: {}\n", e.root.join("other").display())).unwrap();
+        let new = e.rt.paths.worktrees().join("w");
+        std::fs::create_dir_all(&new).unwrap();
+        let of = |d: &str| e.rt.confine_own(ExecSpec::new("git", ["x"]), &ws.join(d), Some(&new));
+        for d in ["sub", "odd"] {
+            assert!(of(d).unwrap_err().to_string().contains(".git"), "{d}");
+        }
+        assert_eq!(of("deep/er").unwrap().sandbox.unwrap().write, [ws.join(".git")]);
+    }
+
+    /// A command that a person has allowed is there, and its session is gone.
+    #[tokio::test]
+    async fn what_is_left_for_later_keeps_the_limits_of_its_project() {
+        needed();
+        let e = env(&[], json!({}), json!({}));
+        std::fs::create_dir(e.ws().join(".claude")).unwrap();
+        let file = e.ws().join(".claude/settings.json");
+        let p = json!({"sandbox": {"enabled": true, "filesystem": {"denyRead": [e.root.join("other")]}}});
+        std::fs::write(&file, p.to_string()).unwrap();
+        let from = sandbox::Origin { workspaces: vec![e.ws()], sandbox: false };
+        let look = async |rt: &Runtime, o: &sandbox::Origin| {
+            let c = format!("cat {0}/other/file; echo x > {0}/other/new", e.root.display());
+            let s = rt.confine_later(ExecSpec::new("sh", ["-c", &c]), o)?;
+            Ok::<_, Said>(s.run(&CancellationToken::new()).await.unwrap().stdout)
+        };
+        assert_eq!(look(&e.rt, &from).await.unwrap(), "");
+        // Nothing of the workspace is open for it.
+        let s = e.rt.confine_later(ExecSpec::new("true", [""; 0]), &from).unwrap();
+        assert!(s.sandbox.unwrap().write.is_empty());
+        std::fs::write(&file, "{").unwrap();
+        assert!(look(&e.rt, &from).await.is_err());
+        // The project is gone and the program was started again.
+        std::fs::remove_file(&file).unwrap();
+        let rt = Runtime::new(e.rt.config.clone(), e.rt.paths.clone(), e.rt.db.clone()).unwrap();
+        let from = sandbox::Origin { sandbox: true, ..from };
+        assert_eq!(look(&rt, &from).await.unwrap(), "PUBLIC");
+        assert!(!e.root.join("other/new").exists());
+    }
+
     /// The file that names the repository belongs to the workspace.
     #[tokio::test]
     async fn a_forged_link_to_a_repository_opens_nothing() {
@@ -354,7 +560,7 @@ mod unix {
         git(&ws, &["config", "core.fsmonitor", &planted]);
         let mut s = ExecSpec::new("git", ["status", "--porcelain"]);
         s.cwd = Some(ws.clone());
-        let s = e.rt.confine_own(s, &ws, None);
+        let s = e.rt.confine_own(s, &ws, None).unwrap();
         let o = s.run(&CancellationToken::new()).await.unwrap();
         assert!(o.success(), "{o:?}");
         assert!(!e.root.join("other/planted").exists() && !ws.join("planted").exists());

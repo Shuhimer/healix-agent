@@ -2174,3 +2174,6 @@
 "sandbox.temporary" = "a temporary directory of its own"
 "doctor.check.sandbox" = "sandbox"
 "label.Sandbox" = "Sandbox"
+"e.sandbox_link" = "{path} leads over the link {link} to {to}, and a command could have put that link there, so nothing runs. If you mean {to}, name it itself: in the settings, or as the directory of a new session"
+"e.sandbox_repository" = "git cannot make a worktree from here: {path}: {why}"
+"e.sandbox_elsewhere" = "{path} is not {workspace}: with the sandbox, work that the agent leaves for later stays in its own workspace"

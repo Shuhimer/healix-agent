@@ -110,7 +110,9 @@ impl Paths {
         self.data_dir.join("history.txt")
     }
 
-    /// Create every directory, private to the current user on Unix.
+    /// Create every directory, private to the current user on Unix. What is
+    /// there becomes private again: any program of the account can open it to
+    /// others, also one in the sandbox.
     pub fn ensure(&self) -> std::io::Result<()> {
         for dir in [
             &self.config_dir,
@@ -127,6 +129,12 @@ impl Paths {
             if !existed {
                 private(dir);
             }
+        }
+        // Others may have to pass through the first one, to a shared socket,
+        // and the directory of that is left to who opens it.
+        close(&self.config_dir, 0o066);
+        for p in [&self.data_dir, &self.cache_dir, &self.log_dir, &self.config_dir.join("settings.json")] {
+            close(p, 0o077);
         }
         Ok(())
     }
@@ -209,6 +217,20 @@ fn private(_dir: &Path) {
     }
 }
 
+/// Take these permissions away. Not through a link, whose target may be for
+/// others as well.
+fn close(_p: &Path, _bits: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(m) = std::fs::symlink_metadata(_p) else { return };
+        let mode = m.permissions().mode() & 0o7777;
+        if !m.is_symlink() && mode & _bits != 0 {
+            let _ = std::fs::set_permissions(_p, std::fs::Permissions::from_mode(mode & !_bits));
+        }
+    }
+}
+
 /// Replace a file atomically, readable only by its owner on Unix.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -227,6 +249,32 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every program of the account can change the permissions of its files.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_opened_to_others_is_closed_at_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(&d.path().join("home"));
+        p.ensure().unwrap();
+        let settings = p.config_dir.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let theirs = d.path().join("theirs");
+        std::fs::write(&theirs, "").unwrap();
+        let set = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for f in [&p.config_dir, &p.data_dir, &p.cache_dir, &p.log_dir, &p.runtime_dir, &settings, &theirs] {
+            set(f, 0o777);
+        }
+        p.ensure().unwrap();
+        assert_eq!([&p.data_dir, &p.cache_dir, &p.log_dir].map(|d| mode(d)), [0o700; 3]);
+        assert_eq!((mode(&settings), mode(&p.config_dir), mode(&p.runtime_dir)), (0o700, 0o711, 0o777));
+        std::fs::remove_file(&settings).unwrap();
+        std::os::unix::fs::symlink(&theirs, &settings).unwrap();
+        p.ensure().unwrap();
+        assert_eq!(mode(&theirs), 0o777, "a link leads to something else");
+    }
 
     #[test]
     fn what_an_earlier_version_left_moves_once() {

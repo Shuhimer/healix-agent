@@ -19,8 +19,8 @@ one that is there, and refuses when it is not.
 
 - Writing only in the workspace, a temporary directory of the session (`TMPDIR`),
   `permissions.additionalDirectories` and `sandbox.filesystem.allowWrite`.
-- HEALIX's own files (settings, database, logs, sockets, files that `file:` references name) are
-  neither readable nor writable, except the skills, which are readable. Of the worktrees only
+- HEALIX's own files (settings, database, logs, sockets, files that `file:` references name) can be
+  neither read nor changed (on Linux but for their permissions and times, see below), except the skills, which are readable. Of the worktrees only
   that of the session is open.
 - The usual places of credentials (`~/.ssh`, `~/.aws` …) are closed, as in Claude Code, unless
   `credentials.preset` is `none`. Everything else is readable.
@@ -53,9 +53,19 @@ itself, starts the program and ends. So the rest of HEALIX is not limited, no co
   there is tried in a thread, not read from the version of the kernel. Version 5 (6.10) adds commands to
   devices, version 6 (6.12) signals to programs outside. What is missing is told.
 - seccomp refuses sockets, `io_uring` (which opens some past it), typing into a terminal
-  (`TIOCSTI`) and calls that change the kernel; on x86_64 also by their x32 numbers. Programs for
+  (`TIOCSTI`), limits of other programs (`prlimit`, which can end them), the keys that the kernel
+  keeps, and calls that change the kernel; on x86_64 also by their x32 numbers. Programs for
   32 bit are ended.
-- An administrator gives up the rights that lead past this, such as reading the memory of others.
+- Landlock does not see what changes a file without opening it for writing. seccomp refuses another owner, the
+  setuid and setgid bits, attributes, flags such as "immutable", and subvolumes of btrfs. `openat2` hides its
+  arguments from a filter, so it seems to be missing, as before Linux 5.6.
+- **Permissions and times stay changeable, for every file of the account.** A filter sees the address of a path and not
+  the path, and `cp`, `tar`, `git`, `cargo` and every installer call `chmod`. So a command can lock a person out of a
+  file elsewhere or open it to other accounts. It cannot read or change what is in it. HEALIX makes its own
+  directories, `settings.json` and database private again at each start.
+- An administrator keeps four rights: to use files of others, where Landlock permits it, low ports,
+  broadcasts and locked memory. Without the others he cannot read the memory of others, become
+  another account, or change files that belong to one.
 
 **Not bubblewrap.** It hides better, because what is closed does not exist inside. But it
 has to be installed, and it needs user namespaces, which Ubuntu 24.04 and most containers
@@ -65,6 +75,12 @@ refuse. A network namespace needs them as well. The sandbox would be missing whe
 
 `/usr/bin/sandbox-exec` with a profile that forbids by default. Apple calls the program deprecated, uses
 the mechanism itself, and has nothing else for programs that are not an app. Other agents rely on it too.
+
+Terminals are closed but for the one that `terminal` makes, so nothing can be read from or typed into that of the
+person. `com.apple.SecurityServer` is closed with the network open as well, because it gives out what is in the
+Keychain; certificates are judged by `trustd`, which is open. A path with control characters or one that is not
+UTF-8 is refused, because a profile may read it in another way. What exists is closed under every
+spelling, because the system knows the one on the disk; what does not exist yet, in small and capital letters.
 
 ### Windows: not available
 
@@ -77,8 +93,9 @@ would keep the promise, so there it says "not available".
 | | |
 | --- | --- |
 | Commands of the agent and of subagents, and those that a person types with `!` | inside; it is the same tool |
-| Commands of monitors that the agent has created | inside, without a workspace: only the temporary directory is writable |
-| git that HEALIX runs for the state of a workspace and for new worktrees | inside if there is a sandbox. The settings of a repository name programs, and a command can write them |
+| Commands of monitors that the agent has created | inside, without a workspace: only the temporary directory is writable. The monitor keeps the workspace in which it was made, so what that project asks for applies |
+| Prompts that the agent leaves for later (schedules, monitors that ask it) | with a sandbox only in the workspace of the agent, because their directory is where their commands may write |
+| git that HEALIX runs for the state of a workspace and for new worktrees | inside, and not at all where commands are refused. The settings of a repository name programs, and a command can write them |
 | Hooks, status line, commands for secrets | outside: a person wrote or allowed them |
 | MCP servers | outside: a person configured them, and they need their network and files |
 | Remediation actions, monitors of a person | outside: they repair the system, which is what the sandbox prevents |
@@ -88,12 +105,27 @@ A linked worktree can commit: of its repository `objects`, `refs`, `logs` and it
 writable, not `hooks` and `config`. The file that says where the repository is belongs to the
 workspace, so it counts only if the repository names this workspace too.
 
+## What one command leaves for the next
+
+The limits of a command are found anew each time, and what an earlier one has done must not widen them.
+
+- **Links.** What is open for writing has a name, and where commands can write, one of them could put a link in
+  its place. So HEALIX remembers in the database where commands could ever write. A link on the way to a workspace or
+  to a named directory that lies in such a place is refused, with commands and the tools for files, also
+  after a restart. Only the real name goes to the operating system, and if it became a link meanwhile, it opens
+  nothing. The same holds for the parts of a repository that worktrees share. Fixing the real name for good was the alternative; it would
+  refuse links that a person changes on purpose, such as one to the current release.
+- **What closes** may be a link. Then the link and what it leads to are closed, and nobody can take the link
+  away. What does not exist yet cannot be made, or whoever made it could keep a way to what is written there later.
+- **Settings of a project** that cannot be read refuse commands and HEALIX's own git alike.
+
 ## Keys that exist elsewhere and not here
 
 What would only loosen (`excludedCommands`, `allowRead`, `allowedDomains` without a network …) is
 noted and has no effect. What would protect (`ask`, wildcards within a path, `deniedDomains` with
 a network, keys that nobody knows yet) must be corrected before the file can be used, because
-somebody would rely on it.
+somebody would rely on it. In a file of a project this counts as soon as anybody has switched the sandbox on, but
+for its keys for the network, which are only logged: the person has decided about that.
 
 ## What can go wrong
 
@@ -106,6 +138,12 @@ Each of these has a test in `crates/platform/tests/sandbox.rs`, beside the code,
 | Accepted by an emulated kernel without effect | noticed when it is tried; refused |
 | A link in the workspace leads out, or takes the place of a directory while a command starts | closed |
 | A closed file is moved, linked, or its directory renamed, for the next command | refused |
+| A directory that is open, a workspace inside another one, or a part of a repository is replaced by a link, also before a restart | refused, or opens nothing |
+| The link that `denyRead` names is removed or replaced; a closed file is made before the person makes it | refused |
+| `.git` of a directory in a repository is a link when a worktree is made | refused |
+| The settings of the project are broken by a command while git has a program to run | git does not run |
+| The session of a monitor is gone, or its project has changed | the monitor stays inside |
+| Owners, special permissions, flags and attributes of files outside; limits of programs outside; kernel keys | refused |
 | Children, background, another session of processes, terminals | inside |
 | The workspace contains HEALIX's files, or is a worktree in them | those stay closed, the worktree is open |
 | The project switches it off, widens it, or takes back what it had closed | no effect |
@@ -132,3 +170,5 @@ Each of these has a test in `crates/platform/tests/sandbox.rs`, beside the code,
 - A project that has `enabled: true` for Claude Code has it here too. On Windows its commands are
   refused, unless the person's own file says `failIfUnavailable: false`.
 - What a command leaves in the workspace can still be run outside later, by a person or a hook.
+- What only a project has asked for ends with a restart if a command has changed its file. Keeping it for good
+  would keep a person from changing it too.

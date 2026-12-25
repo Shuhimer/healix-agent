@@ -3,6 +3,7 @@ use crate::check::{Check, Outcome, websocket};
 use crate::{Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
+use healix_agent::sandbox::{Origin, Sandbox};
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
 use healix_platform::ExecSpec;
@@ -11,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -77,6 +79,12 @@ pub struct Spec {
     pub created_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_session: Option<String>,
+    /// What the sandbox of its commands depends on, kept here because the
+    /// session and its project may be gone or changed when it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
 }
 fn n2() -> u32 {
     2
@@ -222,6 +230,8 @@ impl Ops {
         let mut s = Spec::parse(spec)?;
         s.created_by = by.into();
         s.owner_session = session.map(String::from);
+        (s.workspaces, s.sandbox) = (vec![], false);
+        self.keep_origin(&mut s, by)?;
         s.no_secrets()?;
         self.known_action(s.remediate.as_deref())?;
         let n = self.rt.db.count("SELECT count(*) FROM monitors", [])?;
@@ -239,6 +249,34 @@ impl Ops {
         self.monitor_changed(&id, "monitor.created", by, "monitor.create")
     }
 
+    /// For what the agent made: under which conditions its commands run.
+    fn origin(&self, s: &Spec) -> Result<Option<Origin>> {
+        if !s.restricted() {
+            return Ok(None);
+        }
+        let mut o = Origin { workspaces: s.workspaces.clone(), sandbox: s.sandbox };
+        if o.workspaces.is_empty() {
+            // Made before this was kept. If the session is gone too, the
+            // person's own settings are all that is known.
+            o.workspaces.extend(self.workspace_of(&s.created_by)?);
+        }
+        Ok(Some(o))
+    }
+
+    /// Note where the agent works that defines this monitor.
+    fn keep_origin(&self, s: &mut Spec, by: &str) -> Result<()> {
+        let Some(work) = self.workspace_of(by)? else { return Ok(()) };
+        if let Check::Agent { cwd, .. } = &mut s.check {
+            *cwd = self.inside(&work, std::mem::take(cwd))?;
+        }
+        // Wanted and not available counts as well.
+        s.sandbox |= !matches!(self.rt.policy.sandbox(Some(&work)), Ok(Sandbox::Off));
+        if !s.workspaces.contains(&work) {
+            s.workspaces.push(work);
+        }
+        Ok(())
+    }
+
     pub fn update_monitor(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
         let row = self.find("monitors", key)?;
         let old = Self::spec_of(&row)?;
@@ -254,6 +292,9 @@ impl Ops {
         // An edit by the agent also puts the monitor under the agent's rules.
         s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
         s.owner_session = old.owner_session;
+        // An edit takes nothing away from what applied to it.
+        (s.workspaces, s.sandbox) = (old.workspaces, old.sandbox);
+        self.keep_origin(&mut s, by)?;
         s.no_secrets()?;
         self.known_action(s.remediate.as_deref())?;
         self.rt.db.exec(
@@ -304,7 +345,13 @@ impl Ops {
         let start = Instant::now();
         let o = spec
             .check
-            .look(&self.rt, &mut state, Duration::from_secs(spec.timeout_secs), spec.restricted(), &self.stop)
+            .look(
+                &self.rt,
+                &mut state,
+                Duration::from_secs(spec.timeout_secs),
+                self.origin(&spec)?.as_ref(),
+                &self.stop,
+            )
             .await;
         let (ok, m) = match judge(&Lines::new(&spec)?, &spec, o, &state) {
             Outcome::Healthy(m) => (json!(true), m),
@@ -431,7 +478,7 @@ impl Ops {
                 tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
             } else {
                 let _slot = tokio::select! { s = self.checks.acquire() => s?, _ = stop.cancelled() => return Ok(()) };
-                w.spec.check.look(&self.rt, &mut w.state, limit, w.spec.restricted(), stop).await
+                w.spec.check.look(&self.rt, &mut w.state, limit, self.origin(&w.spec)?.as_ref(), stop).await
             };
             if stop.is_cancelled() {
                 return Ok(());
@@ -502,8 +549,8 @@ impl Ops {
             Check::Stream { command, silent_secs } => {
                 silent = silent_secs;
                 let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
-                if w.spec.restricted() {
-                    spec = self.rt.confine_alone(spec)?;
+                if let Some(o) = self.origin(&w.spec)? {
+                    spec = self.rt.confine_later(spec, &o)?;
                 }
                 let mut p = spec.spawn()?;
                 let (out, err) = (p.child.stdout.take(), p.child.stderr.take());

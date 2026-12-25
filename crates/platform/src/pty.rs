@@ -22,7 +22,7 @@ pub fn run(argv: &[String], input: &str, spec: &ExecSpec, cancel: &CancellationT
     anyhow::ensure!(!argv.is_empty(), "empty command");
     #[cfg(target_os = "macos")]
     let argv = &match sandbox {
-        Some(l) => l.wrap(argv)?,
+        Some(l) => l.wrap(argv, pair.master.tty_name().as_deref())?,
         None => argv.to_vec(),
     };
     let mut cmd = CommandBuilder::new(&argv[0]);

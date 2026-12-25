@@ -27,6 +27,9 @@ pub struct Tighter {
     pub deny_read: Vec<PathBuf>,
     /// Variables that commands do not get.
     pub hide_env: Vec<String>,
+    /// What was meant to protect and cannot be done. With a sandbox nothing runs
+    /// until it is corrected, whoever has switched it on.
+    pub unusable: Vec<String>,
 }
 
 impl Tighter {
@@ -42,6 +45,7 @@ impl Tighter {
         join(&mut self.deny_write, &more.deny_write);
         join(&mut self.deny_read, &more.deny_read);
         join(&mut self.hide_env, &more.hide_env);
+        join(&mut self.unusable, &more.unusable);
     }
 }
 
@@ -162,7 +166,30 @@ fn tighter(raw: &Raw, base: Option<&Path>) -> (Tighter, Vec<String>) {
             bad.push(format!("sandbox.credentials: unknown mode {:?}", c.mode));
         }
     }
-    (Tighter { enabled: raw.enabled, deny_write, deny_read, hide_env }, bad)
+    if let Some(p) = raw.credentials.preset.as_deref().filter(|p| !matches!(*p, "standard" | "none")) {
+        bad.push(format!("sandbox.credentials.preset: unknown value {p:?}"));
+    }
+    (Tighter { enabled: raw.enabled, deny_write, deny_read, hide_env, unusable: vec![] }, bad)
+}
+
+fn unknown(k: &str) -> String {
+    format!("sandbox.{k} does not exist here; remove it, so that nobody relies on it")
+}
+
+/// Keys that say nothing here because the sandbox is stricter than they are, and
+/// those that would protect and do not exist, or that nobody knows.
+fn unsupported(raw: &Raw) -> (Vec<String>, Vec<String>) {
+    let of = |at: &'static str, m: &Map<String, Value>| -> Vec<String> {
+        m.iter().filter(|(_, v)| !off(v)).map(|(k, _)| format!("{at}{k}")).collect()
+    };
+    let all = of("", &raw.rest).into_iter().chain(of("filesystem.", &raw.filesystem.rest));
+    all.partition(|k| {
+        LOOSER.contains(&k.as_str())
+            || matches!(
+                k.as_str(),
+                "filesystem.allowRead" | "filesystem.disabled" | "filesystem.allowManagedReadPathsOnly"
+            )
+    })
 }
 
 /// The settings of the person, with notes and what must be corrected.
@@ -183,23 +210,10 @@ pub(crate) fn read(raw: Raw, network: bool) -> (Sandbox, Vec<String>, Vec<String
             Err(e) => notes.push(format!("sandbox.filesystem.allowWrite: {e}; it has no effect")),
         }
     }
-    if let Some(p) = raw.credentials.preset.as_deref().filter(|p| !matches!(*p, "standard" | "none")) {
-        problems.push(format!("sandbox.credentials.preset: unknown value {p:?}"));
-    }
     let stricter = |k: &str| format!("sandbox.{k} has no effect here; the sandbox stays stricter");
-    let missing = |k: &str| format!("sandbox.{k} does not exist here; remove it, so that nobody relies on it");
-    for (k, _) in raw.rest.iter().filter(|(_, v)| !off(v)) {
-        if LOOSER.contains(&k.as_str()) { notes.push(stricter(k)) } else { problems.push(missing(k)) }
-    }
-    for (k, _) in raw.filesystem.rest.iter().filter(|(_, v)| !off(v)) {
-        let k = format!("filesystem.{k}");
-        if matches!(k.as_str(), "filesystem.allowRead" | "filesystem.disabled" | "filesystem.allowManagedReadPathsOnly")
-        {
-            notes.push(stricter(&k))
-        } else {
-            problems.push(missing(&k))
-        }
-    }
+    let (looser, missing) = unsupported(&raw);
+    notes.extend(looser.iter().map(|k| stricter(k)));
+    problems.extend(missing.iter().map(|k| unknown(k)));
     for (k, v) in &raw.network {
         let looser = matches!(k.as_str(), "allowUnixSockets" | "allowAllUnixSockets" | "allowMachLookup");
         let binding = k == "allowLocalBinding";
@@ -223,14 +237,15 @@ pub(crate) fn read(raw: Raw, network: bool) -> (Sandbox, Vec<String>, Vec<String
         if matches!(k.as_str(), "credentials.allowPlaintextInject" | "credentials.awsPairs" | "credentials.sigv4") {
             notes.push(format!("sandbox.{k} has no effect here"))
         } else {
-            problems.push(missing(&k))
+            problems.push(unknown(&k))
         }
     }
     (s, notes, problems)
 }
 
 /// What a settings file of a project adds, and what it says in vain. It can
-/// switch the sandbox on and close more, nothing else.
+/// switch the sandbox on and close more, nothing else. What would close more but
+/// is not possible is in `unusable`.
 pub fn of_project(src: &str, root: &Path) -> Result<(Tighter, Vec<String>), String> {
     #[derive(Default, Deserialize)]
     #[serde(default)]
@@ -239,15 +254,15 @@ pub fn of_project(src: &str, root: &Path) -> Result<(Tighter, Vec<String>), Stri
     }
     let src = src.trim_start_matches('\u{feff}');
     let p: P = serde_json::from_str(if src.trim().is_empty() { "{}" } else { src }).map_err(|e| e.to_string())?;
-    let (t, bad) = tighter(&p.sandbox, Some(root));
+    let r = &p.sandbox;
+    let (mut t, mut bad) = tighter(r, Some(root));
+    let (mut vain, missing) = unsupported(r);
+    bad.extend(missing.iter().map(|k| unknown(k)));
     if t.enabled && !bad.is_empty() {
         return Err(bad.join("; "));
     }
-    let r = &p.sandbox;
-    let more = [("", &r.rest), ("filesystem.", &r.filesystem.rest), ("network.", &r.network)];
-    let vain =
-        more.into_iter().flat_map(|(at, m)| m.iter().filter(|(_, v)| !off(v)).map(move |(k, _)| format!("{at}{k}")));
-    let mut vain: Vec<String> = vain.collect();
+    t.unusable = bad;
+    vain.extend(r.network.iter().filter(|(_, v)| !off(v)).map(|(k, _)| format!("network.{k}")));
     if !r.filesystem.allow_write.is_empty() {
         vain.push("filesystem.allowWrite".into());
     }
@@ -381,6 +396,19 @@ mod tests {
         assert!(of_project(r#"{"sandbox": {"enabled": "yes"}}"#, root).is_err());
         assert!(of_project(r#"{"sandbox": {"enabled": true, "filesystem": {"denyRead": ["*.pem"]}}}"#, root).is_err());
         assert_eq!(of_project("", root).unwrap().0, Tighter::default());
+        // Somebody else may have switched it on, who has to know.
+        for (what, n) in [
+            (json!({"filesystem": {"denyRead": ["*.pem", "ok"], "denyWrite": ["a?"]}}), 2),
+            (json!({"filesystem": {"ask": {"write": ["x"]}}, "somethingNew": true}), 2),
+            (json!({"credentials": {"preset": "paranoid", "files": [{"path": "k", "mode": "hide"}]}}), 2),
+            (json!({"filesystem": {"allowRead": ["x"]}, "excludedCommands": ["x"], "ripgrep": {"a": 1}}), 0),
+        ] {
+            let of = |v: &Value| of_project(&json!({"sandbox": v}).to_string(), root);
+            assert_eq!(of(&what).unwrap().0.unusable.len(), n, "{what}");
+            let mut on = what.clone();
+            on["enabled"] = json!(true);
+            assert_eq!(of(&on).is_err(), n > 0, "{on}");
+        }
         let mut sum = Tighter { deny_read: vec!["/a".into()], enabled: true, ..Default::default() };
         sum.add(&Tighter { deny_read: vec!["/a".into(), "/b".into()], ..Default::default() });
         assert!(sum.enabled && sum.deny_read.len() == 2);

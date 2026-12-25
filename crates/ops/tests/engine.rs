@@ -770,3 +770,75 @@ async fn monitors_of_the_agent_run_in_the_sandbox() {
     assert!(!out.join("a").exists() && !m.to_string().contains("SECRET"), "{m}");
     assert!(paths.cache_dir.join("tmp/no-session/ok").exists(), "it did run");
 }
+
+/// Only the project has asked for the sandbox. Its monitors run without a
+/// session, and also when that is gone and the project has changed.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_agent_leaves_for_later_keeps_the_sandbox_of_its_project() {
+    if let Err(e) = healix_platform::sandbox::support() {
+        panic!("NOT RUN: there is no sandbox on this computer: {e}");
+    }
+    let d = dir();
+    let root = d.path().canonicalize().unwrap();
+    let paths = Paths::under(&root.join("home"));
+    paths.ensure().unwrap();
+    let (ws, plain) = (root.join("ws"), root.join("plain"));
+    for p in [&ws.join(".claude"), &ws.join("sub"), &plain, &root.join("out")] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let settings = ws.join(".claude/settings.json");
+    std::fs::write(&settings, r#"{"sandbox": {"enabled": true}}"#).unwrap();
+    let start = || {
+        let rt = Runtime::new(Config::default(), paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let host = Arc::new(Fake::default());
+        let stop = CancellationToken::new();
+        let as_host: Arc<dyn Host> = host.clone();
+        Rig { ops: Ops::new(rt, Arc::downgrade(&as_host), stop.clone()), host, stop }
+    };
+    let r = start();
+    let session = |w: &std::path::Path| r.ops.rt.create_session("chat", w).unwrap().id.clone();
+    let (inside, free) = (session(&ws), session(&plain));
+    let (a, b) = (format!("agent:{inside}"), format!("agent:{free}"));
+    let command = |name: &str| {
+        let script = format!("echo x > '{}/{name}'; exit 1", root.join("out").display());
+        json!({"name": name, "interval_secs": 1, "check": {"type": "command", "command": ["sh", "-c", script]}})
+    };
+    r.ops.create_monitor(&command("in"), &a, Some(&inside)).unwrap();
+    r.ops.create_monitor(&command("free"), &b, Some(&free)).unwrap();
+    // An agent cannot say otherwise, neither now nor later nor from elsewhere.
+    let mut lies = command("lies");
+    (lies["sandbox"], lies["workspaces"]) = (json!(false), json!([]));
+    r.ops.create_monitor(&lies, &a, Some(&inside)).unwrap();
+    r.ops.update_monitor("lies", &json!({"sandbox": null, "workspaces": null, "severity": "P3"}), &b).unwrap();
+    // A prompt for later is a session of its own, whose commands could write there.
+    let prompt = |cwd: Value| {
+        let action = json!({"type": "prompt", "prompt": "x", "cwd": cwd});
+        json!({"name": format!("s{cwd}").replace(['/', '"'], "-"), "when": {"every_secs": 3600}, "action": action})
+    };
+    let check = |cwd: &str| json!({"name": format!("m{cwd}").replace('/', "-"), "check": {"type": "agent", "prompt": "x", "cwd": cwd}});
+    for cwd in ["/", &root.to_string_lossy(), "..", "sub"] {
+        assert!(r.ops.create_schedule(&prompt(json!(cwd)), &a).is_err(), "{cwd}");
+        assert!(r.ops.create_monitor(&check(cwd), &a, None).is_err(), "{cwd}");
+        assert!(r.ops.create_schedule(&prompt(json!(cwd)), &b).is_ok(), "{cwd}: there is no sandbox");
+    }
+    let v = r.ops.create_schedule(&prompt(Value::Null), &a).unwrap();
+    assert_eq!(v["spec"]["action"]["cwd"], json!(ws), "{v}");
+    let e = r.ops.update_schedule(
+        v["name"].as_str().unwrap(),
+        &json!({"action": {"type": "prompt", "prompt": "x", "cwd": "/"}}),
+        &a,
+    );
+    assert!(e.is_err());
+    // A new start, without the session and what the project said.
+    r.stop.cancel();
+    r.ops.rt.db.exec("DELETE FROM sessions WHERE id=?1", [&inside]).unwrap();
+    std::fs::write(&settings, "{}").unwrap();
+    let r = start();
+    r.ops.run().unwrap();
+    for m in ["free", "in", "lies"] {
+        r.health(m, "firing").await;
+    }
+    let made: Vec<_> = std::fs::read_dir(root.join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(made, ["free"]);
+}
