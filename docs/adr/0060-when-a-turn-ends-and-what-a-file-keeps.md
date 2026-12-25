@@ -24,12 +24,13 @@ still limit work without a person. With a person, a notice says how to go on, an
 that nothing has failed. The token budget of a session stays as it was.
 
 **Another model comes soon.** Ten repeats stay where no other model follows. Where one does, there are
-two short ones, and none for a model that failed just before. `Retry-After` counts for every temporary
+two short ones, and none for a model that failed just before. If no other model can be used at all, as
+with a wrong key, the first one gets its ten repeats after all. `Retry-After` counts for every temporary
 failure. A longer wait than the cap is not shortened and tried anyway: the next model is asked, or the
 message says how long.
 
 **A stream that delivers has no time limit.** Silence has one, and so has a stream that only sends signs
-of life.
+of life or events without a part of an answer.
 
 **What was said stays.** Text before an interruption is stored as an answer with a notice behind it. A
 call that the output limit cut is named. All of it is appended, as [ADR 45](0045-requests-that-a-cache-can-reuse.md) asks.
@@ -41,8 +42,10 @@ as untrusted data. `max_subagents` counts for a conversation with everything bel
 **A file keeps what it was:** encoding, byte order mark, line ends, owner, permissions, other names. What
 cannot be read or written without loss is refused. A new file is UTF-8.
 
-**The mark for hidden values is never written** where the original did not have it. The pattern
-`name=value` leaves types, calls and references alone and hides literal values; in doubt it hides.
+**The mark for hidden values is never written** in a line that did not have it. The pattern
+`name=value` leaves types, calls and references alone and hides literal values; in doubt it hides. A
+word such as `mysecret` is code only with a sign of it: a call around it, `let`, `self.`, `;` or a type.
+The work for one text is limited, because output comes from anybody; what is left then is hidden.
 
 ## What can go wrong
 

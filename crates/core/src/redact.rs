@@ -26,8 +26,10 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-static BASIC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(basic\s+)([A-Za-z0-9._~+/\-]{12,}=*)").expect("static pattern"));
+static BASIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b((?:authorization[\"']{0,2}\s*[:=]\s*[\"']?)?basic\s+)([A-Za-z0-9._~+/\-]{12,}=*)"#)
+        .expect("static pattern")
+});
 static IN_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(://[^/\s:@]+:)([^/\s@]+)@").expect("static pattern"));
 static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(PRIVATE_KEY).expect("static pattern"));
@@ -59,7 +61,9 @@ pub fn redact(text: &str) -> String {
     }
     // Encoded credentials are never plain words, as in "basic authentication".
     let word = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
-    let basic = |c: &Captures| if word(&c[2]) { c[0].to_string() } else { format!("{}{MASK}", &c[1]) };
+    let header = |s: &str| s.starts_with(['a', 'A']);
+    let basic =
+        |c: &Captures| if word(&c[2]) && !header(&c[1]) { c[0].to_string() } else { format!("{}{MASK}", &c[1]) };
     if let std::borrow::Cow::Owned(s) = BASIC.replace_all(&out, basic) {
         out = s;
     }
@@ -185,6 +189,14 @@ mod tests {
             "postgres://{user}:{password}@db/x",
             "// basic authentication is enough here",
             "if password == confirmation {",
+            "let password = user_password",
+            "    password=db_password,",
+            "    password: user_password, // from the form",
+            "fn open(password: DatabasePassword, user: &str)",
+            "password: secrecy::SecretString",
+            "password = config.db_password",
+            r#"password = input("Password: ")"#,
+            r#"secret = load_secret("prod/database/main")"#,
         ] {
             assert_eq!(redact(s), s);
         }
@@ -222,6 +234,27 @@ mod tests {
             (".env:3:DB_PASSWORD=s3cr3tpw", "s3cr3tpw"),
             ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlc"),
             ("postgres://bob:$ecret99@db/x", "ecret99"),
+            // People choose such words.
+            ("password: MySecretPassword", "MySecret"),
+            ("password: ChangeMePassword\nuser: x", "ChangeMe"),
+            ("password: secret.value.here", "value"),
+            ("{password: supersecret}", "supersecret"),
+            ("{password: MySecretPassword, user: x}", "MySecret"),
+            ("password = mysecret", "mysecret"),
+            ("password = my_secret_password\n[next]", "my_secret"),
+            ("[db]\npassword = adminpassword\n", "adminpass"),
+            ("spring.datasource.password=admin.secret", "admin"),
+            ("db.password=my.secret.word", "my.secret"),
+            ("host=x,password=mysecret,user=y", "mysecret"),
+            ("connect(\"host=x,password=mysecret,user=y\")", "mysecret"),
+            ("Server=x; Password = mysecret; User=y", "mysecret"),
+            ("my password: mysecretpassword", "mysecret"),
+            ("AWS_SECRET_ACCESS_KEY: AbCdEfSecretKeyAbCdEfAbCd", "AbCdEf"),
+            ("secret_key: AbCdEfSecretKeyAbCdEfAbCd,", "AbCdEf"),
+            (r#"password = get("hunter2hunter")"#, "hunter2"),
+            (r#"password = input("hunterhunter")"#, "hunter"),
+            ("Authorization: Basic abcdefghijklmnop", "abcdef"),
+            (r#"{"Authorization": "Basic abcdefghijklmnop"}"#, "abcdef"),
         ] {
             let out = redact(s);
             assert!(!out.contains(leaked) && out.contains(MASK), "{s} -> {out}");
@@ -230,6 +263,44 @@ mod tests {
         register("abcdef-known-value");
         assert_eq!(redact("password: abcdef-known-value,"), "password: [REDACTED],");
         assert_eq!(redact("let x = f(abcdef-known-value);"), "let x = f([REDACTED]);");
+    }
+
+    /// The time for a line does not grow with the square of its length. No
+    /// limit ends this work, and output comes from anybody.
+    #[test]
+    fn long_lines_take_no_longer_than_they_must() {
+        for part in [
+            "password=${A:-",
+            "password=\\",
+            "password=${{",
+            "password=$(",
+            "password=f(",
+            "password=x",
+            "PASSWORD=x",
+            "password=\\\"",
+            "password=r#\"'",
+            "password=f('\\'\\'",
+            "password=\"\"\"'''",
+            "password = f(\n\n",
+            "password=f(    ",
+            "password: a.",
+            "password: a::",
+            "password={",
+            "f(password=",
+            "password::",
+        ] {
+            let s = part.repeat(400_000 / part.len());
+            let start = std::time::Instant::now();
+            let out = redact(&s);
+            assert!(start.elapsed().as_secs() < 10, "{part:?}: {:?}", start.elapsed());
+            assert!(out.len() <= s.len() * 2);
+        }
+        // Nothing that was not looked at is shown.
+        let s = "password=\\".repeat(100_000) + "\nDB_PASSWORD=hunter2hunter2\n";
+        assert!(!redact(&s).contains("hunter2"));
+        // Much ordinary text is no reason to hide it.
+        let s = "let password = read(\"DB_PASSWORD\")?; // and so on\n".repeat(20_000);
+        assert_eq!(redact(&s), s);
     }
 
     /// Text is cut anywhere, and is not always ASCII.

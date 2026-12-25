@@ -156,7 +156,9 @@ impl Form {
 /// The mark for hidden text in a result is not what the file holds. Refuse to
 /// write one that was not there.
 pub(crate) fn keeps_secrets(old: &str, new: &str) -> Result<()> {
-    if new.matches(MASK).count() > old.matches(MASK).count() {
+    // By line, as another line of the file may well have the mark.
+    let had: std::collections::HashSet<&str> = old.lines().filter(|l| l.contains(MASK)).map(str::trim).collect();
+    if new.lines().any(|l| l.contains(MASK) && !had.contains(l.trim())) {
         bail!(
             "Nothing was written: the new text has {MASK} where the file has something else. That mark stands for a \
              value that was hidden from you, so writing it would destroy the value. Change only the text around \

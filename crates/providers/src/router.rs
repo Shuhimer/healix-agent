@@ -225,6 +225,8 @@ impl ModelRouter {
             }
         }
         let mut last = None;
+        // Whether the others can answer at all, which their keys may not allow.
+        let mut others = chain.len() == 1;
         let images = std::mem::take(&mut req.images);
         for (i, m) in chain.iter().enumerate() {
             if i > 0 {
@@ -253,9 +255,31 @@ impl ModelRouter {
             }
             match r {
                 Ok(r) => return Ok(r),
-                Err(e) if e.try_fallback() => last = Some(e),
+                Err(e) if e.try_fallback() => {
+                    others |= i > 0 && e.retryable();
+                    if i > 0 && !e.retryable() {
+                        tracing::warn!(
+                            "the fallback {m} cannot be used: {}",
+                            healix_core::redact::redact(&e.to_string())
+                        );
+                    }
+                    // The first says best what is wrong.
+                    if i == 0 || e.retryable() {
+                        last = Some(e);
+                    }
+                }
                 Err(e) => return Err(e),
             }
+        }
+        if !others && last.as_ref().is_some_and(ProviderError::retryable) {
+            // It was given up early for nothing, and gets the time that it has
+            // without a fallback.
+            let m = &chain[0];
+            sink(StreamEvent::Fallback { from: chain[chain.len() - 1].to_string(), to: m.to_string() });
+            req.model = m.model.clone();
+            let sees = self.client(&m.provider).is_ok_and(|c| c.capabilities().images);
+            req.images = if sees { images } else { Default::default() };
+            return self.attempt(m, &req, false, sink, cancel).await;
         }
         Err(last.unwrap_or(ProviderError::NotConfigured("no model".into())))
     }

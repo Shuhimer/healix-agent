@@ -204,6 +204,10 @@ async fn what_was_hidden_is_not_written_over() {
     let was = "MASK = \"[REDACTED]\"\n";
     let w = work(&[("a", was.as_bytes())], &[read("a"), write("a", "x = 1\nMASK = \"[REDACTED]\"\n")]).await;
     assert_eq!(w.bytes("a"), b"x = 1\nMASK = \"[REDACTED]\"\n");
+    // But not in the place of another line.
+    let was = "MASK = \"[REDACTED]\"\nDB_PASSWORD=s3cr3tpw\n";
+    let w = work(&[("a", was.as_bytes())], &[read("a"), write("a", "DB_PASSWORD=[REDACTED]\n")]).await;
+    assert_eq!(w.bytes("a"), was.as_bytes(), "{}", w.said[1]);
 }
 
 #[tokio::test]

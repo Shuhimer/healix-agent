@@ -504,7 +504,8 @@ prompt. It is treated as data, not as instructions.
 
 A file keeps its encoding (UTF-8, UTF-16, CP949 …), byte order mark, line ends and
 permissions. New files are UTF-8. If a file cannot be read without loss, or the new text does not fit
-into its encoding, HEALIX refuses and says why.
+into its encoding, HEALIX refuses and says why. Where a file has two kinds of line ends, `edit` leaves
+the other lines alone, and a file that is written as a whole gets the kind that most lines had.
 
 Secrets in files are shown to the model as `[REDACTED]`. A change that would write this
 mark in place of the secret is refused. A long file is read in parts, and one that was seen only

@@ -120,6 +120,19 @@ async fn a_short_pause_is_as_long_as_the_service_says() {
     assert_eq!((out.unwrap().text.as_str(), n.load(Ordering::SeqCst)), ("b", 1));
 }
 
+/// A fallback with a wrong key is as good as none.
+#[tokio::test]
+async fn a_fallback_that_cannot_answer_ends_nothing() {
+    let (busy, n) = serve("429 X\r\nretry-after: 6", vec![], true).await;
+    let (locked, k) = serve("401 X", vec![], true).await;
+    let r = router(&busy, Some(&locked), "max_retries=1");
+    let (out, pauses) = chat(&r).await;
+    let e = out.unwrap_err();
+    assert!(matches!(e, ProviderError::RateLimited { .. }), "what is wrong with the first: {e:?}");
+    assert_eq!(pauses, vec![Duration::from_secs(6)]);
+    assert_eq!((n.load(Ordering::SeqCst), k.load(Ordering::SeqCst)), (3, 1));
+}
+
 #[tokio::test]
 async fn text_may_come_for_longer_than_a_request_may_take() {
     let mut pieces: Vec<_> = (0..8).map(|i| (300, piece(&i.to_string(), false))).collect();
@@ -140,6 +153,8 @@ async fn what_does_not_answer_is_still_given_up() {
         ("no end of a whole answer", "200 OK\r\ncontent-type: application/json", alive(" ")),
         ("only signs of life", SSE, alive(": wait\n\n")),
         ("only pings", SSE, alive("event: ping\ndata: {\"type\": \"ping\"}\n\n")),
+        ("a sign of life of Responses", SSE, alive("data: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n")),
+        ("nothing in an answer", SSE, alive("data: {\"choices\":[]}\n\n")),
         ("silence", SSE, vec![]),
     ] {
         let (url, _) = serve(head, pieces, false).await;

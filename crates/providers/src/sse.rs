@@ -1,6 +1,7 @@
 //! Server-sent events decoding shared by the HTTP adapters.
 use crate::ProviderError;
 use futures::StreamExt;
+use serde_json::Value;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -89,13 +90,13 @@ async fn within<T>(until: Instant, cancel: &CancellationToken, f: impl Future<Ou
 
 /// Read an event stream to its end. It may take any time as long as it
 /// delivers: `idle` limits the silence, and `limit` the time in which only
-/// signs of life come.
+/// signs of life come. `f` says whether an event had a part of the answer.
 pub async fn read(
     resp: reqwest::Response,
     idle: Duration,
     limit: Duration,
     cancel: &CancellationToken,
-    mut f: impl FnMut(&str) -> Result<(), ProviderError>,
+    mut f: impl FnMut(&str) -> Result<bool, ProviderError>,
 ) -> Result<(), ProviderError> {
     let mut body = resp.bytes_stream();
     let mut p = Parser::default();
@@ -107,13 +108,13 @@ pub async fn read(
         };
         match next {
             Err(_) => return Err(ProviderError::Timeout(format!("no data for {}s", idle.as_secs()))),
-            Ok(None) => return p.finish(&mut f),
+            Ok(None) => return p.finish(|d| f(d).map(drop)),
             Ok(Some(Err(e))) => return Err(ProviderError::from_reqwest(e)),
             Ok(Some(Ok(b))) => p.push(&b, |d| {
-                if !(d.len() < 40 && d.contains("\"ping\"")) {
+                if f(d)? {
                     told = Instant::now();
                 }
-                f(d)
+                Ok(())
             })?,
         }
         if told.elapsed() > limit {
@@ -125,9 +126,65 @@ pub async fn read(
     }
 }
 
+/// Whether an event has a part of an answer. Services repeat others, also some
+/// that look like an answer without anything in it.
+pub fn delivers(v: &Value) -> bool {
+    const PARTS: &[&str] = &[
+        "text",
+        "thinking",
+        "partial_json",
+        "arguments",
+        "content",
+        "reasoning",
+        "reasoning_content",
+        "refusal",
+        "signature",
+        "data",
+        "delta",
+        "name",
+        "finish_reason",
+        "stop_reason",
+        "encrypted_content",
+    ];
+    let waits = |t: &str| ["ping", "keepalive", "queued", "response.in_progress"].iter().any(|w| t.ends_with(w));
+    match v {
+        Value::Object(o) if o.get("type").and_then(Value::as_str).is_some_and(waits) => false,
+        Value::Object(o) => o.iter().any(|(k, v)| match v {
+            Value::String(s) => !s.is_empty() && PARTS.contains(&k.as_str()),
+            v => delivers(v),
+        }),
+        Value::Array(a) => a.iter().any(delivers),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signs_of_life_are_no_answer() {
+        for v in [
+            json!({"type": "ping"}),
+            json!({"type": "keepalive", "sequence_number": 3}),
+            json!({"choices": []}),
+            json!({"id": "x", "model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}),
+            json!({"type": "response.in_progress", "response": {"tools": [{"name": "exec"}]}}),
+        ] {
+            assert!(!delivers(&v), "{v}");
+        }
+        for v in [
+            json!({"choices": [{"delta": {"content": "a"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "a"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            json!({"type": "response.output_text.delta", "delta": "a"}),
+            json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{"}}),
+        ] {
+            assert!(delivers(&v), "{v}");
+        }
+    }
 
     #[test]
     fn events_survive_any_chunking() {

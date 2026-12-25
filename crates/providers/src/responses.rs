@@ -244,9 +244,11 @@ impl Provider for Responses {
         if self.0.cfg.supports_streaming {
             sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(());
+                    return Ok(true);
                 }
-                acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
+                let v = serde_json::from_str(data).map_err(bad)?;
+                acc.apply(&v, sink)?;
+                Ok(sse::delivers(&v))
             })
             .await?;
         } else {

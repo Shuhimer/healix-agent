@@ -324,7 +324,9 @@ impl Provider for Anthropic {
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         if self.cfg.supports_streaming {
             sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
-                acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
+                let v = serde_json::from_str(data).map_err(bad)?;
+                acc.apply(&v, sink)?;
+                Ok(sse::delivers(&v))
             })
             .await?;
         } else {

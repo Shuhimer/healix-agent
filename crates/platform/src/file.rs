@@ -20,7 +20,9 @@ pub fn replace(p: &Path, content: &[u8]) -> Result<()> {
     let r = match &old {
         Some(m) if names(m) > 1 => in_place(&p, content),
         Some(_) => beside(&p, content, old.as_ref()).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
+            use std::io::ErrorKind::{AlreadyExists, FileTooLarge, QuotaExceeded, StorageFull, WriteZero};
+            // Without space, writing over the file could leave half of each.
+            if matches!(e.kind(), AlreadyExists | FileTooLarge | QuotaExceeded | StorageFull | WriteZero) {
                 return Err(e);
             }
             tracing::debug!("{} is written in place: {e}", p.display());
