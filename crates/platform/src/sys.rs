@@ -589,7 +589,7 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        anyhow::ensure!(info.nNumberOfLinks == 1, "linked log file");
+        anyhow::ensure!(info.nNumberOfLinks == 1, Said::new("e.log_private"));
         let m = file.metadata()?;
         anyhow::ensure!(m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "invalid log file");
         Ok(file)

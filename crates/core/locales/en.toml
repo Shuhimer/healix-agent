@@ -2254,3 +2254,4 @@
 "dash.state.ready" = "ready"
 "dash.state.refused" = "refused"
 "local.converted" = "Converted {n} messages."
+"help.Convert conversation storage with the daemon stopped" = "Convert conversation storage with the daemon stopped"

@@ -26,10 +26,14 @@ impl Hybrid {
     }
 
     fn load(&self, stream: &str, reference: &str) -> Result<String> {
+        Self::read_reference(&mut transcript::Reader::open(&self.0, stream)?, reference)
+    }
+
+    fn read_reference(reader: &mut transcript::Reader, reference: &str) -> Result<String> {
         let mut parts = reference.strip_prefix(PREFIX).context("unknown transcript format")?.split('/');
         let offset = parts.next().context("missing offset")?.parse()?;
         let len = parts.next().context("missing length")?.parse()?;
-        let body = transcript::read(&self.0, stream, offset, len)?;
+        let body = reader.read(offset, len)?;
         ensure!(parts.next() == Some(sha256_hex(&body).as_str()) && parts.next().is_none(), "wrong transcript record");
         Ok(body)
     }
@@ -46,6 +50,20 @@ impl SessionStore for Hybrid {
             }
             None => Ok(body.to_owned()),
         }
+    }
+
+    fn reader<'a>(&'a self, c: &'a Connection, session: &'a str) -> Box<dyn FnMut(String) -> Result<String> + 'a> {
+        let mut file = None;
+        Box::new(move |stored| {
+            if !stored.starts_with(PREFIX) {
+                return Ok(stored);
+            }
+            let reader = match &mut file {
+                Some(reader) => reader,
+                None => file.insert(transcript::Reader::open(&self.0, &format!("{}/{session}", generation(c)?))?),
+            };
+            Self::read_reference(reader, &stored)
+        })
     }
 
     fn decode(&self, c: &Connection, session: &str, stored: String) -> Result<String> {

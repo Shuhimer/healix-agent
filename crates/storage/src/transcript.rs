@@ -90,18 +90,38 @@ pub(crate) fn append_after(root: &Path, session: &str, body: &str, committed: i6
 /// Verify the indexed range, identity and checksum and return the exact JSON.
 /// The index is authoritative. Neither a missing file nor a short read is EOF.
 pub fn read(root: &Path, session: &str, offset: i64, length: i64) -> Result<String> {
-    ensure!(offset >= 0 && length > 0, "invalid transcript range");
-    let limit = offset.checked_add(length).context("transcript range overflow")?;
-    let mut file = open(root, session, false)?;
-    ensure!(limit as u64 <= file.metadata()?.len(), "short transcript");
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut line = String::new();
-    file.take(length as u64).read_to_string(&mut line)?;
-    ensure!(line.len() as i64 == length && line.ends_with('\n'), "incomplete transcript record");
-    let row: Value = serde_json::from_str(&line).context("invalid transcript record")?;
-    let body = row["body"].as_str().context("missing transcript body")?;
-    ensure!(line == record(session, offset, body)?, "transcript identity or checksum mismatch");
-    Ok(body.to_owned())
+    Reader::open(root, session)?.read(offset, length)
+}
+
+pub(crate) struct Reader {
+    file: File,
+    size: u64,
+    prefix: String,
+}
+
+impl Reader {
+    pub(crate) fn open(root: &Path, session: &str) -> Result<Self> {
+        let file = open(root, session, false)?;
+        let size = file.metadata()?.len();
+        Ok(Self { file, size, prefix: prefix(session)? })
+    }
+
+    pub(crate) fn read(&mut self, offset: i64, length: i64) -> Result<String> {
+        ensure!(offset >= 0 && length > 0, "invalid transcript range");
+        let limit = offset.checked_add(length).context("transcript range overflow")?;
+        ensure!(limit as u64 <= self.size, "short transcript");
+        self.file.seek(SeekFrom::Start(offset as u64))?;
+        let mut line = String::new();
+        (&mut self.file).take(length as u64).read_to_string(&mut line)?;
+        ensure!(line.len() as i64 == length && line.ends_with('\n'), "incomplete transcript record");
+        // Verify the original bytes before decoding the string. Avoid parsing and
+        // serializing a second copy of each message when displaying history.
+        let (data, tail) = line.rsplit_once(r#","sha256":""#).context("missing checksum")?;
+        ensure!(tail == format!("{}\"}}\n", sha256_hex(data)), "transcript checksum mismatch");
+        let header = format!(r#"{}"offset":{offset},"body":"#, self.prefix);
+        let value = data.strip_prefix(&header).context("transcript identity mismatch")?;
+        Ok(serde_json::from_str(value)?)
+    }
 }
 
 #[cfg(test)]

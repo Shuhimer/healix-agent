@@ -11,6 +11,11 @@ use rusqlite::{Connection, params};
 pub trait SessionStore: Send + Sync {
     fn encode(&self, c: &Connection, session: &str, body: &str) -> Result<String>;
     fn decode(&self, c: &Connection, session: &str, stored: String) -> Result<String>;
+
+    /// The lifetime of a query is a safe scope for reusing a file handle.
+    fn reader<'a>(&'a self, c: &'a Connection, session: &'a str) -> Box<dyn FnMut(String) -> Result<String> + 'a> {
+        Box::new(move |body| self.decode(c, session, body))
+    }
 }
 
 /// Original database format. No migration or external files required.
@@ -43,10 +48,11 @@ impl Db {
         };
         let mut stmt = c.prepare_cached(query)?;
         let mut rows = stmt.query([session])?;
+        let mut read = self.store.reader(&c, session);
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let body = row.get(1)?;
-            let text = if row.get(2)? { self.store.decode(&c, session, body)? } else { body };
+            let text = if row.get(2)? { read(body)? } else { body };
             out.push((row.get(0)?, text));
         }
         Ok(out)
