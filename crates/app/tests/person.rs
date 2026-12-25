@@ -1854,9 +1854,8 @@ fn a_prompt_that_is_changed_keeps_its_own_pictures() {
     t.send("\x03");
     t.wait_until("an empty input", |s| !s.contains("› see"));
     attach(&t, "› [Image #1]");
-    for _ in 0..5 {
-        t.send(up);
-    }
+    // What Ctrl+C cleared is the latest of them.
+    t.send(up);
     t.wait("› see [Image #1]");
     t.send("!");
     t.wait("› see [Image #1]!");
