@@ -668,7 +668,8 @@ impl Server {
     fn launch(&self, t: &Value) -> Result<()> {
         let _control = lock(&self.task_control);
         let id = t["id"].as_str().unwrap_or_default();
-        // Claim before touching the session, consuming grants or starting work.
+        // The claim itself changes which steps belong to the current task.
+        let steps = self.steps_or_none(t["session_id"].as_str().unwrap_or_default());
         let claim = self.rt.db.exec(
             &format!("UPDATE agent_tasks SET state='running', attempt=attempt+1, started_at=coalesce(started_at,?2), updated_at=?2
                       WHERE id=?1 AND state IN ({WAITING}) AND attempt=?3
@@ -679,18 +680,17 @@ impl Server {
         match claim {
             Ok(0) => Ok(()),
             Err(e) => self.mark_waiting(id, "failed", &format!("{e:#}")),
-            Ok(_) => match self.start_claimed(t) {
+            Ok(_) => match self.start_claimed(t, &steps) {
                 Ok(()) => Ok(()),
                 Err(e) => self.mark(id, "failed", &format!("{e:#}")),
             },
         }
     }
 
-    fn start_claimed(&self, t: &Value) -> Result<()> {
+    fn start_claimed(&self, t: &Value, steps: &Value) -> Result<()> {
         let me = self.me.upgrade().context("shutting down")?;
         let id = t["id"].as_str().unwrap_or_default().to_string();
         let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
-        let steps = self.steps_or_none(&info.id);
         let session = self.session(&info, &t["overrides"])?;
         session.pause.store(false, Ordering::Relaxed);
         self.rt.sessions.repair(&info.id)?;
@@ -741,7 +741,7 @@ impl Server {
             return Err(e);
         }
         // What earlier work has finished is not part of this.
-        self.tell_new_steps(&info.id, &steps);
+        self.tell_new_steps(&info.id, steps);
         if let Err(e) = self.set_state(&info.id, "running") {
             lock(&self.running).remove(&info.id);
             return Err(e);
