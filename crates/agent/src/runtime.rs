@@ -93,6 +93,8 @@ const PROGRAMS: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum StopKind {
     Completed,
+    Incomplete,
+    Refused,
     Cancelled,
     /// Stopped at a safe point; continue with an empty input.
     Paused,
@@ -180,7 +182,7 @@ impl Runtime {
             paths,
             db,
         };
-        tools::register(&rt.registry);
+        tools::register(&rt.registry, &rt.config);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
     }
 
@@ -469,7 +471,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let resp = match self.router.chat(task, req, &sink, cancel).await {
+            let mut resp = match self.router.chat(task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => continue,
                 Err(e) => {
@@ -539,6 +541,9 @@ impl Runtime {
                 }
                 without.clear();
             }
+            for c in &mut resp.tool_calls {
+                crate::tools::as_meant(&mut c.name, &mut c.arguments, |t| self.registry.get(t, &s.workspace).is_some());
+            }
             out.steps += 1;
             out.input_tokens += resp.usage.input;
             out.output_tokens += resp.usage.output;
@@ -561,10 +566,8 @@ impl Runtime {
                 out.steps -= 1;
                 continue;
             }
-            let calls = if limit.is_some() { vec![] } else { resp.tool_calls.clone() };
-            // A call cut off by the output limit is incomplete; do not run it.
-            let cut = resp.stop == StopReason::Length;
-            let calls = if cut { vec![] } else { calls };
+            let calls =
+                if limit.is_none() && resp.stop == StopReason::ToolUse { resp.tool_calls.clone() } else { vec![] };
             if !(resp.text.is_empty() && calls.is_empty()) {
                 self.sessions.append(
                     &s.id,
@@ -581,19 +584,22 @@ impl Runtime {
                 out.stop = l;
                 return Ok(out);
             }
-            if cut && continued < 3 {
+            if resp.stop == StopReason::Length && continued < 3 {
                 continued += 1;
                 self.sessions.append(&s.id, &Message::notice(CUT))?;
                 continue;
+            }
+            if calls.is_empty() && resp.stop != StopReason::End {
+                // Keep the partial answer, but never release dependent work.
+                out.stop = if resp.stop == StopReason::Refusal { StopKind::Refused } else { StopKind::Incomplete };
+                return Ok(out);
             }
             if calls.is_empty() {
                 // Somebody added something while the last answer was written.
                 if self.join(task, s, &ui, cancel).await {
                     continue;
                 }
-                if resp.stop == StopReason::Refusal && out.text.is_empty() {
-                    out.text = "The model declined to answer.".into();
-                } else if held < 3 {
+                if held < 3 {
                     let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
                     let role =
                         self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);

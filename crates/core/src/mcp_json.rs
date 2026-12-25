@@ -4,6 +4,7 @@
 //! change it. What it says is a proposal: a person looks at an entry before it
 //! is used, and their answer counts for exactly that entry.
 use crate::config::McpServerConfig;
+use crate::i18n::{Problem, Said};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -71,16 +72,21 @@ pub fn sorted(v: &Value) -> Value {
 }
 
 /// Fill in `${NAME}` and `${NAME:-default}`.
-fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, Problem> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some(i) = rest.find("${") {
         out.push_str(&rest[..i]);
-        let Some(end) = rest[i..].find('}') else { return Err(format!("{s:?}: the closing brace is missing")) };
+        let Some(end) = rest[i..].find('}') else {
+            // Only the name: around it may stand a secret written out.
+            let name = rest[i + 2..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(40);
+            let text = format!("${{{}", name.collect::<String>());
+            return Err(Said::new("e.mcp_open_brace").with("text", text).into());
+        };
         let inner = &rest[i + 2..i + end];
         let (name, default) = inner.split_once(":-").map_or((inner, None), |(n, d)| (n, Some(d)));
         match var(name).filter(|v| !v.is_empty()).or(default.map(String::from)) {
             Some(v) => out.push_str(&v),
-            None => return Err(format!("the variable {name} is not set")),
+            None => return Err(Said::new("e.mcp_variable_unset").with("name", name).into()),
         }
         rest = &rest[i + end + 1..];
     }
@@ -103,12 +109,12 @@ impl Entry {
         }
     }
 
-    pub fn config(&self, var: &dyn Fn(&str) -> Option<String>) -> Result<McpServerConfig, String> {
+    pub fn config(&self, var: &dyn Fn(&str) -> Option<String>) -> Result<McpServerConfig, Problem> {
         let r: Raw = serde_json::from_value(self.raw.clone()).map_err(|e| e.to_string())?;
         if let Some(t) = r.r#type.as_deref().filter(|t| !matches!(*t, "stdio" | "http" | "streamable-http")) {
-            return Err(format!("the transport {t:?} is not supported; use stdio or http"));
+            return Err(Said::new("e.mcp_transport").with("transport", format!("{t:?}")).into());
         }
-        let all = |m: &BTreeMap<String, String>| -> Result<BTreeMap<String, String>, String> {
+        let all = |m: &BTreeMap<String, String>| -> Result<BTreeMap<String, String>, Problem> {
             m.iter().map(|(k, v)| Ok((k.clone(), expand(v, var)?))).collect()
         };
         let command = if r.command.is_empty() { vec![] } else { [vec![r.command], r.args].concat() };
@@ -120,7 +126,7 @@ impl Entry {
             ..Default::default()
         };
         match c.problems().first() {
-            Some(p) => Err(p.clone()),
+            Some(p) => Err(p.clone().into()),
             None => Ok(c),
         }
     }
@@ -161,6 +167,13 @@ mod tests {
         assert!(v[1].config(&var).unwrap_err().contains("V is not set"));
         assert!(v[2].config(&var).is_err() && v[3].config(&var).is_err());
         assert!(parse("[]").is_err() && parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_brace_shows_only_the_name() {
+        let v = parse(r#"{"mcpServers":{"a":{"url":"https://x","headers":{"A":"hunter2-${KEY:-hunter3"}}}}"#).unwrap();
+        let e = v[0].config(&|_| None).err().unwrap().text;
+        assert!(e.contains("${KEY:") && !e.contains("hunter"), "{e}");
     }
 
     #[test]

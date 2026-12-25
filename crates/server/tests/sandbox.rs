@@ -121,6 +121,32 @@ async fn work_of_the_agent_does_not_get_into_a_session_elsewhere() {
     let new = s.rt.sessions.get(t["session"].as_str().unwrap()).unwrap();
     assert_eq!(std::path::Path::new(&new.workspace), h.a());
     assert!(ask("5", Some("elsewhere"), None).await.is_ok(), "that of a person");
+
+    // A schedule has a session of its own. That is in the workspace too, and
+    // one that was bound elsewhere is not used.
+    let row = "INSERT INTO schedules(id,name,spec,next_run,created_at,updated_at) VALUES('sch_x','x','{}',NULL,'','')";
+    s.rt.db.exec(row, []).unwrap();
+    let own = async |key: &str, cwd: Option<String>, within| {
+        let t = s
+            .prompt(Prompt {
+                key: key.into(),
+                schedule_id: Some("sch_x".into()),
+                cwd,
+                within,
+                name: "schedule: x".into(),
+                text: "x".into(),
+                origin: "schedule:x".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        s.rt.sessions.get(t["session"].as_str().unwrap()).unwrap()
+    };
+    let there = own("6", Some(h.b().to_string_lossy().into_owned()), None).await;
+    assert_eq!(std::path::Path::new(&there.workspace), h.b());
+    let here = own("7", None, Some(h.a())).await;
+    assert_eq!(std::path::Path::new(&here.workspace), h.a());
+    assert_eq!(own("8", None, Some(h.a())).await.id, here.id);
 }
 
 /// A command can write the settings of the project and those of git. The first

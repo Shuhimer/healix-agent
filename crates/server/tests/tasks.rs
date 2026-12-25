@@ -29,6 +29,10 @@ async fn approvals_are_bound_to_the_reviewed_operation() {
     until(&l, &id(&t), &["waiting_for_approval"]).await;
     let snap = get(&l, "daemon.snapshot", json!({})).await;
     assert_eq!(snap["sessions"][0]["state"], "waiting_for_approval");
+    let compact = get(&l, "daemon.snapshot", json!({"task_summaries":true})).await;
+    for key in ["id", "session", "session_name", "state", "priority", "attempt"] {
+        assert_eq!(compact["tasks"][0][key], snap["tasks"][0][key], "{key}");
+    }
     let a = &snap["approvals"][0];
     assert_eq!((a["session_name"].as_str(), a["tool"].as_str()), (Some("ops"), Some("write")));
     assert_eq!(a["context"]["workspace"], h.a().to_str().unwrap());
@@ -211,6 +215,71 @@ async fn after_a_crash_reads_resume_and_changes_wait_for_a_person() {
             let t = until(&l, &id(&t), &["completed"]).await;
             assert!(t["result"].as_str().unwrap().starts_with("INTERRUPTED"), "{t}");
         }
+    }
+}
+
+#[tokio::test]
+async fn lost_tool_results_survive_a_second_crash_during_repair() {
+    use healix_providers::{Message, ToolCall};
+    use healix_storage::rusqlite::params;
+
+    for (status, mutates, expected) in [
+        ("ok", true, "succeeded"),
+        ("error", true, "reported an error"),
+        ("started", true, "had started"),
+        ("ok", false, "succeeded"),
+    ] {
+        let h = Host::new(json!([]), |_| {});
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let t =
+            act(&l, "task.submit", json!({"session": sid, "prompt": "job", "not_before":"2999-01-01T00:00:00Z"})).await;
+        let tid = id(&t);
+        s.rt.db.exec("UPDATE agent_tasks SET state='running',attempt=1 WHERE id=?1", [&tid]).unwrap();
+        let c = ToolCall::parse("c".into(), "exec".into(), "{}");
+        s.rt.sessions
+            .append(&sid, &Message::Assistant { text: String::new(), tool_calls: vec![c], meta: Value::Null })
+            .unwrap();
+        s.rt.db
+            .exec(
+                "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,started_at)
+                 VALUES('e',?1,'c','exec','R2',?2,'{}',?3,?4)",
+                params![sid, mutates, status, healix_core::now()],
+            )
+            .unwrap();
+        if mutates {
+            // Check the ordering, even when the daemon stays up through repair.
+            s.rt.db
+                .exec(
+                    "CREATE TRIGGER guard_before_answer BEFORE INSERT ON messages
+                 WHEN NEW.role='tool' AND NOT EXISTS (SELECT 1 FROM agent_tasks
+                     WHERE session_id=NEW.session_id AND recovery='requires_verification')
+                 BEGIN SELECT RAISE(ABORT, 'missing verification guard'); END",
+                    [],
+                )
+                .unwrap();
+        }
+        crash(&h, s).await;
+        let s = h.start(Mode::Daemon).await;
+        let history = s.rt.sessions.active(&sid).unwrap();
+        assert!(history.last().unwrap().1.text().contains(expected));
+        if !mutates {
+            assert_eq!(s.task(&tid).unwrap()["state"], "queued");
+            s.shutdown().await;
+            continue;
+        }
+        assert_eq!(s.task(&tid).unwrap()["state"], "interrupted");
+        // Restore the snapshot between repairing the messages and marking
+        // the task. The durable decision is now the only evidence left.
+        s.rt.db.exec("UPDATE agent_tasks SET state='recovering' WHERE id=?1", [&tid]).unwrap();
+        crash(&h, s).await;
+        let s = h.start(Mode::Daemon).await;
+        let t = s.task(&tid).unwrap();
+        assert_eq!(t["state"], "interrupted");
+        assert_eq!(t["recovery"], "requires_verification");
+        assert_eq!(s.rt.sessions.active(&sid).unwrap().len(), history.len());
+        s.shutdown().await;
     }
 }
 
@@ -657,4 +726,88 @@ async fn who_cancels_is_heard_while_the_outcome_cannot_be_stored() {
         assert_eq!(state, if what == "session.stop" { "stopped" } else { "idle" }, "{what}");
         s.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn incomplete_answers_do_not_release_dependent_work() {
+    let h = Host::new(
+        json!([
+            {"when":"cut", "cut":true, "text":"partial"},
+            {"when":"refuse","refuse":true, "text":"declined"},
+            {"when":"empty","refuse":true},
+            {"when":"recover","step":0,"cut":true,"text":"part"},
+            {"when":"recover","step":1,"text":"done"}
+        ]),
+        |_| {},
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd":h.a()})).await);
+    for (prompt, content, steps) in [("cut", "partial", 4), ("refuse", "declined", 1), ("empty", "", 1)] {
+        let t = act(&l, "task.submit", json!({"session":sid,"prompt":prompt})).await;
+        let end = until(&l, &id(&t), &["failed", "completed"]).await;
+        assert_eq!(end["state"], "failed", "{end}");
+        assert_eq!(end["steps"], steps, "{end}");
+        assert_eq!(end["result"], content);
+        assert!(end["error"].as_str().unwrap().contains(if prompt == "cut" { "did not finish" } else { "declined" }));
+        let after = act(&l, "task.submit", json!({"session":sid,"prompt":"after","depends_on":[id(&t)]})).await;
+        let blocked = until(&l, &id(&after), &["failed", "completed"]).await;
+        assert!(blocked["error"].as_str().unwrap().contains("depends"));
+    }
+    let t = act(&l, "task.submit", json!({"session":sid,"prompt":"recover"})).await;
+    assert_eq!(until(&l, &id(&t), &["failed", "completed"]).await["state"], "completed");
+}
+
+#[tokio::test]
+async fn dashboard_pages_five_thousand_large_tasks_within_the_frame_limit() {
+    use healix_client::proto::{MAX_FRAME, response};
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "dashboard", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"name":"large","cwd":h.a()})).await);
+    // Same timestamps exercise the tie breaker. The old response would include
+    // 30 MB of prompts and results alone, before escaping or task metadata.
+    let body = "한글".repeat(660);
+    s.rt.db
+        .exec(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<5000)
+         INSERT INTO agent_tasks(id,session_id,title,prompt,result,state,created_at,updated_at)
+         SELECT printf('tsk_%05d',n),?1,'large',?2,?2,'completed','t','t' FROM ids",
+            healix_storage::rusqlite::params![sid, body],
+        )
+        .unwrap();
+    let l = link(&s, "viewer", Role::Observer).await;
+    assert!(l.hello().capabilities.iter().any(|c| c == "snapshot.task_pages"));
+    let legacy = get(&l, "daemon.snapshot", json!({"tasks":1})).await;
+    assert_eq!(legacy["tasks"][0]["result"], body);
+    let small = get(&l, "daemon.snapshot", json!({"tasks":1,"task_summaries":true})).await;
+    assert!(small["tasks"][0].get("prompt").is_none());
+    assert!(small["tasks_next"].is_null());
+    let mut v = get(&l, "daemon.snapshot", json!({"tasks":5000,"task_summaries":true})).await;
+    let mut count = 0;
+    assert!(v["tasks_next"].is_array());
+    loop {
+        let rows = v["tasks"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for t in rows {
+            assert_eq!(id(t), format!("tsk_{:05}", 5000 - count));
+            assert_eq!(t["session_name"], "large");
+            assert!(t.get("prompt").is_none() && t.get("result").is_none());
+            count += 1;
+        }
+        let next = v["tasks_next"].clone();
+        assert!(response(&json!(1), Ok(v)).len() < MAX_FRAME);
+        if next.is_null() {
+            break;
+        }
+        v = get(&l, "task.page", json!({"cursor":next,"limit":5000-count})).await;
+    }
+    assert_eq!(count, 5000);
+    l.close();
+    let l = link(&s, "viewer", Role::Observer).await;
+    let again = get(&l, "daemon.snapshot", json!({"tasks":5000,"task_summaries":true})).await;
+    assert_eq!(id(&again["tasks"][0]), "tsk_05000");
+    assert!(again["tasks_next"].is_array());
+    let full = get(&l, "task.get", json!({"id":"tsk_05000"})).await;
+    assert_eq!(full["result"], body);
 }

@@ -94,6 +94,7 @@ With `acceptEdits` the profile `interactive` edits without asking, so it permits
 | `Bash(git log *)` | commands, however they are started. `*` stands for any text. |
 | `Read(./.env)`, `Edit(docs/**)` | files; `Edit` covers all tools that write. Patterns work as in `.gitignore`: `//etc/x` is absolute, `~/x` in the home directory, `/x` next to the settings file, `x` in the workspace. |
 | `WebFetch(domain:example.com)` | web pages, after redirects too |
+| `WebSearch` | searching the web. `WebSearch(domain:…)` means the host of the search service. What forbids `WebFetch` for that host forbids the search, too. |
 | `mcp__server`, `mcp__server__tool` | tools of MCP servers |
 | `Agent(role)`, `Skill(name)` | subagents and skills |
 | `http_request` | any other tool by its own name |
@@ -671,6 +672,25 @@ A list of objects. `command` and `verify` are required.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `narrative` |  | Add a model-written interpretation when a provider is available. |
+
+### `search`
+
+A service with which the agent searches the web. Without `kind` it has no tool for it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `kind` |  | `searxng`, `brave` or `tavily`. |
+| `base_url` | `""` | Needed for `searxng`; the others know their address. |
+| `api_key` |  | The key, or where it is, as for a provider. `searxng` has none. |
+
+```sh
+healix config set search '{"kind": "searxng", "base_url": "http://localhost:8888"}'
+healix config set search '{"kind": "brave", "api_key": "env:BRAVE_API_KEY"}'
+```
+
+A SearXNG server has to allow the format `json` under `search.formats` in its `settings.yml`.
+The host of the service has to be in `policy.allow_hosts` if that is not empty. Its
+redirects are followed only within the same scheme, host and port.
 
 ### `mcp.NAME`
 

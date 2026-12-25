@@ -9,6 +9,7 @@ use healix_agent::skills::{self, Skills};
 use healix_client::Connector;
 use healix_client::transport::{Local, Remote};
 use healix_core::config::A2aConfig;
+use healix_core::i18n::Problem;
 use healix_core::{Config, brand, mcp_json, settings};
 use healix_providers::{ChatRequest, Message, ToolSpec};
 use healix_storage::Db;
@@ -64,7 +65,8 @@ impl App {
     pub fn effective(&self) -> Value {
         let s = &self.config.shared;
         let mut own = (*self.config).clone();
-        for k in own.providers.values_mut().filter_map(|p| p.api_key.as_mut()) {
+        let keys = own.providers.values_mut().filter_map(|p| p.api_key.as_mut());
+        for k in keys.chain(own.search.api_key.as_mut()) {
             if healix_core::secret::is_key(k) {
                 *k = "[REDACTED]".into();
             }
@@ -339,8 +341,10 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
                 ],
             );
             for p in &problems {
-                t.push_str(&format!("\n{}", view::yellow(p)));
+                let p = healix_client::in_words(view::screen(), p, &p.say());
+                t.push_str(&format!("\n{}", view::yellow(&view::cell(&p.into()))));
             }
+            let (problems, _) = Problem::listed(&problems);
             app.say(&json!({"skills": v, "problems": problems}), &t);
         }
         SkillCmd::Show { name } => {
@@ -599,13 +603,16 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
             for k in ["hostname", "server_id", "version", "os", "arch", "user", "mode", "role", "model"] {
                 v[k] = info[k].clone();
             }
+            let mut shown = v.clone();
+            let ran = v["version"].as_str().unwrap_or("").to_string();
+            shown["version"] = view::versions(view::screen(), true, brand::VERSION, &ran).into();
             app.say(
                 &v,
                 &format!(
                     "{}\n{}",
                     view::green(&view::t("local.connected")),
                     view::fields(
-                        &v,
+                        &shown,
                         &[
                             ("hostname", "Host"),
                             ("server_id", "Daemon"),
@@ -632,7 +639,7 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
         RemoteCmd::Status { name } => {
             let c = app.open_remote(&name, app.identity("status")).await?;
             let v = c.link.get("daemon.info", json!({})).await?;
-            app.say(&v, &view::daemon(&v));
+            app.say(&v, &view::daemon(&v, true));
             c.close().await;
         }
     }

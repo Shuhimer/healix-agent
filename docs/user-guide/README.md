@@ -288,12 +288,20 @@ to every other request; `agent.auto_title: false` avoids those for titles.
 
 ### When the model does not answer
 
+For Chat Completions, HEALIX discards tool calls if the response ends early,
+is filtered or reaches the output limit.
+
 After a lost connection, an overload or a rate limit the request is repeated up
 to ten times, with pauses that double from half a second to a minute, or as long
 as the service asks for. Each one is shown. Then the next model in
 `fallbackModel` is tried. `max_retries` of the provider changes the number;
 lower it if you have a fallback and want it sooner. Wrong keys and invalid
 requests are not repeated.
+
+If the output limit cuts an answer short, HEALIX asks the model to continue
+up to three times. If the answer still ends early or the model declines,
+the task fails. Partial text stays in the conversation. Tasks depending on
+that answer do not run.
 
 One request without a conversation, for scripts:
 
@@ -330,12 +338,20 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
+If it is already running, it pauses between steps. Use `healix task cancel ID`
+to cancel it. Once a queued task is cancelled, an earlier queue scan cannot
+start it.
+
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 
-A task that was interrupted while it may have been changing something is marked
-`interrupted` and is not repeated. Look at `healix task show ID`, then resume or
-cancel it.
+If the daemon stops during a change or before its result reaches the conversation,
+the task stays `interrupted` with `requires_verification`. A tool can already have
+changed files or a service even if it reported an error. Check `healix task show ID`
+and inspect the affected system. Run `healix task resume ID` only if it is safe to
+continue. A schedule will not retry an interrupted or cancelled task. Its next
+scheduled time is unchanged.
 
 ## Several sessions in one directory
 
@@ -357,6 +373,10 @@ healix schedule add nightly --cron "0 2 * * *" --timezone Asia/Seoul --prompt "c
 healix incident list
 healix report weekly --format html
 ```
+
+Each scheduled prompt has its own session. Changing the working directory
+starts a fresh session on the next run and leaves the earlier conversation
+intact. Use `--session NAME` to continue a specific session instead.
 
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
 starts an agent session on the incident. More in [operations](../operations/README.md).
@@ -519,6 +539,25 @@ Tools of MCP servers count as R3 until you classify them:
 The agent keeps short notes that outlive sessions. They are yours to change:
 `healix memory search`, `show`, `add TEXT`, `edit ID` (in `$EDITOR`) and
 `delete ID`; in a conversation the same after `/memory`.
+
+## Searching the web
+
+The agent can read a page whose address it knows. To search, it needs a service that you
+choose: a [SearXNG](https://docs.searxng.org) server of your own, which needs no key, or an
+account with [Brave Search](https://brave.com/search/api/) or [Tavily](https://tavily.com).
+
+```sh
+healix config set search '{"kind": "searxng", "base_url": "http://localhost:8888"}'
+healix config set search '{"kind": "tavily", "api_key": "env:TAVILY_API_KEY"}'
+healix daemon restart            # if one is running
+healix doctor --online           # tries it with one search
+```
+
+Now ask for something that has to be looked up. The agent gets title, address and an excerpt
+of the results and then reads the pages that it needs. It searches without asking, also
+read-only and while planning, and **the query goes to that service**. To be asked each time,
+add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All keys are in the
+[configuration](configuration.md#search).
 
 ## Shell completion
 

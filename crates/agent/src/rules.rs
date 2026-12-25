@@ -26,6 +26,7 @@ pub fn claude_name(tool: &str) -> &str {
         "write" => "Write",
         "edit" => "Edit",
         "web_fetch" => "WebFetch",
+        "web_search" => "WebSearch",
         "agent_spawn" => "Agent",
         "skill_load" => "Skill",
         t => t,
@@ -142,6 +143,7 @@ impl Rule {
             "LS" | "list_directory" => ("list_directory", Kind::Read),
             "read" | "diff" => (tool, Kind::Read),
             "WebFetch" => ("{web_fetch,http_request}", Kind::Other),
+            "WebSearch" | "web_search" => ("web_search", Kind::Other),
             "Agent" | "Task" => ("agent_spawn", Kind::Other),
             "Skill" => ("skill_load", Kind::Other),
             t => (t, Kind::Other),
@@ -158,6 +160,9 @@ impl Rule {
             }
             Some(p) => match p.strip_prefix("domain:") {
                 Some(d) => What::Host(name(&d.to_lowercase())?),
+                // Claude Code knows this rule only without a pattern. What
+                // else stands here is not guessed: every search is meant.
+                None if tools == "web_search" => What::Anything,
                 None => What::Name(name(p)?),
             },
         };
@@ -528,6 +533,21 @@ mod tests {
         assert!(r.denies("http_request", &a("a.example.com")).is_some());
         assert!(r.allows("agent_spawn", &a("review")) && !r.allows("agent_spawn", &a("other")));
         assert!(matches_rule("Bash(rm *)", "shell", &shell("rm x"), Path::new("/ws")).unwrap());
+    }
+
+    #[test]
+    fn a_search_is_restricted_by_its_name_and_its_service() {
+        let a = Assessment::new(Risk::R1, "x").target("api.example.com");
+        for rule in ["WebSearch", "WebSearch(domain:*.example.com)", "WebSearch(secret *)", "web_search"] {
+            let r = rules(&[], &[rule], &[rule]);
+            assert!(r.denies("web_search", &a).is_some() && r.asks("web_search", &a).is_some(), "{rule}");
+            assert!(r.denies("web_fetch", &a).is_none(), "{rule}");
+        }
+        for rule in ["WebSearch(domain:example.org)", "WebFetch", "conversation_search"] {
+            assert!(rules(&[], &[], &[rule]).denies("web_search", &a).is_none(), "{rule}");
+        }
+        assert!(rules(&["WebSearch"], &[], &[]).allows("web_search", &a));
+        assert_eq!(claude_name("web_search"), "WebSearch");
     }
 
     #[test]

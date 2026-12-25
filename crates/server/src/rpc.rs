@@ -6,7 +6,7 @@ use healix_agent::aside::{self, aside};
 use healix_agent::undo::{Discard, Order, What};
 use healix_client::proto::{self, Filter, Hello, Role, RpcError, code};
 use healix_core::config::{Priority, Profile};
-use healix_core::i18n::Said;
+use healix_core::i18n::{Problem, Said};
 use healix_core::{brand, now, text};
 use healix_platform::ipc::{Peer, Stream};
 use healix_storage::rusqlite::params;
@@ -27,6 +27,7 @@ pub const CAPABILITIES: &[&str] = &[
     "summary",
     "events.resume",
     "snapshot",
+    "snapshot.task_pages",
     "agents",
     "approvals",
     "processes",
@@ -77,16 +78,15 @@ fn access(method: &str) -> Option<Access> {
         "ping" | "daemon.info" | "daemon.health" | "daemon.snapshot" | "daemon.logs" | "session.list"
         | "session.get" | "session.history" | "session.export" | "session.attach" | "session.detach"
         | "session.context" | "session.summary" | "session.profiles" | "client.list" | "event.subscribe"
-        | "event.unsubscribe" | "event.query" | "task.list" | "task.get" | "task.wait" | "task.logs" | "agent.list"
-        | "agent.get" | "approval.list" | "approval.get" | "workspace.list" | "workspace.get" | "workspace.status"
-        | "process.list" | "process.output" | "provider.list" | "resource.snapshot" | "tool.list" | "skill.list"
-        | "memory.search" | "memory.get" | "policy.status" | "monitor.list" | "monitor.get" | "monitor.logs"
-        | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get" | "report.list" | "report.get"
-        | "notification.list" | "learning.list" | "learning.get" | "audit.list" | "session.changes"
-        | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list" | "model.list"
-        | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list" | "agent.definitions" => {
-            Read
-        }
+        | "event.unsubscribe" | "event.query" | "task.list" | "task.page" | "task.get" | "task.wait" | "task.logs"
+        | "agent.list" | "agent.get" | "approval.list" | "approval.get" | "workspace.list" | "workspace.get"
+        | "workspace.status" | "process.list" | "process.output" | "provider.list" | "resource.snapshot"
+        | "tool.list" | "skill.list" | "memory.search" | "memory.get" | "policy.status" | "monitor.list"
+        | "monitor.get" | "monitor.logs" | "schedule.list" | "schedule.runs" | "incident.list" | "incident.get"
+        | "report.list" | "report.get" | "notification.list" | "learning.list" | "learning.get" | "audit.list"
+        | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
+        | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
+        | "agent.definitions" => Read,
         "daemon.stop"
         | "session.create"
         | "session.update"
@@ -655,11 +655,16 @@ impl Server {
         let sessions = self.summaries(&self.sessions(p["archived"] == true)?)?;
         let limit = p["tasks"].as_u64().unwrap_or(500).min(10_000) as usize;
         let mut v = json!({
-            "seq": seq, "at": now(), "info": self.info()?, "sessions": sessions, "tasks": self.tasks("", "", limit)?,
+            "seq": seq, "at": now(), "info": self.info()?, "sessions": sessions,
             "agents": self.rt.subagents.list(), "approvals": self.approvals(true)?,
             "providers": self.rt.router.stats(), "resources": self.resources(), "usage": self.usage()?,
         });
         self.ops_snapshot(&mut v)?;
+        if p["task_summaries"] == true {
+            self.task_page(&mut v, &Value::Null, limit)?;
+        } else {
+            v["tasks"] = Value::Array(self.tasks("", "", limit)?);
+        }
         Ok(v)
     }
 
@@ -834,8 +839,11 @@ impl Server {
             "session.pause" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
-                self.set_state(&i.id, "paused")?;
-                let task = lock(&self.running).get(&i.id).map(|r| r.task.clone());
+                let task = {
+                    let _control = lock(&self.task_control);
+                    self.set_state(&i.id, "paused")?;
+                    lock(&self.running).get(&i.id).map(|r| r.task.clone())
+                };
                 if let Some(t) = task {
                     self.pause_task(&t)?;
                 }
@@ -1007,6 +1015,11 @@ impl Server {
                 json!(self.hub.latest(&f, before, p["since"].as_str(), limit(200, 5000))?)
             }
 
+            "task.page" => {
+                let mut v = json!({});
+                self.task_page(&mut v, &p["cursor"], limit(1000, 10_000))?;
+                v
+            }
             "task.list" => {
                 let sid = if s("session").is_empty() { String::new() } else { session()?.id };
                 json!(self.tasks(&sid, s("state"), limit(200, 10_000))?)
@@ -1180,7 +1193,8 @@ impl Server {
             }
             "command.list" => {
                 let (commands, problems) = healix_agent::custom::discover(&self.rt, &place()?);
-                json!({"commands": commands, "problems": problems})
+                let (problems, say) = Problem::listed(&problems);
+                json!({"commands": commands, "problems": problems, "problems_say": say})
             }
             // Names only, for completing `@name` in a prompt.
             "file.find" => {
@@ -1320,7 +1334,8 @@ impl Server {
             "skill.list" => {
                 let dir = session().map(|s| s.workspace).unwrap_or_default();
                 let (skills, problems) = self.rt.skills.discover(std::path::Path::new(&dir));
-                json!({"skills": skills, "problems": problems})
+                let (problems, say) = Problem::listed(&problems);
+                json!({"skills": skills, "problems": problems, "problems_say": say})
             }
             "memory.search" => {
                 let scopes = match session() {

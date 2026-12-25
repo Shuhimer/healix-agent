@@ -47,6 +47,8 @@ pub struct Prompt {
     pub key: String,
     /// Existing session, or the name of one to create.
     pub session: Option<String>,
+    /// Stable owner of an automatically chosen schedule session.
+    pub schedule_id: Option<String>,
     pub name: String,
     pub cwd: Option<String>,
     /// The session must work here, whether it exists or is made now. For what

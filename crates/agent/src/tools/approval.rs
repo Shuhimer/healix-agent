@@ -27,9 +27,9 @@ pub fn tool() -> Tool {
     Tool::new(
         "interaction",
         PROPOSE,
-        "At the start of longer work: propose the calls that will need approval, so that the operator can approve them \
-         in advance and need not be there. Only what you can already say exactly. What is not approved is asked about when \
-         you call it.",
+        "At the start of longer work, and whenever the operator leaves or asks what will need approval: propose the calls \
+         that will need it, so that the operator can approve them in advance and need not be there. A list in your answer \
+         cannot be approved. Only what you can already say exactly. What is not approved is asked about when you call it.",
         json!({"calls": calls("The calls, each once")}),
     )
     .core()

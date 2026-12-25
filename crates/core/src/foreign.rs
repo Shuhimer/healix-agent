@@ -742,6 +742,7 @@ fn opencode_rules(f: &mut Found, doc: &Value) {
             "glob" => "Glob",
             "grep" => "Grep",
             "webfetch" => "WebFetch",
+            "websearch" => "WebSearch",
             "task" | "subagent" => "Agent",
             "skill" => "Skill",
             // Asking is what HEALIX does anyway.
@@ -1193,7 +1194,6 @@ mod tests {
             ("agents/plan.md", "other_format"),
             ("providers.local.headers.X-Api-Key", "header"),
             ("mcp.b", "login"),
-            ("deny websearch *", "unused"),
             ("openai", "login"),
             ("providers.odd", "api"),
         ] {
@@ -1212,7 +1212,7 @@ mod tests {
         assert_eq!(d["healix"]["mcp"]["a"]["enabled"], false);
         assert_eq!(
             d["permissions"],
-            json!({"deny": ["Skill", "Bash(git push *)", "Read(//etc/*)", "WebFetch"], "allow": ["Edit", "Bash(ls *)"]})
+            json!({"deny": ["WebSearch", "Skill", "Bash(git push *)", "Read(//etc/*)", "WebFetch"], "allow": ["Edit", "Bash(ls *)"]})
         );
 
         let v2 = r#"{"model": "acme/m", "providers": {"acme": {"env": ["ACME_KEY"], "package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "https://a.example/v1"}, "models": {"m": {}}}},

@@ -137,10 +137,15 @@ data before a model sees it, and the marker cannot be closed from inside.
 Control sequences are removed before anything is shown in a terminal. This
 makes prompt injection harder, not impossible; the policy does not depend on it.
 
+Reading a page and searching the web (only with a service in `healix.search`) are R1 and run
+without a question. Both can carry something out: an address to any host, a query to the
+search service. `allow_hosts`, or `ask` rules for `WebFetch` and `WebSearch`, limit that.
+The key of the search service goes only to its own scheme, host and port.
+
 ## Secrets
 
-The key of a model provider may be in `settings.json`, which is written with mode
-600; the agent's file tools may not read that file. Every other secret, and that
+The key of a model provider or of the search service may be in `settings.json`, which is
+written with mode 600; the agent's file tools may not read that file. Every other secret, and that
 key if you like, is a reference (`env:`, `file:`, `command:`) that is resolved when
 used.
 Known secret values and common key formats are replaced before anything is

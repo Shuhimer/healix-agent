@@ -203,6 +203,12 @@ impl Said {
     pub fn arg(&self) -> String {
         self.args.first().map(|a| a.1.clone()).unwrap_or_default()
     }
+    /// What goes with the English text to a client: the name and the values.
+    pub fn data(&self) -> serde_json::Value {
+        let args: serde_json::Map<String, serde_json::Value> =
+            self.args.iter().map(|(k, v)| (k.to_string(), v.clone().into())).collect();
+        serde_json::json!({"say": self.key, "args": args})
+    }
     pub fn text(&self, lang: Lang) -> String {
         let args: Vec<(&str, &str)> = self.args.iter().map(|(k, v)| (*k, v.as_str())).collect();
         lang.tf(self.key, &args)
@@ -214,6 +220,48 @@ impl std::fmt::Display for Said {
     }
 }
 impl std::error::Error for Said {}
+
+/// A line of a list of what is wrong: English as it is, and what a client
+/// needs to say the part of it that is a sentence of this program.
+#[derive(Debug, Clone, Default)]
+pub struct Problem {
+    pub text: String,
+    pub said: Option<Said>,
+}
+impl Problem {
+    pub fn of(text: String, e: &anyhow::Error) -> Self {
+        Self { text, said: e.downcast_ref::<Said>().cloned() }
+    }
+    /// For the client; null if there is no sentence to translate.
+    pub fn say(&self) -> serde_json::Value {
+        self.said.as_ref().map_or(serde_json::Value::Null, Said::data)
+    }
+    /// The texts, and beside them what [`Self::say`] gives for each.
+    pub fn listed(all: &[Self]) -> (Vec<&str>, Vec<serde_json::Value>) {
+        all.iter().map(|p| (p.text.as_str(), p.say())).unzip()
+    }
+}
+impl From<Said> for Problem {
+    fn from(said: Said) -> Self {
+        Self { text: said.to_string(), said: Some(said) }
+    }
+}
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        Self { text, said: None }
+    }
+}
+impl std::ops::Deref for Problem {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
 
 #[cfg(test)]
 mod tests {

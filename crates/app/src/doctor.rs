@@ -85,6 +85,9 @@ pub async fn check(app: &App, online: bool) -> Value {
         );
     }
 
+    let (status, detail) = web_search(app, online, &say).await;
+    r.add("tools", "web search", status, detail);
+
     let f = app.paths.config_file();
     let problems = app.config.validate();
     let detail = if !f.exists() {
@@ -154,7 +157,7 @@ pub async fn check(app: &App, online: bool) -> Value {
         let (p, state) = read.unwrap_or_else(|| (Project::default(), State::Off));
         if matches!(state, State::Unapproved | State::Changed | State::Invalid) {
             let why = match &p.problem {
-                Some(e) => e.clone(),
+                Some(e) => healix_client::in_words(lang, e, &e.say()),
                 None => {
                     let why = lang.t(&format!("hooks.state.{}", state.name()));
                     say("hooks_unused", &[("why", &why), ("events", &p.events()), ("program", brand::BIN_NAME)])
@@ -187,7 +190,8 @@ pub async fn check(app: &App, online: bool) -> Value {
         use std::os::unix::fs::PermissionsExt;
         let f = app.paths.config_file();
         let open = f.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
-        let mut keys = app.config.providers.values().filter_map(|p| p.api_key.as_deref());
+        let keys = app.config.providers.values().filter_map(|p| p.api_key.as_deref());
+        let mut keys = keys.chain(app.config.search.api_key.as_deref());
         if open && keys.any(healix_core::secret::is_key) {
             let f = f.display();
             r.add("config", "keys", "warn", say("open_keys", &[("file", &f.to_string())]));
@@ -231,6 +235,38 @@ pub async fn check(app: &App, online: bool) -> Value {
     }
     let ok = r.0.iter().all(|c| c["status"] != "fail");
     json!({"ok": ok, "version": brand::VERSION, "checks": r.0})
+}
+
+/// Whether the agent can search the web. `online` spends one search.
+async fn web_search(app: &App, online: bool, say: &impl Fn(&str, &[(&str, &str)]) -> String) -> (&'static str, String) {
+    use healix_agent::tools::search::{Query, host_denied, search};
+    let c = &app.config.search;
+    if c.kind.is_none() {
+        return ("info", say("search_none", &[]));
+    }
+    if let Some(p) = c.problems().first() {
+        return ("fail", format!("search.{p}"));
+    }
+    let start = std::time::Instant::now();
+    let r = async {
+        let policy = healix_agent::PolicyEngine::new(&app.config, &app.paths, app.db()?)?;
+        if !policy.tool_available("web_search") {
+            return Ok(("warn", say("search_off", &[])));
+        }
+        if !online {
+            if let Some(k) = &c.api_key {
+                healix_core::secret::resolve_key(k)?;
+            }
+            return Ok(("ok", say("not_contacted", &[("address", c.address())])));
+        }
+        let here = std::env::current_dir()?;
+        let denied = |host: &str| host_denied(&policy, host, &here);
+        let q = Query { text: "weather", count: 1, domains: vec![] };
+        search(&app.config, &denied, &Default::default(), q).await?;
+        let ms = start.elapsed().as_millis().to_string();
+        anyhow::Ok(("ok", say("search_ok", &[("host", c.address()), ("ms", &ms)])))
+    };
+    r.await.unwrap_or_else(|e| ("fail", view::error(&e)))
 }
 
 pub fn text(v: &Value) -> String {

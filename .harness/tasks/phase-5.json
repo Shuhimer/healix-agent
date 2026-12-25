@@ -12,7 +12,8 @@
       "All views come from daemons, none from fixed data",
       "Lost hosts are marked and monitors become unknown",
       "Actions never reach an object of the same name elsewhere",
-      "Read-only is enforced by the daemon"
+      "Read-only is enforced by the daemon",
+      "A dashboard loads 5,000 tasks with long results in bounded frames and fetches full details on demand"
     ],
     "status": "verified",
     "tests": [
@@ -22,7 +23,8 @@
       "crates/tui/tests/dashboard.rs::lost_connection_makes_states_old_and_monitors_unknown",
       "crates/tui/tests/dashboard.rs::another_daemon_under_the_same_name_gets_nothing",
       "crates/tui/tests/dashboard.rs::destructive_requests_need_a_deliberate_answer",
-      "crates/tui/tests/dashboard.rs::remote_text_cannot_control_the_terminal"
+      "crates/tui/tests/dashboard.rs::remote_text_cannot_control_the_terminal",
+      "crates/server/tests/tasks.rs::dashboard_pages_five_thousand_large_tasks_within_the_frame_limit"
     ],
     "verify": [
       "cargo xtask test-dashboard",
@@ -33,7 +35,8 @@
     ],
     "limitations": [],
     "evidence": [
-      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
+      "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
+      "Local Linux x86_64: dashboard_pages failed on 8d5523d with a prompt in a summary. After pagination, 5,000 tasks with Korean results passed over in-memory RPC, including an observer reconnect and task.get. Active approval parity and two TUI connection tests passed."
     ]
   }
 ]

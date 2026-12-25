@@ -26,6 +26,11 @@ Steps 1 to 3, 5 and 6 work without a model.
 Schedules run a prompt, a report or a remediation action. After downtime they
 skip what was missed, or catch up once with `--misfire once`.
 
+Before starting work, the daemon saves the next time and the run record
+together. A skipped run also gets a record. If saving fails, the time stays
+due for the next check. Disabling or rescheduling before this save prevents
+the old run from starting. Changes after the save do not cancel that run.
+
 ## Keeping the daemon well
 
 `healix daemon status` answers 0 when healthy, 1 when not (the reason is in the
