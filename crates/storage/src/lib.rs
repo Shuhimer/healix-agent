@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/009_planning.sql"),
     include_str!("migrations/010_short_results.sql"),
     include_str!("migrations/011_grants.sql"),
+    include_str!("migrations/012_schedule_sessions.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
@@ -673,6 +674,50 @@ mod tests {
         db.exec("PRAGMA user_version=999", []).unwrap();
         drop(db);
         assert!(Db::open(&p).is_err(), "must refuse a newer schema");
+    }
+
+    #[test]
+    fn upgrade_preserves_only_unambiguous_schedule_sessions() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        MIGRATIONS[..11].iter().for_each(|m| c.execute_batch(m).unwrap());
+        for (schedule, session) in [("a", "solo"), ("b", "shared"), ("c", "shared"), ("d", "explicit")] {
+            let mut spec = json!({"action":{"type":"prompt"}});
+            if schedule == "d" {
+                spec["action"]["session"] = json!(session);
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO sessions(id,kind,created_at,updated_at) VALUES(?1,'schedule','t','t')",
+                [session],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO schedules(id,name,spec,created_at,updated_at) VALUES(?1,?1,?2,'t','t')",
+                params![schedule, spec.to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO schedule_runs(id,schedule_id,due_at,status,started_at) VALUES(?1,?1,'t','completed','t')",
+                [schedule],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_tasks(id,session_id,prompt,title,state,created_at,updated_at)
+                 VALUES(?1,?2,'','','completed','t','t')",
+                params![format!("tsk_{schedule}-1"), session],
+            )
+            .unwrap();
+        }
+        c.execute_batch(MIGRATIONS[11]).unwrap();
+        let bound = || {
+            c.query_row("SELECT group_concat(id || ':' || prompt_session_id) FROM schedules", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(bound().as_deref(), Some("a:solo"));
+        c.execute("DELETE FROM sessions WHERE id='solo'", []).unwrap();
+        assert_eq!(bound(), None);
     }
 
     #[test]

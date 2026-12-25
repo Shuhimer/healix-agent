@@ -355,6 +355,10 @@ healix incident list
 healix report weekly --format html
 ```
 
+Each scheduled prompt has its own session. Changing the working directory
+starts a fresh session on the next run and leaves the earlier conversation
+intact. Use `--session NAME` to continue a specific session instead.
+
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
 starts an agent session on the incident. More in [operations](../operations/README.md).
 

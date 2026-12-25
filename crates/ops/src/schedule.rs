@@ -320,7 +320,7 @@ impl Ops {
         let mut attempt = first;
         let r = loop {
             let _ = self.rt.db.exec("UPDATE schedule_runs SET attempt=?2 WHERE id=?1", params![run, attempt]);
-            let r = self.perform(s, run, attempt).await;
+            let r = self.perform(s, schedule, run, attempt).await;
             if self.stop.is_cancelled() {
                 // Continued by the next daemon.
                 return;
@@ -359,7 +359,7 @@ impl Ops {
         let _ = self.schedule_changed(schedule, "schedule.updated", "", "");
     }
 
-    async fn perform(&self, s: &Spec, run: &str, attempt: u32) -> Result<String> {
+    async fn perform(&self, s: &Spec, schedule: &str, run: &str, attempt: u32) -> Result<String> {
         match &s.action {
             Action::Prompt { prompt, session, cwd } => {
                 let host = self.host()?;
@@ -368,6 +368,7 @@ impl Ops {
                     .prompt(Prompt {
                         key: format!("{run}-{attempt}"),
                         session: session.clone(),
+                        schedule_id: session.is_none().then(|| schedule.to_owned()),
                         name: format!("schedule: {}", s.name),
                         cwd: cwd.clone(),
                         text: prompt.clone(),

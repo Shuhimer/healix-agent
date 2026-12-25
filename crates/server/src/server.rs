@@ -509,7 +509,7 @@ impl Server {
         Ok(info)
     }
 
-    fn session_dir(&self, workspace: &str, cwd: &str) -> Result<PathBuf> {
+    pub(crate) fn session_dir(&self, workspace: &str, cwd: &str) -> Result<PathBuf> {
         if !workspace.is_empty() {
             let w = self
                 .rt
