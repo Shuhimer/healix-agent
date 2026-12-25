@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -221,8 +223,8 @@ impl ExecSpec {
     ) -> std::io::Result<ExecOutput> {
         let mut run = self.spawn()?;
         let fallback = crate::sys::legacy_encoding_label().and_then(encoding);
-        let out = Reader::start(run.child.stdout.take(), self.max_output, live.clone());
-        let err = Reader::start(run.child.stderr.take(), self.max_output, live);
+        let out = Reader::start(run.child.stdout.take(), self.max_output, live.clone(), &self.encoding);
+        let err = Reader::start(run.child.stderr.take(), self.max_output, live, &self.encoding);
         let (mut timed_out, mut cancelled) = (false, false);
         let status = tokio::select! {
             s = run.child.wait() => Some(s?),
@@ -280,6 +282,18 @@ impl ExecSpec {
 
 fn encoding(label: &str) -> Option<&'static healix_core::text::Encoding> {
     healix_core::text::Encoding::for_label(label.as_bytes())
+}
+
+/// How much of it can be decoded now. Less than all if it ends within a
+/// character, in UTF-8 or in the old encoding of the system.
+pub(crate) fn whole(bytes: &[u8], old: Option<&'static healix_core::text::Encoding>) -> usize {
+    let Err(e) = std::str::from_utf8(bytes) else { return bytes.len() };
+    if e.error_len().is_none() {
+        return e.valid_up_to();
+    }
+    let good = |n: &usize| old.is_some_and(|enc| !enc.decode_without_bom_handling(&bytes[..*n]).1);
+    // The longest characters have four bytes.
+    (bytes.len().saturating_sub(3)..=bytes.len()).rev().find(good).unwrap_or(bytes.len())
 }
 
 /// `*` matches any run of characters.
@@ -362,19 +376,31 @@ impl Reader {
         src: Option<impl AsyncRead + Unpin + Send + 'static>,
         max: usize,
         live: Option<mpsc::Sender<String>>,
+        label: &str,
     ) -> Self {
+        let label = label.to_string();
+        let fallback = encoding(&label).or_else(|| crate::sys::legacy_encoding_label().and_then(encoding));
         let cap = std::sync::Arc::new(std::sync::Mutex::new(Capture { max, ..Default::default() }));
         let sink = cap.clone();
         let task = tokio::spawn(async move {
             let Some(mut src) = src else { return };
             let mut buf = vec![0; 16 * 1024];
+            // The beginning of a character whose rest has not come yet.
+            let mut open = vec![];
             while let Ok(n) = src.read(&mut buf).await {
                 if n == 0 {
+                    if let Some(tx) = live.filter(|_| !open.is_empty()) {
+                        let _ = tx.try_send(text::decode(&open, &label, fallback));
+                    }
                     break;
                 }
                 sink.lock().unwrap_or_else(|e| e.into_inner()).push(&buf[..n]);
                 if let Some(tx) = &live {
-                    let _ = tx.try_send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    open.extend_from_slice(&buf[..n]);
+                    let done: Vec<u8> = open.drain(..whole(&open, fallback)).collect();
+                    if !done.is_empty() {
+                        let _ = tx.try_send(text::decode(&done, &label, fallback));
+                    }
                 }
             }
         });
@@ -412,33 +438,42 @@ impl Running {
     }
 }
 
+/// The tree ends with this value, unless it was released.
 #[cfg(unix)]
 pub struct Tree {
-    pgid: i32,
+    pgid: AtomicI32,
 }
 
 #[cfg(unix)]
 impl Tree {
     pub fn attach(child: &Child) -> Self {
-        Self { pgid: child.id().unwrap_or(0) as i32 }
+        Self { pgid: AtomicI32::new(child.id().unwrap_or(0) as i32) }
     }
     pub fn from_pid(pid: u32) -> Self {
-        Self { pgid: pid as i32 }
+        Self { pgid: AtomicI32::new(pid as i32) }
     }
-    fn signal(&self, sig: nix::sys::signal::Signal) {
-        if self.pgid > 1 {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), sig);
+    fn signal(pgid: i32, sig: nix::sys::signal::Signal) {
+        if pgid > 1 {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), sig);
         }
     }
     pub fn request_stop(&self) {
-        self.signal(nix::sys::signal::Signal::SIGTERM);
+        Self::signal(self.pgid.load(Ordering::SeqCst), nix::sys::signal::Signal::SIGTERM);
     }
+    /// Only once: later the number can belong to somebody else.
     pub fn kill(&self) {
-        self.signal(nix::sys::signal::Signal::SIGKILL);
+        Self::signal(self.pgid.swap(0, Ordering::SeqCst), nix::sys::signal::Signal::SIGKILL);
     }
     /// Give up ownership: children that detached deliberately keep running.
     pub fn release(&mut self) {
-        self.pgid = 0;
+        self.pgid = AtomicI32::new(0);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -634,6 +669,71 @@ mod tests {
         assert!(g.exists());
         tokio::time::sleep(Duration::from_secs(6).saturating_sub(t.elapsed())).await;
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_character_is_not_torn_apart() {
+        let korean = encoding("euc-kr");
+        let cut = |b: &[u8], e| b.len() - whole(b, e);
+        for (text, held) in [("abc", 0), ("한글", 0)] {
+            assert_eq!(cut(text.as_bytes(), korean), held);
+        }
+        for n in 1..3 {
+            assert_eq!(cut(&"한글".as_bytes()[..6 - n], korean), 3 - n);
+        }
+        let (old, _, _) = korean.unwrap().encode("한글");
+        assert_eq!((cut(&old, korean), cut(&old[..3], korean)), (0, 1));
+        // What is no text at all is not held back for ever.
+        assert_eq!(cut(b"\xff\xfe\xfa\xff\xff", None), 0);
+    }
+
+    #[tokio::test]
+    async fn live_output_keeps_characters_whole() {
+        use tokio::io::AsyncWriteExt;
+        let (mut w, r) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::channel(9);
+        let reader = Reader::start(Some(r), 100, Some(tx), "auto");
+        let bytes = "가나".as_bytes();
+        for part in [&bytes[..4], &bytes[4..]] {
+            w.write_all(part).await.unwrap();
+            w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(w);
+        reader.finish(Instant::now() + Duration::from_secs(5)).await;
+        let mut all = String::new();
+        while let Some(s) = rx.recv().await {
+            all += &s;
+        }
+        assert_eq!(all, "가나");
+    }
+
+    /// A monitor or a check that is given up is dropped and not asked to end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_dropped_program_has_started_ends_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let pid = d.path().join("pid");
+        let run = sh(&format!("sleep 60 & echo $! > '{0}.new'; mv '{0}.new' '{0}'; wait", pid.display()), "").spawn();
+        let t = Instant::now();
+        while !pid.exists() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let child: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        // It can stay as a zombie where nothing collects it.
+        let ends = || {
+            let o = std::process::Command::new("ps").args(["-o", "stat=", "-p", &child.to_string()]).output().unwrap();
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            s.is_empty() || s.starts_with('Z')
+        };
+        assert!(!ends());
+        drop(run);
+        let t = Instant::now();
+        while !ends() {
+            assert!(t.elapsed() < Duration::from_secs(5), "it goes on");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]
