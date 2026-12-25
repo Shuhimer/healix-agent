@@ -258,13 +258,16 @@ impl Sessions {
     }
 
     pub fn create_with(&self, n: NewSession) -> Result<SessionInfo> {
+        self.create_as(&new_id("ses"), n)
+    }
+    /// With an id that the caller can find again.
+    pub fn create_as(&self, id: &str, n: NewSession) -> Result<SessionInfo> {
         if let Some(name) = &n.name {
             check_name(name)?;
             if self.db.count("SELECT count(*) FROM sessions WHERE name=?1", [name])? > 0 {
                 bail!(Said::new("e.a_session_named_already_exists").with("name", format!("{:?}", name)));
             }
         }
-        let id = new_id("ses");
         self.db.exec(
             "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,planning,title)
              VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,?13,coalesce(?7,''))",
@@ -273,7 +276,7 @@ impl Sessions {
                 serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident, n.planning
             ],
         )?;
-        self.get(&id)
+        self.get(id)
     }
 
     pub fn rename(&self, id: &str, name: Option<&str>) -> Result<()> {

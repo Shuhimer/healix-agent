@@ -55,7 +55,16 @@ pub const CAPABILITIES: &[&str] = &[
     "plan",
     "images",
     "grants",
+    "session.export_pages",
 ];
+
+/// About how much one page of an export has. More than one line of the
+/// protocol may have is no page at all, whatever it costs a slow connection.
+const EXPORT_PAGE: usize = 4 * 1024 * 1024;
+/// What is written at once. A client has to take so much within a minute.
+const PART: usize = 64 * 1024;
+/// Most that the events in the answer to `session.attach` may have.
+const ATTACH_EVENTS: usize = proto::MAX_FRAME / 2;
 
 const LATE: &str = "the files of this directory did not answer in time";
 /// Requests one connection may have in progress.
@@ -161,6 +170,69 @@ fn access(method: &str) -> Option<Access> {
     })
 }
 
+/// Whether a change may simply be done again if the daemon ended before it had
+/// stored the answer: it sets something to what the request says, or finds by
+/// an id made from the request that it was done. In doubt it may not.
+fn repeatable(method: &str) -> bool {
+    matches!(
+        method,
+        "session.create"
+            | "session.update"
+            | "session.pause"
+            | "session.resume"
+            | "session.stop"
+            | "session.restart"
+            | "session.archive"
+            | "session.restore"
+            | "session.summarize"
+            | "session.interrupt"
+            | "session.control"
+            | "session.release"
+            | "task.submit"
+            | "task.cancel"
+            | "task.pause"
+            | "task.resume"
+            | "task.retry"
+            | "task.priority"
+            | "agent.cancel"
+            | "process.stop"
+            | "policy.pause"
+            | "policy.resume"
+            | "policy.remediation"
+            | "monitor.enable"
+            | "monitor.disable"
+            | "schedule.enable"
+            | "schedule.disable"
+            | "incident.acknowledge"
+            | "mcp.decide"
+            | "hooks.decide"
+            | "instruction.decide"
+            | "mcp.test"
+            | "provider.reload"
+    )
+}
+
+/// The line that answers a request. Never longer than a line may be: the
+/// client would hang up, and ask again.
+fn reply(id: &Value, method: &str, r: Result<Value, RpcError>) -> String {
+    let line = proto::response(id, r);
+    if line.len() < proto::MAX_FRAME {
+        return line;
+    }
+    proto::response(id, Err(too_large(method, line.len())))
+}
+
+fn too_large(method: &str, size: usize) -> RpcError {
+    let mb = |n: usize| format!("{:.1}", n as f64 / 1e6);
+    let said = Said::new("e.the_answer_is_too_large")
+        .with("method", method)
+        .with("mb", mb(size))
+        .with("most", mb(proto::MAX_FRAME));
+    let mut e = RpcError::said(code::FAILED, said);
+    e.data["reason"] = json!("too_large");
+    e
+}
+
 struct Conn {
     no: u64,
     client: String,
@@ -172,6 +244,35 @@ struct Conn {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// One part of an exported session, and with `next` where the following one
+/// begins. What is added meanwhile comes at the end.
+fn export_page(mut v: Value, cursor: &Value) -> Result<Value> {
+    let (mut used, mut full, mut next) = (0, false, json!({}));
+    for k in ["messages", "tool_executions"] {
+        let Value::Array(all) = v[k].take() else { continue };
+        let from = cursor[k].as_u64().unwrap_or(0) as usize;
+        if from > all.len() {
+            bail!(Said::new("e.the_conversation_has_changed_meanwhile"));
+        }
+        let mut page = vec![];
+        for x in all.into_iter().skip(from) {
+            let n = x.to_string().len();
+            full |= used > 0 && used + n > EXPORT_PAGE;
+            if full {
+                break;
+            }
+            used += n;
+            page.push(x);
+        }
+        next[k] = json!(from + page.len());
+        v[k] = json!(page);
+    }
+    if full {
+        v["next"] = next;
+    }
+    Ok(v)
+}
 
 impl Server {
     /// Role an account may take. The daemon's own account and root operate it.
@@ -207,12 +308,20 @@ impl Server {
         let writer = tokio::spawn(async move {
             while let Some(mut line) = rx.recv().await {
                 line.push('\n');
-                let send = async {
-                    w.write_all(line.as_bytes()).await?;
-                    w.flush().await
+                // A client that reads nothing must not hold on to memory. One
+                // on a slow line reads bit by bit.
+                let mut parts = line.as_bytes().chunks(PART);
+                let taken = loop {
+                    let Some(part) = parts.next() else { break true };
+                    let send = async {
+                        w.write_all(part).await?;
+                        w.flush().await
+                    };
+                    if !matches!(tokio::time::timeout(Duration::from_secs(60), send).await, Ok(Ok(()))) {
+                        break false;
+                    }
                 };
-                // A client that reads nothing must not hold on to memory.
-                if !matches!(tokio::time::timeout(Duration::from_secs(60), send).await, Ok(Ok(()))) {
+                if !taken {
                     break;
                 }
             }
@@ -249,8 +358,9 @@ impl Server {
                     let _ = conn.out.send(proto::response(&Value::Null, Err(e))).await;
                     return;
                 };
-                let r = me.handle(&conn, req["method"].as_str().unwrap_or(""), &req["params"]).await;
-                let _ = conn.out.send(proto::response(&req["id"], r)).await;
+                let method = req["method"].as_str().unwrap_or("");
+                let r = me.handle(&conn, method, &req["params"]).await;
+                let _ = conn.out.send(reply(&req["id"], method, r)).await;
             });
         }
         for t in lock(&conn.subs).values() {
@@ -376,33 +486,59 @@ impl Server {
         let gate = lock(&self.inflight).entry(id.into()).or_default().clone();
         let r = {
             let _one = gate.lock().await;
-            let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
-            match known {
-                Some(k) if k["method"] != method => {
-                    Err(RpcError::new(code::INVALID, "request_id was used for something else"))
-                }
-                Some(k) => match serde_json::from_value::<RpcError>(k["response"]["error"].clone()) {
-                    Ok(e) => Err(e),
-                    Err(_) => Ok(k["response"]["result"].clone()),
-                },
-                None => {
-                    let r = self.call(conn, method, p).await.map_err(RpcError::from);
-                    let stored = match &r {
-                        Ok(v) => json!({"result": v}),
-                        Err(e) => json!({"error": e}),
-                    };
-                    self.rt.db.exec(
-                        "INSERT OR REPLACE INTO client_requests VALUES(?1,?2,?3,?4)",
-                        params![id, method, stored.to_string(), now()],
-                    )?;
-                    let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
-                    let actor = format!("client:{}", conn.user);
-                    self.rt.db.audit(&actor, method, target, &json!({"client": conn.name, "ok": r.is_ok()}))?;
-                    r
-                }
-            }
+            self.once(conn, method, id, p).await
         };
         lock(&self.inflight).remove(id);
+        r
+    }
+
+    /// Do what a request asks unless that has been done, or may have been. The
+    /// caller holds the gate of its id.
+    async fn once(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, id: &str, p: &Value) -> Result<Value, RpcError> {
+        let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
+        if let Some(k) = known {
+            if k["method"] != method {
+                return Err(RpcError::new(code::INVALID, "request_id was used for something else"));
+            }
+            if !k["response"]["started"].is_null() {
+                // The daemon died over it, or could not store the answer.
+                let said = Said::new("e.whether_it_took_effect_is_unknown").with("method", method);
+                let mut e = RpcError::said(code::FAILED, said);
+                e.data["reason"] = json!("unknown_outcome");
+                return Err(e);
+            }
+            return match serde_json::from_value::<RpcError>(k["response"]["error"].clone()) {
+                Ok(e) => Err(e),
+                Err(_) => Ok(k["response"]["result"].clone()),
+            };
+        }
+        let store = |response: Value| {
+            self.rt.db.exec(
+                "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                params![id, method, response.to_string(), now()],
+            )
+        };
+        if !repeatable(method)
+            && let Err(e) = store(json!({"started": self.instance_id}))
+        {
+            // Without a record nobody would know that it was done. Only
+            // stopping the daemon must be possible with any database.
+            if method != "daemon.stop" {
+                return Err(e.into());
+            }
+        }
+        let r = self.call(conn, method, p).await.map_err(RpcError::from);
+        let stored = match &r {
+            Ok(v) => json!({"result": v}),
+            Err(e) => json!({"error": e}),
+        };
+        let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
+        let what = json!({"client": conn.name, "ok": r.is_ok()});
+        let audited = || self.rt.db.audit(&format!("client:{}", conn.user), method, target, &what);
+        // It is done, whatever becomes of its record.
+        if let Err(e) = store(stored).and_then(|_| audited()) {
+            tracing::error!(method, "keeping the answer to a request failed: {e:#}");
+        }
         r
     }
 
@@ -574,7 +710,12 @@ impl Server {
                     if e.seq > 0 {
                         after = e.seq;
                     }
-                    let line = proto::notification(&id, &e);
+                    let mut line = proto::notification(&id, &e);
+                    if line.len() >= proto::MAX_FRAME {
+                        // The client would lose the connection over it again and again.
+                        let left_out = json!({"left_out": line.len()});
+                        line = proto::notification(&id, &proto::Event { payload: left_out, ..e });
+                    }
                     let sent = tokio::select! { r = out.send(line) => r.is_ok(), _ = stop.cancelled() => false };
                     if !sent {
                         return;
@@ -629,6 +770,14 @@ impl Server {
         } else {
             self.hub.latest(&filter, seq, since, most)?
         };
+        // The newest ones. A session has to open whatever is in it.
+        let mut size = 0;
+        let keep = events.iter().rev().take_while(|e| {
+            size += json!(e).to_string().len();
+            size <= ATTACH_EVENTS
+        });
+        let left = events.len() - keep.count();
+        let events = &events[left..];
         let history = self.rt.sessions.history(&info.id)?;
         // Prompts that wait or were gone back over have used up numbers too.
         let prompts = self.rt.db.rows(
@@ -638,7 +787,7 @@ impl Server {
         let texts = history.iter().map(|(_, m)| m.text()).chain(prompts.iter().filter_map(|p| p["prompt"].as_str()));
         Ok(json!({
             "pictures": texts.flat_map(proto::image_numbers).max().unwrap_or(0),
-            "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
+            "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events, "events_left_out": left,
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
@@ -765,7 +914,18 @@ impl Server {
                 v.reverse();
                 json!(v)
             }
-            "session.export" => healix_core::redact::redact_json(&self.rt.sessions.export(&session()?.id)?),
+            "session.export" => {
+                let mut v = self.rt.sessions.export(&session()?.id)?;
+                if p["pages"] == true {
+                    v = export_page(v, &p["cursor"])?;
+                }
+                // Before the work of making it presentable.
+                let size = v.to_string().len();
+                if size > proto::MAX_FRAME {
+                    return Err(too_large(method, size).into());
+                }
+                healix_core::redact::redact_json(&v)
+            }
             "session.context" => {
                 let i = session()?;
                 let a = lock(&self.activity).get(&i.id).cloned().unwrap_or_default();
@@ -1065,7 +1225,8 @@ impl Server {
                 let mut p = p.clone();
                 // Session and first prompt in one request, so that a repeated
                 // request does not leave a second session behind.
-                if let Some(n) = p.as_object_mut().and_then(|o| o.remove("new_session")) {
+                if let Some(mut n) = p.as_object_mut().and_then(|o| o.remove("new_session")) {
+                    n["request_id"] = p["request_id"].clone();
                     p["session"] = json!(self.create_session(serde_json::from_value(n)?)?.id);
                 }
                 let mut t: Submit = serde_json::from_value(p)?;

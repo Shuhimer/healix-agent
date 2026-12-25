@@ -180,6 +180,15 @@ pub struct CreateSession {
     pub notify: Option<bool>,
 }
 
+/// The id of the session that a request makes. It is also part of a path.
+fn session_of(request: &str) -> String {
+    let id = request.trim_start_matches("req_");
+    if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return format!("ses_{id}");
+    }
+    format!("ses_{}", &healix_core::sha256_hex(request)[..32])
+}
+
 impl Server {
     pub async fn start(rt: Arc<Runtime>, opts: Options) -> Result<Arc<Self>> {
         let server_id = server_id(&rt.db)?;
@@ -476,6 +485,15 @@ impl Server {
     }
 
     pub fn create_session(&self, p: CreateSession) -> Result<SessionInfo> {
+        // Derived from the request, so that a repeated request is one session.
+        let id = match &p.request_id {
+            Some(r) => session_of(r),
+            None => new_id("ses"),
+        };
+        if p.request_id.is_some() && self.rt.db.count("SELECT count(*) FROM sessions WHERE id=?1", [&id])? > 0 {
+            self.adopt(&id)?;
+            return self.rt.sessions.get(&id);
+        }
         let count = self.rt.db.count("SELECT count(*) FROM sessions WHERE status='active' AND kind<>'subagent'", [])?;
         let max = self.rt.config.limits.max_sessions;
         if count >= max as i64 && self.mode == Mode::Daemon {
@@ -518,19 +536,22 @@ impl Server {
         }
         let ws = self.session_dir(&p.workspace, &p.cwd)?;
         let ws = if p.worktree.is_empty() { ws } else { self.create_worktree(&ws, &p.worktree)? };
-        let info = self.rt.sessions.create_with(NewSession {
-            kind: kind.into(),
-            workspace: ws,
-            profile,
-            parent: None,
-            name: p.name,
-            description: p.description,
-            labels: p.labels,
-            preset: preset.into(),
-            settings,
-            incident: p.incident,
-            planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
-        })?;
+        let info = self.rt.sessions.create_as(
+            &id,
+            NewSession {
+                kind: kind.into(),
+                workspace: ws,
+                profile,
+                parent: None,
+                name: p.name,
+                description: p.description,
+                labels: p.labels,
+                preset: preset.into(),
+                settings,
+                incident: p.incident,
+                planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
+            },
+        )?;
         self.adopt(&info.id)?;
         self.hub.emit(&info.id, None, "session.created", self.summary(&info)?);
         Ok(info)

@@ -94,6 +94,13 @@ const MISSED: u32 = 3;
 const MISSED_IN_TRANSIT: u32 = 8;
 /// How often a long request is sent before the link gives it up.
 const LONG_TRIES: u32 = 3;
+/// The same for any request, when each connection is soon lost over it: its
+/// answer may be what the line or this side does not stand.
+const LOST_TRIES: u32 = 5;
+/// A request that had been open for so long begins to count anew.
+const ENDURED: Duration = Duration::from_secs(600);
+/// A connection that stood for so long was a good one.
+const LASTED: Duration = Duration::from_secs(30);
 
 pub struct Link {
     connector: Arc<dyn Connector>,
@@ -184,22 +191,36 @@ impl Link {
 
     async fn maintain(self: Arc<Self>) {
         let mut attempt = 0;
+        // Connections in a row that did not last.
+        let mut brief = 0;
         while !self.stop.is_cancelled() {
             let client = self.current.borrow().clone();
             let reason = match client {
-                Some(c) if !c.is_closed() => {
-                    attempt = 0;
+                // Also one that has ended already: it counts as brief.
+                Some(c) => {
+                    let began = tokio::time::Instant::now();
                     self.watch(&c).await;
                     c.close();
                     self.current.send_replace(None);
                     if self.stop.is_cancelled() {
                         break;
                     }
-                    // Immediately, then with growing delays.
-                    self.set(LinkState::Reconnecting { attempt: 1, reason: "connection lost".into(), retry_ms: 0 });
-                    continue;
+                    // Immediately, then with growing delays, also if it is the
+                    // daemon that greets and hangs up.
+                    brief = if began.elapsed() < LASTED { brief + 1 } else { 1 };
+                    let lost = ConnectError {
+                        kind: ErrorKind::Unavailable,
+                        message: "connection lost".into(),
+                        data: Value::Null,
+                    };
+                    if brief == 1 {
+                        self.set(LinkState::Reconnecting { attempt: 1, reason: lost.message, retry_ms: 0 });
+                        continue;
+                    }
+                    attempt = brief - 2;
+                    lost
                 }
-                _ => {
+                None => {
                     if attempt == 0 && !matches!(*self.state.borrow(), LinkState::Reconnecting { .. }) {
                         self.set(LinkState::Connecting);
                     }
@@ -231,7 +252,7 @@ impl Link {
             let give_up = !reason.transient() || self.opts.max_attempts.is_some_and(|m| attempt >= m);
             if give_up {
                 self.set(LinkState::Failed { kind: reason.kind, reason: reason.text(i18n::screen()) });
-                attempt = 0;
+                (attempt, brief) = (0, 0);
                 tokio::select! { _ = self.wake.notified() => self.set(LinkState::Connecting), _ = self.stop.cancelled() => break }
                 continue;
             }
@@ -243,7 +264,7 @@ impl Link {
             });
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
-                _ = self.wake.notified() => attempt = 0,
+                _ = self.wake.notified() => (attempt, brief) = (0, 0),
                 _ = self.stop.cancelled() => break,
             }
         }
@@ -253,7 +274,7 @@ impl Link {
 
     /// Measure latency until the connection ends or stops answering.
     async fn watch(&self, c: &Arc<Client>) {
-        let (mut missed, mut taken) = (0, c.uploaded().0);
+        let (mut missed, mut seen) = (0, c.moved().0);
         loop {
             let t = tokio::time::Instant::now();
             let ping =
@@ -261,16 +282,17 @@ impl Link {
             let r = tokio::select! { r = ping => r, _ = self.stop.cancelled() => return, _ = c.closed() => return };
             match r {
                 Ok(Ok(_)) => {
-                    (missed, taken) = (0, c.uploaded().0);
+                    (missed, seen) = (0, c.moved().0);
                     self.set(LinkState::Connected { latency_ms: t.elapsed().as_millis() as u64 });
                 }
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    // A ping waits behind a long request. As long as the line
-                    // takes that, it is slow and not dead.
-                    let (parts, in_transit) = c.uploaded();
-                    missed = if parts == taken { missed + 1 } else { 0 };
-                    taken = parts;
+                    // A ping waits behind a long request, and its answer behind
+                    // another. As long as anything moves, the line is slow and
+                    // not dead.
+                    let (now, in_transit) = c.moved();
+                    missed = if now == seen { missed + 1 } else { 0 };
+                    seen = now;
                     self.set(LinkState::Degraded);
                     if missed >= if in_transit { MISSED_IN_TRANSIT } else { MISSED } {
                         return;
@@ -343,14 +365,17 @@ impl Link {
         }
     }
 
-    /// Read something. Repeated on a new connection if the old one is lost, a
-    /// long request only a few times: it may be what the line does not stand.
+    /// Read something. Repeated on a new connection if the old one is lost, but
+    /// only a few times: the request or its answer may be what ends it.
     pub async fn get(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let mut lost = 0;
         loop {
-            match self.client().await?.call(method, params.clone()).await {
+            let c = self.client().await?;
+            let began = tokio::time::Instant::now();
+            match c.call(method, params.clone()).await {
                 Err(e) if e.code == code::LOST => {
-                    lost += 1;
+                    // One that went on for long was not lost over this.
+                    lost = if began.elapsed() < ENDURED { lost + 1 } else { 1 };
                     if lost >= LONG_TRIES {
                         let size = params.to_string().len();
                         if size > PART {
@@ -359,10 +384,46 @@ impl Link {
                             return Err(RpcError { data: json!({"mb": mb}), ..RpcError::new(code::UNSENT, m) });
                         }
                     }
+                    if lost >= LOST_TRIES {
+                        let said = Said::new("e.the_connection_was_lost_each_time")
+                            .with("method", method)
+                            .with("count", lost.to_string());
+                        return Err(RpcError::said(code::LOST, said));
+                    }
                     tokio::task::yield_now().await;
                 }
                 r => return r,
             }
+        }
+    }
+
+    /// A whole conversation, in several answers if the daemon can: one alone
+    /// may be larger than a line of the protocol.
+    pub async fn export(&self, session: &str) -> Result<Value, RpcError> {
+        self.client().await?;
+        if !self.hello().capabilities.iter().any(|c| c == "session.export_pages") {
+            return self.get("session.export", json!({"session": session})).await;
+        }
+        let mut p = json!({"session": session, "pages": true});
+        let mut all = Value::Null;
+        loop {
+            let mut v = self.get("session.export", p.clone()).await?;
+            let next = v.as_object_mut().and_then(|o| o.remove("next")).unwrap_or_default();
+            if all.is_null() {
+                // A name may change hands before the next page.
+                p["session"] = v["session"]["id"].clone();
+                all = v;
+            } else {
+                for k in ["messages", "tool_executions"] {
+                    if let (Some(to), Some(more)) = (all[k].as_array_mut(), v[k].as_array_mut()) {
+                        to.append(more);
+                    }
+                }
+            }
+            if next.is_null() || next == p["cursor"] {
+                return Ok(all);
+            }
+            p["cursor"] = next;
         }
     }
 
@@ -492,6 +553,87 @@ mod tests {
             String::new()
         }
     }
+    /// A daemon that greets, and then answers as `answers` says: with so many
+    /// bytes, or by closing the connection. The line takes `speed` bytes a second.
+    struct Odd {
+        answers: Option<usize>,
+        speed: usize,
+        opened: AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl Connector for Odd {
+        async fn open(&self) -> Result<healix_platform::ipc::Stream, ConnectError> {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(PART);
+            let (answers, speed) = (self.answers, self.speed);
+            tokio::spawn(async move {
+                let (r, mut w) = tokio::io::split(far);
+                let mut r = tokio::io::BufReader::new(r);
+                while let Ok(Some(l)) = read_frame(&mut r).await {
+                    let v: Value = serde_json::from_str(&l).unwrap();
+                    let r = match (v["method"].as_str().unwrap(), answers) {
+                        ("hello", _) => json!(Hello::default()),
+                        ("ping", Some(_)) => json!({}),
+                        (_, Some(n)) => json!("x".repeat(n)),
+                        (_, None) => return,
+                    };
+                    let line = format!("{}\n", response(&v["id"], Ok(r)));
+                    for part in line.as_bytes().chunks(speed.min(PART)) {
+                        if w.write_all(part).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_secs_f64(part.len() as f64 / speed as f64)).await;
+                    }
+                }
+            });
+            Ok(Box::new(near))
+        }
+        fn transport(&self) -> &'static str {
+            "memory"
+        }
+        fn endpoint(&self) -> String {
+            String::new()
+        }
+    }
+    async fn odd(answers: Option<usize>, speed: usize) -> (Arc<Odd>, Arc<Link>) {
+        let line = Arc::new(Odd { answers, speed, opened: Default::default() });
+        let opts = LinkOptions::new(Identity::new("test", Role::Operator));
+        (line.clone(), Link::connect(line, opts).await.unwrap())
+    }
+
+    /// An older daemon sends it all the same.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_too_large_is_not_asked_for_for_ever() {
+        let (line, link) = odd(Some(MAX_FRAME), usize::MAX).await;
+        let r = tokio::time::timeout(Duration::from_secs(600), link.get("session.export", json!({}))).await;
+        let e = r.expect("it ends").unwrap_err();
+        assert_eq!((e.code, e.data["say"].as_str()), (code::LOST, Some("e.the_connection_was_lost_each_time")), "{e}");
+        assert!(line.opened.load(Ordering::Relaxed) <= LOST_TRIES + 1);
+        // The link itself is not at an end.
+        assert!(!matches!(link.state(), LinkState::Failed { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_answer_is_waited_for() {
+        let (line, link) = odd(Some(3_000_000), 10_000).await;
+        let v = link.get("session.export", json!({})).await.unwrap();
+        assert_eq!(v.as_str().unwrap().len(), 3_000_000);
+        assert_eq!(line.opened.load(Ordering::Relaxed), 1, "what arrives shows that the line lives");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_hangs_up_after_the_greeting_is_not_stormed() {
+        let (line, link) = odd(None, usize::MAX).await;
+        // The ping of the link ends each connection.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let n = line.opened.load(Ordering::Relaxed);
+        assert!((3..=10).contains(&n), "{n} connections in a minute");
+        assert!(matches!(link.state(), LinkState::Reconnecting { .. }), "{:?}", link.state());
+        // Who waits is told when the link gives up.
+        assert_eq!(link.act("task.submit", json!({})).await.unwrap_err().code, code::LOST);
+        assert!(matches!(link.state(), LinkState::Failed { .. }), "{:?}", link.state());
+    }
+
     async fn over(speed: usize, dies: usize) -> (Arc<Line>, Arc<Link>) {
         let line = Arc::new(Line { speed, dies, opened: Default::default() });
         let opts = LinkOptions::new(Identity::new("test", Role::Operator));

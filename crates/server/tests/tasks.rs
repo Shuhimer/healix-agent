@@ -229,29 +229,6 @@ async fn a_whole_id_means_only_that_one() {
     assert_eq!(v["depends_on"], json!([u]));
 }
 
-/// Copy of the database as a killed process would leave it.
-async fn crash(h: &Host, s: std::sync::Arc<healix_server::Server>) {
-    let image = h.dir.path().join("image.db");
-    s.rt.db.backup(&image).unwrap();
-    s.shutdown().await;
-    drop(s);
-    let db = h.paths().database();
-    for ext in ["", "-wal", "-shm"] {
-        // Windows refuses while the old server still has the file open, and a
-        // log left behind would tell the new one what happened after the crash.
-        let f = format!("{}{ext}", db.display());
-        for _ in 0..200 {
-            let _ = std::fs::remove_file(&f);
-            if !std::path::Path::new(&f).exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(!std::path::Path::new(&f).exists(), "{f} is still in use");
-    }
-    std::fs::copy(image, db).unwrap();
-}
-
 #[tokio::test]
 async fn after_a_crash_reads_resume_and_changes_wait_for_a_person() {
     let script = json!([

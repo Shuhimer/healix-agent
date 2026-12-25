@@ -187,6 +187,14 @@ pub(crate) fn kind(preset: &str) -> &'static str {
 impl Server {
     pub fn submit(&self, p: Submit) -> Result<Value> {
         let info = self.rt.sessions.get(&p.session)?;
+        // Derived from the request, so that a repeated request is one task.
+        let id = match &p.request_id {
+            Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
+            None => new_id("tsk"),
+        };
+        if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
+            return Ok(self.task_json(&self.known(t)));
+        }
         if p.prompt.trim().is_empty() {
             bail!(Said::new("e.the_prompt_is_empty"));
         }
@@ -211,14 +219,6 @@ impl Server {
         if info.kind == "subagent" {
             // Refused now if nobody knows what limits it.
             self.session(&info, &Value::Null)?;
-        }
-        // Derived from the request, so that a repeated request is one task.
-        let id = match &p.request_id {
-            Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
-            None => new_id("tsk"),
-        };
-        if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
-            return Ok(self.task_json(&t));
         }
         let queued = self
             .rt
