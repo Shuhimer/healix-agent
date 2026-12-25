@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// States of a task that can still change by itself.
-const WAITING: &str = "'queued','scheduled','waiting_for_dependency','retrying','recovering'";
+/// Only recovery can release a recovering task to the dispatcher.
+const WAITING: &str = "'queued','scheduled','waiting_for_dependency','retrying'";
 pub(crate) const LIVE: &str = "'running','waiting_for_input','waiting_for_approval'";
 /// Resumptions of one task after crashes, before a person has to look.
 const MAX_RECOVERIES: i64 = 3;
@@ -218,7 +218,10 @@ impl Server {
         if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
             return Ok(self.task_json(&t));
         }
-        let queued = self.rt.db.count(&format!("SELECT count(*) FROM agent_tasks WHERE state IN ({WAITING})"), [])?;
+        let queued = self
+            .rt
+            .db
+            .count(&format!("SELECT count(*) FROM agent_tasks WHERE state IN ({WAITING},'recovering')"), [])?;
         if queued >= limits.max_queued_tasks as i64 {
             return Err(
                 RpcError::said(code::BUSY, Said::new("e.tasks_are_already_waiting").with("queued", queued)).into()
@@ -900,7 +903,7 @@ impl Server {
         let (session, id) = (end.session.as_str(), end.task.as_str());
         if !end.recorded {
             let [steps, input, output] = end.used;
-            let open = if end.cancelled { format!("{LIVE},{WAITING},'paused'") } else { LIVE.into() };
+            let open = if end.cancelled { format!("{LIVE},{WAITING},'recovering','paused'") } else { LIVE.into() };
             let n = self.rt.db.exec(
                 &format!(
                     "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
@@ -1015,7 +1018,9 @@ impl Server {
             }
         }
         let rows = self.rt.db.rows(
-            &format!("SELECT * FROM agent_tasks WHERE (state IN ({LIVE}) OR (state='recovering' AND recovery IS NULL)) AND (?1 IS NULL OR session_id=?1)"),
+            &format!(
+                "SELECT * FROM agent_tasks WHERE state IN ({LIVE},'recovering') AND (?1 IS NULL OR session_id=?1)"
+            ),
             [session],
         )?;
         for t in rows {
@@ -1034,13 +1039,26 @@ impl Server {
                 "SELECT count(*) FROM tool_executions WHERE session_id=?1 AND status='started' AND mutates=1",
                 [sid],
             )?;
-            let repaired = self.rt.sessions.repair(sid)?;
+            // Repair consumes the evidence (started rows and missing answers).
+            // Keep the decision if we crash again before the task changes state.
+            let mut verify = t["recovery"] == "requires_verification";
+            let mut require_check = || {
+                if !verify {
+                    self.recovery(id, "requires_verification")?;
+                    verify = true;
+                }
+                Ok(())
+            };
+            if open > 0 {
+                require_check()?;
+            }
+            let repaired = self.rt.sessions.repair_guarded(sid, require_check)?;
             let tries = t["attempt"].as_i64().unwrap_or(0) - t["max_attempts"].as_i64().unwrap_or(1);
-            let (class, state, why) = if open > 0 {
+            let (class, state, why) = if verify {
                 (
                     "requires_verification",
                     "interrupted",
-                    "the process ended during a change whose effect is unknown; check it, then resume or cancel this task",
+                    "the process ended before a change was fully recorded. Check its effects before resuming this task",
                 )
             } else if tries >= MAX_RECOVERIES {
                 ("requires_manual_intervention", "interrupted", "the process ended repeatedly while running this task")

@@ -215,6 +215,71 @@ async fn after_a_crash_reads_resume_and_changes_wait_for_a_person() {
 }
 
 #[tokio::test]
+async fn lost_tool_results_survive_a_second_crash_during_repair() {
+    use healix_providers::{Message, ToolCall};
+    use healix_storage::rusqlite::params;
+
+    for (status, mutates, expected) in [
+        ("ok", true, "succeeded"),
+        ("error", true, "reported an error"),
+        ("started", true, "had started"),
+        ("ok", false, "succeeded"),
+    ] {
+        let h = Host::new(json!([]), |_| {});
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "a", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let t =
+            act(&l, "task.submit", json!({"session": sid, "prompt": "job", "not_before":"2999-01-01T00:00:00Z"})).await;
+        let tid = id(&t);
+        s.rt.db.exec("UPDATE agent_tasks SET state='running',attempt=1 WHERE id=?1", [&tid]).unwrap();
+        let c = ToolCall::parse("c".into(), "exec".into(), "{}");
+        s.rt.sessions
+            .append(&sid, &Message::Assistant { text: String::new(), tool_calls: vec![c], meta: Value::Null })
+            .unwrap();
+        s.rt.db
+            .exec(
+                "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,started_at)
+                 VALUES('e',?1,'c','exec','R2',?2,'{}',?3,?4)",
+                params![sid, mutates, status, healix_core::now()],
+            )
+            .unwrap();
+        if mutates {
+            // Check the ordering, even when the daemon stays up through repair.
+            s.rt.db
+                .exec(
+                    "CREATE TRIGGER guard_before_answer BEFORE INSERT ON messages
+                 WHEN NEW.role='tool' AND NOT EXISTS (SELECT 1 FROM agent_tasks
+                     WHERE session_id=NEW.session_id AND recovery='requires_verification')
+                 BEGIN SELECT RAISE(ABORT, 'missing verification guard'); END",
+                    [],
+                )
+                .unwrap();
+        }
+        crash(&h, s).await;
+        let s = h.start(Mode::Daemon).await;
+        let history = s.rt.sessions.active(&sid).unwrap();
+        assert!(history.last().unwrap().1.text().contains(expected));
+        if !mutates {
+            assert_eq!(s.task(&tid).unwrap()["state"], "queued");
+            s.shutdown().await;
+            continue;
+        }
+        assert_eq!(s.task(&tid).unwrap()["state"], "interrupted");
+        // Restore the snapshot between repairing the messages and marking
+        // the task. The durable decision is now the only evidence left.
+        s.rt.db.exec("UPDATE agent_tasks SET state='recovering' WHERE id=?1", [&tid]).unwrap();
+        crash(&h, s).await;
+        let s = h.start(Mode::Daemon).await;
+        let t = s.task(&tid).unwrap();
+        assert_eq!(t["state"], "interrupted");
+        assert_eq!(t["recovery"], "requires_verification");
+        assert_eq!(s.rt.sessions.active(&sid).unwrap().len(), history.len());
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn sessions_delegate_within_their_permissions() {
     let h = Host::new(
         json!([

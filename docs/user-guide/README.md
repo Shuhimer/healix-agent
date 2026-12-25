@@ -330,9 +330,12 @@ healix session handoff api       # a fresh context with a structured record
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 
-A task that was interrupted while it may have been changing something is marked
-`interrupted` and is not repeated. Look at `healix task show ID`, then resume or
-cancel it.
+If the daemon stops during a change or before its result reaches the conversation,
+the task stays `interrupted` with `requires_verification`. A tool can already have
+changed files or a service even if it reported an error. Check `healix task show ID`
+and inspect the affected system. Run `healix task resume ID` only if it is safe to
+continue. A schedule will not retry an interrupted or cancelled task. Its next
+scheduled time is unchanged.
 
 ## Several sessions in one directory
 
