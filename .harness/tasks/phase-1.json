@@ -1423,5 +1423,71 @@
       "The first run on macOS 15 (CI of pull request 19, 2b5628f): 14 of 16 tests of crates/platform/tests/sandbox.rs and 21 of 24 of crates/agent/tests/sandbox.rs passed. In the other five a directory that is open inside of a closed one could not be read; what should be closed was closed. The profile was corrected after that",
       "After the correction (7ea8e6b) both files passed on macOS 15 with x86_64 in CI. On arm64 the corrected profile has not run yet"
     ]
+  },
+  {
+    "id": "A-27",
+    "title": "Screens and commands lose nothing that was given",
+    "description": "A review of the conversation, the dashboard and the command line found twelve places where a text, an option or a mode was dropped without a word.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "What is piped into run is added to its prompt as data; a pipe that stays silent holds nobody up, and that is said",
+      "An option before a command counts or is an error, and none is ignored; the same for options that an existing session cannot take",
+      "Who only watches still only watches after a look at something else, and control is not taken again",
+      "A prompt that is being written never lands in the answer to a question, nor the answer in the prompt",
+      "After a look aside, or an order that failed, nothing of the conversation is printed twice, from the dashboard too",
+      "The arrows move by the rows that are seen, wide characters included, and a text is not lost by changing an older prompt or by Ctrl+C",
+      "A file whose name the disk holds in parts is found by what people type, and gets its name as it is on the disk",
+      "The letters of a Korean two-set layout work as the keys they are on; nothing is confirmed by them that a Latin key would not confirm",
+      "Who forgets run is told so, exec is run, and with --json wrong use is JSON"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/screens.rs::watching_stays_watching_after_a_look_aside",
+      "crates/app/tests/screens.rs::an_answer_and_a_draft_stay_apart",
+      "crates/app/tests/screens.rs::a_draft_is_no_answer_to_a_question_that_came_meanwhile",
+      "crates/app/tests/screens.rs::the_editor_gets_the_answer_that_is_being_written",
+      "crates/app/tests/screens.rs::what_leads_nowhere_shows_nothing_twice",
+      "crates/app/tests/screens.rs::an_empty_conversation_from_the_dashboard_is_like_the_one_before",
+      "crates/app/tests/screens.rs::a_text_that_was_cleared_or_left_for_the_history_comes_back",
+      "crates/app/tests/screens.rs::a_new_line_by_the_ways_that_terminals_know",
+      "crates/app/tests/screens.rs::a_name_in_parts_is_found_by_what_people_type",
+      "crates/app/tests/screens.rs::what_is_piped_goes_with_the_prompt",
+      "crates/app/tests/screens.rs::a_silent_pipe_holds_nobody_up",
+      "crates/app/tests/screens.rs::options_before_a_command_count_or_are_refused",
+      "crates/app/tests/screens.rs::who_forgets_run_is_told_so",
+      "crates/tui/src/editor.rs::arrows_go_through_the_rows_that_are_seen",
+      "crates/tui/src/editor.rs::nothing_done_to_an_old_entry_loses_the_draft",
+      "crates/tui/src/keys.rs::a_korean_layout_has_the_same_keys",
+      "crates/tui/tests/dashboard.rs::a_korean_letter_confirms_nothing_by_accident",
+      "crates/agent/src/find.rs::a_name_in_parts_is_the_same_name"
+    ],
+    "verify": [
+      "cargo xtask test",
+      "cargo xtask test-e2e"
+    ],
+    "files": [
+      "crates/app/src/chat/visit.rs",
+      "crates/app/src/chat/mod.rs",
+      "crates/app/src/dash.rs",
+      "crates/app/src/run.rs",
+      "crates/app/src/cli.rs",
+      "crates/app/src/help.rs",
+      "crates/tui/src/editor.rs",
+      "crates/tui/src/keys.rs",
+      "crates/agent/src/find.rs",
+      "docs/adr/0062-nothing-given-is-dropped.md"
+    ],
+    "limitations": [
+      "Shift+Enter is not asked for: whether that is safe with a Korean input method could not be shown without a real terminal. The guide says how a terminal can be set up",
+      "No real terminal and no input method were used, only a pseudo terminal and the bytes that they send",
+      "A program that says nothing for three seconds needs - after the prompt"
+    ],
+    "evidence": [
+      "@@E"
+    ]
   }
 ]
