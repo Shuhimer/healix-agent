@@ -199,5 +199,43 @@
     "evidence": [
       ".harness/evidence/2026-12-23-ci-51368646723.md: test-service on macOS 15 aarch64 with the real launchd, for the user and for the machine; scripts tested on every system"
     ]
+  },
+  {
+    "id": "P-06",
+    "title": "CI does nothing twice",
+    "description": "The tests were built several times with different features, caches of pull requests pushed out those of main, and documents alone took every machine.",
+    "phase": 6,
+    "priority": "P2",
+    "dependencies": [
+      "P-01"
+    ],
+    "acceptance": [
+      "The tests are built once, and every layer runs programs of that build",
+      "Only main writes caches",
+      "A pull request with nothing but documents and work items needs no machines but those of lint",
+      "No test is left out by it"
+    ],
+    "status": "implemented",
+    "tests": [
+      "xtask/src/suite.rs::what_cargo_says_is_understood",
+      "xtask/src/suite.rs::results_are_added_up"
+    ],
+    "verify": [
+      "cargo xtask test",
+      "cargo xtask test-integration",
+      "bash .github/tests/changes-test.sh"
+    ],
+    "files": [
+      ".github/workflows/ci.yml",
+      ".github/tests/changes.sh",
+      ".github/tests/changes-test.sh",
+      "xtask/src/suite.rs"
+    ],
+    "limitations": [
+      "The time saved in CI was not measured for this entry"
+    ],
+    "evidence": [
+      "Commit 0ba462f, reported by who built it: cargo and cargo xtask list the same 754 tests; units, integration, platform and e2e passed on Linux x86_64"
+    ]
   }
 ]

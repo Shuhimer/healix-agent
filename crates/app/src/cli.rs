@@ -41,13 +41,13 @@ pub struct Global {
 #[derive(Debug, Args, Clone, Default)]
 pub struct Start {
     /// Open the dashboard instead of a session
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["continue", "resume", "NewSession"])]
     pub dashboard: bool,
     /// Continue the latest session of this directory
-    #[arg(long, short = 'c')]
+    #[arg(long, short = 'c', conflicts_with = "NewSession")]
     pub r#continue: bool,
     /// Continue this session, or choose one from a list
-    #[arg(long, value_name = "SESSION", num_args = 0..=1, conflicts_with = "continue")]
+    #[arg(long, value_name = "SESSION", num_args = 0..=1, conflicts_with_all = ["continue", "NewSession"])]
     pub resume: Option<Option<String>>,
     #[command(flatten)]
     pub new: NewSession,
@@ -75,9 +75,75 @@ pub struct NewSession {
     pub worktree: Option<String>,
 }
 
+impl NewSession {
+    /// The options that were given.
+    pub fn given(&self) -> Vec<&'static str> {
+        let all = [
+            ("--profile", &self.profile),
+            ("--model", &self.model),
+            ("--permission", &self.permission),
+            ("--cwd", &self.cwd),
+            ("--workspace", &self.workspace),
+            ("--worktree", &self.worktree),
+        ];
+        all.into_iter().filter(|o| o.1.is_some()).map(|o| o.0).collect()
+    }
+    /// Take what was written before the command. Nothing wins silently.
+    fn take(&mut self, before: Self) -> Result<(), Conflict> {
+        let (old, own) = (before.given(), self.given());
+        if let Some(o) = old.iter().find(|o| own.contains(o)) {
+            return Err((o, (*o).into()));
+        }
+        for (a, b) in [("--cwd", "--workspace"), ("--workspace", "--cwd")] {
+            if old.contains(&a) && own.contains(&b) {
+                return Err((a, b.into()));
+            }
+        }
+        *self = Self {
+            profile: before.profile.or(self.profile.take()),
+            model: before.model.or(self.model.take()),
+            permission: before.permission.or(self.permission.take()),
+            cwd: before.cwd.or(self.cwd.take()),
+            workspace: before.workspace.or(self.workspace.take()),
+            worktree: before.worktree.or(self.worktree.take()),
+        };
+        Ok(())
+    }
+}
+
+/// An option, and what it cannot be used with. With itself: it was given twice.
+pub type Conflict = (&'static str, String);
+
+impl Cli {
+    /// Options before a command that starts a session count as if they stood
+    /// after it. No command ignores one: somebody may rely on it. `command` is
+    /// its name as it was written.
+    pub fn settle(&mut self, command: &str) -> Result<(), Conflict> {
+        let Some(cmd) = &mut self.cmd else { return Ok(()) };
+        let Start { dashboard, r#continue, resume, new } = std::mem::take(&mut self.start);
+        let starts = [("--dashboard", dashboard), ("--continue", r#continue), ("--resume", resume.is_some())];
+        if let Some(o) = starts.iter().find(|o| o.1) {
+            return Err((o.0, command.into()));
+        }
+        match cmd {
+            Cmd::Run(r) => {
+                r.new.take(new)?;
+                // A model can be chosen for one prompt. The rest the session has.
+                match r.new.given().into_iter().find(|o| r.session.is_some() && *o != "--model") {
+                    Some(o) => Err((o, "--session".into())),
+                    None => Ok(()),
+                }
+            }
+            Cmd::Op(Op::Session { cmd: SessionCmd::Create { new: own, .. } }) => own.take(new),
+            _ => new.given().first().map_or(Ok(()), |o| Err((o, command.into()))),
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Run one prompt and print the result
+    #[command(visible_alias = "exec")]
     Run(Run),
     /// Continue an earlier session; without a name, choose, rename, copy or delete in a list
     Resume { session: Option<String> },
@@ -297,7 +363,7 @@ fn pair(s: &str) -> Result<(String, String), String> {
 
 #[derive(Debug, Args, Clone)]
 pub struct Run {
-    /// Prompt; `-` or nothing reads standard input
+    /// Prompt. What is piped in is added to it; `-` at the end waits for that, and alone or without a prompt it is the prompt
     pub prompt: Vec<String>,
     /// Use an existing session
     #[arg(long, short)]

@@ -134,7 +134,7 @@ pub async fn check(app: &App, online: bool) -> Value {
                 a.err().map(|n| say("altered", &[("record", &n.to_string())])).unwrap_or_default()
             ),
         ),
-        Err(e) => r.add("storage", "database", "fail", format!("{e:#}")),
+        Err(e) => r.add("storage", "database", "fail", view::error(&e)),
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
         match healix_agent::PolicyEngine::new(&app.config, &app.paths, db) {

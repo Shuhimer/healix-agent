@@ -492,7 +492,7 @@ impl Loop<'_> {
                     }
                 }
             };
-            mode = Mode::Interactive;
+            mode = Mode::Before;
             self.ui.refresh(true);
             // An order that visiting does not change.
             let all: Vec<Ref> = self

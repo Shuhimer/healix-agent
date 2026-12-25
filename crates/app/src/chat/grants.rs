@@ -151,17 +151,17 @@ impl Offer {
     /// Whether the key does something here.
     fn key(&mut self, c: char) -> bool {
         let Some(row) = self.rows.get_mut(self.at) else { return false };
-        match c.to_ascii_lowercase() {
+        // The same keys while a Korean keyboard layout is active.
+        match healix_tui::keys::latin(c).unwrap_or(c).to_ascii_lowercase() {
             ' ' if !self.approval => (row.on, row.no) = (!row.on, false),
-            'n' | 'ㅜ' if !self.approval => (row.on, row.no) = (false, !row.no),
-            // The same keys while a Korean keyboard layout is active.
-            's' | 'ㄴ' => {
+            'n' if !self.approval => (row.on, row.no) = (false, !row.no),
+            's' => {
                 if row.similar.is_some() {
                     row.like = !row.like || !row.exact;
                     (row.on, row.no) = (true, false);
                 }
             }
-            't' | 'ㅅ' => {
+            't' => {
                 self.until = (self.until + 1) % (self.most() + 1);
                 // This work is part of one conversation.
                 if self.reach == 2 && self.until == 0 {
@@ -169,7 +169,7 @@ impl Offer {
                 }
                 self.set.1 = self.until;
             }
-            'w' | 'ㅈ' => {
+            'w' => {
                 let before = self.reach;
                 self.reach = (self.reach + 1) % REACH.len();
                 self.reach = self.reach.max(self.least);
@@ -366,7 +366,7 @@ impl Chat<'_> {
     /// Bring what is offered in line with what is open. What waits comes first.
     pub(super) fn offer_grants(&mut self) {
         let front = self.approvals.front().filter(|a| self.longer.as_ref() == Some(&a["id"]));
-        let list = (self.approvals.is_empty() && self.question.is_none() && !self.asking_switch)
+        let list = (self.approvals.is_empty() && self.question.is_none() && self.asking_switch.is_none())
             .then_some(&self.list)
             .filter(|l| !l.is_null() && self.put_off != l["fingerprint"]);
         let Some(open) = front.or(list).filter(|_| self.mode == "interactive") else {

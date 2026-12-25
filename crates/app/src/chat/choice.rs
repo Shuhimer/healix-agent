@@ -1,5 +1,6 @@
 //! Deciding about an approval, or choosing one of the offered answers.
 use crate::view::{clean, cyan, dim, red};
+use healix_tui::keys::latin;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -93,12 +94,12 @@ impl Choice {
     /// A letter or number moves to its row; Enter still has to follow.
     pub fn letter(&mut self, c: char) {
         let to = |r: Reply| self.rows.iter().position(|x| x.1 == r);
-        let at = match c.to_ascii_lowercase() {
-            // The same keys while a Korean keyboard layout is active.
-            'y' | 'ㅛ' | '예' | '네' => to(Reply::Approve),
-            'a' | 'ㅁ' => to(Reply::Always),
-            'l' | 'ㅣ' => to(Reply::Longer),
-            'n' | 'ㅜ' => to(Reply::Deny).or(to(Reply::Plan("no"))),
+        // The same keys while a Korean keyboard layout is active.
+        let at = match latin(c).unwrap_or(c).to_ascii_lowercase() {
+            'y' | '예' | '네' => to(Reply::Approve),
+            'a' => to(Reply::Always),
+            'l' => to(Reply::Longer),
+            'n' => to(Reply::Deny).or(to(Reply::Plan("no"))),
             c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
         };
         self.at = at.unwrap_or(self.at);

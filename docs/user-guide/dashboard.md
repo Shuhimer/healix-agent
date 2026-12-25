@@ -20,6 +20,11 @@ task to see its details. Older daemons without paging return up to 500 tasks.
 | `?` | keys of this view |
 | `q` | quit; nothing else stops |
 
+With a Korean keyboard layout (two-set) the same keys work: `ㅂ` is `q`, `ㅓ` is `j`.
+Text such as a filter stays as you type it. A question that such a letter opens takes
+other keys than Esc only after half a second, because the input method may hand
+over the letter together with the next key.
+
 Actions act on the object that was selected when you started them, on that
 daemon, even if the list moves meanwhile. Destructive ones ask, and for
 production hosts you type the name. Approvals show the complete operation and

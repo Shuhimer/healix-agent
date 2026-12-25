@@ -1,8 +1,10 @@
 //! Finding files by a part of their name, while somebody types it.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 /// A list of names is used again for this long.
 const FRESH: Duration = Duration::from_secs(5);
@@ -45,6 +47,15 @@ fn list(root: &Path) -> Arc<Vec<String>> {
     all
 }
 
+/// The same name in the form that people type. A disk may hold it in parts, as
+/// macOS and archives made there do: `보` as `ᄇ` and `ᅩ`.
+pub fn composed(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() || is_nfc_quick(name.chars()) == IsNormalized::Yes {
+        return Cow::Borrowed(name);
+    }
+    Cow::Owned(name.nfc().collect())
+}
+
 /// How well `path` fits, less is better. Both are in lower case.
 fn rank(path: &str, query: &str) -> Option<(u8, usize)> {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
@@ -71,10 +82,11 @@ fn rank(path: &str, query: &str) -> Option<(u8, usize)> {
     Some((class, path.len()))
 }
 
+/// Names as they are on the disk, those that fit best first.
 pub fn find(root: &Path, query: &str, limit: usize) -> Vec<String> {
-    let query = query.to_lowercase();
+    let query = composed(query).to_lowercase();
     let all = list(root);
-    let mut hits: Vec<_> = all.iter().filter_map(|p| Some((rank(&p.to_lowercase(), &query)?, p))).collect();
+    let mut hits: Vec<_> = all.iter().filter_map(|p| Some((rank(&composed(p).to_lowercase(), &query)?, p))).collect();
     hits.sort();
     hits.into_iter().take(limit).map(|(_, p)| p.clone()).collect()
 }
@@ -99,5 +111,19 @@ mod tests {
         assert_eq!(f("rdme"), ["README.md"]);
         assert_eq!(find(d.path(), "", 9)[..3], [".github/", ".gitignore", "README.md"]);
         assert!(f("target").is_empty() && f("zzz").is_empty());
+    }
+
+    #[test]
+    fn a_name_in_parts_is_the_same_name() {
+        let d = tempfile::tempdir().unwrap();
+        let (whole, parts) = ("보고서.txt", "\u{1107}\u{1169}\u{1100}\u{1169}\u{1109}\u{1165}.txt");
+        assert_eq!((composed(parts), composed(whole)), (whole.into(), whole.into()));
+        std::fs::write(d.path().join(parts), "").unwrap();
+        // A disk may have its own idea of the form.
+        let there = std::fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+        for q in ["보고", "보고서.txt", &parts[..12], "보txt"] {
+            assert_eq!(find(d.path(), q, 3), [there.as_str()], "{q}");
+        }
+        assert!(find(d.path(), "보소", 3).is_empty());
     }
 }

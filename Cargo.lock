@@ -1222,6 +1222,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

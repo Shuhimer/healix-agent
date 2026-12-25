@@ -14,6 +14,16 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/storage/src/hybrid.rs::missing_session_does_not_block_backup_or_pre_migration_copy",
+      "crates/storage/src/hybrid.rs::backup_recovers_good_records_on_both_sides_of_a_bad_checksum",
+      "crates/storage/src/hybrid.rs::cleanup_retries_failed_files_without_blocking_retention_or_later_files",
+      "crates/storage/src/hybrid.rs::cleanup_never_follows_a_linked_transcript_directory",
+      "crates/storage/src/hybrid.rs::cleanup_preserves_a_reused_session_and_accepts_missing_files",
+      "crates/storage/src/lib.rs::a_running_daemon_prevents_upgrade_of_its_database",
+      "crates/storage/src/lib.rs::only_the_lock_owner_can_initialize_or_restore_during_startup",
+      "crates/storage/src/session_store.rs::fork_opens_each_transcript_once_and_syncs_before_commit",
+      "crates/storage/src/session_store.rs::a_failed_fork_keeps_committed_ranges_and_recovers_an_unfinished_tail",
+      "crates/agent/src/session.rs::session_delete_succeeds_while_file_cleanup_is_pending",
       "crates/storage/src/hybrid.rs::files_are_default_and_rollback_does_not_replay_uncommitted_lines",
       "crates/storage/src/hybrid.rs::staged_conversion_and_rollback_keep_visibility_and_order",
       "crates/storage/src/hybrid.rs::portable_backup_survives_missing_transcripts_and_corruption_fails_closed",
@@ -35,6 +45,8 @@
     ],
     "limitations": [],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: cargo test --locked -p healix-storage --lib (36 passed, 1 ignored). Backup gaps, fork durability, daemon lock and deferred deletion reproduced before the fixes.",
+      "Linux x86_64: temporary CLI tests with a schema 12 fixture, an external daemon lock, localized partial backups and a blocked deletion. Checked session.deleted and closed grant lists.",
       "Linux x86_64: cargo test -p healix-storage, including concurrent writers, rollback, portable backup and corruption tests.",
       "Linux x86_64, Rust 1.97.0: cargo test --locked -p healix-storage -p healix-platform --lib -- transcript private_logs",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
