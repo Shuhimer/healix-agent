@@ -52,6 +52,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Backups keep readable messages when a transcript is missing or damaged.
+  They mark unreadable messages and warn with a count for each affected session.
+- Direct commands request a daemon restart when its lock prevents a schema
+  upgrade. Session forks sync the destination file once per batch. A file that
+  cannot be removed stays queued without blocking other deletions.
+
 - Automatic prompts use a session bound to the schedule and its workspace. A matching
   display name no longer joins unrelated conversations.
 - After a restart, a change whose result never reached the conversation waits for
