@@ -39,6 +39,10 @@ cargo test -p healix-agent --test loop file_work     # part of the name
 | `app`, `client`, texts | `cargo xtask test` and `test-e2e` |
 | Documents, `.harness` | `cargo xtask harness-check` |
 
+The commands of `cargo xtask` build the tests of the whole workspace once and run them from
+there. `cargo test -p` chooses other features of the dependencies and builds a part of
+them again, so mixing both costs time.
+
 These change or need something:
 
 ```sh
