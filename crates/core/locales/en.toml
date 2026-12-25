@@ -2006,6 +2006,7 @@
 "e.was_investigated_moments_ago" = "{service} was investigated moments ago"
 "e.say_which_incident" = "say which incident"
 "e.schedule_definition" = "schedule definition"
+"e.schedule_run_not_recorded" = "Could not record the scheduled run."
 "e.the_schedule_needs_a_short_name" = "the schedule needs a short name"
 "e.a_cron_expression_has_five_fields_minute" = "a cron expression has five fields: minute hour day month weekday"
 "e.invalid_cron_expression" = "invalid cron expression {expression}: {error}"

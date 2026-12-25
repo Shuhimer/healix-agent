@@ -333,7 +333,7 @@ impl Ops {
                  VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?4='skipped' THEN ?6 END)",
                 params![run, id, fmt_time(due), status, skip.unwrap_or_default(), fmt_time(t)],
             )?;
-            anyhow::ensure!(written == 1, "schedule run was not recorded");
+            anyhow::ensure!(written == 1, Said::new("e.schedule_run_not_recorded"));
             Ok(if skip.is_some() { Claim::Recorded } else { Claim::Start })
         })?;
         match claim {
