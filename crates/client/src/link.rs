@@ -214,6 +214,8 @@ impl Link {
                         data: Value::Null,
                     };
                     if brief == 1 {
+                        // Failures count for one outage, not for all of them.
+                        attempt = 0;
                         self.set(LinkState::Reconnecting { attempt: 1, reason: lost.message, retry_ms: 0 });
                         continue;
                     }
@@ -632,6 +634,51 @@ mod tests {
         // Who waits is told when the link gives up.
         assert_eq!(link.act("task.submit", json!({})).await.unwrap_err().code, code::LOST);
         assert!(matches!(link.state(), LinkState::Failed { .. }), "{:?}", link.state());
+    }
+
+    /// A daemon on a line that is there for a minute, and then away for three
+    /// attempts.
+    struct Shaky(AtomicU32);
+    #[async_trait::async_trait]
+    impl Connector for Shaky {
+        async fn open(&self) -> Result<healix_platform::ipc::Stream, ConnectError> {
+            if !self.0.fetch_add(1, Ordering::Relaxed).is_multiple_of(4) {
+                return Err(ConnectError { kind: ErrorKind::Unavailable, message: "away".into(), data: Value::Null });
+            }
+            let (near, far) = tokio::io::duplex(PART);
+            tokio::spawn(tokio::time::timeout(Duration::from_secs(60), async move {
+                let (r, mut w) = tokio::io::split(far);
+                let mut r = tokio::io::BufReader::new(r);
+                while let Ok(Some(l)) = read_frame(&mut r).await {
+                    let v: Value = serde_json::from_str(&l).unwrap();
+                    let r = if v["method"] == "hello" { json!(Hello::default()) } else { json!({}) };
+                    let _ = w.write_all(format!("{}\n", response(&v["id"], Ok(r))).as_bytes()).await;
+                }
+            }));
+            Ok(Box::new(near))
+        }
+        fn transport(&self) -> &'static str {
+            "memory"
+        }
+        fn endpoint(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outages_with_good_connections_between_do_not_add_up() {
+        let line = Arc::new(Shaky(Default::default()));
+        let link = Link::connect(line.clone(), LinkOptions::new(Identity::new("test", Role::Operator))).await.unwrap();
+        let mut state = link.watch_state();
+        // Ten outages, with more failures than one may have.
+        while line.0.load(Ordering::Relaxed) <= 40 {
+            tokio::time::timeout(Duration::from_secs(300), state.changed()).await.expect("it goes on").unwrap();
+            let s = link.state();
+            assert!(!matches!(s, LinkState::Failed { .. }), "{s:?} after {:?}", line.0);
+            if let LinkState::Reconnecting { attempt, .. } = s {
+                assert!(attempt <= 3, "{s:?}: each outage begins anew");
+            }
+        }
     }
 
     async fn over(speed: usize, dies: usize) -> (Arc<Line>, Arc<Link>) {
