@@ -10,7 +10,6 @@ The order says nothing about what comes first, and nobody has taken anything yet
 
 1. Try it with real models: whether they propose plans, steps and approvals in advance,
    and how much really comes from the cache (task A-01). Needs a key.
-2. Web search; now only a known address can be read.
 3. A sandbox of the operating system for commands. [SPEC.md](SPEC.md) rules out one of its own
    so far, so this needs a decision first.
 4. Costs, with prices that the person enters.

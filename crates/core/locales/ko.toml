@@ -2148,7 +2148,7 @@
 "e.search_moved" = "{host}이(가) {to}(으)로 옮기라고 답했습니다. 따라가지 않으니 healix.search.base_url에 맞는 주소를 넣으세요"
 "e.search_no_json" = "{host}이(가) 거부했습니다(HTTP 403). SearXNG 서버 설정의 search.formats에 json이 있어야 합니다"
 "e.search_key" = "{host}이(가) healix.search.api_key의 키를 받아들이지 않습니다(HTTP {status})"
-"e.search_limit" = "{host}에서 지금은 더 검색할 수 없습니다(HTTP {status}). 사용 한도에 이르렀습니다"
+"e.search_limit" = "{host}에서 지금은 더 검색할 수 없습니다(HTTP {status})."
 "e.search_failed" = "{host}이(가) 검색에 답하지 못했습니다(HTTP {status})"
 "e.search_broken" = "{host}의 답이 검색 결과 형식이 아닙니다. healix.search 설정을 확인하세요"
 "ops.mcp_tools" = "도구 {n}개: {tools}"

@@ -18,6 +18,7 @@ const MOST: usize = 20;
 const USUAL: usize = 8;
 /// Brave takes no longer query, with what is added for the domains.
 const MAX_QUERY: usize = 400;
+const BRAVE_WORDS: usize = 50;
 const MAX_TITLE: usize = 200;
 const MAX_ADDRESS: usize = 1000;
 const MAX_EXCERPT: usize = 600;
@@ -129,6 +130,9 @@ async fn ask(
     if limited.chars().count() > MAX_QUERY {
         bail!("the query is longer than {MAX_QUERY} characters, counting the domains; make it shorter");
     }
+    if kind == SearchKind::Brave && limited.split(' ').count() > BRAVE_WORDS {
+        bail!("the query has more than {BRAVE_WORDS} words, counting the domains; make it shorter");
+    }
     let count = q.count.clamp(1, MOST);
     // What does not belong to the domains is left out here, so ask for more.
     let wanted = if domains.is_empty() { count } else { MOST };
@@ -177,7 +181,7 @@ async fn ask(
         200 => {}
         300..=399 => {
             let to = r.headers.iter().find(|(k, _)| k == "location").and_then(|(_, l)| url.join(l).ok());
-            let to = to.map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+            let Some(to) = to.map(|u| u.origin().ascii_serialization()) else { bail!(said("e.search_broken")) };
             bail!(said("e.search_moved").with("to", line(&to, &key, 300)));
         }
         403 if kind == SearchKind::Searxng => bail!(said("e.search_no_json")),

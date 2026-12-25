@@ -147,6 +147,9 @@ async fn only_the_wanted_domains_and_no_more_than_asked_for() {
     let q = Query { text: &"가".repeat(395), count: 1, domains: vec!["a.example".into()] };
     let e = search(&c, &|_| false, &CancellationToken::new(), q).await.unwrap_err().to_string();
     assert!(e.contains("longer than 400"), "{e}");
+    let q = Query { text: &"a ".repeat(50), count: 1, domains: vec!["a.example".into()] };
+    let e = search(&c, &|_| false, &CancellationToken::new(), q).await.unwrap_err().to_string();
+    assert!(e.contains("more than 50 words"), "{e}");
 }
 
 #[tokio::test]
@@ -202,6 +205,14 @@ async fn a_redirect_takes_neither_key_nor_query_elsewhere() {
     .await;
     assert_eq!(find(&config("brave", &base), 3, &[]).await.unwrap().results.len(), 2);
     assert!(seen.lock().unwrap()[1].1.contains(KEY));
+    // The same for a question that is sent as a body.
+    let (base, seen) = serve(|first| match first.contains("/new") {
+        true => ok(answer("tavily")),
+        false => (308, "Location: /new\r\n".into(), String::new()),
+    })
+    .await;
+    assert_eq!(find(&config("tavily", &base), 3, &[]).await.unwrap().results.len(), 2);
+    assert!(seen.lock().unwrap()[1].2.contains("rust async book"));
 }
 
 #[tokio::test]
@@ -405,4 +416,32 @@ async fn it_runs_where_a_page_may_be_read_and_follows_the_rules() {
     let e = env(Some(&base), |c| c.policy.deny_tools = vec!["web_*".into()]);
     e.turn().await;
     assert_eq!(seen.lock().unwrap().len(), 2, "nothing was sent");
+}
+
+/// Headers of a request may hold a key. Another port is another server.
+#[tokio::test]
+async fn headers_of_a_request_do_not_follow_to_another_port() {
+    let (other, there) = serve(|_| ok(json!({"n": "there"}))).await;
+    let (base, _) = serve(move |first| match first.split(' ').nth(1).unwrap() {
+        "/away" => (302, format!("Location: {other}/\r\n"), String::new()),
+        "/near" => (302, "Location: /new\r\n".into(), String::new()),
+        _ => ok(json!({"n": "arrived"})),
+    })
+    .await;
+    let get = |path: &str, headers: Value| {
+        let call = json!({"name": "http_request", "arguments": {"method": "GET", "url": format!("{base}{path}"), "headers": headers}});
+        env(None, move |c| {
+            let script = c.providers["mock"].script.clone().unwrap();
+            let steps = json!([{"step": 0, "tool_calls": [call]}, {"step": 1, "text": "{{last}}"}]);
+            std::fs::write(script, steps.to_string()).unwrap();
+            c.shared.allow = vec!["http_request".into()];
+        })
+    };
+    let t = get("/away", json!({"X-Key": KEY})).turn().await;
+    assert!(t.contains("not following a redirect"), "{t}");
+    assert!(there.lock().unwrap().is_empty());
+    let t = get("/near", json!({"X-Key": KEY})).turn().await;
+    assert!(t.contains("arrived"), "{t}");
+    let t = get("/away", json!({})).turn().await;
+    assert!(t.contains("there"), "{t}");
 }

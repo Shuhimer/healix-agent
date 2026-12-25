@@ -34,7 +34,8 @@ stricter. They are followed only within the same scheme, host and port, because 
 were meant for that one. Where another one would lead is said, without its path.
 
 **The key** goes into a header of the request to that origin, marked so that no library
-prints it. It is looked up at each search, after the rules, so a new one works at once.
+prints it. It is looked up at each search, after the rules, so a new one behind `file:` or
+`command:` works at once; one from `env:` or in the settings itself needs a restart of the daemon.
 Nothing of what a service writes in a refusal is passed on, only the status and what to do. If
 a result repeats the key, it is taken out, even if it is too short for the general redaction.
 

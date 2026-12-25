@@ -148,15 +148,22 @@ pub(super) async fn request(c: &Rules<'_>, q: Request<'_>) -> Result<Reply> {
         };
         // Every redirect target is checked like the original URL.
         if resp.status().is_redirection()
-            && matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+            // These two mean the same request again, body included. Only what stays
+            // with one origin repeats a body.
+            && (matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+                || q.stay && matches!(resp.status().as_u16(), 307 | 308))
             && let Some(l) = resp.headers().get("location").and_then(|l| l.to_str().ok())
         {
             let next = url.join(l)?;
             let origin =
                 |u: &reqwest::Url| (u.scheme().to_string(), u.host_str().map(String::from), u.port_or_known_default());
             let leaves = q.stay && origin(&next) != origin(&url);
-            if !leaves && next.host_str() != url.host_str() && headers.as_object().is_some_and(|h| !h.is_empty()) {
-                bail!("not following a redirect to another host ({next}) with custom headers");
+            // The usual step from http to https stays with the same server.
+            let default = |u: &reqwest::Url, s: &str| u.scheme() == s && u.port().is_none();
+            let same = origin(&next) == origin(&url)
+                || next.host_str() == url.host_str() && default(&url, "http") && default(&next, "https");
+            if !leaves && !same && headers.as_object().is_some_and(|h| !h.is_empty()) {
+                bail!("not following a redirect to another server ({next}) with custom headers");
             }
             if !leaves {
                 url = next;
