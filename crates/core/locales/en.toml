@@ -975,6 +975,7 @@
 "event.monitor.updated" = "monitor.updated"
 "event.notice" = "notice"
 "event.notification.sent" = "notification.sent"
+"event.policy.changed" = "policy.changed"
 "event.process.exited" = "process.exited"
 "event.process.reconciled" = "process.reconciled"
 "event.remediation.updated" = "remediation.updated"

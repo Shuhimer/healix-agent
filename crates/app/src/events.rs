@@ -295,7 +295,7 @@ impl Printer {
             },
             "steps.changed" if self.all => {
                 let current = clean(p["current"].as_str()?).replace(['\n', '\t'], " ");
-                let kind = self.lang.word("event", &e.kind);
+                let kind = self.lang.word("event", &one_line(&e.kind.as_str().into()));
                 format!("{} {kind} {}/{} {current}", dim(&e.at), p["done"], p["total"])
             }
             _ if self.all => {
@@ -303,9 +303,9 @@ impl Printer {
                     .iter()
                     .map(|k| one_line(&p[*k]))
                     .find(|s| !s.is_empty());
-                let state = self.lang.word("dash.state", p["state"].as_str().unwrap_or(""));
+                let state = self.lang.word("dash.state", &one_line(&p["state"]));
                 // A kind that another version added is shown as it is.
-                let kind = self.lang.word("event", &e.kind);
+                let kind = self.lang.word("event", &one_line(&e.kind.as_str().into()));
                 format!("{} {kind} {state} {}", dim(&e.at), what.unwrap_or_default())
             }
             _ => return None,

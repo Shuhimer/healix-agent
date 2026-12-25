@@ -341,7 +341,7 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
             );
             for p in &problems {
                 let p = healix_client::in_words(view::screen(), p, &p.say());
-                t.push_str(&format!("\n{}", view::yellow(&view::clean(&p))));
+                t.push_str(&format!("\n{}", view::yellow(&view::cell(&p.into()))));
             }
             let (problems, _) = Problem::listed(&problems);
             app.say(&json!({"skills": v, "problems": problems}), &t);

@@ -5,6 +5,18 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- With the interface in Korean, `healix events` and the problems listed for skills, commands,
+  subagents, MCP servers and hooks are in Korean too.
+
+### Fixed
+
+- After an update the first line of a conversation and `healix status` show the new version, and
+  name that of the daemon while it is still another one.
+- A value in `.mcp.json` with a missing closing brace is not shown in the list of problems; it
+  may hold a key.
+
 ## [0.1.4] - 2026-12-24
 
 Work goes on while nobody is there: approval in advance, and hooks. The agent plans

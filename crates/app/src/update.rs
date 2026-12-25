@@ -52,7 +52,7 @@ fn parse(v: &str) -> Option<([u64; 3], bool, &str)> {
     // A finished version is newer than its candidates.
     it.next().is_none().then_some((n, pre.is_empty(), pre))
 }
-fn newer(a: &str, than: &str) -> bool {
+pub fn newer(a: &str, than: &str) -> bool {
     matches!((parse(a), parse(than)), (Some(a), Some(b)) if a > b)
 }
 

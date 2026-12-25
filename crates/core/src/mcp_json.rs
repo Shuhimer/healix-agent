@@ -77,7 +77,10 @@ fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, Probl
     while let Some(i) = rest.find("${") {
         out.push_str(&rest[..i]);
         let Some(end) = rest[i..].find('}') else {
-            return Err(Said::new("e.mcp_open_brace").with("text", format!("{s:?}")).into());
+            // Only the name: around it may stand a secret written out.
+            let name = rest[i + 2..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').take(40);
+            let text = format!("${{{}", name.collect::<String>());
+            return Err(Said::new("e.mcp_open_brace").with("text", text).into());
         };
         let inner = &rest[i + 2..i + end];
         let (name, default) = inner.split_once(":-").map_or((inner, None), |(n, d)| (n, Some(d)));
@@ -164,6 +167,13 @@ mod tests {
         assert!(v[1].config(&var).unwrap_err().contains("V is not set"));
         assert!(v[2].config(&var).is_err() && v[3].config(&var).is_err());
         assert!(parse("[]").is_err() && parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_brace_shows_only_the_name() {
+        let v = parse(r#"{"mcpServers":{"a":{"url":"https://x","headers":{"A":"hunter2-${KEY:-hunter3"}}}}"#).unwrap();
+        let e = v[0].config(&|_| None).err().unwrap().text;
+        assert!(e.contains("${KEY:") && !e.contains("hunter"), "{e}");
     }
 
     #[test]

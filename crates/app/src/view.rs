@@ -615,7 +615,8 @@ pub fn daemon(v: &Value, remote: bool) -> String {
             )
         ));
     }
-    if !remote && !ran.is_empty() && ran != brand::VERSION {
+    // A newer daemon is no reason to put the older program in its place.
+    if !remote && crate::update::newer(brand::VERSION, &ran) {
         let n = screen().tf("update.daemon_old", &[("program", brand::BIN_NAME)]);
         s.push_str(&format!("\n{}", yellow(&n)));
     }

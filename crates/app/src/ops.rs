@@ -51,7 +51,7 @@ pub fn commands(v: &Value) -> String {
     );
     for (i, p) in v["problems"].as_array().into_iter().flatten().enumerate() {
         let p = healix_client::in_words(view::screen(), p.as_str().unwrap_or(""), &v["problems_say"][i]);
-        t.push_str(&format!("\n{}", view::yellow(&view::clean(&p))));
+        t.push_str(&format!("\n{}", view::yellow(&view::cell(&p.into()))));
     }
     t
 }

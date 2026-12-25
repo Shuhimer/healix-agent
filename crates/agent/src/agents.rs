@@ -349,8 +349,9 @@ fn read_all(
                 Err(e) => {
                     let why = format!("{e:#}");
                     leave("invalid", &why);
-                    // Its values are not masked, so none go out if the text had to be.
-                    let said = e.downcast_ref::<Said>().filter(|_| redact(&why) == why);
+                    // Its values are neither masked nor cut, so none go out if the text had to be.
+                    let whole = redact(&why) == why && text::fit(&why, 300) == why;
+                    let said = e.downcast_ref::<Said>().filter(|_| whole);
                     if let (Some(l), Some(s)) = (left.last_mut(), said) {
                         l.say = s.data();
                     }
