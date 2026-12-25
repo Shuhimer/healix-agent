@@ -9,6 +9,7 @@ pub mod transcript;
 pub use session_store::{InlineStore, SessionStore};
 
 use anyhow::{Context, Result, bail};
+use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
 pub use rusqlite;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::ValueRef};
@@ -46,8 +47,39 @@ pub fn latest_version() -> usize {
     MIGRATIONS.len()
 }
 
+/// The daemon and offline maintenance already own the exclusive lock.
+/// Bind that right to the exact database opened under it.
+pub struct LockedDatabase {
+    path: PathBuf,
+    _lock: healix_platform::sys::FileLock,
+}
+
+// Paths::daemon_lock is beside Paths::database, even with a separate run directory.
+fn daemon_lock(path: &Path) -> PathBuf {
+    path.with_file_name("daemon.lock")
+}
+
+impl LockedDatabase {
+    pub fn acquire(path: &Path) -> Result<Option<Self>> {
+        let lock = healix_platform::sys::FileLock::database(&daemon_lock(path), false)?;
+        Ok(lock.map(|_lock| Self { path: path.into(), _lock }))
+    }
+
+    pub fn open(&self) -> Result<Db> {
+        Db::open_inner(&self.path, Some(self))
+    }
+
+    pub fn restore(&self, from: &Path) -> Result<PathBuf> {
+        Db::restore_locked(self, from)
+    }
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    fn open_inner(path: &Path, owner: Option<&LockedDatabase>) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -64,7 +96,7 @@ impl Db {
                 healix_core::paths::close(Path::new(&p), 0o007);
             }
         }
-        let db = Self::init(conn, path.into(), existed)?;
+        let db = Self::init(conn, path.into(), existed, owner)?;
         if existed {
             db.tidy();
         }
@@ -72,16 +104,16 @@ impl Db {
     }
 
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, ":memory:".into(), false)
+        Self::init(Connection::open_in_memory()?, ":memory:".into(), false, None)
     }
 
-    fn init(conn: Connection, path: PathBuf, existed: bool) -> Result<Self> {
+    fn init(conn: Connection, path: PathBuf, existed: bool, owner: Option<&LockedDatabase>) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
         let store = Arc::new(hybrid::Hybrid(hybrid::root(&path)));
         let db = Self { conn: Arc::new(Mutex::new(conn)), path, store };
-        db.migrate(existed)?;
+        db.migrate(existed, owner)?;
         if db.path == Path::new(":memory:") {
             db.exec("DELETE FROM transcript_config", [])?;
         }
@@ -130,7 +162,7 @@ impl Db {
         self.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).map(|v| v as usize)
     }
 
-    fn migrate(&self, existed: bool) -> Result<()> {
+    fn migrate(&self, existed: bool, owner: Option<&LockedDatabase>) -> Result<()> {
         let current = self.schema_version()?;
         if current > MIGRATIONS.len() {
             bail!("database schema {current} was written by a newer version (this one supports {})", MIGRATIONS.len());
@@ -138,6 +170,14 @@ impl Db {
         if current == MIGRATIONS.len() {
             return Ok(());
         }
+        // Hold through both backup and commit. Other clients may migrate
+        // concurrently under SQLite's existing writer serialization.
+        let _guard = if self.path != Path::new(":memory:") && owner.is_none() {
+            let guard = healix_platform::sys::FileLock::database(&daemon_lock(&self.path), true)?;
+            Some(guard.context(Said::new("e.restart_daemon_for_migration"))?)
+        } else {
+            None
+        };
         if existed && current > 0 {
             let mut dest = self.path.with_extension(format!("pre-v{}.bak", MIGRATIONS.len()));
             // One from an earlier update stays, for example when an old backup
@@ -366,12 +406,18 @@ impl Db {
             if schema.is_some_and(|s| s != version) {
                 return Ok(false);
             }
-            hybrid::portable(&tmp, &self.path, false)?;
+            let missing = hybrid::portable(&tmp, &self.path, false)?;
             // Of a backup that is replaced: SQLite would apply them to the new one.
             for f in sidecars(dest) {
                 let _ = std::fs::remove_file(f);
             }
             std::fs::rename(&tmp, dest).with_context(|| dest.display().to_string())?;
+            for (session, count) in missing {
+                use std::io::Write;
+                let warning = healix_core::i18n::screen()
+                    .tf("backup.incomplete", &[("session", &format!("{session:?}")), ("count", &count.to_string())]);
+                let _ = writeln!(std::io::stderr(), "{warning}");
+            }
             Ok(true)
         });
         if !matches!(done, Ok(true)) {
@@ -404,6 +450,11 @@ impl Db {
     /// Replace the database with a verified backup. The previous file is kept
     /// beside it. Nothing else may have the database open.
     pub fn restore(path: &Path, from: &Path) -> Result<PathBuf> {
+        LockedDatabase::acquire(path)?.context(Said::new("err.stop_daemon"))?.restore(from)
+    }
+
+    fn restore_locked(owner: &LockedDatabase, from: &Path) -> Result<PathBuf> {
+        let path = &owner.path;
         check_file(from)?;
         // Copied by SQLite, because the newest part may be in a file beside it.
         let tmp = beside(path, &format!(".{}{PARTIAL}", new_id("copy")));
@@ -415,7 +466,7 @@ impl Db {
             remove_database(&tmp);
             return Err(e);
         }
-        Self::open(path).with_context(|| format!("the previous database is {}", kept.display()))?;
+        owner.open().with_context(|| format!("the previous database is {}", kept.display()))?;
         Ok(kept)
     }
 
@@ -692,6 +743,54 @@ fn row_json(r: &Row) -> rusqlite::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_daemon_prevents_upgrade_of_its_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = healix_core::Paths::under(dir.path());
+        paths.ensure().unwrap();
+        let p = paths.database();
+        let old = Connection::open(&p).unwrap();
+        MIGRATIONS[..12].iter().for_each(|m| old.execute_batch(m).unwrap());
+        old.pragma_update(None, "user_version", 12).unwrap();
+        let lock = healix_platform::sys::FileLock::acquire(&paths.daemon_lock()).unwrap().unwrap();
+        let error = Db::open(&p).err().expect("a client must not migrate under the running daemon");
+        assert!(error.to_string().contains("daemon restart"), "{error:#}");
+        assert_eq!(old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 12);
+        assert!(!p.with_extension(format!("pre-v{}.bak", latest_version())).exists());
+        drop(old);
+        drop(lock);
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), latest_version());
+        let _lock = healix_platform::sys::FileLock::acquire(&paths.daemon_lock()).unwrap().unwrap();
+        assert!(Db::open(&p).is_ok(), "same-schema access must still work");
+    }
+
+    #[test]
+    fn only_the_lock_owner_can_initialize_or_restore_during_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = healix_core::Paths::under(dir.path());
+        paths.ensure().unwrap();
+        let p = paths.database();
+        let owner = LockedDatabase::acquire(&p).unwrap().unwrap();
+        assert!(healix_platform::sys::FileLock::held(&paths.daemon_lock()));
+        let old = Connection::open(&p).unwrap();
+        let error = Db::open(&p).err().expect("schema zero must also respect the daemon lock");
+        assert!(error.to_string().contains("daemon restart"), "{error:#}");
+        assert_eq!(old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(old);
+
+        let copy = dir.path().join("copy.db");
+        let db = owner.open().unwrap();
+        assert_eq!(db.schema_version().unwrap(), latest_version());
+        db.backup(&copy).unwrap();
+        db.set("k", "keep").unwrap();
+        drop(db);
+        assert!(Db::restore(&p, &copy).is_err());
+        assert_eq!(owner.open().unwrap().get("k").unwrap().as_deref(), Some("keep"));
+        owner.restore(&copy).unwrap();
+        assert_eq!(owner.open().unwrap().get("k").unwrap(), None);
+    }
 
     #[test]
     fn migrates_old_schema_and_keeps_data_and_backup() {

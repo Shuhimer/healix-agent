@@ -4,6 +4,7 @@ use crate::{Db, SessionStore, transcript};
 use anyhow::{Context, Result, ensure};
 use healix_core::{new_id, sha256_hex};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "@jsonl1/";
@@ -40,6 +41,10 @@ impl Hybrid {
 }
 
 impl SessionStore for Hybrid {
+    fn fork(&self, c: &Connection, from: &str, to: &str, end: i64) -> Result<()> {
+        crate::session_store::fork_transcript(self, c, from, to, end, PREFIX)
+    }
+
     fn encode(&self, c: &Connection, session: &str, body: &str) -> Result<String> {
         let id: Option<String> =
             c.query_row("SELECT generation FROM transcript_config WHERE live=1", [], |r| r.get(0)).optional()?;
@@ -83,7 +88,12 @@ pub enum TranscriptMode {
 
 // Walk in key order with bounded memory, including rewound branches. Never
 // mutate an open result set. A failed conversion rolls the whole index back.
-fn convert(c: &Connection, store: &Hybrid, mode: TranscriptMode) -> Result<usize> {
+fn convert(
+    c: &Connection,
+    store: &Hybrid,
+    mode: TranscriptMode,
+    mut missing: Option<&mut BTreeMap<String, usize>>,
+) -> Result<usize> {
     let existing: Option<(String, bool)> =
         c.query_row("SELECT generation,live FROM transcript_config", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let existing_live = existing.as_ref().is_some_and(|(_, live)| *live);
@@ -108,7 +118,21 @@ fn convert(c: &Connection, store: &Hybrid, mode: TranscriptMode) -> Result<usize
         seq = key;
         let stream = format!("{id}/{session}");
         let value = if mode == TranscriptMode::Inline {
-            store.load(&stream, &body)?
+            match store.load(&stream, &body) {
+                Ok(body) => body,
+                Err(error) => {
+                    // Only the temporary backup may substitute a message. Do not
+                    // impersonate a user or invent a tool call or its result.
+                    let Some(counts) = missing.as_mut() else { return Err(error) };
+                    *counts.entry(session).or_default() += 1;
+                    c.execute("UPDATE messages SET role='assistant',short=NULL WHERE seq=?1", [seq])?;
+                    serde_json::json!({
+                        "role": "assistant",
+                        "text": healix_core::i18n::screen().t("backup.unreadable_message")
+                    })
+                    .to_string()
+                }
+            }
         } else {
             let reference = store.write(c, &id, &session, &body)?;
             ensure!(store.load(&stream, &reference)? == body, "transcript verification failed");
@@ -137,7 +161,7 @@ impl Db {
         if mode != TranscriptMode::Inline {
             self.exec("INSERT OR IGNORE INTO transcript_config VALUES(1,?1,0)", [new_id("stream")])?;
         }
-        let n = self.tx(|c| convert(c, &store, mode))?;
+        let n = self.tx(|c| convert(c, &store, mode, None))?;
         self.clean_transcripts()?;
         Ok(n)
     }
@@ -168,27 +192,45 @@ impl Db {
     // Delete only after the transaction retiring the references has committed.
     // Keep failures queued for the next prune, even across a process restart.
     pub fn clean_transcripts(&self) -> Result<()> {
+        use healix_core::i18n::{Said, screen};
+        use std::io::{ErrorKind, Write};
+
         self.tx(|c| {
-            let mut next = c.prepare("SELECT stream FROM transcript_cleanup LIMIT 1")?;
+            // Advance even past failures. Only try each stream once per pass.
+            let mut next =
+                c.prepare("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
+            let mut cursor = String::new();
             let current =
                 c.query_row("SELECT generation FROM transcript_config", [], |r| r.get::<_, String>(0)).optional()?;
             let dir = root(&self.path);
-            while let Some(stream) = next.query_row([], |r| r.get::<_, String>(0)).optional()? {
-                let (id, session) = stream.split_once('/').context("invalid stream identifier")?;
+            while let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? {
+                cursor = stream;
+                let (id, session) = cursor.split_once('/').context("invalid stream identifier")?;
                 let reused = current.as_deref() == Some(id)
                     && c.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [session], |r| {
                         r.get::<_, bool>(0)
                     })?;
                 if !reused {
-                    if let Ok(m) = dir.symlink_metadata() {
-                        ensure!(m.is_dir(), "invalid transcript directory");
-                    }
-                    match std::fs::remove_file(transcript::path(&dir, &stream)) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                        _ => {}
+                    let file = transcript::path(&dir, &cursor);
+                    let result = match dir.symlink_metadata() {
+                        Ok(m) => {
+                            // A substituted directory is unsafe for the entire queue.
+                            ensure!(m.is_dir(), Said::new("e.transcript_directory"));
+                            std::fs::remove_file(&file)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        let name = file.file_name().unwrap_or_default().to_string_lossy();
+                        let warning =
+                            screen().tf("e.transcript_cleanup_deferred", &[("file", &name), ("error", &e.to_string())]);
+                        let _ = writeln!(std::io::stderr(), "{warning}");
+                        continue;
                     }
                 }
-                c.execute("DELETE FROM transcript_cleanup WHERE stream=?1", [&stream])?;
+                c.execute("DELETE FROM transcript_cleanup WHERE stream=?1", [&cursor])?;
             }
             Ok(())
         })
@@ -200,10 +242,11 @@ pub(crate) fn root(path: &Path) -> PathBuf {
 }
 
 // Work on the private temporary copy. Never publish a backup with external pointers.
-pub(crate) fn portable(path: &Path, source: &Path, restore: bool) -> Result<()> {
+pub(crate) fn portable(path: &Path, source: &Path, restore: bool) -> Result<BTreeMap<String, usize>> {
+    let mut missing = BTreeMap::new();
     let mut copy = Connection::open(path)?;
     if copy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 13 {
-        return Ok(());
+        return Ok(missing);
     }
     let tx = copy.transaction()?;
     if restore {
@@ -215,14 +258,14 @@ pub(crate) fn portable(path: &Path, source: &Path, restore: bool) -> Result<()> 
         tx.execute("UPDATE transcript_config SET generation=?1", [new_id("stream")])?;
     } else {
         let live: Option<bool> = tx.query_row("SELECT live FROM transcript_config", [], |r| r.get(0)).optional()?;
-        convert(&tx, &Hybrid(root(source)), TranscriptMode::Inline)?;
+        convert(&tx, &Hybrid(root(source)), TranscriptMode::Inline, Some(&mut missing))?;
         if let Some(live) = live {
             tx.execute("INSERT INTO transcript_config VALUES(1,?1,?2)", params![new_id("stream"), live])?;
         }
     }
     tx.execute("DELETE FROM transcript_cleanup", [])?;
     tx.commit()?;
-    Ok(())
+    Ok(missing)
 }
 
 #[cfg(test)]
@@ -271,6 +314,63 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_retries_failed_files_without_blocking_retention_or_later_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        append(&db)?;
+        let retired = file(&db);
+        // The first entry cannot be removed as a file, even with elevated rights.
+        let blocked = transcript::path(&root(db.path()), "0/blocked");
+        std::fs::create_dir(&blocked)?;
+        db.exec("INSERT INTO transcript_cleanup VALUES('0/blocked')", [])?;
+        let pruned = db.retention(0, 0, 0)?;
+        assert_eq!(pruned["sessions"], 1);
+        assert!(!retired.exists());
+        assert!(blocked.is_dir());
+        assert_eq!(db.count("SELECT count(*) FROM transcript_cleanup", [])?, 1);
+        drop(db);
+
+        // Once the file can be removed, the next prune clears the durable queue.
+        std::fs::remove_dir(&blocked)?;
+        std::fs::write(&blocked, "retired")?;
+        let db = Db::open(&dir.path().join("healix.db"))?;
+        assert_eq!(db.retention(0, 0, 0)?["sessions"], 0);
+        assert!(!blocked.exists());
+        assert_eq!(db.count("SELECT count(*) FROM transcript_cleanup", [])?, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_never_follows_a_linked_transcript_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        append(&db)?;
+        let original = root(db.path());
+        let elsewhere = dir.path().join("elsewhere");
+        let transcript = elsewhere.join(file(&db).file_name().unwrap());
+        std::fs::rename(&original, &elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, &original)?;
+        assert!(db.retention(0, 0, 0).is_err());
+        assert!(transcript.is_file());
+        assert_eq!(db.count("SELECT count(*) FROM transcript_cleanup", [])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_preserves_a_reused_session_and_accepts_missing_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        let seq = append(&db)?;
+        db.exec("INSERT INTO transcript_cleanup SELECT generation || '/a' FROM transcript_config", [])?;
+        db.exec("INSERT INTO transcript_cleanup VALUES('0/missing')", [])?;
+        db.clean_transcripts()?;
+        assert_eq!(db.message(seq)?, BODY);
+        assert_eq!(db.count("SELECT count(*) FROM transcript_cleanup", [])?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn staged_conversion_and_rollback_keep_visibility_and_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open(dir.path());
@@ -295,6 +395,69 @@ mod tests {
     }
 
     #[test]
+    fn missing_session_does_not_block_backup_or_pre_migration_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        let missing = [append(&db)?, append(&db)?];
+        db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('b','2000','2000')", [])?;
+        let good = db.tx(|c| db.session_store().append(c, "b", "user", BODY, "2000"))?;
+        let path = file(&db);
+        std::fs::remove_file(&path)?;
+        let backup = dir.path().join("copy.db");
+        db.backup(&backup)?;
+        let raw = dir.path().join("raw.db");
+        db.with(|c| c.backup("main", &raw, None::<fn(rusqlite::backup::Progress)>))?;
+        assert_eq!(portable(&raw, db.path(), false)?, BTreeMap::from([("a".into(), 2)]));
+        let pre = dir.path().join("pre.bak");
+        assert!(db.backup_of(&pre, Some(db.schema_version()?))?);
+        for copy in [backup, pre] {
+            let saved = Db::open(&copy)?;
+            assert_eq!(saved.message(good)?, BODY);
+            assert_eq!(saved.count("SELECT count(*) FROM messages WHERE body GLOB '@jsonl1/*'", [])?, 0);
+            for seq in missing {
+                let marker: serde_json::Value = serde_json::from_str(&saved.message(seq)?)?;
+                assert_eq!(marker["role"], "assistant");
+                assert_eq!(marker["text"], healix_core::i18n::screen().t("backup.unreadable_message"));
+            }
+        }
+        assert!(!path.exists());
+        assert!(db.messages("a", false).is_err());
+        assert!(db.convert_transcripts(Inline).is_err());
+        assert_eq!(db.message(good)?, BODY);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_recovers_good_records_on_both_sides_of_a_bad_checksum() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        let first = append(&db)?;
+        let middle = append(&db)?;
+        let last = append(&db)?;
+        let mut bytes = std::fs::read(file(&db))?;
+        let start = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let i = start + bytes[start..].windows(4).position(|s| s == b"user").unwrap();
+        bytes[i] = b'X';
+        std::fs::write(file(&db), &bytes)?;
+        db.shorten_message("a", middle, BODY)?;
+        let backup = dir.path().join("partial.db");
+        db.backup(&backup)?;
+        let restored = dir.path().join("restored.db");
+        Db::restore(&restored, &backup)?;
+        let saved = Db::open(&restored)?;
+        assert_eq!(saved.message(first)?, BODY);
+        assert_eq!(saved.message(last)?, BODY);
+        let marker = saved.message(middle)?;
+        assert_eq!(saved.messages("a", true)?[1].1, marker);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&marker)?["role"], "assistant");
+        assert_eq!(saved.count("SELECT count(*) FROM messages WHERE role='assistant'", [])?, 1);
+        assert!(db.message(middle).is_err());
+        assert!(db.convert_transcripts(Inline).is_err());
+        assert_eq!(std::fs::read(file(&db))?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn portable_backup_survives_missing_transcripts_and_corruption_fails_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open(dir.path());
@@ -305,7 +468,13 @@ mod tests {
         assert!(append(&db).is_err());
         assert!(!db.integrity()?.is_empty());
         assert!(db.convert_transcripts(Inline).is_err());
-        assert!(db.backup(&backup).is_err());
+        let partial = dir.path().join("partial.db");
+        db.backup(&partial)?;
+        let saved = Db::open(&partial)?;
+        let marker: serde_json::Value = serde_json::from_str(&saved.message(seq)?)?;
+        assert_eq!(marker["role"], "assistant");
+        assert_eq!(marker["text"], healix_core::i18n::screen().t("backup.unreadable_message"));
+        assert_eq!(std::fs::read(file(&db))?, b"broken");
         assert!(db.message(seq).is_err());
         drop(db);
         Db::restore(&dir.path().join("healix.db"), &backup)?;
