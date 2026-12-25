@@ -192,11 +192,11 @@ If something does not work inside:
   reason. `allowWrite` for caches in the home directory and `sandbox_network` for downloads help most often.
 - **"… leads over the link …".** The workspace or a directory from `allowWrite` or
   `additionalDirectories` is behind a link that lies where commands can write, so one of them could have
-  made it. Nothing runs then. Name the place where the link leads to, or remove the link. If you move a project
+  made it. Nothing runs then, and for a link in `allowWrite` nothing runs in any workspace. Name the place where the link leads to, or remove the link. If you move a project
   and leave a link where it was, that works, unless the directory around it was open too.
 - **"… more than HEALIX keeps in mind".** For this HEALIX notes where commands could ever write, at most 1000
-  places. `healix data forget-places` shows and clears the list. Look through these places for links that you did not make first: from
-  then on they count as yours, and broken settings of a project there no longer stop anything.
+  places. `healix data forget-places` shows and clears the list. Look through these places for links that you did not make first, and after
+  work in them has ended: from then on they count as yours, and broken settings of a project there no longer stop anything.
 - **On Linux nothing new can be made in a directory that directly contains something closed**, such as
   the home directory as workspace, or a workspace with `denyRead` for `.env`, whether that exists or not. Files in
   its other subdirectories are not affected. The result of a failed command, `healix workspace status` and `healix doctor` name
@@ -213,11 +213,11 @@ If something does not work inside:
   count from then on; so does removing it and making it yourself.
 - **Owners and special permissions, on Linux.** `chown` to somebody else, `chmod u+s` or `g+s`, access lists and
   other attributes of files are refused, also for root. `cp -a`, `install`, git, cargo and npm work; `git init --shared`
-  does not. For files of
+  does not, nor does `cp -a` of directories with the setgid bit, as in shared projects. For files of
   others root needs `cp -r` instead of `cp -a`, and `tar --no-same-owner`.
 - **Permissions and times of all files of your account stay changeable, on Linux**, also outside of the workspace. A
   command can lock you out of a file or open one to other accounts, but not change what is in it. At each start HEALIX
-  takes its own directories, `settings.json` and database away from others again; what you gave a group stays.
+  takes its own directories, `settings.json` and database away from others again. Rights of a group stay, whether you or a command gave them: look at them if other people are in the group of your account.
 - **Devices** other than `/dev/null` and the like, and shared memory in `/dev/shm`, are closed.
 
 Commands that you type with `!` run inside too; use a terminal of your own for what needs more. Hooks,

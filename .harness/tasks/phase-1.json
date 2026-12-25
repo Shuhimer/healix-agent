@@ -1407,7 +1407,7 @@
       "On Linux nothing new can be made in a directory that directly contains something closed",
       "A network for some addresses only, autoAllowBashIfSandboxed and a way out for one command are left out",
       "What a command leaves in the workspace, such as scripts or .git/hooks, can be run outside later",
-      "On Linux a command can change the permissions and times of every file of the account, also outside of the workspace and also of HEALIX's own database and settings, but not what is in them. At each start HEALIX takes the rights of other accounts to its own files away",
+      "On Linux a command can change the permissions and times of every file of the account, also outside of the workspace and also of HEALIX's own database and settings, but not what is in them. At each start HEALIX takes the rights of other accounts to its own files away, but not those of a group, which a command can give as well",
       "The second criterion was narrowed after the review of 2026-12-25. It said that the files of HEALIX can be neither read nor changed. Permissions and times are changed by calls that name a path, which Landlock does not see and a filter cannot judge, and cp, tar, git, cargo and every installer need them. So it now speaks of the contents and names the exception",
       "Submodules, repositories with --separate-git-dir and bare ones get no worktree with the sandbox on",
       "What an agent has left for later without a known workspace, made before the sandbox was switched on and whose session is gone, does not run any more when it needs a session",
@@ -1418,7 +1418,8 @@
       "Local Linux 6.18 x86_64 container as root, 2026-12-25: cargo test --workspace twice with 675 tests; the tests of crates/platform/tests/sandbox.rs with real programs, sockets, terminals and signals",
       "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl",
       "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end",
-      "After a second review of 5753bc9, the same container, 2026-12-25: a test for each change, and the changes taken out one after the other made them fail, but for one that only saves a write to the database; of the profile for macOS the text alone was tested; crates/platform/tests/sandbox.rs as root and as uid 65534; cargo xtask verify to its end; the example of the guide with a real cargo build that downloads eight packages into an empty home directory, with and without the directories that it names, and npm install"
+      "After a second review of 5753bc9, the same container, 2026-12-25: a test for each change, and the changes taken out one after the other made them fail, but for one that only saves a write to the database; of the profile for macOS the text alone was tested; crates/platform/tests/sandbox.rs as root and as uid 65534; cargo xtask verify to its end; the example of the guide with a real cargo build that downloads eight packages into an empty home directory, with and without the directories that it names, and npm install",
+      "After a third review and merging main (7ff018f), the same container, 2026-12-25: cargo xtask verify with 733 tests. The review repeated the ways out that were found before and none was open"
     ]
   }
 ]

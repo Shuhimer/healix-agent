@@ -63,7 +63,8 @@ itself, starts the program and ends. So the rest of HEALIX is not limited, no co
   the path, and `cp`, `tar`, `git`, `cargo` and every installer call `chmod`. So a command can lock a person out of a
   file elsewhere or open it to other accounts. It cannot read or change what is in it. At each start HEALIX takes
   the rights of others to its own directories, `settings.json` and database away. Only those: a command could have given them, and
-  nobody can tell whether it was the person. A group is what a person has set up, and files of another account were not opened by a command.
+  nobody can tell whether it was the person. Rights of a group stay, because people let services in that way; a command
+  can give them just as well, which matters where accounts share a group. Files of another account were not opened by a command.
 - An administrator keeps four rights: to use files of others, where Landlock permits it, low ports,
   broadcasts and locked memory. Without the others he cannot read the memory of others, become
   another account, or change files that belong to one.

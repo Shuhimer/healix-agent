@@ -694,6 +694,7 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
             app.say(&json!({"path": path}), &view::tf("ops.written", &[("path", &path.display().to_string())]));
         }
         DataCmd::ForgetPlaces => {
+            may_change()?;
             let places = healix_agent::sandbox::forget_places(&app.db()?)?;
             let list: Vec<_> = places.iter().map(|p| view::clean(&p.display().to_string())).collect();
             let said = view::tf("local.places_forgotten", &[("n", &places.len().to_string())]);

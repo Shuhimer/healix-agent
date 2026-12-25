@@ -107,8 +107,9 @@ It does not protect from:
   `.git/hooks` or `.git/config` there, or programs in `~/.cargo/bin` if you open `~/.cargo`, and you or an
   allowed hook may run them later, outside.
 - **Reading.** What is not closed can be read: `~/.npmrc`, `~/.kube/config`, tokens in other places,
-  variables that `scrub_env` does not name. Without a network it cannot be sent, but the model
-  sees what a command prints. Add `denyRead`. Names, sizes and times of closed files stay visible.
+  variables that `scrub_env` does not name. Without a network a command cannot send it, but the model
+  sees what a command prints, and reading a page and searching the web, which HEALIX does itself, can carry
+  something out. Add `denyRead`. Names, sizes and times of closed files stay visible.
 - **The network, once it is open.** Then a command can send what it can read to any address, also to
   services on this computer.
 - **Everything outside of it:** hooks, MCP servers, the status line, remediation actions and monitors
@@ -119,7 +120,8 @@ It does not protect from:
   hardly any program works without them. It could lock you out of a file, or open one to other
   accounts of the computer. It cannot change what is in it, who owns it, its flags or its attributes, and
   cannot give a program the rights of its owner. HEALIX makes its directories, `settings.json` and its
-  database inaccessible to other accounts again whenever it starts (a group to which you gave rights keeps them); until then they stay as a command left them.
+  database inaccessible to other accounts again whenever it starts; until then they stay as a command left them. Rights of a group stay also after a start, because
+  they may be yours: if other people share the group of your account, look at `ls -l ~/.healix`.
 - **Settings of a project that a command changes.** If only the project has switched the sandbox on or closed
   something, a command can edit that file. This has no effect while HEALIX runs, but after a restart. What you
   rely on belongs in your own settings.

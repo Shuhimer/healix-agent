@@ -245,6 +245,8 @@ fn hooks_of_a_project_run_when_a_person_allows_them() {
     };
     assert!(doctor());
     assert_eq!(e.run(&["hooks", "allow"]).status.code(), Some(2), "needs a yes");
+    let agent = e.cmd(&["data", "forget-places"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
+    assert!(!agent.status.success(), "the agent does not say which links are the person's");
     let agent = e.cmd(&["hooks", "allow", "--yes"]).env("HEALIX_AGENT_CHILD", "1").output().unwrap();
     assert!(!agent.status.success(), "not for the agent");
     assert_eq!(state(), "unapproved");
