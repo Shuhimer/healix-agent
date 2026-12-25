@@ -96,31 +96,50 @@ fn utf16(s: &str, big: bool) -> Vec<u8> {
     let all = std::iter::once(0xfeff).chain(s.encode_utf16());
     all.flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
 }
-fn euc_kr(s: &str) -> Vec<u8> {
-    healix_core::text::encoding("euc-kr").unwrap().encode(s).0.into_owned()
+/// What a file is taken for that is no UTF: the code page of Windows, or Korean.
+fn legacy() -> &'static healix_core::text::Encoding {
+    let label = healix_platform::sys::legacy_encoding_label().unwrap_or("euc-kr");
+    healix_core::text::encoding(label).unwrap()
 }
+fn in_legacy(s: &str) -> Vec<u8> {
+    let (b, _, missing) = legacy().encode(s);
+    assert!(!missing, "{s}");
+    b.into_owned()
+}
+/// A key, and three values that differ, in letters which that encoding has.
+fn words() -> [&'static str; 4] {
+    if legacy().encode("가").2 { ["Größe", "één", "deux été", "três"] } else { KOREAN }
+}
+const KOREAN: [&str; 4] = ["이름", "서버 하나", "서버 둘", "서버 셋"];
 
 #[tokio::test]
 async fn a_file_keeps_its_encoding() {
-    let (was, is) = ("이름=서버 하나\r\n값=1\r\n", "이름=서버 둘\r\n값=1\r\n");
     let bom = |s: &str| [b"\xef\xbb\xbf", s.as_bytes()].concat();
-    for (name, enc) in [
-        ("euc-kr", &euc_kr as &dyn Fn(&str) -> Vec<u8>),
-        ("utf-16le", &|s| utf16(s, false)),
-        ("utf-16be", &|s| utf16(s, true)),
-        ("bom", &bom),
-        ("utf-8", &|s| s.as_bytes().to_vec()),
+    for (name, [key, one, two, three], enc) in [
+        (legacy().name(), words(), &in_legacy as &dyn Fn(&str) -> Vec<u8>),
+        ("utf-16le", KOREAN, &|s| utf16(s, false)),
+        ("utf-16be", KOREAN, &|s| utf16(s, true)),
+        ("bom", KOREAN, &bom),
+        ("utf-8", KOREAN, &|s| s.as_bytes().to_vec()),
     ] {
+        let text = |value: &str| format!("{key}={value}\r\n{key}2=1\r\n");
+        let was = &text(one);
         let w = work(
             &[("a", &enc(was)), ("b", &enc(was))],
-            &[read("a"), edit("a", "하나", "둘"), read("b"), write("b", "이름=서버 둘\n값=1\n"), edit("b", "둘", "셋")],
+            &[
+                read("a"),
+                edit("a", one, two),
+                read("b"),
+                write("b", &text(two).replace('\r', "")),
+                edit("b", two, three),
+            ],
         )
         .await;
-        assert!(w.said[0].contains("서버 하나"), "{name}: {}", w.said[0]);
-        assert_eq!(w.bytes("a"), enc(is), "{name}: {}", w.said[1]);
-        assert_eq!(w.bytes("b"), enc(&is.replace('둘', "셋")), "{name}: {:?}", w.said);
+        assert!(w.said[0].contains(one), "{name}: {}", w.said[0]);
+        assert_eq!(w.bytes("a"), enc(&text(two)), "{name}: {}", w.said[1]);
+        assert_eq!(w.bytes("b"), enc(&text(three)), "{name}: {:?}", w.said);
         // The person saw exactly that line change, and can take it back.
-        assert!(w.previews().iter().all(|d| d.matches("\n-").count() == 1 && d.contains("서버")), "{:?}", w.previews());
+        assert!(w.previews().iter().all(|d| d.matches("\n-").count() == 1 && d.contains(key)), "{:?}", w.previews());
         for c in undo::changes(&w.rt, &w.s.id).unwrap() {
             assert_eq!((&c["changed_since"], &c["state"]), (&json!(false), &json!("changed")), "{name}");
         }
@@ -131,17 +150,22 @@ async fn a_file_keeps_its_encoding() {
 
 #[tokio::test]
 async fn what_an_encoding_does_not_have_is_refused() {
-    let was = euc_kr("가격=100\n");
-    let w = work(&[("a", &was)], &[read("a"), edit("a", "100", "100 😀"), write("a", "가격=100 😀\n")]).await;
+    let [key, ..] = words();
+    let was = in_legacy(&format!("{key}=100\n"));
+    let w =
+        work(&[("a", &was)], &[read("a"), edit("a", "100", "100 😀"), write("a", &format!("{key}=100 😀\n"))]).await;
     assert_eq!(w.bytes("a"), was);
     for r in &w.said[1..] {
-        assert!(r.contains("EUC-KR") && r.contains('😀') && r.contains("not changed"), "{r}");
+        assert!(r.contains(legacy().name()) && r.contains('😀') && r.contains("not changed"), "{r}");
     }
     assert!(undo::changes(&w.rt, &w.s.id).unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn bytes_that_are_no_text_are_not_touched() {
+    if legacy().is_single_byte() {
+        return; // Every byte is a letter there, and stays one.
+    }
     let was = b"caf\xe9 = 1\nna\xefve = 2\n";
     let w = work(&[("a", was)], &[read("a"), edit("a", "= 1", "= 3"), write("a", "x")]).await;
     assert_eq!(w.bytes("a"), was);

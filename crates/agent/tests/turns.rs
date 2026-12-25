@@ -144,7 +144,11 @@ async fn what_goes_round_in_a_circle_ends() {
 #[tokio::test]
 async fn waiting_is_no_loop_but_not_for_ever() {
     let sleep = |s: &str| match cfg!(windows) {
-        true => call("process_start", json!({"program": "ping", "args": ["-n", s, "127.0.0.1"]})),
+        // Silent, as what is written is news.
+        true => {
+            let wait = format!("Start-Sleep {s}");
+            call("process_start", json!({"program": "powershell", "args": ["-NoProfile", "-Command", wait]}))
+        }
         false => call("process_start", json!({"program": "sleep", "args": [s]})),
     };
     let look = || call("process_status", json!({"id": "proc_1"}));

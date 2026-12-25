@@ -47,6 +47,8 @@ fn beside(p: &Path, content: &[u8], old: Option<&Metadata>) -> std::io::Result<(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::remove_file(&tmp).is_ok() => {
                 o.open(&tmp)?
             }
+            // Windows says only that access is denied where a directory stands.
+            Err(_) if tmp.symlink_metadata().is_ok() => return Err(std::io::ErrorKind::AlreadyExists.into()),
             r => r?,
         };
         f.write_all(content)?;
