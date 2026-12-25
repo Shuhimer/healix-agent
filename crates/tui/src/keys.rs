@@ -95,6 +95,27 @@ actions! {
 
 type Key = (KeyCode, KeyModifiers);
 
+/// The key that a letter of the Korean two-set layout is on.
+pub fn latin(c: char) -> Option<char> {
+    const PLACES: [(&str, &str); 2] = [
+        ("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ", "qwertyuiopasdfghjklzxcvbnm"),
+        ("ㅃㅉㄸㄲㅆㅒㅖ", "QWERTOP"),
+    ];
+    PLACES.iter().find_map(|(korean, keys)| korean.chars().zip(keys.chars()).find(|p| p.0 == c).map(|p| p.1))
+}
+
+/// A key as on a Latin layout, for commands of one letter. Not for text.
+pub fn code(k: &KeyEvent) -> KeyCode {
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    match k.code {
+        KeyCode::Char(c) => KeyCode::Char(match latin(c) {
+            Some(l) if shift => l.to_ascii_uppercase(),
+            l => l.unwrap_or(c),
+        }),
+        c => c,
+    }
+}
+
 /// Letters carry their case, so Shift is dropped for them.
 fn normal(code: KeyCode, m: KeyModifiers) -> Key {
     let m = m & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -207,10 +228,14 @@ impl Keys {
     }
 
     pub fn hit(&mut self, e: KeyEvent) -> Hit {
-        let key = normal(e.code, e.modifiers);
+        // The letter itself, if somebody has given it a meaning, or its place.
+        let (key, place) = (normal(e.code, e.modifiers), normal(code(&e), e.modifiers));
         if let Some(first) = self.pending.take() {
-            return self.chords.get(&(first, key)).map_or(Hit::None, |a| Hit::Action(*a));
+            let action = self.chords.get(&(first, key)).or_else(|| self.chords.get(&(first, place)));
+            return action.map_or(Hit::None, |a| Hit::Action(*a));
         }
+        let known = |k: &Key| self.single.contains_key(k) || self.chords.keys().any(|(a, _)| a == k);
+        let key = if known(&key) { key } else { place };
         if let Some(a) = self.single.get(&key) {
             return Hit::Action(*a);
         }
@@ -264,6 +289,35 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(hit(&mut k, KeyCode::Char('q'), KeyModifiers::NONE), None);
         assert_eq!(hit(&mut k, KeyCode::Char('q'), KeyModifiers::CONTROL), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_korean_layout_has_the_same_keys() {
+        let hit = |k: &mut Keys, c, m| match k.hit(KeyEvent::new(KeyCode::Char(c), m)) {
+            Hit::Action(a) => Some(a),
+            _ => None,
+        };
+        const N: KeyModifiers = KeyModifiers::NONE;
+        let (mut k, _) = Keys::new(&BTreeMap::new());
+        for (korean, key) in "ㅂㅓㅏㅗㅣㅎㅌㅠㄲ".chars().zip("qjkhlgxbR".chars()) {
+            let a = hit(&mut k, korean, N);
+            assert!(a.is_some() && a == hit(&mut k, key, N), "{korean} {key}");
+        }
+        // A terminal that tells of Shift, and the second key of a chord.
+        assert_eq!(hit(&mut k, 'ㅁ', KeyModifiers::SHIFT), Some(Action::Acknowledge));
+        assert_eq!(hit(&mut k, 'b', KeyModifiers::CONTROL), None);
+        assert_eq!(hit(&mut k, 'ㄴ', N), Some(Action::Switcher));
+        // What the input method made one syllable of was no command.
+        assert_eq!(hit(&mut k, '바', N), None);
+        // Own keys win, and a letter without a key stays without.
+        let own = BTreeMap::from([("help".into(), vec!["ㅂ".into()]), ("stop".into(), vec!["ctrl+x".into()])]);
+        let (mut k, p) = Keys::new(&own);
+        assert!(p.is_empty());
+        assert_eq!((hit(&mut k, 'ㅂ', N), hit(&mut k, 'q', N)), (Some(Action::Help), Some(Action::Quit)));
+        assert_eq!(hit(&mut k, 'ㅌ', N), None);
+        let all: String = "qwertyuiopasdfghjklzxcvbnmQWERTOP".into();
+        let from: String = ('ㄱ'..='ㅣ').filter_map(latin).collect();
+        assert!(all.chars().all(|c| from.matches(c).count() == 1), "{from}");
     }
 
     #[test]
