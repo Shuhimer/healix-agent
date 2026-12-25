@@ -11,6 +11,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   display name no longer joins unrelated conversations.
 - After a restart, a change whose result never reached the conversation waits for
   verification. Schedules respect interrupted and cancelled tasks.
+- The daemon saves a due time and its run together. A stale queue entry cannot start a
+  disabled or edited schedule.
 
 ## [0.1.4] - 2026-12-24
 
