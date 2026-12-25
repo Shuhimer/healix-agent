@@ -340,15 +340,18 @@ impl Sessions {
 
     /// Find by full identifier or unique suffix, which is the varying part.
     pub fn get(&self, id: &str) -> Result<SessionInfo> {
-        let sql = format!(
-            "SELECT {} FROM sessions WHERE id=?1 OR name=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) ORDER BY name=?1 DESC, id=?1 DESC LIMIT 2",
-            Self::COLS
-        );
-        let mut v: Vec<SessionInfo> = self.db.with(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())?;
+        let find = |which: &str| -> Result<Vec<SessionInfo>> {
+            let sql = format!("SELECT {} FROM sessions WHERE {which}", Self::COLS);
+            self.db.with(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())
+        };
+        // An exact name wins over an identifier, and both over the end of one,
+        // for which every session has to be looked at.
+        let mut v = find("id=?1 OR name=?1 ORDER BY name IS ?1 DESC LIMIT 1")?;
+        if v.is_empty() && id.len() >= 4 {
+            v = find("id LIKE '%'||?1 LIMIT 2")?;
+        }
         match v.len() {
             1 => Ok(v.remove(0)),
-            // An exact name wins over an identifier suffix that looks the same.
-            2 if v[0].name.as_deref() == Some(id) => Ok(v.remove(0)),
             0 => bail!(Said::new("e.no_session").with("id", format!("{:?}", id))),
             _ => bail!(Said::new("e.matches_several_sessions").with("id", format!("{:?}", id))),
         }

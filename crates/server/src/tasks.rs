@@ -110,6 +110,8 @@ pub(crate) struct Running {
     pub reason: Arc<Mutex<Option<Stop>>>,
     pub session: Arc<Session>,
     pub ends: Option<(Instant, Stop)>,
+    /// Another process has the session now. Ends the work at once.
+    pub lost: CancellationToken,
 }
 
 /// Longer prompts are hardly typed.
@@ -235,9 +237,8 @@ impl Server {
                 bail!(Said::new("e.must_be_a_time_such_as_2030").with("field", k));
             }
         }
-        for d in &p.depends_on {
-            self.task_row(d)?;
-        }
+        let whole = |d: &String| Ok(self.task_row(d)?["id"].as_str().unwrap_or_default().to_string());
+        let depends_on = p.depends_on.iter().map(whole).collect::<Result<Vec<_>>>()?;
         let mut pictures = vec![];
         for i in &p.images {
             let data = healix_platform::shell::unbase64(&i.data).context(Said::new("e.an_image_is_no_valid_base64"))?;
@@ -250,7 +251,7 @@ impl Server {
             if p.title.is_empty() { text::fit(p.prompt.trim().lines().next().unwrap_or(""), 80) } else { p.title };
         let state = if p.not_before.is_some() {
             "scheduled"
-        } else if !p.depends_on.is_empty() {
+        } else if !depends_on.is_empty() {
             "waiting_for_dependency"
         } else {
             "queued"
@@ -282,7 +283,7 @@ impl Server {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)",
             params![
                 id, info.id, p.parent, redact(&p.prompt), redact(&title), state, origin, p.background, priority as u8, p.depth,
-                json!(p.depends_on).to_string(), json!(p.labels).to_string(), norm(p.not_before), norm(p.deadline),
+                json!(depends_on).to_string(), json!(p.labels).to_string(), norm(p.not_before), norm(p.deadline),
                 p.timeout_secs.map(|t| t as i64), p.notify.unwrap_or(p.background && info.settings.notify), overrides.to_string(),
                 p.max_attempts.unwrap_or(1).clamp(1, 20), now()
             ],
@@ -294,10 +295,12 @@ impl Server {
     }
 
     fn task_row(&self, id: &str) -> Result<Value> {
-        let mut v = self
-            .rt
-            .db
-            .rows("SELECT * FROM agent_tasks WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2", [id])?;
+        // Nearly always a whole id, which the index finds. The end of one
+        // means a look at every row.
+        let mut v = self.rt.db.rows("SELECT * FROM agent_tasks WHERE id=?1", [id])?;
+        if v.is_empty() && id.len() >= 4 {
+            v = self.rt.db.rows("SELECT * FROM agent_tasks WHERE id LIKE '%'||?1 LIMIT 2", [id])?;
+        }
         match v.len() {
             1 => Ok(self.known(v.remove(0))),
             0 => bail!(Said::new("e.no_task").with("id", format!("{:?}", id))),
@@ -564,7 +567,7 @@ impl Server {
             r.session.pause.store(false, Ordering::Relaxed);
         } else if matches!(state, "paused" | "interrupted") {
             self.adopt(t["session_id"].as_str().unwrap_or(""))?;
-            self.rt.db.exec("UPDATE agent_tasks SET recovery=NULL, error='', origin='operator' WHERE id=?1", [id])?;
+            self.rt.db.exec("UPDATE agent_tasks SET recovery=NULL, recoveries=0, failures=0, error='', origin='operator' WHERE id=?1", [id])?;
             self.mark(id, "queued", "")?;
             self.wake.notify_one();
         } else {
@@ -717,7 +720,12 @@ impl Server {
     fn dependencies(&self, ids: &Value) -> Result<Option<bool>> {
         let mut ready = true;
         for d in ids.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            match self.rt.db.row("SELECT state FROM agent_tasks WHERE id LIKE '%'||?1", [d])? {
+            let mut row = self.rt.db.row("SELECT state FROM agent_tasks WHERE id=?1", [d])?;
+            if row.is_none() {
+                // Older versions kept what was typed.
+                row = self.rt.db.row("SELECT state FROM agent_tasks WHERE id LIKE '%'||?1", [d])?;
+            }
+            match row {
                 Some(r) if r["state"] == "completed" => {}
                 Some(r) if finished(r["state"].as_str().unwrap_or("")) => return Ok(None),
                 Some(_) => ready = false,
@@ -787,6 +795,7 @@ impl Server {
         session.live().turn = Some(turn);
         let cancel = CancellationToken::new();
         let reason = Arc::new(Mutex::new(None));
+        let lost = CancellationToken::new();
         lock(&self.running).insert(
             info.id.clone(),
             Running {
@@ -795,6 +804,7 @@ impl Server {
                 reason: reason.clone(),
                 session: session.clone(),
                 ends,
+                lost: lost.clone(),
             },
         );
         if let Err(e) = self.announce(&id, "running") {
@@ -818,7 +828,7 @@ impl Server {
             // A separate task, so that a panic ends this turn and not the server.
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
             let (server, task) = (me.clone(), id.clone());
-            let turn = tokio::spawn(async move {
+            let mut turn = tokio::spawn(async move {
                 let shown: Arc<dyn Ui> = u.clone();
                 if let Some((prompt, origin)) = first {
                     let u = shown;
@@ -834,8 +844,19 @@ impl Server {
                 }
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
-            let r =
-                turn.await.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("error", &e))));
+            let r = tokio::select! {
+                r = &mut turn => r,
+                // Not asked to stop: an answer that it gives now would stand
+                // beside the one that the other process has written.
+                _ = lost.cancelled() => {
+                    turn.abort();
+                    let _ = turn.await;
+                    ui.flush();
+                    me.gone(&info.id, &id);
+                    return;
+                }
+            };
+            let r = r.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("error", &e))));
             ui.flush();
             let why = lock(&reason).clone();
             let row = me.task_row(&id).unwrap_or(row);
@@ -978,7 +999,7 @@ impl Server {
             }
             (Ok(o), None) => ("failed", format!("stopped at a limit: {}", limit_name(o.stop))),
             (Err(e), None) => {
-                let (n, max) = (t["attempt"].as_i64().unwrap_or(1), t["max_attempts"].as_i64().unwrap_or(1));
+                let (n, max) = (t["failures"].as_i64().unwrap_or(0) + 1, t["max_attempts"].as_i64().unwrap_or(1));
                 if n < max {
                     let wait = Duration::from_secs(5 * (1 << n.clamp(0, 6)));
                     end.not_before = Some(fmt_time(chrono::Utc::now() + wait));
@@ -1004,7 +1025,8 @@ impl Server {
                 &format!(
                     "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
                      finished_at=?5, result=coalesce(?6,result), steps=steps+?7, input_tokens=input_tokens+?8,
-                     output_tokens=output_tokens+?9, not_before=coalesce(?10,not_before), recovery=coalesce(?11,recovery)
+                     output_tokens=output_tokens+?9, not_before=coalesce(?10,not_before), recovery=coalesce(?11,recovery),
+                     failures=failures+(?2='retrying')
                      WHERE id=?1 AND state IN ({open})"
                 ),
                 params![
@@ -1094,8 +1116,34 @@ impl Server {
         }
     }
 
-    fn recovery(&self, id: &str, class: &str) -> Result<()> {
-        self.rt.db.exec("UPDATE agent_tasks SET recovery=?2 WHERE id=?1", [id, class])?;
+    /// Work stopped because another process has the session. What that says of
+    /// the task counts.
+    fn gone(&self, session: &str, id: &str) {
+        lock(&self.questions).remove(session);
+        lock(&self.activity).remove(session);
+        self.hub.drop_deltas(session);
+        lock(&self.running).remove(session);
+        tracing::error!(task = %id, session = %session, "another process has taken the session");
+        // Nobody deals with it if the lease was only removed.
+        if matches!(self.claim(session), Ok(true)) {
+            if let Err(e) = self.recover(Some(session)) {
+                tracing::error!(task = %id, "recovering it failed: {e:#}");
+            }
+            let _ = self.rt.db.unlock(&format!("session:{session}"), &self.owner());
+        }
+        match self.task(id) {
+            Ok(t) => self.hub.tell(session, Some(id), kind_of(t["state"].as_str().unwrap_or("")), t),
+            Err(e) => tracing::error!(task = %id, "{e:#}"),
+        }
+        self.wake.notify_one();
+    }
+
+    /// `crashed` counts it as an end that nobody wanted.
+    fn recovery(&self, id: &str, class: &str, crashed: bool) -> Result<()> {
+        self.rt.db.exec(
+            "UPDATE agent_tasks SET recovery=?2, recoveries=recoveries+?3 WHERE id=?1",
+            params![id, class, crashed],
+        )?;
         Ok(())
     }
 
@@ -1140,7 +1188,7 @@ impl Server {
             let mut verify = t["recovery"] == "requires_verification";
             let mut require_check = || {
                 if !verify {
-                    self.recovery(id, "requires_verification")?;
+                    self.recovery(id, "requires_verification", false)?;
                     verify = true;
                 }
                 Ok(())
@@ -1149,21 +1197,23 @@ impl Server {
                 require_check()?;
             }
             let repaired = self.rt.sessions.repair_guarded(sid, require_check)?;
-            let tries = t["attempt"].as_i64().unwrap_or(0) - t["max_attempts"].as_i64().unwrap_or(1);
+            // One that was stopped in good order waits as `recovering`.
+            let crashed = t["state"] != "recovering";
+            let crashes = t["recoveries"].as_i64().unwrap_or(0);
             let (class, state, why) = if verify {
                 (
                     "requires_verification",
                     "interrupted",
                     "the process ended before a change was fully recorded. Check its effects before resuming this task",
                 )
-            } else if tries >= MAX_RECOVERIES {
+            } else if crashed && crashes >= MAX_RECOVERIES {
                 ("requires_manual_intervention", "interrupted", "the process ended repeatedly while running this task")
             } else if t["origin"] == "standalone" {
                 ("safe_to_resume", "interrupted", "the program ended while the task was running")
             } else {
                 ("safe_to_resume", "queued", "")
             };
-            self.recovery(id, class)?;
+            self.recovery(id, class, crashed)?;
             self.mark(id, state, why)?;
             self.rt.sessions.set_state(sid, if state == "queued" { "recovering" } else { "idle" })?;
             self.changed(sid, "session.recovered")?;
@@ -1636,6 +1686,7 @@ mod tests {
                 reason: Default::default(),
                 session: s.session(&s.rt.sessions.get(&ses).unwrap(), &Value::Null).unwrap(),
                 ends: None,
+                lost: Default::default(),
             },
         );
         s.recover(None).unwrap();
@@ -1668,6 +1719,65 @@ mod tests {
         let three = submit("three");
         s.recover(None).unwrap();
         assert_eq!(state(&three), "queued");
+        // Only crashes count as such, however often it was started again.
+        let crash = "UPDATE agent_tasks SET state='running', attempt=attempt+20 WHERE id=?1";
+        for expected in ["queued", "queued", "interrupted"] {
+            s.rt.db.exec(crash, [&three]).unwrap();
+            s.recover(None).unwrap();
+            assert_eq!(state(&three), expected);
+        }
+        assert_eq!(s.task(&three).unwrap()["recovery"], "requires_manual_intervention");
+        // A person who lets it go on allows as many again.
+        s.resume_task(&three).unwrap();
+        s.rt.db.exec(crash, [&three]).unwrap();
+        s.recover(None).unwrap();
+        assert_eq!(state(&three), "queued");
         s.shutdown().await;
+    }
+
+    /// An interface that was held up for a minute, as by a laptop that slept.
+    #[tokio::test]
+    async fn a_session_that_another_process_took_is_let_go() {
+        for taken in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::under(&dir.path().join("home"));
+            paths.ensure().unwrap();
+            let script = dir.path().join("s.json");
+            std::fs::write(&script, r#"[{"delay_ms": 20000, "text": "too late"}]"#).unwrap();
+            let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+            let mut config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+            config.providers.get_mut("mock").unwrap().script = Some(script);
+            let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+            let s = Server::start(rt, Options { mode: Mode::Standalone, safe_mode: false }).await.unwrap();
+            let cwd = dir.path().to_string_lossy().into_owned();
+            let ses = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+            let t = s.submit(Submit { session: ses.clone(), prompt: "go".into(), ..Default::default() }).unwrap();
+            let id = t["id"].as_str().unwrap().to_string();
+            while s.rt.sessions.history(&ses).unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            s.renew().unwrap();
+            assert!(lock(&s.running).contains_key(&ses), "nothing happens to a lease that is in order");
+            // What the recovery of a daemon does. It lets go of it afterwards.
+            let db = &s.rt.db;
+            db.exec("DELETE FROM locks", []).unwrap();
+            if taken {
+                assert!(db.lock(&format!("session:{ses}"), "daemon:other", Duration::from_secs(60)).unwrap());
+            }
+            db.exec("UPDATE agent_tasks SET state='interrupted' WHERE id=?1", [&id]).unwrap();
+            s.renew().unwrap();
+            for _ in 0..200 {
+                if !lock(&s.running).contains_key(&ses) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!lock(&s.running).contains_key(&ses), "taken: {taken}");
+            assert!(!lock(&s.owned).contains(&ses));
+            assert_eq!(s.task(&id).unwrap()["state"], "interrupted", "it is what the other one says");
+            assert_eq!(s.rt.sessions.history(&ses).unwrap().len(), 1, "nothing is added");
+            assert_eq!(s.adopt(&ses).is_err(), taken);
+            s.shutdown().await;
+        }
     }
 }

@@ -337,6 +337,14 @@ impl Db {
         )?;
         Ok(n > 0)
     }
+    /// Hold it for longer. False if it is not the owner's any more, even if
+    /// nobody has it now: somebody may have had it.
+    pub fn renew(&self, resource: &str, owner: &str, ttl: Duration) -> Result<bool> {
+        let until = fmt_time(chrono::Utc::now() + ttl);
+        let n = self
+            .exec("UPDATE locks SET expires_at=?3 WHERE resource=?1 AND owner=?2", params![resource, owner, until])?;
+        Ok(n > 0)
+    }
     pub fn unlock(&self, resource: &str, owner: &str) -> Result<()> {
         self.exec("DELETE FROM locks WHERE resource=?1 AND owner=?2", params![resource, owner])?;
         Ok(())

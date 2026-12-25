@@ -1,6 +1,7 @@
 //! Task queueing, approvals, questions, limits and crash recovery.
 mod common;
 use common::*;
+use healix_client::proto::code;
 use healix_client::{Filter, Role};
 use healix_core::config::{CommandRule, Profile};
 use healix_server::{Mode, Server};
@@ -161,6 +162,71 @@ async fn graceful_restart_continues_background_work() {
     assert_eq!((t["result"].as_str(), t["attempt"].as_i64()), (Some("finished after restart"), Some(2)));
     let hist = get(&l, "session.history", json!({"session": "work"})).await.to_string();
     assert_eq!(hist.matches("\"job\"").count(), 1, "the prompt is not sent twice");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_and_pauses_use_up_neither_recoveries_nor_retries() {
+    let mut script: Vec<Value> =
+        (0..5).map(|n| json!({"when": "job", "step": n, "tool_calls": [call("exec", sleeper(30))]})).collect();
+    script.push(json!({"when": "job", "step": 5, "error": "auth", "error_times": 1}));
+    script.push(json!({"when": "job", "step": 5, "text": "done"}));
+    let h = Host::new(json!(script), |c| c.policy.commands.push(sleep_risk("R0")));
+    let mut s = h.start(Mode::Daemon).await;
+    let mut l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let p = json!({"session": sid, "prompt": "job", "background": true, "max_attempts": 2});
+    let t = id(&act(&l, "task.submit", p).await);
+    for n in 1..=5 {
+        let started = "SELECT count(*) FROM tool_executions WHERE status='started'";
+        for _ in 0..500 {
+            if s.rt.db.count(started, []).unwrap() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let row = s.task(&t).unwrap();
+        assert_eq!((&row["state"], &row["attempt"]), (&json!("running"), &json!(n)), "{row}");
+        s.shutdown().await;
+        drop((l, s));
+        s = h.start(Mode::Daemon).await;
+        l = link(&s, "a", Role::Operator).await;
+    }
+    // Its first real error may be tried again.
+    let row = until(&l, &t, &["retrying", "failed", "interrupted"]).await;
+    assert_eq!(row["state"], "retrying", "{row}");
+    assert!(row["error"].as_str().unwrap().starts_with("attempt 1 of 2"), "{row}");
+}
+
+#[tokio::test]
+async fn a_whole_id_means_only_that_one() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let later = json!({"session": sid, "prompt": "x", "not_before": "2999-01-01T00:00:00Z"});
+    let t = id(&act(&l, "task.submit", later.clone()).await);
+    // Another whose id ends the same.
+    let copy = |table: &str, id: &str| {
+        let mut row = s.rt.db.row(&format!("SELECT * FROM {table} WHERE id=?1"), [id]).unwrap().unwrap();
+        row["id"] = json!(format!("x{id}"));
+        let o = row.as_object().unwrap();
+        let columns = o.keys().cloned().collect::<Vec<_>>().join(",");
+        let text = |v: &Value| v.as_str().map(String::from).or_else(|| (!v.is_null()).then(|| v.to_string()));
+        let values: Vec<_> = o.values().map(text).collect();
+        let marks = vec!["?"; values.len()].join(",");
+        let sql = format!("INSERT INTO {table}({columns}) VALUES({marks})");
+        s.rt.db.exec(&sql, healix_storage::rusqlite::params_from_iter(values)).unwrap();
+    };
+    copy("sessions", &sid);
+    copy("agent_tasks", &t);
+    assert_eq!(id(&get(&l, "task.get", json!({"id": t})).await), t);
+    assert_eq!(id(&get(&l, "session.get", json!({"session": sid})).await), sid);
+    assert_eq!(code_of(l.get("task.get", json!({"id": t[4..]})).await), code::FAILED, "the end fits both");
+    // A dependency is kept as the whole id, whatever comes later.
+    let u = id(&act(&l, "task.submit", later).await);
+    let after = json!({"session": sid, "prompt": "y", "depends_on": [u[u.len() - 8..]]});
+    let v = act(&l, "task.submit", after).await;
+    assert_eq!(v["depends_on"], json!([u]));
 }
 
 /// Copy of the database as a killed process would leave it.

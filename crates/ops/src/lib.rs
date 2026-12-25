@@ -304,8 +304,12 @@ impl Ops {
             bail!(Said::new("e.say_which_one"));
         }
         let by_name = if matches!(table, "incidents" | "reports") { "" } else { " OR name=?1" };
-        let sql = format!("SELECT * FROM {table} WHERE id=?1{by_name} OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2");
-        let mut v = self.rt.db.rows(&sql, [key])?;
+        let find = |which: &str| self.rt.db.rows(&format!("SELECT * FROM {table} WHERE {which} LIMIT 2"), [key]);
+        // What is exact goes first, and finds it without a look at every row.
+        let mut v = find("id=?1")?;
+        if v.is_empty() {
+            v = find(&format!("0{by_name} OR (length(?1)>=4 AND id LIKE '%'||?1)"))?;
+        }
         match v.len() {
             1 => Ok(v.remove(0)),
             0 => bail!(

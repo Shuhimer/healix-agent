@@ -239,7 +239,7 @@ impl Server {
     }
 
     async fn housekeeping(self: Arc<Self>) {
-        let mut last_locks = Instant::now();
+        let mut last_locks = chrono::Utc::now();
         let mut last_recovery = Instant::now();
         // Not before clients are answered: a disk may keep it waiting.
         if self.mode == Mode::Daemon
@@ -255,18 +255,16 @@ impl Server {
             }
             *lock(&self.beat) = Instant::now();
             let r = async {
+                // First, and whatever else fails: others take what is not
+                // renewed. The time that a computer sleeps counts for them.
+                let since = (chrono::Utc::now() - last_locks).to_std().unwrap_or(LEASE);
+                if since > LEASE / 4 {
+                    self.renew()?;
+                    last_locks = chrono::Utc::now();
+                }
                 self.dispatch().await?;
                 self.expire_control();
                 self.record_processes()?;
-                if last_locks.elapsed() > LEASE / 4 {
-                    last_locks = Instant::now();
-                    let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
-                    held.extend(lock(&self.owned).iter().cloned());
-                    held.extend(lock(&self.reserved).iter().cloned());
-                    for id in held {
-                        self.rt.db.lock(&format!("session:{id}"), &self.owner(), LEASE)?;
-                    }
-                }
                 if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
                     last_recovery = Instant::now();
                     self.recover(None)?;
@@ -279,6 +277,31 @@ impl Server {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+
+    /// Hold on to the sessions of this process. One whose lease is gone was
+    /// held up for too long: another process may have dealt with its work.
+    pub(crate) fn renew(&self) -> Result<()> {
+        let mine = || {
+            let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
+            held.extend(lock(&self.owned).iter().cloned());
+            held
+        };
+        let mut held = mine();
+        held.extend(lock(&self.reserved).iter().cloned());
+        let keep = |id: &str| self.rt.db.renew(&format!("session:{id}"), &self.owner(), LEASE);
+        for id in held {
+            // Its work may have ended meanwhile, and let go of it.
+            if keep(&id)? || !mine().contains(&id) || keep(&id)? {
+                continue;
+            }
+            lock(&self.owned).remove(&id);
+            match lock(&self.running).get(&id) {
+                Some(r) => r.lost.cancel(),
+                None => tracing::warn!(session = %id, "another process has taken the session"),
+            }
+        }
+        Ok(())
     }
 
     /// Stop accepting work, end running tasks in a resumable state and stop

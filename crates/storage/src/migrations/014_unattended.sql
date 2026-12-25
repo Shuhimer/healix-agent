@@ -15,6 +15,13 @@ ALTER TABLE incidents ADD COLUMN investigated_severity TEXT;
 -- It says that another channel is silent. Such a message is not passed on.
 ALTER TABLE notifications ADD COLUMN relayed INTEGER NOT NULL DEFAULT 0;
 
+-- How often its process died under a task, and how often it ended with an
+-- error and was tried again. `attempt` counts every start, also after a pause
+-- or an ordinary restart, which use up neither.
+ALTER TABLE agent_tasks ADD COLUMN recoveries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_tasks ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+UPDATE agent_tasks SET failures = min(attempt, max_attempts - 1) WHERE state = 'retrying';
+
 -- What a file monitor saw last. It can be large, so it is not part of the
 -- state that every look writes.
 CREATE TABLE monitor_files (
