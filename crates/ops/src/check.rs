@@ -400,7 +400,7 @@ pub async fn websocket(url: &str, send: Option<&str>, rules: Option<&Runtime>) -
         None => tokio_tungstenite::connect_async(url).await?,
         Some(rt) => {
             let u = reqwest::Url::parse(url)?;
-            let host = u.host_str().context("the URL has no host")?;
+            let host = u.host_str().with_context(|| format!("{url}: no host"))?;
             let tcp = connect_checked(rt, &format!("{host}:{}", u.port_or_known_default().unwrap_or(80))).await?;
             tokio_tungstenite::client_async_tls(url, tcp).await?
         }

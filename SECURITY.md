@@ -23,8 +23,8 @@
 | R4 dangerous | recursive deletion, service changes | refused | asks | asks | asks |
 | R5 forbidden | bypassing the agent's own controls | refused | refused | refused | refused |
 
-Commands are classified by an allowlist: what is not known to be harmless is
-R3 or higher. `interactive` may accept edits inside the workspace with
+Commands are classified by an allowlist of programs and of their options: what is not known to be
+harmless, or cannot be read with certainty, is R3 or higher ([ADR 59](docs/adr/0059-how-commands-are-classed.md)). `interactive` may accept edits inside the workspace with
 `policy.auto_accept_edits`. Permission rules can allow single actions up to R3 beforehand; R4
 always asks. `supervised` is meant for the daemon, where the
 question waits for somebody to connect. Remediation actions that an operator
@@ -61,7 +61,10 @@ Terminals that do not mark what is pasted are recognised by the speed of eight c
 
 A session may ask for less than the policy grants, never for more. Subagents
 and sessions started by sessions have at most the rights of the one that
-started them.
+started them. So has the work that a session leaves for later: its schedules and monitors keep
+its permission, tools and workspace, also when they name another session. The command or
+address of such a monitor is judged by the same rules as if the agent used it now. What you
+set up yourself is not limited by this, and neither is what sessions left before this rule.
 
 ## The agent and its own controls
 
@@ -70,7 +73,12 @@ itself and its service definition; commands that name them, or that would
 approve requests, resume a pause or stop the daemon, are R5. This check of
 command text can be evaded by a determined program that has already been
 approved, which is why the first line of defence is the account, and the sandbox if it
-is on: in it these files cannot be opened.
+is on: in it these files cannot be opened. The environment and memory of
+processes under `/proc` are refused in the same way.
+
+Writing inside `.git` with the file tools always asks, because `git` runs programs that its settings
+and hooks name, also for commands that only show something. A repository that you
+copied or unpacked together with its `.git` can bring such settings along; a clone cannot.
 
 Settings files of agents in a project (`.claude`, `.healix`) are used only as
 far as they forbid or ask, and changing them always asks. What is allowed comes
@@ -84,7 +92,8 @@ rights and see the input of tools unredacted, also those over HTTP.
 
 Updates come from npm, only for finished versions newer than this one, and are
 installed by the launcher after the program has ended. The agent cannot start
-one, and no install script runs.
+one, and no install script runs. Programs that the agent starts are not told how the program asks the launcher,
+which accepts only newer versions and only the ways to go on that the program uses.
 
 `healix policy pause` stops every action of every agent at once.
 `healix policy remediation off` stops only automatic repairs. If the switch

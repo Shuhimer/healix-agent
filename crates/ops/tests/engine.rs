@@ -1129,6 +1129,7 @@ impl Someone {
 }
 
 /// A monitor does later, and over and over, what another tool does now.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_monitor_of_the_agent_follows_the_rules_for_what_it_does() {
     use healix_agent::Decision;

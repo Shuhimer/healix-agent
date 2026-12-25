@@ -490,6 +490,10 @@ impl Classifier<'_> {
             return (r.max(Risk::R3), format!("{name}: options are not analyzed; {why}"));
         };
         let (risk, why) = self.judge(&args[at..]);
+        // In a terminal, into `nohup.out`.
+        if name == "nohup" && risk < Risk::R2 {
+            return (Risk::R2, "nohup: writes output to a file".into());
+        }
         if name != "xargs" || risk > Risk::R2 {
             return (risk, why);
         }
@@ -1235,6 +1239,12 @@ mod tests {
         ] {
             assert_eq!(cl().script(ShellKind::Posix, s).0, Risk::R3, "{s}");
         }
+    }
+
+    #[test]
+    fn nohup_writes_a_file() {
+        assert_eq!(cl().script(ShellKind::Posix, "nohup ls").0, Risk::R2);
+        assert_eq!(cl().script(ShellKind::Posix, "nohup touch x").0, Risk::R3);
     }
 
     #[test]

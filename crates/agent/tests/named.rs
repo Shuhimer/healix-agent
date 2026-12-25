@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 struct Env {
+    #[cfg_attr(not(unix), expect(dead_code, reason = "only keeps the directory"))]
     dir: tempfile::TempDir,
     rt: Arc<Runtime>,
     s: Arc<session::Session>,
@@ -59,9 +60,11 @@ impl Env {
     fn shell(&self, command: &str) -> Did {
         self.decide("shell", json!({"command": command}))
     }
+    #[cfg(unix)]
     fn config(&self) -> String {
         self.rt.paths.config_dir.to_string_lossy().into_owned()
     }
+    #[cfg(unix)]
     fn data(&self) -> String {
         self.rt.paths.data_dir.to_string_lossy().into_owned()
     }

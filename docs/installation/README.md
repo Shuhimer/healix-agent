@@ -44,7 +44,7 @@ npm uninstall -g @shuhimer/healix-agent    # keeps configuration and data
 A running daemon keeps the old version until it is restarted. On Windows it is
 in the way of the update: nothing is installed by itself while it runs, and
 `healix update` asks for `--restart`. Tasks that run then continue with the new
-daemon as after any restart.
+daemon as after any restart. If nothing could be installed, the old version of the daemon is started again.
 
 | To | Set |
 | --- | --- |

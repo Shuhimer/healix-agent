@@ -71,7 +71,9 @@ impl Options {
             if let Some(l) = w.text.strip_prefix("--") {
                 let (name, value) = l.split_once('=').map_or((l, None), |(n, v)| (n, Some(v.to_string())));
                 let known = self.long.split_whitespace().find(|k| k.trim_end_matches('=') == name);
-                let known = known.ok_or_else(|| format!("--{name} is not known to be harmless"))?;
+                let Some(known) = known else {
+                    return Err(format!("--{name} is not known to be harmless"));
+                };
                 let value = match value {
                     Some(v) => v,
                     None if known.ends_with('=') => next(&mut at)?,
