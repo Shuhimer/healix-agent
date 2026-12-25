@@ -81,9 +81,14 @@ fn target(c: &McpServerConfig) -> String {
     for a in &c.command {
         let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
         out.push(match value {
-            _ if hide && !a.starts_with('-') => MASK.into(),
+            // A secret may begin with a dash too; an option is short or has two.
+            _ if hide && (!a.starts_with('-') || a.len() > 2 && !a.starts_with("--")) => MASK.into(),
             _ if a.contains("://") && !a.contains(char::is_whitespace) => shown_url(a),
             Some(_) if secret(name) => format!("{name}={MASK}"),
+            // A header, as in `-H "X-Api-Key: …"`.
+            _ if a.split_once(": ").is_some_and(|(n, _)| secret(n)) => {
+                format!("{}: {MASK}", a.split_once(": ").map_or("", |(n, _)| n))
+            }
             _ => a.clone(),
         });
         hide = value.is_none() && a.starts_with('-') && secret(name);
@@ -369,8 +374,7 @@ impl Mcp {
         let r = tokio::select! {
             r = c.call_tool(p) => r?,
             _ = cancel.cancelled() => bail!(
-                "cancelled while waiting for MCP server {server}. It may have carried out {tool} already; look before \
-                 you call it again."
+                "cancelled while waiting for MCP server {server}; it may have carried out {tool} already"
             ),
         };
         let v = serde_json::to_value(r)?;

@@ -98,9 +98,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A tool, whether it changes something, and its results.
+    type Made<'a> = (&'a str, bool, &'a dyn Fn(usize) -> String);
+
     /// How many calls of these, one after another, are carried out before one
-    /// is refused, and before the turn ends. The last field is the result.
-    fn runs(calls: &[(&str, bool, &dyn Fn(usize) -> String)]) -> (usize, usize) {
+    /// is refused, and before the turn ends.
+    fn runs(calls: &[Made]) -> (usize, usize) {
         let mut r = Repeats::new(3);
         let mut refused = None;
         for i in 0..1000 {

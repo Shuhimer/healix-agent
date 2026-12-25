@@ -312,6 +312,19 @@ async fn a_parent_hears_once_what_its_subagent_found() {
         assert!(e.all().contains("<untrusted source=\"agent_"), "{}", e.all());
     }
 
+    // It cancelled it itself: that is no news.
+    let e = env(
+        json!([child(30000), {"when": "x", "step": 0, "tool_calls": [spawn("job", false)]},
+        {"when": "x", "step": 1, "tool_calls": [call("agent_cancel", json!({"id": "{{id 1}}"}))]}, {"text": "end"}]),
+        |_| {},
+    );
+    e.go("x").await;
+    let id = e.rt.subagents.list()[0].id.clone();
+    let st = e.rt.subagents.wait(&id, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+    assert_eq!(st.state, "cancelled");
+    e.go("y").await;
+    assert!(!e.all().contains("has finished"), "{}", e.all());
+
     // It ended first: the next prompt brings it.
     let e = env(
         json!([child(700), {"when": "x", "step": 0, "tool_calls": [spawn("job", false)]}, {"text": "end"}]),
@@ -337,4 +350,17 @@ async fn one_session_does_not_take_all_subagents() {
     let other = e.rt.create_session("chat", &e.ws()).unwrap();
     e.rt.run_turn(&other, "one", e.ui.clone(), &CancellationToken::new()).await.unwrap();
     assert_eq!(e.rt.subagents.list().len(), 3);
+}
+
+#[tokio::test]
+async fn all_sessions_together_have_a_limit_too() {
+    let s = json!([{"when": "job", "text": "ok", "delay_ms": 60000},
+        {"when": "one", "step": 0, "tool_calls": [spawn("job", false)]}, {"text": "end"}]);
+    let e = env(s, |c| c.agent.max_subagents_total = 1);
+    e.go("one").await;
+    let other = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.run_turn(&other, "one", e.ui.clone(), &CancellationToken::new()).await.unwrap();
+    assert_eq!(e.rt.subagents.list().len(), 1);
+    let said = e.rt.sessions.history(&other.id).unwrap();
+    assert!(said.iter().any(|(_, m)| m.text().contains("running for all sessions together")), "{said:?}");
 }

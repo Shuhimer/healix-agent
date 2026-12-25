@@ -329,7 +329,8 @@ async fn esc_ends_waiting_for_a_server() {
     let at = slow.clone();
     let (base, seen) = serve(move |p: &str, b: &Value| {
         if b["method"] == *at.lock().unwrap() {
-            std::thread::sleep(Duration::from_secs(6));
+            // Without taking the thread from what the agent does.
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(6)));
         }
         mcp(p, b)
     })
@@ -383,7 +384,7 @@ async fn how_a_server_is_started_shows_no_secret() {
     e.register(|v| {
         v["mcp"] = json!({
             "a": own(&["npx", "server", "--port", "8080", "--api-key", "abcd1234", "--token=efgh5678", "known-secret-1"], ""),
-            "b": own(&["srv", "-H", "Authorization: Bearer abcdefgh12345678", "https://u:pw123456@h.example/p?k=qwer1234"], ""),
+            "b": own(&["srv", "-H", "Authorization: Bearer abcdefgh12345678", "--header", "X-Api-Key: zzzz1234", "--token", "-aaaa5678", "https://u:pw123456@h.example/p?k=qwer1234"], ""),
             "c": own(&[], "https://user:pw123456@h.example:8443/v1/mcp?key=qwer1234#frag5678"),
             "d": own(&[], "https://h.example/s/T0123456789ABCDEFGHIJ/mcp"),
         })

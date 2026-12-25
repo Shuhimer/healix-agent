@@ -8,7 +8,8 @@ use std::path::Path;
 ///
 /// Its owner and permissions stay. Where that is not possible in this way, or
 /// the file has several names, it is written where it is: another file under one
-/// of the names would leave the others with what was there before.
+/// of the names would leave the others with what was there before. If something
+/// else stands where it is prepared, that is an error.
 pub fn replace(p: &Path, content: &[u8]) -> Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
@@ -19,6 +20,9 @@ pub fn replace(p: &Path, content: &[u8]) -> Result<()> {
     let r = match &old {
         Some(m) if names(m) > 1 => in_place(&p, content),
         Some(_) => beside(&p, content, old.as_ref()).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
             tracing::debug!("{} is written in place: {e}", p.display());
             in_place(&p, content)
         }),
@@ -28,14 +32,21 @@ pub fn replace(p: &Path, content: &[u8]) -> Result<()> {
 }
 
 fn beside(p: &Path, content: &[u8], old: Option<&Metadata>) -> std::io::Result<()> {
-    let tmp = p.with_file_name(format!(".{}.tmp", healix_core::new_id("w")));
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = p.with_file_name(format!(".{name}.tmp{}", std::process::id()));
     let write = || {
         let mut o = OpenOptions::new();
         o.write(true).create_new(true);
         if old.is_some() {
             private(&mut o);
         }
-        let mut f = o.open(&tmp)?;
+        let mut f = match o.open(&tmp) {
+            // What a process that was killed has left. A link goes, not its target.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::remove_file(&tmp).is_ok() => {
+                o.open(&tmp)?
+            }
+            r => r?,
+        };
         f.write_all(content)?;
         if let Some(m) = old {
             // First the owner, because that takes away some permissions.
@@ -106,6 +117,12 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&p).unwrap(), s);
         }
         assert!(replace(d.path(), b"x").is_err(), "a directory");
+        let tmp = p.with_file_name(format!(".새 파일.tmp{}", std::process::id()));
+        std::fs::write(&tmp, "left by one that was killed").unwrap();
+        replace(&p, b"y").unwrap();
         assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1, "nothing is left over");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(replace(&p, b"z").is_err(), "somebody else uses the place");
+        assert_eq!(std::fs::read(&p).unwrap(), b"y");
     }
 }

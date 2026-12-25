@@ -510,7 +510,7 @@ impl Runtime {
                     // The person has seen it and may speak of it.
                     let text = std::mem::take(&mut *partial.lock().unwrap_or_else(|e| e.into_inner()));
                     if !text.trim().is_empty() {
-                        self.sessions.append(&s.id, &Message::assistant(&redact(text.trim_end())))?;
+                        self.sessions.append(&s.id, &Message::assistant(redact(text.trim_end())))?;
                         self.sessions.append(&s.id, &Message::notice(INTERRUPTED))?;
                     }
                     continue;

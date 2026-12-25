@@ -46,6 +46,8 @@ struct Child {
     root: String,
     /// Its parent has its result.
     told: bool,
+    /// Its parent has cancelled it, so that is no news.
+    given_up: bool,
 }
 
 #[derive(Default)]
@@ -69,7 +71,8 @@ fn root(rt: &Runtime, session: &Session) -> Result<String> {
 
 impl Child {
     fn is_news(&self, parent: &str) -> bool {
-        !self.told && self.status.parent == parent && self.status.state != "running"
+        let known = self.told || self.given_up && self.status.state == "cancelled";
+        !known && self.status.parent == parent && self.status.state != "running"
     }
 }
 
@@ -184,6 +187,7 @@ impl Subagents {
             queue: vec![],
             root,
             told: false,
+            given_up: false,
         };
         {
             let mut map = self.map();
@@ -215,10 +219,7 @@ impl Subagents {
             bail!("{ours} subagents of this session are already running; wait for one to finish");
         }
         if all >= rt.config.agent.max_subagents_total {
-            bail!(
-                "{all} subagents are running for all sessions together, and no more are allowed; do this part yourself \
-                 or try again later"
-            );
+            bail!("{all} subagents are running for all sessions together; do this part yourself");
         }
         Ok(())
     }
@@ -248,6 +249,15 @@ impl Subagents {
     }
     pub(crate) fn has_news(&self, parent: &Session) -> bool {
         self.map().values().any(|c| c.is_news(&parent.id))
+    }
+
+    /// `caller` cancels it. If it finishes before that takes effect, its result
+    /// still counts.
+    pub(crate) fn give_up(&self, caller: &Session, id: &str) -> Result<()> {
+        if let Some(c) = self.map().get_mut(id).filter(|c| c.status.parent == caller.id) {
+            c.given_up = true;
+        }
+        self.cancel(id)
     }
 
     /// `caller` has just got these results by asking.

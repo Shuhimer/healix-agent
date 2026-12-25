@@ -543,7 +543,7 @@ mod tests {
         let s = r#"[{"when":"x","error":"rate_limit"},{"when":"z","text":"back"}]"#;
         let (r, d) = router("fallback=['b/other']", s);
         let more = |r: ModelRouter| {
-            let mut c = (*r.setup()).providers.clone();
+            let mut c = r.setup().providers.clone();
             c.values_mut().for_each(|p| p.max_retries = 10);
             c.get_mut("b").unwrap().script = Some(d.0.join("b.json"));
             let model = r.setup().model.clone();

@@ -63,7 +63,7 @@ pub fn tools() -> Vec<Tool> {
         }),
         Tool::new(
             "agents", "agent_spawn",
-            "Start a subagent on an independent task. It has its own context, so give it everything it needs to know.",
+            "Start a subagent on an independent task. It has its own context, so give it everything it needs to know. Without wait you are told its result when it has finished; do not keep asking.",
             json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
         )
         .output("JSON status, including the result if waited for")
@@ -115,7 +115,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new("agents", "agent_cancel", "Cancel a subagent.", id.clone())
             .run(|a, c| async move {
                 c.rt.subagents.own(&c.rt, &c.session, s(&a, "id"))?;
-                c.rt.subagents.cancel(s(&a, "id"))?;
+                c.rt.subagents.give_up(&c.session, s(&a, "id"))?;
                 Ok(ToolOutput::text("Cancelled."))
             }),
         Tool::new(
