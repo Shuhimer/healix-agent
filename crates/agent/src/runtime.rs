@@ -1182,15 +1182,32 @@ impl Runtime {
         if let Ok(room) = context::room(self, Some(s), s.settings.model.as_deref(), &task) {
             max = max.min(room.result(calls));
         }
-        if out.text.len() > max {
+        let (page, all) = (out.page.take(), out.text.len() <= max);
+        if !all {
             let file = self.paths.artifacts().join(format!("{exec_id}.txt"));
             std::fs::write(&file, &out.text).with_context(|| format!("saving {}", file.display()))?;
-            let (short, _) = text::truncate_middle(&out.text, max);
+            let short = match &page {
+                Some(p) => p.fit(&out.text, max),
+                None => text::truncate_middle(&out.text, max).0 + "\n",
+            };
             out.text = format!(
-                "{short}\n[Full output, {} bytes: {}. Use read or grep on that file.]",
+                "{short}[Full output, {} bytes: {}. Use read or grep on that file.]",
                 out.text.len(),
                 file.display()
             );
+        }
+        if let Some(p) = page {
+            let (shown, note) = p.note(&out.text, all);
+            if !note.is_empty() {
+                out.text.push_str(if out.text.ends_with('\n') { "" } else { "\n" });
+                out.text.push_str(&note);
+            }
+            if shown.1 < p.lines.1 {
+                out.brief = format!("lines {}-{} of {}", shown.0, shown.1, p.total);
+            }
+            let mut live = s.live();
+            let seen = p.seen(live.seen.get(&p.path), shown);
+            live.seen.insert(p.path, seen);
         }
         let ms = t.elapsed().as_millis() as u64;
         ui.event(AgentEvent::ToolFinished {

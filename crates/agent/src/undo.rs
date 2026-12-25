@@ -6,7 +6,8 @@
 //! done by half.
 use crate::runtime::Runtime;
 use crate::tool::ToolCtx;
-use crate::tools::files::{FS_LIMIT, decode, store, unified_diff};
+use crate::tools::body::decode;
+use crate::tools::files::{FS_LIMIT, unified_diff};
 use anyhow::{Context, Result, bail};
 use healix_core::i18n::Said;
 use healix_core::{now, sha256_hex};
@@ -29,7 +30,7 @@ const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_CHANGES: i64 = 300;
 
 /// Keep a file as it is before `new` replaces it.
-pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &str) -> Result<i64> {
+pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &[u8]) -> Result<i64> {
     let turn = c.session.live().turn.clone();
     let turn = turn.unwrap_or_else(|| crate::session::Turn::new(&c.session.id, &c.session.id, ""));
     // A link stays; the file behind it changes.
@@ -535,7 +536,7 @@ async fn put(c: &Change, back: bool) -> Result<Option<std::fs::Permissions>> {
             return Ok(None);
         }
         match to {
-            Some(b) => store(p, b)?,
+            Some(b) => healix_platform::file::replace(p, b)?,
             None => std::fs::remove_file(p).with_context(|| c.path.clone())?,
         }
         Ok(mode)
