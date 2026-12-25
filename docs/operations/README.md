@@ -9,16 +9,23 @@
 1. A **monitor** looks at an interval. After `--failures` failures in a row it
    is firing. The same event within `--cooldown` is only counted.
 2. An **incident** (P0 to P4) is opened or continued. It keeps every step in an
-   unchangeable timeline and closes when the monitor is well again.
+   unchangeable timeline and closes when the monitor is well again. If the
+   monitor is removed, its incident stays open for a person and says why.
 3. A **remediation action** runs if the monitor names one. You write actions in
    the configuration: command, resource, how to verify, limits. Two actions on
    one resource never overlap; one that does not verify is not tried forever,
    and the incident is escalated.
 4. An **investigation** by the agent starts with `--on-event investigate`. It
-   can look around by itself; changes wait for approval.
+   can look around by itself; changes wait for approval. While the problem
+   lasts it is looked into again if it gets worse, or after 1, 4, 16 and
+   24 hours, at most five times. `healix incident investigate` works
+   at any time.
 5. **Notifications** go to the channels of `healix.notifications`. They are stored
-   first and retried. P0 and P1 are repeated to `escalation_channels` until
-   somebody acknowledges.
+   first and retried: P0 to P2 for a day with pauses of at most 15 minutes,
+   others `max_retries` times. If a channel stays silent, the other channels
+   for that severity are told once. P0 and P1 are repeated to
+   `escalation_channels` until somebody acknowledges, with pauses that grow
+   from `escalate_after_secs` to eight times that.
 6. **Reports** are calculated from the stored data.
 
 Steps 1 to 3, 5 and 6 work without a model.
@@ -34,7 +41,10 @@ the old run from starting. Changes after the save do not cancel that run.
 ## Keeping the daemon well
 
 `healix daemon status` answers 0 when healthy, 1 when not (the reason is in the
-output), 4 when it is not running; `--alive` only asks whether it answers.
+output), 4 when it is not running; `--alive` only asks whether it answers and is
+what a liveness probe should use. Being healthy includes the whole database. The
+daemon reads it for that at most every six hours, beside its other work, and says
+in `database_checked_at` of `daemon.health` when. `healix data check` looks now.
 
 The daemon watches its own loop, memory and database. Above
 `daemon.memory_soft_mb` it starts no investigations; above `memory_hard_mb` it
@@ -42,9 +52,19 @@ ends in order and the service manager starts it again. A stall is noticed by
 systemd's watchdog.
 
 After `daemon.safe_mode_after` crashes within ten minutes it starts in **safe
-mode**: it answers and shows everything, but starts no work. Look at
-`healix logs`, then `healix daemon restart`. `healix daemon run --safe-mode`
-does the same on purpose.
+mode**: it answers and shows everything, but starts no work: no monitor, schedule
+or task. What people have to know still goes out. They get a P1 message at once,
+and again every six hours, that nothing is watched, and open incidents are
+repeated. Look at `healix logs`, then `healix daemon restart`. It does not leave
+safe mode by itself, because whatever ended it four times would do so again.
+`healix daemon run --safe-mode` does the same on purpose.
+
+A task goes on after a restart in order as often as you like. After three crashes
+it waits for a person, and `healix task resume` allows three more.
+
+If the daemon ends while it does what a client asked, and that cannot be repeated
+safely, such as a `!command`, the client says that the outcome is not known. It
+is not run again. Look first.
 
 ## Data
 
@@ -57,7 +77,10 @@ healix data forget-places          # where commands in the sandbox could write
 ```
 
 Old events, sessions and audit entries are removed after the days in
-`healix.storage`. Artifacts have a size limit, logs a number of files.
+`healix.storage`. Artifacts have a size limit, logs a number of files. A session
+that is still used, for example that of a schedule, loses its finished work after
+`session_retention_days` except for the last 20 tasks, and messages that somebody
+went back over. The conversation that you see stays whole.
 
 New message bodies go to private JSON Lines files in `data/sessions`.
 The index in SQLite determines which records are committed. Protect both

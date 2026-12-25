@@ -10,7 +10,9 @@ Start with `healix doctor --online`, then `healix logs` or `-v`.
 | An `openai_compatible` server rejects `max_tokens` | `max_tokens_field = "max_completion_tokens"` in the provider. |
 | `another daemon already uses ...` | One daemon per data directory. `healix daemon status`, or use another `--home`. |
 | A task is `interrupted` | It may have been changing something when the daemon died. `healix task show ID`, look at the result, then resume or cancel. |
-| Nothing starts, `safe mode` | The daemon crashed repeatedly. `healix logs`, then `healix daemon restart`. |
+| Nothing starts, `safe mode` | The daemon crashed repeatedly, and nothing is watched. `healix logs`, then `healix daemon restart`. |
+| `whether that took effect is not known` | The daemon ended while it did this. Look at the result, then ask again if it is needed. |
+| `the answer to ... would have ... MB` | Ask for less, such as `healix session history NAME --limit 20`. `healix session export` gives a conversation of any size if both sides are current. |
 | `controlled by another client` | `/control` in the session, or attach with `--readonly`. |
 | SSH: `host key verification failed` | Connect once with `ssh` and compare the key. |
 | SSH: works by hand, not here | A passphrase or password is asked for. Use an agent. |
