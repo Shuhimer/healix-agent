@@ -2,6 +2,12 @@
 //! locks, retention, backup and integrity checks.
 //!
 //! Domain queries live next to their domain logic and go through [`Db::with`].
+mod hybrid;
+pub use hybrid::TranscriptMode;
+mod session_store;
+pub mod transcript;
+pub use session_store::{InlineStore, SessionStore};
+
 use anyhow::{Context, Result, bail};
 use healix_core::{fmt_time, new_id, now, redact, sha256_hex};
 pub use rusqlite;
@@ -24,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/010_short_results.sql"),
     include_str!("migrations/011_grants.sql"),
     include_str!("migrations/012_schedule_sessions.sql"),
+    include_str!("migrations/013_transcripts.sql"),
 ];
 
 /// Cheap to clone. Calls are short and serialized by a mutex; several
@@ -31,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    store: Arc<dyn SessionStore>,
     path: PathBuf,
 }
 
@@ -47,6 +55,14 @@ impl Db {
         let conn = Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
         if !existed {
             private(path)?;
+        } else {
+            // Any program of the account can open it to others. The files beside
+            // it get its permissions when they are made. A group stays.
+            for end in ["", "-wal", "-shm"] {
+                let mut p = path.as_os_str().to_owned();
+                p.push(end);
+                healix_core::paths::close(Path::new(&p), 0o007);
+            }
         }
         let db = Self::init(conn, path.into(), existed)?;
         if existed {
@@ -63,8 +79,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
-        let db = Self { conn: Arc::new(Mutex::new(conn)), path };
+        let store = Arc::new(hybrid::Hybrid(hybrid::root(&path)));
+        let db = Self { conn: Arc::new(Mutex::new(conn)), path, store };
         db.migrate(existed)?;
+        if db.path == Path::new(":memory:") {
+            db.exec("DELETE FROM transcript_config", [])?;
+        }
         Ok(db)
     }
 
@@ -346,6 +366,7 @@ impl Db {
             if schema.is_some_and(|s| s != version) {
                 return Ok(false);
             }
+            hybrid::portable(&tmp, &self.path, false)?;
             // Of a backup that is replaced: SQLite would apply them to the new one.
             for f in sidecars(dest) {
                 let _ = std::fs::remove_file(f);
@@ -389,7 +410,8 @@ impl Db {
         let kept = path.with_extension(format!("replaced-{}.db", now().replace([':', '.'], "-")));
         remove_abandoned(path);
         let copied = Connection::open(from).map_err(Into::into).and_then(|c| copy(&c, &tmp));
-        if let Err(e) = copied.and_then(|_| replace(path, &tmp, &kept)) {
+        if let Err(e) = copied.and_then(|_| hybrid::portable(&tmp, from, true)).and_then(|_| replace(path, &tmp, &kept))
+        {
             remove_database(&tmp);
             return Err(e);
         }
@@ -408,6 +430,12 @@ impl Db {
             }
             Ok(out)
         })
+        .map(|mut out| {
+            if let Err(e) = self.verify_transcripts() {
+                out.push(format!("{e:#}"));
+            }
+            out
+        })
     }
 
     /// Export every table as one JSON object.
@@ -418,7 +446,11 @@ impl Db {
         out.insert("schema_version".into(), json!(self.schema_version()?));
         for t in tables {
             let name = t["name"].as_str().unwrap_or_default().to_string();
-            out.insert(name.clone(), Value::Array(self.rows(&format!("SELECT * FROM \"{name}\""), [])?));
+            let mut rows = self.rows(&format!("SELECT * FROM \"{name}\""), [])?;
+            if name == "messages" {
+                self.expand_transcripts(&mut rows)?;
+            }
+            out.insert(name, Value::Array(rows));
         }
         Ok(Value::Object(out))
     }
@@ -461,6 +493,10 @@ impl Db {
                 c.execute("INSERT OR REPLACE INTO kv VALUES('audit_anchor',?1,?2)", params![hash, now()])?;
             }
             Ok(Value::Object(out))
+        })
+        .and_then(|out| {
+            self.clean_transcripts()?;
+            Ok(out)
         })
     }
 }
@@ -832,6 +868,50 @@ mod tests {
         assert!(after > 100 && lost > 50, "it was not all empty: {after}, {lost}");
     }
 
+    /// Compare opening the same file before and after the one-time upgrade.
+    /// Copying the fixture and closing the connection are outside the timers.
+    #[test]
+    #[ignore = "manual SQLite timing, see docs/operations/performance.md"]
+    fn session_baseline_open() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.db");
+        before_rewind(&seed, 1, &[(3000, 300, 1000), (10, 1, 1)]);
+        let body = json!({"role":"user","text":"한글".repeat(170)}).to_string();
+        Connection::open(&seed).unwrap().execute("UPDATE messages SET body=?1", [&body]).unwrap();
+        let mut upgrade = vec![];
+        let mut reopen = vec![];
+        for n in 0..11 {
+            let path = dir.path().join(format!("sample-{n}.db"));
+            std::fs::copy(&seed, &path).unwrap();
+            let start = Instant::now();
+            let db = Db::open(&path).unwrap();
+            upgrade.push(start.elapsed());
+            assert_eq!(db.schema_version().unwrap(), latest_version());
+            assert!(path.with_extension(format!("pre-v{}.bak", latest_version())).exists());
+            drop(db);
+
+            let start = Instant::now();
+            let db = Db::open(&path).unwrap();
+            reopen.push(start.elapsed());
+            assert_eq!(db.count("SELECT count(*) FROM messages", []).unwrap(), 3010);
+            assert_eq!(db.count("SELECT count(*) FROM file_changes", []).unwrap(), 301);
+            assert_eq!(db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 1001);
+        }
+        println!(
+            "SQLite {} on {}-{}, schema v{}",
+            rusqlite::version(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            latest_version()
+        );
+        for (label, mut times) in [("v7 upgrade with backup", upgrade), ("current open", reopen)] {
+            times.sort_unstable();
+            println!("{label} n={} median={:?} max={:?}", times.len(), times[times.len() / 2], times.last().unwrap());
+        }
+    }
+
     #[test]
     fn a_long_conversation_does_not_hold_up_the_start() {
         let dir = tempfile::tempdir().unwrap();
@@ -982,6 +1062,22 @@ mod tests {
             std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         v.sort();
         v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_was_opened_to_others_is_closed_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("healix.db");
+        let first = Db::open(&p).unwrap();
+        first.set("k", "v").unwrap();
+        let files = ["healix.db", "healix.db-wal", "healix.db-shm"].map(|f| dir.path().join(f));
+        for f in &files {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let _second = Db::open(&p).unwrap();
+        assert_eq!(files.map(|f| f.metadata().unwrap().permissions().mode() & 0o777), [0o660; 3]);
     }
 
     #[test]

@@ -59,6 +59,42 @@ daemon lives through all of it, which shows whether its memory grows.
 A quarter of an hour says little about weeks. **Long unattended operation has not been
 verified.**
 
+## SQLite sessions
+
+These measurements use temporary database files and the production storage
+and session methods. Run the two ignored tests from the repository root.
+
+```sh
+cargo test --locked -p healix-storage -p healix-agent --lib session_baseline -- --ignored --nocapture --test-threads=1
+```
+
+Measured on 2026-12-25 at base commit `cd7d3fc` in a shared Linux x86_64
+container with a quota of four CPUs, Rust 1.97.0 and bundled SQLite 3.55.0.
+The run used Cargo's unoptimized test profile with debug information off
+(`CARGO_PROFILE_TEST_DEBUG=0`) and `TMPDIR` on the workspace filesystem.
+The OS file cache stayed warm. Compare runs on the same filesystem and
+profile. The timings exclude daemon startup, terminal rendering and model calls.
+
+| Operation | Samples | Median | Slowest |
+| --- | ---: | ---: | ---: |
+| Open schema 7, back up and upgrade to 12 | 11 | 47.50 ms | 119.77 ms |
+| Reopen schema 12 | 11 | 0.780 ms | 1.33 ms |
+| Append and commit one message | 3,000 | 58.86 µs | 13.34 ms |
+| Reopen and resume the active conversation | 11 | 1.67 ms | 2.16 ms |
+| Read the complete history on the open connection | 11 | 22.07 ms | 46.01 ms |
+
+Each upgrade starts from a fresh copy of the same schema 7 database.
+Two sessions hold 3,010 messages, 301 file changes and 1,001 tool executions.
+The test checks the backup, schema version and row counts. Copying the fixture
+and closing the database fall outside the timing.
+
+The second test appends 3,000 messages to one session in separate transactions.
+Both fixtures use 1,020 bytes of Korean text per message before JSON encoding.
+After compaction, each resume opens a new connection, reads session metadata
+and decodes the last 100 messages. Reading all 3,000 messages is timed separately.
+The test verifies the summary and compares the active messages with the end of
+the full history. Timings are observations and have no pass threshold.
+
 ## Not measured
 
 Real networks with latency, real models, 50 real daemons, Windows figures.

@@ -650,6 +650,20 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
 
 pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
     match cmd {
+        DataCmd::Transcripts { target } => {
+            use healix_storage::TranscriptMode;
+            let _lock = healix_platform::sys::FileLock::acquire(&app.paths.daemon_lock())?;
+            if _lock.is_none() || Local::new(&app.paths).open().await.is_ok() {
+                bail!(view::t("err.stop_daemon"));
+            }
+            let mode = match target {
+                TranscriptTarget::Compacted => TranscriptMode::Compacted,
+                TranscriptTarget::Files => TranscriptMode::Files,
+                TranscriptTarget::Inline => TranscriptMode::Inline,
+            };
+            let n = app.db()?.convert_transcripts(mode)?;
+            app.say(&json!({"converted": n}), &view::tf("local.converted", &[("n", &n.to_string())]));
+        }
         DataCmd::Backup { path } => {
             let p = path.unwrap_or_else(|| {
                 app.paths.backups().join(format!(
@@ -692,6 +706,13 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
             let v = healix_core::redact::redact_json(&app.db()?.export()?);
             healix_core::paths::write_private(&path, &serde_json::to_vec_pretty(&v)?)?;
             app.say(&json!({"path": path}), &view::tf("ops.written", &[("path", &path.display().to_string())]));
+        }
+        DataCmd::ForgetPlaces => {
+            may_change()?;
+            let places = healix_agent::sandbox::forget_places(&app.db()?)?;
+            let list: Vec<_> = places.iter().map(|p| view::clean(&p.display().to_string())).collect();
+            let said = view::tf("local.places_forgotten", &[("n", &places.len().to_string())]);
+            app.say(&json!({"forgotten": places}), &[&list[..], &[said]].concat().join("\n"));
         }
         DataCmd::Prune => {
             let s = &app.config.storage;

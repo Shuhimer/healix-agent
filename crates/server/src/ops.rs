@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use healix_core::config::Priority;
 use healix_core::i18n::Said;
 use healix_ops::{Host, Ops, Prompt};
+use healix_platform::sandbox::real;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -32,8 +33,10 @@ impl Host for Server {
                 format!("{}{id}", s.chars().take(50).collect::<String>())
             }
         };
+        // What an agent has left with a sandbox stays in its workspace.
+        let cwd = p.within.as_ref().map(|w| w.to_string_lossy().into_owned()).or(p.cwd).unwrap_or_default();
         let session = if let Some(schedule) = p.schedule_id {
-            self.schedule_session(&schedule, name, p.cwd.unwrap_or_default())?
+            self.schedule_session(&schedule, name, cwd)?
         } else {
             match self.rt.sessions.get(&name) {
                 Ok(s) => s,
@@ -47,12 +50,16 @@ impl Host for Server {
                         _ => "automation",
                     }
                     .into(),
-                    cwd: p.cwd.unwrap_or_default(),
+                    cwd,
                     incident: p.incident.clone(),
                     ..Default::default()
                 })?,
             }
         };
+        // Whatever its name says now, it must be where the work was left for.
+        if let Some(w) = p.within.as_ref().filter(|w| real(session.workspace.as_ref()) != real(w)) {
+            bail!(Said::new("e.sandbox_elsewhere").with("path", session.workspace).with("workspace", w.display()));
+        }
         self.submit(Submit {
             request_id: Some(p.key),
             session: session.id,

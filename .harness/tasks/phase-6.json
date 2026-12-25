@@ -19,6 +19,11 @@
       "cargo xtask test-install"
     ],
     "files": [
+      ".github/actions/package-macos-arm/action.yml",
+      ".github/workflows/ci.yml",
+      ".github/workflows/package.yml",
+      ".github/workflows/retry-macos.yml",
+      ".github/tests/retry-macos.sh",
       "xtask/src/package.rs",
       "scripts",
       "packaging"
@@ -28,6 +33,7 @@
       "Windows 10 and 11 were not tried"
     ],
     "evidence": [
+      "Linux x86_64: actionlint 1.7.9 and bash .github/tests/retry-macos.sh with simulated GitHub responses. Native ARM64 packaging requires GitHub CI.",
       "Local Linux x86_64 container, 2026-12-22: tar.gz installed, upgraded, rolled back, removed; deb with dpkg",
       "GitHub Actions run 51120436360 (2026-12-22): all packages on Linux x86_64, Linux aarch64 and Windows Server 2025"
     ]
@@ -49,14 +55,19 @@
     "tests": [
       "crates/tui/tests/dashboard.rs::scale",
       "crates/app/tests/measure.rs::measure",
-      "crates/app/tests/soak.rs::soak"
+      "crates/app/tests/soak.rs::soak",
+      "crates/storage/src/lib.rs::session_baseline_open",
+      "crates/agent/src/session.rs::session_baseline_messages"
     ],
     "verify": [
       "cargo xtask measure",
-      "cargo xtask soak"
+      "cargo xtask soak",
+      "cargo test --locked -p healix-storage -p healix-agent --lib session_baseline -- --ignored --nocapture --test-threads=1"
     ],
     "files": [
-      "docs/operations/performance.md"
+      "docs/operations/performance.md",
+      "crates/storage/src/lib.rs",
+      "crates/agent/src/session.rs"
     ],
     "limitations": [
       "The longest run is 15 minutes. Weeks of operation are not verified."
@@ -64,7 +75,8 @@
     "evidence": [
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025: 120 s soak on Linux",
       "Local Linux x86_64 container, 2026-12-22: measure",
-      "Local Linux x86_64 container, 2026-12-22: soak 900 s with 100 kills (7530 tasks), and 900 s with one daemon (8315 tasks, 1663 log lines all accounted for)"
+      "Local Linux x86_64 container, 2026-12-22: soak 900 s with 100 kills (7530 tasks), and 900 s with one daemon (8315 tasks, 1663 log lines all accounted for)",
+      "Local Linux x86_64, Rust 1.97.0: SQLite session timings and fixture sizes in docs/operations/performance.md, test profile"
     ]
   },
   {

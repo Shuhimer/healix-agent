@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod mcp_json;
 pub mod paths;
 pub mod redact;
+pub mod sandbox;
 pub mod secret;
 pub mod settings;
 pub mod text;

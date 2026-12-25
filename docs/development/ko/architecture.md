@@ -94,3 +94,20 @@
 `crates/storage/src/migrations`의 번호 붙은 SQL 파일이고 앞으로만 갑니다.
 
 왜 이렇게 만들었는지는 [결정 기록](../../../DECISIONS.md)(영어)에 있습니다.
+
+새 메시지 본문은 기본적으로 `data/sessions` 아래 세션별 JSONL 파일에 기록합니다.
+SQLite는 커밋한 바이트 범위, 순서, 되감기 상태를 관리합니다. 요약과 단축된 문맥,
+작업과 이벤트에도 대화 내용이 남을 수 있어 DB와 파일을 함께 보호해야 합니다.
+기존 DB의 메시지는 그대로 읽을 수 있습니다. JSONL 파일만으로 대화 순서를 복구할
+수 없으므로 `healix data backup`으로 백업합니다. 백업에는 참조된 본문이 포함됩니다.
+
+데몬을 중지한 상태에서 다음 명령으로 기존 기록을 옮길 수 있습니다.
+
+- `healix data transcripts compacted`는 압축으로 비활성화된 본문만 옮깁니다.
+- `healix data transcripts files`는 기존 본문 전체를 옮기고 새 메시지도 파일에 씁니다.
+- `healix data transcripts inline`은 본문 전체를 SQLite로 되돌리고 이후에도 DB에 씁니다.
+  DB 스키마 버전은 유지됩니다.
+
+변환 중에는 다른 쓰기가 대기합니다. 변환 후 `healix data check`로 무결성을 확인합니다.
+삭제 중 남은 파일은 `healix data prune` 실행 시 정리를 재시도합니다. 이 명령은 설정된
+보존 기간이 지난 데이터도 삭제합니다.

@@ -1,5 +1,6 @@
 //! Running child processes with deadlines, output limits, cancellation and
 //! whole-tree termination.
+use crate::sandbox::Limits;
 use healix_core::{brand, text};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -33,6 +34,9 @@ pub struct ExecSpec {
     pub grace: Duration,
     pub max_output: usize,
     pub encoding: String,
+    /// What the program and all that it starts may do. It does not start if
+    /// that cannot be ensured.
+    pub sandbox: Option<Limits>,
 }
 
 impl ExecSpec {
@@ -49,6 +53,7 @@ impl ExecSpec {
             grace: TERM_GRACE,
             max_output: 8 * 1024 * 1024,
             encoding: "auto".into(),
+            sandbox: None,
         }
     }
 
@@ -58,9 +63,20 @@ impl ExecSpec {
         Ok(Self::new(p.clone(), a.iter().cloned()))
     }
 
-    fn command(&self) -> Command {
-        let mut c = Command::new(&self.program);
-        c.args(&self.args);
+    fn command(&self) -> std::io::Result<Command> {
+        #[allow(unused_mut)]
+        let mut argv: Vec<String> = std::iter::once(&self.program).chain(&self.args).cloned().collect();
+        #[cfg(target_os = "macos")]
+        if let Some(l) = &self.sandbox {
+            // Otherwise it would be the sandbox that does not find it.
+            let elsewhere = self.env.iter().any(|(k, _)| k == "PATH") || self.program.contains('/');
+            if !elsewhere && crate::which(&self.program).is_none() {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            argv = l.wrap(&argv, None)?;
+        }
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..]);
         #[cfg(windows)]
         {
             if let Some(raw) = &self.raw_tail {
@@ -82,7 +98,26 @@ impl ExecSpec {
         c.env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1");
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
-        c
+        Ok(c)
+    }
+
+    /// Start what [`command`](Self::command) has prepared, within its limits.
+    fn start(&self, cmd: &mut Command) -> std::io::Result<Child> {
+        match &self.sandbox {
+            None => cmd.spawn(),
+            #[cfg(target_os = "linux")]
+            Some(l) => {
+                let runtime = tokio::runtime::Handle::current();
+                l.start(None, move || {
+                    let _on = runtime.enter();
+                    cmd.spawn()
+                })?
+            }
+            #[cfg(target_os = "macos")]
+            Some(_) => cmd.spawn(),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Some(l) => Err(l.refuse()),
+        }
     }
 
     /// Inherited variables that will not be passed on.
@@ -111,10 +146,10 @@ impl ExecSpec {
             let m = format!("working directory does not exist: {}", d.display());
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, m));
         }
-        let mut cmd = self.command();
+        let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("cannot start {:?}: {e}", self.program));
+        let mut cmd = self.command().map_err(named)?;
         cmd.stdin(if stdin { Stdio::piped() } else { Stdio::null() });
-        let mut child =
-            cmd.spawn().map_err(|e| std::io::Error::new(e.kind(), format!("cannot start {:?}: {e}", self.program)))?;
+        let mut child = self.start(&mut cmd).map_err(named)?;
         let tree = Tree::attach(&child);
         let pid = child.id().unwrap_or(0);
         if let Some(input) = self.stdin.clone()
@@ -136,10 +171,10 @@ impl ExecSpec {
     /// success goes on. After the time limit or `max` everything is ended.
     pub async fn exchange(&self, input: &[u8], max: Option<usize>) -> std::io::Result<Vec<u8>> {
         use std::io::{Error, ErrorKind};
-        let mut cmd = self.command();
+        let mut cmd = self.command()?;
         cmd.stdin(Stdio::piped()).stderr(Stdio::null());
         cmd.stdout(if max.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = cmd.spawn()?;
+        let mut child = self.start(&mut cmd)?;
         let mut tree = Tree::attach(&child);
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let work = async {

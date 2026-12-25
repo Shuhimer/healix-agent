@@ -218,7 +218,12 @@ impl Server {
                 bail!(Said::new("e.the_conversation_went_on_after_this_list"));
             }
             let Some(b) = &back else {
-                undo::note(c, &i.id, &format!("the operator {what}. Files: {}", json!(done)))?;
+                undo::note(
+                    self.rt.db.session_store(),
+                    c,
+                    &i.id,
+                    &format!("the operator {what}. Files: {}", json!(done)),
+                )?;
                 return Ok(false);
             };
             // Going on with these would need what is about to go. One that
@@ -234,7 +239,7 @@ impl Server {
                 &format!("UPDATE agent_tasks SET state='cancelled', finished_at=?3 WHERE {which}"),
                 params![i.id, seq, now()],
             )?;
-            b.apply(c, done)
+            b.apply(self.rt.db.session_store(), c, done)
         };
         let (done, empty) = if files {
             // Before the first file, and not only at the end.

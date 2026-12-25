@@ -16,10 +16,16 @@ pub struct PtyOutput {
 /// Run `argv` in a terminal, sending `input` first. Blocks the calling thread;
 /// use from `spawn_blocking`. Of `spec`, the program itself is not used.
 pub fn run(argv: &[String], input: &str, spec: &ExecSpec, cancel: &CancellationToken) -> Result<PtyOutput> {
-    let ExecSpec { cwd, env, scrub, timeout, max_output, .. } = spec;
+    let ExecSpec { cwd, env, scrub, timeout, max_output, sandbox, .. } = spec;
     let (timeout, max) = (*timeout, *max_output);
     let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })?;
-    let mut cmd = CommandBuilder::new(argv.first().ok_or_else(|| anyhow::anyhow!("empty command"))?);
+    anyhow::ensure!(!argv.is_empty(), "empty command");
+    #[cfg(target_os = "macos")]
+    let argv = &match sandbox {
+        Some(l) => l.wrap(argv, pair.master.tty_name().as_deref())?,
+        None => argv.to_vec(),
+    };
+    let mut cmd = CommandBuilder::new(&argv[0]);
     cmd.args(&argv[1..]);
     if let Some(d) = cwd {
         cmd.cwd(d);
@@ -33,8 +39,19 @@ pub fn run(argv: &[String], input: &str, spec: &ExecSpec, cancel: &CancellationT
     }
     cmd.env(healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX), "1");
     cmd.env("TERM", "xterm");
-    let mut child = pair.slave.spawn_command(cmd)?;
-    drop(pair.slave);
+    // The slave has to be closed here, or the output never ends.
+    let mut child = {
+        let slave = pair.slave;
+        match sandbox {
+            None => slave.spawn_command(cmd)?,
+            #[cfg(target_os = "linux")]
+            Some(l) => l.start(pair.master.tty_name().as_deref(), move || slave.spawn_command(cmd))??,
+            #[cfg(target_os = "macos")]
+            Some(_) => slave.spawn_command(cmd)?,
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Some(l) => return Err(l.refuse().into()),
+        }
+    };
     #[cfg(windows)]
     let mut tree = crate::exec::Tree::from_handle(child.as_raw_handle());
     #[cfg(unix)]

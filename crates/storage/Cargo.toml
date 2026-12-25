@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 healix-core.workspace = true
+healix-platform.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true

@@ -67,5 +67,6 @@ systems.
 
 ## Not wanted
 
-A web interface, a central server for several users, its own sandbox, changes
+A web interface, a central server for several users, an isolation of its own invention (it uses
+that of the operating system, [ADR 58](docs/adr/0058-a-sandbox-of-the-operating-system.md)), changes
 of its own policy or executable.

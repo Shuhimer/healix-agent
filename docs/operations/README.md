@@ -53,10 +53,33 @@ healix data backup                 # while the daemon runs
 healix data check                  # database and audit chain
 healix data restore FILE           # with the daemon stopped
 healix data export everything.json
+healix data forget-places          # where commands in the sandbox could write
 ```
 
 Old events, sessions and audit entries are removed after the days in
 `healix.storage`. Artifacts have a size limit, logs a number of files.
+
+New message bodies go to private JSON Lines files in `data/sessions`.
+The index in SQLite determines which records are committed. Protect both
+locations. The database can still contain prompts, results and summaries.
+Use `healix data backup` for a portable database with the referenced message
+bodies included. Keep any separate artifacts too. Keep the original session
+files if you need the previous database saved during restore.
+
+Old inline messages are read in place. To convert them, take a backup, stop
+the daemon and avoid other writers. Allow space for both copies.
+
+```sh
+healix data transcripts compacted   # optional first pass over inactive bodies
+healix data transcripts files       # all remaining bodies and future messages
+healix data check                   # verify referenced records and the database
+```
+
+For rollback, use `healix data transcripts inline` with the daemon stopped.
+This keeps the new schema and returns future writes to SQLite. A conversion
+can take a long time and holds the database write lock. If file removal fails
+after conversion or deletion, the next prune retries it. Prune also applies
+the configured retention policy.
 
 ## Stopping things
 

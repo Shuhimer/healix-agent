@@ -1203,8 +1203,13 @@ fn strip_null(v: &Value) -> Value {
 }
 
 fn view_status(v: &Value) -> String {
+    let mut v = v.clone();
+    // An older daemon says nothing about it.
+    if v["sandbox"].is_object() {
+        v["sandbox"] = json!(view::sandbox(&v["sandbox"], view::screen()));
+    }
     view::fields(
-        v,
+        &v,
         &[
             ("path", "Directory"),
             ("exists", "Exists"),
@@ -1213,6 +1218,7 @@ fn view_status(v: &Value) -> String {
             ("head", "Commit"),
             ("dirty", "Uncommitted files"),
             ("changes", "Changes"),
+            ("sandbox", "Sandbox"),
         ],
     )
 }

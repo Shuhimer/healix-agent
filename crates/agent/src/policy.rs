@@ -1,8 +1,12 @@
 //! The authority on what may run. The model proposes; this module decides.
 use crate::rules::{self, Rules};
+use crate::sandbox::Sandbox;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use healix_core::config::{Config, Profile};
+use healix_core::i18n::Said;
+use healix_core::sandbox::Tighter;
 use healix_core::{Paths, brand};
+use healix_platform::sandbox::Support;
 use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use healix_storage::Db;
 use serde::Serialize;
@@ -148,7 +152,7 @@ struct Known {
     stamp: Vec<Option<(SystemTime, u64)>>,
     rules: Arc<Result<Rules, String>>,
     /// What the project's files have restricted so far.
-    restrictions: (Vec<String>, Vec<String>),
+    restrictions: (Vec<String>, Vec<String>, Tighter),
 }
 
 /// Why the read-only profile refuses a change.
@@ -157,20 +161,23 @@ pub const KV_PAUSED: &str = "emergency_pause";
 pub const KV_REMEDIATION_OFF: &str = "remediation_disabled";
 
 pub struct PolicyEngine {
-    config: Config,
+    pub(crate) config: Config,
+    pub(crate) paths: Paths,
     denied: GlobSet,
     protected: Vec<PathBuf>,
     config_dir: PathBuf,
     config_file: PathBuf,
     artifacts: PathBuf,
     worktrees: PathBuf,
-    db: Db,
+    pub(crate) db: Db,
     rules: Mutex<HashMap<PathBuf, Known>>,
     /// The person's rules for files that are in no workspace.
     own: Rules,
     /// Before each look at the rules of a workspace. Only tests wait here, as
     /// for a disk that is gone.
     pub looking: std::sync::OnceLock<fn(&Path)>,
+    /// What there is for a sandbox. Only tests say something else than the system.
+    pub sandbox_support: std::sync::OnceLock<fn() -> Result<Support, Said>>,
 }
 
 fn quotable(r: &Rules, p: &Path) -> bool {
@@ -202,6 +209,7 @@ impl PolicyEngine {
         protected.extend(healix_platform::service::system_files());
         Ok(Self {
             config: config.clone(),
+            paths: paths.clone(),
             denied: set.build()?,
             protected,
             config_dir: normalize(&paths.config_dir),
@@ -212,13 +220,14 @@ impl PolicyEngine {
             rules: Default::default(),
             own,
             looking: Default::default(),
+            sandbox_support: Default::default(),
         })
     }
 
     /// The rules for a workspace. A change of a project's files can add rules
     /// while this process runs but not take any back, because the agent works
     /// where these files are.
-    fn rules(&self, workspace: &Path) -> Arc<Result<Rules, String>> {
+    pub(crate) fn rules(&self, workspace: &Path) -> Arc<Result<Rules, String>> {
         if let Some(wait) = self.looking.get() {
             wait(workspace);
         }
@@ -235,6 +244,7 @@ impl PolicyEngine {
         let read = || {
             let mut r = Rules::new(&self.config.shared, workspace)?;
             r.add(&earlier.0, &earlier.1, workspace)?;
+            r.sandbox.add(&earlier.2);
             for f in &files {
                 match rules::read_small(f) {
                     Ok(s) => r.restrict(&s, workspace).map_err(|e| format!("{}: {e}", f.display()))?,
@@ -249,6 +259,12 @@ impl PolicyEngine {
         let restrictions = rules.as_ref().as_ref().map_or(earlier.clone(), Rules::restrictions);
         all.insert(workspace.into(), Known { stamp, rules: rules.clone(), restrictions });
         rules
+    }
+
+    /// Whether a project had switched the sandbox on since this program began.
+    pub(crate) fn closed_before(&self, workspace: &Path) -> bool {
+        let all = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(workspace).is_some_and(|k| k.restrictions.2.enabled)
     }
 
     /// Whether a search must leave out this file.
@@ -394,6 +410,19 @@ impl PolicyEngine {
         };
         if let Some(r) = rules.denies(tool, a) {
             return deny(format!("the rule {r} forbids it"));
+        }
+        // Before anybody is asked about a command that would not run. Where a
+        // command may have put a link, the workspace is not what it was either.
+        let command = !a.commands.is_empty() || a.script.is_some();
+        if command || !a.writes.is_empty() {
+            let refused = match self.sandbox_with(Some(&rules.sandbox)) {
+                Ok(Sandbox::On(_, t)) => self.limits(&t, Some(workspace)).err(),
+                Err(e) if command => Some(e),
+                _ => None,
+            };
+            if let Some(e) = refused {
+                return deny(e.to_string());
+            }
         }
         let low = risk <= Risk::R1 && a.writes.is_empty();
         if profile == Profile::ReadOnly && !low {

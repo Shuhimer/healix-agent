@@ -22,6 +22,7 @@ pub mod prompt;
 pub mod rewind;
 pub mod rules;
 pub mod runtime;
+pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod steps;

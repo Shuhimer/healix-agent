@@ -557,6 +557,9 @@ pub struct ExecutionConfig {
     /// Variables removed from child environments, in addition to those named
     /// by secret references. `*` matches any suffix or prefix.
     pub scrub_env: Vec<String>,
+    /// Whether commands in the sandbox (`sandbox` in the settings) have a
+    /// network, as a whole.
+    pub sandbox_network: bool,
 }
 defaults!(ExecutionConfig {
     default_mode: "auto".into(),
@@ -570,6 +573,7 @@ defaults!(ExecutionConfig {
     max_output_bytes: 8 * 1024 * 1024,
     max_background: 16,
     scrub_env: ["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"].map(String::from).to_vec(),
+    sandbox_network: false,
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1188,6 +1192,16 @@ impl Config {
 
     /// Environment variables that hold credentials for this program.
     pub fn secret_env_names(&self) -> Vec<String> {
+        self.secrets().into_iter().filter_map(secret::env_var).map(String::from).collect()
+    }
+
+    /// Files that hold credentials for this program.
+    pub fn secret_files(&self) -> Vec<std::path::PathBuf> {
+        let file = |r: &str| Some(r.strip_prefix("file:")?.split("#/").next()?.trim().into());
+        self.secrets().into_iter().filter_map(file).collect()
+    }
+
+    fn secrets(&self) -> Vec<&str> {
         let mut refs: Vec<&str> = self.providers.values().filter_map(|p| p.api_key.as_deref()).collect();
         refs.extend(self.search.api_key.as_deref());
         refs.extend(self.mcp.values().filter_map(|m| m.auth_token.as_deref()));
@@ -1204,7 +1218,7 @@ impl Config {
                 _ => {}
             }
         }
-        refs.into_iter().filter_map(secret::env_var).map(String::from).collect()
+        refs
     }
 }
 

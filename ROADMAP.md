@@ -10,8 +10,8 @@ The order says nothing about what comes first, and nobody has taken anything yet
 
 1. OpenAI and Claude themselves (task A-01), which need a paid key, and longer work than in the
    [first runs with real models](.harness/evidence/2026-12-25-real-models.md).
-2. A sandbox of the operating system for commands. [SPEC.md](SPEC.md) rules out one of its own
-   so far, so this needs a decision first.
+2. More of the sandbox ([ADR 58](docs/adr/0058-a-sandbox-of-the-operating-system.md)): something
+   honest for Windows, a network for some addresses only.
 3. Costs, with prices that the person enters.
 4. Sign-in (OAuth) for MCP servers on the network.
 5. Colors for light terminals; editing keys of vim.

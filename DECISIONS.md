@@ -64,3 +64,5 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0054 | [Instructions and subagents of a project](docs/adr/0054-instructions-and-subagents-of-a-project.md) |
 | 0055 | [Hooks of a project, and for work without a person](docs/adr/0055-hooks-of-a-project-and-without-a-person.md) |
 | 0056 | [Searching the web](docs/adr/0056-web-search.md) |
+| 0057 | [Indexed JSON Lines for conversation bodies](docs/adr/0057-session-transcripts.md) |
+| 0058 | [A sandbox of the operating system for commands](docs/adr/0058-a-sandbox-of-the-operating-system.md) |
