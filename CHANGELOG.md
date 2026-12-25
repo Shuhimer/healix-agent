@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- After a restart, a change whose result never reached the conversation waits for
+  verification. Schedules respect interrupted and cancelled tasks.
+
 ## [0.1.4] - 2026-12-24
 
 Work goes on while nobody is there: approval in advance, and hooks. The agent plans
