@@ -12,7 +12,7 @@ use healix_core::config::A2aConfig;
 use healix_core::i18n::Problem;
 use healix_core::{Config, brand, mcp_json, settings};
 use healix_providers::{ChatRequest, Message, ToolSpec};
-use healix_storage::Db;
+use healix_storage::LockedDatabase;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -652,8 +652,8 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
     match cmd {
         DataCmd::Transcripts { target } => {
             use healix_storage::TranscriptMode;
-            let _lock = healix_platform::sys::FileLock::acquire(&app.paths.daemon_lock())?;
-            if _lock.is_none() || Local::new(&app.paths).open().await.is_ok() {
+            let lock = LockedDatabase::acquire(&app.paths.database())?.with_context(|| view::t("err.stop_daemon"))?;
+            if Local::new(&app.paths).open().await.is_ok() {
                 bail!(view::t("err.stop_daemon"));
             }
             let mode = match target {
@@ -661,7 +661,8 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
                 TranscriptTarget::Files => TranscriptMode::Files,
                 TranscriptTarget::Inline => TranscriptMode::Inline,
             };
-            let n = app.db()?.convert_transcripts(mode)?;
+            app.paths.ensure()?;
+            let n = lock.open()?.convert_transcripts(mode)?;
             app.say(&json!({"converted": n}), &view::tf("local.converted", &[("n", &n.to_string())]));
         }
         DataCmd::Backup { path } => {
@@ -676,11 +677,11 @@ pub async fn data(app: &App, cmd: DataCmd) -> Result<i32> {
             app.say(&json!({"backup": p}), &view::tf("local.backup", &[("path", &p.display().to_string())]));
         }
         DataCmd::Restore { path } => {
-            let _lock = healix_platform::sys::FileLock::acquire(&app.paths.daemon_lock())?;
-            if _lock.is_none() || Local::new(&app.paths).open().await.is_ok() {
+            let lock = LockedDatabase::acquire(&app.paths.database())?.with_context(|| view::t("err.stop_daemon"))?;
+            if Local::new(&app.paths).open().await.is_ok() {
                 bail!(view::t("err.stop_daemon"));
             }
-            let kept = Db::restore(&app.paths.database(), &path)?;
+            let kept = lock.restore(&path)?;
             app.say(
                 &json!({"restored": path, "previous": kept}),
                 &view::tf("local.restored", &[("path", &kept.display().to_string())]),

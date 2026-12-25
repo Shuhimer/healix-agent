@@ -2,7 +2,7 @@
 //! The store decides what goes in the body column. Shortened context stays inline.
 use crate::Db;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Store a serialized message, or read the original from its stored representation.
 /// The connection is already held. Use it directly, never re-enter the database.
@@ -12,10 +12,84 @@ pub trait SessionStore: Send + Sync {
     fn encode(&self, c: &Connection, session: &str, body: &str) -> Result<String>;
     fn decode(&self, c: &Connection, session: &str, stored: String) -> Result<String>;
 
+    /// Copy messages and only the pictures they mention. The branch must
+    /// remain readable after the original session and its data are removed.
+    fn fork(&self, c: &Connection, from: &str, to: &str, end: i64) -> Result<()> {
+        copy(self, c, from, to, end, |body| self.encode(c, to, body))
+    }
+
     /// The lifetime of a query is a safe scope for reusing a file handle.
     fn reader<'a>(&'a self, c: &'a Connection, session: &'a str) -> Box<dyn FnMut(String) -> Result<String> + 'a> {
         Box::new(move |body| self.decode(c, session, body))
     }
+}
+
+fn copy(
+    store: &(impl SessionStore + ?Sized),
+    c: &Connection,
+    from: &str,
+    to: &str,
+    end: i64,
+    mut encode: impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    ensure!(!c.is_autocommit() && from != to, "a fork needs a transaction and a separate session");
+    let mut src = c.prepare(
+        "SELECT role,body,short,active,created_at FROM messages
+         WHERE session_id=?1 AND seq<?2 AND rewound IS NULL ORDER BY seq",
+    )?;
+    let mut insert =
+        c.prepare("INSERT INTO messages(session_id,role,body,short,active,created_at) VALUES(?1,?2,?3,?4,?5,?6)")?;
+    let mut images = c.prepare(
+        "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1 AND hash IN (
+             SELECT json_extract(value,'$.hash') FROM json_each(?3,'$.images'))
+         ON CONFLICT(session_id,hash) DO NOTHING",
+    )?;
+    let mut read = store.reader(c, from);
+    let mut rows = src.query(params![from, end])?;
+    while let Some(row) = rows.next()? {
+        let body = read(row.get(1)?)?;
+        let stored = encode(&body)?;
+        insert.execute(params![to, row.get_ref(0)?, stored, row.get_ref(2)?, row.get_ref(3)?, row.get_ref(4)?])?;
+        images.execute(params![from, to, body])?;
+    }
+    Ok(())
+}
+
+/// The destination may already have a committed prefix. A failed copy
+/// rolls back its new rows and leaves the previous high water mark intact.
+pub(crate) fn fork_transcript(
+    store: &crate::hybrid::Hybrid,
+    c: &Connection,
+    from: &str,
+    to: &str,
+    end: i64,
+    prefix: &str,
+) -> Result<()> {
+    let target = c
+        .query_row(
+            "SELECT generation,coalesce(committed,0) FROM transcript_config
+             LEFT JOIN transcript_ends ON session_id=?1 WHERE live=1",
+            [to],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((id, committed)) = target else {
+        return copy(store, c, from, to, end, |body| Ok(body.into()));
+    };
+    let mut writer = None;
+    copy(store, c, from, to, end, |body| {
+        let out = match &mut writer {
+            Some(out) => out,
+            None => writer.insert(crate::transcript::Writer::open(&store.0, &format!("{id}/{to}"), committed)?),
+        };
+        let (offset, len) = out.append(body)?;
+        Ok(format!("{prefix}{offset}/{len}/{}", healix_core::sha256_hex(body)))
+    })?;
+    if let Some(writer) = writer {
+        let committed = writer.finish()?;
+        c.execute("INSERT OR REPLACE INTO transcript_ends VALUES(?1,?2)", params![to, committed])?;
+    }
+    Ok(())
 }
 
 /// Original database format. No migration or external files required.
@@ -116,31 +190,6 @@ impl dyn SessionStore + '_ {
         Ok(c.last_insert_rowid())
     }
 
-    /// Copy messages and only the pictures they mention. The branch must
-    /// remain readable after the original session and its data are removed.
-    pub fn fork(&self, c: &Connection, from: &str, to: &str, end: i64) -> Result<()> {
-        ensure!(!c.is_autocommit() && from != to, "a fork needs a transaction and a separate session");
-        let mut src = c.prepare(
-            "SELECT role,body,short,active,created_at FROM messages
-             WHERE session_id=?1 AND seq<?2 AND rewound IS NULL ORDER BY seq",
-        )?;
-        let mut insert =
-            c.prepare("INSERT INTO messages(session_id,role,body,short,active,created_at) VALUES(?1,?2,?3,?4,?5,?6)")?;
-        let mut images = c.prepare(
-            "INSERT INTO images SELECT ?2,hash,data,at FROM images WHERE session_id=?1 AND hash IN (
-                 SELECT json_extract(value,'$.hash') FROM json_each(?3,'$.images'))
-             ON CONFLICT(session_id,hash) DO NOTHING",
-        )?;
-        let mut rows = src.query(params![from, end])?;
-        while let Some(row) = rows.next()? {
-            let body = self.decode(c, from, row.get(1)?)?;
-            let stored = self.encode(c, to, &body)?;
-            insert.execute(params![to, row.get_ref(0)?, stored, row.get_ref(2)?, row.get_ref(3)?, row.get_ref(4)?])?;
-            images.execute(params![from, to, body])?;
-        }
-        Ok(())
-    }
-
     /// Replay the remaining model and tool messages while rewinding a session.
     pub fn replay(
         &self,
@@ -185,6 +234,89 @@ mod tests {
         db.store = Arc::new(Tagged);
         db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('a','1','1'),('b','2','2')", [])?;
         Ok(db)
+    }
+
+    #[test]
+    fn fork_opens_each_transcript_once_and_syncs_before_commit() -> Result<()> {
+        use crate::transcript::IO_COUNTS;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("healix.db");
+        let db = Db::open(&path)?;
+        db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('a','1','1'),('b','2','2')", [])?;
+        let store = db.session_store();
+        let payload = "x".repeat(128);
+        db.tx(|c| {
+            for i in 0..2000 {
+                let body = format!(r#"{{"role":"user","text":"{i}-{payload}"}}"#);
+                store.append(c, "a", "user", &body, "1")?;
+            }
+            Ok(())
+        })?;
+        IO_COUNTS.set([0; 3]);
+        let start = std::time::Instant::now();
+        let counts = db.tx(|c| {
+            store.fork(c, "a", "b", i64::MAX)?;
+            Ok(IO_COUNTS.get())
+        })?;
+        eprintln!("fork of 2000 messages including commit: {:?}, counts: {counts:?}", start.elapsed());
+        assert_eq!(counts, [1, 1, 1]);
+        db.exec("DELETE FROM sessions WHERE id='a'", [])?;
+        db.clean_transcripts()?;
+        drop(db);
+        let copied = Db::open(&path)?.messages("b", false)?;
+        assert_eq!(copied.len(), 2000);
+        for (i, (_, body)) in copied.iter().enumerate() {
+            assert_eq!(*body, format!(r#"{{"role":"user","text":"{i}-{payload}"}}"#));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_fork_keeps_committed_ranges_and_recovers_an_unfinished_tail() -> Result<()> {
+        use crate::transcript::{IO_COUNTS, path};
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("healix.db");
+        let db = Db::open(&database)?;
+        db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('a','1','1'),('b','2','2')", [])?;
+        let store = db.session_store();
+        let stream: String =
+            db.with(|c| c.query_row("SELECT generation || '/b' FROM transcript_config", [], |r| r.get(0)))?;
+        let file = path(&crate::hybrid::root(&database), &stream);
+        let first = db.tx(|c| {
+            store.append(c, "a", "user", "1", "1")?;
+            store.append(c, "a", "assistant", "2", "2")?;
+            store.append(c, "b", "user", "0", "0")
+        })?;
+        let committed = std::fs::read(&file)?;
+        db.exec(
+            "CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON messages WHEN NEW.role='assistant'
+             BEGIN SELECT RAISE(ABORT,'interrupted fork'); END",
+            [],
+        )?;
+        IO_COUNTS.set([0; 3]);
+        assert!(db.tx(|c| store.fork(c, "a", "b", i64::MAX)).is_err());
+        assert_eq!(IO_COUNTS.get(), [1, 1, 0]);
+        assert_eq!(db.messages("b", false)?, [(first, "0".to_owned())]);
+        let high = db.count("SELECT committed FROM transcript_ends WHERE session_id='b'", [])?;
+        assert_eq!(high as usize, committed.len());
+        drop(db);
+        // An interrupted write left one whole orphan and part of the second.
+        let unfinished = std::fs::OpenOptions::new().write(true).open(&file)?;
+        unfinished.set_len(unfinished.metadata()?.len() - 4)?;
+        drop(unfinished);
+        let db = Db::open(&database)?;
+        db.tx(|c| db.session_store().fork(c, "a", "b", i64::MAX))?;
+        let contents = std::fs::read(&file)?;
+        assert!(contents.starts_with(&committed));
+        let copied = db.messages("b", false)?;
+        assert_eq!(copied.iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>(), ["0", "1", "2"]);
+        let high = db.count("SELECT committed FROM transcript_ends WHERE session_id='b'", [])?;
+        assert_eq!(high as usize, contents.len());
+        // Missing committed bytes cannot be treated as an unfinished append.
+        std::fs::write(&file, &contents[..contents.len() - 1])?;
+        assert!(db.tx(|c| db.session_store().fork(c, "a", "b", i64::MAX)).is_err());
+        assert_eq!(std::fs::read(&file)?, contents[..contents.len() - 1]);
+        Ok(())
     }
 
     #[test]

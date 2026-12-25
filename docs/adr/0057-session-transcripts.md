@@ -31,16 +31,41 @@ restore inline storage. Conversion holds one write transaction and verifies
 new records before committing. The inline option keeps schema 13. In-memory
 databases always use inline storage.
 
+A client that needs to initialize or migrate an on-disk database takes a
+shared lock on the daemon lock file before the backup and holds it through
+commit. A running daemon from before schema 13 would otherwise try to parse
+file references as JSON. The daemon and offline commands open the database
+through their own exclusive lock. Same-schema access needs no extra lock.
+
+A fork reads the parent and appends to the destination with one file handle
+each. All new references stay in the same immediate transaction until one
+successful destination file sync. Only then can the new high water mark and
+the copied messages commit. After interruption, the previous committed
+prefix still bounds recovery. Complete orphan lines remain unreferenced.
+
 ## Consequences
 
 The SQL index is essential for ordering, edits and rewind. Files alone cannot
 restore a session. File order can differ from conversation order after conversion.
 Backups materialize referenced bodies in the private temporary copy and rotate
-the generation on restore. A previous database kept by restore still needs
+the generation on restore. Previously one unreadable record prevented saving
+every other conversation and could block the backup required for an upgrade.
+Only in that copy, replace each unreadable body with an assistant message
+marking the gap. Clear its shortened context so the gap also appears during
+replay. Report counts per affected session on stderr after publication. This
+also applies to pre-migration backups. A placeholder cannot recover a tool
+exchange or the original content. Ordinary reads and explicit conversion
+still fail on corruption. Database and publication errors remain fatal.
+Neither backup path repairs or removes the source files.
+
+A previous database kept by restore still needs
 its original files. Unreferenced lines, including older versions of messages,
 can remain until that session is removed. A queue allows a later prune to
-retry failed file deletions.
+retry failed file deletions. Log a failed removal and advance to the next
+stream so one busy file cannot block unrelated cleanup or turn a committed
+deletion into an error. Reject a substituted directory for the whole pass.
 
-Full history scans and backups cost more file operations. Each message requires
-a file sync while holding the SQLite writer lock. Measure these separately from
+Full history scans and backups cost more file operations. Individual appends sync
+once per message and forks once per nonempty destination batch, both while
+holding the SQLite writer lock. Measure these separately from
 schema upgrades. There is no claim that the Windows migration time will improve.
