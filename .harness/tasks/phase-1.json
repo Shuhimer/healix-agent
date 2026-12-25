@@ -1339,7 +1339,7 @@
     "evidence": [
       "Local Linux 6.18 x86_64 container as root, 2026-12-25: cargo test --workspace twice with 675 tests; the tests of crates/platform/tests/sandbox.rs with real programs, sockets, terminals and signals",
       "The same day, compiled only: cargo clippy of crates/platform for aarch64-apple-darwin, cargo xtask lint --target x86_64-pc-windows-gnu, crates/platform for x86_64 and aarch64 musl",
-      "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs"
+      "After a review of 1db2da54 that found ways out, the same container, 2026-12-25: the changes were taken out one after the other, and the tests for them failed; not those for macOS, which need a Mac; crates/platform/tests/sandbox.rs as root and as uid 65534; npm install, cargo build with a download, git, cp -a, tar, install, cc and python3 -m venv inside with real programs; cargo xtask verify to its end"
     ]
   }
 ]
