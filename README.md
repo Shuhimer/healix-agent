@@ -101,7 +101,8 @@ healix report daily
 | --- | --- |
 | Using it | [User guide](docs/user-guide/README.md), [configuration](docs/user-guide/configuration.md), [dashboard](docs/user-guide/dashboard.md), [한국어 안내](docs/user-guide/ko.md) |
 | Running it | [Operations](docs/operations/README.md), [remote hosts](docs/operations/remote.md), [performance](docs/operations/performance.md), [troubleshooting](docs/troubleshooting/README.md) |
-| Trusting it | [Security](SECURITY.md) |
-| Changing it | [Contributing](CONTRIBUTING.md), [architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [tests](TESTING.md) |
+| Trusting it | [Security](SECURITY.md), [what was tested where](PROGRESS.md) |
+| Changing it | [Contributing](CONTRIBUTING.md), [development guide](docs/development/README.md), [architecture](ARCHITECTURE.md), [decisions](DECISIONS.md), [tests](TESTING.md), [roadmap](ROADMAP.md) |
+| 한국어로 개발 참여 | [참여 방법](docs/development/ko/contributing.md), [구조](docs/development/ko/architecture.md), [개발 안내](docs/development/ko/development.md) |
 
 Apache-2.0

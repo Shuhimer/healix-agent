@@ -1,24 +1,32 @@
 # Roadmap
 
-## 0.1
+All parts of version 0.1 are written: agent, sessions and daemon, operations, remote hosts,
+dashboard, packages. What was shown to work, and where, is in [PROGRESS.md](PROGRESS.md).
 
-| Phase | Content |
-| --- | --- |
-| 0 | Foundations and harness |
-| 1 | Providers, agent, tools, policy |
-| 2 | Sessions, daemon, recovery |
-| 3 | Operations |
-| 4 | Remote hosts |
-| 5 | Dashboard |
-| 6 | Packages, performance, endurance |
+The order says nothing about what comes first, and nobody has taken anything yet. To take something, open an issue
+([how](CONTRIBUTING.md#from-an-idea-to-main)).
 
-State of each: `cargo xtask status` and [PROGRESS.md](PROGRESS.md).
+## For people who use it
 
-## After 0.1
+1. Try it with real models: whether they propose plans, steps and approvals in advance,
+   and how much really comes from the cache (task A-01). Needs a key.
+2. Web search; now only a known address can be read.
+3. A sandbox of the operating system for commands. [SPEC.md](SPEC.md) rules out one of its own
+   so far, so this needs a decision first.
+4. Costs, with prices that the person enters.
+5. Sign-in (OAuth) for MCP servers on the network.
+6. Colors for light terminals; editing keys of vim.
+7. The first line of a conversation shows the version of the daemon. After an update that is
+   the old one until the daemon is restarted, which confuses.
+8. What is still English with a Korean interface: many lines of `healix events`, causes from
+   git and MCP servers, lists of problems in hooks and subagents.
 
-1. Weeks of operation on a real host, and evaluation with real models.
-2. Replace `chrono`, which is no longer maintained.
-3. Signed Windows executables.
-4. SSH from and to Windows hosts in the automatic tests.
-5. System certificate store for mail and WebSocket monitors.
-6. A list of operators on Windows.
+## Inside
+
+1. Replace `chrono`, which is no longer maintained (task P-03).
+2. Tests of the terminal for approval in advance on Windows; they are for Unix only.
+3. SSH between Linux and Windows hosts in the automatic tests.
+4. System certificate store for mail and WebSocket monitors.
+5. A list of operators on Windows.
+6. Signed Windows executables. Needs a certificate.
+7. Weeks of operation on a real host.

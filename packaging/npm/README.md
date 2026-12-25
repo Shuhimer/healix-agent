@@ -20,8 +20,8 @@ Models: OpenAI, Claude, and any server with an OpenAI-compatible API.
 Settings are in a `settings.json` in the format of Claude Code;
 `healix config import` takes yours over.
 
-New versions are installed when you leave the program. `healix update` does it
-at once, `healix config set updates.mode off` switches it off.
+HEALIX tells you about a new version and asks whether to install it. `healix update` does
+it at once, `healix config set updates.mode off` switches it off.
 
 `npm uninstall -g @shuhimer/healix-agent` keeps configuration and data.
 

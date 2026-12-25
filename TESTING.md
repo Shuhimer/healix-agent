@@ -18,10 +18,28 @@ Tests that need something special are `#[ignore]`d with the reason and have a
 command of their own; that command fails if no test ran. The model is always
 the scripted mock, so **no real language model is part of any test**.
 
-## Commands
+## Which tests
 
-`cargo xtask verify` is the gate before a commit. Subjects: see
-`cargo xtask --help`. These change or need something:
+`cargo xtask verify` is the gate before a push: format, lint, all tests, documents. While
+you work, run what fits, or one test by name:
+
+```sh
+cargo test -p healix-agent --test loop file_work     # part of the name
+```
+
+| Changed | Run |
+| --- | --- |
+| `core`, `storage`, a function | `cargo xtask test` |
+| `agent`: loop, tools, policy | `cargo test -p healix-agent` |
+| `providers` | `cargo test -p healix-providers` |
+| `server` | `cargo test -p healix-server`, `cargo xtask test-recovery` |
+| `ops` | `cargo xtask test-operations` |
+| `tui` | `cargo xtask test-dashboard` |
+| `platform` | `cargo xtask test-platform`, and `lint --target x86_64-pc-windows-gnu` |
+| `app`, `client`, texts | `cargo xtask test` and `test-e2e` |
+| Documents, `.harness` | `cargo xtask harness-check` |
+
+These change or need something:
 
 ```sh
 cargo xtask test-remote                      # needs sshd; uses a private one on loopback
