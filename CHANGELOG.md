@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling or pausing queued work prevents a stale dispatch decision from starting it.
+
 ## [0.1.4] - 2026-12-24
 
 Work goes on while nobody is there: approval in advance, and hooks. The agent plans
