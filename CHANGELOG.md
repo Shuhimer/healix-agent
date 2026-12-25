@@ -45,6 +45,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   name that of the daemon while it is still another one.
 - A value in `.mcp.json` with a missing closing brace is not shown in the list of problems; it
   may hold a key.
+- On a busy computer a key could be lost, or the screen stand still until the next key, when a
+  list, a conversation or the dashboard took over from another.
 
 ## [0.1.4] - 2026-12-24
 

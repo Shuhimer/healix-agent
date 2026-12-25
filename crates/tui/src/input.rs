@@ -1,10 +1,12 @@
 //! Keys of the terminal. On Windows a pasted text arrives as single keys, with
 //! Enter for every line, which would send each of them.
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Nobody types this fast, and no held key repeats this fast.
 const GAP: Duration = Duration::from_millis(12);
@@ -17,50 +19,130 @@ const MARKED: Duration = Duration::from_millis(500);
 const START: &str = "[200~";
 const END: &str = "[201~";
 
+/// How long the thread looks for a key before it asks whether it is still
+/// wanted, so the longest time that dropping `Keys` takes.
+const LOOK: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct State {
+    /// A key can be read. The thread does not look again until it is taken.
+    there: bool,
+    failed: Option<io::Error>,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    taken: Condvar,
+    ready: Notify,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn look(&self) {
+        loop {
+            let found = crossterm::event::poll(LOOK);
+            let mut s = self.state();
+            match found {
+                Ok(there) => s.there = there,
+                Err(e) => s.failed = Some(e),
+            }
+            if s.there || s.failed.is_some() {
+                self.ready.notify_one();
+            }
+            while (s.there || s.failed.is_some()) && !s.stop {
+                s = self.taken.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+            if s.stop {
+                return;
+            }
+        }
+    }
+}
+
+/// The keys for somebody who waits for other things as well.
+///
+/// The stream of crossterm wakes its thread when it goes. That wake-up could
+/// arrive together with a key, which then was not noticed until the next one,
+/// or too early, and the thread kept the terminal until a key was pressed.
+/// Here nothing is woken: the thread only looks, and it has ended when this is
+/// gone. What was not taken stays for whoever reads next.
+struct Keys {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
+        Self { shared, thread: Some(std::thread::spawn(move || s.look())) }
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.shared.state().stop = true;
+        self.shared.taken.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Keys {
+    async fn next(&self) -> io::Result<Event> {
+        loop {
+            {
+                let mut s = self.shared.state();
+                let e = match s.failed.take() {
+                    Some(e) => Some(Err(e)),
+                    None if s.there => Some(crossterm::event::read()),
+                    None => None,
+                };
+                if let Some(e) = e {
+                    // Several may have come at once.
+                    s.there = e.is_ok() && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
+                    self.shared.taken.notify_one();
+                    return e;
+                }
+            }
+            self.shared.ready.notified().await;
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Input {
-    /// Only gone while this is dropped.
-    keys: Option<EventStream>,
+    keys: Keys,
     /// Collected and not yet understood. Kept here, because `next` may be
     /// given up at any time.
     held: Vec<Event>,
     ready: VecDeque<Event>,
 }
 
-impl Default for Input {
-    fn default() -> Self {
-        Self { keys: Some(EventStream::new()), held: vec![], ready: VecDeque::new() }
-    }
-}
-
-impl Drop for Input {
-    /// The stream leaves a wake-up behind when it goes. A key that arrives
-    /// together with that is not noticed until the next one, so it is taken out
-    /// here, before anything else is shown that waits for keys.
-    fn drop(&mut self) {
-        self.keys = None;
-        let _ = crossterm::event::poll(Duration::ZERO);
-    }
-}
-
 impl Input {
     pub async fn next(&mut self) -> Option<io::Result<Event>> {
-        let keys = self.keys.as_mut()?;
         if !cfg!(windows) {
-            return keys.next().await;
+            return Some(self.keys.next().await);
         }
         loop {
             if let Some(e) = self.ready.pop_front() {
                 return Some(Ok(e));
             }
             if self.held.is_empty() {
-                match keys.next().await? {
+                match self.keys.next().await {
                     Ok(e) => self.held.push(e),
                     e => return Some(e),
                 }
                 continue;
             }
-            match tokio::time::timeout(patience(&self.held), keys.next()).await {
-                Ok(Some(Ok(e))) => self.held.push(e),
+            match tokio::time::timeout(patience(&self.held), self.keys.next()).await {
+                Ok(Ok(e)) => self.held.push(e),
                 // What was typed before comes first; the stream says it again.
                 _ => self.ready.extend(bundle(std::mem::take(&mut self.held))),
             }
