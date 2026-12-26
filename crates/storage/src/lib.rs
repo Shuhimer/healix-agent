@@ -77,6 +77,17 @@ impl LockedDatabase {
     }
 }
 
+// Hand off the runtime worker before a synchronous writer waits on a
+// process mutex or an external SQLite transaction.
+fn blocking_write<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_inner(path, None)
@@ -131,17 +142,19 @@ impl Db {
 
     /// Run a closure with the connection.
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        self.access.observe(f(&self.writer()).map_err(Into::into))
+        blocking_write(|| self.access.observe(f(&self.writer()).map_err(Into::into)))
     }
 
     /// Run a closure in a write transaction, rolled back on error.
     pub fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self.writer();
-        self.access.transaction(|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            Ok(out)
+        blocking_write(|| {
+            let mut conn = self.writer();
+            self.access.transaction(|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = f(&tx)?;
+                tx.commit()?;
+                Ok(out)
+            })
         })
     }
 

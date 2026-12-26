@@ -757,11 +757,13 @@ impl Runtime {
             Decision::Ask { risk, reason, .. } => Op::of(ctx, tool, args, &a, risk, &reason).await,
         };
         // A guard may have changed since it looked at the call.
-        if self.guard_lost(ctx, &tool.name, &a).await {
-            return no("a hook that has to look at it has changed, so it has to be asked about");
-        }
+        // Cancellation can interrupt the hook read. Report it before interpreting an incomplete guard.
+        let lost = self.guard_lost(ctx, &tool.name, &a).await;
         if ctx.cancel.is_cancelled() {
             return no("cancelled by the operator");
+        }
+        if lost {
+            return no("a hook that has to look at it has changed, so it has to be asked about");
         }
         let grant = match self.covered(ctx, &Caller::of(s), &op, args)? {
             Some(g) if take(&self.db, &g)? => g,
