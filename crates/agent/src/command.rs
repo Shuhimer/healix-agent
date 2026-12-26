@@ -343,7 +343,7 @@ impl Classifier<'_> {
             "cksum" | "b2sum" | "fold"
                 if !args.is_empty() && args.iter().all(|w| w.certain() && !w.text.starts_with('-')) =>
             {
-                read("reads input files")
+                read("read-only")
             }
             "test" | "[" => check(programs::test_reads(args), read("read-only")),
             // `-v` assigns, and some shells compute numbers.
