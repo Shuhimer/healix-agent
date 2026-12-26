@@ -33,6 +33,9 @@ impl Access {
         for _ in 0..3 {
             let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             c.busy_timeout(Duration::from_millis(250))?;
+            // Open the WAL and its shared memory while the original directory
+            // still exists. A later lookup must not bind to a replacement file.
+            c.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
             access.readers.push(Mutex::new(c));
         }
         Ok(access)
