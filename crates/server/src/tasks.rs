@@ -1173,6 +1173,7 @@ impl Server {
     /// Work stopped because another process has the session. What that says of
     /// the task counts.
     fn gone(&self, session: &str, id: &str) {
+        self.hub.invalidate_preview(session);
         lock(&self.questions).remove(session);
         lock(&self.activity).remove(session);
         lock(&self.owned).remove(session);

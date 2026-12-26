@@ -192,6 +192,10 @@ impl Hub {
         let _ = self.previews.send(Piece { answer: Arc::downgrade(token), first, event: Arc::new(event) });
     }
 
+    pub(crate) fn invalidate_preview(&self, session: &str) {
+        lock(&self.answers).remove(session);
+    }
+
     /// Streamed pieces are replaced by the complete message.
     pub fn drop_deltas(&self, session: &str) {
         // Invalidate any previews still queued before publishing a final or reset.
