@@ -364,6 +364,9 @@ const PERMISSION: &str = "permission";
 const PLANNING: &str = "\nplanning: ";
 
 fn title_below(dir: &str) -> String {
+    if dir.starts_with("./rules/") {
+        return format!("Rule for matching files ({})", &healix_core::sha256_hex(dir)[..12]);
+    }
     format!("Instructions for files in {dir}/")
 }
 
