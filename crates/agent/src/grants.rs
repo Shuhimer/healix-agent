@@ -219,7 +219,10 @@ impl Op {
         };
         // Any of these can make something else of a harmless command.
         let bare = runs && ["env", "stdin", "input"].into_iter().all(empty);
-        let cwd = normalize(&opt(args, "cwd").map_or_else(|| ws.clone(), |d| ctx.path(d)));
+        // Nothing looks at another computer before somebody has agreed.
+        let far = |p: &Path| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(ws);
+        let cwd = opt(args, "cwd").map_or_else(|| ws.clone(), |d| ctx.path(d));
+        let cwd = if far(&cwd) { cwd } else { normalize(&cwd) };
         let script = a.script.as_deref().map(str::trim);
         let hidden = script.is_some_and(|s| s.contains(['$', '<', '`']));
         let posix = script.is_some() && crate::tools::shell_kind(args, ctx) == Some(ShellKind::Posix);
@@ -228,7 +231,10 @@ impl Op {
         let files = match runs && risk >= Risk::R3 {
             true => {
                 let paths = named_files(ctx, a, &cwd, risk >= Risk::R4 || hidden);
-                aside(LIMIT, "compare", ws, move || contents(paths)).await.flatten()
+                match paths.iter().any(|p| far(p)) {
+                    true => None,
+                    false => aside(LIMIT, "compare", ws, move || contents(paths)).await.flatten(),
+                }
             }
             false => Some(String::new()),
         };

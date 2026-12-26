@@ -244,6 +244,7 @@ impl Mcp {
         for name in probe.scrubbed_names() {
             cmd.env_remove(name);
         }
+        cmd.envs(healix_platform::shell::only_from_path());
         for (k, v) in &cfg.env {
             cmd.env(k, value(v)?);
         }

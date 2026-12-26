@@ -38,6 +38,9 @@ pub fn run(argv: &[String], input: &str, spec: &ExecSpec, cancel: &CancellationT
         cmd.env(k, v);
     }
     cmd.env(healix_core::brand::env_name(healix_core::brand::AGENT_CHILD_SUFFIX), "1");
+    if let Some((k, v)) = crate::shell::only_from_path() {
+        cmd.env(k, v);
+    }
     cmd.env("TERM", "xterm");
     // The slave has to be closed here, or the output never ends.
     let mut child = {

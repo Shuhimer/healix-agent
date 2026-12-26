@@ -1,7 +1,7 @@
 //! Operations as tools of the agent. The same functions serve operators; here
 //! the policy judges each call first.
 use crate::check::Check;
-use crate::{Ops, incident, notify, text};
+use crate::{Maker, Ops, incident, maker, notify, text};
 use anyhow::{Context, Result, bail};
 use healix_agent::policy::{Assessment, Risk};
 use healix_agent::tool::{Tool, ToolCtx, ToolOutput, s};
@@ -9,35 +9,73 @@ use healix_agent::tools::{assess_exec, assess_shell};
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
-/// What a monitor would do every time it runs.
-fn assess_check(check: &Value, c: &ToolCtx) -> Assessment {
+/// What a monitor would do every time it runs, as the call of a tool that does
+/// the same.
+fn assess_check(check: &Value, c: &ToolCtx) -> (&'static str, Assessment) {
     let parsed: Result<Check, _> = serde_json::from_value(check.clone());
-    let argv = |v: &[String]| {
-        let a = json!({"program": v.first().cloned().unwrap_or_default(), "args": v.get(1..).unwrap_or_default()});
-        assess_exec(&a, c)
+    let argv = |v: &[String], cwd: &str| {
+        let mut a = json!({"program": v.first().cloned().unwrap_or_default(), "args": v.get(1..).unwrap_or_default()});
+        if !cwd.is_empty() {
+            a["cwd"] = json!(cwd);
+        }
+        ("exec", assess_exec(&a, c))
     };
+    let network = |address: &str, host: Option<String>, sends: bool| {
+        let a = Assessment::new(if sends { Risk::R3 } else { Risk::R1 }, address);
+        let a = if sends { a.because("sends data to another system") } else { a };
+        let tool = if sends { "http_request" } else { "web_fetch" };
+        (tool, a.target(host.unwrap_or_default().trim_matches(['[', ']'])))
+    };
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from));
     match parsed {
-        Ok(Check::Command { command, shell, .. }) => {
+        Ok(Check::Command { command, shell, cwd }) => {
             if shell.is_empty() {
-                argv(&command)
-            } else {
-                assess_shell(&json!({"command": shell}), c)
+                return argv(&command, &cwd);
             }
+            let mut a = json!({"command": shell});
+            if !cwd.is_empty() {
+                a["cwd"] = json!(cwd);
+            }
+            ("shell", assess_shell(&a, c))
         }
-        Ok(Check::Stream { command, .. }) => argv(&command),
+        Ok(Check::Stream { command, cwd, .. }) => argv(&command, &cwd),
         Ok(Check::File { path } | Check::Log { path }) => {
-            Assessment::new(Risk::R0, path.display().to_string()).reads(c.path(&path.to_string_lossy()))
+            let p = path.to_string_lossy();
+            ("read", Assessment::new(Risk::R0, p.clone()).reads(c.path(&p)))
         }
-        Ok(Check::Agent { .. }) => Assessment::new(Risk::R2, "agent prompt").because("starts the agent unattended"),
-        Ok(k) => Assessment::new(Risk::R0, k.target()),
+        Ok(Check::Agent { cwd, .. }) => (
+            "monitor_create",
+            elsewhere(Assessment::new(Risk::R2, "agent prompt").because("starts the agent unattended"), &cwd, c),
+        ),
+        Ok(Check::Http { url, .. }) => network(&url, host(&url), false),
+        Ok(Check::Websocket { url, send, .. }) => network(&url, host(&url), send.is_some()),
+        Ok(Check::Tcp { address }) => network(&address, address.rsplit_once(':').map(|a| a.0.into()), false),
+        Ok(k) => ("monitor_create", Assessment::new(Risk::R0, k.target())),
         // Refused when it runs; nothing to judge.
-        Err(_) => Assessment::new(Risk::R1, "invalid check"),
+        Err(_) => ("monitor_create", Assessment::new(Risk::R1, "invalid check")),
     }
 }
 
+/// Another directory has other rules, or none.
+fn elsewhere(a: Assessment, cwd: &str, c: &ToolCtx) -> Assessment {
+    if cwd.is_empty() || maker::same_dir(&c.path(cwd), &c.session.workspace) {
+        return a;
+    }
+    Assessment { risk: a.risk.max(Risk::R3), ..a.because("starts the agent in another directory") }
+}
+
 fn assess_monitor(a: &Value, c: &ToolCtx, verb: &str) -> Assessment {
-    let mut r = if a["check"].is_object() { assess_check(&a["check"], c) } else { Assessment::new(Risk::R1, "") };
-    r.risk = r.risk.max(Risk::R1);
+    let mut r = Assessment::new(Risk::R1, "");
+    if a["check"].is_object() {
+        let (tool, inner) = assess_check(&a["check"], c);
+        r.risk = r.risk.max(inner.risk);
+        r.summary = inner.summary.clone();
+        r.reason = inner.reason.clone();
+        // It also runs under the rules for the tool that does the same.
+        if !matches!(tool, "monitor_create") {
+            r.inner = Some(Box::new((tool.into(), inner)));
+        }
+    }
     if a["remediate"].is_string() || a["on_event"] == "investigate" {
         r.risk = r.risk.max(Risk::R2);
         r.reason = "leads to unattended work".into();
@@ -46,6 +84,13 @@ fn assess_monitor(a: &Value, c: &ToolCtx, verb: &str) -> Assessment {
     // Allowing one monitor says nothing about the next.
     r.scope = None;
     r.mutating(true)
+}
+
+fn assess_schedule(a: &Value, c: &ToolCtx, verb: &str) -> Assessment {
+    let action = &a["action"];
+    let risk = if action["type"] == "report" { Risk::R1 } else { Risk::R2 };
+    let r = Assessment::new(risk, format!("{verb} {}: {action}", s(a, "name"))).because("runs unattended");
+    elsewhere(r, s(action, "cwd"), c).mutating(true)
 }
 
 /// The model must not claim that something runs when nothing runs it.
@@ -104,23 +149,28 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             let w = w.clone();
             async move {
                 let o = up(&w)?;
-                let v = o.create_monitor(&a, &c.actor(), Some(&c.session.id))?;
+                let v = o.create_monitor_as(&a, &c.actor(), Some(&c.session.id), Some(Maker::of(&c)))?;
                 Ok(stored(&o, &v))
             }
         }),
     );
-    let w = ops();
+    let (w, of) = (ops(), ops());
     r.add(
         Tool::new("monitoring", "monitor_update", "Change fields of a monitor.", with(&name, &optional))
-            .assess(|a, c| {
-                let mut r = assess_monitor(a, c, "change");
+            .assess(move |a, c| {
+                // Everything that it does then, and not only what changes.
+                let all = of.upgrade().and_then(|o| o.changed_monitor(s(a, "name"), a, &c.actor()));
+                let mut r = assess_monitor(all.as_ref().unwrap_or(a), c, "change");
                 r.risk = r.risk.max(Risk::R2);
                 r
             })
             .output("JSON monitor")
             .run(move |a, c| {
                 let w = w.clone();
-                async move { Ok(ToolOutput::json(&up(&w)?.update_monitor(s(&a, "name"), &a, &c.actor())?)) }
+                async move {
+                    let v = up(&w)?.update_monitor_as(s(&a, "name"), &a, &c.actor(), Some(Maker::of(&c)))?;
+                    Ok(ToolOutput::json(&v))
+                }
             }),
     );
     let w = ops();
@@ -194,13 +244,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
     let when = json!({"type": "object", "description": "One of {cron:\"0 9 * * 1-5\"}, {every_secs:3600}, {at:\"2030-01-31T09:00:00+09:00\"}"});
     let action = json!({"type": "object", "description": "{type:prompt, prompt, session?, cwd?} or {type:report, kind:daily|weekly|monthly|resources|activity} or {type:remediation, action}",
         "properties": {"type": {"type": "string", "enum": ["prompt", "report", "remediation"]}}, "required": ["type"]});
-    let assess = |a: &Value, c: &ToolCtx| {
-        let risk = if a["action"]["type"] == "report" { Risk::R1 } else { Risk::R2 };
-        let _ = c;
-        Assessment::new(risk, format!("schedule {}: {}", s(a, "name"), a["action"]))
-            .because("runs unattended")
-            .mutating(true)
-    };
+    let assess = |a: &Value, c: &ToolCtx| assess_schedule(a, c, "schedule");
     let schedule = json!({"when": when, "action": action, "timezone?": {"type": "string", "description": "IANA name; UTC by default"},
         "misfire?": {"type": "string", "enum": ["skip", "once"]}, "retries?": {"type": "integer", "minimum": 0, "maximum": 10}, "expires_at?": string});
     let w = ops();
@@ -217,7 +261,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             let w = w.clone();
             async move {
                 let o = up(&w)?;
-                let v = o.create_schedule(&a, &c.actor())?;
+                let v = o.create_schedule_as(&a, &c.actor(), Some(Maker::of(&c)))?;
                 Ok(stored(&o, &v))
             }
         }),
@@ -230,8 +274,11 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             "Replace the definition of a schedule, or switch it on or off.",
             with(&name, &json!({"spec?": {"type": "object"}, "enabled?": {"type": "boolean"}})),
         )
-        .assess(|a, _| {
-            Assessment::new(Risk::R2, format!("change schedule {}", s(a, "name"))).because("runs unattended")
+        .assess(|a, c| {
+            let mut r = assess_schedule(&a["spec"], c, "change schedule");
+            r.risk = r.risk.max(Risk::R2);
+            r.summary = format!("change schedule {}: {}", s(a, "name"), a["spec"]["action"]);
+            r
         })
         .run(move |a, c| {
             let w = w.clone();
@@ -239,10 +286,10 @@ pub(crate) fn register(ops: &Arc<Ops>) {
                 let (o, n, by) = (up(&w)?, s(&a, "name"), c.actor());
                 let mut v = Value::Null;
                 if a["spec"].is_object() {
-                    v = o.update_schedule(n, &a["spec"], &by)?;
+                    v = o.update_schedule_as(n, &a["spec"], &by, Some(Maker::of(&c)))?;
                 }
                 if let Some(on) = a["enabled"].as_bool() {
-                    v = o.enable_schedule(n, on, &by)?;
+                    v = o.enable_schedule_as(n, on, &by, Some(Maker::of(&c)))?;
                 }
                 if v.is_null() {
                     bail!("give spec or enabled");
@@ -363,7 +410,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             let w = w.clone();
             async move {
                 let i = a["incident"].as_str().map(String::from).or(c.session.incident.clone());
-                let v = up(&w)?.remediate(s(&a, "action"), i.as_deref(), &c.actor()).await?;
+                let v = up(&w)?.remediate_as(s(&a, "action"), i.as_deref(), &c.actor(), Some(&Maker::of(&c))).await?;
                 let ok = v["state"] == "succeeded";
                 Ok(ToolOutput { untrusted: true, ..ToolOutput::json(&v) }.error(!ok))
             }

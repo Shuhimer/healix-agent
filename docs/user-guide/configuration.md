@@ -108,6 +108,16 @@ Differences that make it stricter:
   cannot be taken apart, for example one with `$(...)` or a redirection into a
   file, asks.
 - An `ask` rule asks every time.
+- A command that reads a file whose name is not known beforehand (`cat $FILE`), or everything below a directory
+  with closed files, asks in spite of a rule. For `xargs`, the rule has to end with `*`, because more words follow.
+
+What only reads runs without a rule and without a question. Programs that can also write or start
+something, such as `sort`, `find`, `sed`, `git` or `curl`, do so only with options that are known to
+be harmless. All words have to be certain: write `"$HOME/x"` in quotes, and patterns for a program in quotes as well
+(`find . -name '*.rs'`). A pattern such as `*.x` asks if a file has a name that begins with `-`: write `./*.x` then. If a command asks
+although it only reads, allow it with a rule. `curl -L` asks, because a redirect can lead anywhere, and
+`curl` does not check to which address a name belongs; `web_fetch` does both without a question. What a monitor of the agent runs or opens needs the same permission as the command or
+address itself; a rule for `monitor_create` alone is not enough.
 
 `deny` and `ask` also find commands inside others (`sudo`, `env`, `bash -c`),
 and files that a command names. That catches mistakes, not intent: a program

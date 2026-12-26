@@ -44,13 +44,21 @@ pub fn news() -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
-/// `1.2.3` or `1.2.3-rc.1`, for comparing.
-fn parse(v: &str) -> Option<([u64; 3], bool, &str)> {
+/// A part of `rc.1`. Numbers come before words.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Part<'a> {
+    Number(u64),
+    Word(&'a str),
+}
+
+/// `1.2.3` or `1.2.3-rc.1`, for comparing as npm does.
+fn parse(v: &str) -> Option<([u64; 3], bool, Vec<Part<'_>>)> {
     let (n, pre) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
     let mut it = n.split('.').map(|p| p.parse().ok());
     let n = [it.next()??, it.next()??, it.next()??];
+    let part = |p| str::parse(p).map_or(Part::Word(p), Part::Number);
     // A finished version is newer than its candidates.
-    it.next().is_none().then_some((n, pre.is_empty(), pre))
+    it.next().is_none().then(|| (n, pre.is_empty(), pre.split('.').map(part).collect()))
 }
 pub fn newer(a: &str, than: &str) -> bool {
     matches!((parse(a), parse(than)), (Some(a), Some(b)) if a > b)
@@ -404,10 +412,19 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
         let how = how.with_context(|| app.lang.tf("update.service_of_machine", &args))?;
         let mut then = home(app)?;
         then.extend(how.iter().map(ToString::to_string));
-        crate::daemon::stop_of(app, by).await?;
         request["then"] = json!(then);
     }
+    // Before the daemon stops, because the launcher starts it again.
     npm.request(&request)?;
+    if running
+        && restart
+        && let Err(e) = crate::daemon::stop_of(app, by).await
+    {
+        if app.daemon_running().await {
+            let _ = std::fs::remove_file(&npm.request);
+        }
+        return Err(e);
+    }
     app.say(&said, &app.lang.tf("update.installing", &args));
     if running && !restart {
         eprintln!("{}", view::yellow(&app.lang.tf("update.daemon_old", &args)));
@@ -424,7 +441,14 @@ mod tests {
 
     #[test]
     fn versions_are_compared_as_numbers() {
-        for (a, b) in [("0.10.0", "0.9.9"), ("1.0.0", "1.0.0-rc.2"), ("1.0.1-rc.1", "1.0.0"), ("2.0.0", "1.9.9")] {
+        for (a, b) in [
+            ("0.10.0", "0.9.9"),
+            ("1.0.0", "1.0.0-rc.2"),
+            ("1.0.1-rc.1", "1.0.0"),
+            ("2.0.0", "1.9.9"),
+            ("1.0.0-rc.10", "1.0.0-rc.2"),
+            ("1.0.0-rc.1", "1.0.0-rc"),
+        ] {
             assert!(newer(a, b) && !newer(b, a), "{a} {b}");
         }
         assert!(!newer("1.0.0", "1.0.0"));

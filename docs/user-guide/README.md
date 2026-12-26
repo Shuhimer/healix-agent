@@ -413,6 +413,10 @@ Each scheduled prompt has its own session. Changing the working directory
 starts a fresh session on the next run and leaves the earlier conversation
 intact. Use `--session NAME` to continue a specific session instead.
 
+A schedule or monitor that the agent makes in a conversation has no more rights than that
+conversation: the same permission and tools at most, in the same workspace. If you change it yourself,
+these limits end.
+
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
 starts an agent session on the incident. A problem that lasts is investigated again
 only when it gets worse or after growing pauses, at most five times. P0 and P1 are

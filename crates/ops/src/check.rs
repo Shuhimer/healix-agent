@@ -32,6 +32,8 @@ pub enum Check {
         /// No output for this long is a failure of the monitor.
         #[serde(default)]
         silent_secs: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        cwd: String,
     },
     /// Fails unless a process with this name or command line exists.
     Process {
@@ -189,16 +191,18 @@ impl Check {
     }
 
     /// Look once. `state` carries what must be remembered between looks.
-    /// `origin` applies the network rules and the sandbox of the agent.
+    /// `origin` applies the network rules and the sandbox of the agent. A
+    /// command without a directory of its own runs in `dir`.
     pub async fn look(
         &self,
         rt: &Runtime,
         state: &mut Value,
         limit: Duration,
         origin: Option<&Origin>,
+        dir: &Path,
         cancel: &CancellationToken,
     ) -> Outcome {
-        let work = self.look_inner(rt, state, limit, origin, cancel);
+        let work = self.look_inner(rt, state, limit, origin, dir, cancel);
         match tokio::time::timeout(limit + Duration::from_secs(5), work).await {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => Outcome::Broken(format!("{e:#}")),
@@ -212,6 +216,7 @@ impl Check {
         state: &mut Value,
         limit: Duration,
         origin: Option<&Origin>,
+        dir: &Path,
         cancel: &CancellationToken,
     ) -> Result<Outcome> {
         use Outcome::*;
@@ -222,7 +227,7 @@ impl Check {
                 } else {
                     ExecSpec::from_argv(command)?
                 };
-                let dir = if cwd.is_empty() { rt.paths.data_dir.clone() } else { PathBuf::from(cwd) };
+                let dir = if cwd.is_empty() { dir.to_path_buf() } else { PathBuf::from(cwd) };
                 spec = rt.limit(spec, &dir, Some(limit.as_secs().max(1)));
                 if let Some(o) = origin {
                     spec = rt.confine_later(spec, o)?;
@@ -325,15 +330,21 @@ impl Check {
             }
             Self::Tcp { address } => {
                 let start = std::time::Instant::now();
-                match tokio::time::timeout(limit, tokio::net::TcpStream::connect(address)).await {
+                let connect = async {
+                    match origin {
+                        Some(_) => connect_checked(rt, address).await,
+                        None => Ok(tokio::net::TcpStream::connect(address).await?),
+                    }
+                };
+                match tokio::time::timeout(limit, connect).await {
                     Ok(Ok(_)) => Healthy(format!("connected in {} ms", start.elapsed().as_millis())),
-                    Ok(Err(e)) => Problem(e.to_string()),
+                    Ok(Err(e)) => Problem(format!("{e:#}")),
                     Err(_) => Problem(format!("no connection within {}s", limit.as_secs())),
                 }
             }
             Self::Websocket { url, send, contains, .. } => {
                 let answer = async {
-                    let mut ws = websocket(url, send.as_deref()).await?;
+                    let mut ws = websocket(url, send.as_deref(), origin.map(|_| rt)).await?;
                     let Some(want) = contains else { return anyhow::Ok("connected".to_string()) };
                     while let Some(m) = ws.next().await {
                         if m?.to_text().is_ok_and(|t| t.contains(want.as_str())) {
@@ -376,9 +387,28 @@ impl Check {
 
 pub type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub async fn websocket(url: &str, send: Option<&str>) -> Result<WebSocket> {
+/// Connect only to an address that the policy allows, and to the same one that
+/// was looked at.
+async fn connect_checked(rt: &Runtime, address: &str) -> Result<tokio::net::TcpStream> {
+    let (host, port) = address.rsplit_once(':').context(Said::new("e.the_address_must_be_host_port"))?;
+    let host = host.trim_matches(['[', ']']);
+    let addrs = healix_agent::tools::checked_addrs(&rt.config, host, port.parse()?).await?;
+    let addrs = addrs.with_context(|| format!("cannot resolve {host}"))?;
+    Ok(tokio::net::TcpStream::connect(&addrs[..]).await?)
+}
+
+/// `rules`: those for the network apply, because an agent chose the address.
+pub async fn websocket(url: &str, send: Option<&str>, rules: Option<&Runtime>) -> Result<WebSocket> {
     healix_providers::ensure_tls();
-    let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let (mut ws, _) = match rules {
+        None => tokio_tungstenite::connect_async(url).await?,
+        Some(rt) => {
+            let u = reqwest::Url::parse(url)?;
+            let host = u.host_str().with_context(|| format!("{url}: no host"))?;
+            let tcp = connect_checked(rt, &format!("{host}:{}", u.port_or_known_default().unwrap_or(80))).await?;
+            tokio_tungstenite::client_async_tls(url, tcp).await?
+        }
+    };
     if let Some(s) = send {
         ws.send(tokio_tungstenite::tungstenite::Message::text(s)).await?;
     }

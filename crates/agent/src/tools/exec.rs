@@ -1,4 +1,5 @@
-use crate::command::Classifier;
+use super::named::{Named, named};
+use crate::command::{Classifier, Script, Word};
 use crate::policy::{Assessment, Risk};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
 use anyhow::{Context, Result};
@@ -32,40 +33,50 @@ pub fn as_meant(name: &mut String, args: &mut Value, has: impl Fn(&str) -> bool)
 
 fn classifier(c: &ToolCtx) -> Classifier<'_> {
     let p = &c.rt.config.policy;
-    Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() }
+    Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() || !p.allow_private_hosts }
 }
 
-/// Turn a classification into an assessment, and check path-like arguments
-/// against the denied list. The latter is a convenience for the operator, not
-/// a guarantee: a program can open any file its user may open.
-fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, words: &[String], scope: String) -> Assessment {
+/// Turn a classification into an assessment, and check the files that the
+/// words name. `known`: the commands are certainly all that it does.
+fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, n: Named, scope: String, known: bool) -> Assessment {
+    let analyzed = known && n.ask.is_none();
+    let (risk, why) = match n.ask {
+        Some(ask) if risk < Risk::R3 => (Risk::R3, ask),
+        _ => (risk, why),
+    };
     let mut a = Assessment::new(risk, shown).mutating(risk >= Risk::R2).because(why).scope(scope);
-    for w in words {
-        let w = w.split_once('=').filter(|_| w.starts_with('-')).map_or(w.as_str(), |(_, v)| v);
-        if !w.is_empty() && !w.starts_with('-') && !w.contains("://") {
-            a.mentions.push(c.path(w));
-        }
-        if w.contains(['/', '\\']) && !w.contains("://") {
-            a.reads.push(c.path(w));
-        }
-    }
+    // For a rule, a word of a command can mean a file of the workspace.
+    a.mentions = n.mentions.into_iter().collect();
+    a.analyzed = analyzed;
+    a.reads = n.reads.into_iter().filter(|p| *p != c.session.workspace).collect();
     a
 }
 
 pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
-    let v = classifier(c).argv(prog, &args);
+    let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
+    let read = Script { commands: vec![words], ..Default::default() };
+    let v = with_input(a, &read, classifier(c).argv(prog, &args));
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
     let commands = vec![(v.0, command)];
-    let x = assess(c, with_env(a, v), shown, &args, format!("exec:{prog}"));
-    Assessment { commands, analyzed: !has_env(a), ..x }
+    let n = named(c, opt(a, "cwd"), &read, &[]);
+    let x = assess(c, with_env(a, v), shown, n, format!("exec:{prog}"), !has_env(a));
+    Assessment { commands, ..x }
 }
 
 /// Extra environment variables can change what a harmless program does.
 fn with_env(a: &Value, v: (Risk, String)) -> (Risk, String) {
     if has_env(a) && v.0 < Risk::R3 {
         return (Risk::R3, "sets environment variables".into());
+    }
+    v
+}
+
+/// The input can name files as well.
+fn with_input(a: &Value, read: &Script, v: (Risk, String)) -> (Risk, String) {
+    if opt(a, "stdin").is_some() && v.0 < Risk::R3 && crate::command::reads_listed(&read.commands) {
+        return (Risk::R3, "xargs: which files it is given is not known".into());
     }
     v
 }
@@ -96,16 +107,34 @@ pub fn shell_kind(a: &Value, c: &ToolCtx) -> Option<healix_platform::shell::Shel
 
 pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let script = s(a, "command");
-    let (v, (commands, analyzed)) = match pick_shell(c, a) {
-        Ok(sh) => (classifier(c).script(sh.kind, script), classifier(c).parts(sh.kind, script)),
+    let kind = pick_shell(c, a).map(|s| s.kind);
+    let mut read = kind.as_ref().map(|k| crate::command::read(*k, script)).unwrap_or_default();
+    let raw: Vec<Vec<String>> = script
+        .split(['|', ';', '&', '\r', '\n', '(', ')', '{', '}', '`'])
+        .map(|c| c.split(|c: char| c.is_whitespace() || "'\"<>".contains(c)))
+        .map(|c| c.filter(|w| !w.is_empty()).map(String::from).collect())
+        .collect();
+    let n = named(c, opt(a, "cwd"), &read, &raw);
+    for (command, word) in &n.settled {
+        read.commands[*command][*word].open = false;
+    }
+    for (command, word) in &n.literal {
+        let w = &mut read.commands[*command][*word];
+        (w.glob, w.many, w.open) = (false, false, false);
+    }
+    for (command, word) in &n.whole {
+        read.commands[*command][*word].place = false;
+    }
+    let (v, (commands, analyzed)) = match &kind {
+        Ok(k) => (classifier(c).script_read(*k, script, &read), classifier(c).parts(*k, script, &read)),
         Err(e) => ((Risk::R3, e.to_string()), Default::default()),
     };
-    let words: Vec<String> =
-        script.split(|c: char| c.is_whitespace() || "'\"|;&<>()".contains(c)).map(String::from).collect();
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
-    let x = assess(c, with_env(a, v), script.replace('\n', "; "), &words, scope);
-    Assessment { commands, analyzed: analyzed && !has_env(a), script: Some(script.into()), ..x }
+    let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
+    let x =
+        assess(c, with_env(a, with_input(a, &read, v)), script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
+    Assessment { commands, script: Some(script.into()), ..x }
 }
 
 fn render(o: &ExecOutput) -> ToolOutput {
@@ -164,6 +193,35 @@ async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
     Ok(with_note(c, render(&out), !out.success()))
 }
 
+/// Whether a process belongs to this session or to one below it.
+fn is_own(c: &ToolCtx, owner: &str) -> bool {
+    let mut id = owner.to_string();
+    // Nobody nests sessions so deep.
+    for _ in 0..32 {
+        if id == c.session.id {
+            return true;
+        }
+        match c.rt.sessions.get(&id).ok().and_then(|s| s.parent_id) {
+            Some(up) => id = up,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// What this session started needs no approval. An id that nobody has does
+/// nothing.
+fn of_process(a: &Value, c: &ToolCtx, what: &str, risk: Risk) -> Assessment {
+    let id = s(a, "id");
+    let shown = format!("{what} {}", if id.is_empty() { "all processes" } else { id });
+    match c.rt.procs.status(id) {
+        Ok(p) if !is_own(c, &p.owner) => {
+            Assessment::new(Risk::R3, format!("{shown}: {}", p.command)).because("another session started this process")
+        }
+        _ => Assessment::new(risk, shown),
+    }
+}
+
 pub fn tools() -> Vec<Tool> {
     let cwd = json!({"type": "string", "description": "Working directory, default the workspace"});
     let env = json!({"type": "object", "additionalProperties": {"type": "string"}});
@@ -210,13 +268,17 @@ pub fn tools() -> Vec<Tool> {
             let label = assess_exec(&a, &c).summary;
             Ok(ToolOutput::json(&c.rt.procs.start(spec, &label, &c.session.id, c.rt.config.execution.max_background)?))
         }),
-        Tool::new("execution", "process_status", "Status of one background process, or of all.", json!({"id?": {"type": "string"}}))
+        Tool::new("execution", "process_status", "Status of one background process, or of all that this session and its subagents started.", json!({"id?": {"type": "string"}}))
             .core()
             .output("JSON")
+            .assess(|a, c| of_process(a, c, "status of", Risk::R0))
             .run(|a, c| async move {
                 Ok(match opt(&a, "id") {
                     Some(id) => ToolOutput::json(&c.rt.procs.status(id)?),
-                    None => ToolOutput::json(&c.rt.procs.list()),
+                    None => {
+                        let all = c.rt.procs.list();
+                        ToolOutput::json(&all.into_iter().filter(|p| is_own(&c, &p.owner)).collect::<Vec<_>>())
+                    }
                 })
             }),
         Tool::new(
@@ -226,6 +288,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .core()
         .output("output text and the next offset")
+        .assess(|a, c| of_process(a, c, "output of", Risk::R0))
         .run(|a, c| async move {
             let (id, since) = (s(&a, "id"), a["since"].as_u64().unwrap_or(0));
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
@@ -244,8 +307,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new("execution", "process_stop", "Stop a background process that process_start created, with all its children.", json!({"id": {"type": "string"}}))
             .core()
             .output("JSON")
-            // It can only stop what this agent started, so no approval is needed.
-            .assess(|a, _| Assessment::new(Risk::R1, format!("stop {}", s(a, "id"))).mutating(true))
+            .assess(|a, c| of_process(a, c, "stop", Risk::R1).mutating(true))
             .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.procs.stop(s(&a, "id")).await?)) }),
         Tool::new(
             "execution", "terminal", "Run a program that needs a terminal, sending it the given input. Returns the screen text.",

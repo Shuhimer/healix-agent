@@ -73,6 +73,9 @@ pub struct Assessment {
     pub lasting: bool,
     /// The host, agent or skill that the call is about.
     pub target: Option<String>,
+    /// What the call has done later, as the call of another tool. All that
+    /// holds for that one holds for this one too.
+    pub inner: Option<Box<(String, Assessment)>>,
 }
 
 impl Assessment {
@@ -91,6 +94,7 @@ impl Assessment {
             mentions: vec![],
             lasting: false,
             target: None,
+            inner: None,
         }
     }
     pub fn mutating(mut self, yes: bool) -> Self {
@@ -340,6 +344,12 @@ impl PolicyEngine {
             || self.denied.is_match(&slashed)
             || familiar_path(&p).is_some_and(|p| self.denied.is_match(p))
             || self.is_secret_store(&p)
+            || is_of_a_process(&p)
+    }
+
+    /// The same for one of many files that were found. `p` has no links.
+    pub(crate) fn found_denied(&self, p: &Path, rules: &Rules) -> bool {
+        self.denied.is_match(p) || is_of_a_process(p) || rules.read_denied(p)
     }
 
     /// Configuration and state directories. Artifacts and logs may be read.
@@ -368,6 +378,23 @@ impl PolicyEngine {
     }
 
     pub fn decide(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
+        let d = self.decide_one(tool, a, profile, workspace);
+        let Some(inner) = &a.inner else { return d };
+        // Whatever is stricter.
+        match (d, self.decide(&inner.0, &inner.1, profile, workspace)) {
+            (d @ Decision::Deny { .. }, _) | (_, d @ Decision::Deny { .. }) => d,
+            (
+                Decision::Ask { risk, reason, always },
+                Decision::Ask { risk: inner_risk, reason: inner_reason, always: inner_always },
+            ) => {
+                let reason = if inner_always || inner_risk >= risk { inner_reason } else { reason };
+                Decision::Ask { risk: risk.max(inner_risk), reason, always: always || inner_always }
+            }
+            (d @ Decision::Ask { .. }, _) | (_, d) => d,
+        }
+    }
+
+    fn decide_one(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
         let deny = |reason: String| Decision::Deny { reason };
         if !self.tool_available(tool) {
             return deny(format!("tool {tool} is disabled by the operator"));
@@ -378,6 +405,19 @@ impl PolicyEngine {
         if a.risk >= Risk::R5 {
             return deny(format!("forbidden: {}", a.reason));
         }
+        let command = !a.commands.is_empty() || a.script.is_some();
+        // Before anything looks for the file: that alone sends the name of the
+        // user to the other computer.
+        let remote =
+            |p: &&PathBuf| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace);
+        if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
+            let closed = self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.closes(p));
+            if closed || self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
+                return deny(format!("{} is on the denied path list", p.display()));
+            }
+            let reason = "a file on another computer".into();
+            return Decision::Ask { risk: a.risk.max(Risk::R3), reason, always: false };
+        }
         for p in a.reads.iter().chain(&a.writes) {
             if self.path_denied(p) {
                 return deny(format!("{} is on the denied path list", p.display()));
@@ -386,6 +426,11 @@ impl PolicyEngine {
         let ws = normalize(workspace);
         let mut risk = a.risk;
         let mut reason = a.reason.clone();
+        // For commands this was looked at with what they do with their files.
+        if !command && a.reads.iter().any(|p| is_device(p)) {
+            risk = risk.max(Risk::R3);
+            reason = "reads a device".into();
+        }
         let allowed = self.work_places(ws);
         for p in a.writes.iter().map(|p| normalize(p)) {
             if self.is_protected(&p) {
@@ -413,7 +458,6 @@ impl PolicyEngine {
         }
         // Before anybody is asked about a command that would not run. Where a
         // command may have put a link, the workspace is not what it was either.
-        let command = !a.commands.is_empty() || a.script.is_some();
         if command || !a.writes.is_empty() {
             let refused = match self.sandbox_with(Some(&rules.sandbox)) {
                 Ok(Sandbox::On(_, t)) => self.limits(&t, Some(workspace)).err(),
@@ -431,6 +475,16 @@ impl PolicyEngine {
         if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
             let reason = "changes the settings of an agent".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+        }
+        // The next command that only reads would run what these name.
+        if !a.writes.is_empty() {
+            let mut dirs = rules::git_dirs(workspace);
+            dirs.extend(rules::git_named(workspace));
+            let own = |p: &Path| rules::is_git_file(p) || dirs.iter().any(|d| is_under(p, d));
+            if a.writes.iter().any(|p| own(&normalize(p)) || own(p)) {
+                let reason = "changes the settings, hooks or state of git".into();
+                return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
+            }
         }
         if crate::project_hooks::touches(&self.db, workspace, a) {
             let reason = "changes what a hook runs".into();
@@ -455,6 +509,35 @@ impl PolicyEngine {
             Profile::Autonomous => ask(),
         }
     }
+}
+
+/// The environment or the memory of a program, also of a thread of it. That
+/// of the daemon has what no program that it starts is given.
+fn is_of_a_process(p: &Path) -> bool {
+    let mut names = p.components().rev().map(|c| c.as_os_str().to_string_lossy());
+    let what = names.next().unwrap_or_default();
+    cfg!(target_os = "linux") && matches!(&*what, "environ" | "mem") && p.starts_with("/proc") && names.count() >= 3
+}
+
+/// Whether reading a file asks a device, such as a disk or the memory. Some
+/// show what no file does, others act when they are opened.
+pub(crate) fn is_device(p: &Path) -> bool {
+    const PLAIN: &[&str] = &["null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd"];
+    let plain = |p: &Path| {
+        let first = p.strip_prefix("/dev").ok().and_then(|p| p.components().next());
+        first.is_some_and(|n| PLAIN.iter().any(|x| n.as_os_str() == *x))
+    };
+    if cfg!(windows) || p.components().any(|c| c == Component::ParentDir) || !plain(p) {
+        let real = normalize(p);
+        if ["/proc/kcore", "/proc/kmsg"].iter().any(|k| real == Path::new(k)) {
+            return true;
+        }
+        let kind = std::fs::metadata(&real).ok().map(|m| m.file_type());
+        let below = real.starts_with("/dev") && !real.starts_with("/dev/shm") && !kind.is_some_and(|k| k.is_dir());
+        return !plain(&real) && (below || kind.is_some_and(|k| healix_platform::paths::is_device(&k)))
+            || healix_platform::paths::is_device_name(&real);
+    }
+    false
 }
 
 /// Like [`healix_core::settings::expand_home`], as the text of a pattern.

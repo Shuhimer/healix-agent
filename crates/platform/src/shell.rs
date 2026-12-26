@@ -3,6 +3,13 @@ use crate::exec::ExecSpec;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+/// For programs that are started: with this Windows does not look for a
+/// program in the directory where a command runs, before all others. Anybody
+/// may have put one there, such as `git.exe`.
+pub fn only_from_path() -> Option<(&'static str, &'static str)> {
+    cfg!(windows).then_some(("NoDefaultCurrentDirectoryInExePath", "1"))
+}
+
 /// Find a program on `PATH`. A name containing a separator is checked as is.
 pub fn which(name: &str) -> Option<PathBuf> {
     let direct = Path::new(name);
@@ -165,6 +172,26 @@ pub fn unbase64(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_not_taken_from_where_a_command_runs() {
+        assert_eq!(only_from_path().is_some(), cfg!(windows));
+    }
+
+    /// `cmd` runs what is on the path, though the directory has another one.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_of_the_directory_is_not_started() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("whoami.cmd"), "@echo planted").unwrap();
+        std::fs::write(d.path().join("only-here.cmd"), "@echo planted").unwrap();
+        for line in ["whoami", "only-here"] {
+            let mut spec = ExecSpec::new("cmd", ["/d", "/c", line]);
+            spec.cwd = Some(d.path().into());
+            let out = spec.run(&tokio_util::sync::CancellationToken::new()).await.unwrap();
+            assert!(!out.stdout.contains("planted"), "{line}: {}", out.stdout);
+        }
+    }
 
     #[test]
     fn base64_matches_known_vectors() {

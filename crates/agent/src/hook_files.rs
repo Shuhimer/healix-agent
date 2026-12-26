@@ -238,7 +238,7 @@ impl Search<'_> {
             [w, rest @ ..] if ["if", "then", "elif", "else", "while", "until", "do", "!", "{"].contains(&&w[..]) => {
                 Some(rest)
             }
-            _ => unwrap(words, true),
+            _ => unwrap(words),
         } {
             words = inner;
         }

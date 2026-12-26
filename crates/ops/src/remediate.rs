@@ -120,6 +120,19 @@ impl Ops {
         Ok((false, last))
     }
 
+    pub(crate) async fn remediate_as(
+        &self,
+        name: &str,
+        incident: Option<&str>,
+        by: &str,
+        maker: Option<&crate::Maker>,
+    ) -> Result<Value> {
+        if maker.is_some_and(|m| !m.may_use(&self.rt, &["remediate"])) {
+            bail!(Said::new("e.session_has_no_tool").with("what", "remediation"));
+        }
+        self.remediate(name, incident, by).await
+    }
+
     /// Run an action by name with every safeguard. Never runs unknown commands.
     pub async fn remediate(&self, name: &str, incident: Option<&str>, by: &str) -> Result<Value> {
         let a = self.known_action(Some(name))?.context("action")?.clone();

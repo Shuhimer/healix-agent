@@ -7,6 +7,7 @@ pub mod host;
 pub mod ipc;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 mod launchd;
+pub mod paths;
 pub mod process;
 pub mod pty;
 pub mod sandbox;
