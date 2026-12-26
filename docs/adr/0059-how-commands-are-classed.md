@@ -124,8 +124,6 @@ that programs do not get can be read there.
 - Work left for later before this decision has no `maker`. It goes on as it did, because its
   rights are not known.
 - What was looked up can change before the command runs: a file that a pattern finds, a link, a directory. Only the sandbox prevents that.
-- Addresses from 100.64.0.0/10 are closed to all tools, because some providers answer there with keys. That is also the
-  range of some private networks (Tailscale), whose hosts need a program that was approved.
 - That the words are right was compared with `bash` 5.2 only. The special forms of `zsh` were written from its manual, and nothing was compared with
   PowerShell or `cmd`.
 - Not followed: files outside the repository that its settings name (they are outside the workspace and ask for that reason), and names

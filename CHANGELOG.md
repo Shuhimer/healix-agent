@@ -63,8 +63,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   scopes are not changed.
 - These ask as well: devices, `systemctl cat` and most of `systemctl show`, `docker inspect`, `kubectl describe` and `get -o yaml`,
   which can show keys; in PowerShell every cmdlet and parameter that is not listed; on Windows files on other computers.
-- No tool reaches addresses from 100.64.0.0/10 any more, nor further names and spellings of addresses where cloud providers
-  hand out keys. Hosts of Tailscale have such addresses.
+- No tool reaches further names and spellings of addresses where cloud providers hand out keys.
 - Fewer questions: `git -C`, `git grep`, `git branch -av`, `git cat-file`, `sed -n`, `tree`, `comm`, `--version` of many
   programs, and patterns such as `sort *.txt`.
 

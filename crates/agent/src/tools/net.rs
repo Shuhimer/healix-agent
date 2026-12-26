@@ -18,12 +18,9 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
-            let [a, b, ..] = v.octets();
-            // Between a provider and its customers, also with such a service.
-            let shared = a == 100 && (64..128).contains(&b);
-            // Azure answers its machines there.
-            let host = v.octets() == [168, 63, 129, 16];
-            shared || host || a == 0 || v.is_link_local() || v.is_broadcast() || v.is_multicast()
+            // Alibaba Cloud and Azure answer their machines there.
+            let host = matches!(v.octets(), [100, 100, 100, 200] | [168, 63, 129, 16]);
+            host || v.octets()[0] == 0 || v.is_link_local() || v.is_broadcast() || v.is_multicast()
         }
         IpAddr::V6(v) => {
             embedded(v).into_iter().any(|v| forbidden(v.into())) && !v.is_loopback()
@@ -75,7 +72,10 @@ pub fn forbidden_name(host: &str) -> bool {
 
 fn private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        // The last is for providers and for private networks such as Tailscale.
+        IpAddr::V4(v) => {
+            v.is_loopback() || v.is_private() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])
+        }
         IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || embedded(v).into_iter().any(|v| private(v.into())),
     }
 }
@@ -348,7 +348,6 @@ mod tests {
             "0.1.2.3",
             "fd00:ec2::254",
             "100.100.100.200",
-            "100.64.0.1",
             "168.63.129.16",
             // The same in other addresses.
             "::ffff:100.100.100.200",
@@ -369,11 +368,14 @@ mod tests {
         for h in ["example.com", "mymetadata.goog", "metadata.example.com", "goog"] {
             assert!(!forbidden_name(h), "{h}");
         }
-        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1", "100.63.0.1", "100.128.0.1", "64:ff9b::8.8.8.8", "2606::1"]
-        {
+        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1", "100.64.0.1", "64:ff9b::8.8.8.8", "2606::1"] {
             assert!(!forbidden(a.parse().unwrap()), "{a}");
         }
-        assert!(private("192.168.0.1".parse().unwrap()) && !private("8.8.8.8".parse().unwrap()));
+        assert!(
+            private("192.168.0.1".parse().unwrap())
+                && private("100.64.0.1".parse().unwrap())
+                && !private("8.8.8.8".parse().unwrap())
+        );
     }
 
     #[test]

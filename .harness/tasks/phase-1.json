@@ -1526,7 +1526,6 @@
       "Names and directories are looked at when the policy decides; what changes before the command runs is not noticed. rg without options that widen the search is not held up by more files than are looked at",
       "Files on other computers, names of devices and NoDefaultCurrentDirectoryInExePath on Windows: written and compiled, not run there. A path of cmd relative to a drive (c:x) is not followed",
       "The words of harmless lines were compared with bash 5.2 only, not with the bash 3.2 of macOS, zsh, PowerShell or cmd",
-      "Addresses from 100.64.0.0/10 are closed to all tools; a setting to open them for a private network does not exist",
       "The special forms of zsh and the options of programs on macOS and Windows are in the lists but were not tried there",
       "Hooks for Bash are not called for the commands of a monitor",
       "Work left for later before this has no recorded rights and goes on as before. An older HEALIX refuses definitions that have them",
