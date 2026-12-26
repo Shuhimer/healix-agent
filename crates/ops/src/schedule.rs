@@ -543,6 +543,7 @@ impl Ops {
                 // Another attempt creates another task. Respect cancellation
                 // and leave a potentially changed system for a person to check.
                 match text(&t, "state") {
+                    "failed" if t["limit_kind"].is_string() => Ok(("failed", detail.to_string())),
                     "interrupted" => Ok(("interrupted", detail.to_string())),
                     "cancelled" => Ok(("cancelled", detail.to_string())),
                     _ => bail!(detail),

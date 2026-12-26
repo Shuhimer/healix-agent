@@ -731,7 +731,11 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
             add("created", time("created_at"), Tone::Plain);
             add("finished", time("finished_at"), Tone::Plain);
-            add("error", raw("error"), Tone::Bad);
+            if let Some(why) = ui.lang.task_limit(str(&v, "limit_kind")) {
+                add("error", why, Tone::Warn);
+            } else {
+                add("error", raw("error"), Tone::Bad);
+            }
             add("prompt", raw("prompt"), Tone::Plain);
             add("result", raw("result"), Tone::Plain);
             for t in v["tools"].as_array().into_iter().flatten() {

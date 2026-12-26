@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// Where output goes: the terminal, or the scrollback of a session.
 pub struct Out<'a> {
     pub json: bool,
+    /// The command also owns the server and cannot leave it doing work.
+    pub standalone_command: bool,
     /// Ask for confirmation; `None` when nobody can answer.
     pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub write: &'a (dyn Fn(&str) + Sync),
@@ -1535,8 +1537,26 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
             let v = link.act("task.pause", json!({"id": id})).await?;
             out.done(&v, "pausing after the current step");
         }
-        TaskCmd::Resume { id } => {
-            let v = link.act("task.resume", json!({"id": id})).await?;
+        TaskCmd::Resume { id, reviewed_attempt } => {
+            let task = link.get("task.get", json!({"id":id})).await?;
+            let mut p = json!({"id":task["id"]});
+            if let Some(attempt) = reviewed_attempt {
+                p["reviewed_attempt"] = json!(attempt);
+                if let Some(why) = out.lang.task_limit(task["limit_kind"].as_str().unwrap_or("")) {
+                    if out.json {
+                        eprintln!("{why}");
+                    } else {
+                        (out.write)(&why);
+                    }
+                }
+            }
+            let here = out.standalone_command && task["can_resume"] == true;
+            let v = link.act("task.resume", p).await?;
+            if here {
+                let end = wait_task(link, &id, None).await?;
+                out.put(&end, view::task);
+                return Ok(task_exit(&end));
+            }
             out.done(&v, "resumed");
         }
         TaskCmd::Cancel { id } => {
@@ -1551,6 +1571,9 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
             let v = wait_task(link, &id, timeout).await?;
             out.put(&v, |v| {
                 let r = view::clean(v["result"].as_str().unwrap_or(""));
+                if let Some(why) = out.lang.task_limit(v["limit_kind"].as_str().unwrap_or("")) {
+                    return format!("{why}\n{r}");
+                }
                 if r.is_empty() {
                     let state = out.lang.word("dash.state", &view::cell(&v["state"]));
                     format!("{state} {}", view::clean(v["error"].as_str().unwrap_or("")))

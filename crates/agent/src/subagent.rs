@@ -25,6 +25,8 @@ pub struct AgentStatus {
     pub task: String,
     /// `running`, `completed`, `failed` or `cancelled`.
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_kind: Option<String>,
     /// Tool running now.
     pub tool: String,
     pub result: String,
@@ -291,10 +293,18 @@ impl Subagents {
                 let (state, result) = match r {
                     Ok(o) if o.stop == StopKind::Completed => ("completed", o.text),
                     Ok(o) if o.stop == StopKind::Cancelled => ("cancelled", o.text),
-                    Ok(o) => ("failed", format!("{:?}: {}", o.stop, o.text)),
+                    Ok(o) => {
+                        let reason = if let Some(kind) = o.stop.limit().and_then(|s| s.strip_prefix("limit.")) {
+                            c.status.limit_kind = Some(kind.into());
+                            rt.config.language.interface().task_limit(kind).unwrap_or_else(|| kind.to_owned())
+                        } else {
+                            format!("{:?}", o.stop)
+                        };
+                        ("failed", format!("{reason} {}", healix_core::redact::redact(&o.text)))
+                    }
                     Err(e) => ("failed", format!("{e:#}")),
                 };
-                if c.queue.is_empty() || cancel.is_cancelled() {
+                if c.status.limit_kind.is_some() || c.queue.is_empty() || cancel.is_cancelled() {
                     c.status.state = state.into();
                     c.status.result = result;
                     c.status.tool.clear();
@@ -376,6 +386,9 @@ impl Subagents {
         if c.status.state == "running" {
             c.queue.push(text.into());
             return Ok(c.status.clone());
+        }
+        if c.status.limit_kind.is_some() {
+            bail!(healix_core::i18n::Said::new("e.child_limit"));
         }
         if c.cancel.is_cancelled() {
             bail!("subagent {id} was cancelled");

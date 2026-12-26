@@ -490,3 +490,19 @@ async fn what_changes_something_is_denied_whatever_its_risk() {
     e.turn("go").await;
     assert_eq!(count("memories"), 1);
 }
+
+#[tokio::test]
+async fn a_child_cannot_be_restarted_by_its_parent_after_a_limit() {
+    let e = env(
+        json!([
+            {"step":0,"tool_calls":[call("glob",json!({"pattern":"*"}))]},
+            {"text":"progress"}
+        ]),
+        |c| c.agent.max_steps = 1,
+    );
+    let cancel = CancellationToken::new();
+    let (child, _) = e.rt.subagents.spawn(&e.rt, &e.s, e.ui.clone(), (None, "worker"), "look", &cancel).await.unwrap();
+    let result = e.rt.subagents.wait(&child.id, std::time::Duration::from_secs(15), &cancel).await.unwrap();
+    assert_eq!(result.state, "failed");
+    assert!(e.rt.subagents.message(&e.rt, &e.s, e.ui.clone(), &child.id, "repeat").is_err());
+}

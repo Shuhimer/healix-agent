@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Continue a task after a turn limit from chat, the dashboard or `task resume`.
+  Schedules stop at the limit even if retries are enabled.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
