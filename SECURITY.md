@@ -173,7 +173,16 @@ only by the owner of the files. Use disk encryption if you need it.
 
 - **Local:** a Unix socket or a named pipe that only the daemon's account can
   open. `daemon.operators` and `daemon.observers` add accounts on Linux; the
-  kernel says who is connecting. There is no TCP port.
+  kernel says who is connecting. There is no TCP port by default.
+- **Optional web transport.** Only the operator can enable it. Use a private
+  data directory, require authentication even on loopback and use TLS on
+  external interfaces. Keep private keys outside workspaces. Protect the
+  terminal and the JSON output of login commands. They contain a short-lived
+  code. Never forward that output to logs. The issuing command refuses agent
+  children. Sandboxed tools cannot write the private verifier. An unrestricted
+  process with the operator's account remains trusted. Use a dedicated host
+  name and HTTPS when other services run on the same machine. A trusted
+  proxy must overwrite forwarded headers. See [ADR 69](docs/adr/0069-browser-transport.md).
 - **SSH:** the system's `ssh` with its configuration and host key check. HEALIX
   never turns that check off and forwards the agent only if you ask for it.
 - **Kubernetes:** `kubectl exec` with your own rights. See

@@ -27,6 +27,8 @@ pub struct Config {
     pub policy: PolicyConfig,
     pub search: SearchConfig,
     pub daemon: DaemonConfig,
+    #[serde(skip_serializing_if = "WebConfig::is_default")]
+    pub web: WebConfig,
     pub storage: StorageConfig,
     pub notifications: NotificationConfig,
     pub remediation: RemediationConfig,
@@ -54,6 +56,7 @@ defaults!(Config {
     policy: Default::default(),
     search: Default::default(),
     daemon: Default::default(),
+    web: Default::default(),
     storage: Default::default(),
     notifications: Default::default(),
     remediation: Default::default(),
@@ -68,6 +71,35 @@ defaults!(Config {
     updates: Default::default(),
     shared: Default::default(),
 });
+
+/// A transport chosen by the operator. Never read this from project settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub read_only: bool,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub allowed_hosts: Vec<String>,
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+}
+defaults!(WebConfig {
+    enabled: false,
+    host: "127.0.0.1".into(),
+    port: 4371,
+    read_only: false,
+    tls_cert: None,
+    tls_key: None,
+    allowed_hosts: vec![],
+    trusted_proxies: vec![],
+});
+impl WebConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
 
 /// The line under the input of a conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

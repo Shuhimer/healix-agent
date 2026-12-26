@@ -618,3 +618,20 @@ add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All k
 
 The installers set it up. Otherwise:
 `healix completions bash > ~/.local/share/bash-completion/completions/healix`
+
+### Web transport preview
+
+This change tests the transport only. It does not include a browser client.
+Use `healix web --no-open --port 0 --json` to start a temporary listener.
+Keep its output private. Without a daemon, closing this process stops its
+work. Use `--read-only` to request observer access. The default address is
+127.0.0.1:4371. Supply absolute paths with `--tls-cert` and `--tls-key` for TLS.
+
+Set `{"healix":{"web":{"enabled":true,"host":"127.0.0.1","port":4371}}}`
+in personal settings to start with the daemon. Check `healix web status`,
+`healix daemon status` or `healix doctor`. Get a two-minute code with
+`healix web login` and end all web sessions with `healix web revoke`.
+Use `allowed_hosts` for exact external authorities including nonstandard
+ports, and `trusted_proxies` for peer IP addresses. Require the proxy to
+overwrite X-Forwarded-Host and X-Forwarded-Proto and serve HTTPS. A bind
+outside loopback requires TLS. Remove the web setting before downgrading.

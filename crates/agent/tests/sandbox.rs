@@ -213,6 +213,20 @@ mod unix {
     use std::os::unix::fs::symlink;
 
     #[tokio::test]
+    async fn a_sandboxed_network_client_cannot_replace_the_web_login_verifier() {
+        needed();
+        let calls = [sh("d=ho; p=../${d}me/data/web-access/ticket; echo started; cat $p; echo forged > $p")];
+        let e = env(&calls, on(), json!({"web":{"enabled":true},"execution":{"sandbox_network":true}}));
+        let access = e.root.join("home/data/web-access");
+        std::fs::create_dir_all(&access).unwrap();
+        let ticket = access.join("ticket");
+        std::fs::write(&ticket, "private-verifier").unwrap();
+        let r = e.go().await;
+        assert!(r[0].contains("started") && !r[0].contains("private-verifier"), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&ticket).unwrap(), "private-verifier");
+    }
+
+    #[tokio::test]
     async fn commands_write_only_in_the_workspace() {
         needed();
         let calls = [

@@ -29,6 +29,12 @@ pub async fn check(app: &App, online: bool) -> Value {
 
     r.add("system", "updates", "ok", crate::update::status(app, lang));
 
+    if app.daemon_running().await {
+        let web = crate::web::status(app);
+        if web["state"] != "off" {
+            r.add("system", "web", if web["state"] == "failed" { "warn" } else { "ok" }, crate::web::describe(&web));
+        }
+    }
     let tty = std::io::stdout().is_terminal();
     let (w, ht) = crossterm::terminal::size().unwrap_or((0, 0));
     r.add(

@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Optional authenticated WebSocket transport for the session protocol.
+  It stays off by default. The browser client is a separate change.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
