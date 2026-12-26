@@ -230,10 +230,16 @@ impl Db {
 
     /// Recompute the chain; returns the number of records or the first bad one.
     pub fn verify_audit(&self) -> Result<std::result::Result<u64, i64>> {
-        let mut prev = self.get("audit_anchor")?.unwrap_or_default();
         self.with(|c| {
+            // A retention batch can move the anchor while another connection
+            // verifies the chain. Read both from a single deferred snapshot.
+            let tx = c.unchecked_transaction()?;
+            let mut prev: String = tx
+                .query_row("SELECT value FROM kv WHERE key='audit_anchor'", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default();
             let mut st =
-                c.prepare("SELECT seq,at,actor,action,target,detail,prev_hash,hash FROM audit ORDER BY seq")?;
+                tx.prepare("SELECT seq,at,actor,action,target,detail,prev_hash,hash FROM audit ORDER BY seq")?;
             let mut rows = st.query([])?;
             let mut n = 0;
             while let Some(r) = rows.next()? {
@@ -558,60 +564,90 @@ impl Db {
     pub fn retention(&self, event_days: u32, session_days: u32, audit_days: u32) -> Result<Value> {
         let cut = |days: u32| fmt_time(chrono::Utc::now() - chrono::Duration::days(days.into()));
         let (ev, se, au) = (cut(event_days), cut(session_days), cut(audit_days));
-        self.tx(|c| {
-            let mut out = serde_json::Map::new();
-            let mut del = |name: &str, sql: &str, p: &str| -> Result<()> {
-                let n = c.execute(sql, [p])?;
-                out.insert(name.into(), json!(n));
-                Ok(())
-            };
-            del("events", "DELETE FROM events WHERE created_at<?1 AND handled<>'pending'", &ev)?;
-            del("session_events", "DELETE FROM session_events WHERE at<?1", &ev)?;
-            del("client_requests", "DELETE FROM client_requests WHERE at<?1", &ev)?;
-            del("background_processes", "DELETE FROM background_processes WHERE finished_at<?1", &ev)?;
-            del("samples", "DELETE FROM samples WHERE at<?1", &ev)?;
-            del("schedule_runs", "DELETE FROM schedule_runs WHERE started_at<?1 AND finished_at IS NOT NULL", &ev)?;
-            del("notifications", "DELETE FROM notifications WHERE created_at<?1 AND status<>'pending'", &ev)?;
-            del("grant_lists", "DELETE FROM grant_lists WHERE created_at<?1 AND status<>'open'", &se)?;
-            del(
-                "grants",
-                "DELETE FROM grants WHERE created_at<?1 AND (withdrawn_at<?1 OR expires_at<?1 OR task_id IN
-                 (SELECT id FROM agent_tasks WHERE state IN ('completed','failed','cancelled')))",
-                &se,
-            )?;
-            del("sessions", "DELETE FROM sessions WHERE updated_at<?1", &se)?;
-            del("messages", "DELETE FROM messages WHERE rewound<?1 AND created_at<?1", &se)?;
-            // Kept as well: what something waits for, what a grant ends with,
-            // and prompts that have used up numbers of pictures.
-            del(
-                "agent_tasks",
-                "WITH open(id) AS MATERIALIZED (SELECT d.value FROM agent_tasks w, json_each(w.depends_on) d
-                    WHERE w.state NOT IN ('completed','failed','cancelled')),
-                  recent(id) AS MATERIALIZED (SELECT id FROM (SELECT id, row_number() OVER
-                    (PARTITION BY session_id ORDER BY created_at DESC, id DESC) n FROM agent_tasks) WHERE n<=20)
-                 DELETE FROM agent_tasks WHERE finished_at<?1 AND state IN ('completed','failed','cancelled')
-                    AND id NOT IN (SELECT id FROM recent)
-                    AND id NOT IN (SELECT task_id FROM grants WHERE task_id IS NOT NULL)
-                    AND prompt NOT LIKE '%[Image #%'
-                    AND NOT EXISTS (SELECT 1 FROM open WHERE substr(agent_tasks.id,-length(open.id))=open.id)",
-                &se,
-            )?;
-            del("tool_executions", "DELETE FROM tool_executions WHERE started_at<?1", &se)?;
-            let anchor: Option<String> = c
-                .query_row("SELECT hash FROM audit WHERE at<?1 ORDER BY seq DESC LIMIT 1", [&au], |r| r.get(0))
-                .optional()?;
-            if let Some(hash) = anchor {
-                c.execute("INSERT INTO kv VALUES('retention_running','1',?1)", [now()])?;
-                c.execute("DELETE FROM audit WHERE seq<=(SELECT seq FROM audit WHERE hash=?1)", [&hash])?;
-                c.execute("DELETE FROM kv WHERE key='retention_running'", [])?;
-                c.execute("INSERT OR REPLACE INTO kv VALUES('audit_anchor',?1,?2)", params![hash, now()])?;
+        // Each statement rechecks eligibility while holding the write lock.
+        // A session cascades to its messages, so delete only one at a time.
+        // Every completed batch stays valid if a later one has to be retried.
+        const BATCH: usize = 128;
+        let mut out = serde_json::Map::new();
+        let mut del = |table: &str, key: &str, select: &str, cutoff: &str| -> Result<()> {
+            let limit = if table == "sessions" { 1 } else { BATCH };
+            let sql = format!("DELETE FROM {table} WHERE {key} IN ({select} LIMIT ?2)");
+            let mut total = 0;
+            loop {
+                let n = self.exec(&sql, params![cutoff, limit])?;
+                total += n;
+                if n < limit {
+                    break;
+                }
+                std::thread::yield_now();
             }
-            Ok(Value::Object(out))
-        })
-        .and_then(|out| {
-            self.clean_transcripts()?;
-            Ok(out)
-        })
+            out.insert(table.into(), json!(total));
+            Ok(())
+        };
+        del("events", "id", "SELECT id FROM events WHERE created_at<?1 AND handled<>'pending'", &ev)?;
+        del("session_events", "seq", "SELECT seq FROM session_events WHERE at<?1", &ev)?;
+        del("client_requests", "request_id", "SELECT request_id FROM client_requests WHERE at<?1", &ev)?;
+        del("background_processes", "id", "SELECT id FROM background_processes WHERE finished_at<?1", &ev)?;
+        del("samples", "at", "SELECT at FROM samples WHERE at<?1", &ev)?;
+        del(
+            "schedule_runs",
+            "id",
+            "SELECT id FROM schedule_runs WHERE started_at<?1 AND finished_at IS NOT NULL",
+            &ev,
+        )?;
+        del("notifications", "id", "SELECT id FROM notifications WHERE created_at<?1 AND status<>'pending'", &ev)?;
+        del("grant_lists", "id", "SELECT id FROM grant_lists WHERE created_at<?1 AND status<>'open'", &se)?;
+        del(
+            "grants",
+            "id",
+            "SELECT id FROM grants WHERE created_at<?1 AND (withdrawn_at<?1 OR expires_at<?1 OR task_id IN
+             (SELECT id FROM agent_tasks WHERE state IN ('completed','failed','cancelled')))",
+            &se,
+        )?;
+        del("sessions", "id", "SELECT id FROM sessions WHERE updated_at<?1", &se)?;
+        del("messages", "seq", "SELECT seq FROM messages WHERE rewound<?1 AND created_at<?1", &se)?;
+        // Kept as well: what something waits for, what a grant ends with,
+        // and prompts that have used up numbers of pictures.
+        del(
+            "agent_tasks",
+            "id",
+            "WITH open(id) AS MATERIALIZED (SELECT d.value FROM agent_tasks w, json_each(w.depends_on) d
+                WHERE w.state NOT IN ('completed','failed','cancelled')),
+              recent(id) AS MATERIALIZED (SELECT id FROM (SELECT id, row_number() OVER
+                (PARTITION BY session_id ORDER BY created_at DESC, id DESC) n FROM agent_tasks) WHERE n<=20)
+             SELECT id FROM agent_tasks WHERE finished_at<?1 AND state IN ('completed','failed','cancelled')
+                AND id NOT IN (SELECT id FROM recent)
+                AND id NOT IN (SELECT task_id FROM grants WHERE task_id IS NOT NULL)
+                AND prompt NOT LIKE '%[Image #%'
+                AND NOT EXISTS (SELECT 1 FROM open WHERE substr(agent_tasks.id,-length(open.id))=open.id)",
+            &se,
+        )?;
+        del("tool_executions", "id", "SELECT id FROM tool_executions WHERE started_at<?1", &se)?;
+        // Remove a contiguous expired prefix only, even if the wall clock went
+        // backwards. The anchor moves in the very same transaction as the prefix.
+        while self.tx(|c| {
+            let mut anchor = None;
+            {
+                let mut q = c.prepare("SELECT seq, at, hash FROM audit ORDER BY seq LIMIT ?1")?;
+                let mut rows = q.query([BATCH])?;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1)? >= au {
+                        break;
+                    }
+                    anchor = Some((row.get::<_, i64>(0)?, row.get::<_, String>(2)?));
+                }
+            }
+            let Some((seq, hash)) = anchor else { return Ok(false) };
+            c.execute("INSERT INTO kv VALUES('retention_running','1',?1)", [now()])?;
+            let n = c.execute("DELETE FROM audit WHERE seq<=?1", [seq])?;
+            c.execute("DELETE FROM kv WHERE key='retention_running'", [])?;
+            c.execute("INSERT OR REPLACE INTO kv VALUES('audit_anchor',?1,?2)", params![hash, now()])?;
+            Ok(n == BATCH)
+        })? {
+            std::thread::yield_now();
+        }
+        self.clean_transcripts()?;
+        Ok(Value::Object(out))
     }
 }
 

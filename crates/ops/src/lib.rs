@@ -292,7 +292,12 @@ impl Ops {
         if let Err(e) = &files {
             tracing::error!("removing old artifacts: {e}");
         }
-        let old = self.rt.db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days);
+        let db = self.rt.db.clone();
+        let old = tokio::task::spawn_blocking(move || {
+            db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()));
         match &old {
             Ok(r) => tracing::info!("old records removed: {r}"),
             Err(e) => tracing::error!("removing old records: {e:#}"),
