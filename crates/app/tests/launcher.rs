@@ -62,6 +62,8 @@ impl Npm {
         }
         c.arg(root.join("prefix/lib/node_modules/@shuhimer/healix-agent/bin/healix.js")).args(args);
         c.env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display())).env("TMPDIR", &temp);
+        // Node.js looks there where it takes the system for Windows.
+        c.env("TEMP", &temp).env("TMP", &temp);
         c.env("LOG", &log).env("ASK", &ask).env("END", end).env_remove("HEALIX_NPM_TASK");
         let o = c.output().unwrap();
         let ran = std::fs::read_to_string(&log).unwrap();
