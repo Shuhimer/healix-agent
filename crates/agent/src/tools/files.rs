@@ -119,6 +119,10 @@ pub(crate) fn proposed(c: &ToolCtx, tool: &str, a: &Value) -> Option<String> {
         return None;
     }
     let p = c.path(s(a, "path"));
+    // Nothing looks there before somebody has agreed.
+    if p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(&c.session.workspace) {
+        return None;
+    }
     // Without a look at a file that the session has not read.
     let known = c.session.live().seen.contains_key(&p);
     let now = match known {

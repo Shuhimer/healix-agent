@@ -218,7 +218,8 @@ mod unix {
         let calls = [
             sh("echo in > made && echo t > $TMPDIR/t && cat $TMPDIR/t made && echo $TMPDIR"),
             sh("echo out > ../other/new"),
-            sh("cd ..; cat k*; cat ho*/set*; cat ho*/data/*"),
+            // Without the variable the policy would find and refuse it before.
+            sh("d=ho; cd ..; cat k*; cat ${d}*/set*; cat ${d}*/data/*"),
             sh("ln -s ../other l; echo out > l/file"),
             json!({"name": "exec", "arguments": {"program": "touch", "args": ["../other/exec"]}}),
             json!({"name": "exec", "arguments": {"program": "touch", "args": ["x"], "cwd": "../other"}}),

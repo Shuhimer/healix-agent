@@ -1,13 +1,13 @@
 //! Persistent monitors: when to look, and what a result means.
 use crate::check::{Check, Outcome, websocket};
-use crate::{Ops, Prompt, incident, lock, notify, text};
+use crate::{Maker, Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
 use healix_platform::ExecSpec;
-use healix_storage::rusqlite::params;
+use healix_storage::rusqlite::{Connection, params};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,6 +85,9 @@ pub struct Spec {
     pub workspaces: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox: bool,
+    /// What the session that made it was allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Maker>,
 }
 fn n2() -> u32 {
     2
@@ -177,6 +180,48 @@ struct Watch {
     recent: VecDeque<Instant>,
 }
 
+/// An event that was recorded and has to be acted on.
+struct Event {
+    id: String,
+    kind: String,
+    message: String,
+    print: String,
+}
+
+impl Watch {
+    /// Record an event. Known ones within the cooldown are only counted.
+    fn note(&mut self, c: &Connection, kind: &str, message: &str, print: Option<String>) -> Result<Option<Event>> {
+        let print = print.unwrap_or_else(|| fingerprint(&self.spec.name, message));
+        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(self.spec.cooldown_secs as i64));
+        let n = c.execute(
+            "UPDATE events SET count=count+1, updated_at=?4, message=?5 WHERE id=(SELECT id FROM events WHERE monitor=?1 AND fingerprint=?2 AND created_at>?3 AND kind<>'recovery' ORDER BY created_at DESC LIMIT 1)",
+            params![self.spec.name, print, since, now(), message],
+        )?;
+        if n > 0 {
+            return Ok(None);
+        }
+        // A flood of different events must not bury the first ones.
+        while self.recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        if kind == "line" && self.recent.len() >= MAX_PER_MINUTE {
+            // Kept with the monitor: how many is known also after a restart.
+            for k in ["summed_up", "summed_up_total"] {
+                self.state[k] = json!(self.state[k].as_u64().unwrap_or(0) + 1);
+            }
+            return Ok(None);
+        }
+        self.recent.push_back(Instant::now());
+        let id = new_id("evt");
+        self.state["last_event_at"] = json!(now());
+        c.execute(
+            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![id, self.id, self.spec.name, kind, self.spec.severity, message, print, now()],
+        )?;
+        Ok(Some(Event { id, kind: kind.into(), message: message.into(), print }))
+    }
+}
+
 impl Ops {
     fn spec_of(row: &Value) -> Result<Spec> {
         Ok(serde_json::from_value(row["spec"].clone())?)
@@ -227,7 +272,18 @@ impl Ops {
     }
 
     pub fn create_monitor(&self, spec: &Value, by: &str, session: Option<&str>) -> Result<Value> {
+        self.create_monitor_as(spec, by, session, None)
+    }
+    /// `maker`: the session as it is now, if one does this.
+    pub(crate) fn create_monitor_as(
+        &self,
+        spec: &Value,
+        by: &str,
+        session: Option<&str>,
+        maker: Option<Maker>,
+    ) -> Result<Value> {
         let mut s = Spec::parse(spec)?;
+        s.maker = self.maker(by, maker, None)?;
         s.created_by = by.into();
         s.owner_session = session.map(String::from);
         (s.workspaces, s.sandbox) = (vec![], false);
@@ -263,8 +319,45 @@ impl Ops {
         Ok(Some(o))
     }
 
+    /// Where its commands run if it names no directory. That of an agent never
+    /// runs between the files of this program.
+    fn dir(&self, s: &Spec) -> Result<PathBuf> {
+        let work = s.maker.as_ref().map(|m| m.workspace.clone());
+        Ok(match (work, self.origin(s)?) {
+            (Some(w), _) => w,
+            (None, Some(o)) => o.workspaces.first().cloned().unwrap_or_else(std::env::temp_dir),
+            (None, None) => self.rt.paths.data_dir.clone(),
+        })
+    }
+
     /// Note where the agent works that defines this monitor.
     fn keep_origin(&self, s: &mut Spec, by: &str) -> Result<()> {
+        if let (Some(m), true) = (&s.maker, by.starts_with("agent:")) {
+            use Check::*;
+            let (tools, what): (&[&str], _) = match &s.check {
+                Command { .. } | Stream { .. } => (&["exec", "shell", "process_start", "terminal"], "commands"),
+                Http { .. } | Tcp { .. } | Websocket { .. } => (&["web_fetch", "http_request"], "network"),
+                File { .. } | Log { .. } => (&["read", "grep"], "files"),
+                Process { .. } | Resources { .. } | Agent { .. } => (&[], ""),
+            };
+            if !tools.is_empty() && !m.may_use(&self.rt, tools) {
+                bail!(Said::new("e.session_has_no_tool").with("what", what));
+            }
+            // What follows an event is no way around it either.
+            for (follows, tool, what) in [
+                (s.remediate.is_some(), "remediate", "remediation"),
+                (s.on_event == OnEvent::Investigate, "incident_update", "incidents"),
+            ] {
+                if follows && !m.may_use(&self.rt, &[tool]) {
+                    bail!(Said::new("e.session_has_no_tool").with("what", what));
+                }
+            }
+            match &mut s.check {
+                Command { cwd, .. } | Stream { cwd, .. } => *cwd = m.dir(cwd),
+                Agent { cwd, .. } => *cwd = m.dir(cwd),
+                _ => {}
+            }
+        }
         let Some(work) = self.workspace_of(by)? else { return Ok(()) };
         if let Check::Agent { cwd, .. } = &mut s.check {
             *cwd = self.inside(&work, std::mem::take(cwd))?;
@@ -278,19 +371,15 @@ impl Ops {
     }
 
     pub fn update_monitor(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
+        self.update_monitor_as(key, spec, by, None)
+    }
+    pub(crate) fn update_monitor_as(&self, key: &str, spec: &Value, by: &str, maker: Option<Maker>) -> Result<Value> {
         let row = self.find("monitors", key)?;
         let old = Self::spec_of(&row)?;
-        let mut v = serde_json::to_value(&old)?;
-        for (k, x) in spec.as_object().context("spec")? {
-            if x.is_null() {
-                v.as_object_mut().map(|o| o.remove(k));
-            } else {
-                v[k.as_str()] = x.clone();
-            }
-        }
-        let mut s = Spec::parse(&v)?;
+        let mut s = Spec::parse(&self.merged(&old, spec, by)?)?;
         // An edit by the agent also puts the monitor under the agent's rules.
         s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
+        s.maker = if by.starts_with("agent:") { self.maker(by, maker, old.maker)? } else { old.maker };
         s.owner_session = old.owner_session;
         // An edit by the agent takes nothing away from what applied to it. That
         // of a person says that what applies now is right.
@@ -309,6 +398,38 @@ impl Ops {
             params![text(&row, "id"), s.name, serde_json::to_string(&s)?, now()],
         )?;
         self.monitor_changed(text(&row, "id"), "monitor.updated", by, "monitor.update")
+    }
+
+    /// A monitor as it is after a change by `by`.
+    fn merged(&self, old: &Spec, change: &Value, by: &str) -> Result<Value> {
+        let mut v = serde_json::to_value(old)?;
+        for (k, x) in change.as_object().context("spec")? {
+            if x.is_null() {
+                v.as_object_mut().map(|o| o.remove(k));
+            } else {
+                v[k.as_str()] = x.clone();
+            }
+        }
+        // What the agent did not change goes on where it ran before, and not
+        // where the agent works.
+        let runs = matches!(old.check, Check::Command { .. } | Check::Stream { .. } | Check::Agent { .. });
+        if by.starts_with("agent:") && change["check"].is_null() && runs {
+            let cwd = v["check"]["cwd"].as_str().unwrap_or("");
+            let from = match old.check {
+                // Without a directory such a session begins at home.
+                Check::Agent { .. } => healix_agent::tool::resolve(std::path::Path::new("/"), "~/"),
+                _ => self.dir(old)?,
+            };
+            v["check"]["cwd"] = json!(if cwd.is_empty() { from } else { from.join(cwd) });
+        }
+        Ok(v)
+    }
+
+    /// The same for the one who has to judge it. `None`: there is no such
+    /// monitor.
+    pub(crate) fn changed_monitor(&self, key: &str, change: &Value, by: &str) -> Option<Value> {
+        let old = Self::spec_of(&self.find("monitors", key).ok()?).ok()?;
+        self.merged(&old, change, by).ok()
     }
 
     pub fn enable_monitor(&self, key: &str, on: bool, by: &str) -> Result<Value> {
@@ -357,6 +478,7 @@ impl Ops {
                 &mut state,
                 Duration::from_secs(spec.timeout_secs),
                 self.origin(&spec)?.as_ref(),
+                &self.dir(&spec)?,
                 &self.stop,
             )
             .await;
@@ -485,7 +607,10 @@ impl Ops {
                 tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
             } else {
                 let _slot = tokio::select! { s = self.checks.acquire() => s?, _ = stop.cancelled() => return Ok(()) };
-                w.spec.check.look(&self.rt, &mut w.state, limit, self.origin(&w.spec)?.as_ref(), stop).await
+                w.spec
+                    .check
+                    .look(&self.rt, &mut w.state, limit, self.origin(&w.spec)?.as_ref(), &self.dir(&w.spec)?, stop)
+                    .await
             };
             if stop.is_cancelled() {
                 return Ok(());
@@ -511,6 +636,7 @@ impl Ops {
             let t = host
                 .prompt(Prompt {
                     within,
+                    maker: w.spec.maker.clone(),
                     key: format!("{}-{}", w.id, chrono::Utc::now().timestamp()),
                     name: format!("monitor: {}", w.spec.name),
                     cwd: Some(cwd.to_string()).filter(|c| !c.is_empty()),
@@ -558,9 +684,9 @@ impl Ops {
         let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut silent = 0;
         let source: std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> = match w.spec.check.clone() {
-            Check::Stream { command, silent_secs } => {
+            Check::Stream { command, silent_secs, cwd } => {
                 silent = silent_secs;
-                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.rt.paths.data_dir, None);
+                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.dir(&w.spec)?.join(cwd), None);
                 if let Some(o) = self.origin(&w.spec)? {
                     spec = self.rt.confine_later(spec, &o)?;
                 }
@@ -578,8 +704,9 @@ impl Ops {
             }
             Check::Websocket { url, send, .. } => {
                 let tx = tx.clone();
+                let rules = w.spec.restricted().then(|| self.rt.clone());
                 Box::pin(async move {
-                    let mut ws = websocket(&url, send.as_deref()).await?;
+                    let mut ws = websocket(&url, send.as_deref(), rules.as_deref()).await?;
                     while let Some(m) = ws.next().await {
                         let m = m?;
                         if m.is_text() {
@@ -670,7 +797,7 @@ impl Ops {
                 if n >= u64::from(w.spec.failures) {
                     w.state["firing"] = json!(true);
                     // Repeated problems are counted; after the cooldown they are told again.
-                    self.raise(w, "problem", &m, Some(fingerprint(&w.spec.name, "problem"))).await?;
+                    self.raise(w, "problem", &[m], Some(fingerprint(&w.spec.name, "problem"))).await?;
                 }
             }
             Outcome::Broken(m) => {
@@ -697,17 +824,11 @@ impl Ops {
             Outcome::Lines(l) => {
                 w.state["broken"] = json!(0);
                 w.state["last_error"] = Value::Null;
-                for l in l {
-                    let l = redact(&tx::fit(&tx::strip_ansi(&l), 2000));
+                let l: Vec<String> = l.iter().map(|l| redact(&tx::fit(&tx::strip_ansi(l), 2000))).collect();
+                if let Some(l) = l.last() {
                     w.state["message"] = json!(l);
-                    self.raise(w, "line", &l, None).await?;
                 }
-                let n = w.state["summed_up"].as_u64().unwrap_or(0);
-                if n > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                    w.state["summed_up"] = json!(0);
-                    w.recent.clear();
-                    self.raise(w, "summary", &format!("{n} further events were summed up"), None).await?;
-                }
+                self.raise(w, "line", &l, None).await?;
             }
         }
         let changed = before != health(&w.spec, true, &w.state);
@@ -723,39 +844,31 @@ impl Ops {
         Ok(())
     }
 
-    /// Something happened. Known events within the cooldown are only counted.
-    async fn raise(&self, w: &mut Watch, kind: &str, message: &str, print: Option<String>) -> Result<()> {
-        let print = print.unwrap_or_else(|| fingerprint(&w.spec.name, message));
-        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(w.spec.cooldown_secs as i64));
-        let n = self.rt.db.exec(
-            "UPDATE events SET count=count+1, updated_at=?4, message=?5 WHERE id=(SELECT id FROM events WHERE monitor=?1 AND fingerprint=?2 AND created_at>?3 AND kind<>'recovery' ORDER BY created_at DESC LIMIT 1)",
-            params![w.spec.name, print, since, now(), message],
-        )?;
-        if n > 0 {
-            return Ok(());
-        }
-        // A flood of different events must not bury the first ones.
-        while w.recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
-            w.recent.pop_front();
-        }
-        if kind == "line" && w.recent.len() >= MAX_PER_MINUTE {
-            // Kept with the monitor: how many is known also after a restart.
-            for k in ["summed_up", "summed_up_total"] {
-                w.state[k] = json!(w.state[k].as_u64().unwrap_or(0) + 1);
+    /// Something happened. What was read together is recorded together with the
+    /// place to go on from, so that a crash neither loses nor repeats a part.
+    async fn raise(&self, w: &mut Watch, kind: &str, messages: &[String], print: Option<String>) -> Result<()> {
+        let new = self.rt.db.tx(|c| {
+            let mut new = vec![];
+            for m in messages {
+                new.extend(w.note(c, kind, m, print.clone())?);
             }
-            return Ok(());
+            let n = w.state["summed_up"].as_u64().unwrap_or(0);
+            if kind == "line" && n > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                w.state["summed_up"] = json!(0);
+                w.recent.clear();
+                new.extend(w.note(c, "summary", &format!("{n} further events were summed up"), None)?);
+            }
+            c.execute("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, w.state.to_string()])?;
+            Ok(new)
+        })?;
+        for e in &new {
+            self.emit("monitor.event", json!({"id": e.id, "monitor": w.spec.name, "monitor_id": w.id, "kind": e.kind, "severity": w.spec.severity, "message": e.message}));
         }
-        w.recent.push_back(Instant::now());
-        let id = new_id("evt");
-        w.state["last_event_at"] = json!(now());
-        self.rt.db.exec(
-            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![id, w.id, w.spec.name, kind, w.spec.severity, message, print, now()],
-        )?;
-        self.store(w, false)?;
-        self.emit("monitor.event", json!({"id": id, "monitor": w.spec.name, "monitor_id": w.id, "kind": kind, "severity": w.spec.severity, "message": message}));
-        let since = w.state["failing_since"].as_str().filter(|_| kind == "problem").map(String::from);
-        self.handle(&w.spec, &id, kind, message, &print, since).await
+        for e in new {
+            let since = w.state["failing_since"].as_str().filter(|_| kind == "problem").map(String::from);
+            self.handle(&w.spec, &e.id, &e.kind, &e.message, &e.print, since).await?;
+        }
+        Ok(())
     }
 
     /// Act on a recorded event. Runs again after a crash, so every step must
@@ -809,6 +922,7 @@ impl Ops {
             (self.me.upgrade(), spec.remediate.clone(), spec.on_event == OnEvent::Investigate)
         {
             let who = format!("monitor:{}", spec.name);
+            let maker = spec.maker.clone();
             tokio::spawn(async move {
                 let mut fixed = false;
                 if let Some(a) = action {
@@ -821,7 +935,7 @@ impl Ops {
                 }
                 if ask
                     && !fixed
-                    && let Err(e) = me.investigate(&id, &who, false, from).await
+                    && let Err(e) = me.investigate_as(&id, &who, false, from, maker).await
                 {
                     let _ = me.note(&id, "investigation", &who, &format!("not started: {e:#}"), Value::Null);
                 }

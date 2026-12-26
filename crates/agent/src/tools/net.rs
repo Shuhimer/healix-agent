@@ -6,7 +6,7 @@ use globset::Glob;
 use regex::Regex;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -15,25 +15,104 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// Cloud metadata services live on link-local addresses and hand out
 /// credentials, so those are never reachable.
-fn forbidden(ip: IpAddr) -> bool {
+pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_link_local() || v.is_broadcast() || v.is_multicast() || v.is_unspecified(),
+        IpAddr::V4(v) => {
+            // Alibaba Cloud and Azure answer their machines there.
+            let host = matches!(v.octets(), [100, 100, 100, 200] | [168, 63, 129, 16]);
+            host || v.octets()[0] == 0 || v.is_link_local() || v.is_broadcast() || v.is_multicast()
+        }
         IpAddr::V6(v) => {
-            v.to_ipv4_mapped().is_some_and(|v| forbidden(v.into())) || v.is_unicast_link_local() || v.is_multicast() || v.is_unspecified()
+            embedded(v).into_iter().any(|v| forbidden(v.into())) && !v.is_loopback()
+                || v.is_unicast_link_local()
+                || v.is_multicast()
+                || v.is_unspecified()
                 // Metadata endpoint of EC2 over IPv6.
                 || v.segments()[..2] == [0xfd00, 0x0ec2]
         }
     }
 }
 
+/// The IPv4 addresses that a gateway may take out of this one.
+fn embedded(v: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let s = v.segments();
+    let v4 = |a: u16, b: u16| Ipv4Addr::from(u32::from(a) << 16 | u32::from(b));
+    match s {
+        // Mapped, translated and compatible.
+        [0, 0, 0, 0, 0, 0xffff | 0, a, b] | [0, 0, 0, 0, 0xffff, 0, a, b] => vec![v4(a, b)],
+        // NAT64, also with a prefix for local use.
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        [0x64, 0xff9b, 1, ..] => {
+            let b = v.octets();
+            vec![v4(s[6], s[7]), Ipv4Addr::new(b[6], b[7], b[9], b[10])]
+        }
+        // 6to4.
+        [0x2002, a, b, ..] => vec![v4(a, b)],
+        // Teredo: the server, and the client with all bits turned.
+        [0x2001, 0, a, b, _, _, x, y] => vec![v4(a, b), v4(!x, !y)],
+        _ => vec![],
+    }
+}
+
+/// Names under which such a service answers.
+pub fn forbidden_name(host: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+        "metadata.azure.internal",
+        "metadata.tencentyun.com",
+    ];
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_lowercase();
+    // Such as `x.metadata.goog`.
+    NAMES.iter().any(|n| host.strip_suffix(n).is_some_and(|b| b.is_empty() || b.ends_with('.')))
+}
+
 fn private(ip: IpAddr) -> bool {
     match ip {
+        // The last is for providers and for private networks such as Tailscale.
         IpAddr::V4(v) => {
             v.is_loopback() || v.is_private() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])
         }
-        IpAddr::V6(v) => {
-            v.is_loopback() || v.is_unique_local() || v.to_ipv4_mapped().is_some_and(|v| private(v.into()))
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || embedded(v).into_iter().any(|v| private(v.into())),
+    }
+}
+
+/// The addresses of a host if the policy allows each of them. `None`: only a
+/// proxy may know the name.
+pub async fn checked_addrs(
+    config: &healix_core::Config,
+    host: &str,
+    port: u16,
+) -> Result<Option<Vec<std::net::SocketAddr>>> {
+    let p = &config.policy;
+    // Also where only a proxy knows where it leads.
+    if forbidden_name(host) {
+        bail!("{host} is an address that the policy does not allow");
+    }
+    if !p.allow_hosts.is_empty()
+        && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(host)))
+    {
+        bail!("{host} is not in policy.allow_hosts");
+    }
+    let proxied = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            for a in &addrs {
+                if forbidden(a.ip()) || (!p.allow_private_hosts && private(a.ip())) {
+                    bail!("{host} resolves to {}, which the policy does not allow", a.ip());
+                }
+            }
+            Ok(Some(addrs))
         }
+        // Behind a proxy, names may only resolve there.
+        Err(_) if proxied => Ok(None),
+        Err(e) => bail!("cannot resolve {host}: {e}"),
     }
 }
 
@@ -44,30 +123,10 @@ pub async fn checked_client(config: &healix_core::Config, url: &reqwest::Url) ->
         bail!("only http and https URLs are supported");
     }
     let host = url.host_str().context("the URL has no host")?.trim_matches(['[', ']']).to_string();
-    let p = &config.policy;
-    if !p.allow_hosts.is_empty()
-        && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(&host)))
-    {
-        bail!("{host} is not in policy.allow_hosts");
-    }
     let port = url.port_or_known_default().unwrap_or(80);
     let mut b = healix_providers::http_client().redirect(reqwest::redirect::Policy::none());
-    let proxied = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some());
-    match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(addrs) => {
-            let addrs: Vec<_> = addrs.collect();
-            for a in &addrs {
-                if forbidden(a.ip()) || (!p.allow_private_hosts && private(a.ip())) {
-                    bail!("{host} resolves to {}, which the policy does not allow", a.ip());
-                }
-            }
-            b = b.resolve_to_addrs(&host, &addrs);
-        }
-        // Behind a proxy, names may only resolve there.
-        Err(_) if proxied => {}
-        Err(e) => bail!("cannot resolve {host}: {e}"),
+    if let Some(addrs) = checked_addrs(config, &host, port).await? {
+        b = b.resolve_to_addrs(&host, &addrs);
     }
     Ok(b.build()?)
 }
@@ -281,13 +340,42 @@ mod tests {
 
     #[test]
     fn metadata_addresses_are_forbidden() {
-        for a in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "0.0.0.0", "fd00:ec2::254"] {
+        for a in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "168.63.129.16",
+            // The same in other addresses.
+            "::ffff:100.100.100.200",
+            "::169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "2002:a9fe:a9fe::1",
+            "2001:0:a9fe:a9fe::1",
+            "2001:0:808:808:0:0:5601:5601",
+        ] {
             assert!(forbidden(a.parse().unwrap()), "{a}");
         }
-        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1"] {
+        for h in ["metadata.goog", "METADATA.google.internal.", "metadata", "x.metadata.goog", "instance-data"] {
+            assert!(forbidden_name(h), "{h}");
+        }
+        for h in ["example.com", "mymetadata.goog", "metadata.example.com", "goog"] {
+            assert!(!forbidden_name(h), "{h}");
+        }
+        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1", "100.64.0.1", "64:ff9b::8.8.8.8", "2606::1"] {
             assert!(!forbidden(a.parse().unwrap()), "{a}");
         }
-        assert!(private("192.168.0.1".parse().unwrap()) && !private("8.8.8.8".parse().unwrap()));
+        assert!(
+            private("192.168.0.1".parse().unwrap())
+                && private("100.64.0.1".parse().unwrap())
+                && !private("8.8.8.8".parse().unwrap())
+        );
     }
 
     #[test]

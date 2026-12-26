@@ -4,13 +4,14 @@ mod approval;
 pub(crate) mod body;
 mod exec;
 pub(crate) mod files;
+mod named;
 mod net;
 pub mod plan;
 pub mod search;
 
 pub use exec::quote;
 pub use exec::{as_meant, assess_exec, assess_shell, shell_kind};
-pub use net::checked_client;
+pub use net::{checked_addrs, checked_client, forbidden as forbidden_address, forbidden_name};
 
 use crate::tool::Registry;
 

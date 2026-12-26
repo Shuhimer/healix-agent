@@ -214,6 +214,32 @@ async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn lines_read_together_are_recorded_together_or_read_again() {
+    let d = dir();
+    let log = d.path().join("app.log");
+    std::fs::write(&log, "").unwrap();
+    let r = Rig::started(d.path(), "");
+    r.monitor(json!({"name": "log", "check": {"type": "log", "path": log}, "interval_secs": 1})).await;
+    r.health("log", "ok").await;
+    // The daemon ends between the first line and the second.
+    let stop =
+        "CREATE TRIGGER stop BEFORE INSERT ON events WHEN NEW.message='second' BEGIN SELECT RAISE(ABORT,'ended'); END";
+    r.ops.rt.db.exec(stop, []).unwrap();
+    std::fs::write(&log, "first\nsecond\nthird\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    r.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.ops.rt.db.exec("DROP TRIGGER stop", []).unwrap();
+    drop(r);
+    let r = Rig::started(d.path(), "");
+    let all = async || (r.count("SELECT count(*) FROM events") >= 3).then_some(());
+    until("all lines", all).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let once = "SELECT count(*) FROM events WHERE count=1 AND message IN ('first','second','third')";
+    assert_eq!((r.count(once), r.count("SELECT count(*) FROM events")), (3, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_lines_are_filtered_grouped_and_not_lost_over_a_restart() {
     let d = dir();
     let log = d.path().join("앱.log");
@@ -1083,4 +1109,348 @@ async fn an_investigation_stays_where_the_monitor_of_the_agent_was_made() {
         (r.count(sql) == 1).then_some(())
     })
     .await;
+}
+
+struct Someone {
+    _dir: tempfile::TempDir,
+    r: Rig,
+    s: Arc<healix_agent::session::Session>,
+}
+impl Someone {
+    fn new(edit: impl FnOnce(&mut Config)) -> Self {
+        let d = dir();
+        let root = d.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let paths = Paths::under(&root.join("home"));
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        edit(&mut config);
+        let rt = Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let host = Arc::new(Fake::default());
+        *host.answer.lock().unwrap() = json!({"state": "completed", "result": "HEALTHY"});
+        let stop = CancellationToken::new();
+        let as_host: Arc<dyn Host> = host.clone();
+        let r = Rig { ops: Ops::new(rt, Arc::downgrade(&as_host), stop.clone()), host, stop };
+        let s = r.ops.rt.create_session("chat", &ws).unwrap();
+        Self { _dir: d, r, s }
+    }
+    fn ctx(&self) -> healix_agent::ToolCtx {
+        healix_agent::ToolCtx {
+            rt: self.r.ops.rt.clone(),
+            session: self.s.clone(),
+            ui: Arc::new(healix_agent::QuietUi),
+            cancel: CancellationToken::new(),
+            call_id: "c".into(),
+        }
+    }
+    fn decide(&self, tool: &str, args: &Value, profile: healix_core::config::Profile) -> healix_agent::Decision {
+        let ws = &self.s.workspace;
+        let a = self.r.ops.rt.registry.get(tool, ws).unwrap().assessment(args, &self.ctx());
+        self.r.ops.rt.policy.decide(tool, &a, profile, ws)
+    }
+    async fn call(&self, tool: &str, args: Value) -> Result<healix_agent::ToolOutput> {
+        self.r.ops.rt.registry.get(tool, &self.s.workspace).unwrap().call(args, self.ctx()).await
+    }
+}
+
+/// A monitor does later, and over and over, what another tool does now.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_monitor_of_the_agent_follows_the_rules_for_what_it_does() {
+    use healix_agent::Decision;
+    use healix_core::config::Profile;
+    let e = Someone::new(|c| {
+        c.shared.deny = vec!["Bash(ps *)".into(), "WebFetch(domain:evil.example)".into(), "Read(./secret)".into()];
+        c.shared.ask = vec!["Bash(df *)".into(), "WebFetch(domain:odd.example)".into()];
+        c.shared.allow = vec!["monitor_create".into(), "monitor_update".into()];
+    });
+    let monitor = |check: Value| json!({"name": "m", "check": check});
+    let command = |line: &str| json!({"type": "command", "command": line.split(' ').collect::<Vec<_>>()});
+    let shell = |line: &str| json!({"type": "command", "shell": line});
+    let ws = &e.s.workspace;
+    let config = e.r.ops.rt.paths.config_dir.join("settings.json");
+    std::fs::write(&config, "{}").unwrap();
+    let decide = |check: Value| e.decide("monitor_create", &monitor(check), Profile::Interactive);
+    for check in [
+        command("ps aux"),
+        shell("uptime; ps aux"),
+        json!({"type": "stream", "command": ["ps", "aux"]}),
+        json!({"type": "http", "url": "https://evil.example/x"}),
+        json!({"type": "tcp", "address": "evil.example:80"}),
+        json!({"type": "websocket", "url": "wss://EVIL.example/"}),
+        json!({"type": "log", "path": ws.join("secret")}),
+        json!({"type": "file", "path": config}),
+        json!({"type": "command", "command": ["cat", "settings.json"], "cwd": config.parent().unwrap()}),
+    ] {
+        assert!(matches!(decide(check.clone()), Decision::Deny { .. }), "{check}: {:?}", decide(check.clone()));
+    }
+    for check in [
+        command("df -h"),
+        command("touch x"),
+        shell("echo a > b"),
+        json!({"type": "http", "url": "https://odd.example/x"}),
+        json!({"type": "tcp", "address": "odd.example:80"}),
+        json!({"type": "websocket", "url": "ws://127.0.0.1:1/", "send": "x"}),
+    ] {
+        // Also where the tool itself was allowed.
+        assert!(matches!(decide(check.clone()), Decision::Ask { .. }), "{check}: {:?}", decide(check.clone()));
+        let d = e.decide("monitor_create", &monitor(check.clone()), Profile::ReadOnly);
+        let asked = matches!(d, Decision::Ask { always: true, .. });
+        assert!(asked || matches!(d, Decision::Deny { .. }), "{check}: {d:?}");
+    }
+    for check in [
+        command("uptime"),
+        shell("uptime | head -1"),
+        json!({"type": "http", "url": "http://127.0.0.1/"}),
+        json!({"type": "tcp", "address": "[::1]:80"}),
+        json!({"type": "websocket", "url": "ws://127.0.0.1:1/"}),
+        json!({"type": "log", "path": ws.join("log")}),
+        json!({"type": "resources", "cpu": 90}),
+    ] {
+        assert_eq!(decide(check.clone()), Decision::Allow, "{check}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commands_of_an_agents_monitor_run_in_its_workspace() {
+    let e = Someone::new(|_| {});
+    let ws = e.s.workspace.clone();
+    let make = |name: &str, check: Value| json!({"name": name, "interval_secs": 1, "check": check});
+    let pwd = json!({"type": "command", "command": ["pwd"]});
+    e.call("monitor_create", make("here", pwd.clone())).await.unwrap();
+    let sub = json!({"type": "command", "shell": "pwd", "cwd": "sub"});
+    e.call("monitor_create", make("sub", sub)).await.unwrap();
+    let stream = json!({"type": "stream", "command": ["sh", "-c", "pwd; sleep 60"]});
+    e.call("monitor_create", make("stream", stream)).await.unwrap();
+    e.r.ops.create_monitor(&make("person", pwd.clone()), "operator:me", None).unwrap();
+    // Stored before the workspace was kept, and the session is gone.
+    e.r.ops.create_monitor(&make("old", pwd), "agent:ses_gone", None).unwrap();
+    let ops = &e.r.ops;
+    let now = async |n: &str| ops.check_now(n).await.unwrap()["message"].as_str().unwrap().to_string();
+    assert_eq!(now("here").await, ws.to_string_lossy());
+    assert_eq!(now("sub").await, ws.join("sub").to_string_lossy());
+    let data = ops.rt.paths.data_dir.to_string_lossy().into_owned();
+    assert_eq!(now("person").await, data);
+    assert_ne!(now("old").await, data);
+    ops.run().unwrap();
+    until("the stream says where it is", async || {
+        let v = ops.monitor_events("stream", 9).unwrap();
+        v.iter().any(|x| x["message"].as_str() == ws.to_str()).then_some(())
+    })
+    .await;
+}
+
+/// Whoever changes how often a command runs says nothing about where. And who
+/// allows the change allows all that the monitor does then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_change_by_the_agent_leaves_the_directory_and_is_judged_as_a_whole() {
+    use healix_agent::Decision;
+    use healix_core::config::Profile;
+    let e = Someone::new(|c| c.shared.allow = vec!["monitor_update".into()]);
+    let ops = &e.r.ops;
+    let data = ops.rt.paths.data_dir.to_string_lossy().into_owned();
+    let ws = e.s.workspace.to_string_lossy().into_owned();
+    let new = |name: &str, check: Value| {
+        let spec = json!({"name": name, "interval_secs": 60, "check": check});
+        ops.create_monitor(&spec, "operator:me", None).unwrap();
+    };
+    new("check", json!({"type": "command", "command": ["./check.sh"]}));
+    new("pwd", json!({"type": "command", "command": ["pwd"]}));
+    new("stream", json!({"type": "stream", "command": ["pwd"]}));
+    new("sub", json!({"type": "command", "shell": "pwd", "cwd": "/"}));
+    new("ask", json!({"type": "agent", "prompt": "x"}));
+    let cwd = |n: &str| ops.monitor(n).unwrap()["spec"]["check"]["cwd"].clone();
+    let decide = |args: Value| e.decide("monitor_update", &args, Profile::Interactive);
+    let later = |n: &str| json!({"name": n, "interval_secs": 120});
+    // The program that runs then is what counts, also if only the time changes.
+    assert!(matches!(decide(later("check")), Decision::Ask { .. }), "{:?}", decide(later("check")));
+    assert_eq!(decide(later("pwd")), Decision::Allow);
+    for n in ["check", "pwd", "stream", "sub", "ask"] {
+        e.call("monitor_update", later(n)).await.unwrap();
+    }
+    assert_eq!((cwd("check"), cwd("pwd"), cwd("stream")), (json!(data), json!(data), json!(data)));
+    assert_eq!(cwd("sub"), "/");
+    // Such a session begins at home.
+    assert_ne!(cwd("ask"), ws);
+    assert_eq!(ops.check_now("pwd").await.unwrap()["message"], data);
+    // Again, by itself.
+    e.call("monitor_update", later("pwd")).await.unwrap();
+    assert_eq!(cwd("pwd"), data);
+    // A check of its own runs where the agent works.
+    let own = json!({"name": "pwd", "check": {"type": "command", "command": ["pwd"]}});
+    e.call("monitor_update", own).await.unwrap();
+    assert_eq!(cwd("pwd"), ws);
+    // A rule for what it does holds as well.
+    let e = Someone::new(|c| c.shared.deny = vec!["Bash(ps *)".into()]);
+    let spec = json!({"name": "ps", "check": {"type": "command", "command": ["ps", "aux"]}});
+    e.r.ops.create_monitor(&spec, "operator:me", None).unwrap();
+    let d = e.decide("monitor_update", &later("ps"), Profile::Interactive);
+    assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+}
+
+#[tokio::test]
+async fn sockets_of_an_agents_monitor_reach_only_allowed_addresses() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = accepted.clone();
+    tokio::spawn(async move {
+        while l.accept().await.is_ok() {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let e = Someone::new(|c| c.policy.allow_private_hosts = false);
+    let tcp = json!({"type": "tcp", "address": format!("127.0.0.1:{port}")});
+    let ws = json!({"type": "websocket", "url": format!("ws://localhost:{port}/")});
+    let ops = &e.r.ops;
+    for (name, check) in [("tcp", &tcp), ("ws", &ws)] {
+        let spec = json!({"name": name, "timeout_secs": 2, "check": check});
+        e.call("monitor_create", spec.clone()).await.unwrap();
+        let v = ops.check_now(name).await.unwrap();
+        assert!(v["ok"] != true && v["message"].as_str().unwrap().contains("the policy does not allow"), "{v}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "{name}");
+    }
+    let spec = json!({"name": "person", "check": tcp});
+    ops.create_monitor(&spec, "operator:me", None).unwrap();
+    assert_eq!(ops.check_now("person").await.unwrap()["ok"], true, "a person may watch what they like");
+    // Never reachable, whatever the settings are.
+    let e = Someone::new(|_| {});
+    e.call("monitor_create", json!({"name": "tcp", "check": tcp})).await.unwrap();
+    assert_eq!(e.r.ops.check_now("tcp").await.unwrap()["ok"], true);
+    let meta = json!({"type": "tcp", "address": "169.254.169.254:80"});
+    e.call("monitor_create", json!({"name": "meta", "timeout_secs": 2, "check": meta})).await.unwrap();
+    let v = e.r.ops.check_now("meta").await.unwrap();
+    assert!(v["message"].as_str().unwrap().contains("the policy does not allow"), "{v}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_follows_an_event_keeps_the_limits_of_the_session() {
+    use healix_core::config::{Profile, SessionPreset};
+    let action = json!({"name": "fix", "command": ["true"], "verify": ["true"], "resource": "x"});
+    let e = Someone::new(|c| {
+        c.remediation.actions = vec![serde_json::from_value(action).unwrap()];
+        c.daemon.investigation_cooldown_secs = 0;
+    });
+    let ops = &e.r.ops;
+    ops.run().unwrap();
+    let limited = |deny: &[&str]| {
+        let i = ops.rt.sessions.create("chat", &e.s.workspace, Profile::Supervised, None).unwrap();
+        let deny_tools = deny.iter().map(|s| s.to_string()).collect();
+        let settings = serde_json::to_string(&SessionPreset { deny_tools, ..Default::default() }).unwrap();
+        ops.rt.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", [&i.id, &settings]).unwrap();
+        format!("agent:{}", i.id)
+    };
+    let quiet = limited(&["remediate", "incident_*"]);
+    let check = json!({"type": "command", "command": ["false"]});
+    let spec = |name: &str, more: Value| {
+        let mut v = json!({"name": name, "interval_secs": 1, "failures": 1, "check": check});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    for more in [json!({"remediate": "fix"}), json!({"on_event": "investigate"})] {
+        let err = ops.create_monitor(&spec("m", more.clone()), &quiet, None).unwrap_err().to_string();
+        assert!(err.contains("no tool for"), "{err}");
+        // Neither later, in one that a person has made.
+        ops.create_monitor(&spec("p", json!({"interval_secs": 3600})), "operator:me", None).unwrap();
+        assert!(ops.update_monitor("p", &more, &quiet).unwrap_err().to_string().contains("no tool for"));
+        ops.remove_monitor("p", "operator:me").unwrap();
+    }
+    // The investigation has the limits.
+    let able = limited(&["shell"]);
+    ops.create_monitor(&spec("able", json!({"on_event": "investigate"})), &able, None).unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    let m = p.maker.expect("limits");
+    assert_eq!((m.profile, m.deny_tools), (Profile::Supervised, vec!["shell".to_string()]));
+    assert_eq!(p.cwd, Some(e.s.workspace.to_string_lossy().into_owned()));
+    // Also if the incident has a session already. One that may do more is left.
+    let id = p.incident.unwrap();
+    let sessions = [(e.s.id.as_str(), false), (able.trim_start_matches("agent:"), true)];
+    for (begun, (session, goes_on)) in (1..).zip(sessions) {
+        // The last one is complete, so nothing changes the incident any more.
+        let sql = "SELECT count(*) FROM incident_timeline WHERE kind='investigation'";
+        until("noted", async || (e.r.count(sql) >= begun).then_some(())).await;
+        ops.remove_monitor("able", "operator:me").unwrap();
+        e.r.host.prompts.lock().unwrap().clear();
+        ops.rt.db.exec("UPDATE incidents SET session_id=?2 WHERE id=?1", [id.as_str(), session]).unwrap();
+        ops.create_monitor(&spec("able", json!({"on_event": "investigate", "cooldown_secs": 0})), &able, None).unwrap();
+        let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+        assert_eq!((p.incident.as_ref(), p.session.as_deref()), (Some(&id), goes_on.then_some(session)));
+        assert!(p.maker.is_some());
+    }
+    ops.remove_monitor("able", "operator:me").unwrap();
+    e.r.host.prompts.lock().unwrap().clear();
+    ops.create_monitor(&spec("person", json!({"on_event": "investigate"})), "operator:me", None).unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    assert!(p.maker.is_none() && p.cwd.is_none());
+}
+
+#[tokio::test]
+async fn what_a_session_leaves_keeps_its_limits() {
+    use healix_agent::Decision;
+    use healix_core::config::{Profile, SessionPreset};
+    let e = Someone::new(|_| {});
+    let ops = &e.r.ops;
+    let limited = |tools: &[&str], deny: &[&str], profile| {
+        let l = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+        let i = ops.rt.sessions.create("chat", &e.s.workspace, profile, None).unwrap();
+        let settings = SessionPreset { tools: l(tools), deny_tools: l(deny), ..Default::default() };
+        let settings = serde_json::to_string(&settings).unwrap();
+        ops.rt.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", [&i.id, &settings]).unwrap();
+        format!("agent:{}", i.id)
+    };
+    let quiet = limited(&[], &["shell", "exec", "process_start", "terminal"], Profile::Autonomous);
+    let reader = limited(&["read", "monitor_*", "schedule_*"], &[], Profile::Supervised);
+    // Without the tool there is no way around it.
+    let command = json!({"name": "c", "check": {"type": "command", "command": ["uptime"]}});
+    let http = json!({"name": "h", "check": {"type": "http", "url": "http://127.0.0.1:1/"}});
+    for (by, spec) in [(&quiet, &command), (&reader, &command), (&reader, &http)] {
+        let err = ops.create_monitor(spec, by, None).unwrap_err().to_string();
+        assert!(err.contains("no tool for"), "{err}");
+    }
+    ops.create_monitor(&http, &quiet, None).unwrap();
+    let ask = json!({"name": "a", "check": {"type": "agent", "prompt": "x"}});
+    let v = ops.create_monitor(&ask, &quiet, None).unwrap();
+    assert_eq!(v["spec"]["maker"]["deny_tools"][0], "shell", "{v}");
+
+    let when = json!({"every_secs": 3600});
+    let action = json!({"type": "prompt", "prompt": "x"});
+    // It cannot say something else about itself.
+    let lies = json!({"profile": "autonomous", "workspace": "/"});
+    let spec = json!({"name": "s", "when": when, "action": action, "maker": lies});
+    let v = ops.create_schedule(&spec, &reader).unwrap();
+    let m = &v["spec"]["maker"];
+    assert_eq!((&m["profile"], &m["tools"][0]), (&json!("supervised"), &json!("read")), "{v}");
+    assert_eq!(v["spec"]["action"]["cwd"], json!(e.s.workspace));
+    // Another session that changes it adds its own limits and takes none away.
+    let v = ops.update_schedule("s", &json!({"when": {"every_secs": 60}}), &quiet).unwrap();
+    let m = &v["spec"]["maker"];
+    assert_eq!(
+        (&m["profile"], &m["tools"][0], &m["deny_tools"][0]),
+        (&json!("supervised"), &json!("read"), &json!("shell"))
+    );
+    // It comes with the prompt.
+    ops.run_schedule_now("s", "operator:me").unwrap();
+    let p = until("a prompt", async || e.r.host.prompts.lock().unwrap().pop()).await;
+    assert_eq!(p.maker.unwrap().profile, Profile::Supervised);
+    // A person takes it over, and what persons make has no limits.
+    let v = ops.update_schedule("s", &json!({"when": {"every_secs": 90}, "maker": lies}), "operator:me").unwrap();
+    assert!(v["spec"]["maker"].is_null(), "{v}");
+    let v = ops.create_monitor(
+        &json!({"name": "p", "check": {"type": "command", "command": ["uptime"]}}),
+        "operator:me",
+        None,
+    );
+    assert!(v.unwrap()["spec"]["maker"].is_null());
+
+    // Somewhere else there are other rules.
+    let at = |cwd: Value| {
+        let action = json!({"type": "prompt", "prompt": "x", "cwd": cwd});
+        e.decide("schedule_create", &json!({"name": "x", "when": when, "action": action}), Profile::Autonomous)
+    };
+    assert_eq!((at(Value::Null), at(json!(e.s.workspace))), (Decision::Allow, Decision::Allow));
+    assert!(matches!(at(json!("/")), Decision::Ask { .. }) && matches!(at(json!("sub")), Decision::Ask { .. }));
 }

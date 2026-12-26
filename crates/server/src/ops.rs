@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_core::config::Priority;
 use healix_core::i18n::Said;
-use healix_ops::{Host, Ops, Prompt};
+use healix_ops::{Host, Maker, Ops, Prompt};
 use healix_platform::sandbox::real;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -36,29 +36,45 @@ impl Host for Server {
         // What an agent has left with a sandbox stays in its workspace.
         let cwd = p.within.as_ref().map(|w| w.to_string_lossy().into_owned()).or(p.cwd).unwrap_or_default();
         let session = if let Some(schedule) = p.schedule_id {
-            self.schedule_session(&schedule, name, cwd)?
+            self.schedule_session(&schedule, name, cwd, p.maker.as_ref())?
         } else {
+            // One of the same name that may do more is somebody else's, unless
+            // it was asked for.
+            let known = self.rt.sessions.get(&name);
+            let name = match (&known, &p.maker) {
+                (Ok(s), Some(m)) if p.session.is_none() && m.check(&self.rt, s).is_err() => {
+                    let what = serde_json::to_string(m)?;
+                    format!("{name}-{}", &healix_core::sha256_hex(what)[..8])
+                }
+                _ => name,
+            };
             match self.rt.sessions.get(&name) {
                 Ok(s) => s,
                 Err(e) if p.session.as_deref().is_some_and(|s| s.starts_with("ses_")) => return Err(e),
-                Err(_) => self.create_session(CreateSession {
-                    name: Some(name),
-                    kind: origin.into(),
-                    profile: match origin {
-                        "monitor" => "monitoring",
-                        "incident" => "investigation",
-                        _ => "automation",
-                    }
-                    .into(),
-                    cwd,
-                    incident: p.incident.clone(),
-                    ..Default::default()
-                })?,
+                Err(_) => self.create_limited(
+                    p.maker.as_ref(),
+                    CreateSession {
+                        name: Some(name),
+                        kind: origin.into(),
+                        profile: match origin {
+                            "monitor" => "monitoring",
+                            "incident" => "investigation",
+                            _ => "automation",
+                        }
+                        .into(),
+                        cwd,
+                        incident: p.incident.clone(),
+                        ..Default::default()
+                    },
+                )?,
             }
         };
         // Whatever its name says now, it must be where the work was left for.
         if let Some(w) = p.within.as_ref().filter(|w| real(session.workspace.as_ref()) != real(w)) {
             bail!(Said::new("e.sandbox_elsewhere").with("path", session.workspace).with("workspace", w.display()));
+        }
+        if let Some(m) = &p.maker {
+            m.check(&self.rt, &session)?;
         }
         self.submit(Submit {
             request_id: Some(p.key),
@@ -96,11 +112,30 @@ impl Host for Server {
 }
 
 impl Server {
+    /// A session for what another one has left for later, with no more rights
+    /// than that one had.
+    fn create_limited(
+        &self,
+        maker: Option<&Maker>,
+        mut c: CreateSession,
+    ) -> Result<healix_agent::session::SessionInfo> {
+        if let Some(m) = maker {
+            let preset = self.rt.config.session_presets().remove(&c.profile).unwrap_or_default();
+            // What the profile denies is added there.
+            let (tools, deny) = m.limit(&preset.tools, &[]);
+            c.tools = Some(tools);
+            c.deny_tools = Some(deny);
+            c.permission = Some(self.cap(m.profile, self.ceiling(&c.kind)));
+        }
+        self.create_session(c)
+    }
+
     fn schedule_session(
         &self,
         schedule: &str,
         name: String,
         cwd: String,
+        maker: Option<&Maker>,
     ) -> Result<healix_agent::session::SessionInfo> {
         let workspace = self.session_dir("", &cwd)?;
         let db = &self.rt.db;
@@ -108,7 +143,8 @@ impl Server {
         let row = db.row("SELECT prompt_session_id FROM schedules WHERE id=?1", [schedule])?.with_context(gone)?;
         if let Some(id) = row["prompt_session_id"].as_str() {
             let s = self.rt.sessions.get(id)?;
-            if s.id == id && s.kind == "schedule" && std::path::Path::new(&s.workspace) == workspace {
+            let fits = maker.is_none_or(|m| m.check(&self.rt, &s).is_ok());
+            if s.id == id && s.kind == "schedule" && std::path::Path::new(&s.workspace) == workspace && fits {
                 return Ok(s);
             }
         }
@@ -116,13 +152,16 @@ impl Server {
         // Keep familiar labels when free. A coincidentally matching label never
         // gives an automatic prompt access to an existing conversation.
         let create = |name| {
-            self.create_session(CreateSession {
-                name: Some(name),
-                kind: "schedule".into(),
-                profile: "automation".into(),
-                cwd: cwd.clone(),
-                ..Default::default()
-            })
+            self.create_limited(
+                maker,
+                CreateSession {
+                    name: Some(name),
+                    kind: "schedule".into(),
+                    profile: "automation".into(),
+                    cwd: cwd.clone(),
+                    ..Default::default()
+                },
+            )
         };
         let session = match create(name.clone()) {
             Err(_) if db.count("SELECT count(*) FROM sessions WHERE name=?1", [&name])? > 0 => {

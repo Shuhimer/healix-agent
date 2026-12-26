@@ -1,5 +1,5 @@
 //! Incidents and their immutable history.
-use crate::{Ops, Prompt, lock, monitor, notify, text};
+use crate::{Maker, Ops, Prompt, lock, monitor, notify, text};
 use anyhow::{Context, Result, bail};
 use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
@@ -327,6 +327,18 @@ impl Ops {
     /// Give the agent an incident to look into. Automatic requests are limited.
     /// `from`: of the monitor that wants it, if an agent has made that.
     pub async fn investigate(&self, key: &str, by: &str, asked: bool, from: Option<Origin>) -> Result<Value> {
+        self.investigate_as(key, by, asked, from, None).await
+    }
+    /// `maker`: the session that made this monitor. The one that investigates
+    /// gets no more rights.
+    pub(crate) async fn investigate_as(
+        &self,
+        key: &str,
+        by: &str,
+        asked: bool,
+        from: Option<Origin>,
+        maker: Option<Maker>,
+    ) -> Result<Value> {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id").to_string();
         if i["status"] == "resolved" {
@@ -355,6 +367,12 @@ impl Ops {
             && self.rt.sessions.get(s).is_ok_and(|s| crate::same(w, s.workspace.as_ref()).is_err())
         {
             session = Some(format!("incident-{}-sandbox", &id[id.len().saturating_sub(6)..]));
+        }
+        // One that may do more goes on without this.
+        if let (Some(m), Some(s)) = (&maker, &session)
+            && self.rt.sessions.get(s).is_ok_and(|s| m.check(&self.rt, &s).is_err())
+        {
+            session = None;
         }
         if !asked {
             if host.busy() {
@@ -406,6 +424,8 @@ impl Ops {
                 key: format!("{id}-{n}"),
                 session,
                 within,
+                cwd: maker.as_ref().map(|m| m.dir("")),
+                maker,
                 name: format!("incident: {}", tx::fit(text(&i, "title"), 60)),
                 text: text_,
                 incident: Some(id.clone()),

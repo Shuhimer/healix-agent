@@ -5,6 +5,10 @@ use regex::Regex;
 
 const SOURCES: &[(&str, &str)] = &[
     ("command.rs", include_str!("../src/command.rs")),
+    ("command/words.rs", include_str!("../src/command/words.rs")),
+    ("command/cmdlets.rs", include_str!("../src/command/cmdlets.rs")),
+    ("command/programs.rs", include_str!("../src/command/programs.rs")),
+    ("tools/named.rs", include_str!("../src/tools/named.rs")),
     ("policy.rs", include_str!("../src/policy.rs")),
     ("tools/files.rs", include_str!("../src/tools/files.rs")),
     ("tools/net.rs", include_str!("../src/tools/net.rs")),
@@ -30,6 +34,13 @@ const COMMAND: &[&str] = &[
     r#""([^"]*)"\.(?:into|to_string)\(\)"#,
     r#"\{ \(Risk::R\d, "([^"]*)""#,
 ];
+/// What reads the words of a command says why it does not follow them.
+const READER: &[&str] = &[
+    r#"\b(?:Err|floor|ask)\(\s*(?:format!\(\s*)?"([^"]*)""#,
+    r#"=> format!\(\s*"([^"]*)""#,
+    r#""([^"]*)"\.(?:into|to_string)\(\)"#,
+    r#"let why = format!\("([^"]*)""#,
+];
 
 /// Matched above but no reason for a request: names, and reasons to refuse.
 const OTHER: &[&str] = &[
@@ -54,7 +65,11 @@ fn every_worded_reason_is_translated() {
     let mut seen = 0;
     for (name, source) in SOURCES {
         let source = source.split("#[cfg(test)]").next().unwrap();
-        let more: &[&str] = if *name == "command.rs" { COMMAND } else { &[] };
+        let more: &[&str] = match *name {
+            "command.rs" => COMMAND,
+            "command/words.rs" | "command/programs.rs" | "command/cmdlets.rs" | "tools/named.rs" => READER,
+            _ => &[],
+        };
         for place in PLACES.iter().chain(more) {
             for found in Regex::new(place).unwrap().captures_iter(source) {
                 let text = &found[1];
