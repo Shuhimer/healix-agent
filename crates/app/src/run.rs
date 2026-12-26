@@ -177,6 +177,11 @@ const SILENCE: Duration = Duration::from_secs(3);
 /// All of standard input. Nothing if not even a beginning came within `limit`;
 /// what has begun is waited for.
 async fn standard_input(lang: Lang, limit: Option<Duration>) -> Result<Option<Vec<u8>>> {
+    if let Some(t) = limit
+        && tokio::task::spawn_blocking(move || healix_platform::sys::stdin_is_silent(t)).await?
+    {
+        return Ok(None);
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     // It may never come back, and the end of the program does not wait for it.
     std::thread::spawn(move || {

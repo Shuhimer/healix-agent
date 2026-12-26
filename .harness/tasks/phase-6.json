@@ -219,7 +219,8 @@
     "status": "implemented",
     "tests": [
       "xtask/src/suite.rs::what_cargo_says_is_understood",
-      "xtask/src/suite.rs::results_are_added_up"
+      "xtask/src/suite.rs::results_are_added_up",
+      "xtask/src/suite.rs::a_program_that_hangs_is_stopped_and_what_it_said_is_kept"
     ],
     "verify": [
       "cargo xtask test",

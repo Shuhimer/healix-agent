@@ -5,10 +5,15 @@
 use crate::{command, root};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+/// Longer than any of the programs takes. CI would end the job without a word
+/// about which test it was.
+const LIMIT: Duration = Duration::from_secs(12 * 60);
 
 struct Program {
     package: String,
@@ -81,6 +86,35 @@ pub fn passed(out: &str) -> usize {
         .sum()
 }
 
+/// What a program printed, and how it ended. `None` if it had to be stopped.
+fn run_for(c: &mut std::process::Command, limit: Duration) -> Result<(Option<ExitStatus>, String)> {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let mut from = child.stdout.take().context("no output")?;
+    let out = Arc::new(Mutex::new(vec![]));
+    let (all, (done, ended)) = (out.clone(), mpsc::channel());
+    std::thread::spawn(move || {
+        let mut b = [0; 8192];
+        while let Ok(n @ 1..) = from.read(&mut b) {
+            all.lock().expect("nobody panics with it").extend(&b[..n]);
+        }
+        let _ = done.send(());
+    });
+    // The end of the output is the end of the program.
+    let status = if ended.recv_timeout(limit).is_ok() {
+        Some(child.wait()?)
+    } else {
+        // Something that it started may still hold its output.
+        let s = child.try_wait()?;
+        if s.is_none() {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        None
+    };
+    let out = String::from_utf8_lossy(&out.lock().expect("nobody panics with it")).into_owned();
+    Ok((status, out))
+}
+
 /// Run them one after the other, all also if one fails. Like cargo, a selected
 /// file that does not exist is an error, and so is that nothing matched.
 pub fn run(which: &[Which], args: &[&str]) -> Result<usize> {
@@ -93,20 +127,20 @@ pub fn run(which: &[Which], args: &[&str]) -> Result<usize> {
     for p in all.iter().filter(|p| which.iter().any(|w| w.takes(p))) {
         let what = if p.unit { format!("{} (units)", p.package) } else { format!("{} {}", p.package, p.name) };
         eprintln!("  {what} {}", args.join(" "));
-        let o = command(&p.exe)
-            .args(args)
-            .current_dir(&p.dir)
-            // What cargo sets, as far as a test looks at it.
-            .env("CARGO_MANIFEST_DIR", &p.dir)
-            .env("CARGO_PKG_NAME", &p.package)
-            .stderr(Stdio::inherit())
-            .output()
-            .with_context(|| p.exe.display().to_string())?;
-        let out = String::from_utf8_lossy(&o.stdout);
+        let mut c = command(&p.exe);
+        // What cargo sets, as far as a test looks at it.
+        c.args(args).current_dir(&p.dir).env("CARGO_MANIFEST_DIR", &p.dir).env("CARGO_PKG_NAME", &p.package);
+        let (status, out) = run_for(&mut c, LIMIT).with_context(|| p.exe.display().to_string())?;
         n += passed(&out);
-        if !o.status.success() {
+        if !status.is_some_and(|s| s.success()) {
             print!("{out}");
-            println!("{what}: {}", o.status);
+            match status {
+                Some(s) => println!("{what}: {s}"),
+                None => println!(
+                    "{what}: no end after {} minutes; the tests above are those that ended",
+                    LIMIT.as_secs() / 60
+                ),
+            }
             failed.push(what);
         }
     }
@@ -138,6 +172,20 @@ mod tests {
         let mut lib = m("path+file:///w/xtask#0.1.4", "lib");
         lib["profile"]["test"] = json!(false);
         assert!(program(&lib).is_none() && program(&json!({"reason": "build-finished"})).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_is_stopped_and_what_it_said_is_kept() {
+        let sh = |s: &str, limit| {
+            let mut c = std::process::Command::new("sh");
+            run_for(c.args(["-c", s]), Duration::from_millis(limit)).unwrap()
+        };
+        let start = Instant::now();
+        assert_eq!(sh("echo one; exec sleep 60", 500), (None, "one\n".into()));
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let (status, out) = sh("echo two; exit 3", 30_000);
+        assert_eq!((status.unwrap().code(), out.as_str()), (Some(3), "two\n"));
     }
 
     #[test]
