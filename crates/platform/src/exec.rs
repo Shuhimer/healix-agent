@@ -28,7 +28,8 @@ pub struct ExecSpec {
     pub raw_tail: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
-    /// Names or `*` patterns removed from the inherited environment.
+    /// Names or `*` patterns removed from the inherited environment, besides
+    /// what only the launcher of the program is meant to read.
     pub scrub: Vec<String>,
     pub stdin: Option<String>,
     pub timeout: Duration,
@@ -98,6 +99,7 @@ impl ExecSpec {
         }
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         c.env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1");
+        c.envs(crate::shell::only_from_path());
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
         Ok(c)
@@ -129,6 +131,10 @@ impl ExecSpec {
 
     pub fn is_scrubbed(&self, name: &OsStr) -> bool {
         let n = name.to_string_lossy().to_uppercase();
+        // With these, HEALIX and the launcher of its package talk to each other.
+        if n.starts_with(&brand::env_name("NPM_")) {
+            return true;
+        }
         self.scrub.iter().any(|p| wildcard(&p.to_uppercase(), &n))
     }
 

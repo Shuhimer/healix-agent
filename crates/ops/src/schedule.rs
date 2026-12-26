@@ -1,5 +1,5 @@
 //! Work at given times.
-use crate::{Ops, Prompt, lock, notify, text};
+use crate::{Maker, Ops, Prompt, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use healix_agent::sandbox::Origin;
@@ -72,6 +72,10 @@ pub struct Spec {
     /// An agent has made this with a sandbox, in the workspace that `cwd` names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox: bool,
+    /// What the session that made it was allowed. Not known of those that were
+    /// made before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<Maker>,
 }
 fn utc() -> String {
     "UTC".into()
@@ -186,6 +190,21 @@ impl Ops {
     /// another one has other limits, or none. `old`: what the agent changes.
     fn keep_inside(&self, s: &mut Spec, by: &str, old: Option<Spec>) -> Result<()> {
         s.sandbox = false;
+        if let Some(m) = &s.maker {
+            match &mut s.action {
+                Action::Remediation { .. } if !m.may_use(&self.rt, &["remediate"]) => {
+                    bail!(Said::new("e.session_has_no_tool").with("what", "remediation"));
+                }
+                Action::Prompt { session, cwd, .. } => {
+                    match session.as_ref().and_then(|i| self.rt.sessions.get(i).ok()) {
+                        // Looked at again when it runs.
+                        Some(i) => m.check(&self.rt, &i)?,
+                        None => *cwd = Some(m.dir(cwd.as_deref().unwrap_or(""))),
+                    }
+                }
+                _ => {}
+            }
+        }
         let (Action::Prompt { cwd, session, .. }, true) = (&mut s.action, by.starts_with("agent:")) else {
             return Ok(());
         };
@@ -220,7 +239,12 @@ impl Ops {
     }
 
     pub fn create_schedule(&self, spec: &Value, by: &str) -> Result<Value> {
+        self.create_schedule_as(spec, by, None)
+    }
+    /// `maker`: the session as it is now, if one does this.
+    pub(crate) fn create_schedule_as(&self, spec: &Value, by: &str, maker: Option<Maker>) -> Result<Value> {
         let mut s = Spec::parse(spec)?;
+        s.maker = self.maker(by, maker, None)?;
         s.created_by = by.into();
         self.keep_inside(&mut s, by, None)?;
         if let Action::Remediation { action } = &s.action {
@@ -239,6 +263,9 @@ impl Ops {
         self.schedule_changed(&id, "schedule.created", by, "schedule.create")
     }
     pub fn update_schedule(&self, key: &str, spec: &Value, by: &str) -> Result<Value> {
+        self.update_schedule_as(key, spec, by, None)
+    }
+    pub(crate) fn update_schedule_as(&self, key: &str, spec: &Value, by: &str, maker: Option<Maker>) -> Result<Value> {
         let r = self.find("schedules", key)?;
         let mut v = r["spec"].clone();
         for (k, x) in spec.as_object().context("spec")? {
@@ -246,7 +273,9 @@ impl Ops {
         }
         let mut s = Spec::parse(&v)?;
         s.created_by = by.into();
-        self.keep_inside(&mut s, by, serde_json::from_value(r["spec"].clone()).ok())?;
+        let old: Option<Spec> = serde_json::from_value(r["spec"].clone()).ok();
+        s.maker = self.maker(by, maker, old.as_ref().and_then(|o| o.maker.clone()))?;
+        self.keep_inside(&mut s, by, old)?;
         if let Action::Remediation { action } = &s.action {
             self.known_action(Some(action))?;
         }
@@ -267,8 +296,21 @@ impl Ops {
         Ok(v)
     }
     pub fn enable_schedule(&self, key: &str, on: bool, by: &str) -> Result<Value> {
+        self.enable_schedule_as(key, on, by, None)
+    }
+    pub(crate) fn enable_schedule_as(&self, key: &str, on: bool, by: &str, maker: Option<Maker>) -> Result<Value> {
         let r = self.find("schedules", key)?;
-        let s: Spec = serde_json::from_value(r["spec"].clone())?;
+        let mut s: Spec = serde_json::from_value(r["spec"].clone())?;
+        // Enabling alone can start work defined by a more privileged operator.
+        let spec = if on && by.starts_with("agent:") {
+            let old = s.clone();
+            s.maker = self.maker(by, maker, old.maker.clone())?;
+            s.created_by = by.into();
+            self.keep_inside(&mut s, by, Some(old))?;
+            Some(serde_json::to_string(&s)?)
+        } else {
+            None
+        };
         let anchor = parse_time(text(&r, "created_at")).unwrap_or_else(Utc::now);
         // Runs missed while it was off are not made up for.
         let next = if on {
@@ -277,8 +319,8 @@ impl Ops {
             None
         };
         self.rt.db.exec(
-            "UPDATE schedules SET enabled=?2, next_run=?3, updated_at=?4 WHERE id=?1",
-            params![text(&r, "id"), on, next.map(fmt_time), now()],
+            "UPDATE schedules SET enabled=?2, next_run=?3, updated_at=?4, spec=coalesce(?5,spec) WHERE id=?1",
+            params![text(&r, "id"), on, next.map(fmt_time), now(), spec],
         )?;
         self.schedule_changed(
             text(&r, "id"),
@@ -484,6 +526,7 @@ impl Ops {
                         name: format!("schedule: {}", s.name),
                         cwd: cwd.clone(),
                         within,
+                        maker: s.maker.clone(),
                         text: prompt.clone(),
                         origin: format!("schedule:{}", s.name),
                         ..Default::default()
@@ -517,7 +560,7 @@ impl Ops {
                 Ok(("completed", text(&r, "path").into()))
             }
             Action::Remediation { action } => {
-                let r = self.remediate(action, None, &format!("schedule:{}", s.name)).await?;
+                let r = self.remediate_as(action, None, &format!("schedule:{}", s.name), s.maker.as_ref()).await?;
                 if r["state"] != "succeeded" {
                     bail!(
                         Said::new("e.action_failed")

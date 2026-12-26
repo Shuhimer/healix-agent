@@ -2007,3 +2007,56 @@ fn the_program_of_the_status_line_is_told_the_steps() {
     t.line("job");
     t.wait(r#""steps":{"done":1,"total":2,"current":"beta"}"#);
 }
+
+/// Whoever knew where the launcher waits for a request could make one.
+#[cfg(unix)]
+#[test]
+fn programs_of_the_agent_do_not_learn_of_the_launcher() {
+    let e = Env::new();
+    let f = e.home().join("config/settings.json");
+    let to = |name: &str| format!("env > '{}'", e.dir.path().join(name).display());
+    let call = |tool: &str, args: Value| json!({"name": tool, "arguments": args});
+    let argv = |name: &str| json!(["-c", to(name)]);
+    let calls = json!([
+        call("exec", json!({"program": "sh", "args": argv("exec")})),
+        call("shell", json!({"command": to("shell").replace('>', "| tee")})),
+        call("process_start", json!({"program": "sh", "args": argv("background")})),
+        call("terminal", json!({"program": "sh", "args": argv("terminal")})),
+        call(
+            "monitor_create",
+            json!({"name": "m", "check": {"type": "command", "command": ["sh", "-c", to("monitor")]}})
+        ),
+    ]);
+    let search = call("tool_search", json!({"query": "process_start terminal monitor_create"}));
+    let script = json!([
+        {"when": "go", "step": 0, "tool_calls": [search]},
+        {"when": "go", "step": 1, "tool_calls": calls},
+        {"when": "go", "step": 2, "text": "done {{last}}"},
+        {"when": "", "text": "ok"}
+    ]);
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v["permissions"] = json!({"defaultMode": "auto", "allow": ["Bash", "monitor_create"]});
+    v["hooks"] = json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": to("hook")}]}]});
+    v["healix"]["mcp"] = json!({"m": {"command": ["sh", "-c", to("mcp")]}});
+    std::fs::write(&f, v.to_string()).unwrap();
+    // Those of a person do.
+    let own = |args: &[&str]| {
+        let mut c = e.cmd(args);
+        for n in ["NODE", "LAUNCHER", "REQUEST", "GLOBAL", "TASK"] {
+            c.env(format!("HEALIX_NPM_{n}"), "not-for-the-agent");
+        }
+        let o = c.env("OTHER", "for-everybody").output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    own(&["daemon", "start"]);
+    let said = own(&["run", "go"]);
+    e.ok(&["monitor", "run", "m"]);
+    for name in ["exec", "shell", "background", "terminal", "monitor", "hook", "mcp"] {
+        let env = wait(&format!("{name} ({said})"), || {
+            std::fs::read_to_string(e.dir.path().join(name)).ok().filter(|s| s.contains("HEALIX_AGENT_CHILD=1"))
+        });
+        assert!(env.contains("for-everybody") && !env.contains("HEALIX_NPM_"), "{name}: {env}");
+    }
+}

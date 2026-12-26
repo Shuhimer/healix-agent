@@ -408,3 +408,124 @@ async fn scheduled_prompts_follow_the_schedule_and_workspace_unless_a_session_is
     act(&l, "schedule.update", json!({"name":"api-prod","spec":{"action":explicit}})).await;
     assert_eq!(id(&run(&l, "api-prod").await), id(&a));
 }
+
+/// What a session leaves for later has the rights that it had, not those of
+/// the daemon or of the session it names.
+#[tokio::test]
+async fn a_schedule_of_a_session_gives_no_more_than_the_session_had() {
+    use healix_core::config::{Profile, SessionPreset};
+    let when = json!({"every_secs": 3600});
+    let make =
+        |name: &str, action: Value| call("schedule_create", json!({"name": name, "when": when, "action": action}));
+    let own = make("own", json!({"type": "prompt", "prompt": "check"}));
+    let other = make("other", json!({"type": "prompt", "prompt": "check", "session": "strong"}));
+    let h = Host::new(
+        json!([
+            {"when": "plan", "step": 0, "tool_calls": [call("tool_search", json!({"query": "schedule_create"}))]},
+            {"when": "plan", "step": 1, "tool_calls": [own, other]},
+            {"when": "plan", "step": 2, "text": "{{last}}"},
+            {"when": "", "text": "ok"}
+        ]),
+        |c| {
+            c.policy.profile = Profile::Autonomous;
+            c.policy.daemon_profile = Profile::Autonomous;
+            let preset = SessionPreset { deny_tools: vec!["web_*".into()], ..Default::default() };
+            c.profiles.insert("automation".into(), preset);
+        },
+    );
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "operator", Role::Operator).await;
+    act(&l, "session.create", json!({"cwd": h.a(), "name": "strong", "permission": "autonomous"})).await;
+    let p = json!({"cwd": h.a(), "name": "weak", "permission": "autonomous", "deny_tools": ["shell", "exec"]});
+    act(&l, "session.create", p).await;
+    let t = act(&l, "task.submit", json!({"session": "weak", "prompt": "plan"})).await;
+    let t = until(&l, &id(&t), &["completed"]).await;
+    assert!(t["result"].as_str().unwrap().contains("more permissions or tools"), "{t}");
+    let all = get(&l, "schedule.list", json!({})).await;
+    assert_eq!(all.as_array().unwrap().iter().map(|s| s["name"].clone()).collect::<Vec<_>>(), ["own"], "{all}");
+
+    let run = async |name: &str| {
+        let run = id(&act(&l, "schedule.run", json!({"name": name})).await);
+        for _ in 0..400 {
+            let runs = get(&l, "schedule.runs", json!({"name": name})).await;
+            if runs[0]["status"] != "running" {
+                assert_eq!(runs[0]["status"], "completed", "{runs}");
+                let t = get(&l, "task.get", json!({"id": format!("tsk_{run}-1")})).await;
+                return s.rt.sessions.get(t["session"].as_str().unwrap()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{name} did not finish");
+    };
+    let i = run("own").await;
+    assert_eq!(std::path::Path::new(&i.workspace), h.a(), "where the session works");
+    assert_eq!(i.settings.deny_tools, ["web_*", "shell", "exec"]);
+    assert_eq!(run("own").await.id, i.id);
+    // A person gave that session more since. The schedule does not get it.
+    s.rt.db
+        .exec("UPDATE sessions SET settings=json_set(settings,'$.deny_tools',json('[]')) WHERE id=?1", [&i.id])
+        .unwrap();
+    let new = run("own").await;
+    assert_ne!(new.id, i.id);
+    assert_eq!(new.settings.deny_tools, ["web_*", "shell", "exec"]);
+
+    // Of a person, and one that was stored before this was kept: as always.
+    let action = json!({"type": "prompt", "prompt": "check", "session": "strong"});
+    act(&l, "schedule.create", json!({"spec": {"name": "person", "when": when, "action": action}})).await;
+    assert_eq!(run("person").await.name.as_deref(), Some("strong"));
+    let old = json!({"name": "old", "when": when, "action": action, "created_by": "agent:ses_before"}).to_string();
+    s.rt.db
+        .exec(
+            "INSERT INTO schedules(id,name,spec,next_run,created_at,updated_at) VALUES('sch_o','old',?1,NULL,'','')",
+            [&old],
+        )
+        .unwrap();
+    assert_eq!(run("old").await.name.as_deref(), Some("strong"));
+}
+
+/// Whatever the definition says, the session is looked at when the work begins.
+#[tokio::test]
+async fn left_work_starts_only_in_a_session_with_no_more_rights() {
+    use healix_core::config::Profile;
+    use healix_ops::{Host as _, Maker, Prompt};
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |c| {
+        c.policy.profile = Profile::Autonomous;
+        c.policy.daemon_profile = Profile::Autonomous;
+    });
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "operator", Role::Operator).await;
+    for (name, permission) in [("strong", "autonomous"), ("weak", "read_only"), ("schedule-x", "autonomous")] {
+        act(&l, "session.create", json!({"cwd": h.a(), "name": name, "permission": permission})).await;
+    }
+    let maker = Maker { profile: Profile::Supervised, workspace: h.a(), ..Default::default() };
+    let ask = async |key: &str, session: Option<&str>, origin: &str, maker: &Maker| {
+        let t = s
+            .prompt(Prompt {
+                key: key.into(),
+                session: session.map(String::from),
+                name: "schedule: x".into(),
+                text: "x".into(),
+                origin: origin.into(),
+                cwd: Some(h.a().to_string_lossy().into_owned()),
+                maker: Some(maker.clone()),
+                ..Default::default()
+            })
+            .await?;
+        s.rt.sessions.get(t["session"].as_str().unwrap())
+    };
+    let e = ask("1", Some("strong"), "schedule:x", &maker).await.unwrap_err().to_string();
+    assert!(e.contains("more permissions or tools"), "{e}");
+    assert_eq!(ask("2", Some("weak"), "schedule:x", &maker).await.unwrap().profile, Profile::ReadOnly);
+    // One that nobody has made yet gets what the maker had.
+    assert_eq!(ask("3", Some("new"), "schedule:x", &maker).await.unwrap().profile, Profile::Supervised);
+    // The name that it would get by itself belongs to somebody with more.
+    let own = ask("4", None, "schedule:x", &maker).await.unwrap();
+    assert_eq!(own.profile, Profile::Supervised);
+    assert_ne!(own.name.as_deref(), Some("schedule-x"));
+    assert_eq!(ask("5", None, "schedule:x", &maker).await.unwrap().id, own.id);
+    // A monitor observes only, whoever made it.
+    assert_eq!(ask("6", Some("m"), "monitor:m", &maker).await.unwrap().profile, Profile::ReadOnly);
+    // Fewer tools than any session has.
+    let none = Maker { tools: vec!["read".into()], ..maker };
+    assert!(ask("7", Some("weak"), "schedule:x", &none).await.is_err());
+}

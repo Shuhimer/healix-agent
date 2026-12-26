@@ -240,7 +240,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new("memory", "memory_update", "Correct a memory.", json!({"id": string, "content": {"type": "string", "minLength": 1}}))
             .assess(|a, _| Assessment::new(Risk::R1, format!("update memory {}", s(a, "id"))).mutating(true))
             .run(|a, c| async move {
-                memory::update(&c.rt.db, s(&a, "id"), s(&a, "content"))?;
+                memory::update_in(&c.rt.db, s(&a, "id"), s(&a, "content"), &memory::scopes(&c.session).1)?;
                 Ok(ToolOutput::text("Updated."))
             }),
     ]

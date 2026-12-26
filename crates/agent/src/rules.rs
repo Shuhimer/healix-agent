@@ -3,7 +3,7 @@
 //!
 //! Rules that restrict match generously, a rule that allows only what is
 //! certain: every command of a script, by the name it was called with.
-use crate::command::{base_name, is_assignment, rough_split};
+use crate::command::{MAX_DEPTH, base_name, git_plain, is_assignment, rough_split, unwrapped};
 use crate::policy::{Assessment, Risk, normalize};
 use globset::{Glob, GlobBuilder, GlobMatcher};
 use healix_core::sandbox::Tighter;
@@ -203,39 +203,57 @@ fn spellings(p: &Path) -> Vec<String> {
     v
 }
 
-/// The command inside others that only change how it runs. `any` also looks
-/// through those that change more than that.
-pub(crate) fn unwrap(c: &[String], any: bool) -> Option<&[String]> {
+/// The command inside others, also those that change more than how it runs.
+/// It may find one that would not run.
+pub(crate) fn unwrap(c: &[String]) -> Option<&[String]> {
     let (first, rest) = c.split_first()?;
-    if any && is_assignment(first) {
+    if is_assignment(first) {
         return Some(rest);
     }
-    let name = if any { base_name(first) } else { first.clone() };
-    let at = rest.iter().position(|a| !a.starts_with('-') && !(any && is_assignment(a)));
-    match name.as_str() {
-        "nohup" | "time" | "nice" | "stdbuf" | "command" => at.map(|i| &rest[i..]),
+    let at = rest.iter().position(|a| !a.starts_with('-') && !is_assignment(a));
+    match base_name(first).as_str() {
+        "nohup" | "time" | "nice" | "stdbuf" | "command" | "sudo" | "doas" | "env" | "setsid" | "ionice" | "exec"
+        | "eval" | "xargs" | "runas" => at.map(|i| &rest[i..]),
         "timeout" => at.and_then(|i| rest.get(i + 1..)),
-        "xargs" if rest.first().is_some_and(|a| !a.starts_with('-')) => Some(rest),
-        "sudo" | "doas" | "env" | "setsid" | "ionice" | "exec" | "eval" | "xargs" | "runas" if any => {
-            at.map(|i| &rest[i..])
-        }
         _ => None,
     }
     .filter(|c| !c.is_empty())
 }
 
+/// The forms of a command that a rule may allow.
+fn certain_forms(c: &[String]) -> Vec<String> {
+    let mut forms = vec![c.join(" ")];
+    let (mut c, mut more) = (c, "");
+    for _ in 0..=MAX_DEPTH {
+        let Some(inner) = unwrapped(c) else { break };
+        // Only a rule that allows any words allows those that it adds.
+        more = if c[0] == "xargs" { " …" } else { more };
+        forms.push(format!("{}{more}", inner.join(" ")));
+        c = inner;
+    }
+    forms
+}
+
 /// Every form of the commands of a call that a restricting rule may mean.
 fn command_forms(a: &Assessment) -> Vec<String> {
     let mut out: Vec<String> = a.script.iter().map(|s| s.trim().to_string()).collect();
-    let mut todo: Vec<Vec<String>> = a.commands.iter().map(|(_, c)| c.clone()).collect();
-    while let Some(c) = todo.pop() {
-        if out.len() > 2000 || c.is_empty() {
+    // The commands, and how many others they stand in. What is deeper is asked
+    // about anyway.
+    let mut all: Vec<(usize, Vec<String>)> = a.commands.iter().map(|(_, c)| (0, c.clone())).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((depth, c)) = all.pop() {
+        if out.len() > 2000 || c.is_empty() || depth > MAX_DEPTH || !seen.insert(c.clone()) {
             continue;
         }
+        let mut todo: Vec<Vec<String>> = vec![];
         let name = base_name(&c[0]);
         out.push(c.join(" "));
         out.push(std::iter::once(&name).chain(&c[1..]).cloned().collect::<Vec<_>>().join(" "));
-        todo.extend(unwrap(&c, true).map(<[String]>::to_vec));
+        todo.extend(unwrap(&c).map(<[String]>::to_vec));
+        // `git -C dir push` is `git push`.
+        todo.extend(git_plain(&c));
+        // The option may have a value, and the command begins after it.
+        todo.extend(unwrapped(&c).map(<[String]>::to_vec));
         if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "cmd" | "pwsh" | "powershell") {
             let script =
                 c.iter().skip(1).skip_while(|a| !(a.starts_with(['-', '/']) && a.to_lowercase().ends_with('c')));
@@ -243,6 +261,7 @@ fn command_forms(a: &Assessment) -> Vec<String> {
             // Each step is shorter than the one before, so this ends.
             todo.extend(rough_split(&script));
         }
+        all.extend(todo.into_iter().map(|c| (depth + 1, c)));
     }
     out
 }
@@ -311,19 +330,28 @@ impl Rules {
         self.deny.iter().any(|r| r.kind == Kind::Read && matches!(r.what, What::Path(_)) && r.path(p))
     }
 
+    /// Whether a file on another computer is closed, without looking for it.
+    pub fn closes(&self, p: &Path) -> bool {
+        let name = slashed(p);
+        let named = |w: &What| match w {
+            What::Path(globs) => globs.iter().any(|g| g.is_match(&name)),
+            _ => false,
+        };
+        self.deny.iter().any(|r| matches!(r.kind, Kind::Read | Kind::Edit) && named(&r.what))
+    }
+
     /// Whether every part of this call is allowed.
     pub fn allows(&self, tool: &str, a: &Assessment) -> bool {
         let rules = || self.allow.iter().filter(|r| r.tools.is_match(tool));
         if !a.commands.is_empty() || a.script.is_some() {
+            // The whole can be worse than its parts, such as where one gives
+            // another the names of files. No rule was made for that.
+            let worst = a.commands.iter().map(|c| c.0).max().unwrap_or(Risk::R0);
             return a.analyzed
                 && !a.commands.is_empty()
+                && a.risk <= worst.max(Risk::R1)
                 && a.commands.iter().all(|(risk, c)| {
-                    let mut forms = vec![c.join(" ")];
-                    let mut c = &c[..];
-                    while let Some(inner) = unwrap(c, false) {
-                        forms.push(inner.join(" "));
-                        c = inner;
-                    }
+                    let forms = certain_forms(c);
                     *risk <= Risk::R1
                         || rules().any(|r| match &r.what {
                             What::Anything => true,
@@ -398,6 +426,78 @@ pub fn is_project_file(p: &Path) -> bool {
     PROJECT_FILES.iter().any(|f| p.ends_with(&format!("/{f}")))
 }
 
+/// Whether a file belongs to a repository of `git` itself. Its settings and
+/// hooks name programs that run with the next harmless command.
+pub fn is_git_file(p: &Path) -> bool {
+    // Windows takes away what is at the end.
+    p.components().any(|c| c.as_os_str().to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+}
+
+/// The directories to which a `.git` file of a workspace leads.
+pub fn git_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let line = |f: PathBuf| read_small(&f).ok().map(|s| s.trim().to_string());
+    let Some(dir) = line(workspace.join(".git")).and_then(|s| Some(workspace.join(s.strip_prefix("gitdir:")?.trim())))
+    else {
+        return vec![];
+    };
+    let common = line(dir.join("commondir")).map(|d| dir.join(d));
+    common.into_iter().chain([dir]).map(|d| normalize(&d)).collect()
+}
+
+/// The files that the settings of the repository in a workspace name: more
+/// settings, and programs that a command which only reads would run.
+pub fn git_named(workspace: &Path) -> Vec<PathBuf> {
+    const KEYS: &[&str] = &[
+        "path",
+        "hookspath",
+        "fsmonitor",
+        "external",
+        "textconv",
+        "command",
+        "cmd",
+        "clean",
+        "smudge",
+        "process",
+        "driver",
+        "program",
+        "editor",
+        "pager",
+        "sshcommand",
+        "helper",
+    ];
+    // More files with settings than anybody has.
+    const FILES: usize = 16;
+    let dirs = git_dirs(workspace).into_iter().chain([workspace.join(".git")]);
+    let mut files: Vec<PathBuf> = dirs.flat_map(|d| [d.join("config"), d.join("config.worktree")]).collect();
+    let mut out = vec![];
+    let mut at = 0;
+    while at < files.len().min(FILES) {
+        let file = files[at].clone();
+        at += 1;
+        for line in read_small(&file).unwrap_or_default().lines() {
+            let Some((key, value)) = line.rsplit(']').next().and_then(|l| l.split_once('=')) else { continue };
+            let key = key.trim().to_lowercase();
+            if !KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let value = value.trim().trim_matches('"').trim_start_matches('!');
+            for v in std::iter::once(value).chain(value.split_whitespace()).filter(|v| !v.is_empty()) {
+                for base in [file.parent().unwrap_or(workspace), workspace] {
+                    let p = normalize(&crate::tool::resolve(base, v));
+                    if key == "path" && v == value {
+                        files.push(p.clone());
+                    }
+                    // Not a place in which everything is.
+                    if !normalize(workspace).starts_with(&p) && !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,7 +512,7 @@ mod tests {
     fn shell(s: &str) -> Assessment {
         let c = Classifier { rules: &[], restricted_network: false };
         let (risk, _) = c.script(ShellKind::Posix, s);
-        let (commands, analyzed) = c.parts(ShellKind::Posix, s);
+        let (commands, analyzed) = c.parts(ShellKind::Posix, s, &crate::command::read(ShellKind::Posix, s));
         let words = s.split_whitespace().map(|w| Path::new("/ws").join(w)).collect();
         Assessment { commands, analyzed, script: Some(s.into()), mentions: words, ..Assessment::new(risk, s) }
     }
@@ -449,6 +549,21 @@ mod tests {
         }
         assert!(!rules(&["Bash"], &[], &[]).allows("shell", &shell("x $(rm y)")), "what is unknown is not covered");
         assert!(rules(&["Bash"], &[], &[]).allows("shell", &shell("npm install")));
+    }
+
+    #[test]
+    fn a_rule_allows_only_what_certainly_runs() {
+        let r = rules(&["Bash(make)", "Bash(npm run *)"], &[], &[]);
+        for s in ["nice -n 5 make", "timeout -k 1 60 make", "ls | xargs npm run x"] {
+            assert!(r.allows("shell", &shell(s)), "{s}");
+        }
+        for s in ["ls | xargs make", "nice --foo x make", "time -o make x", "stdbuf -o make x", "timeout -s make 5 x"] {
+            assert!(!r.allows("shell", &shell(s)), "{s}");
+        }
+        let r = rules(&[], &[], &["Bash(git push *)", "Bash(make)"]);
+        for s in ["git -C dir push", "git --no-pager -C dir push x", "nice -n 5 make", "timeout -s 9 5 make"] {
+            assert!(r.denies("shell", &shell(s)).is_some(), "{s}");
+        }
     }
 
     #[test]
