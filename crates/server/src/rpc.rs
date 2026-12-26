@@ -748,6 +748,7 @@ impl Server {
         let server_stop = self.stop.clone();
         // From the moment of the answer on; these cannot be read later.
         let mut lost = hub.lost(&filter);
+        let mut previews = hub.previews();
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {
@@ -761,7 +762,24 @@ impl Server {
                     }
                 };
                 let full = events.len() == batch;
-                for e in lost.among(events, full) {
+                let mut pending = lost.among(events, full).into_iter();
+                // Drain completed records first. Only a durable event or a
+                // periodic check for other processes needs another SQL read.
+                let check = tokio::time::sleep(Duration::from_secs(1));
+                tokio::pin!(check);
+                loop {
+                    let e = match pending.next() {
+                        Some(e) => e,
+                        None if full => break,
+                        None => tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return,
+                            _ = server_stop.cancelled() => return,
+                            _ = tip.changed() => break,
+                            _ = &mut check => break,
+                            e = previews.next(&filter) => e,
+                        },
+                    };
                     if e.seq > 0 {
                         after = e.seq;
                     }
@@ -775,15 +793,6 @@ impl Server {
                     if !sent {
                         return;
                     }
-                }
-                if full {
-                    continue;
-                }
-                tokio::select! {
-                    // Another process may write to the same database.
-                    _ = tokio::time::timeout(Duration::from_secs(1), tip.changed()) => {}
-                    _ = stop.cancelled() => return,
-                    _ = server_stop.cancelled() => return,
                 }
             }
         });

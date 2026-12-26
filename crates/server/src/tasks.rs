@@ -1337,7 +1337,7 @@ impl HubUi {
             std::mem::take(&mut b.0)
         };
         if let (false, Some(s)) = (t.is_empty(), self.server.upgrade()) {
-            self.emit(&s, "message.delta", json!({"text": t}));
+            s.hub.preview(&self.session, &self.task, t);
         }
     }
     fn wait(&self, s: &Server, state: &str) {
