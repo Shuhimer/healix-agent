@@ -1713,5 +1713,45 @@
       "The same container: cargo xtask fmt, lint, test (306 tests), test-integration (345) and test-e2e; compiled only for Windows with cargo xtask lint --target x86_64-pc-windows-gnu",
       "After a review and merging main (53c8eff), the same container: the four new tests of crates/app/tests/screens.rs failed on 53c8eff and pass now; cargo test --workspace with 780 tests, none failed; cargo xtask fmt, lint and harness-check; compiled only for Windows"
     ]
+  },
+  {
+    "id": "A-29",
+    "title": "Scoped Markdown instructions and optional model prices",
+    "description": "Use personal and project rules without changing an existing prefix and display measured usage at configured rates.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Unconditional rules apply at startup and scoped rules follow matching file tools, once across compaction",
+      "Session and daily estimates count summaries and subagents once",
+      "Unknown usage, missing rates and currencies remain distinct"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/instructions.rs::claude_rules_follow_files_once_across_compaction",
+      "crates/agent/tests/home.rs::a_repository_in_the_home_directory_is_not_the_project",
+      "crates/server/tests/cost.rs::session_and_daily_cost_include_each_child_and_summary_once",
+      "crates/providers/tests/wire.rs::openai_calls_tools_through_responses"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/instructions/claude.rs",
+      "crates/core/src/cost.rs",
+      "crates/storage/src/migrations/015_metered_usage.sql",
+      "docs/adr/0064-rules-and-usage.md"
+    ],
+    "limitations": [
+      "The existing front matter subset is used. Shell commands do not trigger file rules.",
+      "Recorded answers only, no live provider or billing service."
+    ],
+    "evidence": [
+      "Linux baseline tests failed for absent rules, missing price settings and missing cache write counters.",
+      "Linux targeted tests passed for conditional rules across compaction, personal configuration, a mock summary and child usage, USD, EUR, incomplete usage and missing prices."
+    ]
   }
 ]

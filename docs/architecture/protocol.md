@@ -255,3 +255,13 @@ session; others watch, and may take control only by asking for it explicitly.
 New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
+
+### Cost estimates
+
+`session.context`, `session.get`, the session on attach and each row of
+`daemon.snapshot.usage` may include `cost`. Its `amounts` maps currency codes
+to numeric estimates. `unknown` counts responses missing complete metering
+and `unpriced` counts metered responses missing a rate. Session totals include
+subagents. Daily model rows count each answer once. An absent field means
+that the daemon cannot provide this estimate. Active Markdown rules appear
+in the existing instruction list.

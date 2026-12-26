@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Personal and project Markdown rules can apply to matching files.
+- Optional model rates for cost estimates in usage, chat and the dashboard.
+  Schema 15 distinguishes cache writes and incomplete measurements.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
