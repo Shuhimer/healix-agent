@@ -444,7 +444,10 @@ impl Sessions {
     }
     /// Count one answer of a model for the session and the day.
     pub fn add_usage(&self, id: &str, model: &str, u: &Usage) -> Result<()> {
-        let (input, output, cached) = (u.input as i64, u.output as i64, u.cached as i64);
+        let (input, output, cached) = (i64::try_from(u.input)?, i64::try_from(u.output)?, i64::try_from(u.cached)?);
+        let writes = i64::try_from(u.cache_write)?;
+        let fresh = input - cached;
+        let known = !u.incomplete && (input > 0 || output > 0) && fresh >= writes;
         self.db.tx(|c| {
             c.execute(
                 "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3,
@@ -452,9 +455,12 @@ impl Sessions {
                 params![id, input, output, cached],
             )?;
             c.execute(
-                "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached) VALUES(?1,?2,?3,1,?4,?5,?6)
-                 ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6",
-                params![&now()[..10], model, id, input, output, cached],
+                "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached,metered,fresh,cache_read,cache_write,generated)
+                 VALUES(?1,?2,?3,1,?4,?5,?6,?7,?7*(?4-?6-?8),?7*?6,?7*?8,?7*?5)
+                 ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6,
+                 metered=metered+excluded.metered, fresh=fresh+excluded.fresh, cache_read=cache_read+excluded.cache_read,
+                 cache_write=cache_write+excluded.cache_write, generated=generated+excluded.generated",
+                params![&now()[..10], model, id, input, output, cached,known,writes],
             )?;
             Ok(())
         })

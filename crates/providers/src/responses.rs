@@ -207,6 +207,8 @@ impl Acc {
             meta: replay::record(FORMAT, model, None, parts),
             usage: Usage {
                 input: n(&u["input_tokens"]),
+                cache_write: n(&u["input_tokens_details"]["cache_write_tokens"]),
+                incomplete: !u["input_tokens"].is_u64() || !u["output_tokens"].is_u64(),
                 output: n(&u["output_tokens"]),
                 cached: n(&u["input_tokens_details"]["cached_tokens"]),
             },

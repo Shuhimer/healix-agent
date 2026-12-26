@@ -23,6 +23,7 @@ pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
     let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0) as usize;
     let short = |n: usize| amount(n as f64);
     let u = &v["usage"];
+    let cost = format!("{}  {}", lang.t("dash.col.cost"), healix_core::cost::display(&v["cost"], lang));
     let (total, window) = (n(u, "total"), n(u, "window"));
     if window == 0 {
         // An older daemon, or no model is set up.
@@ -38,7 +39,14 @@ pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
             "cached_tokens",
             "output_tokens",
         ];
-        return view::fields(v, &keys.iter().zip(&labels).map(|(k, l)| (*k, l.as_str())).collect::<Vec<_>>());
+        let mut out = view::fields(v, &keys.iter().zip(&labels).map(|(k, l)| (*k, l.as_str())).collect::<Vec<_>>());
+        if v["cost"].is_object() {
+            out += &format!("\n{cost}");
+        }
+        if v["instructions"].as_array().is_some_and(|f| !f.is_empty()) {
+            out += &format!("\n{}", crate::ops::files(lang, &v["instructions"]));
+        }
+        return out;
     }
     let share = |n: usize| match n * 100 / window {
         0 if n > 0 => "<1%".to_string(),
@@ -93,6 +101,9 @@ pub fn show(lang: Lang, cols: usize, v: &Value) -> String {
         last = format!("{} · {last}", last_request(lang, l as usize, n(v, "last_request_cached")));
     }
     out.push(dim(&last));
+    if v["cost"].is_object() {
+        out.push(dim(&cost));
+    }
     if v["instructions"].as_array().is_some_and(|f| !f.is_empty()) {
         out.push(crate::ops::files(lang, &v["instructions"]));
     }

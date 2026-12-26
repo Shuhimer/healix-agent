@@ -2382,3 +2382,10 @@
 "sandbox.closed_by" = "nothing new can be made directly in {dirs}, because these are protected: {why}"
 "local.places_forgotten" = "Forgotten: {n} places where commands in the sandbox could write. Links there count as yours now."
 "e.restart_daemon_for_migration" = "The database needs an upgrade. Restart the daemon with `healix daemon restart` before trying again."
+
+"cost.invalid" = "Use three uppercase letters for currency and finite nonnegative rates in healix.prices."
+"cost.unpriced" = "No price for {n} requests"
+"cost.unknown" = "Excluded {n} requests without complete usage"
+"cost.empty" = "No requests"
+"cost.unavailable" = "Cost unavailable"
+"dash.col.cost" = "Estimated cost"
