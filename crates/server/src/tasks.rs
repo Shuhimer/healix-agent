@@ -960,7 +960,13 @@ impl Server {
     /// part of the one named. False if it is not waiting any more.
     fn enter(&self, session: &str, id: &str, prompt: &str, origin: &str, joined: Option<&str>) -> Result<bool> {
         let body = serde_json::to_string(&Message::user(prompt))?;
-        let entered=self.rt.db.message_tx(session,&body,|c,put| {
+        let entered = self.rt.db.message_tx(session, &body, |c, put| {
+            let current: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM locks l JOIN agent_tasks t ON l.resource='session:'||t.session_id
+                 WHERE t.id=?1 AND t.session_id=?2 AND t.state='running' AND l.owner=?3 AND l.expires_at>?4)",
+                params![joined.unwrap_or(id),session,self.owner(),now()],|r| r.get(0)
+            )?;
+            anyhow::ensure!(current,"task no longer owns the session");
             let n = match joined {
                 None => c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1 AND started=0", [id])?,
                 Some(to) => c.execute(
@@ -970,7 +976,7 @@ impl Server {
                 )?,
             };
             if n > 0 {
-                let seq=put("user",&now())?;
+                let seq = put("user", &now())?;
                 c.execute(
                     "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
                      WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",

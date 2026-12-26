@@ -104,7 +104,7 @@ Real networks with latency, real models, 50 real daemons, Windows figures.
 On disk, three read-only WAL connections serve committed queries. A transaction
 uses its own writer throughout. In-memory databases keep a single connection.
 The storage worker admits at most 64 asynchronous writes including the one
-running. Admission failure must not trigger replay of a side effect. SQLite
+running. A completed RPC waits for a slot to record its result. Other jobs may be refused. Admission failure must not trigger replay of a side effect. SQLite
 waits up to ten seconds for a writer per busy episode. This does not bound a
 whole RPC. Synchronous transactions still share the writer with queued work.
 
