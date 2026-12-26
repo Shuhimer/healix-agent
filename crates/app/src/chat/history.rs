@@ -27,10 +27,17 @@ fn title(s: &Value) -> String {
     }
 }
 
+/// Whether this is the current directory, also by a name that goes over a link.
+pub fn is_here(dir: &str) -> bool {
+    let Ok(here) = std::env::current_dir() else { return false };
+    // Another computer is not asked.
+    let real = |p: &Path| (!healix_platform::sys::names_host(dir)).then(|| p.canonicalize().ok()).flatten();
+    Path::new(dir) == here || real(Path::new(dir)).is_some_and(|d| real(&here) == Some(d))
+}
+
 /// Whether a session works in the current directory.
 fn ours(conn: &Conn, s: &Value) -> bool {
-    let here = std::env::current_dir().unwrap_or_default();
-    !matches!(conn.kind, Kind::Remote(_)) && s["workspace"].as_str().is_some_and(|w| Path::new(w) == here)
+    !matches!(conn.kind, Kind::Remote(_)) && s["workspace"].as_str().is_some_and(is_here)
 }
 
 /// Sessions of this directory first, the latest on top.
@@ -38,11 +45,7 @@ async fn load(conn: &Conn, all: bool) -> Result<Vec<Value>> {
     let v = conn.link.get("session.list", json!({"all": all})).await?;
     let mut v: Vec<Value> = v.as_array().cloned().unwrap_or_default();
     v.retain(|s| s["kind"] != "subagent");
-    v.sort_by(|a, b| {
-        ours(conn, b)
-            .cmp(&ours(conn, a))
-            .then_with(|| b["updated_at"].as_str().unwrap_or("").cmp(a["updated_at"].as_str().unwrap_or("")))
-    });
+    v.sort_by_cached_key(|s| std::cmp::Reverse((ours(conn, s), s["updated_at"].as_str().unwrap_or("").to_string())));
     Ok(v)
 }
 

@@ -14,9 +14,8 @@ use std::time::Duration;
 
 /// The latest session of this very directory, never an unrelated one.
 async fn latest(conn: &Conn) -> Result<Option<String>> {
-    let cwd = std::env::current_dir()?;
     let v = conn.link.get("session.list", json!({})).await?;
-    let here = |x: &&Value| x["workspace"].as_str().is_some_and(|w| std::path::Path::new(w) == cwd);
+    let here = |x: &&Value| x["workspace"].as_str().is_some_and(chat::history::is_here);
     let ours = v.as_array().into_iter().flatten().filter(|x| x["kind"] == "chat").filter(here);
     let last = ours.max_by_key(|x| x["updated_at"].as_str().map(String::from));
     Ok(last.and_then(|x| x["id"].as_str().map(String::from)))

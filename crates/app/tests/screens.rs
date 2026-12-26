@@ -505,6 +505,21 @@ fn a_pipe_goes_on_with_the_session_that_is_named() {
     assert!(o.status.code() == Some(2) && err.contains("standard input is not UTF-8"), "{o:?}");
 }
 
+/// As on macOS, where `/var` is a link.
+#[cfg(unix)]
+#[test]
+fn a_session_is_of_this_directory_by_any_of_its_names() {
+    let e = Env::new();
+    e.daemon();
+    let link = e.dir.path().join("link");
+    std::os::unix::fs::symlink(e.work(), &link).unwrap();
+    e.ok(&["session", "create", "linked", "--cwd", &link.to_string_lossy()]);
+    e.ok(&["session", "create", "elsewhere", "--cwd", &e.home().to_string_lossy()]);
+    let o = piped(&e, &["--continue"], b"go on");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(e.json(&["task", "list"])[0]["session_name"], "linked");
+}
+
 #[test]
 fn a_silent_pipe_holds_nobody_up() {
     let e = Env::new();

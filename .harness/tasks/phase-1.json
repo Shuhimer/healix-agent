@@ -1463,6 +1463,7 @@
       "crates/app/tests/screens.rs::control_that_was_refused_is_not_taken_later",
       "crates/app/tests/screens.rs::a_loop_keeps_its_list",
       "crates/app/tests/screens.rs::a_pipe_goes_on_with_the_session_that_is_named",
+      "crates/app/tests/screens.rs::a_session_is_of_this_directory_by_any_of_its_names",
       "crates/tui/src/editor.rs::a_text_that_was_changed_as_a_whole_is_not_typed",
       "crates/tui/src/editor.rs::arrows_go_through_the_rows_that_are_seen",
       "crates/tui/src/editor.rs::nothing_done_to_an_old_entry_loses_the_draft",

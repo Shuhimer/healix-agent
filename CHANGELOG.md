@@ -71,6 +71,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `… | healix run "prompt"` dropped what was piped in. It goes with the prompt now, as data. A pipe
   that is silent for 3 seconds is left out with a note; `-` at the end waits for it. The list of a loop that
   reads a file is left alone; one that reads a pipe needs `< /dev/null` after the command.
+- `--continue` and the list for `--resume` did not see that a session is of this directory if one of the two names went
+  over a link, such as `/var` or `/tmp` on macOS.
 - Options before `run` and `session create`, such as `--permission read_only`, had no effect.
 - A look at earlier prompts, at another session or at the dashboard, or an order that failed, turned
   watching into control, printed a conversation again, or put a half-written prompt where the answer to a
