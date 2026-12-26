@@ -1490,7 +1490,8 @@
     "limitations": [
       "Shift+Enter is not asked for: whether that is safe with a Korean input method could not be shown without a real terminal. The guide says how a terminal can be set up",
       "No real terminal and no input method were used, only a pseudo terminal and the bytes that they send",
-      "A program that says nothing for three seconds needs - after the prompt"
+      "A program that says nothing for three seconds needs - after the prompt",
+      "On Windows the test for a new line sends only Alt+Enter: its pseudo console does not pass on the sequence for Shift+Enter"
     ],
     "evidence": [
       "Local Linux 6.18 x86_64 container, 2026-12-25: the thirteen tests of crates/app/tests/screens.rs against 4a97588, before the changes, where twelve failed and the one for a new line passed; after them all passed",

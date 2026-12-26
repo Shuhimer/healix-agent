@@ -383,8 +383,10 @@ fn a_new_line_by_the_ways_that_terminals_know() {
     let t = e.tui(&[]);
     t.wait(BANNER);
     // Alt+Enter, what a terminal can be told to send for Shift+Enter; and
-    // Shift+Enter of one that reports it by itself.
-    t.send("하나\x1b\r둘\x1b[13;2u셋");
+    // Shift+Enter of one that reports it by itself. The console of Windows keeps
+    // that sequence from programs and tells them of the key in its own way.
+    let other = if cfg!(windows) { "\x1b\r" } else { "\x1b[13;2u" };
+    t.send(&format!("하나\x1b\r둘{other}셋"));
     t.wait_until("three lines", |s| s.contains("› 하나\n  둘\n  셋"));
     t.send("\r");
     t.wait("I heard you");
