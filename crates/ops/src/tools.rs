@@ -38,7 +38,7 @@ fn assess_check(check: &Value, c: &ToolCtx) -> (&'static str, Assessment) {
             }
             ("shell", assess_shell(&a, c))
         }
-        Ok(Check::Stream { command, .. }) => argv(&command, ""),
+        Ok(Check::Stream { command, cwd, .. }) => argv(&command, &cwd),
         Ok(Check::File { path } | Check::Log { path }) => {
             let p = path.to_string_lossy();
             ("read", Assessment::new(Risk::R0, p.clone()).reads(c.path(&p)))
@@ -154,11 +154,13 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             }
         }),
     );
-    let w = ops();
+    let (w, of) = (ops(), ops());
     r.add(
         Tool::new("monitoring", "monitor_update", "Change fields of a monitor.", with(&name, &optional))
-            .assess(|a, c| {
-                let mut r = assess_monitor(a, c, "change");
+            .assess(move |a, c| {
+                // Everything that it does then, and not only what changes.
+                let all = of.upgrade().and_then(|o| o.changed_monitor(s(a, "name"), a, &c.actor()));
+                let mut r = assess_monitor(all.as_ref().unwrap_or(a), c, "change");
                 r.risk = r.risk.max(Risk::R2);
                 r
             })

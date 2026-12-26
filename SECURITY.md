@@ -75,7 +75,8 @@ approve requests, resume a pause or stop the daemon, are R5. This check of
 command text can be evaded by a determined program that has already been
 approved, which is why the first line of defence is the account, and the sandbox if it
 is on: in it these files cannot be opened. The environment and memory of
-processes under `/proc` are refused in the same way.
+processes under `/proc` are refused in the same way. Reading a disk, the memory or another device asks, and so do
+commands that show the settings of services, which can hold keys.
 
 Writing inside `.git` with the file tools always asks, because `git` runs programs that its settings
 and hooks name, also for commands that only show something. So does writing a file of the

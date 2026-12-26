@@ -32,6 +32,8 @@ pub enum Check {
         /// No output for this long is a failure of the monitor.
         #[serde(default)]
         silent_secs: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        cwd: String,
     },
     /// Fails unless a process with this name or command line exists.
     Process {

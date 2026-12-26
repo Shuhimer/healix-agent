@@ -97,6 +97,7 @@ impl ExecSpec {
         }
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         c.env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1");
+        c.envs(crate::shell::only_from_path());
         c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c.kill_on_drop(true);
         Ok(c)

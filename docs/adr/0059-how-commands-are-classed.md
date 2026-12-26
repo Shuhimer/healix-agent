@@ -15,15 +15,36 @@ from a file that `git` reads. Each part had its own answer to that.
 **A command is never classed lower than what it does. What is not surely understood is R3.**
 A question too many is a nuisance, one too few cannot be taken back.
 
+**R0 and R1 are only for lines in which the value of every word is certain. Everything else asks.** This is the default,
+not one more case: a form that nobody thought of is uncertain by itself. It took two reviews to turn it round; before,
+the reader listed what is dangerous in a word.
+
 ### Reading a line
 
 `command/words.rs` takes a line apart as a POSIX shell does, and says of each word what is
 known: its text, whether an expansion could make another word or several words of it, whether it is a pattern.
-Expansion that can only be a value (`$HOME`, `$PWD`) stays readable. Forms that are not known, those
-that run or assign something, control flow and redirection into files are at least R3.
+Forms that are not known, those
+that run or assign something, control flow and redirection into files are at least R3. Certain are:
+
+- text, in quotes or not, and what braces make of it;
+- `$HOME` and `$PWD` at the beginning of a word in double quotes. Without quotes the shell splits their value and
+  compares it with files, so there only if the real value has no blank and no pattern character, and for `$PWD` only before any `cd`;
+- a pattern as an operand of a program that takes files, if no name that it can find begins like an option: it begins with
+  other text, stands behind `--`, or the files that are there show it. As the value of an option it is not
+  certain, because only the first name would be the value;
+- a pattern that finds no file, as the shell passes it on as it is.
+
+`echo` alone may have any words, because it does nothing with them. The programs that are harmless with any argument take a pattern
+also behind an option: which files it means is looked up, and no value makes them do something else.
 A line that goes on in the middle of a word is R3 as well, because the reader would see two parts of what the shell sees
 as one. In PowerShell and `cmd` everything that is not plain text or a simple quoted text is R3,
-because no reader for them was written and tried.
+because no reader for them was written and tried. What a rule is compared with comes from the same reading as the class; if that
+fails, no rule that allows matches.
+
+A test makes random lines out of quotes, expansions, options and redirections. No such line may make the program fail, and the words of each
+harmless line for `sh` are compared with those that `bash` gives to the programs.
+
+A line of more than 64 KiB, or with more than 16 commands in each other, is not certain and asks.
 
 ### Judging a program
 
@@ -48,7 +69,11 @@ because no reader for them was written and tried.
    where they lead. An address that is closed is recognized as a number or a known name. The name of another
    host is not looked up, because asking the name server would already tell somebody something before the policy decided; so a name
    that stands for a closed address is not noticed. With restricted addresses `curl` asks in any case.
-6. Classes that an operator wrote apply only to words that are certain.
+6. In PowerShell only cmdlets that are listed with their parameters are low (`command/cmdlets.rs`). A name with
+   `Get-` says nothing: others ask, and so do drives that are no file system, such as `Env:`.
+7. What shows the settings of services asks, because keys stand there as in the environment of a process: `systemctl cat` and `show`
+   (but for properties that are known to be harmless), `docker inspect`, `kubectl describe` and `kubectl get -o yaml` or `json`.
+8. Classes that an operator wrote apply only to words that are certain.
 
 A rule that allows (`Bash(npm run *)`) counts only for a line that could be taken apart, and looks
 through other commands (`timeout 5 …`) only with options that are known. One that forbids or asks finds its
@@ -57,10 +82,14 @@ command in every form that it may have.
 ### Files that a command names
 
 Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`.
-Patterns are expanded; one that comes first in a word asks only if a name in the directory begins with `-` or the directory cannot be listed.
+Patterns are expanded. A value can begin at any letter of an option such as `-xfFILE`, so each is tried.
 A command that reads everything below a directory is compared with the files that are there: a closed one, a link to
-one that is followed, a name that `xargs` would take for two, or more files than are looked at (50,000) ask. For `rg`, which leaves out what
-`.gitignore` names, too many files are no reason to ask.
+one, or a name that `xargs` would take for two asks. Links are followed where the program does. One call looks at no more than 30,000 names
+of files, where a path counts for 12; when that is used up it asks, so that no line keeps the
+program busy. Only `rg` without options such as `--hidden`, `-u` or `-g` is not asked about for that reason, because it leaves out what `.gitignore` names.
+Devices ask, but for those without content such as `/dev/null`. On Windows, files on other computers (`\\host\share`) ask before anything looks for them, because
+that already sends the name of the user there; and programs that are started get
+`NoDefaultCurrentDirectoryInExePath`, so that `cmd` does not prefer one from the workspace.
 Paths through `/proc/self` and the directories and open files of a process ask, because they are something else for the
 command than for HEALIX.
 The environment and memory of processes (`/proc/*/environ`, `mem`) are closed, because variables with keys
@@ -77,7 +106,8 @@ that programs do not get can be read there.
 - Schedules and monitors of a session keep who made them (`maker` in the stored definition):
   permission, tools and workspace. The session that does the work has at most that. If one of that name
   has more, a new one is made; if it was named by the agent, the work is refused. A session
-  that changes such a definition adds its limits. A person who changes it takes it over.
+  that changes such a definition adds its limits. The check of a monitor that it does not change goes on in the directory where
+  it ran, and what is judged is all that the monitor does then, not only the change. A person who changes it takes it over.
 - Processes in the background belong to the session that started them; others ask.
 - The variables with which the launcher of the npm package talks to its program
   are not passed on. The launcher installs only what is newer and goes on only in the ways that the
@@ -85,7 +115,7 @@ that programs do not get can be read there.
 
 ## Consequences
 
-- Some ordinary commands ask that did not: words made of variables, `curl -L`, options that are not on a list. Mostly an
+- Some ordinary commands ask that did not: words made of variables, patterns as values of options, `curl -L`, options that are not on a list. Mostly an
   `allow` rule, a class in `policy.commands` or approval in advance answers that; not where a file with
   secrets may be read.
 - Others do not ask any more: `git -C`, `git grep`, `sed -n`, `tree`, `--version`.
@@ -93,7 +123,11 @@ that programs do not get can be read there.
   adds a line to the tables of tests in `command.rs`.
 - Work left for later before this decision has no `maker`. It goes on as it did, because its
   rights are not known.
-- What was looked up can change before the command runs. Only the sandbox prevents that.
+- What was looked up can change before the command runs: a file that a pattern finds, a link, a directory. Only the sandbox prevents that.
+- Addresses from 100.64.0.0/10 are closed to all tools, because some providers answer there with keys. That is also the
+  range of some private networks (Tailscale), whose hosts need a program that was approved.
+- That the words are right was compared with `bash` 5.2 only. The special forms of `zsh` were written from its manual, and nothing was compared with
+  PowerShell or `cmd`.
 - Not followed: files outside the repository that its settings name (they are outside the workspace and ask for that reason), and names
   from the history of `git`.
 - It stays an analysis of text. A program that was approved, and what a build tool or a repository from

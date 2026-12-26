@@ -6,7 +6,7 @@ use globset::Glob;
 use regex::Regex;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -17,23 +17,66 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 /// credentials, so those are never reachable.
 pub fn forbidden(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_link_local() || v.is_broadcast() || v.is_multicast() || v.is_unspecified(),
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            // Between a provider and its customers, also with such a service.
+            let shared = a == 100 && (64..128).contains(&b);
+            // Azure answers its machines there.
+            let host = v.octets() == [168, 63, 129, 16];
+            shared || host || a == 0 || v.is_link_local() || v.is_broadcast() || v.is_multicast()
+        }
         IpAddr::V6(v) => {
-            v.to_ipv4_mapped().is_some_and(|v| forbidden(v.into())) || v.is_unicast_link_local() || v.is_multicast() || v.is_unspecified()
+            embedded(v).into_iter().any(|v| forbidden(v.into())) && !v.is_loopback()
+                || v.is_unicast_link_local()
+                || v.is_multicast()
+                || v.is_unspecified()
                 // Metadata endpoint of EC2 over IPv6.
                 || v.segments()[..2] == [0xfd00, 0x0ec2]
         }
     }
 }
 
+/// The IPv4 addresses that a gateway may take out of this one.
+fn embedded(v: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let s = v.segments();
+    let v4 = |a: u16, b: u16| Ipv4Addr::from(u32::from(a) << 16 | u32::from(b));
+    match s {
+        // Mapped, translated and compatible.
+        [0, 0, 0, 0, 0, 0xffff | 0, a, b] | [0, 0, 0, 0, 0xffff, 0, a, b] => vec![v4(a, b)],
+        // NAT64, also with a prefix for local use.
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] => vec![v4(a, b)],
+        [0x64, 0xff9b, 1, ..] => {
+            let b = v.octets();
+            vec![v4(s[6], s[7]), Ipv4Addr::new(b[6], b[7], b[9], b[10])]
+        }
+        // 6to4.
+        [0x2002, a, b, ..] => vec![v4(a, b)],
+        // Teredo: the server, and the client with all bits turned.
+        [0x2001, 0, a, b, _, _, x, y] => vec![v4(a, b), v4(!x, !y)],
+        _ => vec![],
+    }
+}
+
+/// Names under which such a service answers.
+pub fn forbidden_name(host: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+        "metadata.azure.internal",
+        "metadata.tencentyun.com",
+    ];
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.').to_lowercase();
+    // Such as `x.metadata.goog`.
+    NAMES.iter().any(|n| host.strip_suffix(n).is_some_and(|b| b.is_empty() || b.ends_with('.')))
+}
+
 fn private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => {
-            v.is_loopback() || v.is_private() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])
-        }
-        IpAddr::V6(v) => {
-            v.is_loopback() || v.is_unique_local() || v.to_ipv4_mapped().is_some_and(|v| private(v.into()))
-        }
+        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || embedded(v).into_iter().any(|v| private(v.into())),
     }
 }
 
@@ -45,6 +88,10 @@ pub async fn checked_addrs(
     port: u16,
 ) -> Result<Option<Vec<std::net::SocketAddr>>> {
     let p = &config.policy;
+    // Also where only a proxy knows where it leads.
+    if forbidden_name(host) {
+        bail!("{host} is an address that the policy does not allow");
+    }
     if !p.allow_hosts.is_empty()
         && !p.allow_hosts.iter().any(|g| Glob::new(g).is_ok_and(|g| g.compile_matcher().is_match(host)))
     {
@@ -293,10 +340,37 @@ mod tests {
 
     #[test]
     fn metadata_addresses_are_forbidden() {
-        for a in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "0.0.0.0", "fd00:ec2::254"] {
+        for a in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "100.64.0.1",
+            "168.63.129.16",
+            // The same in other addresses.
+            "::ffff:100.100.100.200",
+            "::169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "2002:a9fe:a9fe::1",
+            "2001:0:a9fe:a9fe::1",
+            "2001:0:808:808:0:0:5601:5601",
+        ] {
             assert!(forbidden(a.parse().unwrap()), "{a}");
         }
-        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1"] {
+        for h in ["metadata.goog", "METADATA.google.internal.", "metadata", "x.metadata.goog", "instance-data"] {
+            assert!(forbidden_name(h), "{h}");
+        }
+        for h in ["example.com", "mymetadata.goog", "metadata.example.com", "goog"] {
+            assert!(!forbidden_name(h), "{h}");
+        }
+        for a in ["127.0.0.1", "10.0.0.1", "8.8.8.8", "::1", "100.63.0.1", "100.128.0.1", "64:ff9b::8.8.8.8", "2606::1"]
+        {
             assert!(!forbidden(a.parse().unwrap()), "{a}");
         }
         assert!(private("192.168.0.1".parse().unwrap()) && !private("8.8.8.8".parse().unwrap()));

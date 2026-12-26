@@ -110,13 +110,20 @@ pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     let kind = pick_shell(c, a).map(|s| s.kind);
     let mut read = kind.as_ref().map(|k| crate::command::read(*k, script)).unwrap_or_default();
     let raw: Vec<Vec<String>> = script
-        .split(['|', ';', '&', '\n', '(', ')', '`'])
+        .split(['|', ';', '&', '\r', '\n', '(', ')', '{', '}', '`'])
         .map(|c| c.split(|c: char| c.is_whitespace() || "'\"<>".contains(c)))
         .map(|c| c.filter(|w| !w.is_empty()).map(String::from).collect())
         .collect();
     let n = named(c, opt(a, "cwd"), &read, &raw);
     for (command, word) in &n.settled {
         read.commands[*command][*word].open = false;
+    }
+    for (command, word) in &n.literal {
+        let w = &mut read.commands[*command][*word];
+        (w.glob, w.many, w.open) = (false, false, false);
+    }
+    for (command, word) in &n.whole {
+        read.commands[*command][*word].place = false;
     }
     let (v, (commands, analyzed)) = match &kind {
         Ok(k) => (classifier(c).script_read(*k, script, &read), classifier(c).parts(*k, script, &read)),

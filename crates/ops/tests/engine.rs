@@ -1216,6 +1216,55 @@ async fn commands_of_an_agents_monitor_run_in_its_workspace() {
     .await;
 }
 
+/// Whoever changes how often a command runs says nothing about where. And who
+/// allows the change allows all that the monitor does then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_change_by_the_agent_leaves_the_directory_and_is_judged_as_a_whole() {
+    use healix_agent::Decision;
+    use healix_core::config::Profile;
+    let e = Someone::new(|c| c.shared.allow = vec!["monitor_update".into()]);
+    let ops = &e.r.ops;
+    let data = ops.rt.paths.data_dir.to_string_lossy().into_owned();
+    let ws = e.s.workspace.to_string_lossy().into_owned();
+    let new = |name: &str, check: Value| {
+        let spec = json!({"name": name, "interval_secs": 60, "check": check});
+        ops.create_monitor(&spec, "operator:me", None).unwrap();
+    };
+    new("check", json!({"type": "command", "command": ["./check.sh"]}));
+    new("pwd", json!({"type": "command", "command": ["pwd"]}));
+    new("stream", json!({"type": "stream", "command": ["pwd"]}));
+    new("sub", json!({"type": "command", "shell": "pwd", "cwd": "/"}));
+    new("ask", json!({"type": "agent", "prompt": "x"}));
+    let cwd = |n: &str| ops.monitor(n).unwrap()["spec"]["check"]["cwd"].clone();
+    let decide = |args: Value| e.decide("monitor_update", &args, Profile::Interactive);
+    let later = |n: &str| json!({"name": n, "interval_secs": 120});
+    // The program that runs then is what counts, also if only the time changes.
+    assert!(matches!(decide(later("check")), Decision::Ask { .. }), "{:?}", decide(later("check")));
+    assert_eq!(decide(later("pwd")), Decision::Allow);
+    for n in ["check", "pwd", "stream", "sub", "ask"] {
+        e.call("monitor_update", later(n)).await.unwrap();
+    }
+    assert_eq!((cwd("check"), cwd("pwd"), cwd("stream")), (json!(data), json!(data), json!(data)));
+    assert_eq!(cwd("sub"), "/");
+    // Such a session begins at home.
+    assert_ne!(cwd("ask"), ws);
+    assert_eq!(ops.check_now("pwd").await.unwrap()["message"], data);
+    // Again, by itself.
+    e.call("monitor_update", later("pwd")).await.unwrap();
+    assert_eq!(cwd("pwd"), data);
+    // A check of its own runs where the agent works.
+    let own = json!({"name": "pwd", "check": {"type": "command", "command": ["pwd"]}});
+    e.call("monitor_update", own).await.unwrap();
+    assert_eq!(cwd("pwd"), ws);
+    // A rule for what it does holds as well.
+    let e = Someone::new(|c| c.shared.deny = vec!["Bash(ps *)".into()]);
+    let spec = json!({"name": "ps", "check": {"type": "command", "command": ["ps", "aux"]}});
+    e.r.ops.create_monitor(&spec, "operator:me", None).unwrap();
+    let d = e.decide("monitor_update", &later("ps"), Profile::Interactive);
+    assert!(matches!(d, Decision::Deny { .. }), "{d:?}");
+}
+
 #[tokio::test]
 async fn sockets_of_an_agents_monitor_reach_only_allowed_addresses() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

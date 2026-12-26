@@ -3,21 +3,27 @@
 //! This holds the list of denied paths and the rules for files against what
 //! can be read in a command. It is no guarantee: a program may open any file
 //! that its user may open, and only a sandbox prevents that.
-use crate::command::{Script, Word, base_name, git_command, names_only, options, reads_listed, unwrapped};
-use crate::policy::normalize;
+use crate::command::{MAX_DEPTH, options};
+use crate::command::{Script, Word, base_name, cmdlets, git_command, names_only, reads_listed, unwrapped};
+use crate::policy::{is_device, normalize};
 use crate::tool::{ToolCtx, resolve};
 use globset::GlobBuilder;
-use std::collections::BTreeSet;
+use healix_platform::paths::is_remote;
+use healix_platform::shell::ShellKind;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 /// More directories or names than anybody can overlook.
 const MAX_BASES: usize = 24;
 const MAX_NAMES: usize = 1000;
-const MAX_SEEN: usize = 20_000;
-/// Files below a directory that are compared with what is denied.
-const MAX_BELOW: usize = 50_000;
+/// Names of files that are looked at for one call, whatever it is. More than
+/// this asks, so that no line keeps the program busy.
+const BUDGET: usize = 30_000;
+/// What a path costs in names, as every part of it is looked up several times.
+const PATH: usize = 12;
+/// No system that shells run on opens a longer path at once, but Windows.
+const MAX_PATH: usize = 4096;
 
-#[derive(Default)]
 pub struct Named {
     pub reads: BTreeSet<PathBuf>,
     pub mentions: BTreeSet<PathBuf>,
@@ -26,8 +32,33 @@ pub struct Named {
     /// Words that cannot become an option, though they begin with a pattern:
     /// the numbers of the command and of the word.
     pub settled: Vec<(usize, usize)>,
+    /// Words with a pattern that finds nothing, so that the shell passes the
+    /// pattern itself.
+    pub literal: Vec<(usize, usize)>,
+    /// Words with `$HOME` or `$PWD` that the shell will not take apart.
+    pub whole: Vec<(usize, usize)>,
     /// Directories that were looked through.
-    seen: BTreeSet<(PathBuf, bool)>,
+    seen: BTreeSet<(PathBuf, bool, bool)>,
+    /// Whether a name in a directory begins like an option.
+    plain: BTreeMap<PathBuf, bool>,
+    /// What is left of the budget.
+    left: usize,
+}
+
+impl Default for Named {
+    fn default() -> Self {
+        Self {
+            reads: BTreeSet::new(),
+            mentions: BTreeSet::new(),
+            ask: None,
+            settled: vec![],
+            literal: vec![],
+            whole: vec![],
+            seen: BTreeSet::new(),
+            plain: BTreeMap::new(),
+            left: BUDGET,
+        }
+    }
 }
 
 /// `script`: the commands as a shell sees them. `raw`: words of a text that
@@ -35,26 +66,68 @@ pub struct Named {
 pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>]) -> Named {
     let mut out = Named::default();
     let ws = &c.session.workspace;
+    let texts = script.commands.iter().flatten().chain(script.inputs.iter().map(|i| &i.1)).map(|w| w.text.as_str());
+    // Only to look for such a file sends the name of the user there.
+    if texts.chain(raw.iter().flatten().map(String::as_str)).chain(cwd).any(is_remote) {
+        out.ask("a file on another computer");
+        return out;
+    }
     let start = cwd.map_or_else(|| ws.clone(), |d| resolve(ws, d));
     if cwd.is_some() {
         out.mentions.insert(start.clone());
         out.reads.insert(start.clone());
     }
+    let clean = |p: &Path| {
+        p.to_str()
+            .is_some_and(|t| t.starts_with('/') && !t.contains(|c: char| "*?[]\\".contains(c) || c.is_whitespace()))
+    };
+    let home = std::env::var_os("HOME").is_some_and(|h| clean(Path::new(&h)));
+    let here_is_clean = clean(&start) && clean(&normalize(&start));
+    let mut moved = false;
     let mut bases = vec![start];
     let raw: Vec<Vec<Word>> = raw.iter().map(|c| c.iter().map(Word::plain).collect()).collect();
     let exact = script.commands.len();
-    let listed = reads_listed(&script.commands);
+    let cmdlets = script.kind == Some(ShellKind::PowerShell);
+    let listed = reads_listed(&script.commands) || cmdlets && cmdlets::reads_found(&script.commands);
+    let below = |w: &str| w.starts_with('-') && w.contains(['R', 'r']);
+    let listed_deep = listed && (cmdlets || script.commands.iter().flatten().any(|w| below(&w.text)));
     for (n, all) in script.commands.iter().chain(&raw).enumerate() {
+        if out.left == 0 {
+            break;
+        }
         let certain = n < exact;
-        for (at, w) in all.iter().enumerate().filter(|(_, w)| certain && w.open && w.glob && !w.vars) {
-            if w.text.starts_with(['*', '?', '[']) && bases.iter().all(|b| no_options(b)) {
+        for (at, w) in all.iter().enumerate().filter(|(_, w)| certain && !w.vars) {
+            if w.open && w.glob && w.text.starts_with(['*', '?', '[']) && bases.iter().all(|b| out.no_options(b)) {
                 out.settled.push((n, at));
             }
+            if w.glob && !w.place && bases.iter().all(|b| out.finds_nothing(b, &w.text)) {
+                out.literal.push((n, at));
+            }
+            if w.place && if w.text.starts_with("$HOME") { home } else { here_is_clean && !moved } {
+                out.whole.push((n, at));
+            }
         }
+        // In these shells a sign joins or parts what others take for one word.
+        let parted: Vec<Word>;
+        let all = match script.kind {
+            Some(_) => {
+                let more = all.iter().skip(1).flat_map(|w| {
+                    let value = w.text.strip_prefix('-').and_then(|t| t.split_once(':')).map_or(&*w.text, |v| v.1);
+                    let part = move |t: &str| Word { text: t.trim_matches(['"', '\'']).into(), ..w.clone() };
+                    let odd = value.len() < w.text.len() || w.text.contains([',', ';', '=']);
+                    value.split([',', ';', '=']).filter(move |t| odd && !t.is_empty()).map(part).collect::<Vec<_>>()
+                });
+                parted = all.iter().cloned().chain(more).collect();
+                &parted
+            }
+            None => all,
+        };
         let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
-        let name = base_name(&program.text);
+        let own_name = |t: &str| if cmdlets { cmdlets::cmdlet(&base_name(t), cfg!(windows)) } else { base_name(t) };
+        let name = own_name(&program.text);
         if matches!(name.as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location") {
+            moved = true;
             let to = args.iter().find(|a| !a.text.starts_with('-'));
             let to = to.cloned().unwrap_or_else(|| Word::plain("~"));
             if args.iter().any(|a| a.text == "-") && bases.len() == 1 {
@@ -82,11 +155,12 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         // The program that is run in the end, such as by `nice`.
         let run: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
         let mut last = &run[..];
-        while let Some(inner) = unwrapped(last) {
+        for _ in 0..=MAX_DEPTH {
+            let Some(inner) = unwrapped(last) else { break };
             last = inner;
         }
         let words = &words[words.len() - last.len()..];
-        let name = base_name(&last[0]);
+        let name = own_name(&last[0]);
         let mut here = bases.clone();
         if name == "git" {
             for d in words[1..].windows(2).take_while(|w| w[0].text.starts_with('-') || w[1].text.starts_with('-')) {
@@ -96,26 +170,14 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
                     out.mentions.extend(here.iter().cloned());
                 }
             }
-            if certain && here.iter().any(|d| odd_repository(d)) {
+            if certain && here.iter().any(|d| out.spend(PATH) && odd_repository(d)) {
                 out.ask("git: a repository without a working tree, whose settings anybody may have written");
             }
         }
         let inputs: Vec<&Word> = script.inputs.iter().filter(|i| i.0 == n && certain).map(|i| &i.1).collect();
-        let quiet = names_only(&name);
+        let quiet = names_only(&name) || cmdlets && cmdlets::names_only(&name);
         for w in args.iter().chain(inputs.iter().copied()) {
-            out.word(w, &here, quiet);
-            if !certain || quiet {
-                continue;
-            }
-            let value = w.text.split_once('=').map(|v| Word { text: v.1.into(), ..w.clone() });
-            // Before and after a pattern is replaced.
-            let own = [Some(w), value.as_ref()].into_iter().flatten().any(|w| {
-                here.iter().any(|b| of_another_program(&resolve(b, &w.text)))
-                    || out.places(w, &here, true).iter().any(|p| of_another_program(p))
-            });
-            if own {
-                out.ask("a file that only the program itself can tell");
-            }
+            out.word(w, &here, quiet, certain && (!quiet || inputs.iter().any(|i| std::ptr::eq(*i, w))));
         }
         if !certain {
             continue;
@@ -127,24 +189,33 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         if !listed && search == Search::Nothing {
             continue;
         }
-        let hidden = !(name == "rg" && !last.iter().any(|w| shows_hidden(w)));
-        let own = if listed || search == Search::Here { &here[..] } else { &[] };
-        if let Some(d) = named.iter().chain(own).find(|d| holds_secrets(c, d, hidden)) {
+        let wide = name != "rg" || last.iter().any(|w| widens(w));
+        // Of cmdlets only this one finds files, and shows which.
+        let finds = !cmdlets || name == "get-childitem" && args.first().is_none_or(|w| w.text.starts_with('-'));
+        let own = if listed && finds || search == Search::Here { &here[..] } else { &[] };
+        if let Some(d) = named.iter().chain(own).find(|d| out.spend(PATH) && holds_secrets(c, d, wide)) {
             let why = format!("reads everything below {}, where secrets are", d.display());
             out.ask(&why);
             continue;
         }
         // `ls` and what only takes names away say the names of one directory.
-        let below = |w: &String| w.starts_with('-') && w.contains(['R', 'r']);
-        let deep = search != Search::Nothing || matches!(name.as_str(), "find" | "git") || last.iter().any(below);
-        let from = name == "find" && last.get(1).is_some_and(|w| !w.starts_with('-'));
-        let how = Look { links: listed || follows(&name, last), names: listed, hidden, strict: name != "rg" || listed };
+        let deep = search != Search::Nothing
+            || matches!(name.as_str(), "find" | "git")
+            || listed_deep
+            || last.iter().any(|w| below(w));
+        let from = || last[1..].iter().find(|w| !matches!(w.as_str(), "-L" | "-H" | "-P"));
+        let from = name == "find" && from().is_some_and(|w| !w.starts_with('-'));
+        let how = Look { links: listed || follows(&name, last), names: listed, hidden: wide, strict: wide || listed };
         for d in &named {
             out.look(c, d, deep, how);
         }
         for d in own {
             out.look(c, d, deep && !from, how);
         }
+    }
+    // Whoever has used it up, something was not looked at.
+    if out.left == 0 {
+        out.ask("more names than are looked at");
     }
     out
 }
@@ -166,22 +237,64 @@ impl Named {
         self.ask.get_or_insert_with(|| why.into());
     }
 
+    /// Take from the budget. When it is spent nothing more is looked at.
+    fn spend(&mut self, names: usize) -> bool {
+        if self.left <= names {
+            self.left = 0;
+            self.ask("more names than are looked at");
+            return false;
+        }
+        self.left -= names;
+        true
+    }
+
+    /// Whether no name in a directory begins like an option.
+    fn no_options(&mut self, dir: &Path) -> bool {
+        if let Some(known) = self.plain.get(dir) {
+            return *known;
+        }
+        let mut plain = false;
+        if let Ok(names) = std::fs::read_dir(dir) {
+            plain = true;
+            for e in names {
+                if !self.spend(1) || e.map_or(true, |e| e.file_name().to_string_lossy().starts_with('-')) {
+                    plain = false;
+                    break;
+                }
+            }
+        }
+        self.plain.insert(dir.into(), plain);
+        plain
+    }
+
+    /// Whether a pattern finds no file, so that it stays as it is. Only for
+    /// patterns that mean the same here as in every shell, also if a part of
+    /// them stood in quotes.
+    fn finds_nothing(&mut self, dir: &Path, pattern: &str) -> bool {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "*?_./=:,@%+-".contains(c);
+        pattern.chars().all(plain)
+            && std::fs::read_dir(dir).is_ok()
+            && self.spend(PATH)
+            && matching(dir, pattern, &mut self.left).is_some_and(|found| found.len() == 1)
+            && self.left > 0
+    }
+
     /// Whether a denied file is below a directory, or a name that leads to one.
     fn look(&mut self, c: &ToolCtx, dir: &Path, deep: bool, how: Look) {
         let dir = normalize(dir);
-        if self.ask.is_some() || !self.seen.insert((dir.clone(), deep)) {
+        if self.ask.is_some() || !self.seen.insert((dir.clone(), deep, how.links)) {
             return;
         }
         let rules = c.rt.policy.rules(&c.session.workspace);
         let Ok(rules) = rules.as_ref() else { return };
-        let (mut dirs, mut seen) = (vec![dir], 0);
-        while let Some(dir) = dirs.pop() {
-            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                seen += 1;
-                if seen > MAX_BELOW {
-                    if how.strict {
-                        self.ask("more names than are looked at");
-                    }
+        // Where nobody is asked about it, something is left for other words.
+        let keep = if how.strict { 0 } else { self.left / 2 };
+        let mut been = BTreeSet::from([dir.clone()]);
+        // As it is called on the way, and where it is.
+        let mut dirs = vec![(dir.clone(), dir)];
+        while let Some((shown, real)) = dirs.pop() {
+            for e in std::fs::read_dir(&real).into_iter().flatten().flatten() {
+                if self.left <= keep && !how.strict || !self.spend(1) {
                     return;
                 }
                 let name = e.file_name();
@@ -189,19 +302,28 @@ impl Named {
                 if !how.hidden && name.starts_with('.') {
                     continue;
                 }
-                let (path, kind) = (e.path(), e.file_type().ok());
+                let (path, kind) = (shown.join(e.file_name()), e.file_type().ok());
+                let mut place = e.path();
                 let link = kind.is_some_and(|k| k.is_symlink());
-                let leads = || {
-                    let to = normalize(&path);
-                    c.rt.policy.read_denied(&to, &c.session.workspace)
-                        || of_another_program(&path)
-                        || holds_secrets(c, &to, true)
-                };
-                if c.rt.policy.found_denied(&path, rules) || link && how.links && leads() {
-                    let why = format!("reads everything below {}, where secrets are", dir.display());
+                let mut denied = c.rt.policy.found_denied(&path, rules)
+                    || shown != real && c.rt.policy.found_denied(&place, rules)
+                    || kind.is_some_and(|k| healix_platform::paths::is_device(&k));
+                if !denied && link && how.links {
+                    if !self.spend(PATH) {
+                        return;
+                    }
+                    let to = normalize(&place);
+                    denied = c.rt.policy.read_denied(&to, &c.session.workspace)
+                        || of_another_program(&place)
+                        || is_device(&place)
+                        || holds_secrets(c, &to, true);
+                    place = to;
+                }
+                if denied {
+                    let why = format!("reads everything below {}, where secrets are", shown.display());
                     return self.ask(&why);
                 }
-                if !kind.is_some_and(|k| k.is_dir()) {
+                if !kind.is_some_and(|k| k.is_dir()) && !(link && how.links && place.is_dir()) {
                     continue;
                 }
                 let end = name.rsplit(char::is_whitespace).next().unwrap_or("");
@@ -212,8 +334,8 @@ impl Named {
                     return self.ask("xargs: which files it is given is not known");
                 }
                 // What is in there is changed only with approval.
-                if deep && name != ".git" {
-                    dirs.push(path);
+                if deep && name != ".git" && (!how.links || been.insert(place.clone())) {
+                    dirs.push((path, place));
                 }
             }
         }
@@ -222,23 +344,44 @@ impl Named {
     /// Where a word leads from each of these directories.
     fn places(&mut self, w: &Word, bases: &[PathBuf], quiet: bool) -> Vec<PathBuf> {
         let mut out = vec![];
+        if w.text.len() > MAX_PATH {
+            if !quiet {
+                self.ask("a path that is too long to look at");
+            }
+            return out;
+        }
+        // Each part can lead elsewhere, and what is missing is tried again.
+        let parts = w.text.bytes().filter(|b| matches!(b, b'/' | b'\\')).count() / 8;
         for b in bases {
-            let home = resolve(b, "~/");
-            let text = w.text.replace("$HOME", &home.to_string_lossy()).replace("$PWD", &b.to_string_lossy());
+            if !self.spend(PATH + parts * parts) {
+                break;
+            }
+            let (home, here) = (resolve(b, "~/"), b.to_string_lossy());
+            let home_text = home.to_string_lossy();
+            // Known is only what stands in front. A directory can have such a
+            // name, too, and the rest of the word can mean either.
+            let first = |t: &str, v: &str, to: &str| t.strip_prefix(v).map(|rest| format!("{to}{rest}"));
+            let front = first(&w.text, "$HOME", &home_text).or_else(|| first(&w.text, "$PWD", &here));
+            let text = w.text.replace("$HOME", &home_text).replace("$PWD", &here);
+            if w.text.starts_with('~') || text != w.text {
+                out.push(b.join(&w.text));
+                out.extend(front.filter(|f| *f != text).map(|f| resolve(b, &f)));
+            }
             let text = if text == "~" { home.to_string_lossy().into_owned() } else { text };
             match w.glob {
                 false => out.push(resolve(b, &text)),
-                true => match matching(b, &text) {
-                    Some(found) => out.extend(found),
-                    None if quiet => {}
-                    None => self.ask("more names than are looked at"),
+                true => match matching(b, &text, &mut self.left) {
+                    Some(found) if self.spend(found.len() * PATH / 2) => out.extend(found),
+                    _ if quiet => {}
+                    _ => self.ask("more names than are looked at"),
                 },
             }
         }
         out
     }
 
-    fn word(&mut self, w: &Word, bases: &[PathBuf], quiet: bool) {
+    /// `opens`: the program may show what is in the files.
+    fn word(&mut self, w: &Word, bases: &[PathBuf], quiet: bool, opens: bool) {
         let t = w.text.as_str();
         let part = |s: &str| Word { text: s.into(), ..w.clone() };
         if let Some((scheme, rest)) = t.split_once("://") {
@@ -247,30 +390,48 @@ impl Named {
                 let found = self.places(&part(path), &bases[..1], quiet);
                 self.reads.extend(found);
             }
-            return;
+            // Unless somebody made such a directory.
+            if !bases.iter().any(|b| b.join(format!("{scheme}:")).symlink_metadata().is_ok()) {
+                return;
+            }
         }
         let option = t.starts_with('-');
         if !option && !t.is_empty() {
             for p in self.places(w, bases, quiet) {
                 // A word may be anything, but a path or an existing file is one.
-                if t.contains(['/', '\\']) || w.glob || t.starts_with('~') || p.symlink_metadata().is_ok() {
-                    self.reads.insert(p.clone());
-                }
-                self.mentions.insert(p);
+                let path = t.contains(['/', '\\']) || w.glob || t.starts_with('~') || p.symlink_metadata().is_ok();
+                self.found(p, path, opens);
             }
         }
-        // `--file=x`, `-fx`, `if=x` and `@x`
+        // `--file=x`, `if=x` and `@x`. Behind letters that stand together a
+        // value can begin anywhere, as in `-rFx`.
         let value = t.split_once('=').map(|v| v.1);
-        let short = t.strip_prefix('-').and_then(|s| s.char_indices().nth(1).map(|(i, _)| &s[i..]));
-        for v in [value, short, t.strip_prefix('@')].into_iter().flatten().filter(|v| !v.is_empty()) {
+        let letters = t.strip_prefix('-').filter(|s| !s.starts_with('-')).unwrap_or("");
+        let ends = letters.char_indices().skip(1).map(|(i, _)| &letters[i..]);
+        for v in [value, t.strip_prefix('@')].into_iter().flatten().chain(ends).filter(|v| !v.is_empty()) {
+            if self.left == 0 {
+                return;
+            }
             let v = v.trim_start_matches('@');
             for p in self.places(&part(v), bases, quiet) {
-                if option && value == Some(v) && v.contains(['/', '\\']) || p.symlink_metadata().is_ok() {
-                    self.reads.insert(p.clone());
-                }
-                self.mentions.insert(p);
+                let path = option && value == Some(v) && v.contains(['/', '\\']) || p.symlink_metadata().is_ok();
+                self.found(p, path, opens);
             }
         }
+    }
+
+    /// A file that a word may mean. `path`: it means a file if anything.
+    fn found(&mut self, p: PathBuf, path: bool, opens: bool) {
+        if opens && of_another_program(&p) {
+            self.ask("a file that only the program itself can tell");
+        }
+        if opens && (path || p.starts_with("/dev")) && is_device(&p) {
+            self.ask("reads a device");
+        }
+        if path {
+            self.reads.insert(p.clone());
+        }
+        self.mentions.insert(p);
     }
 }
 
@@ -294,9 +455,9 @@ fn skip_command(words: &[Word]) -> &[Word] {
 
 /// The files that a pattern finds, or `None` if they are too many. As in
 /// shells, a name with a dot in front needs one in the pattern.
-fn matching(base: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
+fn matching(base: &Path, pattern: &str, left: &mut usize) -> Option<Vec<PathBuf>> {
     let full = resolve(base, pattern);
-    let (mut found, mut seen) = (vec![PathBuf::new()], 0);
+    let mut found = vec![PathBuf::new()];
     for part in full.components() {
         let name = part.as_os_str().to_string_lossy();
         if !name.contains(['*', '?', '[']) {
@@ -310,14 +471,14 @@ fn matching(base: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
         let mut next = vec![];
         for dir in &found {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                seen += 1;
+                if *left == 0 || next.len() > MAX_NAMES {
+                    return None;
+                }
+                *left -= 1;
                 let n = e.file_name();
                 let dot = n.to_string_lossy().starts_with('.') && !name.starts_with(['.', '[']);
                 if !dot && glob.as_ref().is_none_or(|g| g.is_match(&n)) {
                     next.push(dir.join(n));
-                }
-                if seen > MAX_SEEN || next.len() > MAX_NAMES {
-                    return None;
                 }
             }
         }
@@ -388,21 +549,9 @@ fn follows(name: &str, c: &[String]) -> bool {
         "rg" => short('L') || c.iter().any(|w| w == "--follow"),
         "diff" | "git" => !c.iter().any(|w| w == "--no-dereference"),
         "findstr" => true,
+        "find" => c.iter().any(|w| w == "-L" || w == "-follow"),
         _ => false,
     }
-}
-
-/// Whether no name in a directory begins like an option.
-fn no_options(dir: &Path) -> bool {
-    let Ok(names) = std::fs::read_dir(dir) else { return false };
-    let mut seen = 0;
-    for e in names {
-        seen += 1;
-        if seen > MAX_SEEN || e.map_or(true, |e| e.file_name().to_string_lossy().starts_with('-')) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Whether a path goes through what `/proc` shows of a program, such as its
@@ -452,9 +601,10 @@ fn of_another_program(p: &Path) -> bool {
     false
 }
 
-/// Options of `rg` that make it look into hidden directories.
-fn shows_hidden(w: &str) -> bool {
-    w == "--hidden" || w == "--unrestricted" || w.starts_with('-') && !w.starts_with("--") && w.contains(['.', 'u'])
+/// Options of `rg` that make it look at files which it leaves out otherwise.
+fn widens(w: &str) -> bool {
+    ["--hidden", "--unrestricted", "--no-ignore", "--glob", "--iglob", "--ignore-file"].iter().any(|o| w.starts_with(o))
+        || w.starts_with('-') && !w.starts_with("--") && w.contains(['.', 'u', 'g'])
 }
 
 /// Whether there are secrets somewhere below. `hidden`: also below
@@ -472,6 +622,7 @@ fn holds_secrets(c: &ToolCtx, dir: &Path, hidden: bool) -> bool {
         places.push(PathBuf::from("/proc"));
     }
     dir.starts_with("/proc")
+        || dir.starts_with("/dev") && !dir.starts_with("/dev/shm")
         || places.iter().any(|p| {
             let below = p.strip_prefix(&dir).ok();
             below.is_some_and(|b| hidden || !b.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
@@ -496,4 +647,84 @@ fn odd_repository(dir: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::read;
+    use crate::session::Session;
+    use healix_core::{Config, Paths};
+    use std::sync::Arc;
+
+    fn ctx(dir: &Path) -> ToolCtx {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("sub/.ssh")).unwrap();
+        std::fs::create_dir_all(ws.join("fine")).unwrap();
+        std::fs::write(ws.join("sub/.ssh/id_x"), "x").unwrap();
+        std::fs::write(ws.join("fine/x"), "x").unwrap();
+        let paths = Paths::under(&dir.join("home"));
+        paths.ensure().unwrap();
+        let db = healix_storage::Db::open(&paths.database()).unwrap();
+        let rt = crate::Runtime::new(Config::default(), paths, db).unwrap();
+        let session: Arc<Session> = rt.create_session("chat", &ws).unwrap();
+        ToolCtx {
+            rt,
+            session,
+            ui: Arc::new(crate::QuietUi),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            call_id: "c".into(),
+        }
+    }
+
+    /// There is no such shell on most machines that run this, so only what is
+    /// found in the line is looked at.
+    #[test]
+    fn files_are_found_as_other_shells_write_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let ws = &c.session.workspace;
+        let secret = ws.join("sub/.ssh/id_x");
+        for (kind, s) in [
+            (ShellKind::PowerShell, "Get-Content -Path:sub/.ssh/id_x"),
+            (ShellKind::PowerShell, "Get-Content -LiteralPath:sub/.ssh/id_x"),
+            (ShellKind::PowerShell, "Get-Content -LiteralPath 'sub/.ssh/id_x'"),
+            (ShellKind::PowerShell, "Get-Content fine/x,sub/.ssh/id_x"),
+            (ShellKind::PowerShell, "Get-Content -Path:fine/x,sub/.ssh/id_x"),
+            (ShellKind::PowerShell, "sls key sub/.ssh/id_x"),
+            (ShellKind::PowerShell, "cd sub; Get-Content .ssh/id_x"),
+            (ShellKind::PowerShell, "Set-Location -Path:sub; gc .ssh/id_x"),
+            (ShellKind::Cmd, "type fine/x,sub/.ssh/id_x"),
+            (ShellKind::Cmd, "type fine/x;sub/.ssh/id_x"),
+        ] {
+            let n = named(&c, None, &read(kind, s), &[]);
+            assert!(n.reads.iter().any(|p| normalize(p) == normalize(&secret)), "{s}: {:?}", n.reads);
+            assert!(n.reads.iter().any(|p| c.rt.policy.path_denied(p)), "{s}");
+        }
+        let ask = |s: &str| named(&c, None, &read(ShellKind::PowerShell, s), &[]).ask;
+        for s in [
+            "Get-ChildItem -Recurse | Get-Content",
+            "gci sub -Recurse | Select-String key",
+            "gci -Path:sub -Depth 3 | sort-object Name | gc",
+            "Get-ChildItem sub/.ssh | Get-Content",
+        ] {
+            assert!(ask(s).is_some(), "{s}");
+        }
+        for s in ["gci fine -Recurse | Get-Content", "Get-ChildItem -Recurse", "Get-Content fine/x | Select-String x"] {
+            assert_eq!(ask(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_share_is_not_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        for s in [r"type \\host\share\x", "type //host/share/x", "Get-Content -Path://host/x"] {
+            let kind = if s.starts_with("type") { ShellKind::Cmd } else { ShellKind::PowerShell };
+            let n = named(&c, None, &read(kind, s), &[]);
+            assert_eq!(n.ask.is_some(), cfg!(windows), "{s}");
+            assert_eq!(n.reads.is_empty(), cfg!(windows), "{s}");
+        }
+        assert_eq!(named(&c, Some("//host/share"), &Script::default(), &[]).ask.is_some(), cfg!(windows));
+    }
 }

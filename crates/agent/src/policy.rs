@@ -405,6 +405,18 @@ impl PolicyEngine {
         if a.risk >= Risk::R5 {
             return deny(format!("forbidden: {}", a.reason));
         }
+        let command = !a.commands.is_empty() || a.script.is_some();
+        // Before anything looks for the file: that alone sends the name of the
+        // user to the other computer.
+        let remote =
+            |p: &&PathBuf| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace);
+        if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
+            if self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
+                return deny(format!("{} is on the denied path list", p.display()));
+            }
+            let reason = "a file on another computer".into();
+            return Decision::Ask { risk: a.risk.max(Risk::R3), reason, always: false };
+        }
         for p in a.reads.iter().chain(&a.writes) {
             if self.path_denied(p) {
                 return deny(format!("{} is on the denied path list", p.display()));
@@ -413,6 +425,11 @@ impl PolicyEngine {
         let ws = normalize(workspace);
         let mut risk = a.risk;
         let mut reason = a.reason.clone();
+        // For commands this was looked at with what they do with their files.
+        if !command && a.reads.iter().any(|p| is_device(p)) {
+            risk = risk.max(Risk::R3);
+            reason = "reads a device".into();
+        }
         let allowed = self.work_places(ws);
         for p in a.writes.iter().map(|p| normalize(p)) {
             if self.is_protected(&p) {
@@ -440,7 +457,6 @@ impl PolicyEngine {
         }
         // Before anybody is asked about a command that would not run. Where a
         // command may have put a link, the workspace is not what it was either.
-        let command = !a.commands.is_empty() || a.script.is_some();
         if command || !a.writes.is_empty() {
             let refused = match self.sandbox_with(Some(&rules.sandbox)) {
                 Ok(Sandbox::On(_, t)) => self.limits(&t, Some(workspace)).err(),
@@ -500,6 +516,27 @@ fn is_of_a_process(p: &Path) -> bool {
     let mut names = p.components().rev().map(|c| c.as_os_str().to_string_lossy());
     let what = names.next().unwrap_or_default();
     cfg!(target_os = "linux") && matches!(&*what, "environ" | "mem") && p.starts_with("/proc") && names.count() >= 3
+}
+
+/// Whether reading a file asks a device, such as a disk or the memory. Some
+/// show what no file does, others act when they are opened.
+pub(crate) fn is_device(p: &Path) -> bool {
+    const PLAIN: &[&str] = &["null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "fd"];
+    let plain = |p: &Path| {
+        let first = p.strip_prefix("/dev").ok().and_then(|p| p.components().next());
+        first.is_some_and(|n| PLAIN.iter().any(|x| n.as_os_str() == *x))
+    };
+    if cfg!(windows) || p.components().any(|c| c == Component::ParentDir) || !plain(p) {
+        let real = normalize(p);
+        if ["/proc/kcore", "/proc/kmsg"].iter().any(|k| real == Path::new(k)) {
+            return true;
+        }
+        let kind = std::fs::metadata(&real).ok().map(|m| m.file_type());
+        let below = real.starts_with("/dev") && !real.starts_with("/dev/shm") && !kind.is_some_and(|k| k.is_dir());
+        return !plain(&real) && (below || kind.is_some_and(|k| healix_platform::paths::is_device(&k)))
+            || healix_platform::paths::is_device_name(&real);
+    }
+    false
 }
 
 /// Like [`healix_core::settings::expand_home`], as the text of a pattern.

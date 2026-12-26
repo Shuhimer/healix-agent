@@ -323,8 +323,17 @@ fn a_pattern_asks_only_if_a_name_could_be_an_option() {
         std::fs::write(ws.join(d).join("a.txt"), "x").unwrap();
     }
     std::fs::write(ws.join("bad/--output=x.txt"), "x").unwrap();
-    let forms =
-        ["rg foo *.txt", "sort *.txt", "diff *.txt b", "git diff *.txt", "find *", "ls; sort ?.txt", "sort [a-z].txt"];
+    let forms = [
+        "rg foo *.txt",
+        "sort *.txt",
+        "diff *.txt b",
+        "git diff *.txt",
+        "find *",
+        "ls; sort ?.txt",
+        "sort [a-z].txt",
+        "ls *.txt",
+        "cat *",
+    ];
     for s in forms {
         assert_eq!(e.shell(&format!("cd good && {s}")), Runs, "{s}");
         assert_eq!(e.decide("shell", json!({"command": s, "cwd": "good"})), Runs, "{s}");
@@ -336,6 +345,253 @@ fn a_pattern_asks_only_if_a_name_could_be_an_option() {
     for s in ["sort $X*.txt", "sed *.txt", "printf *", "strings *", "uniq *", "git branch *", "kubectl get *"] {
         assert_eq!(e.decide("shell", json!({"command": s, "cwd": "good"})), Asks, "{s}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_shell_takes_a_directory_apart_that_has_blanks() {
+    let e = env(|_| {});
+    let ws = &e.s.workspace;
+    for d in ["plain", "b -exec touch pwned ;", "with*star"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    let e2 = {
+        let mut e2 = env(|_| {});
+        let ws = e2.dir.path().join("plain");
+        std::fs::create_dir_all(&ws).unwrap();
+        e2.s = e2.rt.create_session("chat", &ws).unwrap();
+        e2
+    };
+    std::fs::create_dir_all(e2.s.workspace.join("d")).unwrap();
+    // The workspace of the first has a blank.
+    for s in ["find $PWD", "cat $PWD/x", "cd 'b -exec touch pwned ;' && find $PWD", "cd plain && find $PWD"] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    for s in ["find \"$PWD\"", "cat \"$PWD/x\"", "echo $PWD"] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+    for s in ["find $PWD", "find $PWD/d -name x", "cat ${PWD}/x", "find $HOME/nothing -name x", "ls $HOME"] {
+        assert_eq!(e2.shell(s), Runs, "{s}");
+    }
+    for s in ["cd d && find $PWD", "cd d; cat $PWD/x", "cat x$PWD"] {
+        assert_eq!(e2.shell(s), Asks, "{s}");
+    }
+    let cwd = |d: &str| e2.decide("shell", json!({"command": "find $PWD", "cwd": d}));
+    std::fs::create_dir_all(e2.s.workspace.join("a b")).unwrap();
+    std::os::unix::fs::symlink("a b", e2.s.workspace.join("clean")).unwrap();
+    assert_eq!((cwd("d"), cwd("a b"), cwd("clean")), (Runs, Asks, Asks));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_behind_letters_is_a_file_as_well() {
+    let e = env(|_| {});
+    let conf = e.config();
+    let f = format!("{conf}/settings.json");
+    for s in [
+        format!("dmesg -rF{f}"),
+        format!("grep -hnf{f} x"),
+        format!("last -xf{f}"),
+        format!("date -ur{f}"),
+        format!("cd {conf} && grep -hnfsettings.json x"),
+        format!("nice grep -hnf{f} x"),
+        format!("rg -nf{f} x"),
+        format!("od -An{f}"),
+    ] {
+        assert_eq!(e.shell(&s), Refused, "{s}");
+    }
+    assert_eq!(e.decide("exec", json!({"program": "grep", "args": [format!("-hnf{f}"), "x"]})), Refused);
+    for s in ["grep -hnx y", "dmesg -rT", "ls -la"] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_search_goes_over_links_as_the_program_does() {
+    let e = env(|c| c.shared.deny = vec!["Read(//**/closed)".into(), "Read(./links/away/named)".into()]);
+    let ws = &e.s.workspace;
+    let away = e.dir.path().join("away");
+    for d in ["deep/er", "fine"] {
+        std::fs::create_dir_all(away.join(d)).unwrap();
+    }
+    std::fs::write(away.join("deep/er/closed"), "x").unwrap();
+    std::fs::write(away.join("fine/x"), "x").unwrap();
+    for d in ["links", "fine", "named/away", "loop"] {
+        std::fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(away.join("deep"), ws.join("links/away")).unwrap();
+    std::os::unix::fs::symlink(away.join("fine"), ws.join("fine/away")).unwrap();
+    std::os::unix::fs::symlink(ws.join("loop"), ws.join("loop/again")).unwrap();
+    for s in [
+        "grep -R x links",
+        "rg -L x links",
+        "rg --follow x links",
+        "find -L links | xargs cat",
+        "find links -follow | xargs cat",
+        "diff -r links fine",
+        // This one follows what it is given.
+        "find links | xargs grep -r x",
+        "ls links | xargs grep -r x",
+    ] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    for s in ["grep -r x links", "grep -R x fine", "rg -L x loop", "find -L loop | xargs cat", "rg x links"] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn devices_are_read_only_with_approval() {
+    let e = env(|_| {});
+    std::os::unix::fs::symlink("/dev/vda", e.s.workspace.join("disk")).unwrap();
+    for s in [
+        "cat /dev/vda",
+        "head -c 10 /dev/mem",
+        "cat < /dev/vda",
+        "cat /dev/watchdog",
+        "od /dev/../dev/sda",
+        "cat disk",
+        "strings /dev/disk/by-id/x",
+        "find /dev | xargs cat",
+        "grep -hf/dev/sda x",
+    ] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    for p in ["/dev/vda", "/dev/mem", "disk"] {
+        assert_eq!(e.decide("read", json!({"path": p})), Asks, "{p}");
+        assert_eq!(e.decide("exec", json!({"program": "cat", "args": [p]})), Asks, "{p}");
+    }
+    for s in [
+        "cat /dev/null",
+        "head -c 10 /dev/urandom",
+        "head -c 4 /dev/zero",
+        "cat /dev/stdin",
+        "cat /dev/shm/x",
+        "ls -l /dev/vda",
+        "ls /dev",
+    ] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+    assert_eq!(e.decide("read", json!({"path": "/dev/null"})), Runs);
+    #[cfg(target_os = "linux")]
+    for s in ["cat /proc/kcore", "strings /proc/kmsg"] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+}
+
+/// More files than the budget has. What `rg` leaves out by itself does not
+/// matter, unless it is told to look at it.
+#[cfg(unix)]
+#[test]
+fn many_files_ask_where_nobody_looked() {
+    let e = env(|_| {});
+    for d in 0..32 {
+        let d = e.s.workspace.join(format!("many/{d}"));
+        std::fs::create_dir_all(&d).unwrap();
+        (0..1000).for_each(|n| drop(std::fs::File::create(d.join(n.to_string())).unwrap()));
+    }
+    for s in [
+        "rg -uuu x",
+        "rg -u x many",
+        "rg --no-ignore x",
+        "rg --no-ignore-vcs x",
+        "rg --hidden x",
+        "rg -g 'y' x",
+        "rg --glob=y x",
+        "rg -ng y x",
+        "grep -r x .",
+        "find . | xargs cat",
+    ] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    for s in ["rg x", "rg x && cat many/1/2", "find . -name x", "ls many"] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+}
+
+/// Whatever a line is, judging it ends soon.
+#[cfg(unix)]
+#[test]
+fn no_line_keeps_the_program_busy() {
+    let e = env(|_| {});
+    for d in ["d1", "d2"] {
+        std::fs::create_dir_all(e.s.workspace.join(d)).unwrap();
+    }
+    (0..900).for_each(|n| drop(std::fs::File::create(e.s.workspace.join(format!("d1/{n}"))).unwrap()));
+    let words = |n: usize| (0..n).map(|i| format!("w{i} ")).collect::<String>();
+    for s in [
+        format!("{}cat {}", "cd d1;".repeat(30), words(3000)),
+        format!("cat {}", words(9000)),
+        format!("cat {}", "d1/* ".repeat(2000)),
+        format!("cat {}", "*/* ".repeat(9000)),
+        format!("{}ls", "nice ".repeat(5000)),
+        format!("{}ls", "nice ".repeat(12_000)),
+        format!("{}rm x", "sudo ".repeat(12_000)),
+        format!("{}ls", "xargs ".repeat(10_000)),
+        format!("echo {}", "{a,b}".repeat(30_000)),
+        format!("echo {}", "{a,b}".repeat(12_000)),
+        format!("cat {}", "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} ".repeat(1500)),
+        format!("cat -{}", "x".repeat(60_000)),
+        format!("grep -{}", "a/".repeat(30_000)),
+        "ls;".repeat(20_000),
+        "cat a;".repeat(10_000),
+        "git -C d1 log;".repeat(4000),
+        "(".repeat(60_000),
+        "sh -c ".repeat(10_000),
+        "a=b ".repeat(15_000),
+        "cat ".repeat(500_000),
+        format!("cat {}", "a/".repeat(2000)),
+        format!("cat {}", format!("{} ", "a/".repeat(200)).repeat(150)),
+        format!("sed '{}' x", "s/a/b/;".repeat(9000)),
+        format!("cat {}", "../".repeat(20_000)),
+    ] {
+        let short: String = s.chars().take(40).collect();
+        let started = std::time::Instant::now();
+        // This one is only long.
+        let did = if s.starts_with("ls;") { Runs } else { Asks };
+        assert_eq!(e.shell(&s), did, "{short}");
+        let took = started.elapsed();
+        eprintln!("{took:?} {short}");
+        // Generous, as this is no release build and other tests run as well.
+        assert!(took < std::time::Duration::from_secs(4), "{took:?}: {short}");
+    }
+}
+
+/// Without a file that fits, a shell passes the pattern on as it is.
+#[cfg(unix)]
+#[test]
+fn a_pattern_that_finds_nothing_is_a_plain_word() {
+    let e = env(|_| {});
+    let ws = &e.s.workspace;
+    std::fs::create_dir_all(ws.join("d/src")).unwrap();
+    std::fs::write(ws.join("d/a.txt"), "x").unwrap();
+    std::fs::write(ws.join("d/src/x.rs"), "x").unwrap();
+    let decide = |s: &str| e.decide("shell", json!({"command": s, "cwd": "d"}));
+    for s in [
+        "find . -name *.rs",
+        "find src -name *.rs",
+        "grep -rn foo src --include=*.txt",
+        "rg -g *.rs foo",
+        "sort -t ? a.txt",
+    ] {
+        assert_eq!(decide(s), Runs, "{s}");
+    }
+    for s in [
+        "find . -name *.txt",
+        "find . -name src/*.rs",
+        "rg -g a* foo",
+        "cd src; find . -name *.rs",
+        // Not the same everywhere, or not known here.
+        "find . -name [z]",
+        "find . -name a\\\\*",
+        "find . -name $X*",
+    ] {
+        assert_eq!(decide(s), Asks, "{s}");
+    }
+    std::fs::write(ws.join("d/--include=--file=x.txt"), "x").unwrap();
+    assert_eq!(decide("grep -rn foo src --include=*.txt"), Asks);
 }
 
 #[test]

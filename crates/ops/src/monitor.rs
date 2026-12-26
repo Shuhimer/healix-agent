@@ -311,7 +311,7 @@ impl Ops {
                 }
             }
             match &mut s.check {
-                Command { cwd, .. } => *cwd = m.dir(cwd),
+                Command { cwd, .. } | Stream { cwd, .. } => *cwd = m.dir(cwd),
                 Agent { cwd, .. } => *cwd = m.dir(cwd),
                 _ => {}
             }
@@ -334,15 +334,7 @@ impl Ops {
     pub(crate) fn update_monitor_as(&self, key: &str, spec: &Value, by: &str, maker: Option<Maker>) -> Result<Value> {
         let row = self.find("monitors", key)?;
         let old = Self::spec_of(&row)?;
-        let mut v = serde_json::to_value(&old)?;
-        for (k, x) in spec.as_object().context("spec")? {
-            if x.is_null() {
-                v.as_object_mut().map(|o| o.remove(k));
-            } else {
-                v[k.as_str()] = x.clone();
-            }
-        }
-        let mut s = Spec::parse(&v)?;
+        let mut s = Spec::parse(&self.merged(&old, spec, by)?)?;
         // An edit by the agent also puts the monitor under the agent's rules.
         s.created_by = if by.starts_with("agent:") { by.into() } else { old.created_by };
         s.maker = if by.starts_with("agent:") { self.maker(by, maker, old.maker)? } else { old.maker };
@@ -364,6 +356,38 @@ impl Ops {
             params![text(&row, "id"), s.name, serde_json::to_string(&s)?, now()],
         )?;
         self.monitor_changed(text(&row, "id"), "monitor.updated", by, "monitor.update")
+    }
+
+    /// A monitor as it is after a change by `by`.
+    fn merged(&self, old: &Spec, change: &Value, by: &str) -> Result<Value> {
+        let mut v = serde_json::to_value(old)?;
+        for (k, x) in change.as_object().context("spec")? {
+            if x.is_null() {
+                v.as_object_mut().map(|o| o.remove(k));
+            } else {
+                v[k.as_str()] = x.clone();
+            }
+        }
+        // What the agent did not change goes on where it ran before, and not
+        // where the agent works.
+        let runs = matches!(old.check, Check::Command { .. } | Check::Stream { .. } | Check::Agent { .. });
+        if by.starts_with("agent:") && change["check"].is_null() && runs {
+            let cwd = v["check"]["cwd"].as_str().unwrap_or("");
+            let from = match old.check {
+                // Without a directory such a session begins at home.
+                Check::Agent { .. } => healix_agent::tool::resolve(std::path::Path::new("/"), "~/"),
+                _ => self.dir(old)?,
+            };
+            v["check"]["cwd"] = json!(if cwd.is_empty() { from } else { from.join(cwd) });
+        }
+        Ok(v)
+    }
+
+    /// The same for the one who has to judge it. `None`: there is no such
+    /// monitor.
+    pub(crate) fn changed_monitor(&self, key: &str, change: &Value, by: &str) -> Option<Value> {
+        let old = Self::spec_of(&self.find("monitors", key).ok()?).ok()?;
+        self.merged(&old, change, by).ok()
     }
 
     pub fn enable_monitor(&self, key: &str, on: bool, by: &str) -> Result<Value> {
@@ -618,9 +642,9 @@ impl Ops {
         let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut silent = 0;
         let source: std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>> = match w.spec.check.clone() {
-            Check::Stream { command, silent_secs } => {
+            Check::Stream { command, silent_secs, cwd } => {
                 silent = silent_secs;
-                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.dir(&w.spec)?, None);
+                let mut spec = self.rt.limit(ExecSpec::from_argv(&command)?, &self.dir(&w.spec)?.join(cwd), None);
                 if let Some(o) = self.origin(&w.spec)? {
                     spec = self.rt.confine_later(spec, &o)?;
                 }

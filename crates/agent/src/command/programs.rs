@@ -52,6 +52,9 @@ impl Options {
             if w.open {
                 return Err(format!("{} can become an option; write ./ or -- before it", w.text));
             }
+            if w.text.starts_with('-') && !w.certain() {
+                return Err(format!("{} is not known before it runs", w.text));
+            }
             if !w.text.starts_with('-') || w.text == "-" {
                 if first {
                     out.operands.extend(at - 1..args.len());
@@ -63,9 +66,10 @@ impl Options {
             let next = |at: &mut usize| -> Result<String, String> {
                 let Some(v) = args.get(*at) else { return Ok(String::new()) };
                 *at += 1;
-                match v.open && v.many {
-                    true => Err(format!("{} can become an option; write ./ or -- before it", v.text)),
-                    false => Ok(v.text.clone()),
+                // Of a pattern only the first name would be the value.
+                match v.certain() {
+                    false => Err(format!("{} is not known before it runs", v.text)),
+                    true => Ok(v.text.clone()),
                 }
             };
             if let Some(l) = w.text.strip_prefix("--") {
@@ -315,29 +319,27 @@ pub fn find_reads(args: &[Word]) -> Result<(), String> {
         -mount -daystart -follow -readable -writable -executable -nouser -nogroup -noleaf -ignore_readdir_race \
         -noignore_readdir_race -warn -nowarn -H -L -P -E -X -s -O0 -O1 -O2 -O3 ( ) ! , -version --version -help --help";
     let list = |l: &str, t: &str| l.split_whitespace().any(|x| x == t);
-    // Only exactly these words act, so most patterns cannot become one.
-    let hits = |w: &Word| {
-        let g = globset::GlobBuilder::new(&w.text).build();
-        w.vars || !w.glob || g.map_or(true, |g| ACTS.iter().any(|a| g.compile_matcher().is_match(a)))
-    };
-    let mut it = args.iter();
-    while let Some(w) = it.next() {
-        if w.open && hits(w) {
+    let mut it = args.iter().peekable();
+    // First the places.
+    while let Some(w) = it.next_if(|w| !w.text.starts_with(['-', '(', '!', ','])) {
+        if w.open {
             return Err(format!("{} can become an action", w.text));
         }
-        if w.open || !w.text.starts_with('-') || list(NONE, &w.text) {
-            continue;
+    }
+    while let Some(w) = it.next() {
+        if !w.certain() {
+            return Err(format!("{} is not known before it runs", w.text));
         }
         if list(ONE, &w.text) || w.text.starts_with("-newer") && w.text.len() == 8 {
-            if let Some(v) = it.next().filter(|v| v.open && v.many && hits(v)) {
-                return Err(format!("{} can become an action", v.text));
+            if let Some(v) = it.next().filter(|v| !v.certain()) {
+                return Err(format!("{} is not known before it runs", v.text));
             }
-            continue;
+        } else if w.text.starts_with('-') && !list(NONE, &w.text) {
+            return Err(match ACTS.contains(&w.text.as_str()) {
+                true => format!("{} acts on files", w.text),
+                false => format!("{} is not known to be harmless", w.text),
+            });
         }
-        return Err(match ACTS.contains(&w.text.as_str()) {
-            true => format!("{} acts on files", w.text),
-            false => format!("{} is not known to be harmless", w.text),
-        });
     }
     Ok(())
 }
@@ -363,7 +365,7 @@ pub fn ps_reads(args: &[Word]) -> Result<(), String> {
         "sort format pid ppid quick-pid cols columns width rows lines user User group Group tty sid";
     let list = |l: &str, t: &str| l.split_whitespace().any(|x| x == t);
     let shows = || "shows the environment of programs".to_string();
-    if let Some(w) = args.iter().find(|w| !w.certain() && w.text != "$$") {
+    if let Some(w) = args.iter().find(|w| !w.certain() && !w.number()) {
         return Err(format!("{} is not known before it runs", w.text));
     }
     let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
@@ -447,7 +449,7 @@ pub fn test_reads(args: &[Word]) -> Result<(), String> {
     let number = |w: Option<&Word>| {
         w.is_some_and(|w| {
             let t = w.text.strip_prefix('-').unwrap_or(&w.text);
-            !w.open && (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) || t == "$?" || t == "$#")
+            w.number() || w.certain() && !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
         })
     };
     for (i, w) in args.iter().enumerate() {
@@ -460,7 +462,7 @@ pub fn test_reads(args: &[Word]) -> Result<(), String> {
             return Err("-t without a number".into());
         } else if t.starts_with('-') && !list(ONE, t) && !number(Some(w)) {
             return Err(format!("{t} is not known to be harmless"));
-        } else if w.many && w.open || t.contains('[') && t.contains(['$', '`']) {
+        } else if !w.certain() && !w.number() || t.contains('[') && t.contains(['$', '`']) {
             return Err(format!("{t} is not known before it runs"));
         }
     }
@@ -633,6 +635,18 @@ pub fn stores(format: &str) -> bool {
     false
 }
 
+/// Whether `systemctl show` is asked only for what is no secret. It also knows
+/// the environment and the command lines of services.
+pub fn shows_state(given: &Given) -> bool {
+    const KNOWN: &str = "Id Names Description LoadState ActiveState SubState UnitFileState UnitFilePreset Result \
+        FragmentPath MainPID ControlPID ExecMainPID ExecMainStatus ExecMainCode ExecMainStartTimestamp \
+        ExecMainExitTimestamp ActiveEnterTimestamp ActiveExitTimestamp InactiveEnterTimestamp StateChangeTimestamp \
+        NRestarts Restart RestartUSec Type User Group MemoryCurrent MemoryPeak MemoryMax CPUUsageNSec TasksCurrent \
+        TasksMax LimitNOFILE Requires Wants After Before WantedBy PartOf ControlGroup Slice";
+    let mut names = given.options.iter().filter(|o| matches!(&*o.0, "p" | "property")).peekable();
+    names.peek().is_some() && names.all(|o| o.1.split(',').all(|n| KNOWN.split_whitespace().any(|k| k == n)))
+}
+
 /// `jq` without modules and other files with programs.
 pub fn jq_reads(args: &[Word]) -> Result<(), String> {
     const JQ: Options = o(
@@ -646,7 +660,7 @@ pub fn jq_reads(args: &[Word]) -> Result<(), String> {
     while let Some(w) = it.next() {
         if matches!(w.text.as_str(), "--arg" | "--argjson") && w.certain() {
             // Two words, whatever they are.
-            if it.by_ref().take(2).filter(|w| !w.many).count() < 2 {
+            if it.by_ref().take(2).filter(|w| w.certain()).count() < 2 {
                 return Err(format!("{} is not known before it runs", w.text));
             }
             continue;
@@ -734,8 +748,7 @@ fn web_address(url: &str) -> Result<(), String> {
     }
     let parsed = reqwest::Url::parse(&format!("http://{rest}")).map_err(|e| e.to_string())?;
     let name = parsed.host_str().unwrap_or("").trim_matches(['[', ']']).trim_end_matches('.').to_lowercase();
-    let metadata = ["metadata", "metadata.google.internal", "instance-data", "instance-data.ec2.internal"];
-    if metadata.contains(&name.as_str()) || name.parse().is_ok_and(crate::tools::forbidden_address) {
+    if crate::tools::forbidden_name(&name) || name.parse().is_ok_and(crate::tools::forbidden_address) {
         return Err(format!("{name} is no address for tools"));
     }
     Ok(())
@@ -835,6 +848,15 @@ pub fn git_reads(sub: &str, args: &[Word]) -> Result<(), String> {
     let more = git_more(sub);
     let long = |n: &str| more.map_or_else(|| LONG.contains(n), |m| m.split_whitespace().any(|x| x == n));
     let (flags, values) = git_letters(sub);
+    // A pattern names files. After an option its first name could be a value.
+    const ALONE: &[&str] =
+        &["--", "--stat", "--cached", "--staged", "--name-only", "--name-status", "--oneline", "-p", "-w"];
+    for (i, w) in args.iter().enumerate().filter(|(_, w)| w.glob) {
+        let before = i.checked_sub(1).map_or("", |i| args[i].text.as_str());
+        if w.text.starts_with('-') || before.starts_with('-') && !ALONE.contains(&before) {
+            return Err(format!("{} is not known before it runs", w.text));
+        }
+    }
     // Every word that looks like an option counts as one, also behind `--`,
     // which could be the value of the option before it.
     for w in args {
@@ -867,7 +889,7 @@ pub fn git_reads(sub: &str, args: &[Word]) -> Result<(), String> {
 /// after `--list`. Each flag is known to change nothing, so one that is not
 /// listed here asks.
 pub fn git_lists(sub: &str, args: &[Word]) -> bool {
-    if args.iter().any(|a| a.open || sub == "config" && !a.certain()) {
+    if args.iter().any(|a| !a.certain()) {
         return false;
     }
     let (flags, names): (Vec<&str>, Vec<&str>) = args.iter().map(|a| a.text.as_str()).partition(|a| a.starts_with('-'));

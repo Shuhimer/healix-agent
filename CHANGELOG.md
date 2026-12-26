@@ -52,7 +52,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - A command runs without a question only if it is certain that it just reads: its words are read as the
   shell reads them, and each program is known with exactly these options. New questions are for words made of variables,
-  options that are not known, `curl -L`, and `xargs` with names from a file. A rule in `permissions.allow` answers most of them.
+  options that are not known, patterns as the value of an option, `curl -L`, and `xargs` with names from a file. A rule in `permissions.allow` answers most of them.
   [Why](docs/adr/0059-how-commands-are-classed.md).
 - Changing something in `.git`, or a file that the settings of the repository name, always asks. So do `git` commands in a directory that
   only looks like a repository.
@@ -61,11 +61,19 @@ versions follow [Semantic Versioning](https://semver.org/).
   the command itself. What you set up yourself stays as it is.
 - Processes in the background that another session started ask before they are stopped or read, and memories of other
   scopes are not changed.
+- These ask as well: devices, `systemctl cat` and most of `systemctl show`, `docker inspect`, `kubectl describe` and `get -o yaml`,
+  which can show keys; in PowerShell every cmdlet and parameter that is not listed; on Windows files on other computers.
+- No tool reaches addresses from 100.64.0.0/10 any more, nor further names and spellings of addresses where cloud providers
+  hand out keys. Hosts of Tailscale have such addresses.
 - Fewer questions: `git -C`, `git grep`, `git branch -av`, `git cat-file`, `sed -n`, `tree`, `comm`, `--version` of many
   programs, and patterns such as `sort *.txt`.
 
 ### Fixed
 
+- A change of a monitor by the agent leaves its command in the directory where it ran, and the question is about
+  the whole monitor.
+- A command line that is very long or has very many commands in each other cannot stop the daemon.
+- On Windows, commands do not start a program that lies in the directory where they run instead of the one in `PATH`.
 - Denied paths hold from the directory in which a command runs, also after `cd`, through links and for what is
   found below a directory. The environment and memory of processes are closed.
 - Programs that the agent starts do not get the variables of the npm launcher. The launcher installs only newer versions,

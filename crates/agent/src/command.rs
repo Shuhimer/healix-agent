@@ -4,6 +4,7 @@
 //! read-only are low risk, and everything unrecognized needs approval. It
 //! reduces prompts; it is not a sandbox. Operating system permissions are the
 //! actual boundary. The rule for what is not understood is in ADR 59.
+pub mod cmdlets;
 mod programs;
 mod words;
 
@@ -137,6 +138,14 @@ const VERSIONED: &[&str] = &[
 /// Read-only programs that contact other hosts.
 const DIAGNOSTIC: &[&str] = &["ping", "dig", "nslookup", "host", "traceroute", "tracert", "tracepath", "mtr"];
 
+/// Of the programs with options that matter, those that take names of files, so
+/// that a pattern may stand there.
+const FILES: &[&str] =
+    &["file", "diff", "rg", "sort", "sed", "comm", "paste", "shasum", "tree", "find", "git", "curl", "jq"];
+
+/// Commands in each other, such as `nice time ls`.
+pub const MAX_DEPTH: usize = 16;
+
 /// Programs that destroy data, change the host or infrastructure.
 const HIGH_IMPACT: &[&str] = &[
     "rm",
@@ -230,8 +239,15 @@ impl Classifier<'_> {
         self.judge(&words)
     }
 
-    /// One command, its program first.
     fn judge(&self, words: &[Word]) -> Verdict {
+        self.judge_in(words, 0)
+    }
+
+    /// One command, its program first. `depth`: how many others run it.
+    fn judge_in(&self, words: &[Word], depth: usize) -> Verdict {
+        if depth > MAX_DEPTH {
+            return (Risk::R3, "more commands in each other than are looked at".into());
+        }
         let Some((program, args)) = words.split_first() else { return (Risk::R0, "read-only".into()) };
         let name = base_name(&program.text);
         if name == brand::BIN_NAME {
@@ -250,7 +266,7 @@ impl Classifier<'_> {
         if program.text.contains(['/', '\\']) && !is_system_path(&program.text) {
             return (Risk::R3, format!("{} is not in a system directory", program.text));
         }
-        let (risk, why) = self.builtin(&name, args);
+        let (risk, why) = self.builtin(&name, args, depth);
         if risk > Risk::R1 {
             return (risk, why);
         }
@@ -258,9 +274,20 @@ impl Classifier<'_> {
         if !cfg!(windows) && program.text.rsplit('/').next() != Some(&name) {
             return (Risk::R3, format!("{}: not known to be read-only", program.text));
         }
-        match args.iter().find(|a| a.vars && !NAMES_ONLY.contains(&name.as_str())) {
-            Some(a) => (Risk::R3, format!("{name}: {} is not known before it runs", a.text)),
-            None => (risk, why),
+        // Low is only what is certain. `echo` does nothing with its words, and
+        // of what a wrapper runs the words were judged already.
+        let files = FILES.contains(&name.as_str()) || READ_ONLY.contains(&name.as_str());
+        // The options of the first ones were read with their patterns.
+        let ends = |i: usize| FILES.contains(&name.as_str()) || args[..i].iter().any(|a| a.text == "--" && a.certain());
+        let known = |i: usize, a: &Word| {
+            let names = files && a.glob && !a.vars && !a.place && !a.text.starts_with('-');
+            a.certain() || a.number() || names && (!a.open || ends(i))
+        };
+        match args.iter().enumerate().find(|(i, a)| !known(*i, a)) {
+            Some((_, a)) if name != "echo" && wrapper(&name).is_none() => {
+                (Risk::R3, format!("{name}: {} is not known before it runs", a.text))
+            }
+            _ => (risk, why),
         }
     }
 
@@ -273,7 +300,7 @@ impl Classifier<'_> {
                 .all(|(p, a)| *p == a.text || Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(&a.text)))
     }
 
-    fn builtin(&self, name: &str, args: &[Word]) -> Verdict {
+    fn builtin(&self, name: &str, args: &[Word], depth: usize) -> Verdict {
         let read = |why: &str| (Risk::R0, format!("{name}: {why}"));
         let ask = |why: &str| (Risk::R3, format!("{name}: {why}"));
         // For what a check says about the words.
@@ -288,7 +315,7 @@ impl Classifier<'_> {
             return read("says its version");
         }
         if let Some(o) = wrapper(name) {
-            return self.wrapped(name, o, args);
+            return self.wrapped(name, o, args, depth);
         }
         match name {
             _ if READ_ONLY.contains(&name) => check(programs::plain_reads(name, args), read("read-only")),
@@ -304,7 +331,7 @@ impl Classifier<'_> {
                 (Risk::R4, format!("{name}: high impact"))
             }
             "sudo" | "doas" | "runas" => {
-                let (r, why) = self.guess(args);
+                let (r, why) = self.guess(args, depth);
                 (r.max(Risk::R3), format!("elevated privileges; {why}"))
             }
             // It compares files on Windows, and runs earlier commands in shells.
@@ -314,7 +341,7 @@ impl Classifier<'_> {
             "test" | "[" => check(programs::test_reads(args), read("read-only")),
             // `-v` assigns, and some shells compute numbers.
             "printf" => {
-                let odd = |a: &Word| a.text.contains("$(") || a.text.contains('`') || a.text.contains("${");
+                let odd = |a: &Word| a.text.contains(['$', '`']) && !a.number();
                 match args.first() {
                     Some(f) if f.open || f.glob || f.text.starts_with('-') && f.text != "--" => {
                         ask("options are not analyzed")
@@ -389,9 +416,12 @@ impl Classifier<'_> {
                 let verb = given.as_ref().map_or(first, |g| g.operands.first().map_or("", |i| text(*i)));
                 match verb {
                     "status" | "is-active" | "is-enabled" | "is-failed" | "list-units" | "list-timers"
-                    | "list-unit-files" | "list-dependencies" | "show" | "cat" | "" => {
-                        check(given.map(drop), read("read-only"))
-                    }
+                    | "list-unit-files" | "list-dependencies" | "" => check(given.map(drop), read("read-only")),
+                    "show" => match given {
+                        Ok(g) if !programs::shows_state(&g) => ask("may show the secrets of a service"),
+                        g => check(g.map(drop), read("read-only")),
+                    },
+                    "cat" => ask("may show the secrets of a service"),
                     "start" | "stop" | "restart" | "reload" | "try-restart" | "reload-or-restart" | "reset-failed" => {
                         ask("changes a service")
                     }
@@ -432,7 +462,13 @@ impl Classifier<'_> {
                     "status" | "log" | "show" | "diff" | "rev-parse" | "ls-files" | "blame" | "describe"
                     | "shortlog" | "rev-list" | "merge-base" | "grep" | "ls-tree" | "show-ref" | "for-each-ref"
                     | "cat-file" => reads(),
-                    "branch" | "remote" | "tag" if rest.is_empty() => read("lists"),
+                    "branch" | "remote" | "tag" | "reflog" if rest.is_empty() => read("lists"),
+                    "reflog" if rest[0].certain() && rest[0].text == "show" => {
+                        check(programs::git_reads("log", &rest[1..]), read("lists"))
+                    }
+                    "remote" if matches!(rest, [g, n] if g.text == "get-url" && g.certain() && n.certain() && !n.text.starts_with('-')) => {
+                        read("lists")
+                    }
                     "branch" | "remote" | "tag" | "stash" | "worktree" | "config"
                         if programs::git_lists(&sub.text, rest) =>
                     {
@@ -447,8 +483,14 @@ impl Classifier<'_> {
                 let low = || (Risk::R1, format!("{name} {sub}: read-only"));
                 let given = || options(name).unwrap_or_default().read(rest, false);
                 match sub {
-                    "ps" | "logs" | "inspect" | "images" | "version" | "info" | "port" => {
-                        check(given().map(drop), low())
+                    "ps" | "logs" | "images" | "version" | "info" | "port" => check(given().map(drop), low()),
+                    "inspect" => ask("may show the secrets of a service"),
+                    "image" | "network" | "compose"
+                        if rest
+                            .first()
+                            .is_some_and(|w| w.certain() && w.text == if sub == "compose" { "ps" } else { "ls" }) =>
+                    {
+                        check(options(name).unwrap_or_default().read(&rest[1..], false).map(drop), low())
                     }
                     // After the container come the options of `ps`.
                     "top" if rest.first().is_some_and(|c| !c.open && !c.text.starts_with('-')) => {
@@ -479,9 +521,12 @@ impl Classifier<'_> {
                     if let Some(w) = args.iter().find(|w| !w.certain()) {
                         return Err(format!("{} is not known before it runs", w.text));
                     }
-                    match g.options.iter().any(|o| matches!(&*o.0, "o" | "output") && o.1.contains("-file")) {
-                        true => Err("the format reads or writes a file".into()),
-                        false => Ok(g),
+                    // Others show the environment of containers, or read a file.
+                    match g.options.iter().all(|o| {
+                        !matches!(&*o.0, "o" | "output") || matches!(o.1.trim_start_matches('='), "wide" | "name")
+                    }) {
+                        false => Err("may show the secrets of a service".into()),
+                        true => Ok(g),
                     }
                 });
                 let words: Vec<&Word> = given.iter().flat_map(|g| &g.operands).map(|i| &rest[*i]).collect();
@@ -490,7 +535,8 @@ impl Classifier<'_> {
                     "get" | "describe" if args.iter().any(|a| a.text.to_lowercase().contains("secret")) => {
                         ask("reads secrets")
                     }
-                    "get" | "describe" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
+                    "describe" => ask("may show the secrets of a service"),
+                    "get" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
                         check(given.map(drop), low())
                     }
                     "rollout" if words.first().is_some_and(|w| matches!(w.text.as_str(), "status" | "history")) => {
@@ -507,15 +553,15 @@ impl Classifier<'_> {
     }
 
     /// The command after the options of a program that runs it.
-    fn wrapped(&self, name: &str, o: programs::Options, args: &[Word]) -> Verdict {
+    fn wrapped(&self, name: &str, o: programs::Options, args: &[Word], depth: usize) -> Verdict {
         if name == "command" && args.first().is_some_and(|a| a.certain() && matches!(a.text.as_str(), "-v" | "-V")) {
             return (Risk::R0, "command: says where a program is".into());
         }
         let Some(at) = inner(name, o, args) else {
-            let (r, why) = self.guess(args);
+            let (r, why) = self.guess(args, depth);
             return (r.max(Risk::R3), format!("{name}: options are not analyzed; {why}"));
         };
-        let (risk, why) = self.judge(&args[at..]);
+        let (risk, why) = self.judge_in(&args[at..], depth + 1);
         // In a terminal, into `nohup.out`.
         if name == "nohup" && risk < Risk::R2 {
             return (Risk::R2, "nohup: writes output to a file".into());
@@ -532,9 +578,9 @@ impl Classifier<'_> {
     }
 
     /// The command that probably follows options which are not understood.
-    fn guess(&self, args: &[Word]) -> Verdict {
+    fn guess(&self, args: &[Word], depth: usize) -> Verdict {
         match args.iter().position(|a| !a.text.starts_with('-')) {
-            Some(at) => self.judge(&args[at..]),
+            Some(at) => self.judge_in(&args[at..], depth + 1),
             None => (Risk::R3, "wrapper without a recognizable command".into()),
         }
     }
@@ -548,7 +594,7 @@ impl Classifier<'_> {
         match kind {
             ShellKind::Posix => self.posix(read),
             ShellKind::PowerShell => self.powershell(script),
-            ShellKind::Cmd => self.cmd(script),
+            ShellKind::Cmd => self.cmd(read),
         }
     }
 
@@ -571,13 +617,7 @@ impl Classifier<'_> {
                 let plain = read.floor.is_none() && !has_control_flow(&read.commands) && !made_up(read);
                 plain.then(|| read.commands.clone())
             }
-            ShellKind::PowerShell
-                if script.contains(|c| "(){}[]&<>$`=@\"'#\u{2018}\u{2019}\u{201a}\u{201b}".contains(c)) =>
-            {
-                None
-            }
-            ShellKind::Cmd if script.contains(|c| "^%()<>!\"".contains(c)) => None,
-            _ => Some(plain_words(rough_split(script))),
+            _ => read.floor.is_none().then(|| read.commands.clone()),
         };
         let known = exact.is_some();
         let all = exact.unwrap_or_else(|| {
@@ -586,7 +626,11 @@ impl Classifier<'_> {
             all
         });
         let text = |c: Vec<Word>| c.into_iter().map(|w| w.text).collect();
-        (all.into_iter().map(|c| (self.judge(&c).0, text(c))).collect(), known)
+        let judge = |c: &[Word]| match kind {
+            ShellKind::PowerShell => self.cmdlet(c),
+            _ => self.judge(c),
+        };
+        (all.into_iter().map(|c| (judge(&c).0, text(c))).collect(), known)
     }
 
     /// A script that [`read`] has read.
@@ -600,6 +644,9 @@ impl Classifier<'_> {
     }
 
     fn powershell(&self, script: &str) -> Verdict {
+        if script.len() > words::MAX_LINE {
+            return (Risk::R3, "a line that is too long to look at".into());
+        }
         let commands = match words::read_powershell(script) {
             Ok(c) => c,
             Err(c) => {
@@ -617,61 +664,12 @@ impl Classifier<'_> {
                 return (r, format!("PowerShell expression ({c}) is not analyzed"));
             }
         };
-        const SAFE: &[&str] = &[
-            "select-object",
-            "select-string",
-            "sort-object",
-            "measure-object",
-            "where-object",
-            "format-table",
-            "format-list",
-            "format-wide",
-            "out-string",
-            "convertto-json",
-            "convertfrom-json",
-            "convertto-csv",
-            "test-path",
-            "write-output",
-            "group-object",
-            "resolve-path",
-            "select",
-            "where",
-            "measure",
-            "ft",
-            "fl",
-        ];
         let mut worst: Verdict = (Risk::R0, "read-only".into());
+        if cmdlets::reads_unknown(&commands) || reads_listed(&commands) {
+            worst = (Risk::R3, "reads a file whose name is not known".into());
+        }
         for words in &commands {
-            let w = words[0].text.to_lowercase();
-            // Elsewhere `sort` is the program, which can write.
-            let safe = SAFE.contains(&w.as_str()) || w == "sort" && cfg!(windows);
-            // This one can install.
-            let gets = w.starts_with("get-") && w != "get-credential" && !w.starts_with("get-windowsupdate");
-            // With other signs it is the path of a program.
-            let gets = gets && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-            let v = if safe || gets {
-                (Risk::R0, "read-only cmdlet".into())
-            } else if matches!(w.as_str(), "test-netconnection" | "test-connection" | "resolve-dnsname") {
-                (Risk::R1, format!("{w}: network diagnostic"))
-            } else if [
-                "remove-",
-                "clear-",
-                "format-volume",
-                "stop-computer",
-                "restart-computer",
-                "set-executionpolicy",
-                "disable-",
-                "uninstall-",
-            ]
-            .iter()
-            .any(|p| w.starts_with(p))
-            {
-                (Risk::R4, format!("{w}: high impact"))
-            } else if w.contains('-') && w.chars().next().is_some_and(char::is_alphabetic) && !w.ends_with(".exe") {
-                (Risk::R3, format!("{w}: not known to be read-only"))
-            } else {
-                self.judge(words)
-            };
+            let v = self.cmdlet(words);
             if v.0 > worst.0 {
                 worst = v;
             }
@@ -679,14 +677,43 @@ impl Classifier<'_> {
         worst
     }
 
-    fn cmd(&self, script: &str) -> Verdict {
-        let (commands, odd) = cmd_words(script);
-        let floor = odd.map(|c| (Risk::R3, format!("cmd syntax ({c}) is not analyzed"))).or_else(|| {
+    /// One command of PowerShell.
+    fn cmdlet(&self, words: &[Word]) -> Verdict {
+        let Some(name) = words.first().map(|w| w.text.to_lowercase()) else { return (Risk::R0, "read-only".into()) };
+        const HIGH: &[&str] = &[
+            "remove-",
+            "clear-",
+            "format-volume",
+            "stop-computer",
+            "restart-computer",
+            "set-executionpolicy",
+            "disable-",
+            "uninstall-",
+        ];
+        if let Some(r) = cmdlets::reads(&name, &words[1..], cfg!(windows)) {
+            return match r {
+                Err(why) => (Risk::R3, format!("{name}: {why}")),
+                Ok(true) => (Risk::R1, format!("{name}: network diagnostic")),
+                Ok(false) => (Risk::R0, "read-only cmdlet".into()),
+            };
+        }
+        if HIGH.iter().any(|p| name.starts_with(p)) {
+            return (Risk::R4, format!("{name}: high impact"));
+        }
+        if name.contains('-') && name.chars().next().is_some_and(char::is_alphabetic) && !name.ends_with(".exe") {
+            return (Risk::R3, format!("{name}: not known to be read-only"));
+        }
+        self.judge(words)
+    }
+
+    fn cmd(&self, s: &Script) -> Verdict {
+        let commands = &s.commands;
+        let floor = s.floor.clone().map(|why| (Risk::R3, why)).or_else(|| {
             // There `/o` names a file to write.
             let sort = |c: &Vec<Word>| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/'));
             commands.iter().any(sort).then(|| (Risk::R3, "sort: options are not analyzed".into()))
         });
-        self.worst(&commands, floor)
+        self.worst(commands, floor)
     }
 }
 
@@ -700,7 +727,12 @@ fn cmd_words(script: &str) -> (Vec<Vec<Word>>, Option<char>) {
         s = NOWHERE.replace_all(&s, "$1$2").into_owned();
     }
     let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect::<Vec<_>>());
-    (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.chars().find(|c| "^%()<>!\"".contains(*c)))
+    // What separates words there is only a blank or these.
+    let odd = |c: &char| {
+        let blank = c.is_whitespace() && !c.is_ascii() || c.is_control() && !matches!(c, '\t' | '\n');
+        blank || "^%()<>!\"".contains(*c)
+    };
+    (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.replace("\r\n", "\n").chars().find(odd))
 }
 
 /// Whether a program shows nothing of what is in the files it is given.
@@ -709,15 +741,18 @@ pub fn names_only(name: &str) -> bool {
 }
 
 /// The program that `xargs` runs, if this is one that shows files.
-fn listed_reader(c: &[Word]) -> bool {
-    let args = c.get(1..).unwrap_or_default();
-    let at = match c.first().map(|p| base_name(&p.text)) {
-        Some(n) if n == "xargs" => wrapper("xargs").and_then(|o| inner("xargs", o, args)),
-        // Such as `time xargs cat`
-        Some(n) => return wrapper(&n).and_then(|o| inner(&n, o, args)).is_some_and(|at| listed_reader(&args[at..])),
-        None => return false,
-    };
-    at.is_some_and(|at| !names_only(&base_name(&args[at].text)))
+fn listed_reader(mut c: &[Word]) -> bool {
+    // Such as `time xargs cat`
+    for _ in 0..=MAX_DEPTH {
+        let args = c.get(1..).unwrap_or_default();
+        let Some(name) = c.first().map(|p| base_name(&p.text)) else { return false };
+        let Some(at) = wrapper(&name).and_then(|o| inner(&name, o, args)) else { return false };
+        c = &args[at..];
+        if name == "xargs" {
+            return !names_only(&base_name(&c[0].text));
+        }
+    }
+    true
 }
 
 /// Whether a script shows files whose names come from another command.
@@ -728,13 +763,16 @@ pub fn reads_listed(commands: &[Vec<Word>]) -> bool {
 /// Whether the names for such a program can be any.
 fn made_up(s: &Script) -> bool {
     let c = &s.commands;
-    reads_listed(c) && !(s.inputs.is_empty() && c.iter().all(|c| lists_names(c) || listed_reader(c)))
+    reads_listed(c) && !(s.inputs.is_empty() && c.iter().all(|c| lists_names(c, 0) || listed_reader(c)))
 }
 
 /// Whether a command writes only names that it found, or takes some away from
 /// those it is given. Anything else could make up the name of any file, so
 /// here only options are known that leave the names as they are.
-fn lists_names(c: &[Word]) -> bool {
+fn lists_names(c: &[Word], depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
     const fn o(flags: &'static str, values: &'static str, long: &'static str) -> programs::Options {
         programs::Options { flags, values, maybe: "", long, apart: false }
     }
@@ -763,7 +801,9 @@ fn lists_names(c: &[Word]) -> bool {
         "cd" | "true" => true,
         "ls" => given(LS).is_some(),
         // What this runs is given the names.
-        "xargs" => wrapper("xargs").and_then(|o| inner("xargs", o, args)).is_some_and(|at| lists_names(&args[at..])),
+        "xargs" => {
+            wrapper("xargs").and_then(|o| inner("xargs", o, args)).is_some_and(|at| lists_names(&args[at..], depth + 1))
+        }
         "find" => !args.iter().any(|a| a.text.starts_with("-printf") || a.text == "-ls"),
         "grep" | "egrep" | "fgrep" => given(GREP).is_some_and(|g| {
             let names = usize::from(!g.has("e") && !g.has("regexp"));
@@ -798,19 +838,31 @@ pub fn read(kind: ShellKind, script: &str) -> Script {
         ShellKind::Posix => {
             return words::read(script, true).unwrap_or_else(|why| Script { floor: Some(why), ..Default::default() });
         }
-        ShellKind::PowerShell => words::read_powershell(script).unwrap_or_default(),
-        ShellKind::Cmd => cmd_words(script).0,
+        _ if script.len() > words::MAX_LINE => Err(("a line that is too long to look at".to_string(), vec![])),
+        ShellKind::PowerShell => {
+            words::read_powershell(script).map_err(|c| (format!("PowerShell expression ({c}) is not analyzed"), vec![]))
+        }
+        ShellKind::Cmd => match cmd_words(script) {
+            (commands, None) => Ok(commands),
+            (commands, Some(c)) => Err((format!("cmd syntax ({c}) is not analyzed"), commands)),
+        },
     };
-    Script { commands, ..Default::default() }
+    let (floor, commands) = match commands {
+        Ok(c) => (None, c),
+        Err((why, c)) => (Some(why), c),
+    };
+    Script { commands, floor, kind: Some(kind), ..Default::default() }
 }
 
 /// Where the command begins that `name` runs with these arguments. `None` if
 /// its options are not all known, or if there is no command.
 fn inner(name: &str, o: programs::Options, args: &[Word]) -> Option<usize> {
     let at = *o.read(args, true).ok()?.operands.first()?;
+    if name != "timeout" {
+        return Some(at);
+    }
     // timeout [options] DURATION COMMAND
-    let at = if name == "timeout" { at + usize::from(args[at].certain()) } else { at };
-    (at < args.len() && !(name == "timeout" && !args[at - 1].certain())).then_some(at)
+    (args[at].certain() && at + 1 < args.len()).then_some(at + 1)
 }
 
 /// The command inside one that only changes how it runs, if that is certain.
@@ -838,7 +890,7 @@ fn own_command(args: &[Word]) -> Verdict {
         ["version" | "doctor", ..] | ["daemon" | "service", "status"] | [_, "list" | "show" | "logs" | "status"]
     );
     // What follows `run` is a prompt.
-    if read && a[0] != "run" && args.iter().all(|a| !a.open && !a.many) {
+    if read && a[0] != "run" && args.iter().all(Word::certain) {
         (Risk::R1, format!("{}: read-only command", brand::BIN_NAME))
     } else {
         (Risk::R5, format!("the agent may not operate {} itself", brand::BIN_NAME))
@@ -846,11 +898,12 @@ fn own_command(args: &[Word]) -> Verdict {
 }
 
 fn is_system_path(p: &str) -> bool {
-    let l = p.replace('\\', "/").to_lowercase();
-    if l.contains("..") {
-        return false;
+    // Elsewhere `c:` is the name of a directory like any other.
+    if !cfg!(windows) {
+        return !p.contains("..") && ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"].iter().any(|d| p.starts_with(d));
     }
-    ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "c:/windows/"].iter().any(|d| l.starts_with(d))
+    let l = p.replace('\\', "/").to_lowercase();
+    !l.contains("..") && l.starts_with("c:/windows/")
 }
 
 fn is_root_path(p: &str) -> bool {
@@ -878,7 +931,7 @@ pub fn is_assignment(w: &str) -> bool {
 /// few; only for rules that restrict.
 pub fn rough_split(script: &str) -> Vec<Vec<String>> {
     let words = |p: &str| p.split_whitespace().map(|w| w.trim_matches(['"', '\'']).to_string()).collect::<Vec<_>>();
-    script.split(|c| "|;&\n(){}`<>".contains(c)).map(words).filter(|c| !c.is_empty()).collect()
+    script.split(|c| "|;&\r\n(){}`<>".contains(c)).map(words).filter(|c| !c.is_empty()).collect()
 }
 
 /// Split a POSIX command line into simple commands. The second value explains
@@ -1028,6 +1081,73 @@ mod tests {
     /// Lines whose effect is hidden from a reader that is less exact than the
     /// shell, and options that write or run something.
     const HIDDEN: &[&str] = &[
+        // This is a word and no number of a file.
+        "echo ''2>a",
+        // Set a variable.
+        "echo {PATH}>/dev/null; ls",
+        "echo {HOME}</dev/null; cat $HOME/x",
+        "ls {a}<&1",
+        // What a variable or a pattern makes of a word.
+        "find $PWD",
+        "find $HOME/x -name y",
+        "cat $PWD/x",
+        "find src -name *.rs",
+        "find . -mtime -*",
+        "find . -name -d*",
+        "find . -name d*",
+        "sort --random-source -* g",
+        "sort -k x* g",
+        "rg -e -* .",
+        "rg -e x* .",
+        "rg -g x* y",
+        "diff -L a* b c",
+        "git log -S x*",
+        "git log --author x*",
+        "git log -* x",
+        "ls *.rs",
+        "cat *",
+        "ls $X",
+        "ls \"$X\"",
+        "cat -*",
+        "[ \"$X\" = y ]",
+        "printf '%s\\n' \"$X\"",
+        "cat x$HOME",
+        "cat =ls",
+        "/usr/BIN/ls",
+        // Secrets of services.
+        "systemctl show nginx",
+        "systemctl show -p Environment nginx",
+        "systemctl show -p ActiveState,Environment nginx",
+        "systemctl show --property=ExecStart nginx",
+        "systemctl cat nginx",
+        "docker inspect c",
+        "docker image inspect x",
+        "docker image rm x",
+        "docker network rm x",
+        "docker compose up",
+        "docker compose -f x ps",
+        "docker compose config",
+        "kubectl describe pod y",
+        "kubectl get pods -o yaml",
+        "kubectl get pods -o jsonpath='{.items}'",
+        "git remote get-url --all origin",
+        "git remote set-url origin x",
+        "git reflog expire --all",
+        "git reflog delete x",
+        "git reflog show --output=x",
+        // More addresses with such services.
+        "curl http://100.100.100.200/latest",
+        "curl http://[64:ff9b::169.254.169.254]/",
+        "curl http://[2002:a9fe:a9fe::1]/",
+        "curl http://metadata.goog/",
+        // Not enough words.
+        "timeout 5* ls",
+        "timeout 5",
+        "timeout",
+        "timeout 5*",
+        "nice",
+        "xargs -n",
+        "git -C",
         // Quotes and expansion.
         "echo $'\\'' ; touch p1 #'",
         "echo $\"x\"",
@@ -1463,6 +1583,15 @@ mod tests {
         assert!(low.is_empty(), "{low:#?}");
     }
 
+    /// A directory can have any name, also that of the other system.
+    #[test]
+    fn only_the_directories_of_this_system_have_its_programs() {
+        for (s, on_windows) in [("c:/windows/ls", true), ("C:/Windows/cat x", true), ("/usr/bin/ls", false)] {
+            let low = cl().script(ShellKind::Posix, s).0 < Risk::R3;
+            assert_eq!(low, cfg!(windows) == on_windows, "{s}");
+        }
+    }
+
     #[test]
     fn what_people_rely_on_stays_low() {
         let mut wrong = vec![];
@@ -1473,9 +1602,13 @@ mod tests {
             ("find . -type f -name \\*.rs | xargs wc -l", 0),
             ("find . \\( -name a -o -name b \\) -prune -o -print", 0),
             ("find crates -maxdepth 2 -not -path './target/*' -newer x", 0),
-            ("find src -name *.rs", 0),
-            ("find $HOME/x -name y", 0),
-            ("ls *.rs", 0),
+            // With a pattern or `$HOME` in front it depends on the files that
+            // are there: see `tests/named.rs`.
+            ("find src -name '*.rs'", 0),
+            ("find \"$HOME/x\" -name y", 0),
+            ("ls src/*.rs", 0),
+            ("[ a = b ]", 0),
+            ("cat -- *", 0),
             ("cat src/*.rs", 0),
             ("cat {a,b}.txt", 0),
             ("head -n 20 file{1..3}", 0),
@@ -1501,8 +1634,6 @@ mod tests {
             ("file x", 0),
             ("test -f x && echo yes || echo no", 0),
             ("[ -d x ] && [ 3 -lt 4 ]", 0),
-            ("[ \"$X\" = y ]", 0),
-            ("printf '%s\\n' \"$X\"", 0),
             ("date +%Y-%m-%d", 0),
             ("date -u -d '1 day ago' +%s", 0),
             ("journalctl -u app --since '1 hour ago' --no-pager -n 50", 0),
@@ -1582,9 +1713,15 @@ mod tests {
             ("mtr -rwc 5 example.com", 1),
             ("lspci -nn", 0),
             ("wc -l --total=never x", 0),
-            ("kubectl --namespace x --context=c describe pod y", 1),
+            ("kubectl --namespace x --context=c get pod y -o wide", 1),
             ("kubectl logs -f pod -n x", 1),
-            ("kubectl get pods -o jsonpath='{.items}'", 1),
+            ("systemctl show -p ActiveState,SubState nginx", 0),
+            ("docker image ls", 1),
+            ("docker network ls --no-trunc", 1),
+            ("docker compose ps -a", 1),
+            ("git remote get-url origin", 0),
+            ("git reflog", 0),
+            ("git reflog show -5", 0),
             ("git -C dir status", 1),
             ("git --no-pager log --oneline -5", 1),
             ("git --no-pager -C dir diff --stat", 1),
@@ -1644,6 +1781,15 @@ mod tests {
             (PowerShell, "get-x/evil.exe", 3),
             (PowerShell, "get-x.ps1", 3),
             (PowerShell, "get-x:y", 3),
+            (PowerShell, "Get-Whatever", 3),
+            (PowerShell, "Get-Process -ComputerName x", 3),
+            (PowerShell, "Get-Content Env:TOKEN", 3),
+            (PowerShell, "'x' | Get-Content", 3),
+            (PowerShell, "gci | xargs cat", 3),
+            // A list becomes several words.
+            (PowerShell, "find . x,-delete", 3),
+            (PowerShell, "git log x,--output=y", 3),
+            (PowerShell, "find . \u{2013}delete", 3),
             (Cmd, "tasklist /s host", 3),
             (Cmd, "findstr /f:list x", 3),
             (Cmd, "sort x /O y", 3),
@@ -1664,6 +1810,53 @@ mod tests {
         ] {
             assert_eq!(cl().script(k, s).0, Risk::R0, "{s}: {}", cl().script(k, s).1);
         }
+    }
+
+    /// What a rule for one command is compared with are the commands that the
+    /// shell runs, or it is said that they are not known.
+    #[test]
+    fn a_line_has_the_same_commands_for_rules() {
+        use ShellKind::*;
+        let parts = |k, s: &str| {
+            let (c, known) = cl().parts(k, s, &read(k, s));
+            (c.into_iter().map(|c| c.1.join(" ")).collect::<Vec<_>>(), known)
+        };
+        for (k, s, want) in [
+            (PowerShell, "npm run x\rRemove-Item y", vec!["npm run x", "Remove-Item y"]),
+            (PowerShell, "npm run 'a;b' | tee y", vec!["npm run a;b", "tee y"]),
+            (Cmd, "npm run x & del y", vec!["npm run x", "del y"]),
+            (Posix, "npm run x\nrm y", vec!["npm run x", "rm y"]),
+        ] {
+            assert_eq!(parts(k, s), (want.into_iter().map(String::from).collect(), true), "{s:?}");
+        }
+        for (k, s) in [
+            (Cmd, "npm run x\rdel y"),
+            (Cmd, "npm run x^\n& del y"),
+            (Posix, "npm run x\rrm y"),
+            (PowerShell, "npm run x\u{85}del y"),
+            (PowerShell, "npm run x\u{2028}del y"),
+            (PowerShell, "npm run (del y)"),
+            (PowerShell, "npm run x\u{b}del y"),
+        ] {
+            assert!(!parts(k, s).1, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn long_or_deep_lines_are_not_looked_at_to_the_end() {
+        let long = format!("ls {}", "a ".repeat(40_000));
+        for k in [ShellKind::Posix, ShellKind::PowerShell, ShellKind::Cmd] {
+            assert_eq!(cl().script(k, &long).0, Risk::R3, "{k:?}");
+            assert!(!cl().parts(k, &long, &read(k, &long)).1, "{k:?}");
+        }
+        for (n, low) in [(2, true), (15, true), (17, false), (5000, false), (12_000, false)] {
+            let v = cl().script(ShellKind::Posix, &format!("{}ls", "nice ".repeat(n)));
+            assert_eq!(v.0 < Risk::R3, low, "{n}: {}", v.1);
+        }
+        // As the list of a program, which has no such limit.
+        let args: Vec<String> = vec!["nice".into(); 200_000];
+        assert_eq!(cl().argv("nice", &args).0, Risk::R3);
+        assert_eq!(cl().argv("sudo", &args).0, Risk::R3);
     }
 
     #[test]

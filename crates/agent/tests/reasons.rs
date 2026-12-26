@@ -6,6 +6,7 @@ use regex::Regex;
 const SOURCES: &[(&str, &str)] = &[
     ("command.rs", include_str!("../src/command.rs")),
     ("command/words.rs", include_str!("../src/command/words.rs")),
+    ("command/cmdlets.rs", include_str!("../src/command/cmdlets.rs")),
     ("command/programs.rs", include_str!("../src/command/programs.rs")),
     ("tools/named.rs", include_str!("../src/tools/named.rs")),
     ("policy.rs", include_str!("../src/policy.rs")),
@@ -66,7 +67,7 @@ fn every_worded_reason_is_translated() {
         let source = source.split("#[cfg(test)]").next().unwrap();
         let more: &[&str] = match *name {
             "command.rs" => COMMAND,
-            "command/words.rs" | "command/programs.rs" | "tools/named.rs" => READER,
+            "command/words.rs" | "command/programs.rs" | "command/cmdlets.rs" | "tools/named.rs" => READER,
             _ => &[],
         };
         for place in PLACES.iter().chain(more) {

@@ -3,7 +3,7 @@
 //!
 //! Rules that restrict match generously, a rule that allows only what is
 //! certain: every command of a script, by the name it was called with.
-use crate::command::{base_name, git_plain, is_assignment, rough_split, unwrapped};
+use crate::command::{MAX_DEPTH, base_name, git_plain, is_assignment, rough_split, unwrapped};
 use crate::policy::{Assessment, Risk, normalize};
 use globset::{Glob, GlobBuilder, GlobMatcher};
 use healix_core::sandbox::Tighter;
@@ -224,7 +224,8 @@ pub(crate) fn unwrap(c: &[String]) -> Option<&[String]> {
 fn certain_forms(c: &[String]) -> Vec<String> {
     let mut forms = vec![c.join(" ")];
     let (mut c, mut more) = (c, "");
-    while let Some(inner) = unwrapped(c) {
+    for _ in 0..=MAX_DEPTH {
+        let Some(inner) = unwrapped(c) else { break };
         // Only a rule that allows any words allows those that it adds.
         more = if c[0] == "xargs" { " …" } else { more };
         forms.push(format!("{}{more}", inner.join(" ")));
@@ -236,11 +237,15 @@ fn certain_forms(c: &[String]) -> Vec<String> {
 /// Every form of the commands of a call that a restricting rule may mean.
 fn command_forms(a: &Assessment) -> Vec<String> {
     let mut out: Vec<String> = a.script.iter().map(|s| s.trim().to_string()).collect();
-    let mut todo: Vec<Vec<String>> = a.commands.iter().map(|(_, c)| c.clone()).collect();
-    while let Some(c) = todo.pop() {
-        if out.len() > 2000 || c.is_empty() {
+    // The commands, and how many others they stand in. What is deeper is asked
+    // about anyway.
+    let mut all: Vec<(usize, Vec<String>)> = a.commands.iter().map(|(_, c)| (0, c.clone())).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((depth, c)) = all.pop() {
+        if out.len() > 2000 || c.is_empty() || depth > MAX_DEPTH || !seen.insert(c.clone()) {
             continue;
         }
+        let mut todo: Vec<Vec<String>> = vec![];
         let name = base_name(&c[0]);
         out.push(c.join(" "));
         out.push(std::iter::once(&name).chain(&c[1..]).cloned().collect::<Vec<_>>().join(" "));
@@ -256,6 +261,7 @@ fn command_forms(a: &Assessment) -> Vec<String> {
             // Each step is shorter than the one before, so this ends.
             todo.extend(rough_split(&script));
         }
+        all.extend(todo.into_iter().map(|c| (depth + 1, c)));
     }
     out
 }
