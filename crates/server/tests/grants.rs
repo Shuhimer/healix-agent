@@ -1324,3 +1324,53 @@ async fn an_answer_counts_until_the_call_has_given_up() {
     c.done(&t).await;
     assert_eq!((c.states("expired"), c.pending().await.len()), (0, 1));
 }
+
+#[tokio::test]
+async fn deciding_one_proposal_keeps_its_neighbors_and_invalidates_the_old_list() {
+    let c = Case::new(script(&[says("begin", &[propose(&["touch a.txt", "touch b.txt"])])])).await;
+    let t = c.typed("begin").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    let first = answer(&l, json!([{"n":1}]), json!({"item_only":true}));
+    act(&c.l, "grant.answer", first).await;
+    let next = c.list().await;
+    assert_eq!(next["items"][0]["n"], 2, "{next}");
+    assert_ne!(l["fingerprint"], next["fingerprint"]);
+    let stale = answer(&l, json!([{"n":2}]), json!({"item_only":true}));
+    assert!(c.l.act("grant.answer", stale).await.is_err());
+    let no = answer(&next, json!([]), json!({"item_only":true,"refused":[2]}));
+    act(&c.l, "grant.answer", no).await;
+    assert_eq!(c.grants().await.len(), 1);
+}
+
+#[tokio::test]
+async fn three_direct_answers_offer_only_the_exact_command_once() {
+    let c = Case::new(json!([])).await;
+    let db = &c.s.rt.db;
+    for (n, (tool, args, risk, attended, child, always)) in [
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", false, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, true, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R4", true, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, false, true),
+        ("exec", json!({"program":"cargo","args":["check"],"env":{"X":"Y"}}), "R3", true, false, false),
+        ("shell", json!({"command":"cargo check && touch x"}), "R3", true, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, false, false),
+        ("exec", json!({"program":"cargo","args":["check"]}), "R3", true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = db.request_approval(&c.sid, None, tool, &args, risk, "same", "why", Duration::from_secs(60)).unwrap();
+        let ctx = json!({"caller":{"session":c.sid,"attended":attended,"subagent":child},"operation":(!always).then_some(json!({"certain":true}))});
+        db.exec("UPDATE approvals SET context=?1 WHERE id=?2", [ctx.to_string(), id.clone()]).unwrap();
+        let response = act(
+            &c.l,
+            "approval.resolve",
+            json!({"id":id,"fingerprint":"same","decision":"approve","suggest_rule":true}),
+        )
+        .await;
+        assert_eq!(response["suggestion"].as_str(), (n == 8).then_some("exec(cargo check)"), "{n}");
+    }
+}

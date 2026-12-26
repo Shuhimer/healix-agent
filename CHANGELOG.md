@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Review individual advance approvals from the dashboard. Local chat can suggest an exact permission after repeated approvals. Simple checksum and fold commands ask less often.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

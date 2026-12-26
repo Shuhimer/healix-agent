@@ -255,3 +255,16 @@ session; others watch, and may take control only by asking for it explicitly.
 New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
+
+### Individual advance approvals
+
+A server with `grant_item` accepts `item_only: true` on `grant.answer` with
+one item in either chosen or refused. Use the list id and fingerprint from
+`grant.list`. Even proposals without waiting calls stay open if unselected.
+The revision changes on every decision. Clients discard their dialog on a
+grant change or disconnect. Existing clients keep the original list behavior.
+
+A local interactive client may request a suggestion with
+`suggest_rule: true` on a single affirmative `approval.resolve` without a
+grant. The optional `suggestion` is only a prompt to the person. No RPC
+can accept it or edit permissions.

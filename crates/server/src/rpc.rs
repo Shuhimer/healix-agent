@@ -55,6 +55,7 @@ pub const CAPABILITIES: &[&str] = &[
     "plan",
     "images",
     "grants",
+    "grant_item",
     "session.export_pages",
 ];
 
@@ -717,7 +718,15 @@ impl Server {
         if !done {
             bail!(Said::new("e.this_request_is_no_longer_pending"));
         }
-        let a = self.resolved_approval(id)?;
+        let mut a = self.resolved_approval(id)?;
+        if yes
+            && p["suggest_rule"] == true
+            && p["remember"] != true
+            && !p["grant"].is_object()
+            && let Ok(Some(rule)) = self.offer_rule(&a, &conn.user)
+        {
+            a["suggestion"] = json!(rule);
+        }
         if yes && p["grant"].is_object() {
             self.settle_waiting(&conn.user)?;
         }

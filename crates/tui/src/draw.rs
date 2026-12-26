@@ -1054,12 +1054,15 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 put(f.buffer_mut(), i.x + 2, i.y + 2 + n as u16, i.width - 2, &ui.t(k), on(n == *choice));
             }
         }
-        Modal::Confirm { title, lines, word, input, yes, .. } => {
-            let i = open(f, format!("{title}?"), 74, lines.len() as u16 + 6);
-            for (y, l) in lines.iter().enumerate() {
-                put(f.buffer_mut(), i.x, i.y + y as u16, i.width, &clean(l), Style::default());
-            }
-            let y = i.y + lines.len() as u16 + 1;
+        Modal::Confirm { title, lines, word, input, yes, scroll, .. } => {
+            let width = usize::from(area.width.min(74).saturating_sub(6)).max(1);
+            let rows: Vec<Text> = lines.iter().flat_map(|l| wrap(&clean(l), width)).map(Text::from).collect();
+            let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+            let i = open(f, format!("{title}?"), 74, count.saturating_add(6));
+            let height = i.height.saturating_sub(2);
+            *scroll = (*scroll).min(count.saturating_sub(height));
+            Paragraph::new(rows).scroll((*scroll, 0)).render(Rect { height, ..i }, f.buffer_mut());
+            let y = i.y + height + 1;
             match word {
                 Some(w) => typed(f, ui, look, i, y, w, input),
                 None => {

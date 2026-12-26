@@ -618,3 +618,16 @@ add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All k
 
 The installers set it up. Otherwise:
 `healix completions bash > ~/.local/share/bash-completion/completions/healix`
+
+### Individual advance approvals
+
+Select a row and press Ctrl+G to see proposals and current grants on that
+host. Select one item, review its command and scope, then confirm approval,
+refusal or withdrawal. The default does nothing. Reopen after a connection
+or list change. Older daemons may require chat for decisions.
+
+After you approve the exact same supported Cargo command three times in
+local chat, you may see a suggested rule. Ignore it to decline. Only typing
+the displayed command saves it to the user settings.json. This authorizes
+project code across workspaces after restart. Review permissions.allow to
+remove the rule. The [audit](../development/command-audit.md) lists prompts.

@@ -159,5 +159,42 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "S-06",
+    "title": "Review advance approvals and suggest exact user rules",
+    "description": "Show proposals and grants on the owning host and keep permission decisions in policy.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Review at least 150 command examples without relaxing mutating commands",
+      "Only a local person can save a rule after three direct approvals",
+      "A replaced list, disconnected host or observer cannot grant from the dashboard"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/command_audit.rs::development_commands_match_the_audit",
+      "crates/server/tests/grants.rs::three_direct_answers_offer_only_the_exact_command_once",
+      "crates/server/tests/grants.rs::deciding_one_proposal_keeps_its_neighbors_and_invalidates_the_old_list",
+      "crates/tui/tests/dashboard.rs::preapproval_is_one_item_on_the_live_operator_connection_only"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/policy.rs",
+      "crates/server/src/grants.rs",
+      "crates/tui/src/app/grants.rs",
+      "crates/app/src/chat/mod.rs"
+    ],
+    "limitations": [
+      "Rule suggestions cover only exact Cargo exec forms."
+    ],
+    "evidence": [
+      "Linux mock daemon and dashboard tests, including stale list, disconnect, read-only, and third direct approval. 179 supervised policy cases, 93 prompts before and 87 after."
+    ]
   }
 ]
