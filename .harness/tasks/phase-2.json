@@ -183,7 +183,7 @@
       "crates/app/tests/web.rs::a_busy_port_does_not_stop_the_daemon",
       "crates/app/tests/web.rs::plaintext_external_binds_are_rejected",
       "crates/app/tests/web.rs::a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon",
-      "crates/agent/tests/sandbox.rs::unix::a_sandboxed_network_client_cannot_replace_the_web_login_verifier"
+      "crates/agent/tests/sandbox.rs::a_sandboxed_network_client_cannot_replace_the_web_login_verifier"
     ],
     "verify": [
       "cargo xtask verify",
