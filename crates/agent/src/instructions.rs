@@ -500,7 +500,7 @@ pub(crate) fn read(p: &Path) -> Result<String, &'static str> {
     }
     let mut b = vec![];
     std::fs::File::open(p).and_then(|f| f.take(MAX_SIZE).read_to_end(&mut b)).map_err(|_| "unreadable")?;
-    let t = crate::tools::files::decode(&b, p).map_err(|_| "unreadable")?;
+    let t = crate::tools::body::decode(&b, p).map_err(|_| "unreadable")?;
     Ok(t.replace("\r\n", "\n"))
 }
 

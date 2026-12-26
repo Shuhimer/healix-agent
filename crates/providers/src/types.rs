@@ -212,6 +212,9 @@ pub enum StopReason {
 pub struct ChatResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Names of the tools whose calls were left out, because the answer ended
+    /// before it was complete.
+    pub dropped: Vec<String>,
     pub meta: Value,
     pub usage: Usage,
     pub stop: StopReason,
@@ -252,6 +255,40 @@ pub struct Capabilities {
     pub max_output_tokens: u32,
 }
 
+/// Take away the calls of an answer that ended for another reason than to make
+/// them, since they may be incomplete, and return their names.
+pub(crate) fn left_out(stop: StopReason, calls: &mut Vec<ToolCall>) -> Vec<String> {
+    if stop == StopReason::ToolUse { vec![] } else { calls.drain(..).map(|c| c.name).collect() }
+}
+
+/// Why a service cannot answer now, and how long it asks to wait.
+#[derive(Debug, Clone, Default)]
+pub struct Outage {
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+impl<T: Into<String>> From<T> for Outage {
+    fn from(message: T) -> Self {
+        Self { message: message.into(), retry_after: None }
+    }
+}
+impl std::fmt::Display for Outage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The value of a `Retry-After` header: seconds, or a date.
+fn wait_asked(s: &str) -> Option<Duration> {
+    const MOST: f64 = 30.0 * 24.0 * 3600.0;
+    let s = s.trim();
+    let secs = s.parse::<f64>().ok().or_else(|| {
+        let at = chrono::DateTime::parse_from_rfc2822(s).ok()?;
+        Some((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds().max(0) as f64)
+    })?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs.min(MOST)))
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
     #[error("authentication failed: {0}")]
@@ -259,7 +296,7 @@ pub enum ProviderError {
     #[error("rate limited: {message}")]
     RateLimited { message: String, retry_after: Option<Duration> },
     #[error("provider unavailable: {0}")]
-    Unavailable(String),
+    Unavailable(Outage),
     #[error("timed out: {0}")]
     Timeout(String),
     #[error("network error: {0}")]
@@ -282,6 +319,27 @@ impl ProviderError {
             self,
             Self::RateLimited { .. } | Self::Unavailable(_) | Self::Timeout(_) | Self::Network(_) | Self::Malformed(_)
         )
+    }
+
+    /// How long the service asks to wait.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after, .. } => *retry_after,
+            Self::Unavailable(o) => o.retry_after,
+            _ => None,
+        }
+    }
+    /// The same for a person, if the pause is longer than anybody waits here.
+    pub(crate) fn asks_too_long(mut self, wait: Duration) -> Self {
+        let m = wait.as_secs().div_ceil(60);
+        let long = if m < 120 { format!("{m} min") } else { format!("{} h", m.div_ceil(60)) };
+        let more = format!(" (the service asks to wait {long}; try again then, or choose another model)");
+        match &mut self {
+            Self::RateLimited { message, .. } => message.push_str(&more),
+            Self::Unavailable(o) => o.message.push_str(&more),
+            _ => {}
+        }
+        self
     }
 
     /// Whether another model might succeed where this one failed.
@@ -344,13 +402,7 @@ impl ProviderError {
     /// Classify an HTTP error response.
     pub(crate) async fn from_response(r: reqwest::Response) -> Self {
         let status = r.status().as_u16();
-        let retry_after = r
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .map(|s| Duration::from_secs_f64(s.min(3600.0)));
+        let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(wait_asked);
         let body = r.text().await.unwrap_or_default();
         let detail = serde_json::from_str::<Value>(&body)
             .ok()
@@ -370,7 +422,7 @@ impl ProviderError {
             // Some local servers answer so when their model takes no images.
             // Asking again does not help.
             500.. if lower.contains("image") && lower.contains("not support") => Self::Invalid(message),
-            500.. => Self::Unavailable(message),
+            500.. => Self::Unavailable(Outage { message, retry_after }),
             413 => Self::ContextTooLong(message),
             400 | 422
                 if lower.contains("context length")
