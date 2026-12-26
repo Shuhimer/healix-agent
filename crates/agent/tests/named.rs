@@ -168,6 +168,52 @@ fn a_denied_file_is_found_from_where_the_command_runs() {
     assert_eq!(exec("ls", &["-la"], "/"), Runs);
 }
 
+/// The class of a line is worth nothing if the decision does not follow it.
+#[cfg(unix)]
+#[test]
+fn a_line_that_is_worse_than_its_commands_asks() {
+    use healix_agent::command::{Classifier, read};
+    use healix_agent::policy::{Assessment, Risk};
+    use healix_platform::shell::ShellKind::{Cmd, PowerShell};
+    let e = env(|_| {});
+    let c = Classifier { rules: &[], restricted_network: false };
+    // As the tool does it, without the need for these shells.
+    let decide = |kind, s: &str| {
+        let read = read(kind, s);
+        let ((risk, _), (commands, analyzed)) = (c.script_read(kind, s, &read), c.parts(kind, s, &read));
+        let a = Assessment { commands, script: Some(s.into()), analyzed, ..Assessment::new(risk, s) };
+        (e.rt.policy.decide("shell", &a, Profile::Interactive, &e.s.workspace), analyzed)
+    };
+    for (kind, s) in [
+        (PowerShell, "Get-Content list | Get-Item | Get-Content"),
+        (PowerShell, "Get-Content csv | ConvertFrom-Csv | Get-Content"),
+        (PowerShell, "'x' | Get-Content"),
+        (Cmd, "sort x /o y"),
+    ] {
+        let (d, analyzed) = decide(kind, s);
+        assert!(matches!(d, Decision::Ask { .. }) && !analyzed, "{s}: {d:?}");
+    }
+    assert!(matches!(decide(PowerShell, "Get-ChildItem | Get-Content").0, Decision::Allow));
+    // By itself, whatever is said about the parts.
+    let commands = vec![(Risk::R0, vec!["ls".to_string()])];
+    let a = Assessment { commands, script: Some("ls".into()), analyzed: true, ..Assessment::new(Risk::R3, "ls") };
+    let d = e.rt.policy.decide("shell", &a, Profile::Interactive, &e.s.workspace);
+    assert!(matches!(d, Decision::Ask { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn names_that_become_options_ask() {
+    let e = env(|_| {});
+    let d = e.s.workspace.join("odd");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("--files0-from=x"), "").unwrap();
+    assert_eq!(e.shell("ls odd | xargs wc"), Asks);
+    std::fs::remove_file(d.join("--files0-from=x")).unwrap();
+    std::fs::write(d.join("a"), "").unwrap();
+    assert_eq!(e.shell("ls odd | xargs wc"), Runs);
+}
+
 #[cfg(unix)]
 #[test]
 fn rules_for_files_hold_in_other_directories() {

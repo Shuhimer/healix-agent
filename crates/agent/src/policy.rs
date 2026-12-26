@@ -411,7 +411,8 @@ impl PolicyEngine {
         let remote =
             |p: &&PathBuf| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace);
         if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
-            if self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
+            let closed = self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.closes(p));
+            if closed || self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
                 return deny(format!("{} is on the denied path list", p.display()));
             }
             let reason = "a file on another computer".into();

@@ -330,12 +330,26 @@ impl Rules {
         self.deny.iter().any(|r| r.kind == Kind::Read && matches!(r.what, What::Path(_)) && r.path(p))
     }
 
+    /// Whether a file on another computer is closed, without looking for it.
+    pub fn closes(&self, p: &Path) -> bool {
+        let name = slashed(p);
+        let named = |w: &What| match w {
+            What::Path(globs) => globs.iter().any(|g| g.is_match(&name)),
+            _ => false,
+        };
+        self.deny.iter().any(|r| matches!(r.kind, Kind::Read | Kind::Edit) && named(&r.what))
+    }
+
     /// Whether every part of this call is allowed.
     pub fn allows(&self, tool: &str, a: &Assessment) -> bool {
         let rules = || self.allow.iter().filter(|r| r.tools.is_match(tool));
         if !a.commands.is_empty() || a.script.is_some() {
+            // The whole can be worse than its parts, such as where one gives
+            // another the names of files. No rule was made for that.
+            let worst = a.commands.iter().map(|c| c.0).max().unwrap_or(Risk::R0);
             return a.analyzed
                 && !a.commands.is_empty()
+                && a.risk <= worst.max(Risk::R1)
                 && a.commands.iter().all(|(risk, c)| {
                     let forms = certain_forms(c);
                     *risk <= Risk::R1

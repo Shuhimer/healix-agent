@@ -635,6 +635,39 @@ pub fn stores(format: &str) -> bool {
     false
 }
 
+/// Whether `printf` takes a word for a number. Some shells compute it, and
+/// with `PATH=5` that assigns.
+pub fn counts(format: &str) -> bool {
+    let mut it = format.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            continue;
+        }
+        while let Some(c) = it.next_if(|c| c.is_ascii_digit() || "-+ #'0.*$hlLqjzt".contains(*c)) {
+            // `%q` stands by itself, and `*` takes a number.
+            if c == '*' {
+                return true;
+            }
+        }
+        if !matches!(it.next(), None | Some('%' | 's' | 'b' | 'c')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A number and nothing to compute.
+pub fn is_number(text: &str) -> bool {
+    let t = text.strip_prefix(['-', '+']).unwrap_or(text);
+    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Whether an option comes after another word. Not every system takes it for
+/// one there: for some it is a file, and the word before it a script.
+pub fn mixed(args: &[Word], given: &Given) -> bool {
+    given.operands.first().is_some_and(|i| args[*i..].iter().any(|w| w.text.len() > 1 && w.text.starts_with('-')))
+}
+
 /// Whether `systemctl show` is asked only for what is no secret. It also knows
 /// the environment and the command lines of services.
 pub fn shows_state(given: &Given) -> bool {

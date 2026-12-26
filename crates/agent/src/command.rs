@@ -342,9 +342,16 @@ impl Classifier<'_> {
             // `-v` assigns, and some shells compute numbers.
             "printf" => {
                 let odd = |a: &Word| a.text.contains(['$', '`']) && !a.number();
+                let mut given = args.iter().skip_while(|a| a.text == "--");
+                let format = given.next();
                 match args.first() {
                     Some(f) if f.open || f.glob || f.text.starts_with('-') && f.text != "--" => {
                         ask("options are not analyzed")
+                    }
+                    _ if programs::counts(format.map_or("", |f| &f.text))
+                        && !given.all(|a| a.number() || a.certain() && programs::is_number(&a.text)) =>
+                    {
+                        ask("computes what it is given")
                     }
                     _ if args.iter().any(odd) || args.iter().any(|a| programs::stores(&a.text)) => {
                         ask("an argument that some shells run")
@@ -370,6 +377,7 @@ impl Classifier<'_> {
                 r => check(r.map(drop), read("read-only")),
             },
             // The second name is written.
+            "uniq" | "sed" if known().is_ok_and(|g| programs::mixed(args, &g)) => ask("an option after other words"),
             "uniq" => match known() {
                 Ok(g) if g.operands.len() > 1 || g.operands.iter().any(|i| args[*i].many) => ask("writes a file"),
                 r => check(r.map(drop), read("read-only")),
@@ -485,11 +493,7 @@ impl Classifier<'_> {
                 match sub {
                     "ps" | "logs" | "images" | "version" | "info" | "port" => check(given().map(drop), low()),
                     "inspect" => ask("may show the secrets of a service"),
-                    "image" | "network" | "compose"
-                        if rest
-                            .first()
-                            .is_some_and(|w| w.certain() && w.text == if sub == "compose" { "ps" } else { "ls" }) =>
-                    {
+                    "image" | "network" if rest.first().is_some_and(|w| w.certain() && w.text == "ls") => {
                         check(options(name).unwrap_or_default().read(&rest[1..], false).map(drop), low())
                     }
                     // After the container come the options of `ps`.
@@ -500,6 +504,8 @@ impl Classifier<'_> {
                         Ok(g) if g.has("no-stream") => low(),
                         _ => ask("does not end"),
                     },
+                    // The files of the project can load others.
+                    "compose" if rest.first().is_some_and(|w| w.text == "ps") => ask("loads the files of the project"),
                     "start" | "stop" | "restart" => ask("changes a container"),
                     _ => (Risk::R4, format!("{name} {sub}: high impact")),
                 }
@@ -536,6 +542,12 @@ impl Classifier<'_> {
                         ask("reads secrets")
                     }
                     "describe" => ask("may show the secrets of a service"),
+                    "cluster-info" if words.iter().any(|w| w.text == "dump") => {
+                        ask("may show the secrets of a service")
+                    }
+                    "rollout" if given.as_ref().is_ok_and(|g| g.has("revision")) => {
+                        ask("may show the secrets of a service")
+                    }
                     "get" | "logs" | "top" | "version" | "cluster-info" | "explain" | "api-resources" => {
                         check(given.map(drop), low())
                     }
@@ -571,7 +583,10 @@ impl Classifier<'_> {
         }
         // It adds words that nobody has seen.
         let program = args[at].text.as_str();
-        match READ_ONLY.contains(&base_name(program).as_str()) {
+        let program_name = base_name(program);
+        // For these a word can be a list of files, or what is secret.
+        let lists = matches!(program_name.as_str(), "strings" | "du" | "getent" | "findstr");
+        match READ_ONLY.contains(&program_name.as_str()) && !lists {
             true => (risk, why),
             false => (Risk::R3, format!("{program}: gets words that are not known")),
         }
@@ -612,6 +627,7 @@ impl Classifier<'_> {
     /// The single commands of a script with their risk, and whether these are
     /// certainly all that it does.
     pub fn parts(&self, kind: ShellKind, script: &str, read: &Script) -> (Vec<(Risk, Vec<String>)>, bool) {
+        let whole = self.floor(kind, script, read);
         let exact = match kind {
             ShellKind::Posix => {
                 let plain = read.floor.is_none() && !has_control_flow(&read.commands) && !made_up(read);
@@ -619,7 +635,7 @@ impl Classifier<'_> {
             }
             _ => read.floor.is_none().then(|| read.commands.clone()),
         };
-        let known = exact.is_some();
+        let known = exact.is_some() && !whole;
         let all = exact.unwrap_or_else(|| {
             let mut all = self::read(ShellKind::Posix, script).commands;
             all.extend(plain_words(rough_split(script)));
@@ -631,6 +647,18 @@ impl Classifier<'_> {
             _ => self.judge(c),
         };
         (all.into_iter().map(|c| (judge(&c).0, text(c))).collect(), known)
+    }
+
+    /// Whether a script is more than its commands are by themselves.
+    fn floor(&self, kind: ShellKind, script: &str, read: &Script) -> bool {
+        match kind {
+            ShellKind::Posix => false,
+            ShellKind::PowerShell => match words::read_powershell(script) {
+                Ok(c) => cmdlets::reads_unknown(&c) || reads_listed(&c),
+                Err(_) => true,
+            },
+            ShellKind::Cmd => sorts_into(&read.commands),
+        }
     }
 
     /// A script that [`read`] has read.
@@ -697,6 +725,9 @@ impl Classifier<'_> {
                 Ok(false) => (Risk::R0, "read-only cmdlet".into()),
             };
         }
+        if cmdlets::stands_for_other(&name, cfg!(windows)) {
+            return (Risk::R3, format!("{name}: not known to be read-only"));
+        }
         if HIGH.iter().any(|p| name.starts_with(p)) {
             return (Risk::R4, format!("{name}: high impact"));
         }
@@ -708,13 +739,18 @@ impl Classifier<'_> {
 
     fn cmd(&self, s: &Script) -> Verdict {
         let commands = &s.commands;
-        let floor = s.floor.clone().map(|why| (Risk::R3, why)).or_else(|| {
-            // There `/o` names a file to write.
-            let sort = |c: &Vec<Word>| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/'));
-            commands.iter().any(sort).then(|| (Risk::R3, "sort: options are not analyzed".into()))
-        });
+        let floor = s
+            .floor
+            .clone()
+            .map(|why| (Risk::R3, why))
+            .or_else(|| sorts_into(commands).then(|| (Risk::R3, "sort: options are not analyzed".into())));
         self.worst(commands, floor)
     }
+}
+
+/// Whether `sort` may write: in `cmd` its option `/o` names a file.
+fn sorts_into(commands: &[Vec<Word>]) -> bool {
+    commands.iter().any(|c| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/')))
 }
 
 /// The commands of a line for `cmd`, and a character that is not followed.
@@ -1126,6 +1162,18 @@ mod tests {
         "docker network rm x",
         "docker compose up",
         "docker compose -f x ps",
+        "docker compose ps -a",
+        "kubectl cluster-info dump",
+        "kubectl rollout history deployment/x --revision=2",
+        "sed 'w out' -e p README",
+        "uniq README -c",
+        "printf '%d' PATH=5",
+        "printf -- '%*s' PATH=5 x",
+        "printf '%.*f' x=1 2",
+        "printf '%d' 'a%=1'",
+        "ls d | xargs strings",
+        "ls d | xargs -n1 du",
+        "ls d | xargs getent",
         "docker compose config",
         "kubectl describe pod y",
         "kubectl get pods -o yaml",
@@ -1718,7 +1766,6 @@ mod tests {
             ("systemctl show -p ActiveState,SubState nginx", 0),
             ("docker image ls", 1),
             ("docker network ls --no-trunc", 1),
-            ("docker compose ps -a", 1),
             ("git remote get-url origin", 0),
             ("git reflog", 0),
             ("git reflog show -5", 0),
@@ -1786,6 +1833,7 @@ mod tests {
             (PowerShell, "Get-Content Env:TOKEN", 3),
             (PowerShell, "'x' | Get-Content", 3),
             (PowerShell, "gci | xargs cat", 3),
+            (PowerShell, "Get-Content x | ConvertFrom-Csv | Get-Content", 3),
             // A list becomes several words.
             (PowerShell, "find . x,-delete", 3),
             (PowerShell, "git log x,--output=y", 3),

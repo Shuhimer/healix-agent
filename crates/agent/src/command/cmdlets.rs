@@ -109,7 +109,6 @@ const ALIASES: &[(&str, &str)] = &[
     ("pwd", "get-location"),
     ("gl", "get-location"),
     ("gps", "get-process"),
-    ("gsv", "get-service"),
     ("where", "where-object"),
     ("select", "select-object"),
     ("group", "group-object"),
@@ -121,7 +120,6 @@ const ALIASES: &[(&str, &str)] = &[
     ("fw", "format-wide"),
     ("oh", "out-host"),
     ("echo", "write-output"),
-    ("write", "write-output"),
     ("h", "get-history"),
     ("history", "get-history"),
 ];
@@ -134,7 +132,10 @@ const ON_WINDOWS: &[(&str, &str)] = &[
     ("diff", "compare-object"),
     ("compare", "compare-object"),
     ("sleep", "start-sleep"),
+    ("write", "write-output"),
+    ("gsv", "get-service"),
     // These do more than the programs with these names.
+    ("sc", "set-content"),
     ("curl", "invoke-webrequest"),
     ("wget", "invoke-webrequest"),
     ("fc", "format-custom"),
@@ -147,6 +148,13 @@ pub fn cmdlet(word: &str, windows: bool) -> String {
     let w = word.to_lowercase();
     let more = if windows { ON_WINDOWS } else { &[] };
     ALIASES.iter().chain(more).find(|a| a.0 == w).map_or(w, |a| a.1.into())
+}
+
+/// Whether a word stands for a cmdlet that is not known here, and so not for
+/// the program of that name.
+pub fn stands_for_other(word: &str, windows: bool) -> bool {
+    let name = cmdlet(word, windows);
+    name != word.to_lowercase() && known(&name).is_none()
 }
 
 fn known(name: &str) -> Option<(&'static Cmdlet, bool)> {
@@ -310,6 +318,13 @@ mod tests {
         assert_eq!(go("ls -Recurse", false), None);
         assert_eq!(go("ls -la", true), None);
         assert_eq!(go("curl http://x", true), None);
+        for s in ["curl", "sc", "SC", "tee"] {
+            assert!(stands_for_other(s, true) && !stands_for_other(s, false), "{s}");
+        }
+        for s in ["ls", "sc.exe", "git", "gci"] {
+            assert!(!stands_for_other(s, true), "{s}");
+        }
+        assert_eq!(go("write bob", false), None);
     }
 
     #[test]

@@ -56,7 +56,8 @@ A line of more than 64 KiB, or with more than 16 commands in each other, is not 
    (`command/programs.rs`). An option that is not on it, also a shortened one or one of a newer version, is
    R3. A list of dangerous options would be wrong with each new version of a program. What looks like an option of
    `git` counts as one also behind `--`, which can be the value of the option before it. Where a program has two ways to read its
-   options (`ps`), both have to be harmless.
+   options (`ps`), both have to be harmless. Some systems end the options at the first other word, so an option after it
+   asks where that word would then be a script or a file to write (`sed`, `uniq`).
 3. Languages of programs (`sed`, `find`, `awk`) are low only in the forms that can be read here;
    `awk` is not read at all.
 4. `git` is low for commands that show something, also with `-C DIR` and `--no-pager`, without
@@ -72,16 +73,19 @@ A line of more than 64 KiB, or with more than 16 commands in each other, is not 
 6. In PowerShell only cmdlets that are listed with their parameters are low (`command/cmdlets.rs`). A name with
    `Get-` says nothing: others ask, and so do drives that are no file system, such as `Env:`.
 7. What shows the settings of services asks, because keys stand there as in the environment of a process: `systemctl cat` and `show`
-   (but for properties that are known to be harmless), `docker inspect`, `kubectl describe` and `kubectl get -o yaml` or `json`.
+   (but for properties that are known to be harmless), `docker inspect`, `kubectl describe`, `kubectl cluster-info dump`, a revision of `kubectl rollout history` and
+   `kubectl get -o yaml` or `json`.
 8. Classes that an operator wrote apply only to words that are certain.
 
 A rule that allows (`Bash(npm run *)`) counts only for a line that could be taken apart, and looks
 through other commands (`timeout 5 …`) only with options that are known. One that forbids or asks finds its
-command in every form that it may have.
+command in every form that it may have. Where a line is worse than each of its commands, such as when one gives
+another the names of files, no such rule is enough.
 
 ### Files that a command names
 
-Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`.
+Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`. `cd` with more than one
+directory or with options that are not known asks, because shells differ in what they make of it.
 Patterns are expanded. A value can begin at any letter of an option such as `-xfFILE`, so each is tried.
 A command that reads everything below a directory is compared with the files that are there: a closed one, a link to
 one, or a name that `xargs` would take for two asks. Links are followed where the program does. One call looks at no more than 30,000 names

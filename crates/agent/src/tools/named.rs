@@ -107,6 +107,7 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
                 out.whole.push((n, at));
             }
         }
+        let written = all.len();
         // In these shells a sign joins or parts what others take for one word.
         let parted: Vec<Word>;
         let all = match script.kind {
@@ -128,7 +129,34 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         let name = own_name(&program.text);
         if matches!(name.as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location") {
             moved = true;
-            let to = args.iter().find(|a| !a.text.starts_with('-'));
+            // Without the parts that were added above.
+            let own = &args[..args.len().saturating_sub(all.len() - written)];
+            let flag = |a: &&Word| match script.kind {
+                Some(ShellKind::Cmd) => a.text.eq_ignore_ascii_case("/d"),
+                _ => a.text.starts_with('-') && a.text != "-",
+            };
+            // Shells differ in what they make of more words.
+            let plain = match script.kind {
+                Some(ShellKind::PowerShell) => {
+                    let named = own.first().is_some_and(|a| {
+                        matches!(a.text.to_lowercase().as_str(), "-path" | "-literalpath") && own.len() == 2
+                    });
+                    let one = own.first().is_some_and(|a| {
+                        let t = a.text.to_lowercase();
+                        !flag(&a) || t.starts_with("-path:") || t.starts_with("-literalpath:")
+                    });
+                    n == 0 && own.is_empty() || own.len() == 1 && one || named
+                }
+                Some(ShellKind::Cmd) => own.iter().filter(|a| !flag(a)).count() < 2,
+                _ => {
+                    own.iter().filter(|a| !flag(a)).count() < 2
+                        && own.iter().filter(flag).all(|a| matches!(a.text.as_str(), "-P" | "-L" | "--"))
+                }
+            };
+            if certain && !plain {
+                out.ask("cd: which directory is meant is not known");
+            }
+            let to = own.iter().chain(&args[own.len()..]).find(|a| !flag(a) && a.text != "-");
             let to = to.cloned().unwrap_or_else(|| Word::plain("~"));
             if args.iter().any(|a| a.text == "-") && bases.len() == 1 {
                 out.ask("cd: the directory before is not known");
@@ -322,6 +350,10 @@ impl Named {
                 if denied {
                     let why = format!("reads everything below {}, where secrets are", shown.display());
                     return self.ask(&why);
+                }
+                // The beginning of an option that names a list of files.
+                if how.names && name.contains("--f") {
+                    return self.ask("xargs: which files it is given is not known");
                 }
                 if !kind.is_some_and(|k| k.is_dir()) && !(link && how.links && place.is_dir()) {
                     continue;
@@ -712,6 +744,36 @@ mod tests {
         }
         for s in ["gci fine -Recurse | Get-Content", "Get-ChildItem -Recurse", "Get-Content fine/x | Select-String x"] {
             assert_eq!(ask(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_directory_has_to_be_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let ws = c.session.workspace.clone();
+        std::fs::create_dir_all(ws.join("sub/deep")).unwrap();
+        std::fs::write(ws.join("sub/deep/x"), "").unwrap();
+        let go = |kind, s: &str| named(&c, None, &read(kind, s), &[]);
+        for (kind, s) in [
+            (ShellKind::Posix, "cd ws sub; cat x"),
+            (ShellKind::Posix, "cd -1; cat x"),
+            (ShellKind::PowerShell, "cd -ErrorAction SilentlyContinue sub; Get-Content x"),
+            (ShellKind::PowerShell, "Get-Content list | Set-Location; Get-Content x"),
+            (ShellKind::Cmd, "cd sub dir & type x"),
+        ] {
+            assert!(go(kind, s).ask.is_some(), "{s}");
+        }
+        for (kind, s) in [
+            (ShellKind::Posix, "cd sub/deep; cat x"),
+            (ShellKind::Posix, "cd -P sub/deep && cat x"),
+            (ShellKind::PowerShell, "cd sub/deep; Get-Content x"),
+            (ShellKind::PowerShell, "Set-Location -Path sub/deep; Get-Content x"),
+            (ShellKind::Cmd, "cd /d sub/deep & type x"),
+        ] {
+            let n = go(kind, s);
+            assert!(n.ask.is_none(), "{s}: {:?}", n.ask);
+            assert!(n.reads.contains(&ws.join("sub/deep/x")), "{s}: {:?}", n.reads);
         }
     }
 

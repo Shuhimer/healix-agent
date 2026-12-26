@@ -106,6 +106,10 @@ fn line_ends(body: &str, a: &Value) -> (String, String) {
 /// it would be refused anyway or is too large to keep; the arguments remain.
 pub(crate) fn proposed(c: &ToolCtx, tool: &str, a: &Value) -> Option<String> {
     let p = c.path(s(a, "path"));
+    // Nothing looks there before somebody has agreed.
+    if p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(&c.session.workspace) {
+        return None;
+    }
     let known = c.session.live().seen.get(&p).cloned();
     let body = match known {
         // Without a look at a file that the session has not read.
