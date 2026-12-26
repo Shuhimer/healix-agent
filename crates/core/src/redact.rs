@@ -1,31 +1,38 @@
 //! Removal of credentials from text before it is logged, stored or sent to a
 //! model. Known secret values are matched exactly; common credential shapes are
 //! matched by pattern as a second layer.
-use regex::Regex;
+mod assigned;
+
+use regex::{Captures, Regex};
 use std::sync::{LazyLock, RwLock};
 
 static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
-const MASK: &str = "[REDACTED]";
+/// Stands where something was hidden.
+pub const MASK: &str = "[REDACTED]";
+const PRIVATE_KEY: &str = r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----";
 
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     [
-        (r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", MASK),
+        (PRIVATE_KEY, MASK),
         (r"\b(sk|pk|rk)-[A-Za-z0-9_\-]{16,}", MASK),
         (r"\bgh[pousr]_[A-Za-z0-9]{20,}", MASK),
         (r"\bxox[abprs]-[A-Za-z0-9\-]{10,}", MASK),
         (r"\bAKIA[0-9A-Z]{16}\b", MASK),
         (r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}", MASK),
-        (r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/\-]{12,}=*", "$1 [REDACTED]"),
-        (r"(?i)://([^/\s:@]+):([^/\s@]+)@", "://$1:[REDACTED]@"),
-        (
-            r#"(?i)\b([a-z0-9_\-]*(?:password|passwd|secret|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key))(["']?\s*[=:]\s*["']?)([^\s"',;&]{4,})"#,
-            "$1$2[REDACTED]",
-        ),
+        (r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{12,}=*", "$1 [REDACTED]"),
     ]
     .into_iter()
     .map(|(p, r)| (Regex::new(p).expect("static pattern"), r))
     .collect()
 });
+
+static BASIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b((?:authorization[\"']{0,2}\s*[:=]\s*[\"']?)?basic\s+)([A-Za-z0-9._~+/\-]{12,}=*)"#)
+        .expect("static pattern")
+});
+static IN_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(://[^/\s:@]+:)([^/\s@]+)@").expect("static pattern"));
+static KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(PRIVATE_KEY).expect("static pattern"));
 
 /// Register an exact value. Very short values are ignored because masking them
 /// would destroy unrelated text.
@@ -52,7 +59,38 @@ pub fn redact(text: &str) -> String {
             out = s;
         }
     }
+    // Encoded credentials are never plain words, as in "basic authentication".
+    let word = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    let header = |s: &str| s.starts_with(['a', 'A']);
+    let basic =
+        |c: &Captures| if word(&c[2]) && !header(&c[1]) { c[0].to_string() } else { format!("{}{MASK}", &c[1]) };
+    if let std::borrow::Cow::Owned(s) = BASIC.replace_all(&out, basic) {
+        out = s;
+    }
+    let in_url = |c: &Captures| {
+        if assigned::is_reference(&c[2]) { c[0].to_string() } else { format!("{}{MASK}@", &c[1]) }
+    };
+    if let std::borrow::Cow::Owned(s) = IN_URL.replace_all(&out, in_url) {
+        out = s;
+    }
+    let found = assigned::values(&out);
+    if !found.is_empty() {
+        let (mut s, mut at) = (String::with_capacity(out.len()), 0);
+        for r in found {
+            s.push_str(&out[at..r.start]);
+            s.push_str(MASK);
+            at = r.end;
+        }
+        s.push_str(&out[at..]);
+        out = s;
+    }
     out
+}
+
+/// Hide what is only recognized over several lines, line by line, so that a
+/// part of a text shows none of it and lines keep their numbers.
+pub fn over_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    KEY_BLOCK.replace_all(text, |c: &Captures| vec![MASK; c[0].lines().count()].join("\n"))
 }
 
 /// Mask only values that are known to be secret, and only where that hides
@@ -115,6 +153,164 @@ mod tests {
         for s in ["서버 상태가 정상입니다", "tokens used: 1234", "GET /api/health 200", "secret santa party"]
         {
             assert_eq!(redact(s), s);
+        }
+    }
+
+    /// Types, calls and references say where a secret comes from, not what it is.
+    #[test]
+    fn code_that_holds_no_value_stays_as_it_is() {
+        for s in [
+            "pub password: String,",
+            "    pub api_key: Option<String>,",
+            "secret: Secret<String>,",
+            "api_key: SecretString,",
+            "password: string;",
+            "password: str",
+            "def login(user: str, password: str = None):",
+            "fn login(user: &str, password: &str) -> bool {",
+            r#"let api_key = std::env::var("API_KEY")?;"#,
+            r#"api_key = os.environ["API_KEY"]"#,
+            r#"api_key = os.environ.get("API_KEY")"#,
+            r#"const secret = process.env.CLIENT_SECRET;"#,
+            r#"const secret = process.env["CLIENT_SECRET"];"#,
+            "let password = read_password()?;",
+            "const password = await promptPassword();",
+            "self.password = password;",
+            "User { password: self.password.clone(), name }",
+            "login(password=password, user=user)",
+            "    password=get_password(),",
+            "password: ${{ secrets.DB_PASSWORD }}",
+            "DB_PASSWORD=${DB_PASSWORD}",
+            "DB_PASSWORD=$DB_PASSWORD",
+            r#"DB_PASSWORD="${DB_PASSWORD}""#,
+            "export API_KEY=$(cat /run/secrets/api_key)",
+            "password: null",
+            "postgres://$USER:$PASSWORD@db/x",
+            "postgres://{user}:{password}@db/x",
+            "// basic authentication is enough here",
+            "if password == confirmation {",
+            "let password = user_password",
+            "    password=db_password,",
+            "    password: user_password, // from the form",
+            "fn open(password: DatabasePassword, user: &str)",
+            "password: secrecy::SecretString",
+            "password = config.db_password",
+            r#"password = input("Password: ")"#,
+            r#"secret = load_secret("prod/database/main")"#,
+        ] {
+            assert_eq!(redact(s), s);
+        }
+    }
+
+    #[test]
+    fn values_in_quotes_and_in_env_files_are_hidden() {
+        for (s, leaked) in [
+            (r#"password = "correct horse battery""#, "battery"),
+            (r#"let api_key = "abcd1234efgh";"#, "abcd1234"),
+            ("password: 'it is, long; and & odd'", "odd"),
+            (r#"{"password": "with \"quotes\" inside"}"#, "inside"),
+            (r#"{\"password\": \"hunter2hunter2\"}"#, "hunter2"),
+            ("DB_PASSWORD=Summer.Rain", "Summer"),
+            ("DB_PASSWORD=Summer,Rain;Snow", "Snow"),
+            ("API_KEY=self.password", "self.password"),
+            ("DB_PASSWORD=password", "=password"),
+            ("password=Summer(24)", "Summer"),
+            ("password: letmeinplease", "letmein"),
+            ("password = letmein.please", "letmein"),
+            ("Server=x;Password=first.last;User=y", "first"),
+            ("GET /x?password=first.last&y=1", "first"),
+            (r#"password: str = "hunter2hunter2""#, "hunter2"),
+            (r#"let password = SecretString::from("hunter2hunter2");"#, "hunter2"),
+            ("let password = SecretString::from(\n    \"hunter2hunter2\",\n);", "hunter2"),
+            (r#"api_key = os.environ.get("API_KEY", "hunter2hunter2")"#, "hunter2"),
+            (r#"const secret = process.env.CLIENT_SECRET || "hunter2hunter2";"#, "hunter2"),
+            (r#"api_key = b"hunter2hunter2""#, "hunter2"),
+            ("password := \"hunter2hunter2\"", "hunter2"),
+            (r#"if password == "hunter2hunter2" {"#, "hunter2"),
+            ("DB_PASSWORD=${DB_PASSWORD:-hunter2hunter2}", "hunter2"),
+            ("DB_PASSWORD=$ecretSauce99", "ecretSauce"),
+            ("DB_PASSWORD=$(echo hunter2hunter2)", "hunter2"),
+            ("    7\tDB_PASSWORD=s3cr3tpw", "s3cr3tpw"),
+            (".env:3:DB_PASSWORD=s3cr3tpw", "s3cr3tpw"),
+            ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlc"),
+            ("postgres://bob:$ecret99@db/x", "ecret99"),
+            // People choose such words.
+            ("password: MySecretPassword", "MySecret"),
+            ("password: ChangeMePassword\nuser: x", "ChangeMe"),
+            ("password: secret.value.here", "value"),
+            ("{password: supersecret}", "supersecret"),
+            ("{password: MySecretPassword, user: x}", "MySecret"),
+            ("password = mysecret", "mysecret"),
+            ("password = my_secret_password\n[next]", "my_secret"),
+            ("[db]\npassword = adminpassword\n", "adminpass"),
+            ("spring.datasource.password=admin.secret", "admin"),
+            ("db.password=my.secret.word", "my.secret"),
+            ("host=x,password=mysecret,user=y", "mysecret"),
+            ("connect(\"host=x,password=mysecret,user=y\")", "mysecret"),
+            ("Server=x; Password = mysecret; User=y", "mysecret"),
+            ("my password: mysecretpassword", "mysecret"),
+            ("AWS_SECRET_ACCESS_KEY: AbCdEfSecretKeyAbCdEfAbCd", "AbCdEf"),
+            ("secret_key: AbCdEfSecretKeyAbCdEfAbCd,", "AbCdEf"),
+            (r#"password = get("hunter2hunter")"#, "hunter2"),
+            (r#"password = input("hunterhunter")"#, "hunter"),
+            ("Authorization: Basic abcdefghijklmnop", "abcdef"),
+            (r#"{"Authorization": "Basic abcdefghijklmnop"}"#, "abcdef"),
+        ] {
+            let out = redact(s);
+            assert!(!out.contains(leaked) && out.contains(MASK), "{s} -> {out}");
+            assert_eq!(redact(&out), out, "a second time changes nothing");
+        }
+        register("abcdef-known-value");
+        assert_eq!(redact("password: abcdef-known-value,"), "password: [REDACTED],");
+        assert_eq!(redact("let x = f(abcdef-known-value);"), "let x = f([REDACTED]);");
+    }
+
+    /// The time for a line does not grow with the square of its length. No
+    /// limit ends this work, and output comes from anybody.
+    #[test]
+    fn long_lines_take_no_longer_than_they_must() {
+        for part in [
+            "password=${A:-",
+            "password=\\",
+            "password=${{",
+            "password=$(",
+            "password=f(",
+            "password=x",
+            "PASSWORD=x",
+            "password=\\\"",
+            "password=r#\"'",
+            "password=f('\\'\\'",
+            "password=\"\"\"'''",
+            "password = f(\n\n",
+            "password=f(    ",
+            "password: a.",
+            "password: a::",
+            "password={",
+            "f(password=",
+            "password::",
+        ] {
+            let s = part.repeat(400_000 / part.len());
+            let start = std::time::Instant::now();
+            let out = redact(&s);
+            assert!(start.elapsed().as_secs() < 10, "{part:?}: {:?}", start.elapsed());
+            assert!(out.len() <= s.len() * 2);
+        }
+        // Nothing that was not looked at is shown.
+        let s = "password=\\".repeat(100_000) + "\nDB_PASSWORD=hunter2hunter2\n";
+        assert!(!redact(&s).contains("hunter2"));
+        // Much ordinary text is no reason to hide it.
+        let s = "let password = read(\"DB_PASSWORD\")?; // and so on\n".repeat(20_000);
+        assert_eq!(redact(&s), s);
+    }
+
+    /// Text is cut anywhere, and is not always ASCII.
+    #[test]
+    fn any_cut_of_a_text_can_be_read() {
+        let s = "비밀 password: \"가나다라\" secret=${A:-나} api_key = r#\"다\"# f(\\\"라\\\") password = x.get('마', \"바사아자\") {";
+        for (i, _) in s.char_indices() {
+            let (a, b) = (redact(&s[..i]), redact(&s[i..]));
+            assert!(!a.contains("가나다라\""), "{a}");
+            redact(&format!("{b}{a}"));
         }
     }
 }

@@ -511,3 +511,44 @@ async fn only_a_finished_answer_can_request_tools() {
         }
     }
 }
+
+/// The model has to know that its call did not run.
+#[tokio::test]
+async fn the_names_of_calls_that_were_cut_off_are_kept() {
+    let call = |n: &str| json!({"type": "function_call", "call_id": "c", "name": n, "arguments": ""});
+    for (kind, events) in [
+        (
+            ProviderKind::OpenaiCompatible,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"a","tool_calls":[{"id":"a","index":0,"function":{"name":"write","arguments":"{\"pa"}}]},"finish_reason":"length"}]}),
+            ],
+        ),
+        (
+            ProviderKind::Anthropic,
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"write","input":{}}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}),
+                json!({"type":"message_stop"}),
+            ],
+        ),
+        (
+            ProviderKind::Openai,
+            vec![
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"a"}]}}),
+                json!({"type":"response.output_item.added","output_index":1,"item":call("write")}),
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}),
+            ],
+        ),
+    ] {
+        let (url, _) = serve(vec![(200, "text/event-stream", sse(&events))]).await;
+        let p = create("x", &cfg(kind, &url)).unwrap();
+        let r = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap();
+        assert_eq!((r.text.as_str(), r.stop), ("a", StopReason::Length), "{kind:?}");
+        assert!(r.tool_calls.is_empty());
+        assert_eq!(r.dropped, ["write"], "{kind:?}");
+    }
+}

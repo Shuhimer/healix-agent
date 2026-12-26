@@ -40,7 +40,11 @@ const STAYS: &[&str] = &[
     "timed out after {}s",
     "there is no shell tool",
     "subagents cannot be nested deeper than {MAX_DEPTH} levels",
-    "{running} subagents are already running; wait for one to finish",
+    "{ours} subagents of this session are already running; wait for one to finish",
+    "{all} subagents are running for all sessions together; do this part yourself",
+    "cancelled before MCP server {name} was connected; nothing was asked of it",
+    "cancelled while waiting for MCP server {server}; it may have carried out {tool} already",
+    "cancelled while waiting for the MCP server",
     "this session has no subagent {id:?}",
     "no shell is installed",
     // A problem of a list that the daemon writes as one text.

@@ -66,4 +66,5 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0056 | [Searching the web](docs/adr/0056-web-search.md) |
 | 0057 | [Indexed JSON Lines for conversation bodies](docs/adr/0057-session-transcripts.md) |
 | 0058 | [A sandbox of the operating system for commands](docs/adr/0058-a-sandbox-of-the-operating-system.md) |
+| 0060 | [When a turn ends, and what a file keeps](docs/adr/0060-when-a-turn-ends-and-what-a-file-keeps.md) |
 | 0061 | [Working for weeks without anybody](docs/adr/0061-working-unattended.md) |

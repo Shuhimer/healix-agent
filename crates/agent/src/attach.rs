@@ -4,7 +4,7 @@ use crate::policy::{Assessment, Decision, Risk};
 use crate::prompt::untrusted;
 use crate::runtime::Runtime;
 use crate::session::Session;
-use crate::tools::files::load;
+use crate::tools::body::{Seen, load};
 use crate::ui::{AgentEvent, Ui};
 use anyhow::{Result, bail};
 use healix_core::i18n::Said;
@@ -157,7 +157,7 @@ impl Runtime {
                     left = left.saturating_sub(body.len());
                     let mut live = s.live();
                     if let Some(h) = hash {
-                        live.seen.insert(p.clone(), h);
+                        live.seen.insert(p.clone(), Seen::whole(h));
                     }
                     let source = format!("file {}", p.display()).replace(['"', '\n'], " ");
                     live.inbox.push(format!("the person attached {name}:\n{}", untrusted(&source, &body)));

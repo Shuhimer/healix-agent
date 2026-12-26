@@ -15,6 +15,7 @@ workspace = true
 healix-core.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
