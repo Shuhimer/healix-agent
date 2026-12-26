@@ -176,7 +176,7 @@
       "The CLI returns a nonzero exit code and JSON names the reason",
       "Scheduled work and subagents cannot use retries to bypass a limit"
     ],
-    "status": "in_progress",
+    "status": "implemented",
     "tests": [
       "crates/server/tests/limits.rs::a_resume_needs_a_durable_request_marker",
       "crates/server/tests/limits.rs::step_limit",
@@ -200,6 +200,9 @@
     "limitations": [
       "A session budget or expired deadline cannot be renewed by task continuation"
     ],
-    "evidence": []
+    "evidence": [
+      "Linux x86_64, 2026-12-26, scripted model and temporary homes. All ten listed regressions passed after reproduction on older code.",
+      "Manual CLI check against the Linux x86_64 0.1.5 release in both directions. A limited task was terminal with exit code 1. The new program also resumed with the daemon and in standalone mode."
+    ]
   }
 ]
