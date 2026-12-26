@@ -230,7 +230,7 @@ impl Db {
 
     /// Recompute the chain; returns the number of records or the first bad one.
     pub fn verify_audit(&self) -> Result<std::result::Result<u64, i64>> {
-        self.with(|c| {
+        self.read(|c| {
             // A retention batch can move the anchor while another connection
             // verifies the chain. Read both from a single deferred snapshot.
             let tx = c.unchecked_transaction()?;
@@ -574,7 +574,7 @@ impl Db {
             let sql = format!("DELETE FROM {table} WHERE {key} IN ({select} LIMIT ?2)");
             let mut total = 0;
             loop {
-                let n = self.exec(&sql, params![cutoff, limit])?;
+                let n = self.exec(&sql, params![cutoff, limit as i64])?;
                 total += n;
                 if n < limit {
                     break;
@@ -629,7 +629,7 @@ impl Db {
             let mut anchor = None;
             {
                 let mut q = c.prepare("SELECT seq, at, hash FROM audit ORDER BY seq LIMIT ?1")?;
-                let mut rows = q.query([BATCH])?;
+                let mut rows = q.query([BATCH as i64])?;
                 while let Some(row) = rows.next()? {
                     if row.get::<_, String>(1)? >= au {
                         break;
