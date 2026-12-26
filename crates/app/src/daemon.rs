@@ -157,8 +157,9 @@ pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<
     let others: Vec<u32> = d.operators.iter().chain(&d.observers).filter_map(|u| sys::uid_of(u)).collect();
     // Recovery comes first; clients are accepted when it is complete.
     let server = Server::start(rt.clone(), Options { mode: Mode::Daemon, safe_mode }).await?;
-    let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
+    // Local clients use the IPC bind as the readiness signal. Publish the web outcome first.
     let _web = crate::web::daemon(app, server.clone()).await;
+    let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
     tracing::info!(version = brand::VERSION, safe_mode, address = ipc::address(&app.paths), "daemon ready");
     sys::sd_notify("READY=1");
     let s = server.clone();
