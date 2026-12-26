@@ -571,7 +571,7 @@ impl Server {
         // marker must never race a second execution of a non-repeatable job.
         let store = |response: Value, audit: Option<(String, String, Value)>| {
             let (id, method) = (id.to_owned(), method.to_owned());
-            self.rt.db.write_async(move |db| {
+            self.rt.db.finish_write(move |db| {
                 db.exec(
                     "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
                     params![id, method, response.to_string(), now()],

@@ -15,6 +15,18 @@ fn stream(c: &Connection, session: &str) -> Result<Option<(String, String)>> {
     .optional()?)
 }
 
+fn lease(c: &Connection, session: &str) -> Result<Option<String>> {
+    let held = c
+        .query_row("SELECT owner,expires_at FROM locks WHERE resource=?1", [format!("session:{session}")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?;
+    match held {
+        Some((owner, end)) if end > healix_core::now() => Ok(Some(owner)),
+        _ => Ok(None),
+    }
+}
+
 impl Db {
     /// Run the admission decision and optional insert atomically. The callback
     /// is invoked at most once and must not re-enter this database.
@@ -47,14 +59,14 @@ impl Db {
                     .unwrap_or(0);
                 let mut writer = transcript::Writer::open(&dir, &stream_id, end)?;
                 let (offset, len) = writer.append(body)?;
-                Ok(Some((identity, stream_id, writer, offset, len)))
+                Ok(Some((identity, stream_id, writer, offset, len, lease(c, session)?)))
             })?
         };
         let prepared = match staged {
-            Some((identity, key, writer, offset, len)) => {
+            Some((identity, key, writer, offset, len, owner)) => {
                 let end = sync(writer)?;
                 let reference = format!("{}{offset}/{len}/{}", hybrid::PREFIX, sha256_hex(body));
-                Some((identity, key, offset, len, end, reference))
+                Some((identity, key, offset, len, end, reference, owner))
             }
             None => None,
         };
@@ -63,11 +75,12 @@ impl Db {
             f(c, &mut |role, at| {
                 ensure!(!used, "message already inserted");
                 used = true;
-                let Some((identity, key, offset, len, end, reference)) = &prepared else {
+                let Some((identity, key, offset, len, end, reference, owner)) = &prepared else {
                     return self.session_store().append(c, session, role, body, at);
                 };
                 // A cleanup or conversion may have retired the stream while
                 // we were syncing. Never publish bytes from a stale handle.
+                ensure!(lease(c, session)?.as_ref() == owner.as_ref(), "session ownership changed during append");
                 ensure!(stream(c, session)?.as_ref() == Some(identity), "transcript changed during append");
                 ensure!(transcript::read(&dir, key, *offset, *len)? == body, "transcript changed during append");
                 c.execute(
@@ -97,6 +110,20 @@ mod tests {
         db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('a','1','1')", [])?;
         let other = Db::open(db.path())?;
         other.with(|c| c.busy_timeout(std::time::Duration::from_millis(100)))?;
+        assert!(
+            db.message_tx_with(
+                "a",
+                "{}",
+                |w| {
+                    let end = w.finish()?;
+                    assert!(other.lock("session:a", "another", std::time::Duration::from_secs(60))?);
+                    Ok(end)
+                },
+                |_, put| put("user", "0")
+            )
+            .is_err()
+        );
+        other.unlock("session:a", "another")?;
         let seq = db.message_tx_with(
             "a",
             "{}",
