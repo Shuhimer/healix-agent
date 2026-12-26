@@ -10,6 +10,10 @@ use tokio_util::sync::CancellationToken;
 /// Consecutive failed requests that open a provider's circuit.
 const BREAKER_FAILURES: u32 = 3;
 const BREAKER_OPEN: Duration = Duration::from_secs(60);
+/// How often a request is repeated if another model can answer instead, and
+/// the longest pause before that.
+const FOLLOWED_RETRIES: u32 = 2;
+const FOLLOWED_DELAY: Duration = Duration::from_secs(5);
 const MAX_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -221,6 +225,8 @@ impl ModelRouter {
             }
         }
         let mut last = None;
+        // Whether the others can answer at all, which their keys may not allow.
+        let mut others = chain.len() == 1;
         let images = std::mem::take(&mut req.images);
         for (i, m) in chain.iter().enumerate() {
             if i > 0 {
@@ -229,7 +235,10 @@ impl ModelRouter {
             req.model = m.model.clone();
             let sees = self.client(&m.provider).is_ok_and(|c| c.capabilities().images);
             req.images = if sees { images.clone() } else { Default::default() };
-            let mut r = self.attempt(m, &req, sink, cancel).await;
+            // One that is paused itself is no help.
+            let followed =
+                chain[i + 1..].iter().any(|m| !self.state(&m.provider).0 && self.client(&m.provider).is_ok());
+            let mut r = self.attempt(m, &req, followed, sink, cancel).await;
             // What a fallback refuses does not count against the pictures: the
             // first model may accept them. It goes without, this once.
             if i > 0
@@ -239,16 +248,38 @@ impl ModelRouter {
             {
                 sink(StreamEvent::Retry { reason: e.to_string(), delay: Duration::ZERO, attempt: 1, max: 1 });
                 req.images = Default::default();
-                let bare = self.attempt(m, &req, sink, cancel).await;
+                let bare = self.attempt(m, &req, followed, sink, cancel).await;
                 if bare.as_ref().map_or_else(|e| e.try_fallback() || matches!(e, ProviderError::Cancelled), |_| true) {
                     r = bare;
                 }
             }
             match r {
                 Ok(r) => return Ok(r),
-                Err(e) if e.try_fallback() => last = Some(e),
+                Err(e) if e.try_fallback() => {
+                    others |= i > 0 && e.retryable();
+                    if i > 0 && !e.retryable() {
+                        tracing::warn!(
+                            "the fallback {m} cannot be used: {}",
+                            healix_core::redact::redact(&e.to_string())
+                        );
+                    }
+                    // The first says best what is wrong.
+                    if i == 0 || e.retryable() {
+                        last = Some(e);
+                    }
+                }
                 Err(e) => return Err(e),
             }
+        }
+        if !others && last.as_ref().is_some_and(ProviderError::retryable) {
+            // It was given up early for nothing, and gets the time that it has
+            // without a fallback.
+            let m = &chain[0];
+            sink(StreamEvent::Fallback { from: chain[chain.len() - 1].to_string(), to: m.to_string() });
+            req.model = m.model.clone();
+            let sees = self.client(&m.provider).is_ok_and(|c| c.capabilities().images);
+            req.images = if sees { images } else { Default::default() };
+            return self.attempt(m, &req, false, sink, cancel).await;
         }
         Err(last.unwrap_or(ProviderError::NotConfigured("no model".into())))
     }
@@ -257,14 +288,22 @@ impl ModelRouter {
         &self,
         m: &ModelRef,
         req: &ChatRequest,
+        followed: bool,
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        if self.is_open(&m.provider) {
-            return Err(ProviderError::Unavailable(format!("{} is paused after repeated failures", m.provider)));
+        let (paused, failed_before) = self.state(&m.provider);
+        if paused {
+            return Err(ProviderError::Unavailable(format!("{} is paused after repeated failures", m.provider).into()));
         }
         let client = self.client(&m.provider)?;
         let max = self.setup().providers.get(&m.provider).map_or(0, |p| p.max_retries);
+        let max = match (followed, failed_before) {
+            (false, _) => max,
+            (true, false) => max.min(FOLLOWED_RETRIES),
+            (true, true) => 0,
+        };
+        let longest = if followed { FOLLOWED_DELAY } else { MAX_DELAY };
         let mut n = 0;
         loop {
             // The provider's queue first, so that waiting for a busy server
@@ -292,7 +331,13 @@ impl ModelRouter {
                 }
                 Err(e) => e,
             };
-            if !err.retryable() || n >= max {
+            if let Some(d) = err.retry_after().filter(|d| *d > longest) {
+                // It says itself when it is back, so this is no failure to count.
+                return Err(if d > MAX_DELAY { err.asks_too_long(d) } else { err });
+            }
+            // What took so long once will do so again.
+            let slow = followed && matches!(err, ProviderError::Timeout(_));
+            if !err.retryable() || slow || n >= max {
                 if err.retryable() {
                     self.record_failure(&m.provider);
                 }
@@ -409,18 +454,12 @@ impl ModelRouter {
         out
     }
 
-    fn is_open(&self, provider: &str) -> bool {
-        let mut b = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(b) = b.get_mut(provider) else { return false };
-        match b.open_until {
-            Some(t) if t > Instant::now() => true,
-            // Half open: the next failure reopens it immediately.
-            Some(_) => {
-                b.open_until = None;
-                false
-            }
-            None => false,
-        }
+    /// Whether a provider is paused, and whether it was and has not answered
+    /// since. Then the next failure pauses it again.
+    fn state(&self, provider: &str) -> (bool, bool) {
+        let b = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = b.get(provider) else { return (false, false) };
+        (b.open_until.is_some_and(|t| t > Instant::now()), b.failures >= BREAKER_FAILURES)
     }
 
     fn record_failure(&self, provider: &str) {
@@ -436,8 +475,8 @@ impl ModelRouter {
 
 /// Exponential backoff with jitter; a server-provided delay wins.
 fn backoff(attempt: u32, err: &ProviderError) -> Duration {
-    if let ProviderError::RateLimited { retry_after: Some(d), .. } = err {
-        return (*d).min(MAX_DELAY);
+    if let Some(d) = err.retry_after() {
+        return d.min(MAX_DELAY);
     }
     let base = Duration::from_millis(500) * 2u32.pow(attempt.min(7));
     // The clock's low bits are random enough to spread clients out.
@@ -512,6 +551,56 @@ mod tests {
         let c = CancellationToken::new();
         assert_eq!(r.chat("default", ask("x"), &|_| {}, &c).await.unwrap().model, "mock/other");
         assert!(matches!(r.chat("default", ask("y"), &|_| {}, &c).await, Err(ProviderError::ContextTooLong(_))));
+    }
+
+    async fn retries(r: &ModelRouter, text: &str) -> (Result<ChatResponse, ProviderError>, u32) {
+        let n = Mutex::new(0);
+        let sink = |e| *n.lock().unwrap() += u32::from(matches!(e, StreamEvent::Retry { .. }));
+        let out = r.chat("default", ask(text), &sink, &CancellationToken::new()).await;
+        (out, n.into_inner().unwrap())
+    }
+
+    /// Orders: the first model fails; it is paused; its pause is over and it
+    /// fails or answers again; the other one is paused itself.
+    #[tokio::test]
+    async fn another_model_is_asked_soon() {
+        let s = r#"[{"when":"x","error":"rate_limit"},{"when":"z","text":"back"}]"#;
+        let (r, d) = router("fallback=['b/other']", s);
+        let more = |r: ModelRouter| {
+            let mut c = r.setup().providers.clone();
+            c.values_mut().for_each(|p| p.max_retries = 10);
+            c.get_mut("b").unwrap().script = Some(d.0.join("b.json"));
+            let model = r.setup().model.clone();
+            ModelRouter::new(Config { providers: c, model, ..Default::default() })
+        };
+        std::fs::write(d.0.join("b.json"), r#"[{"when":"x","text":"b"}]"#).unwrap();
+        let r = more(r);
+        for _ in 0..BREAKER_FAILURES {
+            let (out, n) = retries(&r, "x").await;
+            assert_eq!((out.unwrap().text.as_str(), n), ("b", FOLLOWED_RETRIES));
+        }
+        assert_eq!(retries(&r, "x").await.1, 0, "it is paused");
+        let over = || {
+            let mut all = r.breakers.lock().unwrap();
+            all.get_mut("a").unwrap().open_until = Some(Instant::now());
+        };
+        for _ in 0..2 {
+            over();
+            let (out, n) = retries(&r, "x").await;
+            assert_eq!((out.unwrap().text.as_str(), n), ("b", 0), "one try after a pause");
+            assert!(r.stats()[0].state == "paused");
+        }
+        over();
+        assert_eq!(retries(&r, "z").await.0.unwrap().text, "back");
+        assert_eq!(retries(&r, "x").await.1, FOLLOWED_RETRIES, "as at the beginning");
+        // The other one cannot answer now, so this one is all there is.
+        r.breakers
+            .lock()
+            .unwrap()
+            .insert("b".into(), Breaker { failures: 9, open_until: Some(Instant::now() + BREAKER_OPEN) });
+        let (out, n) = retries(&r, "x").await;
+        assert!(out.is_err());
+        assert_eq!(n, 10);
     }
 
     #[tokio::test]

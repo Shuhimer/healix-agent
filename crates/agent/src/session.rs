@@ -64,8 +64,8 @@ pub struct Live {
     pub frame: Option<Arc<Frame>>,
     /// Scopes the operator allowed for this session.
     pub allowed: HashSet<String>,
-    /// Content hash of files as last seen by the model.
-    pub seen: HashMap<PathBuf, String>,
+    /// Files as last seen by the model.
+    pub seen: HashMap<PathBuf, crate::tools::body::Seen>,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
     /// Messages with pictures, added after them.

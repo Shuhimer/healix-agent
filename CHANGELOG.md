@@ -50,6 +50,22 @@ versions follow [Semantic Versioning](https://semver.org/).
 - With `--json`, wrong use of the command line is `{"error": …, "code": 2}` on standard output.
 - `auto_resume_session` and `startup_dashboard` do not apply when an option for a new session is given.
 - `attach --readonly` holds for the sessions you go to from there, until `/control`.
+- Edits keep the encoding, byte order mark, line ends and permissions of a file. What cannot
+  be done without loss is refused.
+- The mark for hidden values is never written into a file in place of a secret. Types, calls and
+  references in source code are no longer hidden.
+- Long files are read in parts that end at a line. A file that was seen only in part cannot be
+  overwritten as a whole.
+- Repeating a test after a change no longer counts as a loop.
+- `agent.max_turn_tokens` counts only new tokens, `agent.max_steps` is 200, and a limit says how to go on.
+- A fallback model is tried after two short repeats. `Retry-After` is respected on 503 and 529 too, and
+  HEALIX does not wait longer than the cap.
+- Streams that still deliver are not cut off by `request_timeout_secs`.
+- Esc ends calls to MCP servers and connecting to them. Text written before Esc stays in the conversation.
+- The agent hears the results of its subagents by itself. `agent.max_subagents` counts per conversation, and
+  the new `agent.max_subagents_total` for the process.
+- The model is told which tool call the output limit cut off.
+- `healix mcp list` shows no secrets of command lines and addresses.
 - Pull requests build and test the macOS ARM64 package on the same machine.
   CI can retry one cancelled macOS job without a recorded runner or steps.
 - CI builds the tests once, takes no other machines for documents alone, and has one check, `gate`,

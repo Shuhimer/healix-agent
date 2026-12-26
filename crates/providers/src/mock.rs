@@ -12,7 +12,9 @@
 //! system prompt, and `step` the number of assistant messages since that user
 //! text. In arguments, `{{id 2}}` is the `id` in the JSON of the second result
 //! that has one. `{{images}}` is the number of pictures that were sent. `error` simulates a failure, `delay_ms` a slow model,
-//! `cut` the output limit and `refuse` a refusal.
+//! `cut` the output limit and `refuse` a refusal. `linger_ms` passes between the
+//! text and the end of the answer, `late` lets the error come only then, and
+//! `usage` and `retry_after_secs` replace what is made up otherwise.
 //! With `until` the model answers when a file of that name is beside the script, so that a
 //! test decides how long it takes.
 use crate::types::*;
@@ -47,8 +49,35 @@ struct Rule {
     #[serde(default)]
     refuse: bool,
     until: Option<String>,
+    #[serde(default)]
+    linger_ms: u64,
+    #[serde(default)]
+    late: bool,
+    usage: Option<Usage>,
+    retry_after_secs: Option<u64>,
     #[serde(skip)]
     failures: AtomicU32,
+}
+
+impl Rule {
+    fn fail(&self) -> Result<(), ProviderError> {
+        let Some(e) = &self.error else { return Ok(()) };
+        if self.failures.fetch_add(1, Ordering::Relaxed) >= self.error_times.unwrap_or(u32::MAX) {
+            return Ok(());
+        }
+        let m = "simulated".to_string();
+        let asked = self.retry_after_secs.map(Duration::from_secs);
+        Err(match e.as_str() {
+            "timeout" => ProviderError::Timeout(m),
+            "rate_limit" => {
+                ProviderError::RateLimited { message: m, retry_after: asked.or(Some(Duration::from_millis(10))) }
+            }
+            "malformed" => ProviderError::Malformed(m),
+            "auth" => ProviderError::Auth(m),
+            "context" => ProviderError::ContextTooLong(m),
+            _ => ProviderError::Unavailable(Outage { message: m, retry_after: asked }),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,20 +150,8 @@ impl Provider for Mock {
                 () = answer => {}
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             }
-            if let Some(e) = &r.error
-                && r.failures.fetch_add(1, Ordering::Relaxed) < r.error_times.unwrap_or(u32::MAX)
-            {
-                let m = "simulated".to_string();
-                return Err(match e.as_str() {
-                    "timeout" => ProviderError::Timeout(m),
-                    "rate_limit" => {
-                        ProviderError::RateLimited { message: m, retry_after: Some(Duration::from_millis(10)) }
-                    }
-                    "malformed" => ProviderError::Malformed(m),
-                    "auth" => ProviderError::Auth(m),
-                    "context" => ProviderError::ContextTooLong(m),
-                    _ => ProviderError::Unavailable(m),
-                });
+            if !r.late {
+                r.fail()?;
             }
         }
         let text = match rule {
@@ -151,6 +168,15 @@ impl Provider for Mock {
         for word in text.split_inclusive(' ') {
             sink(StreamEvent::Text(word.into()));
         }
+        if let Some(r) = rule {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(r.linger_ms)) => {}
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            }
+            if r.late {
+                r.fail()?;
+            }
+        }
         let ids: Vec<String> = req
             .messages
             .iter()
@@ -162,7 +188,7 @@ impl Provider for Mock {
             let text = ids.iter().enumerate().fold(v.to_string(), |t, (i, id)| t.replace(&named(i + 1), id));
             serde_json::from_str(&text).unwrap_or_default()
         };
-        let tool_calls: Vec<ToolCall> = rule
+        let mut tool_calls: Vec<ToolCall> = rule
             .map(|r| r.tool_calls.as_slice())
             .unwrap_or_default()
             .iter()
@@ -178,19 +204,18 @@ impl Provider for Mock {
             })
             .collect();
         let input: usize = req.messages.iter().map(Message::estimate_tokens).sum();
+        let stop = match rule {
+            Some(r) if r.cut => StopReason::Length,
+            Some(r) if r.refuse => StopReason::Refusal,
+            _ if tool_calls.is_empty() => StopReason::End,
+            _ => StopReason::ToolUse,
+        };
+        let output = healix_core::text::estimate_tokens(&text) as u64 + 10;
         Ok(ChatResponse {
-            stop: match rule {
-                Some(r) if r.cut => StopReason::Length,
-                Some(r) if r.refuse => StopReason::Refusal,
-                _ if tool_calls.is_empty() => StopReason::End,
-                _ => StopReason::ToolUse,
-            },
-            usage: Usage {
-                input: input as u64,
-                output: healix_core::text::estimate_tokens(&text) as u64 + 10,
-                cached: 0,
-            },
+            stop,
+            usage: rule.and_then(|r| r.usage).unwrap_or(Usage { input: input as u64, output, cached: 0 }),
             text,
+            dropped: left_out(stop, &mut tool_calls),
             tool_calls,
             meta: serde_json::Value::Null,
             model: format!("mock/{}", req.model),
