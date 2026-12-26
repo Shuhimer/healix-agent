@@ -84,3 +84,26 @@ fn real_writer_contention_is_counted_and_never_replays_the_callback() {
     db.set("after", "ok").unwrap();
     assert_eq!(db.get("after").unwrap().as_deref(), Some("ok"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_synchronous_transaction_yields_the_runtime_worker_to_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("db")).unwrap();
+    db.set("test", "committed").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let writer = db.clone();
+    let task = tokio::spawn(async move {
+        writer.tx(|_| {
+            start.send(()).unwrap();
+            Ok(rx.recv_timeout(Duration::from_secs(3)))
+        })
+    });
+    ready.await.unwrap();
+    let reader = tokio::spawn(async move {
+        let _ = tx.send(db.get("test").unwrap());
+    });
+    let value = task.await.unwrap().unwrap().expect("runtime worker stalled");
+    reader.await.unwrap();
+    assert_eq!(value.as_deref(), Some("committed"));
+}
