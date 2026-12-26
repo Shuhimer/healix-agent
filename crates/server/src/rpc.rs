@@ -567,14 +567,23 @@ impl Server {
                 Err(_) => Ok(k["response"]["result"].clone()),
             };
         }
-        let store = |response: Value| {
-            self.rt.db.exec(
-                "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
-                params![id, method, response.to_string(), now()],
-            )
+        // Keep the gate until the worker answers. In particular a delayed
+        // marker must never race a second execution of a non-repeatable job.
+        let store = |response: Value, audit: Option<(String, String, Value)>| {
+            let (id, method) = (id.to_owned(), method.to_owned());
+            self.rt.db.write_async(move |db| {
+                db.exec(
+                    "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                    params![id, method, response.to_string(), now()],
+                )?;
+                if let Some((actor, target, detail)) = audit {
+                    db.audit(&actor, &method, &target, &detail)?;
+                }
+                Ok(())
+            })
         };
         if !repeatable(method)
-            && let Err(e) = store(json!({"started": self.instance_id}))
+            && let Err(e) = store(json!({"started": self.instance_id}), None).await
         {
             // Without a record nobody would know that it was done. Only
             // stopping the daemon must be possible with any database.
@@ -589,9 +598,9 @@ impl Server {
         };
         let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
         let what = json!({"client": conn.name, "ok": r.is_ok()});
-        let audited = || self.rt.db.audit(&format!("client:{}", conn.user), method, target, &what);
+        let audit = (format!("client:{}", conn.user), target.to_owned(), what);
         // It is done, whatever becomes of its record.
-        if let Err(e) = store(stored).and_then(|_| audited()) {
+        if let Err(e) = store(stored, Some(audit)).await {
             tracing::error!(method, "keeping the answer to a request failed: {e:#}");
         }
         r
