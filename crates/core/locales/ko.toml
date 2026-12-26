@@ -2394,3 +2394,7 @@
 "ops.mcp_login" = "로그인 필요"
 "ops.mcp_connected" = "연결됨"
 "ops.mcp_failed" = "실패"
+"help.Authorize a user HTTP server for one session of this local daemon" = "로컬 데몬의 한 세션에서 사용자 HTTP 서버에 로그인"
+"help.Forget an HTTP server's authorization in this local daemon" = "로컬 데몬에서 HTTP 서버의 로그인 정보 삭제"
+"help.Registered public OAuth client ID. Otherwise request dynamic registration" = "등록된 공개 OAuth 클라이언트 ID. 생략하면 동적 등록 요청"
+"help.Session name or ID. If omitted, prompt for it" = "세션 이름 또는 ID. 생략하면 직접 입력"

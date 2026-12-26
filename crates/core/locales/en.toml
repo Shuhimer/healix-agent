@@ -2394,3 +2394,7 @@
 "ops.mcp_login" = "login required"
 "ops.mcp_connected" = "connected"
 "ops.mcp_failed" = "failed"
+"help.Authorize a user HTTP server for one session of this local daemon" = "Authorize a user HTTP server for one session of this local daemon"
+"help.Forget an HTTP server's authorization in this local daemon" = "Forget an HTTP server's authorization in this local daemon"
+"help.Registered public OAuth client ID. Otherwise request dynamic registration" = "Registered public OAuth client ID. Otherwise request dynamic registration"
+"help.Session name or ID. If omitted, prompt for it" = "Session name or ID. If omitted, prompt for it"
