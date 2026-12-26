@@ -698,3 +698,44 @@ healix hooks allow       # 거부는 forbid, 대화에서는 /hooks allow
 
 파일 속 비밀 값은 모델에게 `[REDACTED]`로 보이며, 이 표시가 비밀 값 자리에 저장되는 변경은
 거부합니다. 긴 파일은 나누어 읽고, 일부만 본 파일은 통째로 덮어쓸 수 없습니다.
+
+## TypeScript SDK
+
+Node 22 이상과 HEALIX 실행 파일이 필요합니다. SDK가 포함된 버전이 배포되면
+`npm install @shuhimer/healix-sdk`로 설치하세요. Windows에서는 `executable`에
+실제 `healix.exe`의 경로를 지정합니다. 공백이 있는 경로도 그대로 전달하며
+셸을 거치지 않습니다.
+
+```js
+import { createHealix } from "@shuhimer/healix-sdk";
+const client = await createHealix({mode:"daemon",language:"ko"});
+try {
+  const session = await client.sessions.create({cwd:process.cwd(),permission:"read_only"});
+  for await (const event of session.run("프로젝트를 검토해 줘.")) {
+    if (event.type === "text") process.stdout.write(event.text);
+    if (event.type === "approval") await event.deny();
+    if (event.type === "question") await event.answer("");
+    if (event.type === "plan") await event.answer("no");
+  }
+} finally { await client.close(); }
+```
+
+데몬 모드는 이미 실행 중인 데몬에만 연결합니다. `mode`를 생략하면 단독 실행
+서버가 자식 프로세스로 시작되고 클라이언트를 닫을 때 종료됩니다.
+`client.sessions.list()`로 목록을 보고 `client.sessions.resume(id)`로 참여합니다.
+다른 클라이언트가 제어 중이면 보기 전용이므로 `session.readOnly`를 확인하세요.
+작업을 멈추려면 `session.interrupt()`를 호출하세요.
+
+`session.events(seq)`는 저장된 이벤트를 해당 번호 다음부터 받습니다. 응답을 받지
+못한 경우에도 요청이 실행됐을 수 있으니 `session.tasks()`로 먼저 확인하세요.
+프롬프트나 승인은 자동으로 다시 전송하지 않습니다. 승인 요청은 사용자가 확인한
+경우에만 개별적으로 `approve()`를 호출하세요. 응답 없이 다음 이벤트로 넘어가면
+거절합니다. 질문은 `answer("답변")`, 계획은 `answer("yes")` 또는 `answer("no")`로
+답합니다. `result` 이벤트의 `task.state`가 `completed`인지 확인하세요.
+
+세션을 만들 때 `model`과 `permission`을 지정할 수 있습니다. 사진은
+`session.run("읽어 줘 [Image #1]", {images:[{name:"[Image #1]",data:base64}]})`처럼
+보냅니다. 사용자 도구는 `healix mcp add tickets -- node /opt/tickets/server.mjs`로
+신뢰하는 MCP 서버를 미리 등록합니다. 설정을 바꾼 뒤 기존 데몬은 재시작하세요.
+[CLI](../../sdk/examples/cli.mjs), [HTTP 처리 함수](../../sdk/examples/service.mjs),
+[CI](../../sdk/examples/ci.mjs), [Python](../../sdk/examples/sessions.py) 예제도 있습니다.

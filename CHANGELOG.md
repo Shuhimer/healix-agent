@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

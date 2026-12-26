@@ -251,7 +251,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Some(Cmd::Remote { cmd }) => local::remote(&app, cmd).await,
         Some(Cmd::Data { cmd }) => local::data(&app, cmd).await,
-        Some(Cmd::Bridge { start_daemon, .. }) => daemon::bridge(&app, start_daemon).await,
+        Some(Cmd::Bridge { start_daemon, embedded, .. }) => daemon::bridge(&app, start_daemon, embedded).await,
         Some(Cmd::Op(op)) => op_command(&app, op).await,
         Some(Cmd::Completions { .. } | Cmd::Service { .. }) => Ok(0),
     }

@@ -255,3 +255,24 @@ session; others watch, and may take control only by asking for it explicitly.
 New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
+
+## Standard streams for SDKs
+
+Run the native executable directly with separate arguments. Use
+`healix bridge --stdio` to reach an **existing** daemon, without
+`--start-daemon`. Use `healix bridge --stdio --embedded` for one standalone
+server inside the child process. There is no TCP listener. An older executable
+that lacks the new flag must be upgraded for standalone use.
+
+Read one line before the first request. Success has `"healix-bridge"` with the
+program version, plus `"embedded":true` in standalone mode. Reject a missing
+marker, an `error`, or the wrong mode. Then exchange `hello` and check
+`protocol`, `role`, `capabilities` and, on reconnect, the original `server_id`.
+Send a random `client.id` in `hello` and retain it across reconnects. Never
+resubmit a change because its reply was lost. Recreate subscriptions using
+`{sub,filter:{session},after}`. Only persisted events can be replayed.
+On a completed message, use `message.assistant` to reconcile a partial stream.
+Closing stdin ends the bridge and requests shutdown of its embedded server.
+
+See [a Python observer](../../sdk/examples/sessions.py) and
+[the Node client](../../sdk/README.md).

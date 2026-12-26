@@ -618,3 +618,36 @@ add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All k
 
 The installers set it up. Otherwise:
 `healix completions bash > ~/.local/share/bash-completion/completions/healix`
+
+## TypeScript SDK
+
+Use Node 22 or later and the native HEALIX executable. Once your release
+includes the SDK, install it with `npm install @shuhimer/healix-sdk`.
+On Windows set `executable` to the actual `healix.exe` path. A path with
+spaces is one argument. No shell is involved.
+
+```js
+import { createHealix } from "@shuhimer/healix-sdk";
+const client = await createHealix({mode:"daemon"});
+try {
+  const session = await client.sessions.create({cwd:process.cwd(),permission:"read_only"});
+  for await (const event of session.run("Review this project.")) {
+    if (event.type === "text") process.stdout.write(event.text);
+    if (event.type === "approval") await event.deny();
+    if (event.type === "question") await event.answer("");
+    if (event.type === "plan") await event.answer("no");
+  }
+} finally { await client.close(); }
+```
+
+Daemon mode needs a running daemon. Omitting `mode` starts a standalone
+child server which stops when you close the client. Call
+`client.sessions.list()` to see existing sessions and
+`client.sessions.resume(id)` to join one. Check `session.readOnly` before
+sending input. Another controller keeps control. `session.interrupt()`
+requests a stop. Read retained events after a saved number with
+`session.events(seq)`. A lost reply can mean that the task already started.
+Check `session.tasks()` before sending anything else.
+
+For images, model selection, single approvals and an MCP tool, see the
+[SDK guide and examples](../../sdk/README.md).

@@ -225,6 +225,8 @@ pub enum Cmd {
         stdio: bool,
         #[arg(long)]
         start_daemon: bool,
+        #[arg(long, requires = "stdio", conflicts_with_all = ["start_daemon", "remote"])]
+        embedded: bool,
     },
     #[command(flatten)]
     Op(Op),

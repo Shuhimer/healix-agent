@@ -159,5 +159,40 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "S-08",
+    "title": "TypeScript SDK",
+    "description": "Use the session protocol from Node through an embedded or daemon bridge.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Check protocol and capabilities before use",
+      "Replay retained events without repeating mutations",
+      "Run the installed ESM package with a mock model"
+    ],
+    "status": "completed",
+    "tests": [
+      "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed"
+    ],
+    "verify": [
+      "cargo build --locked -p healix",
+      "cd sdk && npm ci && HEALIX_BIN=../target/debug/healix npm test"
+    ],
+    "files": [
+      "sdk",
+      "docs/adr/0068-node-client.md",
+      "crates/app/src/daemon.rs"
+    ],
+    "limitations": [
+      "The server retains final messages instead of completed streaming deltas",
+      "An existing native binary is required"
+    ],
+    "evidence": [
+      "Linux x86_64, Node 24, mock provider and temporary homes. The original executable rejected --embedded. All ten SDK tests passed, including an offline package install. The 0.1.5 Linux daemon also passed the reconnect test."
+    ]
   }
 ]
