@@ -406,8 +406,8 @@ impl Sessions {
             Message::Tool { .. } => "tool",
         };
         let t = now();
-        self.db.tx(|c| {
-            let seq = self.db.session_store().append(c, id, role, &serde_json::to_string(m)?, &t)?;
+        self.db.message_tx(id, &serde_json::to_string(m)?, |c, put| {
+            let seq = put(role, &t)?;
             c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
             Ok(seq)
         })
@@ -421,6 +421,9 @@ impl Sessions {
     /// person has gone back over.
     pub fn history(&self, id: &str) -> Result<Vec<(i64, Message)>> {
         self.load(id, false)
+    }
+    pub fn history_page(&self, id: &str, before: i64, limit: usize) -> Result<Vec<(i64, Message)>> {
+        self.db.history_page(id, before, limit)?.into_iter().map(|(s, b)| Ok((s, serde_json::from_str(&b)?))).collect()
     }
     fn load(&self, id: &str, active: bool) -> Result<Vec<(i64, Message)>> {
         let rows = self.db.messages(id, active)?;

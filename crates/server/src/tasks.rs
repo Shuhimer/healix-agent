@@ -928,7 +928,8 @@ impl Server {
     /// process dies right here. With `joined`, the task ends with that, as
     /// part of the one named. False if it is not waiting any more.
     fn enter(&self, session: &str, id: &str, prompt: &str, origin: &str, joined: Option<&str>) -> Result<bool> {
-        let entered = self.rt.db.tx(|c| {
+        let body = serde_json::to_string(&Message::user(prompt))?;
+        let entered=self.rt.db.message_tx(session,&body,|c,put| {
             let n = match joined {
                 None => c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1 AND started=0", [id])?,
                 Some(to) => c.execute(
@@ -938,8 +939,7 @@ impl Server {
                 )?,
             };
             if n > 0 {
-                let body = serde_json::to_string(&Message::user(prompt))?;
-                let seq = self.rt.db.session_store().append(c, session, "user", &body, &now())?;
+                let seq=put("user",&now())?;
                 c.execute(
                     "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
                      WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",

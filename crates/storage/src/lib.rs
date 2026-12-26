@@ -3,6 +3,7 @@
 //!
 //! Domain queries live next to their domain logic and go through [`Db::with`].
 mod access;
+mod append;
 mod hybrid;
 pub use hybrid::TranscriptMode;
 mod session_store;
