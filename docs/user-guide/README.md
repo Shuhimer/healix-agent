@@ -619,9 +619,18 @@ add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All k
 The installers set it up. Otherwise:
 `healix completions bash > ~/.local/share/bash-completion/completions/healix`
 
-### Web transport preview
+### Browser sessions
 
-This change tests the transport only. It does not include a browser client.
+Run `healix web` and enter the code printed in your terminal. On a headless
+machine use `--no-open` and open the address through a secure connection.
+The browser shows sessions of this server. Choose **New session** or select
+a session. **Take control** needs confirmation when a terminal controls the
+session. Use Enter to send or Shift+Enter for a new line. A new prompt during
+work joins it when supported. Review the full command before approving once.
+For higher risks type the host name. Use **Changes** to inspect file diffs.
+If disconnected, check the latest result after reconnecting before submitting
+anything again. Unsent drafts are lost on reload. Sign out on shared machines.
+
 Use `healix web --no-open --port 0 --json` to start a temporary listener.
 Keep its output private. Without a daemon, closing this process stops its
 work. Use `--read-only` to request observer access. The default address is

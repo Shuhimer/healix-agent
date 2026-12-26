@@ -8,7 +8,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Optional authenticated WebSocket transport for the session protocol.
-  It stays off by default. The browser client is a separate change.
+  It stays off by default.
+- An embedded browser client for the local server with live messages, tool
+  details, changes, approvals and manual control transfer.
 
 ## [0.1.5] - 2026-12-26
 

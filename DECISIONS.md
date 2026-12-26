@@ -71,3 +71,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0061 | [Working for weeks without anybody](docs/adr/0061-working-unattended.md) |
 | 0062 | [What a person gives is used or refused](docs/adr/0062-nothing-given-is-dropped.md) |
 | 0069 | [An optional authenticated transport for the session protocol](docs/adr/0069-browser-transport.md) |
+| 0070 | [One session server per browser](docs/adr/0070-local-browser-client.md) |

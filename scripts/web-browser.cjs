@@ -1,0 +1,410 @@
+// Developer-only E2E. Node 24+, Playwright, and a local Chromium installation.
+// node scripts/web-browser.cjs PATH_TO_HEALIX [CAPTURE_DIRECTORY]
+const assert = require("node:assert/strict");
+const { execFileSync, spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
+const { randomUUID } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const { setTimeout: sleep } = require("node:timers/promises");
+const { chromium } = require("playwright");
+
+const executable = resolve(process.argv[2]);
+const captures = process.argv[3] && resolve(process.argv[3]);
+const root = fs.mkdtempSync(join(tmpdir(), "healix-browser-"));
+const home = join(root, "home");
+const cwd = join(root, "atlas");
+const script = join(root, "mock.json");
+const env = { HOME: root, USERPROFILE: root, HEALIX_HOME: home, PATH: process.env.PATH, LANG: "C.UTF-8" };
+const options = { cwd, env, stdio: ["ignore", "pipe", "pipe"] };
+const run = (...args) => JSON.parse(execFileSync(executable, ["--json", ...args], { ...options, timeout: 25000 }));
+const hostile =
+  '<script>window.injected=true</script><img src="https://outside.invalid/test" onerror="window.injected=true">[run](javascript:alert(1))';
+const fileName = "<img onerror=alert(42)>.txt";
+const answer =
+  "The cache was warm, but each refresh still downloaded the full manifest. I found two places to fix that.";
+const reply =
+  "The second request should reuse the ETag. When the server returns 304, keep the local index and skip the download.";
+const prompt = "Why is the package index still slow on a warm cache?";
+
+async function until(test, label) {
+  const deadline = Date.now() + 30000;
+  do {
+    if (await test()) return;
+    await sleep(80);
+  } while (Date.now() < deadline);
+  throw new Error("Timed out waiting for " + label);
+}
+
+function setup() {
+  fs.mkdirSync(join(home, "config"), { recursive: true });
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(
+    script,
+    JSON.stringify([
+      { system: "You name conversations", text: "Index refresh" },
+      { when: "warm cache", text: answer, linger_ms: 200 },
+      { when: "first change", text: reply },
+      { when: "unsafe output", text: hostile },
+      { when: "hold", until: "never", text: "Unexpected reply" },
+      {
+        when: "edit",
+        step: 0,
+        tool_calls: [{ name: "write", arguments: { path: fileName, content: "approved text" } }],
+      },
+      { when: "ask", step: 0, tool_calls: [{ name: "ask_user", arguments: { question: "Which color?" } }] },
+      { when: "plan", step: 0, tool_calls: [{ name: "plan_propose", arguments: { plan: "Read the manifest" } }] },
+      { text: "Finished reviewing." },
+    ]),
+  );
+  const healix = {
+    web: { enabled: true, port: 0 },
+    model: { provider: "mock", name: "mock" },
+    providers: { mock: { kind: "mock", models: ["mock"], script } },
+    agent: { auto_title: false },
+    policy: { approval_timeout_secs: 90 },
+  };
+  fs.writeFileSync(join(home, "config", "settings.json"), JSON.stringify({ healix }));
+}
+
+// Seed only the test daemon's private event log. Its real subscription delivers
+// the burst to the real page. No rendered rows or server responses are mocked.
+async function measure(page, db, id) {
+  const total = 10000;
+  await page.evaluate(() => {
+    const m = (window.meter = { frames: 0, worstMs: 0, start: performance.now() });
+    let last = m.start;
+    function tick(now) {
+      if (m.done) return;
+      m.frames++;
+      m.worstMs = Math.max(m.worstMs, now - last);
+      last = now;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  });
+  const insert = db.prepare(
+    "INSERT INTO session_events(at,session_id,kind,payload) VALUES(?,?,'message.assistant',?)",
+  );
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const at = new Date().toISOString();
+    for (let i = 1; i <= total; i++) insert.run(at, id, JSON.stringify({ text: "Batch event " + i }));
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  await page.waitForFunction(
+    (n) => document.querySelector("#feed").textContent.includes("Batch event " + n),
+    total,
+    { timeout: 60000 },
+  );
+  const metrics = await page.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const m = window.meter;
+    m.done = true;
+    return {
+      renderMs: Math.round(performance.now() - m.start),
+      frames: m.frames,
+      largestFrameGapMs: Math.round(m.worstMs),
+      retainedRows: document.querySelector("#feed").childElementCount,
+    };
+  });
+  console.log({ chromium: page.context().browser().version(), total, ...metrics });
+  assert.ok(metrics.frames > 1 && metrics.largestFrameGapMs < 2000, "UI stopped rendering during replay");
+}
+
+async function exercise() {
+  let browser, daemon, terminal, follow, db;
+  setup();
+  try {
+    daemon = spawn(executable, ["daemon", "run"], { ...options, stdio: "ignore" });
+    await until(() => {
+      assert.equal(daemon.exitCode, null, "Daemon exited before startup");
+      try {
+        return run("web", "status").state === "on";
+      } catch {
+        return false;
+      }
+    }, "web listener");
+    // A real terminal bridge holds one session while a browser joins it.
+    terminal = spawn(executable, ["bridge", "--stdio"], { ...options, stdio: ["pipe", "pipe", "ignore"] });
+    const lines = createInterface({ input: terminal.stdout })[Symbol.asyncIterator]();
+    assert.ok(!JSON.parse((await lines.next()).value).error);
+    let id = 0;
+    const rpc = async (method, params) => {
+      const msg = { jsonrpc: "2.0", id: ++id, method, params: { ...params, request_id: randomUUID() } };
+      terminal.stdin.write(JSON.stringify(msg) + "\n");
+      const reply = JSON.parse((await lines.next()).value);
+      assert.equal(reply.id, id);
+      assert.ok(!reply.error, method + " failed");
+      return reply.result;
+    };
+    await rpc("hello", { protocol: 1, protocol_min: 1, role: "operator", client: { name: "Terminal" } });
+    const demo = await rpc("session.create", { name: "release-notes", cwd });
+    await rpc("session.create", { name: "migration-plan", cwd, planning: true });
+    await rpc("session.create", { name: "retry-policy", cwd });
+    const attached = await rpc("session.attach", { session: demo.id, mode: "interactive" });
+    assert.equal(attached.mode, "interactive");
+    await rpc("task.submit", { session: demo.id, prompt: "Review the changelog." });
+    db = new DatabaseSync(join(home, "data", "healix.db"), { timeout: 3000 });
+    await until(
+      () => db.prepare("SELECT state FROM agent_tasks WHERE session_id=?").get(demo.id)?.state === "completed",
+      "terminal task",
+    );
+    const { url, code } = run("web", "login");
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM || "/usr/bin/chromium" });
+    const page = await browser.newPage({ viewport: { width: 1340, height: 860 }, locale: "en-US" });
+    page.setDefaultTimeout(15000);
+    const unexpected = [];
+    await page.route("**/*", (route) => {
+      const dest = new URL(route.request().url());
+      if (dest.origin === url) return route.continue();
+      unexpected.push(dest.hostname);
+      return route.abort();
+    });
+    page.on("pageerror", (err) => unexpected.push(err.name));
+    page.on("dialog", async (d) => {
+      if (d.type() !== "confirm") unexpected.push(d.type());
+      await d.accept();
+    });
+    // Observe the original browser's live socket so we can close it mid-approval.
+    await page.addInitScript(() => {
+      window.submits = 0;
+      window.streamed = 0;
+      window.decisions = 0;
+      window.subscriptions = 0;
+      window.WebSocket = class extends WebSocket {
+        constructor(...args) {
+          super(...args);
+          window.connection = this;
+          this.addEventListener("message", ({ data }) => {
+            if (JSON.parse(data).params?.event?.kind === "message.delta") window.streamed++;
+          });
+        }
+        send(data) {
+          const { method } = JSON.parse(data);
+          if (method === "task.submit") window.submits++;
+          if (method === "approval.resolve") window.decisions++;
+          if (method === "event.subscribe") window.subscriptions++;
+          super.send(data);
+        }
+      };
+    });
+    const response = await page.goto(url);
+    assert.equal(response.status(), 200, "The gateway must include an offline browser client");
+    await page.locator("#code").fill(code);
+    await page.locator("#code").press("Enter");
+    await page.locator("#new").waitFor();
+    const promptBox = page.locator("#prompt");
+    const session = (name) => page.locator(".session").filter({ hasText: name }).first();
+    const show = (text) => page.locator("#feed").getByText(text, { exact: false }).first().waitFor();
+    const ready = () => page.waitForFunction(() => !document.querySelector("#prompt").disabled);
+    const send = async (value) => {
+      await ready();
+      await promptBox.fill(value);
+      await page.locator("#send").click();
+    };
+    const state = (id, text, expected = "completed") =>
+      until(
+        () =>
+          db
+            .prepare(
+              "SELECT state FROM agent_tasks WHERE session_id=? AND prompt=? ORDER BY created_at DESC LIMIT 1",
+            )
+            .get(id, text)?.state === expected,
+        expected + " state for " + text,
+      );
+    await session("release-notes").click();
+    await show("Review the changelog.");
+    await page.locator("#take").waitFor();
+    assert.ok(await promptBox.isDisabled());
+    await page.locator("#take").click();
+    await ready();
+    await send("Check the release date.");
+    await state(demo.id, "Check the release date.");
+    const history = await rpc("session.attach", { session: demo.id, mode: "read_only", tail: 100 });
+    assert.ok(
+      history.events.some((e) => e.kind === "message.user" && e.payload.text === "Check the release date."),
+    );
+
+    await page.locator("#new").click();
+    await page.locator("#sessionName").fill("index-refresh");
+    await page.locator("#cwd").fill(cwd);
+    await page.locator("#cwd").press("Enter");
+    await session("index-refresh").waitFor();
+    await ready();
+    const active = run("session", "list").find((s) => s.name === "index-refresh");
+    assert.ok(active);
+    let screen = "";
+    follow = spawn(executable, ["--json", "attach", "index-refresh", "--follow"], options);
+    follow.stdout.on("data", (data) => {
+      screen += data;
+    });
+    await until(() => screen.includes("client.attached"), "terminal following the browser session");
+    assert.ok(await page.locator("#model").textContent());
+    assert.ok(await page.locator("#permission").textContent());
+    const initial = await page.evaluate(() => window.submits);
+    await promptBox.fill("한글");
+    await promptBox.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }));
+      el.dispatchEvent(new CompositionEvent("compositionend", { data: "글", bubbles: true }));
+    });
+    assert.equal(await page.evaluate(() => window.submits), initial);
+    assert.equal(await promptBox.inputValue(), "한글");
+    await send(prompt);
+    await show(answer);
+    await state(active.id, prompt);
+    await until(() => screen.includes(answer), "web reply in the terminal");
+    assert.ok(await page.evaluate(() => window.streamed > 0));
+    const next = "What would be your first change?";
+    await promptBox.fill(next);
+    await promptBox.press("Enter");
+    await state(active.id, next);
+    await show(reply);
+    await page.locator("#stop").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => /[1-9]/.test(document.querySelector("#usage").textContent));
+    await page.locator("#title").click();
+    if (captures) {
+      fs.mkdirSync(captures, { recursive: true });
+      await page.screenshot({ path: join(captures, "desktop.png"), animations: "disabled" });
+    }
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.locator("#theme").click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+    await page.locator("#language").click();
+    await page.waitForFunction(() => document.documentElement.lang.startsWith("ko"));
+    await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
+    await page.locator("#menu").click();
+    await page.locator("#close").click();
+    await page.locator("#scroll").evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    if (captures) await page.screenshot({ path: join(captures, "mobile.png"), animations: "disabled" });
+    await page.locator("#theme").click();
+    await page.locator("#language").click();
+    await page.setViewportSize({ width: 1340, height: 860 });
+    console.log("Login, terminal control, bidirectional chat, streaming, IME, language and mobile layout passed.");
+
+    await send("unsafe output");
+    await show("javascript:alert(1)");
+    await state(active.id, "unsafe output");
+    const decision = page.locator("#decision");
+    const approve = page.locator("#approve");
+    const deny = page.locator("#deny");
+    await send("edit once");
+    await deny.waitFor();
+    const summary = await decision.textContent();
+    for (const detail of [
+      "write",
+      fileName,
+      "approved text",
+      "Host",
+      "Session",
+      "index-refresh",
+      "Risk",
+      "Reason",
+    ]) {
+      assert.ok(summary.includes(detail), "Missing approval detail: " + detail);
+    }
+    assert.match(summary, /R[0-5]/);
+    const beforeReconnect = await page.evaluate(() => window.subscriptions);
+    const counts = await page.evaluate(() => [window.submits, window.decisions]);
+    // Capture the disconnected state in the actual close event, before
+    // automatic reconnection can race later Playwright calls.
+    const disconnected = await page.evaluate(() => new Promise(resolve => {
+      const ws = window.connection;
+      ws.addEventListener("close", () => {
+        const approval = document.querySelector("#approve");
+        const notice = document.querySelector("#notice");
+        resolve({
+          stale: !notice.hidden && notice.textContent.includes("Connection lost"),
+          input: document.querySelector("#prompt").disabled,
+          send: document.querySelector("#send").disabled,
+          approval: !approval || approval.disabled || !approval.checkVisibility(),
+        });
+      }, { once: true });
+      ws.close();
+    }));
+    assert.deepEqual(disconnected, { stale: true, input: true, send: true, approval: true });
+    await page.waitForFunction(n => window.connection.readyState === WebSocket.OPEN && window.subscriptions > n, beforeReconnect);
+    await until(
+      async () => (await page.locator("#take").isVisible()) || (await deny.isVisible()),
+      "session reattached",
+    );
+    if (await page.locator("#take").isVisible()) await page.locator("#take").click();
+    await deny.waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.submits, window.decisions]), counts);
+    await deny.click();
+    await state(active.id, "edit once");
+    assert.equal(fs.existsSync(join(cwd, fileName)), false);
+    await send("edit again");
+    await approve.waitFor();
+    const confirmation = decision.locator("input");
+    if (await confirmation.isVisible()) {
+      assert.ok(await approve.isDisabled());
+      await confirmation.fill(await page.locator("#host").textContent());
+    }
+    await approve.click();
+    await state(active.id, "edit again");
+    assert.equal(fs.readFileSync(join(cwd, fileName), "utf8"), "approved text");
+    await page.locator("#changes").click();
+    await page.locator("#diff").getByText(fileName, { exact: false }).first().waitFor();
+    assert.ok((await page.locator("#diff").textContent()).includes("approved text"));
+    assert.equal(await page.locator("#feed script,#feed img,#feed a,#diff img,#decision img").count(), 0);
+    assert.equal(await page.evaluate(() => window.injected), undefined);
+    await page.keyboard.press("Escape");
+    await send("ask");
+    await page.locator("#answer").fill("Blue");
+    await page.locator("#answer").press("Enter");
+    await state(active.id, "ask");
+    await send("hold");
+    await state(active.id, "hold", "running");
+    await page.locator("#stop").click();
+    await state(active.id, "hold", "cancelled");
+    await session("migration-plan").click();
+    await page.waitForFunction(() => document.querySelector("#title").textContent.includes("migration-plan"));
+    await send("plan");
+    await decision.getByText("Read the manifest", { exact: false }).first().waitFor();
+    await deny.click();
+    await state(run("session", "list").find((s) => s.name === "migration-plan").id, "plan");
+    console.log(
+      "Offline controls, reconnect, decisions, hostile text, file diff, question, interruption and plan passed.",
+    );
+
+    const series = run("session", "list").find((s) => s.name === "retry-policy");
+    await session("retry-policy").click();
+    await page.waitForFunction(() => document.querySelector("#title").textContent.includes("retry-policy"));
+    await ready();
+    await measure(page, db, series.id);
+    assert.deepEqual(unexpected, []);
+    assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+    await page.locator("#logout").click();
+    await page.locator("#login").waitFor();
+    assert.equal((await page.context().cookies()).length, 0);
+    console.log("Logout and storage checks passed.");
+  } finally {
+    db?.close();
+    follow?.kill();
+    terminal?.kill();
+    await browser?.close();
+    if (daemon?.exitCode === null && !daemon.signalCode) {
+      const closed = once(daemon, "close");
+      daemon.kill();
+      await closed;
+    }
+  }
+}
+
+exercise()
+  .finally(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
+  .catch((error) => {
+    console.error(error.stack.replace(/[0-9a-f]{64}/gi, "[redacted]"));
+    process.exitCode = 1;
+  });
