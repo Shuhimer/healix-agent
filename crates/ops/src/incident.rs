@@ -462,6 +462,9 @@ impl Ops {
             session = None;
         }
         if !asked {
+            if self.disk_critical() {
+                bail!(Said::new("e.the_daemon_is_busy"));
+            }
             if host.busy() {
                 bail!(Said::new("e.the_daemon_is_short_of_memory_or"));
             }

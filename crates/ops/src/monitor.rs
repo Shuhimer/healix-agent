@@ -676,6 +676,11 @@ impl Ops {
             }
             let limit = Duration::from_secs(w.spec.timeout_secs);
             let o = if let Check::Agent { prompt, cwd } = &w.spec.check {
+                // A deferred check is neither a failure nor a recovery.
+                if self.disk_critical() {
+                    rhythm.looked(began, Utc::now());
+                    continue;
+                }
                 let (p, c) = (prompt.clone(), cwd.clone());
                 tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
             } else {
