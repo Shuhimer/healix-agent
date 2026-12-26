@@ -414,7 +414,9 @@ starts a fresh session on the next run and leaves the earlier conversation
 intact. Use `--session NAME` to continue a specific session instead.
 
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
-starts an agent session on the incident. More in [operations](../operations/README.md).
+starts an agent session on the incident. A problem that lasts is investigated again
+only when it gets worse or after growing pauses, at most five times. P0 and P1 are
+repeated until you run `healix incident ack ID`. More in [operations](../operations/README.md).
 
 ### Hooks
 

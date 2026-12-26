@@ -1,5 +1,5 @@
 //! Long-running background processes started by the agent.
-use crate::exec::ExecSpec;
+use crate::exec::{ExecSpec, whole};
 use anyhow::{Result, bail};
 use healix_core::i18n::Said;
 use healix_core::text;
@@ -91,10 +91,8 @@ impl ProcessManager {
         };
         let info = entry.info(&id);
         let mut map = self.map();
-        let finished: Vec<String> =
-            map.iter().filter(|(_, e)| e.done.borrow().is_some()).map(|(k, _)| k.clone()).collect();
-        if finished.len() >= KEEP_FINISHED {
-            map.remove(&finished[0]);
+        if let Some(old) = oldest_finished(&map, KEEP_FINISHED) {
+            map.remove(&old);
         }
         map.insert(id, entry);
         Ok(info)
@@ -122,13 +120,16 @@ impl ProcessManager {
         let o = e.output.lock().unwrap_or_else(|e| e.into_inner());
         let start = o.total - o.buf.len() as u64;
         let skip = since.saturating_sub(start).min(o.buf.len() as u64) as usize;
-        let bytes: Vec<u8> = o.buf.iter().skip(skip).copied().collect();
+        let mut bytes: Vec<u8> = o.buf.iter().skip(skip).copied().collect();
         let fallback = crate::sys::legacy_encoding_label().and_then(|l| text::Encoding::for_label(l.as_bytes()));
+        // The rest of a character may still come, and belongs to the next read.
+        let held = if e.done.borrow().is_none() { bytes.len() - whole(&bytes, fallback) } else { 0 };
+        bytes.truncate(bytes.len() - held);
         let mut s = text::decode(&bytes, "auto", fallback);
         if since < start {
             s.insert_str(0, &format!("[... {} earlier bytes discarded ...]\n", start - since));
         }
-        Ok((s, o.total))
+        Ok((s, o.total - held as u64))
     }
 
     pub async fn write_stdin(&self, id: &str, input: &str) -> Result<()> {
@@ -177,6 +178,14 @@ impl Drop for ProcessManager {
             }
         }
     }
+}
+
+/// The first to go if at least `keep` have ended. The order of their names is
+/// not that of their numbers.
+fn oldest_finished(map: &BTreeMap<String, Entry>, keep: usize) -> Option<String> {
+    let done: Vec<&String> = map.iter().filter(|(_, e)| e.done.borrow().is_some()).map(|(k, _)| k).collect();
+    let number = |id: &&&String| id.trim_start_matches("proc_").parse::<u32>().unwrap_or(0);
+    done.iter().min_by_key(number).filter(|_| done.len() >= keep).map(|id| id.to_string())
 }
 
 impl Entry {
@@ -244,6 +253,44 @@ mod tests {
         let s = pm.stop(&p.id).await.unwrap();
         assert!(!s.running);
         assert!(pm.status("proc_999").is_err());
+    }
+
+    #[test]
+    fn the_oldest_goes_first_and_characters_stay_whole() {
+        let out = |b: &[u8]| Output { buf: b.iter().copied().collect(), total: b.len() as u64 };
+        let entry = |b: &[u8], running: bool| {
+            let (tx, done) = watch::channel((!running).then_some(Some(0)));
+            std::mem::forget(tx);
+            let output = Arc::new(Mutex::new(out(b)));
+            let (command, owner) = (String::new(), String::new());
+            Entry {
+                command,
+                owner,
+                pid: 0,
+                started: Instant::now(),
+                output,
+                done,
+                stop: Default::default(),
+                stdin: Default::default(),
+            }
+        };
+        let pm = ProcessManager::default();
+        for n in [2, 9, 10, 100] {
+            pm.map().insert(format!("proc_{n}"), entry(b"", n == 2));
+        }
+        assert_eq!(oldest_finished(&pm.map(), 3).as_deref(), Some("proc_9"));
+        assert_eq!(oldest_finished(&pm.map(), 4), None);
+        let bytes = "가나".as_bytes();
+        pm.map().insert("proc_3".into(), entry(&bytes[..4], true));
+        let (s, at) = pm.output("proc_3", 0).unwrap();
+        assert_eq!((s.as_str(), at), ("가", 3));
+        *pm.map()["proc_3"].output.lock().unwrap() = out(bytes);
+        assert_eq!(pm.output("proc_3", at).unwrap(), ("나".into(), 6));
+        // Nothing more comes, so the rest is shown as it is.
+        pm.map().insert("proc_4".into(), entry(&bytes[..4], false));
+        assert_eq!(pm.output("proc_4", 3).unwrap().1, 4);
+        pm.map().remove("proc_2");
+        pm.map().clear();
     }
 
     #[cfg(unix)]

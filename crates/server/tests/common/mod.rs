@@ -7,7 +7,7 @@ use healix_core::{Config, Paths, new_id};
 use healix_server::{Mode, Options, Server};
 use healix_storage::Db;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,11 +54,14 @@ impl Host {
         Paths::under(&self.dir.path().join("home"))
     }
     pub async fn start(&self, mode: Mode) -> Arc<Server> {
+        self.start_in(Options { mode, safe_mode: false }).await
+    }
+    pub async fn start_in(&self, opts: Options) -> Arc<Server> {
         let paths = self.paths();
         paths.ensure().unwrap();
         let db = Db::open(&paths.database()).unwrap();
         let rt = Runtime::new(self.config.clone(), paths, db).unwrap();
-        Server::start(rt, Options { mode, safe_mode: false }).await.unwrap()
+        Server::start(rt, opts).await.unwrap()
     }
 }
 
@@ -118,4 +121,27 @@ pub fn code_of(r: Result<Value, RpcError>) -> i32 {
 }
 pub fn request_id() -> String {
     new_id("req")
+}
+
+/// Copy of the database as a killed process would leave it.
+pub async fn crash(h: &Host, s: Arc<Server>) {
+    let image = h.dir.path().join("image.db");
+    s.rt.db.backup(&image).unwrap();
+    s.shutdown().await;
+    drop(s);
+    let db = h.paths().database();
+    for ext in ["", "-wal", "-shm"] {
+        // Windows refuses while the old server still has the file open, and a
+        // log left behind would tell the new one what happened after the crash.
+        let f = format!("{}{ext}", db.display());
+        for _ in 0..200 {
+            let _ = std::fs::remove_file(&f);
+            if !Path::new(&f).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!Path::new(&f).exists(), "{f} is still in use");
+    }
+    std::fs::copy(image, db).unwrap();
 }

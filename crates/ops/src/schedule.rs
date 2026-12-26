@@ -1,5 +1,5 @@
 //! Work at given times.
-use crate::{Ops, Prompt, notify, text};
+use crate::{Ops, Prompt, lock, notify, text};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use healix_agent::sandbox::Origin;
@@ -345,6 +345,7 @@ impl Ops {
             }
         };
         let run = new_id("run");
+        let own = self.own(&run);
         let claim = self.rt.db.tx(|c| {
             // A schedule may have been edited, disabled or claimed since the scan.
             let changed = c.execute(
@@ -387,7 +388,10 @@ impl Ops {
             Claim::Start => {
                 let me = self.me.upgrade().context("shutting down")?;
                 let sid = id.to_owned();
-                tokio::spawn(async move { me.execute_run(&s, &sid, &run, 1).await });
+                tokio::spawn(async move {
+                    let _own = own;
+                    me.execute_run(&s, &sid, &run, 1).await
+                });
             }
         }
         self.schedule_changed(id, "schedule.updated", "", "")?;
@@ -397,6 +401,7 @@ impl Ops {
     /// `None` if the previous run is still active.
     fn start_run(&self, r: &Value, due: DateTime<Utc>) -> Result<Option<Value>> {
         let (sid, id) = (text(r, "id").to_string(), new_id("run"));
+        let own = self.own(&id);
         let n = self.rt.db.exec(
             "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,started_at)
              SELECT ?1,?2,?3,'running',?4 WHERE NOT EXISTS (SELECT 1 FROM schedule_runs WHERE schedule_id=?2 AND status='running')",
@@ -408,7 +413,10 @@ impl Ops {
         let s: Spec = serde_json::from_value(r["spec"].clone())?;
         let me = self.me.upgrade().context("shutting down")?;
         let run = id.clone();
-        tokio::spawn(async move { me.execute_run(&s, &sid, &run, 1).await });
+        tokio::spawn(async move {
+            let _own = own;
+            me.execute_run(&s, &sid, &run, 1).await
+        });
         Ok(Some(json!({"id": id, "schedule": r["name"], "status": "running"})))
     }
 
@@ -436,12 +444,19 @@ impl Ops {
             Err(e) => ("failed", format!("{e:#}")),
         };
         let detail = healix_core::redact::redact(&tx::truncate_middle(&detail, 2000).0);
-        let r = self.rt.db.exec(
-            "UPDATE schedule_runs SET status=?2, detail=?3, finished_at=?4 WHERE id=?1",
-            params![run, status, detail, now()],
-        );
-        if let Err(e) = r {
-            tracing::error!("{e:#}");
+        // While it counts as running, no other run of the schedule starts.
+        let end = now();
+        let mut wait = Duration::from_secs(1);
+        let store = || {
+            self.rt.db.exec(
+                "UPDATE schedule_runs SET status=?2, detail=?3, finished_at=?4 WHERE id=?1",
+                params![run, status, detail, end],
+            )
+        };
+        while let Err(e) = store() {
+            tracing::error!(run, "the end of a run cannot be stored: {e:#}");
+            tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = self.stop.cancelled() => return }
+            wait = (wait * 2).min(Duration::from_secs(60));
         }
         if matches!(status, "failed" | "interrupted") {
             self.notify(notify::Message {
@@ -516,12 +531,21 @@ impl Ops {
         }
     }
 
-    /// Runs that were active when the daemon ended.
+    /// While the result is held, a restarted engine leaves this run alone.
+    fn own(&self, run: &str) -> Own {
+        lock(&self.runs).insert(run.into());
+        Own(self.me.clone(), run.into())
+    }
+
+    /// Runs that were active when the daemon ended, or whose work here has.
     fn resume_runs(&self) -> Result<()> {
         for r in self.rt.db.rows(
             "SELECT r.*, s.spec FROM schedule_runs r JOIN schedules s ON s.id=r.schedule_id WHERE r.status='running'",
             [],
         )? {
+            if lock(&self.runs).contains(text(&r, "id")) {
+                continue;
+            }
             let s: Spec = serde_json::from_value(r["spec"].clone())?;
             if matches!(s.action, Action::Remediation { .. }) {
                 // Remediation has its own recovery; never start it again from here.
@@ -534,9 +558,22 @@ impl Ops {
             let me = self.me.upgrade().context("shutting down")?;
             let (sid, run) = (text(&r, "schedule_id").to_string(), text(&r, "id").to_string());
             let attempt = r["attempt"].as_u64().unwrap_or(1) as u32;
-            tokio::spawn(async move { me.execute_run(&s, &sid, &run, attempt).await });
+            let own = self.own(&run);
+            tokio::spawn(async move {
+                let _own = own;
+                me.execute_run(&s, &sid, &run, attempt).await
+            });
         }
         Ok(())
+    }
+}
+
+struct Own(std::sync::Weak<Ops>, String);
+impl Drop for Own {
+    fn drop(&mut self) {
+        if let Some(o) = self.0.upgrade() {
+            lock(&o.runs).remove(&self.1);
+        }
     }
 }
 

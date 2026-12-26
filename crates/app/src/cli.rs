@@ -467,7 +467,7 @@ pub enum DaemonCmd {
     /// End running tasks in a resumable state and stop
     Stop,
     Restart,
-    /// Exit status: 0 healthy, 1 not healthy (for example safe mode), 4 not running
+    /// Exit status: 0 healthy or not checked yet, 1 not healthy (for example safe mode), 4 not running
     Status {
         /// Only ask whether the daemon answers, in whatever condition; for liveness probes
         #[arg(long)]

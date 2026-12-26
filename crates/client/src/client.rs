@@ -4,10 +4,12 @@ use healix_core::i18n::Said;
 use healix_platform::ipc::Stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -20,15 +22,29 @@ const SUB_BUFFER: usize = 4096;
 /// whether a slow line still takes them.
 pub(crate) const PART: usize = 64 * 1024;
 
-/// How far the writing of long requests has come.
+/// What the line has carried: how far the writing of long requests has come,
+/// and all that has arrived.
 #[derive(Default)]
-struct Upload {
+struct Traffic {
+    /// Bytes of answers and events, also of one that is not complete.
+    received: AtomicU64,
     /// Parts that the line has taken.
     parts: AtomicU64,
     /// One is being written.
     writing: AtomicBool,
     /// Long requests without an answer.
     open: AtomicU64,
+}
+
+/// Counts what arrives.
+struct Counted<R>(R, Arc<Traffic>);
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.0).poll_read(cx, buf);
+        self.1.received.fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
@@ -39,7 +55,7 @@ pub struct Client {
     subs: Mutex<HashMap<String, mpsc::Sender<Event>>>,
     next: AtomicU64,
     closed: CancellationToken,
-    upload: Arc<Upload>,
+    traffic: Arc<Traffic>,
     pub hello: Hello,
 }
 
@@ -79,8 +95,8 @@ impl Client {
         let (out, mut rx) = mpsc::channel::<String>(256);
         let closed = CancellationToken::new();
         let done = closed.clone();
-        let upload = Arc::new(Upload::default());
-        let up = upload.clone();
+        let traffic = Arc::new(Traffic::default());
+        let up = traffic.clone();
         tokio::spawn(async move {
             while let Some(mut line) = tokio::select! { l = rx.recv() => l, _ = done.cancelled() => None } {
                 line.push('\n');
@@ -108,10 +124,10 @@ impl Client {
             subs: Default::default(),
             next: AtomicU64::new(1),
             closed,
-            upload,
+            traffic: traffic.clone(),
             hello: Hello::default(),
         };
-        let mut r = BufReader::new(r);
+        let mut r = BufReader::new(Counted(r, traffic));
         let params = json!({"protocol": PROTOCOL, "protocol_min": PROTOCOL_MIN, "role": me.role,
             "client": {"id": me.id, "name": me.name, "version": healix_core::brand::VERSION}});
         let _ = c.out.send(request(0, "hello", &params)).await;
@@ -183,8 +199,8 @@ impl Client {
             }
         }
         let long = u64::from(line.len() > PART);
-        self.upload.open.fetch_add(long, Ordering::Relaxed);
-        let _open = Open(&self.upload.open, long);
+        self.traffic.open.fetch_add(long, Ordering::Relaxed);
+        let _open = Open(&self.traffic.open, long);
         if self.closed.is_cancelled() || self.out.send(line).await.is_err() {
             lock(&self.pending).remove(&id);
             return Err(RpcError::lost());
@@ -216,11 +232,12 @@ impl Client {
         Ok(Subscription { id, rx })
     }
 
-    /// How many parts of long requests the line has taken, and whether it has
-    /// all of one whose answer is still to come.
-    pub(crate) fn uploaded(&self) -> (u64, bool) {
-        let (u, r) = (&self.upload, Ordering::Relaxed);
-        (u.parts.load(r), u.open.load(r) > 0 && !u.writing.load(r))
+    /// A number that grows as long as the line takes parts of long requests or
+    /// brings anything, and whether it has all of a long request whose answer
+    /// is still to come.
+    pub(crate) fn moved(&self) -> (u64, bool) {
+        let (t, r) = (&self.traffic, Ordering::Relaxed);
+        (t.parts.load(r) + t.received.load(r), t.open.load(r) > 0 && !t.writing.load(r))
     }
 
     pub fn is_closed(&self) -> bool {

@@ -128,12 +128,13 @@ pub struct Server {
     pub(crate) task_control: Mutex<()>,
     /// Orders dispatching decisions.
     pub(crate) dispatching: tokio::sync::Mutex<()>,
-    pub(crate) inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) inflight: Gates,
     usage: Mutex<UsageCache>,
     pub stop: CancellationToken,
     /// Set by the daemon while it uses too much memory: no new background work.
     pub under_pressure: AtomicBool,
     beat: Mutex<Instant>,
+    pub(crate) checked: Mutex<crate::rpc::Checked>,
     pub(crate) ops: std::sync::OnceLock<Arc<healix_ops::Ops>>,
 }
 
@@ -146,6 +147,9 @@ pub fn server_id(db: &Db) -> Result<String> {
     db.exec("INSERT OR IGNORE INTO kv VALUES('server_id',?1,?2)", params![new_id("srv"), now()])?;
     db.get("server_id")?.context("server identity")
 }
+
+/// Requests in progress by their id.
+pub(crate) type Gates = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 /// Parameters of `session.create`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -178,6 +182,15 @@ pub struct CreateSession {
     pub deny_tools: Option<Vec<String>>,
     pub token_budget: Option<u64>,
     pub notify: Option<bool>,
+}
+
+/// The id of the session that a request makes. It is also part of a path.
+fn session_of(request: &str) -> String {
+    let id = request.trim_start_matches("req_");
+    if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return format!("ses_{id}");
+    }
+    format!("ses_{}", &healix_core::sha256_hex(request)[..32])
 }
 
 impl Server {
@@ -213,6 +226,7 @@ impl Server {
             stop: CancellationToken::new(),
             under_pressure: Default::default(),
             beat: Mutex::new(Instant::now()),
+            checked: Default::default(),
             ops: Default::default(),
             rt,
         });
@@ -239,7 +253,7 @@ impl Server {
     }
 
     async fn housekeeping(self: Arc<Self>) {
-        let mut last_locks = Instant::now();
+        let mut last_locks = chrono::Utc::now();
         let mut last_recovery = Instant::now();
         // Not before clients are answered: a disk may keep it waiting.
         if self.mode == Mode::Daemon
@@ -255,18 +269,16 @@ impl Server {
             }
             *lock(&self.beat) = Instant::now();
             let r = async {
+                // First, and whatever else fails: others take what is not
+                // renewed. The time that a computer sleeps counts for them.
+                let since = (chrono::Utc::now() - last_locks).to_std().unwrap_or(LEASE);
+                if since > LEASE / 4 {
+                    self.renew()?;
+                    last_locks = chrono::Utc::now();
+                }
                 self.dispatch().await?;
                 self.expire_control();
                 self.record_processes()?;
-                if last_locks.elapsed() > LEASE / 4 {
-                    last_locks = Instant::now();
-                    let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
-                    held.extend(lock(&self.owned).iter().cloned());
-                    held.extend(lock(&self.reserved).iter().cloned());
-                    for id in held {
-                        self.rt.db.lock(&format!("session:{id}"), &self.owner(), LEASE)?;
-                    }
-                }
                 if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
                     last_recovery = Instant::now();
                     self.recover(None)?;
@@ -279,6 +291,31 @@ impl Server {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+    }
+
+    /// Hold on to the sessions of this process. One whose lease is gone was
+    /// held up for too long: another process may have dealt with its work.
+    pub(crate) fn renew(&self) -> Result<()> {
+        let mine = || {
+            let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
+            held.extend(lock(&self.owned).iter().cloned());
+            held
+        };
+        let mut held = mine();
+        held.extend(lock(&self.reserved).iter().cloned());
+        let keep = |id: &str| self.rt.db.renew(&format!("session:{id}"), &self.owner(), LEASE);
+        for id in held {
+            // Its work may have ended meanwhile, and let go of it.
+            if keep(&id)? || !mine().contains(&id) || keep(&id)? {
+                continue;
+            }
+            lock(&self.owned).remove(&id);
+            match lock(&self.running).get(&id) {
+                Some(r) => r.lost.cancel(),
+                None => tracing::warn!(session = %id, "another process has taken the session"),
+            }
+        }
+        Ok(())
     }
 
     /// Stop accepting work, end running tasks in a resumable state and stop
@@ -453,6 +490,15 @@ impl Server {
     }
 
     pub fn create_session(&self, p: CreateSession) -> Result<SessionInfo> {
+        // Derived from the request, so that a repeated request is one session.
+        let id = match &p.request_id {
+            Some(r) => session_of(r),
+            None => new_id("ses"),
+        };
+        if p.request_id.is_some() && self.rt.db.count("SELECT count(*) FROM sessions WHERE id=?1", [&id])? > 0 {
+            self.adopt(&id)?;
+            return self.rt.sessions.get(&id);
+        }
         let count = self.rt.db.count("SELECT count(*) FROM sessions WHERE status='active' AND kind<>'subagent'", [])?;
         let max = self.rt.config.limits.max_sessions;
         if count >= max as i64 && self.mode == Mode::Daemon {
@@ -495,19 +541,22 @@ impl Server {
         }
         let ws = self.session_dir(&p.workspace, &p.cwd)?;
         let ws = if p.worktree.is_empty() { ws } else { self.create_worktree(&ws, &p.worktree)? };
-        let info = self.rt.sessions.create_with(NewSession {
-            kind: kind.into(),
-            workspace: ws,
-            profile,
-            parent: None,
-            name: p.name,
-            description: p.description,
-            labels: p.labels,
-            preset: preset.into(),
-            settings,
-            incident: p.incident,
-            planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
-        })?;
+        let info = self.rt.sessions.create_as(
+            &id,
+            NewSession {
+                kind: kind.into(),
+                workspace: ws,
+                profile,
+                parent: None,
+                name: p.name,
+                description: p.description,
+                labels: p.labels,
+                preset: preset.into(),
+                settings,
+                incident: p.incident,
+                planning: p.planning.unwrap_or(kind == "chat" && !asked && self.rt.config.policy.plan),
+            },
+        )?;
         self.adopt(&info.id)?;
         self.hub.emit(&info.id, None, "session.created", self.summary(&info)?);
         Ok(info)

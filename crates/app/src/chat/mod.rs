@@ -1545,7 +1545,7 @@ impl Chat<'_> {
         tokio::spawn(async move {
             let work = async {
                 let path = std::path::absolute(&file)?;
-                let v = link.get("session.export", json!({"session": me})).await?;
+                let v = link.export(&me).await?;
                 let mut o = std::fs::OpenOptions::new();
                 // Never over something that is there.
                 o.write(true).create_new(true);

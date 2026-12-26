@@ -141,8 +141,10 @@ impl Server {
         let me: Weak<dyn Host> = Arc::downgrade(&(self.clone() as Arc<dyn Host>));
         let ops = Ops::new(self.rt.clone(), me, self.stop.child_token());
         // A standalone process can edit definitions; only the daemon acts on them.
-        if self.mode == Mode::Daemon && !self.safe_mode {
-            ops.run()?;
+        match self.mode {
+            Mode::Daemon if self.safe_mode => ops.run_safe()?,
+            Mode::Daemon => ops.run()?,
+            _ => {}
         }
         let _ = self.ops.set(ops);
         Ok(())

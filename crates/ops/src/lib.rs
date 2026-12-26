@@ -21,7 +21,7 @@ use healix_core::now;
 use healix_platform::sandbox::real;
 use healix_storage::rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -62,6 +62,8 @@ pub struct Prompt {
 
 /// Checks and short programs running at the same time.
 const MAX_CHECKS: usize = 16;
+/// In safe mode people are reminded that nothing is watched.
+const SAFE_MODE_AGAIN: Duration = Duration::from_secs(6 * 3600);
 
 pub struct Ops {
     pub rt: Arc<Runtime>,
@@ -73,6 +75,10 @@ pub struct Ops {
     outbox: Notify,
     /// When each service was last investigated.
     investigated: Mutex<HashMap<String, Instant>>,
+    /// Notifications whose outcome could not be stored.
+    held: Mutex<HashMap<String, notify::Held>>,
+    /// Runs of schedules that this process works on.
+    runs: Mutex<HashSet<String>>,
     /// What hooks have heard lately, by its key.
     told: Mutex<HashMap<String, Instant>>,
     stop: CancellationToken,
@@ -140,6 +146,8 @@ impl Ops {
             changed: Notify::new(),
             outbox: Notify::new(),
             investigated: Default::default(),
+            held: Default::default(),
+            runs: Default::default(),
             told: Default::default(),
             stop,
             active: Default::default(),
@@ -152,13 +160,23 @@ impl Ops {
     pub fn run(&self) -> Result<()> {
         self.active.store(true, Ordering::Relaxed);
         self.recover_remediation()?;
-        let me = self.me.upgrade().context("shutting down")?;
-        for (name, engine) in [
+        self.supervised(&[
             ("monitors", Engine::Monitors),
             ("schedules", Engine::Schedules),
             ("notifications", Engine::Notifications),
             ("upkeep", Engine::Upkeep),
-        ] {
+        ])
+    }
+
+    /// In safe mode: nothing is looked at, repaired or started, but people hear
+    /// of it, and of what they have not taken yet.
+    pub fn run_safe(&self) -> Result<()> {
+        self.supervised(&[("notifications", Engine::Notifications), ("alarms", Engine::Alarms)])
+    }
+
+    fn supervised(&self, engines: &[(&'static str, Engine)]) -> Result<()> {
+        let me = self.me.upgrade().context("shutting down")?;
+        for (name, engine) in engines.iter().copied() {
             let me = me.clone();
             tokio::spawn(async move { me.supervise(name, engine).await });
         }
@@ -177,6 +195,7 @@ impl Ops {
                     Engine::Schedules => me.schedule_engine().await,
                     Engine::Notifications => me.notification_engine().await,
                     Engine::Upkeep => me.upkeep().await,
+                    Engine::Alarms => me.alarms().await,
                 }
             })
             .await;
@@ -207,33 +226,76 @@ impl Ops {
         self.host.upgrade().context("shutting down")
     }
 
-    /// Resource history, retention and escalation.
+    /// Say that nothing is watched, and say it again while that lasts.
+    async fn alarms(self: Arc<Self>) -> Result<()> {
+        let mut told: Option<Instant> = None;
+        loop {
+            if told.is_none_or(|t| t.elapsed() > SAFE_MODE_AGAIN) {
+                let l = self.rt.config.language.notification();
+                self.notify(notify::Message {
+                    severity: "P1",
+                    title: ("notify.safe_mode", vec![]),
+                    body: l.t("notify.safe_mode_body"),
+                    dedup: "safe_mode".into(),
+                    ..Default::default()
+                });
+                told = Some(Instant::now());
+            }
+            if let Err(e) = self.escalate() {
+                tracing::error!("alarms that nobody takes: {e:#}");
+            }
+            tokio::select! { _ = tokio::time::sleep(Duration::from_secs(60)) => {}, _ = self.stop.cancelled() => return Ok(()) }
+        }
+    }
+
+    /// Resource history, retention and escalation. Each does its part although
+    /// another one cannot.
     async fn upkeep(self: Arc<Self>) -> Result<()> {
         let mut sampler = healix_platform::host::Sampler::new()?;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut cleaned: Option<Instant> = None;
+        // When old data is removed next. After an error it is tried sooner.
+        let mut clean = Instant::now();
         loop {
             tokio::select! { _ = tick.tick() => {}, _ = self.stop.cancelled() => return Ok(()) }
+            if let Err(e) = self.escalate() {
+                tracing::error!("alarms that nobody takes: {e:#}");
+            }
+            if Instant::now() >= clean {
+                let hours = if self.clean().await { 24 } else { 1 };
+                clean = Instant::now() + Duration::from_secs(hours * 3600);
+            }
             let u = sampler.usage();
-            self.rt.db.exec(
+            let stored = self.rt.db.exec(
                 "INSERT OR REPLACE INTO samples VALUES(?1,?2,?3,?4,?5)",
                 params![now(), u.cpu_percent, u.memory_percent, u.disk_percent, sampler.own_rss_mb() as f64],
-            )?;
-            self.escalate()?;
-            if cleaned.is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 3600)) {
-                cleaned = Some(Instant::now());
-                let s = self.rt.config.storage.clone();
-                let r =
-                    self.rt.db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days)?;
-                tracing::info!("old records removed: {r}");
-                let dir = self.rt.paths.artifacts();
-                tokio::task::spawn_blocking(move || quota(&dir, s.artifact_quota_mb * 1024 * 1024)).await?;
-                if let Err(e) = self.learn() {
-                    tracing::warn!("learning: {e:#}");
-                }
+            );
+            if let Err(e) = stored {
+                tracing::error!("the use of resources cannot be stored: {e:#}");
+                // Perhaps the disk is full.
+                clean = clean.min(Instant::now() + Duration::from_secs(3600));
             }
         }
+    }
+
+    /// Remove what is old. The files come first: they make room without needing
+    /// any. True if all of it was possible.
+    async fn clean(&self) -> bool {
+        let s = self.rt.config.storage.clone();
+        let dir = self.rt.paths.artifacts();
+        let files = tokio::task::spawn_blocking(move || quota(&dir, s.artifact_quota_mb * 1024 * 1024)).await;
+        if let Err(e) = &files {
+            tracing::error!("removing old artifacts: {e}");
+        }
+        let old = self.rt.db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days);
+        match &old {
+            Ok(r) => tracing::info!("old records removed: {r}"),
+            Err(e) => tracing::error!("removing old records: {e:#}"),
+        }
+        if let Err(e) = self.learn() {
+            tracing::warn!("learning: {e:#}");
+        }
+        files.is_ok() && old.is_ok()
     }
 
     /// One of several rows named by id, end of id, or name.
@@ -242,8 +304,12 @@ impl Ops {
             bail!(Said::new("e.say_which_one"));
         }
         let by_name = if matches!(table, "incidents" | "reports") { "" } else { " OR name=?1" };
-        let sql = format!("SELECT * FROM {table} WHERE id=?1{by_name} OR (length(?1)>=4 AND id LIKE '%'||?1) LIMIT 2");
-        let mut v = self.rt.db.rows(&sql, [key])?;
+        let find = |which: &str| self.rt.db.rows(&format!("SELECT * FROM {table} WHERE {which} LIMIT 2"), [key]);
+        // What is exact goes first, and finds it without a look at every row.
+        let mut v = find("id=?1")?;
+        if v.is_empty() {
+            v = find(&format!("0{by_name} OR (length(?1)>=4 AND id LIKE '%'||?1)"))?;
+        }
         match v.len() {
             1 => Ok(v.remove(0)),
             0 => bail!(
@@ -360,6 +426,7 @@ enum Engine {
     Schedules,
     Notifications,
     Upkeep,
+    Alarms,
 }
 
 /// Delete the oldest files until the directory is within its limit.

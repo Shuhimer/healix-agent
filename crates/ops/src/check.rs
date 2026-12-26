@@ -280,7 +280,9 @@ impl Check {
                 Lines(out)
             }
             Self::Log { path } => {
-                let (p, mut s) = (path.clone(), state["log"].take());
+                // The old position stays if this does not work: whatever is
+                // written meanwhile has not been seen yet.
+                let (p, mut s) = (path.clone(), state["log"].clone());
                 let (lines, s) = tokio::task::spawn_blocking(move || tail(&p, &mut s).map(|l| (l, s))).await??;
                 state["log"] = s;
                 Lines(lines)

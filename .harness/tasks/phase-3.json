@@ -37,5 +37,77 @@
       "Local Linux x86_64: scheduled_prompts_follow failed on 8d5523d with identical session IDs and passed after isolation. upgrade_preserves_only passed with bundled SQLite.",
       "Linux x86_64, Rust 1.97.0: healix-ops engine tests for atomic claims, missed runs and prompt restart passed with local SQLite and a fake host"
     ]
+  },
+  {
+    "id": "O-02",
+    "title": "Weeks without anybody: alarms, recovery and limits that hold",
+    "description": "What goes wrong between two parts of the daemon when nobody watches. States, orders of events and decisions are in ADR 61.",
+    "phase": 3,
+    "priority": "P0",
+    "dependencies": [
+      "O-01"
+    ],
+    "acceptance": [
+      "A request whose end is unknown is never done twice, and says so",
+      "P0 to P2 are tried for a day and then take another channel, without a circle; P0 and P1 are repeated until acknowledged and not doubled by a restart",
+      "A lasting problem is investigated a few times at most, and its incident is never lost",
+      "Safe mode starts no work, delivers messages and says at once that nothing is watched",
+      "Restarts in order and pauses use up neither recoveries nor retries",
+      "No answer above the limit of the protocol ends a connection, and a large conversation can be exported",
+      "A probe asks only for life; integrity is looked at rarely and keeps nobody waiting",
+      "A session that stays loses only finished work and messages that nobody sees"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/unattended.rs::in_safe_mode_people_are_told_and_nothing_starts",
+      "crates/server/tests/unattended.rs::asking_for_the_health_does_not_read_the_whole_database_each_time",
+      "crates/server/tests/unattended.rs::opening_a_session_reads_only_what_is_new",
+      "crates/server/tests/unattended.rs::a_large_conversation_can_be_exported",
+      "crates/server/tests/unattended.rs::a_change_whose_end_is_unknown_is_not_done_again",
+      "crates/server/tests/unattended.rs::what_can_be_repeated_safely_is_and_leaves_nothing_twice",
+      "crates/server/tests/unattended.rs::an_answer_that_cannot_be_kept_still_arrives",
+      "crates/server/tests/tasks.rs::restarts_and_pauses_use_up_neither_recoveries_nor_retries",
+      "crates/server/src/tasks.rs::a_session_that_another_process_took_is_let_go",
+      "crates/ops/tests/engine.rs::an_alarm_outlasts_an_outage_and_then_takes_another_way",
+      "crates/ops/tests/engine.rs::an_alarm_nobody_takes_is_repeated_but_not_by_a_restart",
+      "crates/ops/tests/engine.rs::a_lasting_problem_is_investigated_with_growing_pauses",
+      "crates/client/src/link.rs::an_answer_that_is_too_large_is_not_asked_for_for_ever",
+      "crates/client/src/link.rs::outages_with_good_connections_between_do_not_add_up",
+      "crates/server/tests/unattended.rs::an_export_in_pages_mixes_nothing",
+      "crates/server/tests/unattended.rs::a_database_that_nobody_has_checked_is_not_called_healthy",
+      "crates/server/tests/unattended.rs::a_session_that_is_none_is_answered_and_makes_none",
+      "crates/server/src/rpc.rs::a_handler_that_panics_answers_and_leaves_nothing_behind",
+      "crates/server/src/rpc.rs::a_check_that_fails_is_done_again_and_not_called_healthy",
+      "crates/ops/tests/engine.rs::a_channel_that_never_answers_holds_up_only_itself",
+      "crates/ops/tests/engine.rs::a_channel_that_fails_is_tried_with_one_message_and_then_takes_all",
+      "crates/ops/tests/engine.rs::all_that_waited_too_long_for_a_channel_take_another_way_together",
+      "crates/storage/src/lib.rs::retention_inside_a_session_leaves_its_transcript_readable",
+      "crates/client/src/link.rs::a_daemon_that_hangs_up_after_the_greeting_is_not_stormed",
+      "crates/storage/src/lib.rs::retention_shortens_a_session_that_stays_but_nothing_that_is_seen",
+      "crates/app/tests/operations.rs::a_probe_asks_only_whether_the_daemon_lives"
+    ],
+    "verify": [
+      "cargo xtask test-operations",
+      "cargo xtask test-recovery",
+      "cargo test -p healix-server --test unattended"
+    ],
+    "files": [
+      "crates/ops",
+      "crates/server",
+      "crates/client",
+      "crates/platform/src/exec.rs",
+      "crates/platform/src/process.rs",
+      "crates/storage/src/migrations/014_unattended.sql"
+    ],
+    "limitations": [
+      "Safe mode does not end by itself",
+      "Messages of a session that is used for years are kept, because history shows them",
+      "Not run on Windows or macOS; a real sleep of the computer and real channels were not tested"
+    ],
+    "evidence": [
+      "Local Linux x86_64 (2026-12-25): tests of healix-core, -storage, -platform, -client, -providers, -ops, -server, -tui and healix passed. After the merge of c79d9f8 also those of healix-agent; hooks.rs::what_is_unchanged_goes_on, which had failed rarely because random ids could contain `bbb`, now looks for more than that",
+      "Local Linux x86_64: each fault was seen in a failing test before it was mended, except for the tests of the first health request, `--alive`, opening a session, a panicking handler, a failed check, given up together and retention with a transcript, which were written with the change or guard what held",
+      "Clippy for x86_64-pc-windows-gnu from Linux; nothing ran on Windows or macOS"
+    ]
   }
 ]

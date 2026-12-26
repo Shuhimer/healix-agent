@@ -598,12 +598,12 @@ A list of objects.
 | `operators` | `[]` | Local accounts besides the daemon's own that may control it (Unix). |
 | `observers` | `[]` | Local accounts that may only watch (Unix). |
 | `max_investigations` | `2` |  |
-| `investigation_cooldown_secs` | `300` |  |
+| `investigation_cooldown_secs` | `300` | Least time between two investigations of a monitor. For one incident the pauses grow from an hour to a day. |
 | `memory_soft_mb` | `1024` | Resident memory above which new investigations are refused. |
 | `memory_hard_mb` | `2048` | Resident memory above which the daemon exits for its supervisor to restart. |
 | `stall_secs` | `120` |  |
 | `shutdown_grace_secs` | `15` |  |
-| `safe_mode_after` | `4` | Unclean starts within ten minutes that trigger safe mode. |
+| `safe_mode_after` | `4` | Unclean starts within ten minutes that trigger safe mode, in which nothing is watched and people are told so. |
 
 ### `limits`
 
@@ -624,7 +624,7 @@ A list of objects.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `event_retention_days` | `30` |  |
-| `session_retention_days` | `180` |  |
+| `session_retention_days` | `180` | Also for the finished tasks in a session that is still used, except its last 20. |
 | `audit_retention_days` | `365` |  |
 | `artifact_quota_mb` | `512` |  |
 | `log_files` | `14` |  |
@@ -635,9 +635,9 @@ A list of objects.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `channels` | `{}` |  |
-| `max_retries` | `4` |  |
+| `max_retries` | `4` | For P3 and P4. P0 to P2 are tried for a day, unless this is `0`. |
 | `dedup_secs` | `300` |  |
-| `escalate_after_secs` | `900` | Re-notify `escalation_channels` if a P0/P1 incident is not acknowledged. |
+| `escalate_after_secs` | `900` | Re-notify `escalation_channels` if a P0/P1 incident is not acknowledged. Repeated with pauses that double up to eight times this. |
 | `escalation_channels` | `[]` |  |
 
 ### `remediation`
