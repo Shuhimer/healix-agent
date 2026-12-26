@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-25",
+  "updated": "2026-12-26",
   "phase": 6,
   "task": "A-16",
   "known_issues": [
@@ -15,11 +15,11 @@
     "Windows Server 2025 x86_64": "All tests including ConPTY, service manager, SSH to Windows, ZIP, MSI, npm",
     "Windows 11 aarch64": "The same",
     "Windows 10": "Not tried",
-    "npm registry": "0.1.4 published without a token; installed and updated from 0.1.3 there on Linux x86_64",
-    "Real language models": "Not tried"
+    "npm registry": "0.1.5 published via trusted publishing. Clean install and upgrade from 0.1.4 on Linux x86_64 verified against the public registry",
+    "Real language models": "Three via openai-compatible on 0.1.4. No live models tested on 0.1.5"
   },
   "decisions": [
     "See DECISIONS.md"
   ],
-  "next_action": "0.1.4 is released. The scope of the next version is for the person to choose; proposals are in ROADMAP.md. Open for a person: delete the secret NPM_TOKEN and the npm token, try a real provider (A-01)."
+  "next_action": "0.1.5 is released. The scope of the next version is for the person to choose; proposals are in ROADMAP.md. Open for a person: delete the secret NPM_TOKEN and the npm token, verify OpenAI and Claude directly (A-01)."
 }
