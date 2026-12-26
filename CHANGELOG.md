@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-26
+
 ### Added
 
 - The keys of the dashboard and of lists work with a Korean two-set layout: `ㅂ` is `q`.
