@@ -55,7 +55,13 @@ async fn saturated_queue_refuses_excess_work_without_blocking_the_runtime() {
     .unwrap();
     assert!(db.write_async(|_| Ok(())).await.is_err());
     assert_eq!(db.storage_stats()["rejected"], 1);
+    let finish = db.clone();
+    let last = tokio::spawn(async move { finish.finish_write(|d| d.set("outcome", "saved")).await });
+    tokio::task::yield_now().await;
+    assert!(!last.is_finished());
     tx.send(()).unwrap();
+    last.await.unwrap().unwrap();
+    assert_eq!(db.get("outcome").unwrap().as_deref(), Some("saved"));
     job.await.unwrap().unwrap();
     for t in tasks {
         t.await.unwrap().unwrap();

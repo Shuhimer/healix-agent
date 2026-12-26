@@ -113,7 +113,7 @@ impl Db {
     /// Active context uses the shorter version when present. History includes
     /// compacted messages in full. Neither includes messages taken back.
     pub fn messages(&self, session: &str, active: bool) -> Result<Vec<(i64, String)>> {
-        let c = self.reader();
+        let c = self.reader()?;
         let query = if active {
             "SELECT seq,coalesce(short,body),short IS NULL FROM messages
              WHERE session_id=?1 AND rewound IS NULL AND active=1 ORDER BY seq"
@@ -135,7 +135,7 @@ impl Db {
     /// Find the latest user prompt without loading the whole conversation.
     /// Notices also have the user role. Read bodies only until a prompt matches.
     pub fn last_prompt_at(&self, session: &str, is_prompt: impl Fn(&str) -> Result<bool>) -> Result<Option<String>> {
-        let c = self.reader();
+        let c = self.reader()?;
         let mut stmt = c.prepare_cached(
             "SELECT seq,created_at FROM messages WHERE session_id=?1 AND role='user' AND rewound IS NULL
              ORDER BY created_at DESC,seq DESC",
@@ -154,7 +154,7 @@ impl Db {
 
     /// A single full message, including one shortened for the model.
     pub fn message(&self, seq: i64) -> Result<String> {
-        let c = self.reader();
+        let c = self.reader()?;
         let (session, body): (String, String) =
             c.query_row("SELECT session_id,body FROM messages WHERE seq=?1", [seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         self.store.decode(&c, &session, body)
