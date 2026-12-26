@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- A plain terminal offers active sessions in the current directory when
+  connected to the local daemon. Enter starts a new session by default.
+  Set `healix.execution.on_start` to `new` to skip the list.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

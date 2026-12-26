@@ -1,4 +1,5 @@
 //! Starting work: the interactive session, `run` and `attach`.
+use crate::chat::startup::{self, Choice};
 use crate::chat::{self, Entry};
 use crate::cli::{Attach, Run, Start};
 use crate::connect::{App, Conn, Exit, Kind, exit};
@@ -7,6 +8,7 @@ use crate::ops;
 use crate::view;
 use anyhow::{Result, bail};
 use healix_client::{Feed, Filter};
+use healix_core::config::OnStart;
 use healix_core::{Lang, brand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
@@ -77,8 +79,22 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     }
     let conn = app.open("terminal").await?;
     let mut session = None;
-    if s.r#continue || app.config.execution.auto_resume_session && plain {
+    let mut entry = Entry { tail: 50, ..Default::default() };
+    let ask = plain && app.config.execution.on_start == OnStart::Ask;
+    if s.r#continue || app.config.execution.auto_resume_session && ask {
         session = latest(&conn).await?;
+    } else if ask && conn.kind == Kind::Daemon && !app.global.json {
+        match startup::pick(app, &conn).await? {
+            Choice::New => {}
+            Choice::Join { id, readonly } => {
+                session = Some(id);
+                entry.readonly = readonly;
+            }
+            Choice::Cancel => {
+                conn.close().await;
+                return Ok(0);
+            }
+        }
     }
     match &s.resume {
         Some(Some(name)) => session = named(&conn, name).await?,
@@ -95,7 +111,7 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
         Some(id) => id,
         None => chat::create(&conn, &s.new, None).await?,
     };
-    let conn = chat::session_loop(app, conn, id, Entry { tail: 50, ..Default::default() }, s.new).await?;
+    let conn = chat::session_loop(app, conn, id, entry, s.new).await?;
     conn.close().await;
     Ok(0)
 }

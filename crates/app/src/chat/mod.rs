@@ -12,6 +12,7 @@ pub mod plan;
 mod rewind;
 pub(crate) mod screen;
 mod slash;
+pub mod startup;
 pub mod statusline;
 mod steps;
 mod visit;
@@ -628,6 +629,11 @@ impl Chat<'_> {
             self.print(view::cell(&s["title"]));
         }
         let mut about = vec![view::cell(&s["model"]), self.workspace()];
+        match self.kind {
+            Kind::Daemon => about.push(self.t("chat.local_daemon")),
+            Kind::Standalone => about.push(self.t("chat.standalone_mode")),
+            Kind::Remote(_) => {}
+        }
         // On another computer it matters where and as whom.
         if matches!(self.kind, Kind::Remote(_)) {
             about.push(format!("{}@{}", view::clean(&h.user), view::clean(&h.hostname)));

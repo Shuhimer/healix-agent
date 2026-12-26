@@ -559,6 +559,7 @@ Limits of one turn.
 | --- | --- | --- |
 | `default_mode` | `"auto"` | `auto`, `standalone` or `daemon`; see the user guide. |
 | `auto_start_daemon` | `false` |  |
+| `on_start` | `"ask"` | In an interactive terminal, offer active local daemon sessions in this directory. With `"new"`, always start a new session, even if `auto_resume_session` is true. Explicit startup options come first, followed by the configured startup dashboard. |
 | `auto_resume_session` | `false` | Continue the latest session of the current directory instead of starting a new one. Not with an option for a new session, such as `-m`, `-C` or `--permission`. |
 | `while_busy` | `"join"` | What Enter does while the agent works: `join` gives the text to the running task at its next step, `queue` runs it afterwards. |
 | `shell` | `"auto"` | `auto`, or a shell name reported by `doctor`. |
@@ -569,6 +570,10 @@ Limits of one turn.
 | `max_background` | `16` |  |
 | `scrub_env` | `["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"]` | Variables removed from child environments, in addition to those named by secret references. `*` matches any suffix or prefix. |
 | `sandbox_network` | `false` | Whether commands in the [sandbox](#sandbox) have a network, as a whole. |
+
+Leave `on_start` out to use the default with a shared settings file.
+Version 0.1.5 rejects this key at startup. Remove it before switching back to
+that version. An already running 0.1.5 daemon can serve the new terminal.
 
 ### `policy`
 
