@@ -1964,3 +1964,26 @@ async fn a_repeat_investigation_keeps_the_makers_limits() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_relay_cannot_see_half_a_batch_of_destinations() {
+    let d = dir();
+    let cfg = channels(d.path(), &dead().await, &dead().await, "P4");
+    let r = Rig::new(d.path(), &cfg);
+    // Stop the batch at its second destination, regardless of iteration order.
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         WHEN EXISTS (SELECT 1 FROM notifications WHERE dedup_key=NEW.dedup_key)
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.notify(alarm("P0", "partial"));
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 0);
+    r.ops.rt.db.exec("DROP TRIGGER stop_batch", []).unwrap();
+    r.ops.notify(alarm("P0", "partial"));
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 2);
+}
