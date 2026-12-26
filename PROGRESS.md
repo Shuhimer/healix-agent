@@ -1,16 +1,16 @@
 # Progress
 
-As of 2026-12-25, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
+As of 2026-12-26, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
  Details: `cargo xtask status`, `.harness/tasks`.
 
-All parts of version 0.1 are written. 0.1.4 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-25-npm-0.1.4.md)); what is new in it
+All parts of version 0.1 are written. 0.1.5 is released on
+GitHub and npm ([evidence](.harness/evidence/2026-12-26-npm-0.1.5.md)); what is new in it
 is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-From CI run 51679365555, the commit of 0.1.4. What such a run covers and does not:
-[evidence](.harness/evidence/2026-12-24-ci-51629812849.md).
+CI run 51943884671 tested the 0.1.5 release commit 43fc9c3. See the
+[evidence](.harness/evidence/2026-12-26-npm-0.1.5.md).
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
@@ -30,9 +30,9 @@ the test suites did not run there.
 
 ## Not verified
 
-- **Real language models.** All tests use scripted answers or a local server
-  that speaks the protocol. OpenAI, Claude and compatible servers were never
-  contacted, so the provider task A-01 stays "implemented".
+- **Real language models.** CI uses scripted answers or local servers.
+  [Three models were tried with 0.1.4](.harness/evidence/2026-12-25-real-models.md)
+  through the OpenAI-compatible provider. No live model was tested for this release.
 - The setup with a real service: its lists were tried with a small local server.
 - Settings of other agents as real installations have them. The tests use files
   written from the documentation and source of those programs.
