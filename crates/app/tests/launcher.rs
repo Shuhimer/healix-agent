@@ -8,7 +8,9 @@ use std::process::Command;
 
 struct Npm {
     dir: tempfile::TempDir,
+    /// The real one, and where the launcher is told that it is.
     node: PathBuf,
+    said: PathBuf,
 }
 
 fn script(path: &Path, text: &str) {
@@ -27,10 +29,9 @@ impl Npm {
         let ask = ask.expect("NOT RUN: there is no Node.js on this computer");
         let ask = String::from_utf8(ask.stdout).unwrap();
         let (real, system) = ask.trim().split_once('\n').unwrap();
-        // Beside the real one is the real npm.
-        let node = root.join("node/node");
-        std::fs::create_dir(root.join("node")).unwrap();
-        std::fs::copy(real, &node).unwrap();
+        // Beside the real one is the real npm. A copy does not run where its
+        // libraries are looked for beside it, as with Homebrew.
+        let (node, said) = (PathBuf::from(real), root.join("node/node"));
         std::fs::create_dir_all(root.join("prefix/bin")).unwrap();
         let package = root.join("prefix/lib/node_modules/@shuhimer/healix-agent");
         std::fs::create_dir_all(package.join("bin")).unwrap();
@@ -45,7 +46,7 @@ impl Npm {
         );
         std::fs::copy(&program, program.with_extension("exe")).unwrap();
         script(&root.join("bin/npm"), &format!("echo \"npm $1 $(eval echo \\${{$#}})\" >> \"$LOG\"\n{install}"));
-        Self { dir, node }
+        Self { dir, node, said }
     }
 
     /// What ran after the program, and the exit status.
@@ -56,10 +57,9 @@ impl Npm {
         std::fs::create_dir_all(&temp).unwrap();
         std::fs::write(&ask, request.to_string()).unwrap();
         let mut c = Command::new(&self.node);
-        if let Some(js) = preload {
-            std::fs::write(root.join("before.js"), js).unwrap();
-            c.arg("-r").arg(root.join("before.js"));
-        }
+        let said = format!("process.execPath = {};\n{}", json!(self.said), preload.unwrap_or(""));
+        std::fs::write(root.join("before.js"), said).unwrap();
+        c.arg("-r").arg(root.join("before.js"));
         c.arg(root.join("prefix/lib/node_modules/@shuhimer/healix-agent/bin/healix.js")).args(args);
         c.env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display())).env("TMPDIR", &temp);
         // Node.js looks there where it takes the system for Windows.

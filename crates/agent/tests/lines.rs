@@ -237,10 +237,12 @@ fn the_words_of_harmless_lines_are_those_of_the_shell() {
     let (home, cwd) = (home.to_string_lossy(), cwd.to_string_lossy());
     let mut wrong = vec![];
     for (l, ran) in lines.iter().zip(ran) {
-        // What the shell does not understand it does not run, or not all of it.
-        let (ran, broken) = match ran.strip_suffix("2\0") {
+        // What the shell does not understand it does not run, or not all of it,
+        // and says 2, or 1 as bash 3.2 of macOS does. No harmless line ends so
+        // by itself: all programs here succeed, and one with `!` before it asks.
+        let (ran, broken) = match ran.strip_suffix("2\0").or(ran.strip_suffix("1\0")) {
             Some(r) => (r, true),
-            None => (ran.strip_suffix("0\0").or(ran.strip_suffix("1\0")).unwrap_or(ran), false),
+            None => (ran.strip_suffix("0\0").unwrap_or(ran), false),
         };
         let ran: Vec<Vec<&str>> = ran.split_terminator("\u{1}\0").map(|c| c.split_terminator('\0').collect()).collect();
         let read = read(ShellKind::Posix, l).commands;
