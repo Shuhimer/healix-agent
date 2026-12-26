@@ -1581,8 +1581,6 @@ mod tests {
         "./git --version",
         "node --version x",
         "python3 --version -c x",
-        "SORT x",
-        "ls.exe",
     ];
 
     #[test]
@@ -1629,6 +1627,14 @@ mod tests {
             .map(|s| (s, cl().script(ShellKind::Posix, s)))
             .collect();
         assert!(low.is_empty(), "{low:#?}");
+    }
+
+    /// Windows starts the same program for each of these, others do not.
+    #[test]
+    fn another_spelling_is_another_program_but_on_windows() {
+        for s in ["SORT x", "ls.exe"] {
+            assert_eq!(cl().script(ShellKind::Posix, s).0 < Risk::R3, cfg!(windows), "{s}");
+        }
     }
 
     /// A directory can have any name, also that of the other system.

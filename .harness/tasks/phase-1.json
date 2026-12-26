@@ -1451,6 +1451,7 @@
     "tests": [
       "crates/agent/src/command.rs::nothing_hidden_from_the_reader_is_low",
       "crates/agent/src/command.rs::what_people_rely_on_stays_low",
+      "crates/agent/src/command.rs::another_spelling_is_another_program_but_on_windows",
       "crates/agent/src/command.rs::quotes_hide_nothing_in_other_shells",
       "crates/agent/src/command.rs::a_rule_of_the_operator_lowers_only_certain_words",
       "crates/agent/src/command.rs::names_for_xargs_come_from_programs_that_find_them",

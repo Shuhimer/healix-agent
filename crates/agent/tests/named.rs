@@ -730,8 +730,10 @@ fn curl_asks_where_the_web_tool_would_refuse() {
     let e = env(|c| c.policy.allow_hosts = vec!["example.com".into()]);
     assert_eq!(e.shell("curl http://other.com/"), Asks);
     let e = env(|_| {});
-    assert_eq!(e.shell("curl http://169.254.169.254/latest"), Asks);
-    assert_eq!(e.shell("curl http://localhost:1/"), Runs);
+    // In Windows PowerShell the short name is a cmdlet that does more.
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    assert_eq!(e.shell(&format!("{curl} http://169.254.169.254/latest")), Asks);
+    assert_eq!(e.shell(&format!("{curl} http://localhost:1/")), Runs);
 }
 
 #[cfg(unix)]
