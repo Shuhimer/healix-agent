@@ -1713,5 +1713,49 @@
       "The same container: cargo xtask fmt, lint, test (306 tests), test-integration (345) and test-e2e; compiled only for Windows with cargo xtask lint --target x86_64-pc-windows-gnu",
       "After a review and merging main (53c8eff), the same container: the four new tests of crates/app/tests/screens.rs failed on 53c8eff and pass now; cargo test --workspace with 780 tests, none failed; cargo xtask fmt, lint and harness-check; compiled only for Windows"
     ]
+  },
+  {
+    "id": "A-28",
+    "title": "Background MCP discovery and session-bound OAuth",
+    "description": "Keep slow servers off the first model request and let an operator authorize one session.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-04"
+    ],
+    "acceptance": [
+      "A silent server does not block the first model answer",
+      "Calls only wait up to the configured timeout",
+      "Project approval is required before discovery",
+      "Only the intended session can use a grant and only with the registered resource",
+      "A bad state, issuer, denial or failed refresh cannot authorize a request"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/external.rs::a_silent_mcp_server_does_not_delay_the_first_model_answer",
+      "crates/agent/tests/external.rs::an_http_challenge_asks_for_an_explicit_login",
+      "crates/agent/tests/external.rs::login_binds_the_issuer_state_resource_and_session",
+      "crates/agent/tests/external.rs::oauth_discovery_never_follows_a_redirect_or_starts_a_project_server",
+      "crates/agent/tests/external.rs::servers_of_a_project_wait_for_a_person_and_stay_in_the_project"
+    ],
+    "verify": [
+      "cargo test -p healix-agent --test external",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/agent/src/mcp.rs",
+      "crates/agent/src/mcp/auth.rs",
+      "crates/app/src/local.rs",
+      "crates/server/src/rpc.rs",
+      "docs/adr/0063-mcp-session-login.md"
+    ],
+    "limitations": [
+      "One active grant per server in a running daemon",
+      "Mock provider and loopback test servers only, without a live OAuth provider"
+    ],
+    "evidence": [
+      "On Linux before the change a silent server held the mock answer over three seconds and an HTTP challenge showed as failed",
+      "Linux with the mock model and loopback HTTP servers after the change: all 11 external tests passed including the existing project trust and prompt accounting cases"
+    ]
   }
 ]

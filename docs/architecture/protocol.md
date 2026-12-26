@@ -70,6 +70,13 @@ it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
 
+The optional capability `mcp.oauth` advertises three operator methods.
+`mcp.oauth.login` takes `name`, `session`, optional `client_id` and returns
+`address`. `mcp.oauth.complete` takes the same name and session and a one-use
+`callback`. `mcp.oauth.logout` takes the name. Use a request ID and a single
+connection. These requests are ephemeral and never replayed. No token crosses
+the link. `mcp.list` also reports `connecting` and `login_required`.
+
 `hooks.list` gives the `hooks` for a directory, each with its `source` and `state`
 (`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
 `fingerprint` of those that the project proposes and the files that count for it.

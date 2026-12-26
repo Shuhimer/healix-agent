@@ -563,6 +563,26 @@ entry and `/mcp approve NAME` or `healix mcp approve NAME` allows it. When the
 entry changes, you are asked again. Approving means that its program runs with
 your rights, so look at what it starts.
 
+Discovery runs in the background. Check `/mcp` or `healix mcp list` for
+connecting, connected, failed or login required. To use OAuth, register a
+user HTTP endpoint without a token or custom headers. Start the local daemon,
+choose an existing session and run:
+
+```sh
+healix mcp add issues https://issues.example/mcp
+healix mcp login issues --session mywork
+healix mcp logout issues
+```
+
+Omit `--session` to be asked. Use `--client-id ID` for a registered public
+client with redirect URI `http://127.0.0.1:8493/callback`. Otherwise the server
+must allow dynamic registration. Open the displayed address in a trusted
+browser. Paste the complete resulting address into the terminal within five
+minutes, even if the browser reports that the local page is unavailable.
+The daemon keeps one login per server, for that session only, until replaced,
+logged out or restarted. Revoke it separately at the provider. Use HTTPS
+except on loopback. Proxies and redirects are disabled for OAuth traffic.
+
 Agents elsewhere that speak the Agent2Agent protocol can be given work:
 
 ```sh

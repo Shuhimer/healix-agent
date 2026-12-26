@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Use `mcp login NAME` and `mcp logout NAME` for a single session on a local daemon.
+- MCP servers connect in the background. Check progress in `mcp list` or `/mcp`.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added

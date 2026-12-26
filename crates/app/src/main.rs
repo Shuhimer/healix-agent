@@ -244,7 +244,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Cmd::Model { cmd }) => local::model(&app, cmd),
         Some(Cmd::Skill { cmd }) => local::skill(&app, cmd).await,
         Some(Cmd::A2a { cmd }) => local::a2a(&app, cmd).await,
-        Some(Cmd::Op(Op::Mcp { cmd: cmd @ (cli::McpCmd::Add { .. } | cli::McpCmd::Remove { .. }) })) => {
+        Some(Cmd::Op(Op::Mcp {
+            cmd:
+                cmd @ (cli::McpCmd::Add { .. }
+                | cli::McpCmd::Remove { .. }
+                | cli::McpCmd::Login { .. }
+                | cli::McpCmd::Logout { .. }),
+        })) => {
             let (v, t) = local::mcp(&app, cmd).await?;
             app.say(&v, &t);
             Ok(0)
