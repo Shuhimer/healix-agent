@@ -17,10 +17,8 @@ pub struct OpenAi {
 impl OpenAi {
     pub fn new(name: &str, cfg: &ProviderConfig, key: Option<String>) -> Result<Self, ProviderError> {
         Ok(Self {
-            http: crate::http_client()
-                .timeout(Duration::from_secs(cfg.request_timeout_secs))
-                .build()
-                .map_err(ProviderError::from_reqwest)?,
+            // No limit here: it would also end an answer that is still coming.
+            http: crate::http_client().build().map_err(ProviderError::from_reqwest)?,
             base: cfg.address().trim_end_matches('/').to_string(),
             cfg: cfg.clone(),
             key,
@@ -133,7 +131,7 @@ impl Acc {
     fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             let msg = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
-            return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg)));
+            return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg).into()));
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
@@ -213,15 +211,13 @@ impl Acc {
             None => return Err(ProviderError::Network("the stream ended before the answer was complete".into())),
             _ => StopReason::Other,
         };
-        if stop != StopReason::ToolUse {
-            tool_calls.clear();
-        }
+        let dropped = left_out(stop, &mut tool_calls);
         let mut meta = Map::new();
         if !self.reasoning.is_empty() && !tool_calls.is_empty() {
             meta.insert("reasoning_content".into(), json!(self.reasoning));
         }
         let meta = if meta.is_empty() { Value::Null } else { Value::Object(meta) };
-        Ok(ChatResponse { text: self.text, tool_calls, meta, usage: self.usage, stop, model })
+        Ok(ChatResponse { text: self.text, tool_calls, dropped, meta, usage: self.usage, stop, model })
     }
 }
 
@@ -244,14 +240,10 @@ impl Provider for OpenAi {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        let send = self.request(reqwest::Method::POST, "/chat/completions", &req.owner).json(&self.body(req)).send();
-        let resp = tokio::select! {
-            r = send => r.map_err(ProviderError::from_reqwest)?,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        };
-        if !resp.status().is_success() {
-            return Err(ProviderError::from_response(resp).await);
-        }
+        let limit = Duration::from_secs(self.cfg.request_timeout_secs);
+        let until = tokio::time::Instant::now() + limit;
+        let send = self.request(reqwest::Method::POST, "/chat/completions", &req.owner).json(&self.body(req));
+        let resp = sse::open(send, until, cancel).await?;
         let mut acc = Acc::default();
         let is_sse = resp
             .headers()
@@ -260,29 +252,25 @@ impl Provider for OpenAi {
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         if is_sse {
-            sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), cancel, |data| {
+            sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(());
+                    return Ok(true);
                 }
-                acc.apply(&serde_json::from_str(data).map_err(bad)?, sink)
+                let v = serde_json::from_str(data).map_err(bad)?;
+                acc.apply(&v, sink)?;
+                Ok(sse::delivers(&v))
             })
             .await?;
         } else {
-            let body = tokio::select! {
-                b = resp.text() => b.map_err(ProviderError::from_reqwest)?,
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            };
+            let body = sse::whole(resp, until, cancel).await?;
             acc.apply(&serde_json::from_str(&body).map_err(bad)?, sink)?;
         }
         acc.finish(format!("{}/{}", self.name, req.model))
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
-        let r = self.request(reqwest::Method::GET, "/models", "").send().await.map_err(ProviderError::from_reqwest)?;
-        if !r.status().is_success() {
-            return Err(ProviderError::from_response(r).await);
-        }
-        let v: Value = r.json().await.map_err(|e| ProviderError::Malformed(e.to_string()))?;
+        let until = tokio::time::Instant::now() + Duration::from_secs(self.cfg.request_timeout_secs);
+        let v = sse::json(self.request(reqwest::Method::GET, "/models", ""), until).await?;
         Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
     }
 }

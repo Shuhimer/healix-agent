@@ -526,9 +526,9 @@ the top wins.
 | `supports_images` |  | Whether the models take images. Unless set: yes for `openai` and `anthropic`, no for `openai_compatible`, where nobody can know. |
 | `max_tokens_field` | `"max_tokens"` | Name of the output limit field for `openai_compatible`; some servers want `max_completion_tokens`. |
 | `extra_body` |  | Extra top-level request fields, merged verbatim. |
-| `request_timeout_secs` | `600` |  |
+| `request_timeout_secs` | `600` | How long to wait for the beginning of an answer, for one that comes in one piece, and for a stream that sends only signs of life. A stream that delivers has no limit. |
 | `idle_timeout_secs` | `120` | Longest silence tolerated in the middle of a stream. |
-| `max_retries` | `10` | Times a request is repeated after a temporary failure (no connection, overload, rate limit), with growing pauses of up to a minute. Models in `fallbackModel` are tried after that. |
+| `max_retries` | `10` | Times a request is repeated after a temporary failure (no connection, overload, rate limit), with growing pauses of up to a minute. If a model of `fallbackModel` follows, at most two times and without long pauses. If the service asks for a longer pause than a minute, the request is not repeated. |
 | `script` |  | Script file for the kind `mock`. |
 | `max_concurrency` | `4` | Simultaneous requests to this provider; a local inference server often needs a low value. |
 
@@ -538,15 +538,16 @@ Limits of one turn.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `max_steps` | `60` |  |
-| `max_turn_tokens` | `2000000` |  |
-| `max_turn_secs` | `3600` |  |
+| `max_steps` | `200` | Answers of the model for one prompt. Afterwards write "continue" to go on. |
+| `max_turn_tokens` | `2000000` | New tokens for one prompt: input that the service did not have in its cache, and output. If a service does not report its cache, all input counts. |
+| `max_turn_secs` | `3600` | Time for one prompt. |
 | `compact_at` | `0.75` | Fraction of the context window that triggers compaction. |
 | `keep_recent` | `12` | Recent messages always kept verbatim by compaction. |
 | `max_result_bytes` | `24000` | Largest tool result placed in model context; the rest goes to a file. |
 | `max_parallel_tools` | `6` |  |
-| `max_identical_calls` | `3` | Identical tool calls allowed in one turn before the loop guard acts. |
-| `max_subagents` | `4` |  |
+| `max_identical_calls` | `3` | Identical tool calls allowed in one turn without a change in between. At twice as many the turn ends. Calls that wait for something, such as `process_status`, may be made twenty times as often. |
+| `max_subagents` | `4` | Running at once for one conversation, with those that they start themselves. |
+| `max_subagents_total` | `16` | Running at once for all conversations of a process. |
 | `auto_title` | `true` | Let the model write titles of sessions from their latest five prompts and answers. `model.tasks.title` can name a smaller model for it. |
 | `instructions` | `""` | Extra instructions appended to the system prompt. |
 

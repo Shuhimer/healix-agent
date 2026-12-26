@@ -2,6 +2,7 @@
 //! and Windows is behind this crate.
 pub mod clipboard;
 pub mod exec;
+pub mod file;
 pub mod host;
 pub mod ipc;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]

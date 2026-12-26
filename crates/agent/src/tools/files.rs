@@ -1,16 +1,20 @@
+use super::body::{self, Body, Page, Seen, load};
 use crate::policy::{Assessment, Risk};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s};
 use anyhow::{Context, Result, bail};
 use globset::GlobBuilder;
+use healix_core::redact::{MASK, over_lines};
 use healix_core::{sha256_hex, text};
+use healix_platform::file;
 use healix_platform::sys::with_deadline;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(crate) const FS_LIMIT: Duration = Duration::from_secs(60);
-const MAX_READ: u64 = 32 * 1024 * 1024;
 
 fn reads(name: &'static str) -> impl Fn(&Value, &ToolCtx) -> Assessment + Send + Sync {
     move |a, c| Assessment::new(Risk::R0, format!("{name} {}", summary(a))).reads(c.path(s(a, "path")))
@@ -29,58 +33,73 @@ fn summary(a: &Value) -> String {
     [opt(a, "pattern"), opt(a, "path")].into_iter().flatten().collect::<Vec<_>>().join(" in ")
 }
 
-/// Decode a file, refusing binary content.
-pub(crate) fn load(p: &Path) -> Result<String> {
-    let m = p.metadata().with_context(|| p.display().to_string())?;
-    if m.is_dir() {
-        bail!("{} is a directory; use list_directory", p.display());
-    }
-    if m.len() > MAX_READ {
-        bail!("{} is {} MiB; use grep, or exec with head/tail", p.display(), m.len() / 1024 / 1024);
-    }
-    decode(&std::fs::read(p).with_context(|| p.display().to_string())?, p)
+/// A file as a change leaves it.
+struct Changed {
+    text: String,
+    bytes: Vec<u8>,
 }
 
-pub(crate) fn decode(b: &[u8], p: &Path) -> Result<String> {
-    let utf16 = b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]);
-    if !utf16 && b.iter().take(8000).any(|b| *b == 0) {
-        bail!("{} is a binary file ({} bytes)", p.display(), b.len());
-    }
-    let enc = healix_platform::sys::legacy_encoding_label().and_then(|l| text::Encoding::for_label(l.as_bytes()));
-    Ok(text::decode(b, "auto", enc.or(Some(text::Encoding::for_label(b"euc-kr").context("encoding")?))))
+/// What a call of `write` or `edit` makes of a file, or why it is refused.
+/// `now` is the file as it is, if there is one.
+fn changed(c: &ToolCtx, tool: &str, a: &Value, p: &Path, now: Option<&Body>) -> Result<Changed> {
+    let Some(now) = now else {
+        let text = s(a, "content").to_string();
+        body::keeps_secrets("", &text)?;
+        return Ok(Changed { bytes: text.clone().into_bytes(), text });
+    };
+    check_seen(c, p, &now.text, tool == "write")?;
+    let text = if tool == "write" {
+        now.fit(s(a, "content"))
+    } else {
+        let (old, new) = now.line_ends(s(a, "old"), s(a, "new"));
+        match now.text.matches(&old).count() {
+            0 if old.contains(MASK) => bail!(
+                "`old` was not found. {MASK} in it stands for a value that was hidden from you, so it is not what the \
+                 file holds. Leave that line out of `old`, and change only the text around it."
+            ),
+            0 => bail!("`old` was not found; it must match the file exactly, including whitespace"),
+            1 => {}
+            n if a["all"] == true => tracing::debug!(n, "replacing all"),
+            n => bail!("`old` occurs {n} times; include more context, or set all=true"),
+        }
+        now.text.replace(&old, &new)
+    };
+    body::keeps_secrets(&now.text, &text)?;
+    Ok(Changed { bytes: now.encode(&text, p)?, text })
 }
 
-/// Write through a temporary file, keeping permissions.
-pub(crate) fn store(p: &Path, content: &[u8]) -> Result<()> {
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
-    }
-    // Follow a symlink so that the link itself is not replaced.
-    let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let tmp =
-        p.with_file_name(format!(".{}.tmp{}", p.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    std::fs::write(&tmp, content).with_context(|| p.display().to_string())?;
-    if let Ok(m) = p.metadata() {
-        let _ = std::fs::set_permissions(&tmp, m.permissions());
-    }
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| p.display().to_string());
-    }
-    Ok(())
-}
-
-/// Write a file for the model, keeping what was there so that a person can
-/// take it back.
-async fn replace(c: &ToolCtx, p: &Path, new: &str) -> Result<()> {
-    let (c2, q, n) = (c.clone(), p.to_path_buf(), new.to_string());
-    with_deadline(FS_LIMIT, &c.cancel, move || {
-        let kept = crate::undo::keep(&c2, &q, &n)?;
-        store(&q, n.as_bytes()).inspect_err(|_| crate::undo::forget(&c2, kept))
+/// Change a file for the model, keeping what was there so that a person can
+/// take it back. Returns the text before, if there was a file, and after.
+async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, Option<String>, String)> {
+    let p = c.path(s(a, "path"));
+    let _files = c.rt.files.lock().await;
+    let (c2, q, a2) = (c.clone(), p.clone(), a.clone());
+    let late = Arc::new(AtomicBool::new(false));
+    let stop = late.clone();
+    let r = with_deadline(FS_LIMIT, &c.cancel, move || -> Result<_> {
+        let now = if tool == "edit" || q.exists() { Some(Body::load(&q)?) } else { None };
+        let new = changed(&c2, tool, &a2, &q, now.as_ref())?;
+        // The model has been told that it did not happen.
+        if stop.load(Ordering::SeqCst) {
+            bail!("nothing was written");
+        }
+        let kept = crate::undo::keep(&c2, &q, &new.bytes)?;
+        file::replace(&q, &new.bytes).inspect_err(|_| crate::undo::forget(&c2, kept))?;
+        Ok((now.map(|b| b.text), new.text))
     })
-    .await??;
-    c.session.live().seen.insert(p.to_path_buf(), sha256_hex(new));
-    Ok(())
+    .await;
+    late.store(true, Ordering::SeqCst);
+    let (old, new) = r??;
+    {
+        let mut live = c.session.live();
+        // The lines have moved, so parts of it do not count any more.
+        let partly = tool == "edit" && live.seen.get(&p).is_some_and(|s| !s.missing().is_empty());
+        let hash = sha256_hex(&new);
+        let seen = if partly { Seen::partly(hash, new.lines().count()) } else { Seen::whole(hash) };
+        live.seen.insert(p.clone(), seen);
+    }
+    c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
+    Ok((p, old, new))
 }
 
 pub fn unified_diff(old: &str, new: &str, a: &str, b: &str) -> String {
@@ -93,53 +112,50 @@ pub fn changed_lines(diff: &str) -> String {
     format!("+{} -{}", n('+'), n('-'))
 }
 
-/// `old` and `new` as they fit a file. Models write LF; a CRLF file stays one.
-fn line_ends(body: &str, a: &Value) -> (String, String) {
-    let (old, new) = (s(a, "old"), s(a, "new"));
-    if body.contains("\r\n") && !old.contains("\r\n") && !body.contains(old) {
-        return (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"));
-    }
-    (old.into(), new.into())
-}
-
 /// What a call would change, for the person who decides about it. Nothing if
 /// it would be refused anyway or is too large to keep; the arguments remain.
 pub(crate) fn proposed(c: &ToolCtx, tool: &str, a: &Value) -> Option<String> {
+    if !matches!(tool, "write" | "edit") {
+        return None;
+    }
     let p = c.path(s(a, "path"));
     // Nothing looks there before somebody has agreed.
     if p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(&c.session.workspace) {
         return None;
     }
-    let known = c.session.live().seen.get(&p).cloned();
-    let body = match known {
-        // Without a look at a file that the session has not read.
-        Some(hash) => Some(load(&p).ok().filter(|b| sha256_hex(b) == hash)?),
-        None => None,
+    // Without a look at a file that the session has not read.
+    let known = c.session.live().seen.contains_key(&p);
+    let now = match known {
+        true => Some(Body::load(&p).ok()?),
+        false if tool == "write" && !p.exists() => None,
+        false => return None,
     };
-    let (old, new) = match (tool, body) {
-        ("write", None) if !p.exists() => (String::new(), s(a, "content").to_string()),
-        ("write", Some(b)) => (b, s(a, "content").to_string()),
-        ("edit", Some(b)) => {
-            let (old, new) = line_ends(&b, a);
-            let n = b.matches(&old).count();
-            if n == 0 || n > 1 && a["all"] != true {
-                return None;
-            }
-            let out = b.replace(&old, &new);
-            (b, out)
-        }
-        _ => return None,
-    };
-    Some(unified_diff(&old, &new, "before", "after")).filter(|d| d.len() < 64 * 1024)
+    let new = changed(c, tool, a, &p, now.as_ref()).ok()?;
+    let old = now.as_ref().map_or("", |b| b.text.as_str());
+    Some(unified_diff(old, &new.text, "before", "after")).filter(|d| d.len() < 64 * 1024)
 }
 
-/// Refuse to overwrite a file that changed since the model last saw it.
-fn check_seen(c: &ToolCtx, p: &Path, current: &str) -> Result<()> {
-    match c.session.live().seen.get(p) {
-        Some(h) if *h == sha256_hex(current) => Ok(()),
-        Some(_) => bail!("{} changed since it was read; read it again first", p.display()),
-        None => bail!("{} exists but was not read in this session; read it first", p.display()),
+/// Refuse to change a file that changed since the model last saw it, and to
+/// replace all of one (`whole`) of which it saw a part.
+fn check_seen(c: &ToolCtx, p: &Path, current: &str, whole: bool) -> Result<()> {
+    let live = c.session.live();
+    let Some(seen) = live.seen.get(p) else {
+        bail!("{} exists but was not read in this session; read it first", p.display());
+    };
+    if !seen.is(current) {
+        bail!("{} changed since it was read; read it again first", p.display());
     }
+    let missing = seen.missing();
+    if let Some((first, _)) = missing.first().filter(|_| whole) {
+        let all: Vec<String> = missing.iter().take(5).map(|(a, b)| format!("{a}-{b}")).collect();
+        bail!(
+            "Only parts of {} were shown to you, not lines {}. Read the rest first (offset={first}), or change what \
+             you know with edit. Lines that are too long to be shown can only be changed with edit.",
+            p.display(),
+            all.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn walk(root: &Path, all: bool) -> ignore::Walk {
@@ -178,25 +194,29 @@ pub fn tools() -> Vec<Tool> {
                 return Ok(ToolOutput::text(text).brief(about));
             }
             let q = p.clone();
-            let body = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
-            c.session.live().seen.insert(p, sha256_hex(&body));
+            let body = with_deadline(FS_LIMIT, &c.cancel, move || Body::load(&q)).await??;
             let from = a["offset"].as_u64().unwrap_or(1) as usize;
             let limit = a["limit"].as_u64().unwrap_or(1000) as usize;
-            let total = body.lines().count();
-            let brief = match total.saturating_sub(from - 1) {
-                n if n > limit => format!("lines {from}-{} of {total}", from + limit - 1),
-                n => format!("{n} lines"),
+            let total = body.text.lines().count();
+            let last = total.min((from - 1).saturating_add(limit));
+            let mut page = Page {
+                path: p, hash: sha256_hex(&body.text), total, lines: (from, last), cut: vec![], about: body.about(),
             };
             let mut out = String::new();
-            for (i, l) in body.lines().enumerate().skip(from - 1).take(limit) {
-                let _ = writeln!(out, "{:>5}\t{}", i + 1, text::truncate_middle(l, 2000).0);
+            // Before it is taken apart: what is hidden may be recognized only as a whole.
+            for (i, l) in over_lines(&body.text).lines().enumerate().skip(from - 1).take(limit) {
+                let (l, cut) = text::truncate_middle(l, 2000);
+                if cut {
+                    page.cut.push(i + 1);
+                }
+                let _ = writeln!(out, "{:>5}\t{}", i + 1, l.replace('\n', " "));
             }
-            if from - 1 + limit < total {
-                let _ = write!(out, "[lines {from}-{} of {total}]", from + limit - 1);
-            } else if out.is_empty() {
+            if out.is_empty() {
                 out = format!("[no lines; the file has {total}]");
+                page.lines = (from, from - 1);
             }
-            Ok(ToolOutput::external(out).brief(brief))
+            let brief = if last < total { format!("lines {from}-{last} of {total}") } else { format!("{} lines", (last + 1).saturating_sub(from)) };
+            Ok(ToolOutput { page: Some(page), ..ToolOutput::external(out).brief(brief) })
         }),
         Tool::new(
             "files", "write", "Create a file or replace its whole content. An existing file must have been read first.",
@@ -207,18 +227,7 @@ pub fn tools() -> Vec<Tool> {
         .output("confirmation and a diff")
         .assess(writes("write"))
         .run(|a, c| async move {
-            let _files = c.rt.files.lock().await;
-            let (p, new) = (c.path(s(&a, "path")), s(&a, "content").to_string());
-            let old = if p.exists() {
-                let q = p.clone();
-                let old = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
-                check_seen(&c, &p, &old)?;
-                Some(old)
-            } else {
-                None
-            };
-            replace(&c, &p, &new).await?;
-            c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
+            let (p, old, new) = change(&c, "write", &a).await?;
             let text = match &old {
                 Some(o) => format!("Replaced {}\n{}", p.display(), unified_diff(o, &new, "before", "after")),
                 None => format!("Created {} ({} lines)", p.display(), new.lines().count()),
@@ -235,21 +244,8 @@ pub fn tools() -> Vec<Tool> {
         .output("unified diff")
         .assess(writes("edit"))
         .run(|a, c| async move {
-            let _files = c.rt.files.lock().await;
-            let p = c.path(s(&a, "path"));
-            let q = p.clone();
-            let body = with_deadline(FS_LIMIT, &c.cancel, move || load(&q)).await??;
-            check_seen(&c, &p, &body)?;
-            let (old, new) = line_ends(&body, &a);
-            match body.matches(&old).count() {
-                0 => bail!("`old` was not found; it must match the file exactly, including whitespace"),
-                1 => {}
-                n if a["all"] == true => tracing::debug!(n, "replacing all"),
-                n => bail!("`old` occurs {n} times; include more context, or set all=true"),
-            }
-            let out = body.replace(&old, &new);
-            replace(&c, &p, &out).await?;
-            c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
+            let (p, old, out) = change(&c, "edit", &a).await?;
+            let body = old.unwrap_or_default();
             let name = p.display().to_string();
             Ok(ToolOutput::text(unified_diff(&body, &out, &name, &name)).change(&body, &out))
         }),
@@ -317,6 +313,7 @@ pub fn tools() -> Vec<Tool> {
                         continue;
                     }
                     let Ok(body) = load(p) else { continue };
+                    let body = over_lines(&body);
                     let lines: Vec<&str> = body.lines().collect();
                     let mut shown = 0;
                     for (i, l) in lines.iter().enumerate().filter(|(_, l)| re.is_match(l)) {

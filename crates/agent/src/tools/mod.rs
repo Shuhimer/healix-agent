@@ -1,6 +1,7 @@
 //! Built-in tools. Operational tools are registered by the `ops` crate.
 mod agent;
 mod approval;
+pub(crate) mod body;
 mod exec;
 pub(crate) mod files;
 mod named;

@@ -56,6 +56,8 @@ pub struct ToolOutput {
     pub brief: String,
     /// What changed in a file, for people.
     pub diff: String,
+    /// The text is a part of a file.
+    pub page: Option<crate::tools::body::Page>,
 }
 
 impl ToolOutput {

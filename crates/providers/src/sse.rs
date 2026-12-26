@@ -1,7 +1,9 @@
 //! Server-sent events decoding shared by the HTTP adapters.
 use crate::ProviderError;
 use futures::StreamExt;
+use serde_json::Value;
 use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Largest accepted single event, a guard against endless lines.
@@ -50,15 +52,55 @@ impl Parser {
     }
 }
 
-/// Read an event stream to its end.
+/// Send a request and wait until its answer begins.
+pub async fn open(
+    request: reqwest::RequestBuilder,
+    until: Instant,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError> {
+    let resp = within(until, cancel, request.send()).await?.map_err(ProviderError::from_reqwest)?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    Err(within(until, cancel, ProviderError::from_response(resp)).await?)
+}
+
+/// The whole of an answer that is not streamed.
+pub async fn whole(
+    resp: reqwest::Response,
+    until: Instant,
+    cancel: &CancellationToken,
+) -> Result<String, ProviderError> {
+    within(until, cancel, resp.text()).await?.map_err(ProviderError::from_reqwest)
+}
+
+/// What a question without a body is answered with.
+pub async fn json(request: reqwest::RequestBuilder, until: Instant) -> Result<serde_json::Value, ProviderError> {
+    let cancel = CancellationToken::new();
+    let body = whole(open(request, until, &cancel).await?, until, &cancel).await?;
+    serde_json::from_str(&body).map_err(|e| ProviderError::Malformed(e.to_string()))
+}
+
+async fn within<T>(until: Instant, cancel: &CancellationToken, f: impl Future<Output = T>) -> Result<T, ProviderError> {
+    tokio::select! {
+        r = tokio::time::timeout_at(until, f) => r.map_err(|_| ProviderError::Timeout("no complete answer in time".into())),
+        _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+    }
+}
+
+/// Read an event stream to its end. It may take any time as long as it
+/// delivers: `idle` limits the silence, and `limit` the time in which only
+/// signs of life come. `f` says whether an event had a part of the answer.
 pub async fn read(
     resp: reqwest::Response,
     idle: Duration,
+    limit: Duration,
     cancel: &CancellationToken,
-    mut f: impl FnMut(&str) -> Result<(), ProviderError>,
+    mut f: impl FnMut(&str) -> Result<bool, ProviderError>,
 ) -> Result<(), ProviderError> {
     let mut body = resp.bytes_stream();
     let mut p = Parser::default();
+    let mut told = Instant::now();
     loop {
         let next = tokio::select! {
             n = tokio::time::timeout(idle, body.next()) => n,
@@ -66,9 +108,17 @@ pub async fn read(
         };
         match next {
             Err(_) => return Err(ProviderError::Timeout(format!("no data for {}s", idle.as_secs()))),
-            Ok(None) => return p.finish(&mut f),
+            Ok(None) => return p.finish(|d| f(d).map(drop)),
             Ok(Some(Err(e))) => return Err(ProviderError::from_reqwest(e)),
-            Ok(Some(Ok(b))) => p.push(&b, &mut f)?,
+            Ok(Some(Ok(b))) => p.push(&b, |d| {
+                if f(d)? {
+                    told = Instant::now();
+                }
+                Ok(())
+            })?,
+        }
+        if told.elapsed() > limit {
+            return Err(ProviderError::Timeout(format!("only signs of life for {}s", limit.as_secs())));
         }
         if p.size() > MAX_EVENT {
             return Err(ProviderError::Malformed("stream event too large".into()));
@@ -76,9 +126,65 @@ pub async fn read(
     }
 }
 
+/// Whether an event has a part of an answer. Services repeat others, also some
+/// that look like an answer without anything in it.
+pub fn delivers(v: &Value) -> bool {
+    const PARTS: &[&str] = &[
+        "text",
+        "thinking",
+        "partial_json",
+        "arguments",
+        "content",
+        "reasoning",
+        "reasoning_content",
+        "refusal",
+        "signature",
+        "data",
+        "delta",
+        "name",
+        "finish_reason",
+        "stop_reason",
+        "encrypted_content",
+    ];
+    let waits = |t: &str| ["ping", "keepalive", "queued", "response.in_progress"].iter().any(|w| t.ends_with(w));
+    match v {
+        Value::Object(o) if o.get("type").and_then(Value::as_str).is_some_and(waits) => false,
+        Value::Object(o) => o.iter().any(|(k, v)| match v {
+            Value::String(s) => !s.is_empty() && PARTS.contains(&k.as_str()),
+            v => delivers(v),
+        }),
+        Value::Array(a) => a.iter().any(delivers),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn signs_of_life_are_no_answer() {
+        for v in [
+            json!({"type": "ping"}),
+            json!({"type": "keepalive", "sequence_number": 3}),
+            json!({"choices": []}),
+            json!({"id": "x", "model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}),
+            json!({"type": "response.in_progress", "response": {"tools": [{"name": "exec"}]}}),
+        ] {
+            assert!(!delivers(&v), "{v}");
+        }
+        for v in [
+            json!({"choices": [{"delta": {"content": "a"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "a"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            json!({"type": "response.output_text.delta", "delta": "a"}),
+            json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{"}}),
+        ] {
+            assert!(delivers(&v), "{v}");
+        }
+    }
 
     #[test]
     fn events_survive_any_chunking() {

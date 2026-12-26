@@ -293,15 +293,27 @@ is filtered or reaches the output limit.
 
 After a lost connection, an overload or a rate limit the request is repeated up
 to ten times, with pauses that double from half a second to a minute, or as long
-as the service asks for. Each one is shown. Then the next model in
-`fallbackModel` is tried. `max_retries` of the provider changes the number;
-lower it if you have a fallback and want it sooner. Wrong keys and invalid
-requests are not repeated.
+as the service asks for. Each one is shown. `max_retries` of the provider changes
+the number. If another model follows in `fallbackModel`, it is tried after two
+short repeats. If the service asks for more than a minute, HEALIX does not wait:
+the next model is tried, or the message says how long to wait. Wrong keys and
+invalid requests are not repeated.
 
 If the output limit cuts an answer short, HEALIX asks the model to continue
 up to three times. If the answer still ends early or the model declines,
 the task fails. Partial text stays in the conversation. Tasks depending on
-that answer do not run.
+that answer do not run. If the limit cut a tool call, the model is told which
+one was not executed.
+
+What the model wrote before you pressed Esc stays in the conversation, marked as
+interrupted.
+
+### When one prompt takes very long
+
+A prompt ends after 200 steps, two million new tokens or an hour
+(`agent.max_steps`, `max_turn_tokens`, `max_turn_secs`). Input from the cache of the
+service does not count. Nothing is lost: write "continue" to go on. It also ends if
+the model makes the same calls again and again and nothing changes.
 
 One request without a conversation, for scripts:
 
@@ -488,6 +500,20 @@ You review changes. Name each mistake with its file and line.
 The agent starts it when the description fits, or when you ask for it by name.
 `/agents` or `healix agent definitions` lists them with everything that does not work
 here as it is written. [All fields](configuration.md#subagents)
+
+The agent hears the result of a subagent when it has finished, or with your next
+prompt. It is treated as data, not as instructions.
+
+## How files are changed
+
+A file keeps its encoding (UTF-8, UTF-16, CP949 …), byte order mark, line ends and
+permissions. New files are UTF-8. If a file cannot be read without loss, or the new text does not fit
+into its encoding, HEALIX refuses and says why. Where a file has two kinds of line ends, `edit` leaves
+the other lines alone, and a file that is written as a whole gets the kind that most lines had.
+
+Secrets in files are shown to the model as `[REDACTED]`. A change that would write this
+mark in place of the secret is refused. A long file is read in parts, and one that was seen only
+in part cannot be replaced as a whole.
 
 ## Skills, MCP, other agents, memory
 
