@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The keys of the dashboard and of lists work with a Korean two-set layout: `ㅂ` is `q`.
+- `healix exec` is `healix run`, and a prompt without a command gets a hint.
+- `echo "go on" | healix --continue`, or `--resume NAME`, gives the prompt to that session. Before,
+  `--continue` was ignored there and a new session made.
 - New conversation bodies use private JSON Lines files by default. Existing
   conversations remain readable. Use [data transcripts](docs/operations/README.md#data)
   to move old bodies or return to SQLite. Data backups include the message bodies.
@@ -52,8 +56,20 @@ versions follow [Semantic Versioning](https://semver.org/).
   the new `agent.max_subagents_total` for the process.
 - The model is told which tool call the output limit cut off.
 - `healix mcp list` shows no secrets of command lines and addresses.
+- These end with exit status 2 now. Most were accepted before and had no effect:
+  - an option of a new session, `--continue`, `--resume` or `--dashboard` before a command that has no use for it,
+    and the same option both before and after `run`;
+  - `run --session` with a profile, permission, directory or worktree, which that session has already;
+  - `--continue` or `--resume` with an option for a new session;
+  - standard input over 4 MiB, which was cut without a word, or not in UTF-8 when it is the prompt;
+  - `--resume` or `healix resume` without a name, and `--dashboard`, where there is no terminal.
+- With `--json`, wrong use of the command line is `{"error": …, "code": 2}` on standard output.
+- `auto_resume_session` and `startup_dashboard` do not apply when an option for a new session is given.
+- `attach --readonly` holds for the sessions you go to from there, until `/control`.
 - Pull requests build and test the macOS ARM64 package on the same machine.
   CI can retry one cancelled macOS job without a recorded runner or steps.
+- CI builds the tests once, takes no other machines for documents alone, and has one check, `gate`,
+  that says whether a pull request can be merged.
 
 - The session server and agent now use the same storage interface for conversation
   history, including shorter context, branches, pictures and rewinds.
@@ -68,6 +84,19 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `… | healix run "prompt"` dropped what was piped in. It goes with the prompt now, as data. A pipe
+  that is silent for 3 seconds is left out with a note; `-` at the end waits for it. The list of a loop that
+  reads a file is left alone; one that reads a pipe needs `< /dev/null` after the command.
+- `--continue` and the list for `--resume` did not see that a session is of this directory if one of the two names went
+  over a link, such as `/var` or `/tmp` on macOS.
+- Options before `run` and `session create`, such as `--permission read_only`, had no effect.
+- A look at earlier prompts, at another session or at the dashboard, or an order that failed, turned
+  watching into control, printed a conversation again, or put a half-written prompt where the answer to a
+  question goes.
+- `/clear` in a session opened from the dashboard lost its profile, permission and directory.
+- ↑ and ↓ move by the rows on the screen. A draft is not lost by changing an older prompt, and Ctrl+C
+  keeps the text it clears in the history.
+- `@` and paths find files whose Korean names the disk holds in parts, as macOS makes them.
 - Backups keep readable messages when a transcript is missing or damaged.
   They mark unreadable messages and warn with a count for each affected session.
 - Direct commands request a daemon restart when its lock prevents a schema

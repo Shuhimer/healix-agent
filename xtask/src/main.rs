@@ -8,12 +8,14 @@ mod package;
 mod scripts;
 #[cfg(all(test, windows))]
 mod scripts_windows;
+mod suite;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
+use suite::Which::{File, Files, Unit, Units};
 
 #[derive(Parser)]
 #[command(name = "cargo xtask", about = "Development automation")]
@@ -119,19 +121,29 @@ pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace").to_path_buf()
 }
 
+/// A program without what cargo told this one about its package. Build scripts
+/// watch these variables, so `cargo build` and `cargo xtask` would otherwise
+/// build a part of the dependencies again in turns.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(program);
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| k.starts_with("CARGO_PKG_") || k.starts_with("CARGO_MANIFEST_")) {
+            c.env_remove(k);
+        }
+    }
+    c
+}
+
 pub fn run(program: &str, args: &[&str]) -> Result<()> {
     eprintln!("$ {program} {}", args.join(" "));
-    let s = Command::new(program)
-        .args(args)
-        .current_dir(root())
-        .status()
-        .with_context(|| format!("cannot run {program}"))?;
+    let s =
+        command(program).args(args).current_dir(root()).status().with_context(|| format!("cannot run {program}"))?;
     ensure!(s.success(), "{program} {} failed ({s})", args.first().unwrap_or(&""));
     Ok(())
 }
 
 pub fn output(program: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(program).args(args).current_dir(root()).stdin(Stdio::null()).output().ok()?;
+    let o = command(program).args(args).current_dir(root()).stdin(Stdio::null()).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -139,18 +151,14 @@ pub fn output(program: &str, args: &[&str]) -> Option<String> {
 fn tests(args: &[&str]) -> Result<usize> {
     eprintln!("$ cargo test {}", args.join(" "));
     let start = Instant::now();
-    let o = Command::new("cargo")
+    let o = command("cargo")
         .args(["test", "--no-fail-fast"])
         .args(args)
         .current_dir(root())
         .stderr(Stdio::inherit())
         .output()?;
     let out = String::from_utf8_lossy(&o.stdout);
-    let passed: usize = out
-        .lines()
-        .filter_map(|l| l.strip_prefix("test result: "))
-        .filter_map(|l| l.split(" passed").next()?.rsplit(' ').next()?.parse::<usize>().ok())
-        .sum();
+    let passed = suite::passed(&out);
     if !o.status.success() {
         print!("{out}");
         bail!("tests failed");
@@ -164,7 +172,6 @@ fn tests(args: &[&str]) -> Result<usize> {
 }
 
 fn main() -> Result<()> {
-    let app = |t: &'static str| ["-p", "healix", "--test", t];
     match Cli::parse().cmd {
         Cmd::Doctor => doctor()?,
         Cmd::Bootstrap => {
@@ -175,97 +182,99 @@ fn main() -> Result<()> {
         Cmd::Fmt { check: false } => run("cargo", &["fmt", "--all"])?,
         Cmd::Lint { target } => lint(target.as_deref())?,
         Cmd::Test => {
-            tests(&["--workspace", "--lib", "--bins"])?;
+            suite::run(&[Units], &[])?;
         }
         Cmd::TestIntegration => {
-            for p in ["healix-agent", "healix-providers", "healix-server", "healix-ops", "healix-tui"] {
-                tests(&["-p", p, "--tests"])?;
-            }
+            // All but the executable, so that a new file is not forgotten in CI.
+            suite::run(&[Files(|p| p != "healix" && p != "healix-platform")], &[])?;
         }
         Cmd::TestE2e => {
             // All of them, so that a new file is not forgotten in CI.
-            tests(&["-p", "healix", "--tests"])?;
+            suite::run(&[Files(|p| p == "healix")], &[])?;
         }
         Cmd::TestSessions => {
-            tests(&["-p", "healix-server", "--test", "sessions", "--test", "person", "--test", "plan"])?;
-            tests(&["-p", "healix", "--test", "person", "--test", "plan"])?;
-            tests(&["-p", "healix-server", "--test", "tasks", "sessions_delegate"])?;
+            suite::run(
+                &[File("healix-server", "sessions"), File("healix-server", "person"), File("healix-server", "plan")],
+                &[],
+            )?;
+            suite::run(&[File("healix", "person"), File("healix", "plan")], &[])?;
+            suite::run(&[File("healix-server", "tasks")], &["sessions_delegate"])?;
         }
         Cmd::TestDaemon => {
-            tests(&["-p", "healix", "--test", "sessions", "configuration_and_diagnosis"])?;
-            tests(&["-p", "healix", "--test", "sessions", "daemon"])?;
-            tests(&["-p", "healix", "--test", "operations", "safe_mode"])?;
+            suite::run(&[File("healix", "sessions")], &["configuration_and_diagnosis"])?;
+            suite::run(&[File("healix", "sessions")], &["daemon"])?;
+            suite::run(&[File("healix", "operations")], &["safe_mode"])?;
         }
         Cmd::TestAttach => {
-            tests(&["-p", "healix-server", "--test", "sessions", "replayed"])?;
-            tests(&["-p", "healix-server", "--test", "sessions", "observers"])?;
-            tests(&["-p", "healix-server", "--test", "sessions", "reconnect"])?;
-            tests(&["-p", "healix", "--test", "sessions", "detach"])?;
-            tests(&["-p", "healix", "--test", "sessions", "watchers"])?;
+            suite::run(&[File("healix-server", "sessions")], &["replayed"])?;
+            suite::run(&[File("healix-server", "sessions")], &["observers"])?;
+            suite::run(&[File("healix-server", "sessions")], &["reconnect"])?;
+            suite::run(&[File("healix", "sessions")], &["detach"])?;
+            suite::run(&[File("healix", "sessions")], &["watchers"])?;
         }
         Cmd::TestBackground => {
-            tests(&["-p", "healix-server", "--test", "tasks"])?;
-            tests(&["-p", "healix", "--test", "sessions", "background"])?;
+            suite::run(&[File("healix-server", "tasks")], &[])?;
+            suite::run(&[File("healix", "sessions")], &["background"])?;
         }
         Cmd::TestRecovery => {
-            tests(&["-p", "healix-server", "--test", "tasks", "restart"])?;
-            tests(&["-p", "healix-server", "--test", "tasks", "crash"])?;
-            tests(&["-p", "healix-agent", "--test", "loop", "interrupted"])?;
-            tests(&["-p", "healix-ops", "--test", "engine", "restart"])?;
-            tests(&["-p", "healix-ops", "--test", "engine", "interrupted"])?;
-            tests(&["-p", "healix-ops", "--test", "engine", "crash"])?;
-            tests(&["-p", "healix", "--test", "operations", "killed"])?;
+            suite::run(&[File("healix-server", "tasks")], &["restart"])?;
+            suite::run(&[File("healix-server", "tasks")], &["crash"])?;
+            suite::run(&[File("healix-agent", "loop")], &["interrupted"])?;
+            suite::run(&[File("healix-ops", "engine")], &["restart"])?;
+            suite::run(&[File("healix-ops", "engine")], &["interrupted"])?;
+            suite::run(&[File("healix-ops", "engine")], &["crash"])?;
+            suite::run(&[File("healix", "operations")], &["killed"])?;
         }
         Cmd::TestRemote(r) => {
-            tests(&["-p", "healix-client", "--lib"])?;
-            tests(&["-p", "healix", "--test", "sessions", "transport"])?;
+            suite::run(&[Unit("healix-client")], &[])?;
+            suite::run(&[File("healix", "sessions")], &["transport"])?;
             if !r.no_ssh {
                 let t = if cfg!(windows) { "ssh_windows" } else { "ssh" };
-                tests(&["-p", "healix", "--test", t, "--", "--ignored"])?;
+                suite::run(&[File("healix", t)], &["--ignored"])?;
             }
             if r.kubernetes {
-                tests(&["-p", "healix", "--test", "kubernetes", "--", "--ignored"])?;
+                suite::run(&[File("healix", "kubernetes")], &["--ignored"])?;
             }
         }
         Cmd::TestPlatform => {
-            tests(&["-p", "healix-platform"])?;
-            tests(&["-p", "healix-agent", "--lib", "command"])?;
+            suite::run(&[Unit("healix-platform"), Files(|p| p == "healix-platform")], &[])?;
+            suite::run(&[Unit("healix-agent")], &["command"])?;
         }
         Cmd::TestDashboard => {
-            tests(&["-p", "healix-tui", "--lib"])?;
-            tests(&["-p", "healix-tui", "--test", "dashboard", "--", "--skip", "scale"])?;
-            tests(&app("dashboard"))?;
+            suite::run(&[Unit("healix-tui")], &[])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["--skip", "scale"])?;
+            suite::run(&[File("healix", "dashboard")], &[])?;
         }
         Cmd::TestDashboardRender => {
-            tests(&["-p", "healix-tui", "--test", "dashboard", "every_size"])?;
-            tests(&["-p", "healix-tui", "--test", "dashboard", "control_the_terminal"])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["every_size"])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["control_the_terminal"])?;
         }
         Cmd::TestDashboardAttach => {
-            tests(&["-p", "healix", "--test", "dashboard", "attach"])?;
+            suite::run(&[File("healix", "dashboard")], &["attach"])?;
         }
         Cmd::TestDashboardRemote => {
-            tests(&["-p", "healix", "--test", "dashboard", "hosts"])?;
-            tests(&["-p", "healix-tui", "--test", "dashboard", "hosts"])?;
-            tests(&["-p", "healix-tui", "--test", "dashboard", "daemon"])?;
+            suite::run(&[File("healix", "dashboard")], &["hosts"])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["hosts"])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["daemon"])?;
         }
         Cmd::TestDashboardRecovery => {
-            tests(&["-p", "healix-tui", "--test", "dashboard", "lost_connection"])?;
-            tests(&["-p", "healix", "--test", "dashboard", "offline"])?;
-            tests(&["-p", "healix-server", "--test", "sessions", "without_gaps"])?;
+            suite::run(&[File("healix-tui", "dashboard")], &["lost_connection"])?;
+            suite::run(&[File("healix", "dashboard")], &["offline"])?;
+            suite::run(&[File("healix-server", "sessions")], &["without_gaps"])?;
         }
         Cmd::TestDashboardScale => {
             tests(&["--release", "-p", "healix-tui", "--test", "dashboard", "scale", "--", "--nocapture"])?;
         }
         Cmd::TestService => {
-            tests(&["-p", "healix", "--test", "service", "--", "--ignored"])?;
+            suite::run(&[File("healix", "service")], &["--ignored"])?;
         }
         Cmd::TestOperations => {
-            tests(&["-p", "healix-ops"])?;
-            tests(&app("operations"))?;
+            suite::run(&[Unit("healix-ops"), Files(|p| p == "healix-ops")], &[])?;
+            suite::run(&[File("healix", "operations")], &[])?;
         }
         Cmd::Soak { seconds, no_kills } => {
             // The test reads its duration from the environment.
-            let s = Command::new("cargo")
+            let s = command("cargo")
                 .args(["test", "--release", "-p", "healix", "--test", "soak", "--", "--ignored", "--nocapture"])
                 .env("HEALIX_SOAK_SECS", seconds.to_string())
                 .env("HEALIX_SOAK_KILLS", if no_kills { "0" } else { "1" })

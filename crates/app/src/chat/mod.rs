@@ -1,6 +1,7 @@
 //! Interactive client of one session.
 
 mod choice;
+mod complete;
 mod context;
 pub(crate) mod copy;
 mod grants;
@@ -10,18 +11,21 @@ pub mod models;
 pub mod plan;
 mod rewind;
 pub(crate) mod screen;
+mod slash;
 pub mod statusline;
 mod steps;
+mod visit;
 
-use crate::cli::{NewSession, Op, Slash};
+use crate::cli::Slash;
 use crate::connect::{App, Conn, Kind};
 use crate::events::Printer;
 use crate::markdown::Markdown;
-use crate::ops::{self, Out};
+use crate::ops;
 use crate::view::{self, bold, cyan, dim, green, red, yellow};
 use anyhow::Result;
 use choice::{Choice, Reply};
 use clap::Parser;
+use complete::dropped;
 use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use healix_client::{Feed, Filter, Link, LinkState};
 use healix_core::config::{RemoteConfig, WhileBusy};
@@ -36,91 +40,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use visit::{Back, Watched};
+pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick, session_loop, visit, watched};
 
-/// How a session is entered.
-#[derive(Debug, Clone, Default)]
-pub struct Entry {
-    pub readonly: bool,
-    pub follow: bool,
-    pub takeover: bool,
-    pub tail: u64,
-    pub since: Option<String>,
-    /// Opened from the dashboard, which then does the switching.
-    pub dashboard: bool,
-}
-
-/// Why the interface of a session ended.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outcome {
-    Detached,
-    /// The interface should close altogether.
-    Exit,
-    /// `SESSION` on this host or `HOST/SESSION`.
-    Switch(String),
-    Next,
-    Previous,
-    New(Option<String>),
-    Connect(String),
-    /// Open an editor, which needs the terminal, and come back.
-    Edit(Edit),
-    /// Leave this conversation as it is and start an empty one like it.
-    Clear,
-    /// Choose one of the earlier prompts.
-    Past,
-    /// Go back to one of the prompts of this conversation.
-    Rewind,
-    /// A request was refused with a question to the person.
-    Sure(&'static str, healix_client::proto::RpcError),
-    /// The list of earlier sessions.
-    History,
-    /// The list of models.
-    Model,
-    /// Set up another service.
-    Login,
-    /// Choose what of this answer to copy.
-    Copy(String),
-    /// Choose what stands under the input.
-    StatusLine(String),
-    Dashboard,
-    Switcher,
-    /// Install the new version and come back to this session.
-    Update,
-    /// The session or the connection is gone.
-    Ended(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Edit {
-    /// What the model remembers of the shortened part of this session.
-    Summary,
-    Memory(String),
-    /// What is being typed.
-    Prompt,
-}
-
-/// Unsent text per session, kept while switching.
-pub type Drafts = HashMap<String, Draft>;
-
-#[derive(Default)]
-pub struct Draft {
-    text: Text,
-    pictures: copy::Pictures,
-    /// Set if the person only looked away for a moment.
-    back: Option<Back>,
-}
-/// What the terminal already shows of a session.
-struct Back {
-    seq: i64,
-    streamed: String,
-    partial: String,
-    md: Markdown,
-    proposed: Proposed,
-    steps_hidden: bool,
-}
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
-/// How long a pasted path is looked at. After that it is text.
-const LOOK: Duration = Duration::from_millis(300);
 
 enum Msg {
     Print(String),
@@ -130,6 +54,8 @@ enum Msg {
     Complete(String, Vec<Item>),
     Menu(String, Vec<Item>),
     Refresh(Value),
+    /// The daemon answered a request for control, perhaps with a refusal.
+    Control(Option<String>),
     /// Names of the commands that people wrote themselves.
     Commands(Vec<(String, String, String)>),
     /// What the clipboard has for this word in the input.
@@ -149,86 +75,6 @@ enum Msg {
     Branch(Option<String>),
 }
 
-const HELP: &[(&str, &str)] = &[
-    ("/help", "chat.help.help"),
-    ("/status", "chat.help.status"),
-    ("/model [NAME]", "chat.help.model"),
-    ("/clear", "chat.help.clear"),
-    ("/resume, /history", "chat.help.resume"),
-    ("/compact [FOCUS]", "chat.help.compact"),
-    ("/diff", "chat.help.diff"),
-    ("/undo", "chat.help.undo"),
-    ("/redo", "chat.help.redo"),
-    ("/rewind", "chat.help.rewind"),
-    ("/plan [TEXT]", "chat.help.plan"),
-    ("/permissions [LEVEL]", "chat.help.permissions"),
-    ("/login", "chat.help.login"),
-    ("/statusline", "chat.help.statusline"),
-    ("/init", "chat.help.init"),
-    ("/review [WHAT]", "chat.help.review"),
-    ("/export [FILE]", "chat.help.export"),
-    ("/copy [N]", "chat.help.copy"),
-    ("/usage", "chat.help.usage"),
-    ("!COMMAND", "chat.help.shell"),
-    ("/sessions", "chat.help.sessions"),
-    ("/session", "chat.help.session"),
-    ("/new [NAME]", "chat.help.new"),
-    ("/switch [HOST/]SESSION", "chat.help.switch"),
-    ("/attach [HOST/]SESSION", "chat.help.switch"),
-    ("/rename NAME or TITLE", "chat.help.rename"),
-    ("/fork [NAME]", "chat.help.fork"),
-    ("/handoff [TEXT]", "chat.help.handoff"),
-    ("/now PROMPT", "chat.help.now"),
-    ("/queue PROMPT", "chat.help.queue"),
-    ("/branch PROMPT", "chat.help.branch"),
-    ("/side PROMPT", "chat.help.side"),
-    ("/background PROMPT", "chat.help.background"),
-    ("/tasks", "chat.help.tasks"),
-    ("/steps", "chat.help.steps"),
-    ("/foreground [TASK]", "chat.help.foreground"),
-    ("/cancel", "chat.help.cancel"),
-    ("/pause", "chat.help.pause"),
-    ("/jobs", "chat.help.jobs"),
-    ("/logs TASK", "chat.help.logs"),
-    ("/clients", "chat.help.clients"),
-    ("/control", "chat.help.control"),
-    ("/release-control", "chat.help.release"),
-    ("/workspace", "chat.help.workspace"),
-    ("/context", "chat.help.context"),
-    ("/compact show|edit", "chat.help.compact_edit"),
-    ("/commands", "chat.help.commands"),
-    ("/mcp", "chat.help.mcp"),
-    ("/mcp approve|deny NAME", "chat.help.mcp_decide"),
-    ("/hooks", "chat.help.hooks"),
-    ("/hooks allow|forbid", "chat.help.hooks_decide"),
-    ("/a2a", "chat.help.a2a"),
-    ("/update", "chat.help.update"),
-    ("/approvals", "chat.help.approvals"),
-    ("/grants", "chat.help.grants"),
-    ("/grants add COMMAND", "chat.help.grants_add"),
-    ("/grants withdraw ID", "chat.help.grants_withdraw"),
-    ("/monitor …", "chat.help.monitor"),
-    ("/schedule …", "chat.help.schedule"),
-    ("/incidents", "chat.help.incidents"),
-    ("/report KIND", "chat.help.report"),
-    ("/tools", "chat.help.tools"),
-    ("/skills", "chat.help.skills"),
-    ("/agents", "chat.help.agents"),
-    ("/memory", "chat.help.files"),
-    ("/memory allow|deny FILE", "chat.help.files_decide"),
-    ("/memory TEXT", "chat.help.memory"),
-    ("/memory add TEXT", "chat.help.memory_add"),
-    ("/memory edit|delete ID", "chat.help.memory_edit"),
-    ("/remotes", "chat.help.remotes"),
-    ("/connect REMOTE", "chat.help.connect"),
-    ("/disconnect", "chat.help.disconnect"),
-    ("/config", "chat.help.config"),
-    ("/doctor", "chat.help.doctor"),
-    ("/dashboard", "chat.help.dashboard"),
-    ("/detach", "chat.help.detach"),
-    ("/exit", "chat.help.exit"),
-];
-
 struct Chat<'a> {
     app: &'a App,
     link: Arc<Link>,
@@ -237,6 +83,10 @@ struct Chat<'a> {
     info: Value,
     mode: String,
     follow: bool,
+    /// Only watching, because the person wants it so.
+    readonly: bool,
+    /// Requests for control that are not answered yet.
+    asking: usize,
     from_dashboard: bool,
     /// The running task of this session.
     running: Option<(String, Instant)>,
@@ -263,7 +113,8 @@ struct Chat<'a> {
     stash: Option<Text>,
     editor: Editor,
     chord: bool,
-    asking_switch: bool,
+    /// Asking for the session to go to, and what was being typed before.
+    asking_switch: Option<Text>,
     last_interrupt: Option<Instant>,
     last_esc: Option<Instant>,
     last_clear: Option<Instant>,
@@ -337,7 +188,9 @@ fn environment(app: &App, kind: &Kind) -> Option<String> {
 
 /// Attach to a session and interact with it until the person leaves.
 pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &mut Drafts) -> Result<Outcome> {
-    let mode = if entry.follow {
+    let mode = if entry.asked {
+        "interactive"
+    } else if entry.follow {
         "follow"
     } else if entry.readonly {
         "read_only"
@@ -355,13 +208,17 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let (tx, mut rx) = mpsc::unbounded_channel();
     let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
     let history = copy::history(app, &id);
+    // Control that was asked for before a look aside, and is there now.
+    let given = entry.asked && snap["mode"] == "interactive";
     let mut c = Chat {
         app,
         link: conn.link.clone(),
         kind: conn.kind.clone(),
         info: snap["session"].clone(),
         mode: snap["mode"].as_str().unwrap_or("read_only").into(),
-        follow: entry.follow,
+        follow: entry.follow && !given,
+        readonly: entry.readonly && !given,
+        asking: 0,
         from_dashboard: entry.dashboard,
         running: None,
         seen: Printer::live(columns()).speaking(app.lang),
@@ -379,7 +236,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         stash: None,
         editor: Editor::with_history(history.clone()),
         chord: false,
-        asking_switch: false,
+        asking_switch: None,
         last_interrupt: None,
         last_esc: None,
         last_clear: None,
@@ -410,22 +267,14 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     // The events of the snapshot do not tell of steps.
     c.seen.steps = snap["steps"].is_object();
     let mut shown = -1;
-    if let Some(d) = drafts.remove(&id) {
-        c.pictures = d.pictures;
-        if !d.text.text.is_empty() {
-            if d.text.typed == Default::default() {
-                c.paste(&d.text.text);
-                c.editor.with = d.text.with;
-            } else {
-                c.editor.put(d.text);
-            }
-        }
-        if let Some(b) = d.back {
-            shown = b.seq;
-            (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
-            c.steps.hidden = b.steps_hidden;
-        }
+    let mut draft = drafts.remove(&id).unwrap_or_default();
+    if let Some(b) = draft.back.take() {
+        shown = b.seq;
+        (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
+        c.steps.hidden = b.steps_hidden;
+        c.editor = Editor::with_history(b.history);
     }
+    c.pick_up(draft);
     c.pictures.begin(&snap["pictures"], &history);
     c.set_list(&snap["approval_list"]);
     if shown < 0 {
@@ -446,9 +295,6 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     {
         c.running = Some((t["id"].as_str().unwrap_or("").into(), Instant::now()));
     }
-    if !c.approvals.is_empty() && c.mode == "interactive" {
-        c.stash();
-    }
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
     let _raw = RawMode::enter()?;
@@ -464,15 +310,18 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         c.notice();
         let status = c.status();
         let label = c.label();
+        c.editor.indent = text::width(&text::strip_ansi(&label));
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let width = usize::from(w.max(20)) - 1;
         if c.seen.width != width {
             c.seen.width = width;
             c.md.width = width;
         }
+        c.editor.width = width;
         let partial = c.above(width, h.into());
         let placeholder = c.t("chat.placeholder");
-        let free = c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && !c.asking_switch;
+        let free =
+            c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && c.asking_switch.is_none();
         let below = match (&c.choice, &c.menu) {
             (_, None) if c.choosing() && c.offer.is_some() => {
                 c.offer.as_ref().map(|o| o.text(app.lang, width, h.into()))
@@ -561,6 +410,15 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
             }
             m = rx.recv() => match m {
+                Some(Msg::Control(refusal)) => {
+                    // After `/release-control` the answer is of no use any more.
+                    if refusal.is_none() && c.asking > 0 {
+                        c.mode = "interactive".into();
+                        (c.readonly, c.follow) = (false, false);
+                    }
+                    c.asking = c.asking.saturating_sub(1);
+                    refusal.into_iter().for_each(|t| c.print(yellow(&t)));
+                }
                 Some(Msg::Print(t)) => {
                     if t.contains('\n') {
                         c.gap();
@@ -625,104 +483,31 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
     c.bar.stop().await;
     c.stop_reading();
-    let mut text = c.stash.take().unwrap_or_else(|| c.editor.take());
-    let whole = if text.text.trim().is_empty() { String::new() } else { c.unpaste(&text.text) };
-    if whole != text.text {
-        (text.text, text.typed) = (whole, Default::default());
+    let mut draft = c.put_down();
+    if !matches!(outcome, Outcome::Ended(_)) {
+        let mut history = c.editor.take_history();
+        if !c.pastes.is_empty() {
+            for t in &mut history {
+                t.change(c.unpaste(&t.text));
+            }
+        }
+        draft.back = Some(Back {
+            seq: c.seq,
+            streamed: std::mem::take(&mut c.streamed),
+            partial: std::mem::take(&mut c.partial),
+            md: std::mem::take(&mut c.md),
+            proposed: c.proposed.clone(),
+            steps_hidden: c.steps.hidden,
+            history,
+        });
     }
-    let back = outcome.is_aside().then(|| Back {
-        seq: c.seq,
-        streamed: std::mem::take(&mut c.streamed),
-        partial: std::mem::take(&mut c.partial),
-        md: std::mem::take(&mut c.md),
-        proposed: c.proposed.clone(),
-        steps_hidden: c.steps.hidden,
-    });
-    if !text.text.is_empty() || back.is_some() {
-        drafts.insert(id.clone(), Draft { text, pictures: c.pictures, back });
-    }
+    draft.watched = Some(Watched { readonly: c.readonly, follow: c.follow, asked: c.asking > 0 });
+    drafts.insert(id.clone(), draft);
     if !matches!(outcome, Outcome::Ended(_)) {
         let _ =
             tokio::time::timeout(Duration::from_secs(2), c.link.get("session.detach", json!({"session": id}))).await;
     }
     Ok(outcome)
-}
-
-impl Outcome {
-    /// Whether it is dealt with quickly and the same conversation goes on.
-    fn is_aside(&self) -> bool {
-        matches!(
-            self,
-            Self::Edit(_)
-                | Self::Model
-                | Self::Login
-                | Self::Copy(_)
-                | Self::StatusLine(_)
-                | Self::Past
-                | Self::Rewind
-                | Self::Sure(..)
-        )
-    }
-}
-
-/// What is done between two visits of the same session. False if the outcome
-/// means something else.
-pub async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &mut Drafts) -> bool {
-    match what {
-        Outcome::Model => models::choose(app, conn, session).await,
-        Outcome::Login => models::login(app, conn, session).await,
-        Outcome::Copy(answer) => copy::choose_part(app, conn, answer).await,
-        Outcome::StatusLine(what) => statusline::change(app, what),
-        Outcome::Edit(Edit::Prompt) => {
-            // Under the whole id, which `session` need not be.
-            let Some(d) = drafts.values_mut().find(|d| d.back.is_some()) else { return true };
-            match crate::pick::wait(|| ops::edit(&d.text.text)) {
-                Ok(Some(t)) => (d.text.text, d.text.typed) = (t.trim_end().into(), Default::default()),
-                Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            }
-        }
-        Outcome::Edit(what) => edit(app, conn, session, what).await,
-        Outcome::Past => {
-            let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some()) else { return true };
-            match past(app, id) {
-                Ok(Some(t)) => d.text = t,
-                Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            }
-        }
-        Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
-        Outcome::Rewind => {
-            if let Some(t) = rewind::back(app, conn, session).await
-                && let Some((id, d)) = drafts.iter_mut().find(|d| d.1.back.is_some())
-            {
-                d.text = copy::entered(app, id, t);
-            }
-        }
-        _ => return false,
-    }
-    true
-}
-
-/// Let the person look for an earlier prompt.
-fn past(app: &App, session: &str) -> Result<Option<Text>> {
-    let mut texts: Vec<Text> = vec![];
-    for t in copy::history(app, session).into_iter().rev() {
-        if texts.len() < 1000 && texts.iter().all(|o| o.text != t.text) {
-            texts.push(t);
-        }
-    }
-    if texts.is_empty() {
-        println!("{}", dim(&app.lang.t("chat.past_none")));
-        return Ok(None);
-    }
-    let mut items: Vec<crate::pick::Item> =
-        texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.text).replace(['\n', '\t'], " "), "")).collect();
-    let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
-    Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
-        crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
-        _ => None,
-    })
 }
 
 /// Columns for text of this terminal.
@@ -994,7 +779,7 @@ impl Chat<'_> {
     }
 
     fn label(&self) -> String {
-        if self.asking_switch {
+        if self.asking_switch.is_some() {
             return yellow(&self.t("chat.switch_to"));
         }
         if self.mode != "interactive" {
@@ -1185,6 +970,9 @@ impl Chat<'_> {
                 let mine = p["client"] == self.link.client_id();
                 if mine {
                     self.mode = "interactive".into();
+                    if self.asking > 0 {
+                        (self.readonly, self.follow) = (false, false);
+                    }
                 } else if !p["controller"].is_null() && self.mode == "interactive" {
                     self.mode = "read_only".into();
                     let m = self.t("chat.lost_control");
@@ -1250,13 +1038,41 @@ impl Chat<'_> {
     fn stash(&mut self) {
         self.menu = None;
         if self.stash.is_none() {
-            self.stash = Some(self.editor.take());
+            self.stash = Some(match &mut self.asking_switch {
+                Some(t) => std::mem::take(t),
+                None => self.editor.take(),
+            });
         }
     }
     fn unstash(&mut self) {
-        if let Some(s) = self.stash.take() {
-            self.editor.put(s);
+        let Some(s) = self.stash.take() else { return };
+        let place = self.asking_switch.as_mut();
+        // An answer that nobody waits for any more is not lost.
+        let old = place.map_or_else(|| self.editor.take(), std::mem::take);
+        if !old.text.trim().is_empty() {
+            self.editor.remember(old);
         }
+        match &mut self.asking_switch {
+            Some(t) => *t = s,
+            None => self.editor.put(s),
+        }
+    }
+    /// The question for a session is over, and the input is what it was.
+    fn no_switch(&mut self) {
+        if let Some(t) = self.asking_switch.take() {
+            self.editor.put(t);
+        }
+    }
+    /// Texts that wait for the input.
+    fn waiting(&mut self) -> impl Iterator<Item = &mut Text> {
+        self.stash.iter_mut().chain(&mut self.asking_switch)
+    }
+    /// Empty the input. The arrow brings the text back.
+    fn clear_input(&mut self) {
+        self.stop_reading();
+        let s = self.editor.take();
+        self.editor.remember(s);
+        self.last_clear = None;
     }
 
     // ---- input ----
@@ -1267,7 +1083,7 @@ impl Chat<'_> {
         self.pictures.send = false;
         if self.chord {
             self.chord = false;
-            return match k.code {
+            return match healix_tui::keys::code(&k) {
                 KeyCode::Char('d') => self.leave(Outcome::Detached),
                 KeyCode::Char('n') => self.leave(Outcome::Next),
                 KeyCode::Char('p') => self.leave(Outcome::Previous),
@@ -1275,8 +1091,8 @@ impl Chat<'_> {
                 KeyCode::Char('o') => self.leave(Outcome::Dashboard),
                 KeyCode::Char('s') if self.from_dashboard => self.leave(Outcome::Switcher),
                 KeyCode::Char('s') => {
-                    self.asking_switch = true;
-                    self.stash();
+                    self.menu = None;
+                    self.asking_switch = Some(self.editor.take());
                     self.op(Slash::try_parse_from(["session", "list"]).ok()?.op);
                     None
                 }
@@ -1287,16 +1103,15 @@ impl Chat<'_> {
             self.chord = true;
             return None;
         }
-        if self.asking_switch && k.code == KeyCode::Esc {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() && k.code == KeyCode::Esc {
+            self.no_switch();
             return None;
         }
         if k.code == KeyCode::BackTab || k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT) {
             self.next_mode();
             return None;
         }
-        if k.modifiers == KeyModifiers::CONTROL && !self.asking_switch {
+        if k.modifiers == KeyModifiers::CONTROL && self.asking_switch.is_none() {
             match k.code {
                 KeyCode::Char('o') => {
                     self.expand();
@@ -1312,7 +1127,7 @@ impl Chat<'_> {
                 _ => {}
             }
         }
-        if copy::is_key(&k) && !self.asking_switch {
+        if copy::is_key(&k) && self.asking_switch.is_none() {
             self.read_clipboard();
             return None;
         }
@@ -1334,11 +1149,7 @@ impl Chat<'_> {
                 // Not by impatient repeating of what stopped the work.
                 let recent = self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 if self.clearing() {
-                    self.stop_reading();
-                    let s = self.editor.take();
-                    // The arrow brings it back.
-                    self.editor.remember(s);
-                    self.last_clear = None;
+                    self.clear_input();
                 } else if !recent {
                     self.last_clear = Some(Instant::now());
                 }
@@ -1408,7 +1219,7 @@ impl Chat<'_> {
 
     /// Nothing runs or waits for an answer, and this terminal has control.
     fn may_rewind(&self) -> bool {
-        let open = self.asking_switch || self.question.is_some() || !self.approvals.is_empty();
+        let open = self.asking_switch.is_some() || self.question.is_some() || !self.approvals.is_empty();
         self.mode == "interactive" && !self.busy() && !open && self.can("rewind")
     }
 
@@ -1446,7 +1257,7 @@ impl Chat<'_> {
     }
     /// The list is shown and takes the keys, unless something is being typed.
     fn choosing(&self) -> bool {
-        (self.choice.is_some() || self.offer.is_some()) && !self.asking_switch && self.editor.buf.is_empty()
+        (self.choice.is_some() || self.offer.is_some()) && self.asking_switch.is_none() && self.editor.buf.is_empty()
     }
     /// Text that was on its way when an approval appeared.
     fn keep(&mut self, s: &str) {
@@ -1564,13 +1375,12 @@ impl Chat<'_> {
     }
 
     fn interrupt(&mut self) -> Option<Outcome> {
-        if self.asking_switch {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() {
+            self.no_switch();
             return None;
         }
         if !self.editor.buf.is_empty() {
-            self.editor.take();
+            self.clear_input();
             return None;
         }
         if self.busy() {
@@ -1615,28 +1425,13 @@ impl Chat<'_> {
         });
     }
 
-    fn op(&self, op: Op) {
-        let (link, tx, local) = (self.link.clone(), self.tx.clone(), !matches!(self.kind, Kind::Remote(_)));
-        let (place, lang) = (json!({"session": self.id}), self.app.lang);
-        tokio::spawn(async move {
-            let write = |s: &str| {
-                let _ = tx.send(Msg::Print(s.into()));
-            };
-            let out = Out { json: false, confirm: None, write: &write, place, lang };
-            if let Err(e) = ops::exec(&link, op, local, &out).await {
-                write(&red(&view::clean(&view::error(&e))));
-            }
-        });
-    }
-
     fn submit(&mut self, s: String) -> Option<Outcome> {
         let s = self.unpaste(s.trim());
         let sent = std::mem::take(&mut self.editor.sent);
         (self.by_hand, self.burst) = (sent.by_hand(), None);
         let with = sent.with;
-        if self.asking_switch {
-            self.asking_switch = false;
-            self.unstash();
+        if self.asking_switch.is_some() {
+            self.no_switch();
             return self.leave(Outcome::Switch(s));
         }
         if !self.may_send(&s, &with) {
@@ -1815,783 +1610,5 @@ impl Chat<'_> {
         if let Ok(mut f) = o.open(self.app.paths.history()) {
             let _ = writeln!(f, "{line}");
         }
-    }
-
-    fn slash(&mut self, line: &str) -> Option<Outcome> {
-        let (cmd, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, r)| (c, r.trim()));
-        let me = self.id.clone();
-        let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
-        match cmd {
-            "help" | "?" => {
-                let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
-                let or = format!(" {} ", self.t("said.or"));
-                let t: Vec<String> = HELP
-                    .iter()
-                    .map(|(c, k)| format!("{}  {}", cyan(&text::pad(&c.replace(" or ", &or), w)), self.t(k)))
-                    .collect();
-                let keys = self.keys_text(self.seen.width);
-                self.print(format!("{}\n\n{keys}", t.join("\n")));
-            }
-            "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
-            "detach" => return self.leave(Outcome::Detached),
-            "dashboard" => return self.leave(Outcome::Dashboard),
-            "disconnect" => return self.leave(Outcome::Exit),
-            "connect" if !rest.is_empty() => return self.leave(Outcome::Connect(rest.into())),
-            "switch" | "attach" if !rest.is_empty() => return self.leave(Outcome::Switch(rest.into())),
-            "switch" | "attach" | "sessions" => return self.slash("session list"),
-            "new" => return self.leave(Outcome::New(some(rest))),
-            "clear" => return self.leave(Outcome::Clear),
-            "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v| view::session(&v)),
-            "rename" => self.call("session.update", ops::rename(&me, rest), |v| {
-                Some(dim(&format!("{} · {}", view::cell(&v["name"]), view::cell(&v["title"]))))
-            }),
-            "fork" => {
-                let (link, tx) = (self.link.clone(), self.tx.clone());
-                let p = json!({"session": me, "name": some(rest)});
-                tokio::spawn(async move {
-                    let _ = tx.send(match link.act("session.fork", p).await {
-                        Ok(v) => Msg::End(Outcome::Switch(v["id"].as_str().unwrap_or("").into())),
-                        Err(e) => Msg::Print(red(&view::clean(&e.text(view::screen())))),
-                    });
-                });
-            }
-            "queue" if !rest.is_empty() => self.send(rest, false),
-            "now" if !rest.is_empty() => {
-                // First in line, then the way is cleared.
-                let mut p = json!({"session": me, "prompt": rest, "priority": "critical"});
-                self.add_pictures(&mut p, rest);
-                self.add_typed(&mut p, rest);
-                let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
-                let lang = self.app.lang;
-                tokio::spawn(async move {
-                    let work = async {
-                        link.act("task.submit", p).await?;
-                        if busy {
-                            link.act("session.interrupt", json!({"session": me})).await?;
-                        }
-                        Ok::<_, healix_client::RpcError>(())
-                    };
-                    if let Err(e) = work.await {
-                        let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
-                    }
-                });
-            }
-            "branch" if !rest.is_empty() => self.elsewhere(rest, true),
-            "side" if !rest.is_empty() => self.elsewhere(rest, false),
-            "handoff" => self.call("session.handoff", json!({"session": me, "prompt": rest}), |v| {
-                Some(format!("→ {} ({})", view::cell(&v["session"]["name"]), view::short(&v["session"]["id"])))
-            }),
-            "background" | "bg" if !rest.is_empty() => {
-                if self.kind == Kind::Standalone {
-                    let m = self.t("chat.background_needs_daemon");
-                    self.print(yellow(&m));
-                }
-                let lang = self.app.lang;
-                let mut p = json!({"session": me, "prompt": rest, "background": true});
-                self.add_pictures(&mut p, rest);
-                self.add_typed(&mut p, rest);
-                self.call("task.submit", p, move |v| {
-                    let state = lang.word("dash.state", &view::cell(&v["state"]));
-                    Some(dim(&format!("{} {state}", view::short(&v["id"]))))
-                });
-            }
-            "foreground" | "fg" => {
-                let id = some(rest).or_else(|| self.running.as_ref().map(|r| r.0.clone()));
-                match id {
-                    Some(id) => self.query("task.get", json!({"id": id}), |v| view::task(&v)),
-                    None => self.print(dim(&self.t("chat.note.none"))),
-                }
-            }
-            "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
-            "steps" if rest.is_empty() => self.print_steps(),
-            "cancel" => match (rest, self.running.is_some()) {
-                ("", _) => self.call("session.interrupt", json!({"session": me}), {
-                    let none = self.t("chat.note.none");
-                    move |v| v["task"].is_null().then(|| dim(&none))
-                }),
-                (id, _) => self.call("task.cancel", json!({"id": id}), |_| None),
-            },
-            "pause" if rest.is_empty() => self.call("session.pause", json!({"session": me}), |_| None),
-            "history" => return self.leave(Outcome::History),
-            "resume" if rest.is_empty() && !matches!(self.info["state"].as_str(), Some("paused" | "stopped")) => {
-                return self.leave(Outcome::History);
-            }
-            "resume" if rest.is_empty() => {
-                let lang = self.app.lang;
-                let state = move |v: Value| Some(dim(&lang.word("dash.state", &view::cell(&v["state"]))));
-                self.call("session.resume", json!({"session": me}), state)
-            }
-            "resume" => return self.leave(Outcome::Switch(rest.into())),
-            "jobs" => return self.slash("process list"),
-            "logs" if !rest.is_empty() => return self.slash(&format!("task logs {rest}")),
-            "clients" => self.op(Op::Clients { session: Some(me) }),
-            "control" => {
-                let take = matches!(rest, "takeover" | "--takeover" | "force");
-                let hint = self.t("chat.takeover_hint");
-                let (link, tx) = (self.link.clone(), self.tx.clone());
-                tokio::spawn(async move {
-                    if let Err(e) = link.act("session.control", json!({"session": me, "takeover": take})).await {
-                        let _ =
-                            tx.send(Msg::Print(yellow(&format!("{} {hint}", view::clean(&e.text(view::screen()))))));
-                    }
-                });
-            }
-            "release-control" | "release" => {
-                self.mode = "read_only".into();
-                self.call("session.release", json!({"session": me}), |_| None);
-            }
-            "workspace" if rest.is_empty() => return self.slash(&format!("workspace status {me}")),
-            "login" if matches!(self.kind, Kind::Remote(_)) => {
-                let m = self.t("login.remote");
-                self.print(yellow(&m));
-            }
-            "login" => {
-                if self.need("providers.reload") {
-                    return self.leave(Outcome::Login);
-                }
-            }
-            "model" if rest.is_empty() && self.can("models") => return self.leave(Outcome::Model),
-            "model" if rest.is_empty() => {
-                let all: Vec<String> = self
-                    .app
-                    .config
-                    .providers
-                    .iter()
-                    .flat_map(|(p, c)| c.models.iter().map(move |m| format!("{p}/{m}")))
-                    .collect();
-                self.print(format!("{}\n{}", bold(&view::cell(&self.info["model"])), dim(&all.join("\n"))));
-            }
-            "model" => self.update(json!({"session": me, "model": rest})),
-            "plan" => self.plan(rest),
-            "permissions" | "permission" if rest == "plan" => self.plan(""),
-            "permissions" | "permission" if rest.is_empty() => {
-                let t = format!("{} — {}", self.level(), self.t("chat.permissions"));
-                self.print(t);
-            }
-            "permissions" | "permission" if matches!(rest, "accept_edits" | "accept-edits") => {
-                if self.need("accept_edits") {
-                    self.set_mode("interactive", true);
-                }
-            }
-            "permissions" | "permission" => self.update(json!({"session": me, "permission": rest.replace('-', "_")})),
-            "context" => {
-                let (lang, cols) = (self.app.lang, crossterm::terminal::size().map_or(80, |s| usize::from(s.0)));
-                self.query("session.context", json!({"session": me}), move |v| context::show(lang, cols, &v))
-            }
-            "compact" if rest == "show" => return self.slash(&format!("session summary {me}")),
-            "compact" if rest == "edit" => {
-                if self.running.is_none() {
-                    return Some(Outcome::Edit(Edit::Summary));
-                }
-                let m = self.t("chat.busy");
-                self.print(yellow(&m));
-            }
-            "compact" => {
-                let nothing = self.t("chat.note.nothing_to_shorten");
-                self.call("session.compact", json!({"session": me, "focus": rest}), move |v| {
-                    (v["compacted"] != true).then(|| dim(&nothing))
-                })
-            }
-            "grants" | "grant" if rest.is_empty() => self.grants(),
-            "grants" => self.words("grant", &format!("grant {rest}")),
-            "approvals" if rest.is_empty() => return self.slash("approval list"),
-            "incidents" if rest.is_empty() => return self.slash("incident list"),
-            "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
-            "schedule" | "schedules" if rest.is_empty() => return self.slash("schedule list"),
-            "report" if rest.is_empty() => return self.slash("report list"),
-            "agents" if rest.is_empty() => {
-                if self.need("instructions") {
-                    let lang = self.app.lang;
-                    self.query("agent.definitions", json!({"session": me}), move |v| ops::definitions(lang, &v));
-                }
-            }
-            "memory" if matches!(rest, "" | "files") => {
-                if self.need("instructions") {
-                    let (seen, lang) = (self.proposed.clone(), self.app.lang);
-                    self.query("instruction.list", json!({"session": me}), move |v| {
-                        remember(&seen, &v);
-                        ops::files(lang, &v)
-                    });
-                }
-            }
-            "memory" => match rest.split_once(char::is_whitespace).map(|(c, r)| (c, r.trim())) {
-                Some(("add", text)) => self.call("memory.save", json!({"session": me, "content": text}), |v| {
-                    Some(dim(&format!("{} {}", view::cell(&v["id"]), view::cell(&v["title"]))))
-                }),
-                Some(("edit", id)) => return Some(Outcome::Edit(Edit::Memory(id.into()))),
-                Some(("delete" | "search" | "show", _)) => self.words(cmd, line),
-                Some((c @ ("allow" | "deny"), path)) => self.outside(c == "allow", path),
-                _ => self.words(cmd, &format!("memory search {rest}")),
-            },
-            "undo" | "redo" | "diff" if rest.is_empty() => {
-                if self.need("undo") {
-                    let me = json!({"session": me});
-                    let head = self.t(if cmd == "undo" { "chat.undone" } else { "chat.redone" });
-                    let show = move |v: Value| Some(format!("{}\n{}", green(&head), ops::undone(&v)));
-                    match cmd {
-                        "undo" => self.call("session.undo", me, show),
-                        "redo" => self.call("session.redo", me, show),
-                        _ => self.query("session.changes", me, |v| ops::changes(&v, 400)),
-                    }
-                }
-            }
-            "rewind" if rest.is_empty() => {
-                if self.may_rewind() {
-                    return Some(Outcome::Rewind);
-                }
-                if self.need("rewind") {
-                    let m = self.t(if self.mode == "interactive" { "chat.busy" } else { "chat.need_control" });
-                    self.print(yellow(&m));
-                }
-            }
-            "statusline" | "footer" => return Some(Outcome::StatusLine(rest.into())),
-            "export" => self.export(rest),
-            "copy" => self.copy_answer(rest),
-            "update" => return self.leave(Outcome::Update),
-            "a2a" if rest.is_empty() => {
-                let t = crate::local::a2a_list(self.app).1;
-                self.print(t);
-            }
-            "mcp" => self.mcp(rest, line),
-            "hooks" => self.hooks(rest, line),
-            "skills" => self.query("skill.list", json!({"session": me}), |v| {
-                view::list(
-                    &v["skills"],
-                    &[
-                        ("name", "NAME"),
-                        ("version", "VERSION"),
-                        ("enabled", "ON"),
-                        ("max_risk", "RISK"),
-                        ("source", "SOURCE"),
-                        ("description", "DESCRIPTION"),
-                    ],
-                )
-            }),
-            "remotes" => {
-                let t = crate::local::remotes(self.app);
-                self.print(t);
-            }
-            "config" => {
-                let t = serde_json::to_string_pretty(&self.app.effective()).unwrap_or_default();
-                self.print(format!("{}\n{t}", dim(&self.app.paths.config_file().display().to_string())));
-            }
-            "doctor" => {
-                let (app, tx) = (self.app.clone(), self.tx.clone());
-                tokio::spawn(async move {
-                    let r = crate::doctor::check(&app, false).await;
-                    let _ = tx.send(Msg::Print(crate::doctor::text(&r)));
-                });
-            }
-            _ => self.words(cmd, line),
-        }
-        None
-    }
-
-    /// Whether a file outside the project may be read, as the person saw it.
-    fn outside(&mut self, allow: bool, path: &str) {
-        if !self.need("instructions") {
-            return;
-        }
-        let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(&format!("{FILE}{path}")).cloned();
-        let Some(fingerprint) = seen else {
-            let m = self.t("files.look_first");
-            return self.print(yellow(&m));
-        };
-        let done = self.t(if allow { "files.allowed" } else { "files.denied" });
-        let p = json!({"session": self.id, "fingerprint": fingerprint, "allow": allow});
-        self.call("instruction.decide", p, move |_| Some(dim(&done)));
-    }
-
-    fn mcp(&mut self, rest: &str, line: &str) {
-        if !self.need("mcp") {
-            return;
-        }
-        let me = json!({"session": self.id});
-        match rest.split_once(char::is_whitespace).map_or((rest, ""), |(c, n)| (c, n.trim())) {
-            ("", _) | ("list", "") => {
-                let seen = self.proposed.clone();
-                self.query("mcp.list", me, move |v| {
-                    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-                    for s in v.as_array().into_iter().flatten().filter(|s| !s["fingerprint"].is_null()) {
-                        seen.insert(s["server"].as_str().unwrap_or("").into(), s["fingerprint"].clone());
-                    }
-                    ops::mcp_list(&v)
-                });
-            }
-            (c @ ("approve" | "deny"), name) if !name.is_empty() => {
-                let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
-                let Some(fingerprint) = seen else {
-                    let m = self.t("chat.mcp_look_first");
-                    return self.print(yellow(&m));
-                };
-                let allow = c == "approve";
-                let done = self.t(if allow { "chat.mcp_approved" } else { "chat.mcp_denied" });
-                let p = json!({"session": self.id, "name": name, "fingerprint": fingerprint, "allow": allow});
-                self.call("mcp.decide", p, move |_| Some(dim(&done)));
-            }
-            ("add" | "remove", _) => {
-                let m = self.app.lang.tf("chat.mcp_outside", &[("program", healix_core::brand::BIN_NAME)]);
-                self.print(yellow(&m));
-            }
-            _ => self.words("mcp", line),
-        }
-    }
-
-    fn hooks(&mut self, rest: &str, line: &str) {
-        if !self.need("hooks") {
-            return;
-        }
-        let l = self.app.lang;
-        match rest {
-            "" | "list" => {
-                let seen = self.proposed.clone();
-                self.query("hooks.list", json!({"session": self.id}), move |v| {
-                    seen.lock().unwrap_or_else(|e| e.into_inner()).insert(HOOKS.into(), v["project"].clone());
-                    ops::hooks_list(l, &v)
-                });
-            }
-            "allow" | "forbid" => {
-                let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(HOOKS).cloned();
-                let allow = rest == "allow";
-                // A no needs no look.
-                let Some(seen) = seen.or((!allow).then(|| json!({}))) else {
-                    return self.print(yellow(&l.t("hooks.look_first")));
-                };
-                if seen.is_null() && allow {
-                    return self.print(yellow(&l.t("hooks.none")));
-                }
-                let done = l.t(if allow { "hooks.allowed" } else { "hooks.refused" });
-                let p = json!({"session": self.id, "fingerprint": seen["fingerprint"], "allow": allow});
-                self.call("hooks.decide", p, move |_| Some(dim(&done)));
-            }
-            _ => self.words("hooks", line),
-        }
-    }
-
-    /// A command as on the command line.
-    fn words(&mut self, cmd: &str, line: &str) {
-        let words =
-            healix_agent::command::split_posix(line).ok().and_then(|(mut v, _)| (v.len() == 1).then(|| v.remove(0)));
-        let words = words.unwrap_or_else(|| line.split_whitespace().map(String::from).collect());
-        let parsed = crate::help::localized(<Slash as clap::CommandFactory>::command())
-            .try_get_matches_from(words)
-            .and_then(|mut m| <Slash as clap::FromArgMatches>::from_arg_matches_mut(&mut m));
-        match parsed {
-            Ok(s) => self.op(s.op),
-            Err(e) => {
-                let unknown =
-                    Slash::try_parse_from([cmd]).is_err_and(|e| e.kind() == clap::error::ErrorKind::InvalidSubcommand);
-                if unknown && self.custom(cmd, line[cmd.len()..].trim()) {
-                    return;
-                }
-                let t = if unknown {
-                    self.app.lang.tf("chat.unknown_command", &[("command", cmd)])
-                } else {
-                    crate::help::refusal(&e).unwrap_or_else(|| e.to_string())
-                };
-                self.print(yellow(t.trim_end()));
-            }
-        }
-    }
-
-    fn update(&self, p: Value) {
-        let (link, tx) = (self.link.clone(), self.tx.clone());
-        tokio::spawn(async move {
-            let _ = match link.act("session.update", p).await {
-                Ok(v) => {
-                    let _ = tx.send(Msg::Print(dim(&format!(
-                        "{} · {}",
-                        view::cell(&v["model"]),
-                        view::cell(&v["permission"])
-                    ))));
-                    tx.send(Msg::Refresh(v))
-                }
-                Err(e) => tx.send(Msg::Print(red(&view::clean(&e.text(view::screen()))))),
-            };
-        });
-    }
-
-    // ---- completion ----
-
-    /// All commands with what they do.
-    fn all_commands(&self) -> Vec<Item> {
-        let mut out: Vec<Item> = vec![];
-        for (usage, key) in HELP.iter().filter(|h| h.0.starts_with('/')) {
-            // `/resume, /history` are two names, `[X]` can be left out.
-            let (names, rest) = usage.split_once(' ').filter(|u| !u.0.ends_with(',')).unwrap_or((usage, ""));
-            for n in names.split(", ") {
-                if !out.iter().any(|i| i.insert.trim_end() == n) {
-                    // Leaving needs the whole name, or a second Enter.
-                    let run = optional(rest) && !matches!(n, "/exit" | "/quit");
-                    out.push(Item { insert: format!("{n} "), detail: self.t(key), run });
-                }
-            }
-        }
-        for (name, about, hint) in &self.commands {
-            let insert = format!("/{name} ");
-            if !out.iter().any(|i| i.insert == insert) {
-                out.push(Item { insert, detail: about.clone(), run: optional(hint) });
-            }
-        }
-        out
-    }
-
-    /// Show what fits the word before the cursor.
-    fn suggest(&mut self) {
-        let word = self.editor.word().to_string();
-        if word.is_empty() {
-            self.quiet = false;
-        }
-        if self.quiet || self.asking_switch {
-            self.menu = None;
-            return;
-        }
-        if word.len() == self.editor.pos && word.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
-            self.menu = Menu::new(word.clone(), menu::matching(self.all_commands(), &word));
-        } else if let Some(part) = word.strip_prefix('@') {
-            let outside = part.starts_with(['/', '~', '.']) && part.contains('/');
-            if outside || !self.can("files") {
-                if part.contains('/') || !part.is_empty() {
-                    self.paths(word);
-                }
-                return;
-            }
-            let (link, tx) = (self.link.clone(), self.tx.clone());
-            let p = json!({"session": self.id, "query": part.trim_start_matches('"')});
-            tokio::spawn(async move {
-                let v = link.get("file.find", p).await.unwrap_or_default();
-                let files = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str);
-                let items = files.map(|f| Item { insert: mention(f), detail: String::new(), run: false }).collect();
-                let _ = tx.send(Msg::Menu(word, items));
-            });
-        } else {
-            self.menu = None;
-        }
-    }
-
-    /// Put the chosen item in place of the word. Returns whether to send it.
-    fn take(&mut self) -> bool {
-        let Some(m) = self.menu.take() else { return false };
-        let item = m.current().clone();
-        self.editor.replace_word(&item.insert);
-        // Inside a directory the search goes on.
-        if item.insert.ends_with('/') {
-            self.suggest();
-        }
-        item.run
-    }
-
-    /// Tab without a list.
-    fn complete(&mut self) {
-        let word = self.editor.word().to_string();
-        let first = self.editor.buf.split_whitespace().next().unwrap_or("").to_string();
-        if word.starts_with('/') && first == word || word.starts_with('@') {
-            self.quiet = false;
-            self.suggest();
-        } else if self.asking_switch || matches!(first.as_str(), "/switch" | "/attach" | "/session" | "/resume") {
-            let (link, tx) = (self.link.clone(), self.tx.clone());
-            tokio::spawn(async move {
-                let v = link.get("session.list", json!({})).await.unwrap_or_default();
-                let all = v.as_array().into_iter().flatten().filter_map(|s| Some((s["name"].as_str()?, &s["title"])));
-                let items = all
-                    .filter(|(n, _)| n.starts_with(&word))
-                    .map(|(n, t)| Item { insert: format!("{n} "), detail: view::cell(t), run: false })
-                    .collect();
-                let _ = tx.send(Msg::Complete(word, items));
-            });
-        } else if !word.is_empty() {
-            self.paths(word);
-        }
-    }
-
-    /// Paths as in a shell. Only for this computer.
-    fn paths(&self, word: String) {
-        if matches!(self.kind, Kind::Remote(_)) {
-            return;
-        }
-        let root = std::path::PathBuf::from(self.info["workspace"].as_str().unwrap_or("."));
-        let tx = self.tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let (at, path) = word.strip_prefix('@').map_or(("", word.as_str()), |w| ("@", w));
-            let part = path.rsplit('/').next().unwrap_or("");
-            let keep = &path[..path.len() - part.len()];
-            let dir = root.join(healix_core::settings::expand_home(if keep.is_empty() { "." } else { keep }));
-            let mut v: Vec<String> = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .take(5000)
-                .filter_map(|e| {
-                    let n = e.file_name().into_string().ok().filter(|n| n.starts_with(part))?;
-                    Some(format!("{at}{keep}{n}{}", if e.path().is_dir() { "/" } else { " " }))
-                })
-                .collect();
-            v.sort();
-            let items = v.into_iter().map(|insert| Item { insert, detail: String::new(), run: false }).collect();
-            let _ = tx.send(if at.is_empty() { Msg::Complete(word, items) } else { Msg::Menu(word, items) });
-        });
-    }
-
-    /// The answer to Tab: a single one is taken at once.
-    fn offer(&mut self, word: String, items: Vec<Item>) {
-        if word != self.editor.word() {
-            return;
-        }
-        self.menu = Menu::new(word, items);
-        if self.menu.as_ref().is_some_and(|m| m.items.len() == 1) {
-            self.take();
-        }
-    }
-}
-
-/// Whether a command does something without what may follow it.
-fn optional(rest: &str) -> bool {
-    rest.is_empty() || rest.starts_with('[') && rest.ends_with(']')
-}
-
-/// A file in a prompt. A name with spaces needs quotes to be read as one.
-fn mention(f: &str) -> String {
-    let end = if f.ends_with('/') { "" } else { " " };
-    if f.contains(char::is_whitespace) { format!("@\"{f}\"{end}") } else { format!("@{f}{end}") }
-}
-
-/// The mention of an image if this is the path of one, as terminals write it:
-/// plain, in quotes or with backslashes before special characters.
-/// `look` says whether a file is an image.
-fn dropped(s: &str, look: fn(&std::path::Path) -> bool) -> Option<String> {
-    let s = s.trim();
-    let bare = ['\'', '"'].iter().find_map(|q| s.strip_prefix(*q)?.strip_suffix(*q)).unwrap_or(s);
-    let mut plain = String::new();
-    let mut chars = bare.chars();
-    while let Some(c) = chars.next() {
-        plain.push(if c == '\\' { chars.next()? } else { c });
-    }
-    let fits = |p: &String| {
-        p.len() < 4096
-            && !healix_platform::sys::names_host(p)
-            && std::path::Path::new(p).is_absolute()
-            && !p.contains(['"', '\n'])
-    };
-    let paths: Vec<String> = [bare.into(), plain].into_iter().filter(fits).collect();
-    if paths.is_empty() {
-        return None;
-    }
-    // A thread of its own, as a drive that does not answer may hold it for good.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(paths.into_iter().find(|p| look(std::path::Path::new(p)))));
-    rx.recv_timeout(LOOK).ok().flatten().map(|p| mention(&p))
-}
-
-/// Parameters of a new session in the current directory.
-pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Result<String> {
-    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
-    p["name"] = json!(name);
-    let v = conn.link.act("session.create", p).await?;
-    Ok(v["id"].as_str().unwrap_or_default().into())
-}
-
-/// An empty session for the same place and with the same model.
-async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
-    let old = conn.link.get("session.get", json!({"session": session})).await?;
-    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
-    for k in ["model", "profile", "permission"] {
-        p[k] = old[k].clone();
-    }
-    // An older daemon does not know the word, and says nothing of it.
-    if old["planning"] == true {
-        (p["permission"], p["planning"]) = (old["permission_after"].clone(), json!(true));
-    }
-    // A directory; `workspace` would be the name of a configured one.
-    p["cwd"] = old["workspace"].clone();
-    for k in ["workspace", "worktree"] {
-        p.as_object_mut().map(|p| p.remove(k));
-    }
-    let v = conn.link.act("session.create", p).await?;
-    Ok(v["id"].as_str().unwrap_or_default().into())
-}
-
-/// Open the editor between two visits of a session.
-pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
-    let r = match what {
-        Edit::Summary => ops::edit_summary(&conn.link, session).await,
-        Edit::Memory(id) => ops::edit_memory(&conn.link, id).await,
-        Edit::Prompt => return,
-    };
-    match r {
-        Ok(v) => println!("{}", dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
-        Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-    }
-}
-
-/// Move between sessions, hosts and the dashboard until the person leaves.
-pub async fn session_loop(
-    app: &App,
-    mut conn: Conn,
-    mut session: String,
-    mut entry: Entry,
-    new: NewSession,
-) -> Result<Conn> {
-    let mut drafts = Drafts::new();
-    let mut raw = None;
-    loop {
-        let outcome = run(app, &conn, &session, &entry, &mut drafts).await?;
-        drop(raw.take());
-        entry = Entry::default();
-        if aside(app, &conn, &session, &outcome, &mut drafts).await {
-            // What is typed until the conversation is back belongs to it. The
-            // terminal would act on some keys itself, such as Ctrl+V.
-            raw = RawMode::enter().ok();
-            continue;
-        }
-        let name = |v: &Value| format!("{}/{}", place(&conn.kind), view::cell(&v["name"]));
-        match outcome {
-            Outcome::Detached | Outcome::Exit => {
-                let v = conn.link.get("session.get", json!({"session": session})).await.unwrap_or_default();
-                let key = match (&conn.kind, v["state"] == "running") {
-                    (Kind::Standalone, _) => "chat.left_standalone",
-                    (_, true) => "chat.left_running",
-                    _ => "chat.left",
-                };
-                let remote = match &conn.kind {
-                    Kind::Remote(r) => format!(" --remote {r}"),
-                    _ => String::new(),
-                };
-                let cmd = format!(
-                    "{} attach{remote} {}",
-                    healix_core::brand::BIN_NAME,
-                    if v["named"] == true { view::cell(&v["name"]) } else { view::short(&v["id"]) }
-                );
-                println!("{}", dim(&app.lang.tf(key, &[("session", &name(&v)), ("command", &cmd)])));
-                return Ok(conn);
-            }
-            Outcome::Ended(m) => {
-                eprintln!("{}", yellow(&view::clean(&m)));
-                return Ok(conn);
-            }
-            Outcome::Update => match crate::update::from_chat(app, &conn.kind, &session).await {
-                Ok(true) => return Ok(conn),
-                Ok(false) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
-            Outcome::New(name) => match create(&conn, &new, name).await {
-                Ok(id) => session = id,
-                Err(e) => eprintln!("{}", red(&view::error(&e))),
-            },
-            Outcome::Clear => match again(&conn, &session, &new).await {
-                Ok(id) => {
-                    session = id;
-                    println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
-                }
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
-            // Done above.
-            Outcome::Edit(_)
-            | Outcome::Model
-            | Outcome::Login
-            | Outcome::Copy(_)
-            | Outcome::StatusLine(_)
-            | Outcome::Past
-            | Outcome::Rewind
-            | Outcome::Sure(..) => {}
-            Outcome::History => match history::choose(app, &conn).await {
-                Ok(Some(id)) => session = id,
-                Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
-            Outcome::Next | Outcome::Previous => {
-                let v = conn.link.get("session.list", json!({})).await?;
-                let ids: Vec<&str> = v.as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()).collect();
-                let i = ids.iter().position(|i| *i == session).unwrap_or(0);
-                let n = ids.len().max(1);
-                let j = if outcome == Outcome::Next { (i + 1) % n } else { (i + n - 1) % n };
-                if let Some(s) = ids.get(j) {
-                    session = s.to_string();
-                }
-            }
-            Outcome::Switch(to) => {
-                let (host, name) = match to.split_once('/') {
-                    Some((h, s)) if h == "local" || app.config.remotes.contains_key(h) => (Some(h), s),
-                    _ => (None, to.as_str()),
-                };
-                if let Some(h) = host.filter(|h| *h != place(&conn.kind)) {
-                    match open_host(app, h).await {
-                        Ok(c) => std::mem::replace(&mut conn, c).close().await,
-                        Err(e) => {
-                            eprintln!("{}", red(&view::clean(&view::error(&e))));
-                            continue;
-                        }
-                    }
-                }
-                match conn.link.get("session.get", json!({"session": name})).await {
-                    Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
-                    Err(e) => eprintln!("{}", red(&view::clean(&e.text(view::screen())))),
-                }
-            }
-            Outcome::Connect(host) => match open_host(app, &host).await {
-                Ok(c) => match pick(app, &c, None).await {
-                    Ok(id) => {
-                        session = id;
-                        std::mem::replace(&mut conn, c).close().await;
-                    }
-                    Err(e) => {
-                        eprintln!("{}", red(&view::clean(&view::error(&e))));
-                        c.close().await;
-                    }
-                },
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
-            },
-            Outcome::Dashboard | Outcome::Switcher => {
-                crate::dash::open(app, &Default::default()).await?;
-            }
-        }
-    }
-}
-
-async fn open_host(app: &App, host: &str) -> Result<Conn> {
-    if host == "local" {
-        app.open_daemon(app.identity("terminal")).await
-    } else {
-        app.open_remote(host, app.identity("terminal")).await
-    }
-}
-
-/// The session meant by an optional name. Never guesses between several.
-pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> {
-    let default = match &conn.kind {
-        Kind::Remote(r) => app.config.remotes.get(r).map(|r| r.default_session.clone()).filter(|s| !s.is_empty()),
-        _ => None,
-    };
-    if let Some(n) = name.or(default.as_deref()) {
-        let v = conn.link.get("session.get", json!({"session": n})).await?;
-        return Ok(v["id"].as_str().unwrap_or_default().into());
-    }
-    let v = conn.link.get("session.list", json!({})).await?;
-    let all = v.as_array().cloned().unwrap_or_default();
-    match &all[..] {
-        [] => anyhow::bail!(view::t("err.no_sessions_yet")),
-        [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
-        _ => anyhow::bail!(view::tf("err.say_which_session", &[("list", &view::sessions(&v))])),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pasting_neither_contacts_a_host_nor_waits() {
-        let here = if cfg!(windows) { r"C:\shot.png" } else { "/shot.png" };
-        assert_eq!(dropped(here, |_| true), Some(mention(here)));
-        assert_eq!(dropped(here, |_| false), None);
-        for p in ["//host/share/a.png", r"\\host\share\a.png", r"'\\host\share\a.png'", r"\\\\host\\share\\a.png"] {
-            assert_eq!(dropped(p, |_| true), None, "{p}");
-        }
-        let t = Instant::now();
-        let dead = |_: &std::path::Path| {
-            std::thread::sleep(Duration::from_secs(20));
-            true
-        };
-        assert_eq!(dropped(here, dead), None);
-        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

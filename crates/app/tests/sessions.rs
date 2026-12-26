@@ -437,11 +437,13 @@ fn earlier_sessions_are_continued_and_tidied() {
     c.line("/history");
     c.wait("Enter opens");
     c.send("\x1b");
-    c.wait_until("back", |s| s.matches("local/first").count() == 2);
+    // The same conversation goes on: nothing of it is printed again.
+    let s = c.wait_until("back", |s| !s.contains("Enter opens") && s.contains("asks before changes"));
+    assert_eq!((s.matches("local/first").count(), s.matches("› hello one").count()), (1, 1), "{s}");
 
     let c = e.tui(&["--resume", "first"]);
     c.wait("hello one");
-    assert_eq!(e.run(&["resume"]).status.code(), Some(1), "needs a terminal");
+    assert_eq!(e.run(&["resume"]).status.code(), Some(2), "needs a terminal");
     e.ok(&["session", "rename", "first", "two", "words"]);
     assert_eq!(e.json(&["session", "show", "first"])["title"], "two words");
     e.ok(&["session", "rename", "first", "one"]);

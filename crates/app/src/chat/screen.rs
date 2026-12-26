@@ -4,6 +4,7 @@ use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{cursor, queue, terminal};
 use healix_core::text;
+use healix_tui::editor::columns;
 use std::io::{Result, Write, stdout};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use unicode_segmentation::UnicodeSegmentation;
@@ -125,7 +126,10 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     let before = wrap(&shown(&l.input[..l.pos]), width);
     let mut cur = rows.len() + before.len() - 1;
     let mut col = text::width(&text::strip_ansi(before.last().map_or("", |s| s)));
-    if col >= width {
+    // A wide character that does not fit any more is in the next row, and so is
+    // the cursor before it.
+    let next = l.input[l.pos..].graphemes(true).next().filter(|g| *g != "\n").map_or(0, columns);
+    if col >= width || col + next > width && col > 0 {
         cur += 1;
         col = 0;
     }
@@ -233,6 +237,8 @@ mod tests {
         // Two columns per character: 3 fit beside the label in 9 columns.
         let (rows, cur, col) = layout(&l, 9, 10);
         assert_eq!((rows.len(), cur, col), (3, 2, 2));
+        // The third does not fit, so the cursor before it is where it stands.
+        assert_eq!(layout(&Live { pos: 9, ..l }, 9, 10).1, 2);
         let long = "x\n".repeat(50);
         let (rows, cur, _) = layout(&Live { input: &long, pos: 0, ..l }, 20, 5);
         assert!(rows.len() == 4 && cur < 4);

@@ -184,6 +184,41 @@ fn destructive_requests_need_a_deliberate_answer() {
 }
 
 #[test]
+fn a_korean_letter_confirms_nothing_by_accident() {
+    let stops = |e: Vec<Effect>| e.iter().any(|e| matches!(e, Effect::Call(_)));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(600));
+    let mut ui = ui(&["local"]);
+    live(&mut ui, "local", "srv", json!({"sessions": [session("ses_1", "db", "running")]}));
+    // The input method gives the letter away together with the next key. Whoever
+    // pressed that has not seen the question yet.
+    for keys in ["3 ㅌ down enter", "ㅛ enter", "y enter", "right enter"] {
+        assert!(!stops(press(&mut ui, keys)), "{keys}");
+        assert!(ui.modal.is_some(), "{keys}: the question is still there");
+    }
+    pause();
+    assert!(!stops(press(&mut ui, "enter")) && ui.modal.is_none(), "the first choice is to do nothing");
+    // Escape is always meant.
+    press(&mut ui, "ㅌ esc");
+    assert!(ui.modal.is_none());
+    // Seen, it takes the same keys as any other layout, and no fewer.
+    press(&mut ui, "ㅌ");
+    pause();
+    assert!(!stops(press(&mut ui, "ㅛ ㅜ enter")));
+    press(&mut ui, "ㅌ");
+    pause();
+    assert!(!stops(press(&mut ui, "ㅛ")));
+    assert!(stops(press(&mut ui, "enter")));
+    // The form for a session is not sent by the key that made it appear.
+    assert!(!stops(press(&mut ui, "ㅜ enter")) && ui.modal.is_some());
+    press(&mut ui, "ㅜ ㅂ");
+    assert!(shot(&mut ui, 120, 35).contains("ㅜㅂ"), "text stays text");
+    press(&mut ui, "esc ?");
+    assert!(ui.modal.is_some());
+    press(&mut ui, "ㅂ");
+    assert!(ui.modal.is_none(), "the help closes");
+}
+
+#[test]
 fn an_approval_closed_elsewhere_cannot_be_answered() {
     let mut ui = ui(&["local"]);
     let a = json!({"id": "apr_1", "status": "pending", "risk": "R4", "tool": "shell", "session_id": "ses_1", "session_name": "db",

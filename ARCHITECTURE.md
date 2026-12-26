@@ -45,7 +45,7 @@ same protocol ([protocol](docs/architecture/protocol.md)).
 | `app` | command line, chat interface, daemon and service entry points | |
 
 Dependencies point downwards only: `app` → `tui`, `server` → `client`, `ops` → `agent` →
-`providers`, `platform`, `storage` → `core`. `client` knows only `platform` and `core`, and
+`providers`, `platform`, `storage` → `core`; `storage` also uses `platform`. `client` knows only `platform` and `core`, and
 `tui` only these three: an interface cannot reach the agent but through the protocol.
 
 ## Where to look

@@ -1,7 +1,7 @@
 //! State of the interface. Keys change it and may ask for effects; nothing in
 //! here waits for a host.
 use crate::editor::Editor;
-use crate::keys::{Action, Hit, Keys};
+use crate::keys::{self, Action, Hit, Keys};
 use crate::model::*;
 use crate::prefs::{Prefs, Store};
 use crate::rows::{self, Filter, Line, Query, View};
@@ -31,6 +31,8 @@ pub enum Mode {
     Follow,
     /// Take control from whoever has it.
     Takeover,
+    /// As it was watched the last time. The person came from another session.
+    Before,
 }
 
 /// A change of one resource, bound to its identity when it was requested.
@@ -205,6 +207,8 @@ pub struct Ui {
     pub nav_open: HashSet<String>,
     pub collapsed: HashSet<(String, String)>,
     pub modal: Option<Modal>,
+    /// When a Korean letter opened it.
+    opened: Option<Instant>,
     pub toasts: VecDeque<Toast>,
     pub detail: Option<(Ref, Value)>,
     detail_asked: Option<(Ref, Instant)>,
@@ -226,6 +230,9 @@ pub struct Ui {
 
 /// Shown notices stay this long.
 const TOAST: Duration = Duration::from_secs(6);
+/// An input method gives a Korean letter away with the next key, so whoever
+/// pressed that has not seen what the letter opened. It does not count this long.
+const PAUSE: Duration = Duration::from_millis(500);
 
 impl Ui {
     pub fn new(lang: Lang, keys: Keys, store: Store) -> Self {
@@ -251,6 +258,7 @@ impl Ui {
             nav_open: HashSet::new(),
             collapsed: HashSet::new(),
             modal: None,
+            opened: None,
             toasts: VecDeque::new(),
             detail: None,
             detail_asked: None,
@@ -664,7 +672,12 @@ impl Ui {
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Vec<Effect> {
-        if self.modal.is_some() {
+        if let Some(m) = &self.modal {
+            let early = self.opened.is_some_and(|t| t.elapsed() < PAUSE);
+            let asks = matches!(m, Modal::Confirm { .. });
+            if early && k.code != KeyCode::Esc && (asks || k.code == KeyCode::Enter) {
+                return vec![];
+            }
             return self.modal_key(k);
         }
         if self.filtering {
@@ -689,7 +702,12 @@ impl Ui {
             return vec![];
         }
         match self.keys.hit(k) {
-            Hit::Action(a) => self.act(a),
+            Hit::Action(a) => {
+                let effects = self.act(a);
+                let korean = matches!(k.code, KeyCode::Char(c) if keys::latin(c).is_some());
+                self.opened = (korean && self.modal.is_some()).then(Instant::now);
+                effects
+            }
             Hit::Pending | Hit::None => vec![],
         }
     }
@@ -1596,8 +1614,10 @@ impl Ui {
     }
 
     fn modal_key(&mut self, k: KeyEvent) -> Vec<Effect> {
+        // For commands. Text is taken as it was typed.
+        let code = keys::code(&k);
         let cancel =
-            k.code == KeyCode::Esc || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
+            code == KeyCode::Esc || (code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
         if cancel {
             // Prompts are not lost by closing the form.
             if let Some(Modal::Form { kind, target, fields, .. }) = &self.modal
@@ -1611,7 +1631,7 @@ impl Ui {
         let picks = self.picks();
         let page = self.size.1.saturating_sub(8).max(1);
         let Some(m) = &mut self.modal else { return vec![] };
-        let scrolled = |s: &mut u16| match k.code {
+        let scrolled = |s: &mut u16| match code {
             KeyCode::Up | KeyCode::Char('k') => *s = s.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => *s = s.saturating_add(1),
             KeyCode::PageUp => *s = s.saturating_sub(page),
@@ -1622,14 +1642,14 @@ impl Ui {
         };
         match m {
             Modal::Help { scroll } => {
-                if matches!(k.code, KeyCode::Char('q' | '?') | KeyCode::Enter) {
+                if matches!(code, KeyCode::Char('q' | '?') | KeyCode::Enter) {
                     self.modal = None;
                 } else {
                     scrolled(scroll);
                 }
             }
             Modal::Text { scroll, .. } => {
-                if matches!(k.code, KeyCode::Char('q') | KeyCode::Enter) {
+                if matches!(code, KeyCode::Char('q') | KeyCode::Enter) {
                     self.modal = None;
                 } else {
                     scrolled(scroll);
@@ -1679,7 +1699,7 @@ impl Ui {
                 }
                 _ => {}
             },
-            Modal::Confirm { call, word, input, yes, .. } => match k.code {
+            Modal::Confirm { call, word, input, yes, .. } => match code {
                 KeyCode::Enter => {
                     let ok = match word {
                         Some(w) => input.buf.trim() == w,

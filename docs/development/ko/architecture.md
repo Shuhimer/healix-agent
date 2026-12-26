@@ -43,7 +43,7 @@
 | `app` | 명령줄, 대화 화면, 데몬과 서비스의 시작점 | |
 
 의존은 아래쪽으로만 향합니다. `app` → `tui`, `server` → `client`, `ops` → `agent` →
-`providers`, `platform`, `storage` → `core`. `client`는 `platform`과 `core`만, `tui`는 이
+`providers`, `platform`, `storage` → `core`. `storage`는 `platform`도 씁니다. `client`는 `platform`과 `core`만, `tui`는 이
 셋만 압니다. 그래서 화면은 프로토콜을 거치지 않고는 에이전트에 닿을 수 없습니다.
 
 ## 어디를 보면 되나

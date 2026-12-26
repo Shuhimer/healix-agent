@@ -85,7 +85,9 @@ somebody who knows that part.
 ## CI
 
 It runs for every pull request: format, lint, all tests on Linux, macOS and
-Windows, packages, SSH and Kubernetes. It takes about 25 minutes.
+Windows, packages, SSH and Kubernetes. It takes 25 to 40 minutes, longer while
+GitHub has no Mac free. Where only documents (`*.md`) and `.harness` change, just
+format, lint and the check of the documents run.
 
 - A failure is not run again until it passes. Read the log; a test that fails
   sometimes is an error in the test or in the program.
