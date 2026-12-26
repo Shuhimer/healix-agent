@@ -289,7 +289,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
                     v = o.update_schedule_as(n, &a["spec"], &by, Some(Maker::of(&c)))?;
                 }
                 if let Some(on) = a["enabled"].as_bool() {
-                    v = o.enable_schedule(n, on, &by)?;
+                    v = o.enable_schedule_as(n, on, &by, Some(Maker::of(&c)))?;
                 }
                 if v.is_null() {
                     bail!("give spec or enabled");
@@ -410,7 +410,7 @@ pub(crate) fn register(ops: &Arc<Ops>) {
             let w = w.clone();
             async move {
                 let i = a["incident"].as_str().map(String::from).or(c.session.incident.clone());
-                let v = up(&w)?.remediate(s(&a, "action"), i.as_deref(), &c.actor()).await?;
+                let v = up(&w)?.remediate_as(s(&a, "action"), i.as_deref(), &c.actor(), Some(&Maker::of(&c))).await?;
                 let ok = v["state"] == "succeeded";
                 Ok(ToolOutput { untrusted: true, ..ToolOutput::json(&v) }.error(!ok))
             }

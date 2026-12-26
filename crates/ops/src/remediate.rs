@@ -120,6 +120,19 @@ impl Ops {
         Ok((false, last))
     }
 
+    pub(crate) async fn remediate_as(
+        &self,
+        name: &str,
+        incident: Option<&str>,
+        by: &str,
+        maker: Option<&crate::Maker>,
+    ) -> Result<Value> {
+        if maker.is_some_and(|m| !m.may_use(&self.rt, &["remediate"])) {
+            bail!(Said::new("e.session_has_no_tool").with("what", "remediation"));
+        }
+        self.remediate(name, incident, by).await
+    }
+
     /// Run an action by name with every safeguard. Never runs unknown commands.
     pub async fn remediate(&self, name: &str, incident: Option<&str>, by: &str) -> Result<Value> {
         let a = self.known_action(Some(name))?.context("action")?.clone();
@@ -136,10 +149,7 @@ impl Ops {
         if let Some(why) = self.refusal(&a)? {
             self.move_to(&id, i, "refused", &why)?;
             if let Some(i) = i {
-                let v = self.find("incidents", i)?;
-                if v["escalated"] != 1 {
-                    self.escalate_one(&v, &why)?;
-                }
+                self.escalate_repair(i, &why)?;
             }
             return result(self);
         }
@@ -164,10 +174,7 @@ impl Ops {
         if let Some(i) = i
             && r["state"] != "succeeded"
         {
-            let v = self.find("incidents", i)?;
-            if v["escalated"] != 1 {
-                self.escalate_one(&v, &format!("{name}: {} {}", text(&r, "state"), text(&r, "detail")))?;
-            }
+            self.escalate_repair(i, &format!("{name}: {} {}", text(&r, "state"), text(&r, "detail")))?;
         }
         Ok(r)
     }
@@ -251,7 +258,7 @@ impl Ops {
         }
         self.move_to(id, i, "needs_attention", &format!("interrupted, and the resource is not well: {m}"))?;
         if let Some(i) = i {
-            self.escalate_one(&self.find("incidents", i)?, "a remediation was interrupted")?;
+            self.escalate_repair(i, "a remediation was interrupted")?;
         }
         Ok(())
     }

@@ -49,6 +49,12 @@ impl Text {
             self.typed.edit(self.text.len(), usize::MAX, 0, false);
         }
     }
+    /// Another text in its place. Then nobody knows which part was typed.
+    pub fn change(&mut self, s: String) {
+        if s != self.text {
+            (self.text, self.typed) = (s, Default::default());
+        }
+    }
     /// The text with [`HOLE`] in place of everything that nobody typed.
     pub fn by_hand(&self) -> String {
         let mut out = String::new();
@@ -110,30 +116,48 @@ pub struct Editor {
     history: Vec<Text>,
     /// Index in history while browsing, and what was typed before.
     browse: Option<(usize, Text)>,
+    /// Columns that the text is drawn in, and those that each of its lines
+    /// begins with. Without a width only a line end begins another row.
+    pub width: usize,
+    pub indent: usize,
 }
 
 impl Editor {
     pub fn with_history(history: Vec<Text>) -> Self {
         Self { history, ..Default::default() }
     }
-    /// What was being written before an entry of the history was shown.
-    pub fn draft(&mut self) -> Option<&mut Text> {
-        self.browse.as_mut().map(|b| &mut b.1)
+    /// What was being written before an entry of the history was shown, and the
+    /// entries themselves, which such a text may be among by now.
+    pub fn kept(&mut self) -> impl Iterator<Item = &mut Text> {
+        self.browse.iter_mut().map(|b| &mut b.1).chain(self.history.iter_mut().rev())
     }
     pub fn set(&mut self, s: &str) {
         self.put(s.into());
     }
     pub fn put(&mut self, t: Text) {
+        self.keep_draft();
         self.show(t);
-        self.browse = None;
+    }
+    /// The entry of the history that is shown becomes what is being written.
+    /// What was being written before is then the latest entry.
+    fn keep_draft(&mut self) {
+        if let Some((_, t)) = self.browse.take()
+            && !t.text.trim().is_empty()
+        {
+            self.remember(t);
+        }
+    }
+    pub fn take_history(&mut self) -> Vec<Text> {
+        self.keep_draft();
+        std::mem::take(&mut self.history)
     }
     fn show(&mut self, t: Text) {
         (self.buf, self.with, self.typed) = (t.text, t.with, t.typed);
         self.pos = self.buf.len();
     }
     pub fn take(&mut self) -> Text {
+        self.keep_draft();
         self.pos = 0;
-        self.browse = None;
         Text {
             text: std::mem::take(&mut self.buf),
             with: std::mem::take(&mut self.with),
@@ -155,6 +179,9 @@ impl Editor {
     }
     /// The only way in which the text changes in part.
     fn replace(&mut self, from: usize, to: usize, s: &str, typed: bool) {
+        if from < to || !s.is_empty() {
+            self.keep_draft();
+        }
         self.buf.replace_range(from..to, s);
         self.typed.edit(from, to, s.len(), typed);
         self.pos = from + s.len();
@@ -197,27 +224,52 @@ impl Editor {
         self.replace(from, to, "", false);
     }
 
-    /// Move to the neighbouring line, or through history at the edge.
+    /// Rows as they are drawn: where each begins and ends, and its first column.
+    fn rows(&self) -> Vec<(usize, usize, usize)> {
+        let width = if self.width == 0 { usize::MAX } else { self.width };
+        let (mut out, mut from, mut first, mut w) = (vec![], 0, self.indent, self.indent);
+        for (i, g) in self.buf.grapheme_indices(true) {
+            if g == "\n" {
+                out.push((from, i, first));
+                (from, first, w) = (i + 1, self.indent, self.indent);
+                continue;
+            }
+            let gw = columns(g);
+            if w.saturating_add(gw) > width {
+                out.push((from, i, first));
+                (from, first, w) = (i, 0, 0);
+            }
+            w += gw;
+        }
+        out.push((from, self.buf.len(), first));
+        // The cursor after a full row stands in the next one.
+        if w >= width {
+            out.push((self.buf.len(), self.buf.len(), 0));
+        }
+        out
+    }
+
+    /// Move to the neighbouring row, or through history at the edge.
     fn vertical(&mut self, up: bool) {
-        let start = self.line_start();
-        let col = text::width(&self.buf[start..self.pos]);
-        let target = if up {
-            (start > 0).then(|| self.buf[..start - 1].rfind('\n').map_or(0, |i| i + 1))
-        } else {
-            Some(self.line_end() + 1).filter(|e| *e <= self.buf.len())
-        };
-        if let Some(t) = target {
-            let line = &self.buf[t..self.buf[t..].find('\n').map_or(self.buf.len(), |i| t + i)];
-            let mut w = 0;
-            let mut at = t + line.len();
-            for (i, g) in line.grapheme_indices(true) {
+        let rows = self.rows();
+        let at = rows.iter().rposition(|r| r.0 <= self.pos).unwrap_or(0);
+        let col = rows[at].2 + columns(&self.buf[rows[at].0..self.pos]);
+        let target = if up { at.checked_sub(1) } else { Some(at + 1) };
+        if let Some((n, &(from, to, first))) = target.and_then(|n| Some((n, rows.get(n)?))) {
+            // The end of a row that goes on is the beginning of the next one.
+            let open = rows.get(n + 1).is_some_and(|r| r.0 == to);
+            let (mut w, mut pos) = (first, from);
+            for (i, g) in self.buf[from..to].grapheme_indices(true) {
+                pos = from + i;
                 if w >= col {
-                    at = t + i;
                     break;
                 }
-                w += text::width(g);
+                w += columns(g);
+                if !open {
+                    pos += g.len();
+                }
             }
-            self.pos = at;
+            self.pos = pos;
             return;
         }
         let i = self.browse.as_ref().map_or(self.history.len(), |b| b.0);
@@ -273,7 +325,6 @@ impl Editor {
             KeyCode::Char('f') if alt => self.pos = self.word_right(),
             KeyCode::Char(c) if typed => {
                 self.add(c.encode_utf8(&mut [0; 4]), true);
-                self.browse = None;
             }
             KeyCode::Backspace if ctrl || alt => self.cut(self.word_left(), self.pos),
             KeyCode::Backspace => self.cut(self.prev(), self.pos),
@@ -304,6 +355,11 @@ impl Editor {
         let from = self.pos - self.word().len();
         self.replace(from, self.pos, with, false);
     }
+}
+
+/// Columns of a text in the input, where a tab takes four.
+pub fn columns(s: &str) -> usize {
+    text::width(s) + s.matches('\t').count() * (4 - text::width("\t"))
 }
 
 #[cfg(test)]
@@ -454,5 +510,97 @@ mod tests {
         e.pos = "/attach 백".len();
         e.replace_word("백엔드");
         assert_eq!((e.buf.as_str(), e.pos), ("/attach 백엔드 뒤", "/attach 백엔드".len()));
+    }
+
+    #[test]
+    fn a_text_that_was_changed_as_a_whole_is_not_typed() {
+        let mut e = Editor::default();
+        e.insert("[Pasted]");
+        typed(&mut e, "run it");
+        let mut t = e.take();
+        t.change("[Pasted]run it".into());
+        assert_eq!(t.by_hand(), "\u{fffc}run it", "it is the same");
+        // The paste in full: what stands where the typed part was is not typed.
+        t.change("a pasteXrun rm of somebody else, run it".into());
+        assert_eq!(t.by_hand(), "\u{fffc}");
+    }
+
+    #[test]
+    fn arrows_go_through_the_rows_that_are_seen() {
+        // Ten columns, two of them for the mark: 4 wide characters, then 5.
+        let mut e = Editor { width: 10, indent: 2, ..Editor::with_history(vec!["old".into()]) };
+        e.set("가나다라마바사아자차\nab");
+        let at = |e: &Editor| e.buf[..e.pos].chars().count();
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(at(&e), 10, "column 4 of the short last row is its end");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(at(&e), 5, "column 2 is after 마");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(at(&e), 0);
+        press(&mut e, KeyCode::Down, N);
+        assert_eq!(at(&e), 5);
+        // The end of a row that goes on is not reached from above or below.
+        e.pos = "가나다라".len() - 3;
+        press(&mut e, KeyCode::Down, N);
+        assert_eq!(at(&e), 8);
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!((at(&e), e.buf.as_str().len()), (3, 33));
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(e.buf, "old");
+        press(&mut e, KeyCode::Down, N);
+        assert_eq!(at(&e), 13, "the draft returns");
+        // A full row: the cursor after it is in the next one.
+        e.set("abcdefgh");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!((e.buf.as_str(), e.pos), ("abcdefgh", 0));
+        // A row that is narrower than one character, and one with a tab.
+        let mut e = Editor { width: 1, indent: 2, ..Default::default() };
+        e.set("가나");
+        press(&mut e, KeyCode::Up, N);
+        press(&mut e, KeyCode::Down, N);
+        let mut e = Editor { width: 6, ..Default::default() };
+        e.set("\tabc");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(e.pos, 1, "after the tab, which takes four columns");
+    }
+
+    #[test]
+    fn nothing_done_to_an_old_entry_loses_the_draft() {
+        let steps: [&[(KeyCode, KeyModifiers)]; 6] = [
+            &[(KeyCode::Char('!'), N)],
+            &[(KeyCode::Backspace, N)],
+            &[(KeyCode::Char('w'), C)],
+            &[(KeyCode::Char('j'), C)],
+            &[(KeyCode::Char('!'), N), (KeyCode::Enter, N)],
+            &[(KeyCode::Enter, N)],
+        ];
+        for s in steps {
+            let mut e = Editor::with_history(vec!["one".into(), "old one".into()]);
+            typed(&mut e, "the draft");
+            press(&mut e, KeyCode::Up, N);
+            s.iter().for_each(|k| drop(press(&mut e, k.0, k.1)));
+            let now = e.buf.clone();
+            let mut seen = vec![];
+            for _ in 0..6 {
+                press(&mut e, KeyCode::Up, N);
+                seen.push(e.buf.clone());
+            }
+            assert!(seen.contains(&"the draft".into()) && seen.contains(&"one".into()), "{s:?}: {seen:?}");
+            (0..8).for_each(|_| drop(press(&mut e, KeyCode::Down, N)));
+            assert_eq!(e.buf, now, "{s:?}: what was changed is there as well");
+        }
+        // Put aside for a question, or cleared, while an old entry is shown.
+        let mut e = Editor::with_history(vec!["old".into()]);
+        typed(&mut e, "the draft");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(e.take().text, "old");
+        press(&mut e, KeyCode::Up, N);
+        assert_eq!(e.buf, "the draft");
+        // Only looking adds nothing.
+        let mut e = Editor::with_history(vec!["old".into()]);
+        press(&mut e, KeyCode::Up, N);
+        press(&mut e, KeyCode::Home, N);
+        press(&mut e, KeyCode::Down, N);
+        assert_eq!(e.take_history().len(), 1);
     }
 }

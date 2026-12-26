@@ -52,7 +52,7 @@ pub fn package(target: Option<&str>, no_build: bool) -> Result<()> {
     let windows = target.contains("windows");
     let arch = target.split('-').next().unwrap_or("x86_64");
     if !no_build {
-        let mut c = Command::new("cargo");
+        let mut c = crate::command("cargo");
         c.args(["build", "--release", "--locked", "-p", "healix", "--target", target]).current_dir(root());
         if let Some(commit) = output("git", &["describe", "--always", "--dirty", "--abbrev=12", "--exclude=*"]) {
             c.env("HEALIX_COMMIT", commit);

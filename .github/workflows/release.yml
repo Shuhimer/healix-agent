@@ -36,8 +36,6 @@ jobs:
           echo "tag=v$v" >> "$GITHUB_OUTPUT"
           grep -q "^## \[$v\]" CHANGELOG.md
       - if: steps.version.outputs.made != 'true'
-        uses: Swatinem/rust-cache@v2
-      - if: steps.version.outputs.made != 'true'
         run: cargo xtask verify
   package:
     needs: check

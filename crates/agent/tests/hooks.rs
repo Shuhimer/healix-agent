@@ -683,7 +683,11 @@ async fn an_allowed_guard_that_changed_asks_instead() {
 async fn what_is_unchanged_goes_on() {
     let e = env(writes(), |c| c.policy.auto_accept_edits = true);
     std::fs::create_dir_all(e.ws().join(".claude/hooks")).unwrap();
-    std::fs::write(e.ws().join(".claude/hooks/guard.sh"), "cat | grep -q bbb && exit 2; echo x >> guarded").unwrap();
+    std::fs::write(
+        e.ws().join(".claude/hooks/guard.sh"),
+        "cat | grep -q '[^0-9a-f]bbb\"' && exit 2; echo x >> guarded",
+    )
+    .unwrap();
     let guard = ("PreToolUse", "sh .claude/hooks/guard.sh");
     e.propose(&[guard]);
     e.answer(true);

@@ -623,6 +623,10 @@ pub fn daemon(v: &Value, remote: bool) -> String {
     if !ran.is_empty() {
         shown["version"] = versions(screen(), remote, brand::VERSION, &ran).into();
     }
+    // Also not left out: nobody should take it for healthy.
+    if v.get("healthy").is_some_and(Value::is_null) {
+        shown["healthy"] = t("daemon.not_checked_yet").into();
+    }
     let mut s = fields(
         &shown,
         &[

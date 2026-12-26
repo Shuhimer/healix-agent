@@ -43,11 +43,7 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 unicode-segmentation.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-service = "0.8"
-
 [dev-dependencies]
 tempfile.workspace = true
-rusqlite.workspace = true
 vt100 = "0.18.1"
 portable-pty = "0.9"

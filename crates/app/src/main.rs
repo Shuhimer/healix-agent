@@ -44,19 +44,31 @@ fn main() {
 fn start() -> i32 {
     #[cfg(windows)]
     windows_console();
-    let cli = match parse() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // JSON is for programs and stays in English, words and all.
+    let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+    let cli = match parse(&args, json) {
         Ok(c) => c,
-        Err(e) => match help::refusal(&e) {
-            Some(m) => {
-                let _ = writeln!(std::io::stderr(), "{}: {}", view::t("said.error"), view::clean(&m));
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
+            let hint = help::hint(&e, &args).map(|h| format!("\n\n{h}")).unwrap_or_default();
+            if json {
+                let m = e.to_string();
+                let m = format!("{}{hint}", m.trim_start_matches("error: ").trim_end());
+                println!("{}", serde_json::json!({"error": view::clean(&m), "code": exit::USAGE}));
                 return exit::USAGE;
             }
-            None => e.exit(),
-        },
+            if let Some(m) = help::refusal(&e) {
+                let _ = writeln!(std::io::stderr(), "{}: {}{hint}", view::t("said.error"), view::clean(&m));
+            } else {
+                let _ = e.print();
+                let _ = write!(std::io::stderr(), "{}", if hint.is_empty() { hint } else { format!("{hint}\n") });
+            }
+            return exit::USAGE;
+        }
     };
     let color = !cli.global.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
     view::set_color(color);
-    let json = cli.global.json;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build();
     let code = match rt {
         Ok(rt) => {
@@ -91,14 +103,15 @@ fn start() -> i32 {
 }
 
 /// The command line, worded in the language that the settings ask for.
-fn parse() -> Result<Cli, clap::Error> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    // JSON is for programs and stays in English, words and all.
-    let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
-    let lang = if json { healix_core::Lang::En } else { connect::language(home_of(&args)) };
+fn parse(args: &[std::ffi::OsString], json: bool) -> Result<Cli, clap::Error> {
+    let lang = if json { healix_core::Lang::En } else { connect::language(home_of(args)) };
     healix_core::i18n::set_screen(lang);
-    let mut matches = help::localized(Cli::command()).try_get_matches_from(args)?;
-    Cli::from_arg_matches_mut(&mut matches)
+    let mut command = help::localized(Cli::command());
+    let mut matches = command.try_get_matches_from_mut(args)?;
+    let name = matches.subcommand_name().unwrap_or_default().to_string();
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    cli.settle(&name).map_err(|c| help::conflict(&command, c))?;
+    Ok(cli)
 }
 
 /// `--home`, before the command line has been read.

@@ -146,10 +146,43 @@ did not type. The server ignores it if the rest is not the prompt. A command in 
 asked about. A client that sends `typed`, even if it is only U+FFFC, says that it can show a
 list; without it the work never waits for one.
 
-Requests that change something may carry `request_id`. The server stores its
+Requests that change something carry `request_id`. The server stores its
 answer; the same id returns the same answer and does nothing again. After a
 lost connection a client repeats the request with the same id, so it need not
 guess whether it arrived.
+
+If the daemon ended before it had stored the answer, the same id does one of two
+things. A change that sets what the request says, or whose result has an id made
+from the request (`session.create`, `task.submit`, also with `new_session`), is
+simply done; what is there already is not made twice. Any other, such as
+`session.shell`, was recorded when it began. It is not done again: the request
+fails with -32000 and `data.reason` = `unknown_outcome`. A person looks first, and
+a new request has a new id. If the beginning cannot be recorded, nothing is done.
+
+### Size
+
+No line is longer than 16 MiB. An answer that would be becomes the error -32000 with
+`data.reason` = `too_large`, and the connection stays. Ask for less, with `limit` or
+in pages. Of an event only `payload.left_out`, its size, is sent. `session.attach`
+leaves out the oldest events and says how many in `events_left_out`.
+
+With the capability `session.export_pages`, `session.export` takes `pages: true`.
+Each answer then has a part of `messages` and `tool_executions`, and `next` unless
+it is the last one. Pass `next` unchanged as `cursor` and append the lists. A page
+has about 4 MiB. Without `pages` the answer is as before, or the error. What is
+said meanwhile comes at the end. If somebody went back over something that an
+earlier page has, the next one is the error `e.the_conversation_has_changed_meanwhile`:
+begin again.
+
+### Health
+
+`daemon.health` has `database_state`: `ok`, `damaged`, or `unchecked` as long as the
+first look at the database after a start is not done. `ok` is then `null`, neither
+true nor false. In safe mode it is `false` in any case.
+
+Either side writes long lines in parts, and what arrives shows that the other side
+lives. A client gives up a request that has cost it several connections in a row,
+and waits longer each time before it connects to a daemon that greets and hangs up.
 
 Observers may only read. This is decided in one place for all methods
 (`crates/server/src/rpc.rs`).

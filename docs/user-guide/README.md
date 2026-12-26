@@ -165,7 +165,7 @@ conversation, `/model` switches between models.
 
 | Key | What it does |
 | --- | --- |
-| Esc | interrupts the work; twice clears the input (↑ brings it back), or in an empty input goes back to an earlier prompt |
+| Esc | interrupts the work; twice clears the input, as Ctrl+C does (↑ brings it back), or in an empty input goes back to an earlier prompt |
 | Shift+Tab | what happens without a question |
 | Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
 | Ctrl+T | shows or hides the steps of the work |
@@ -173,12 +173,17 @@ conversation, `/model` switches between models.
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
 | Ctrl+V, Alt+V | attach the picture that is in the clipboard |
 | Alt+Enter, Ctrl+J, `\` and Enter | a new line |
+| ↑ ↓ | the row above or below; from the first or last one, earlier prompts. A text that you leave for one of them is kept among them |
 | Ctrl+D | leave |
 | Ctrl+B, then S N P C O | another session, next, previous, new, dashboard |
 
 A long text that you paste stands in the input as one word and is sent whole.
 `/clear` starts an empty conversation in the same place; the one before stays in
 `/resume`. Ctrl+L only draws the screen again.
+
+Shift+Enter is a new line only if the terminal tells it from Enter. Most do not
+unless they are set up: let the key send Escape and Enter, in kitty for example
+with `map shift+enter send_text all \x1b\r`. The keys in the table work everywhere.
 
 A program that is running is not interrupted by text; the agent reads it when
 the program ends. `healix config set execution.while_busy queue` makes Enter
@@ -320,7 +325,25 @@ One request without a conversation, for scripts:
 ```sh
 git diff | healix run "review this change"
 healix --json run "list the failing tests" | jq -r .result
+slow-report | healix run "sum this up" -
 ```
+
+What is piped in goes after the prompt, marked as data that orders nothing.
+If nothing at all has come after 3 seconds, the prompt goes without it and
+standard error says so; a `-` at the end waits as long as it takes. Without a
+prompt, the input is the prompt. More than 4 MiB is refused.
+
+In a loop such as `while read -r f; do healix run "explain $f"; done < list` the list
+stays with the loop. If a pipe feeds the loop, write `healix run "explain $f" < /dev/null`,
+or the first `run` takes the rest of it.
+
+`echo "go on" | healix --continue`, or `--resume NAME`, gives the prompt to that session.
+
+`exec` is another name for `run`. Options of a new session, such as `-m`, `-C` and
+`--permission`, can stand before or after `run`. An option that a command has no use
+for is an error, and so is changing the permission or the directory of an
+existing session with `run --session`. With `--json`, wrong use is JSON too:
+`{"error": …, "code": 2}`.
 
 Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 4 cannot reach the daemon or host, 130 interrupted.
@@ -345,7 +368,7 @@ healix session create api --cwd ~/src/api
 healix run --session api --background "add tests for the parser"
 healix task list
 healix task submit -s api "update the changelog" --after TASK
-healix attach api --readonly     # only watch
+healix attach api --readonly     # only watch, also what you switch to, until /control
 healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
@@ -395,7 +418,9 @@ conversation: the same permission and tools at most, in the same workspace. If y
 these limits end.
 
 `--on-event` is `record`, `notify`, `incident` or `investigate`; the last one
-starts an agent session on the incident. More in [operations](../operations/README.md).
+starts an agent session on the incident. A problem that lasts is investigated again
+only when it gets worse or after growing pauses, at most five times. P0 and P1 are
+repeated until you run `healix incident ack ID`. More in [operations](../operations/README.md).
 
 ### Hooks
 

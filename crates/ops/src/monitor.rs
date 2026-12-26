@@ -1,8 +1,9 @@
 //! Persistent monitors: when to look, and what a result means.
-use crate::check::{Check, Outcome, websocket};
+use crate::check::{Check, Outcome, WebSocket, websocket};
 use crate::{Maker, Ops, Prompt, incident, lock, notify, text};
 use anyhow::{Context, Result, bail};
-use futures::StreamExt;
+use chrono::{DateTime, Utc};
+use futures::{SinkExt, StreamExt};
 use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
@@ -25,8 +26,12 @@ const QUEUE: usize = 1000;
 const MAX_LINE: usize = 4096;
 /// Different events one monitor may raise per minute before they are summed up.
 const MAX_PER_MINUTE: usize = 20;
-/// Failures of the check itself before somebody is told.
+/// Failures of the check itself before somebody is told, and the hours after
+/// which it is said again while that lasts.
 const BROKEN_LIMIT: u64 = 3;
+const BROKEN_AGAIN: [i64; 4] = [1, 4, 12, 24];
+/// A connection without any news for this long is asked whether it still exists.
+const QUIET: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +149,13 @@ pub struct Worker {
     task: JoinHandle<()>,
 }
 
+impl Worker {
+    async fn end(self) {
+        self.stop.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(10), self.task).await;
+    }
+}
+
 /// Which lines count.
 pub struct Lines {
     filter: Option<Regex>,
@@ -178,6 +190,33 @@ struct Watch {
     state: Value,
     /// Times of recent distinct events.
     recent: VecDeque<Instant>,
+    /// Good looks in a row since the start, until it is certain that no
+    /// incident of before is left open.
+    calm: Option<u32>,
+    /// The listing of a file monitor differs from what is stored.
+    files_changed: bool,
+}
+
+/// When to look next. The clock of the computer counts, also while it sleeps.
+struct Rhythm {
+    every: chrono::Duration,
+    next: DateTime<Utc>,
+}
+impl Rhythm {
+    /// How long to sleep before asking again, or nothing if it is time.
+    fn wait(&mut self, now: DateTime<Utc>) -> Option<Duration> {
+        // The clock was set back.
+        self.next = self.next.min(now + self.every + chrono::Duration::seconds(1));
+        // A timer does not count the time that a computer sleeps.
+        (self.next - now).to_std().ok().filter(|d| !d.is_zero()).map(|d| d.min(Duration::from_secs(30)))
+    }
+    fn looked(&mut self, began: DateTime<Utc>, now: DateTime<Utc>) {
+        // What was missed is not made up for, and a slow check delays the next
+        // one instead of piling up.
+        let on_time = began - self.next < chrono::Duration::seconds(1);
+        let from = if on_time { self.next } else { began };
+        self.next = (from + self.every).max(now + chrono::Duration::milliseconds(100));
+    }
 }
 
 /// An event that was recorded and has to be acted on.
@@ -189,6 +228,14 @@ struct Event {
 }
 
 impl Watch {
+    fn saved_state(&mut self) -> String {
+        let files = self.state.as_object_mut().and_then(|s| s.remove("files"));
+        let state = self.state.to_string();
+        if let Some(f) = files {
+            self.state["files"] = f;
+        }
+        state
+    }
     /// Record an event. Known ones within the cooldown are only counted.
     fn note(&mut self, c: &Connection, kind: &str, message: &str, print: Option<String>) -> Result<Option<Event>> {
         let print = print.unwrap_or_else(|| fingerprint(&self.spec.name, message));
@@ -397,6 +444,9 @@ impl Ops {
             "UPDATE monitors SET name=?2, spec=?3, revision=revision+1, updated_at=?4 WHERE id=?1",
             params![text(&row, "id"), s.name, serde_json::to_string(&s)?, now()],
         )?;
+        if s.name != old.name {
+            self.monitor_renamed(text(&row, "id"), &old.name, &s.name)?;
+        }
         self.monitor_changed(text(&row, "id"), "monitor.updated", by, "monitor.update")
     }
 
@@ -446,6 +496,7 @@ impl Ops {
     pub fn remove_monitor(&self, key: &str, by: &str) -> Result<Value> {
         let row = self.find("monitors", key)?;
         self.rt.db.exec("DELETE FROM monitors WHERE id=?1", [text(&row, "id")])?;
+        self.monitor_removed(text(&row, "name"), by)?;
         self.rt.db.audit(by, "monitor.remove", text(&row, "name"), &Value::Null)?;
         self.changed.notify_one();
         let v = json!({"id": row["id"], "name": row["name"]});
@@ -461,6 +512,19 @@ impl Ops {
         Ok(v)
     }
 
+    /// With the listing of a file monitor, which is stored apart.
+    fn state_of(&self, row: &Value, spec: &Spec) -> Result<Value> {
+        let mut state = row["state"].clone();
+        // Earlier versions kept it here.
+        if matches!(spec.check, Check::File { .. }) && state["files"].is_null() {
+            let r = self.rt.db.row("SELECT listing FROM monitor_files WHERE monitor_id=?1", [text(row, "id")])?;
+            if let Some(files) = r.and_then(|r| serde_json::from_str(text(&r, "listing")).ok()) {
+                state["files"] = files;
+            }
+        }
+        Ok(state)
+    }
+
     /// Look once, outside the schedule. Changes nothing.
     pub async fn check_now(&self, key: &str) -> Result<Value> {
         let row = self.find("monitors", key)?;
@@ -469,7 +533,7 @@ impl Ops {
             bail!(Said::new("e.a_monitor_cannot_be_checked_on_demand").with("kind", spec.check.kind()));
         }
         let _slot = self.checks.acquire().await?;
-        let mut state = row["state"].clone();
+        let mut state = self.state_of(&row, &spec)?;
         let start = Instant::now();
         let o = spec
             .check
@@ -500,7 +564,7 @@ impl Ops {
         self.pending_events().await?;
         let mut crashes: HashMap<String, (u32, Instant)> = HashMap::new();
         loop {
-            let rows = self.rt.db.rows("SELECT * FROM monitors WHERE enabled=1", [])?;
+            let rows = self.rt.db.rows("SELECT id,name,revision FROM monitors WHERE enabled=1", [])?;
             let wanted: HashSet<&str> = rows.iter().map(|r| text(r, "id")).collect();
             let mut gone = vec![];
             {
@@ -528,14 +592,17 @@ impl Ops {
                     }
                     w.remove(id)
                 };
-                gone.extend(old);
+                // It must have ended before the next one reads the state.
+                if let Some(w) = old {
+                    w.end().await;
+                }
+                let Some(row) = self.rt.db.row("SELECT * FROM monitors WHERE id=?1", [id])? else { continue };
                 let stop = self.stop.child_token();
-                let task = tokio::spawn(self.clone().watch(r.clone(), stop.clone()));
+                let task = tokio::spawn(self.clone().watch(row, stop.clone()));
                 lock(&self.workers).insert(id.into(), Worker { revision, stop, task });
             }
             for w in gone {
-                w.stop.cancel();
-                let _ = tokio::time::timeout(Duration::from_secs(10), w.task).await;
+                w.end().await;
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return Ok(()),
@@ -555,12 +622,13 @@ impl Ops {
                 return;
             }
         };
-        let state = row["state"].clone();
-        let lines = match Lines::new(&spec) {
+        let (lines, state) = match Lines::new(&spec).and_then(|l| Ok((l, self.state_of(&row, &spec)?))) {
             Ok(l) => l,
             Err(e) => return tracing::error!(monitor = spec.name, "{e:#}"),
         };
-        let mut w = Watch { id: text(&row, "id").into(), spec, lines, state, recent: VecDeque::new() };
+        let files_changed = row["state"].get("files").is_some();
+        let id = text(&row, "id").into();
+        let mut w = Watch { id, spec, lines, state, recent: VecDeque::new(), calm: Some(0), files_changed };
         w.state["started_at"] = json!(now());
         let r =
             if w.spec.check.continuous() { self.follow(&mut w, &stop).await } else { self.poll(&mut w, &stop).await };
@@ -571,7 +639,7 @@ impl Ops {
 
     /// Whether the monitor may go on, disabling it if its time is over.
     fn may_run(&self, w: &Watch) -> Result<bool> {
-        let why = if w.spec.expires_at.as_deref().and_then(parse_time).is_some_and(|t| t <= chrono::Utc::now()) {
+        let why = if w.spec.expires_at.as_deref().and_then(parse_time).is_some_and(|t| t <= Utc::now()) {
             "expired"
         } else if w.spec.max_runs.is_some_and(|m| w.state["runs"].as_u64().unwrap_or(0) >= m) {
             "max_runs reached"
@@ -589,15 +657,20 @@ impl Ops {
     }
 
     async fn poll(&self, w: &mut Watch, stop: &CancellationToken) -> Result<()> {
-        let every = Duration::from_secs(w.spec.interval_secs);
+        let every = Duration::from_secs(w.spec.interval_secs.min(10 * 365 * 24 * 3600));
         // Continue the rhythm from before a restart, and spread out new ones.
         let last = w.state["last_check_at"].as_str().and_then(parse_time);
         let spread =
             Duration::from_millis(u64::from_str_radix(&healix_core::sha256_hex(&w.id)[..4], 16).unwrap_or(0) % 1000);
-        let since = last.and_then(|t| (chrono::Utc::now() - t).to_std().ok()).unwrap_or(every);
-        let mut next = tokio::time::Instant::now() + every.saturating_sub(since).min(every) + spread.min(every / 10);
+        let since = last.and_then(|t| (Utc::now() - t).to_std().ok()).unwrap_or(every);
+        let first = every.saturating_sub(since).min(every) + spread.min(every / 10);
+        let mut rhythm =
+            Rhythm { every: chrono::Duration::from_std(every)?, next: Utc::now() + chrono::Duration::from_std(first)? };
         loop {
-            tokio::select! { _ = stop.cancelled() => return Ok(()), _ = tokio::time::sleep_until(next) => {} }
+            while let Some(d) = rhythm.wait(Utc::now()) {
+                tokio::select! { _ = stop.cancelled() => return Ok(()), _ = tokio::time::sleep(d) => {} }
+            }
+            let began = Utc::now();
             if !self.may_run(w)? {
                 return Ok(());
             }
@@ -615,11 +688,13 @@ impl Ops {
             if stop.is_cancelled() {
                 return Ok(());
             }
+            w.files_changed |= matches!(&w.spec.check, Check::File { .. }) && {
+                let stored = w.state["listed"] == true;
+                matches!(&o, Outcome::Lines(l) if !stored || !l.is_empty())
+            };
             let o = judge(&w.lines, &w.spec, o, &w.state);
             self.record(w, o).await?;
-            next += every;
-            // A slow check delays the next one instead of piling up.
-            next = next.max(tokio::time::Instant::now() + Duration::from_millis(100));
+            rhythm.looked(began, Utc::now());
         }
     }
 
@@ -637,7 +712,7 @@ impl Ops {
                 .prompt(Prompt {
                     within,
                     maker: w.spec.maker.clone(),
-                    key: format!("{}-{}", w.id, chrono::Utc::now().timestamp()),
+                    key: format!("{}-{}", w.id, Utc::now().timestamp()),
                     name: format!("monitor: {}", w.spec.name),
                     cwd: Some(cwd.to_string()).filter(|c| !c.is_empty()),
                     text: format!(
@@ -705,16 +780,9 @@ impl Ops {
             Check::Websocket { url, send, .. } => {
                 let tx = tx.clone();
                 let rules = w.spec.restricted().then(|| self.rt.clone());
-                Box::pin(async move {
-                    let mut ws = websocket(&url, send.as_deref(), rules.as_deref()).await?;
-                    while let Some(m) = ws.next().await {
-                        let m = m?;
-                        if m.is_text() {
-                            let _ = tx.send(tx::fit(m.to_text()?, MAX_LINE)).await;
-                        }
-                    }
-                    Ok("the server closed the connection".into())
-                })
+                Box::pin(
+                    async move { listen(websocket(&url, send.as_deref(), rules.as_deref()).await?, QUIET, tx).await },
+                )
             }
             _ => bail!(Said::new("e.not_a_stream")),
         };
@@ -766,6 +834,12 @@ impl Ops {
         w.state["last_check_at"] = json!(now());
         w.state["runs"] = json!(num(&w.state, "runs") + 1);
         let firing = w.state["firing"] == true;
+        if !matches!(o, Outcome::Broken(_)) {
+            w.state.as_object_mut().map(|s| s.remove("broken_told"));
+        }
+        if !matches!(o, Outcome::Healthy(_)) {
+            w.calm = w.calm.map(|_| 0);
+        }
         match o {
             Outcome::Healthy(m) => {
                 w.state["broken"] = json!(0);
@@ -780,6 +854,20 @@ impl Ops {
                         w.state["firing"] = json!(false);
                         self.store(w, true)?;
                         self.recovered(w, &m)?;
+                        w.calm = None;
+                    }
+                } else if let Some(n) = w.calm {
+                    // An incident may be left from before: the monitor was
+                    // switched off and on, or the daemon ended half way.
+                    w.calm = Some(n + 1);
+                    if n + 1 >= w.spec.failures {
+                        w.state["firing"] = json!(false);
+                        self.store(w, false)?;
+                        let left = "SELECT count(*) FROM incidents WHERE monitor=?1 AND status<>'resolved'";
+                        if self.rt.db.count(left, [&w.spec.name])? > 0 {
+                            self.recovered(w, &m)?;
+                        }
+                        w.calm = None;
                     }
                 }
             }
@@ -805,20 +893,28 @@ impl Ops {
                 let n = num(&w.state, "broken") + 1;
                 w.state["broken"] = json!(n);
                 w.state["last_error"] = json!(m);
-                if n == BROKEN_LIMIT {
-                    self.store(w, true)?;
+                let told = w.state["broken_told"]["times"].as_u64().unwrap_or(0);
+                let due = told == 0 || {
+                    let pause = BROKEN_AGAIN[(told as usize - 1).min(BROKEN_AGAIN.len() - 1)];
+                    let at = w.state["broken_told"]["at"].as_str().and_then(parse_time);
+                    at.is_none_or(|t| Utc::now() - t > chrono::Duration::hours(pause))
+                };
+                if n >= BROKEN_LIMIT && due {
+                    // As long as it is blind, what it watches can be in any state.
+                    let severity = severity(&w.spec.severity);
                     self.rt.db.exec(
                         "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at)
-                         VALUES(?1,?2,?3,'error','P3',?4,?5,'notified',?6,?6)",
-                        params![new_id("evt"), w.id, w.spec.name, m, fingerprint(&w.spec.name, "error"), now()],
+                         VALUES(?1,?2,?3,'error',?7,?4,?5,'notified',?6,?6)",
+                        params![new_id("evt"), w.id, w.spec.name, m, fingerprint(&w.spec.name, "error"), now(), severity],
                     )?;
                     self.notify(notify::Message {
-                        severity: "P3",
+                        severity,
                         title: ("notify.monitor_broken", vec![("monitor", w.spec.name.clone())]),
                         body: m,
                         dedup: format!("broken:{}", w.id),
                         ..Default::default()
                     });
+                    w.state["broken_told"] = json!({"times": told + 1, "at": now()});
                 }
             }
             Outcome::Lines(l) => {
@@ -832,12 +928,22 @@ impl Ops {
             }
         }
         let changed = before != health(&w.spec, true, &w.state);
+        if w.files_changed {
+            // After the events, so that none is lost if the daemon ends here.
+            let files = w.state["files"].to_string();
+            let sql = "INSERT INTO monitor_files SELECT id,?2 FROM monitors WHERE id=?1
+                       ON CONFLICT DO UPDATE SET listing=?2";
+            self.rt.db.exec(sql, params![w.id, files])?;
+            w.state["listed"] = json!(true);
+            w.files_changed = false;
+        }
         self.store(w, changed)
     }
 
-    fn store(&self, w: &Watch, announce: bool) -> Result<()> {
+    fn store(&self, w: &mut Watch, announce: bool) -> Result<()> {
         // Only the current revision owns the state.
-        self.rt.db.exec("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, w.state.to_string()])?;
+        let state = w.saved_state();
+        self.rt.db.exec("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, state])?;
         if announce && let Ok(r) = self.find("monitors", &w.id) {
             self.emit("monitor.updated", self.summary(&r));
         }
@@ -858,7 +964,8 @@ impl Ops {
                 w.recent.clear();
                 new.extend(w.note(c, "summary", &format!("{n} further events were summed up"), None)?);
             }
-            c.execute("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, w.state.to_string()])?;
+            let state = w.saved_state();
+            c.execute("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, state])?;
             Ok(new)
         })?;
         for e in &new {
@@ -926,18 +1033,25 @@ impl Ops {
             tokio::spawn(async move {
                 let mut fixed = false;
                 if let Some(a) = action {
-                    match me.remediate(&a, Some(&id), &who).await {
+                    match me.remediate_as(&a, Some(&id), &who, maker.as_ref()).await {
                         Ok(r) => fixed = r["state"] == "succeeded",
                         Err(e) => {
                             let _ = me.note(&id, "remediation", &who, &format!("not run: {e:#}"), Value::Null);
                         }
                     }
                 }
-                if ask
-                    && !fixed
-                    && let Err(e) = me.investigate_as(&id, &who, false, from, maker).await
-                {
-                    let _ = me.note(&id, "investigation", &who, &format!("not started: {e:#}"), Value::Null);
+                if !ask || fixed || me.find("incidents", &id).is_ok_and(|i| me.no_investigation(&i).is_some()) {
+                    return;
+                }
+                if let Err(e) = me.investigate_as(&id, &who, false, from, maker).await {
+                    // Said once, or a long problem would fill the history with it.
+                    let m = format!("not started: {e:#}");
+                    let last = "SELECT message FROM incident_timeline WHERE incident_id=?1 AND kind='investigation' ORDER BY id DESC LIMIT 1";
+                    let same =
+                        me.rt.db.row(last, [&id]).is_ok_and(|r| r.is_some_and(|r| text(&r, "message") == redact(&m)));
+                    if !same {
+                        let _ = me.note(&id, "investigation", &who, &m, Value::Null);
+                    }
                 }
             });
         }
@@ -947,7 +1061,7 @@ impl Ops {
     fn recovered(&self, w: &Watch, message: &str) -> Result<()> {
         let id = new_id("evt");
         let since = w.state["failing_since"].as_str().and_then(parse_time);
-        let secs = since.map(|t| (chrono::Utc::now() - t).num_seconds());
+        let secs = since.map(|t| (Utc::now() - t).num_seconds());
         self.rt.db.exec(
             "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at)
              VALUES(?1,?2,?3,'recovery','P4',?4,?5,'recorded',?6,?6)",
@@ -969,17 +1083,21 @@ impl Ops {
     /// Events recorded just before a crash.
     async fn pending_events(&self) -> Result<()> {
         for e in self.rt.db.rows("SELECT * FROM events WHERE handled='pending' ORDER BY created_at LIMIT 1000", [])? {
-            match self.find("monitors", text(&e, "monitor")).and_then(|r| Self::spec_of(&r)) {
+            let owner = text(&e, "monitor_id");
+            let key = if owner.is_empty() { text(&e, "monitor") } else { owner };
+            match self.find("monitors", key).and_then(|r| {
+                // A replacement with the same name can have different permissions.
+                if !owner.is_empty() && text(&r, "id") != owner {
+                    bail!("monitor removed");
+                }
+                Self::spec_of(&r)
+            }) {
                 Ok(s) => {
-                    self.handle(
-                        &s,
-                        text(&e, "id"),
-                        text(&e, "kind"),
-                        text(&e, "message"),
-                        text(&e, "fingerprint"),
-                        None,
-                    )
-                    .await?
+                    let (id, kind, print) = (text(&e, "id"), text(&e, "kind"), text(&e, "fingerprint"));
+                    // One that cannot be handled must not keep all monitors from starting.
+                    if let Err(x) = self.handle(&s, id, kind, text(&e, "message"), print, None).await {
+                        tracing::error!(event = id, "{x:#}");
+                    }
                 }
                 Err(_) => {
                     self.rt.db.exec("UPDATE events SET handled='recorded' WHERE id=?1", [text(&e, "id")])?;
@@ -987,6 +1105,32 @@ impl Ops {
             }
         }
         Ok(())
+    }
+}
+
+/// Pass on text messages until the connection ends. The other side can vanish
+/// without a word, so after `quiet` it has to answer a ping within that time.
+async fn listen(mut ws: WebSocket, quiet: Duration, to: mpsc::Sender<String>) -> Result<String> {
+    use tokio_tungstenite::tungstenite::Message;
+    let mut asked = false;
+    loop {
+        match tokio::time::timeout(quiet, ws.next()).await {
+            Ok(None) => return Ok("the server closed the connection".into()),
+            Ok(Some(m)) => {
+                asked = false;
+                let m = m?;
+                if m.is_text() {
+                    let _ = to.send(tx::fit(m.to_text()?, MAX_LINE)).await;
+                }
+            }
+            Err(_) if asked => bail!(Said::new("e.the_connection_is_dead")),
+            Err(_) => {
+                asked = true;
+                tokio::time::timeout(quiet, ws.send(Message::Ping(Default::default())))
+                    .await
+                    .context(Said::new("e.the_connection_is_dead"))??;
+            }
+        }
     }
 }
 
@@ -1025,7 +1169,7 @@ fn health(spec: &Spec, enabled: bool, state: &Value) -> &'static str {
         _ if state["firing"] == true => "firing",
         _ if broken > 0 => "error",
         None => "no_data",
-        Some(t) if (chrono::Utc::now() - t).num_seconds() > limit => "no_data",
+        Some(t) if (Utc::now() - t).num_seconds() > limit => "no_data",
         Some(_) => "ok",
     }
 }
@@ -1054,5 +1198,59 @@ async fn read_lines(r: Reader, tx: mpsc::Sender<String>, dropped: Arc<std::sync:
             }
             dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_that_a_computer_sleeps_counts() {
+        let t = |s: i64| DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let secs = Duration::from_secs;
+        let day = 24 * 3600;
+        let mut r = Rhythm { every: chrono::Duration::seconds(day), next: t(day) };
+        // It asks the clock again and again instead of trusting one long timer.
+        assert_eq!(r.wait(t(0)), Some(secs(30)));
+        assert_eq!(r.wait(t(day - 5)), Some(secs(5)));
+        assert_eq!(r.wait(t(day)), None);
+        r.looked(t(day), t(day + 2));
+        assert_eq!(r.next, t(2 * day), "the rhythm stays");
+        // It slept for four days: one look, not four.
+        assert_eq!(r.wait(t(6 * day)), None);
+        r.looked(t(6 * day), t(6 * day + 2));
+        assert_eq!(r.next, t(7 * day));
+        // Somebody has set the clock back by a year.
+        assert!(r.wait(t(-365 * day)).is_some());
+        assert!(r.next <= t(-364 * day + 1));
+        // Slower than its interval.
+        let mut r = Rhythm { every: chrono::Duration::seconds(1), next: t(0) };
+        r.looked(t(0), t(3));
+        assert!(r.next > t(3) && r.next < t(4));
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_vanished_is_noticed_and_a_quiet_one_kept() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        let quiet = Duration::from_millis(200);
+        let (tx, mut rx) = mpsc::channel(9);
+        // This one is silent for long and answers.
+        let here = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(l.accept().await.unwrap().0).await.unwrap();
+            let mut pings = 0;
+            while pings < 3 {
+                pings += u32::from(ws.next().await.unwrap().unwrap().is_ping());
+            }
+            ws.send(tokio_tungstenite::tungstenite::Message::text("news")).await.unwrap();
+            // And now it is gone, but nothing says so.
+            std::future::pending::<()>().await;
+        });
+        let ws = websocket(&url, None, None).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(20), listen(ws, quiet, tx)).await.expect("noticed");
+        assert!(end.is_err());
+        assert_eq!(rx.recv().await.unwrap(), "news");
+        here.abort();
     }
 }

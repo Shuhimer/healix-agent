@@ -1,5 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
-use crate::server::{AttachMode, ConnInfo, CreateSession, Lease, Mode, Server, lock, name_of};
+use crate::server::{AttachMode, ConnInfo, CreateSession, Gates, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
 use healix_agent::aside::{self, aside};
@@ -55,7 +55,16 @@ pub const CAPABILITIES: &[&str] = &[
     "plan",
     "images",
     "grants",
+    "session.export_pages",
 ];
+
+/// About how much one page of an export has. More than one line of the
+/// protocol may have is no page at all, whatever it costs a slow connection.
+const EXPORT_PAGE: usize = 4 * 1024 * 1024;
+/// What is written at once. A client has to take so much within a minute.
+const PART: usize = 64 * 1024;
+/// Most that the events in the answer to `session.attach` may have.
+const ATTACH_EVENTS: usize = proto::MAX_FRAME / 2;
 
 const LATE: &str = "the files of this directory did not answer in time";
 /// Requests one connection may have in progress.
@@ -161,6 +170,114 @@ fn access(method: &str) -> Option<Access> {
     })
 }
 
+/// How often the whole database is looked at, if somebody asks for its health,
+/// and how soon again after something was wrong.
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const CHECK_AGAIN: Duration = Duration::from_secs(300);
+
+/// What came of that. Without `at` nothing is known yet.
+#[derive(Default)]
+pub(crate) struct Checked {
+    problems: Vec<String>,
+    at: Option<(Instant, String)>,
+    running: bool,
+}
+
+impl Checked {
+    /// Whether the next look is due.
+    fn due(&self) -> bool {
+        let again = if self.problems.is_empty() { CHECK_EVERY } else { CHECK_AGAIN };
+        !self.running && self.at.as_ref().is_none_or(|(t, _)| t.elapsed() > again)
+    }
+
+    /// Not to be able to look is a problem as well.
+    fn look(checked: &Mutex<Self>, check: impl FnOnce() -> Result<Vec<String>>) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+        let problems = match r {
+            Ok(r) => r.unwrap_or_else(|e| vec![format!("{e:#}")]),
+            Err(_) => vec!["the check itself failed; see the log".into()],
+        };
+        if !problems.is_empty() {
+            tracing::error!("the database is damaged: {}", problems.join("; "));
+        }
+        *lock(checked) = Self { problems, at: Some((Instant::now(), now())), running: false };
+    }
+
+    /// `ok` is null as long as nobody knows.
+    fn health(&self, safe_mode: bool) -> Value {
+        let (state, ok) = match (&self.at, self.problems.is_empty()) {
+            (None, _) => ("unchecked", if safe_mode { json!(false) } else { Value::Null }),
+            (_, true) => ("ok", json!(!safe_mode)),
+            _ => ("damaged", json!(false)),
+        };
+        json!({"ok": ok, "database_state": state, "database": self.problems,
+            "database_checked_at": self.at.as_ref().map(|(_, t)| t), "safe_mode": safe_mode})
+    }
+}
+
+/// Whether a change may simply be done again if the daemon ended before it had
+/// stored the answer: it sets something to what the request says, or finds by
+/// an id made from the request that it was done. In doubt it may not.
+fn repeatable(method: &str) -> bool {
+    matches!(
+        method,
+        "session.create"
+            | "session.update"
+            | "session.pause"
+            | "session.resume"
+            | "session.stop"
+            | "session.restart"
+            | "session.archive"
+            | "session.restore"
+            | "session.summarize"
+            | "session.interrupt"
+            | "session.control"
+            | "session.release"
+            | "task.submit"
+            | "task.cancel"
+            | "task.pause"
+            | "task.resume"
+            | "task.retry"
+            | "task.priority"
+            | "agent.cancel"
+            | "process.stop"
+            | "policy.pause"
+            | "policy.resume"
+            | "policy.remediation"
+            | "monitor.enable"
+            | "monitor.disable"
+            | "schedule.enable"
+            | "schedule.disable"
+            | "incident.acknowledge"
+            | "mcp.decide"
+            | "hooks.decide"
+            | "instruction.decide"
+            | "mcp.test"
+            | "provider.reload"
+    )
+}
+
+/// The line that answers a request. Never longer than a line may be: the
+/// client would hang up, and ask again.
+fn reply(id: &Value, method: &str, r: Result<Value, RpcError>) -> String {
+    let line = proto::response(id, r);
+    if line.len() < proto::MAX_FRAME {
+        return line;
+    }
+    proto::response(id, Err(too_large(method, line.len())))
+}
+
+fn too_large(method: &str, size: usize) -> RpcError {
+    let mb = |n: usize| format!("{:.1}", n as f64 / 1e6);
+    let said = Said::new("e.the_answer_is_too_large")
+        .with("method", method)
+        .with("mb", mb(size))
+        .with("most", mb(proto::MAX_FRAME));
+    let mut e = RpcError::said(code::FAILED, said);
+    e.data["reason"] = json!("too_large");
+    e
+}
+
 struct Conn {
     no: u64,
     client: String,
@@ -172,6 +289,46 @@ struct Conn {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// Keeps two requests with the same id from running side by side. What is noted
+/// for that goes with the last one, also if a handler panics.
+struct Turn<'a> {
+    gates: &'a Gates,
+    id: &'a str,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> Turn<'a> {
+    fn new(gates: &'a Gates, id: &'a str) -> Self {
+        Self { gates, id, gate: lock(gates).entry(id.into()).or_default().clone() }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut all = lock(self.gates);
+        // One is noted, one is this.
+        if Arc::strong_count(&self.gate) <= 2 {
+            all.remove(self.id);
+        }
+    }
+}
+
+/// The answer of a handler, also if there is none because it panicked. The
+/// client would wait for ever.
+async fn answered(
+    method: &str,
+    work: impl Future<Output = Result<Value, RpcError>> + Send + 'static,
+) -> Result<Value, RpcError> {
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        tracing::error!(method, "a request ended without an answer: {e}");
+        let change = access(method) == Some(Access::Write);
+        let key = if change { "e.whether_it_took_effect_is_unknown" } else { "e.the_request_ended_without_an_answer" };
+        let mut e = RpcError::said(code::FAILED, Said::new(key).with("method", method));
+        e.data["reason"] = json!(if change { "unknown_outcome" } else { "no_answer" });
+        Err(e)
+    })
+}
 
 impl Server {
     /// Role an account may take. The daemon's own account and root operate it.
@@ -207,12 +364,20 @@ impl Server {
         let writer = tokio::spawn(async move {
             while let Some(mut line) = rx.recv().await {
                 line.push('\n');
-                let send = async {
-                    w.write_all(line.as_bytes()).await?;
-                    w.flush().await
+                // A client that reads nothing must not hold on to memory. One
+                // on a slow line reads bit by bit.
+                let mut parts = line.as_bytes().chunks(PART);
+                let taken = loop {
+                    let Some(part) = parts.next() else { break true };
+                    let send = async {
+                        w.write_all(part).await?;
+                        w.flush().await
+                    };
+                    if !matches!(tokio::time::timeout(Duration::from_secs(60), send).await, Ok(Ok(()))) {
+                        break false;
+                    }
                 };
-                // A client that reads nothing must not hold on to memory.
-                if !matches!(tokio::time::timeout(Duration::from_secs(60), send).await, Ok(Ok(()))) {
+                if !taken {
                     break;
                 }
             }
@@ -244,13 +409,17 @@ impl Server {
             // Independent of the connection: an accepted change is completed.
             tokio::spawn(async move {
                 let _slot = slot;
-                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                let Ok(mut req) = serde_json::from_str::<Value>(&line) else {
                     let e = RpcError::new(code::PARSE, "not valid JSON");
                     let _ = conn.out.send(proto::response(&Value::Null, Err(e))).await;
                     return;
                 };
-                let r = me.handle(&conn, req["method"].as_str().unwrap_or(""), &req["params"]).await;
-                let _ = conn.out.send(proto::response(&req["id"], r)).await;
+                drop(line);
+                let method = req["method"].as_str().unwrap_or("").to_string();
+                let (name, out) = (method.clone(), conn.out.clone());
+                let p = req.get_mut("params").map(Value::take).unwrap_or_default();
+                let r = answered(&method, async move { me.handle(&conn, &name, &p).await }).await;
+                let _ = out.send(reply(&req["id"], &method, r)).await;
             });
         }
         for t in lock(&conn.subs).values() {
@@ -373,36 +542,58 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
-        let gate = lock(&self.inflight).entry(id.into()).or_default().clone();
-        let r = {
-            let _one = gate.lock().await;
-            let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
-            match known {
-                Some(k) if k["method"] != method => {
-                    Err(RpcError::new(code::INVALID, "request_id was used for something else"))
-                }
-                Some(k) => match serde_json::from_value::<RpcError>(k["response"]["error"].clone()) {
-                    Ok(e) => Err(e),
-                    Err(_) => Ok(k["response"]["result"].clone()),
-                },
-                None => {
-                    let r = self.call(conn, method, p).await.map_err(RpcError::from);
-                    let stored = match &r {
-                        Ok(v) => json!({"result": v}),
-                        Err(e) => json!({"error": e}),
-                    };
-                    self.rt.db.exec(
-                        "INSERT OR REPLACE INTO client_requests VALUES(?1,?2,?3,?4)",
-                        params![id, method, stored.to_string(), now()],
-                    )?;
-                    let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
-                    let actor = format!("client:{}", conn.user);
-                    self.rt.db.audit(&actor, method, target, &json!({"client": conn.name, "ok": r.is_ok()}))?;
-                    r
-                }
+        let turn = Turn::new(&self.inflight, id);
+        let _one = turn.gate.lock().await;
+        self.once(conn, method, id, p).await
+    }
+
+    /// Do what a request asks unless that has been done, or may have been. The
+    /// caller holds the gate of its id.
+    async fn once(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, id: &str, p: &Value) -> Result<Value, RpcError> {
+        let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
+        if let Some(k) = known {
+            if k["method"] != method {
+                return Err(RpcError::new(code::INVALID, "request_id was used for something else"));
             }
+            if !k["response"]["started"].is_null() {
+                // The daemon died over it, or could not store the answer.
+                let said = Said::new("e.whether_it_took_effect_is_unknown").with("method", method);
+                let mut e = RpcError::said(code::FAILED, said);
+                e.data["reason"] = json!("unknown_outcome");
+                return Err(e);
+            }
+            return match serde_json::from_value::<RpcError>(k["response"]["error"].clone()) {
+                Ok(e) => Err(e),
+                Err(_) => Ok(k["response"]["result"].clone()),
+            };
+        }
+        let store = |response: Value| {
+            self.rt.db.exec(
+                "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                params![id, method, response.to_string(), now()],
+            )
         };
-        lock(&self.inflight).remove(id);
+        if !repeatable(method)
+            && let Err(e) = store(json!({"started": self.instance_id}))
+        {
+            // Without a record nobody would know that it was done. Only
+            // stopping the daemon must be possible with any database.
+            if method != "daemon.stop" {
+                return Err(e.into());
+            }
+        }
+        let r = self.call(conn, method, p).await.map_err(RpcError::from);
+        let stored = match &r {
+            Ok(v) => json!({"result": v}),
+            Err(e) => json!({"error": e}),
+        };
+        let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
+        let what = json!({"client": conn.name, "ok": r.is_ok()});
+        let audited = || self.rt.db.audit(&format!("client:{}", conn.user), method, target, &what);
+        // It is done, whatever becomes of its record.
+        if let Err(e) = store(stored).and_then(|_| audited()) {
+            tracing::error!(method, "keeping the answer to a request failed: {e:#}");
+        }
         r
     }
 
@@ -574,7 +765,12 @@ impl Server {
                     if e.seq > 0 {
                         after = e.seq;
                     }
-                    let line = proto::notification(&id, &e);
+                    let mut line = proto::notification(&id, &e);
+                    if line.len() >= proto::MAX_FRAME {
+                        // The client would lose the connection over it again and again.
+                        let left_out = json!({"left_out": line.len()});
+                        line = proto::notification(&id, &proto::Event { payload: left_out, ..e });
+                    }
                     let sent = tokio::select! { r = out.send(line) => r.is_ok(), _ = stop.cancelled() => false };
                     if !sent {
                         return;
@@ -629,23 +825,88 @@ impl Server {
         } else {
             self.hub.latest(&filter, seq, since, most)?
         };
-        let history = self.rt.sessions.history(&info.id)?;
-        // Prompts that wait or were gone back over have used up numbers too.
-        let prompts = self.rt.db.rows(
-            "SELECT prompt FROM agent_tasks WHERE session_id=?1 AND prompt LIKE '%'||?2||'%'",
-            [&info.id, proto::IMAGE],
-        )?;
-        let texts = history.iter().map(|(_, m)| m.text()).chain(prompts.iter().filter_map(|p| p["prompt"].as_str()));
+        // The newest ones. A session has to open whatever is in it.
+        let mut size = 0;
+        let keep = events.iter().rev().take_while(|e| {
+            size += json!(e).to_string().len();
+            size <= ATTACH_EVENTS
+        });
+        let left = events.len() - keep.count();
+        let events = &events[left..];
+        let (pictures, length) = self.pictures(&info.id)?;
         Ok(json!({
-            "pictures": texts.flat_map(proto::image_numbers).max().unwrap_or(0),
-            "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events,
+            "pictures": pictures,
+            "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events, "events_left_out": left,
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "approval_list": self.approval_list(&info.id)?,
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
-            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": history.len(),
+            "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": length,
         }))
+    }
+
+    /// The highest number of a picture in a conversation, and how many messages
+    /// it has. Reads only messages that came since somebody asked last.
+    fn pictures(&self, id: &str) -> Result<(u64, u64)> {
+        let db = &self.rt.db;
+        let known = db.row("SELECT pictures, pictures_seq FROM sessions WHERE id=?1", [id])?.unwrap_or_default();
+        let sql = "SELECT max(seq) last, count(*) n FROM messages WHERE session_id=?1 AND rewound IS NULL";
+        let now = db.row(sql, [id])?.unwrap_or_default();
+        let (seen, last) = (known["pictures_seq"].as_i64(), now["last"].as_i64().unwrap_or(0));
+        let mut most = known["pictures"].as_u64().unwrap_or(0);
+        if seen.is_none_or(|s| s < last) {
+            let new = match seen {
+                Some(s) => db.rows(
+                    "SELECT seq FROM messages WHERE session_id=?1 AND rewound IS NULL AND seq>?2 LIMIT 201",
+                    params![id, s],
+                )?,
+                None => vec![],
+            };
+            let messages = if seen.is_some() && new.len() <= 200 {
+                let one = |r: &Value| Ok(serde_json::from_str(&db.message(r["seq"].as_i64().unwrap_or(0))?)?);
+                new.iter().map(one).collect::<Result<Vec<healix_providers::Message>>>()?
+            } else {
+                self.rt.sessions.history(id)?.into_iter().map(|(_, m)| m).collect()
+            };
+            let highest = |t: &str| proto::image_numbers(t).max().unwrap_or(0) as u64;
+            most = messages.iter().map(|m| highest(m.text())).max().unwrap_or(0).max(most);
+            if seen.is_none() {
+                // Prompts that wait or were gone back over have used up numbers
+                // too. Later ones count when they are sent.
+                let sql = "SELECT prompt FROM agent_tasks WHERE session_id=?1 AND prompt LIKE '%'||?2||'%'";
+                let prompts = db.rows(sql, [id, proto::IMAGE])?;
+                most = prompts.iter().filter_map(|p| p["prompt"].as_str()).map(highest).max().unwrap_or(0).max(most);
+            }
+            db.exec(
+                "UPDATE sessions SET pictures=max(pictures,?2), pictures_seq=max(coalesce(pictures_seq,0),?3) WHERE id=?1",
+                params![id, most as i64, last],
+            )?;
+        }
+        Ok((most, now["n"].as_u64().unwrap_or(0)))
+    }
+
+    /// What was wrong with the database when it was looked at last, and when
+    /// that was. Looking reads all of it, so it is done rarely and apart.
+    async fn health(&self) -> Value {
+        let me = self.me.upgrade();
+        {
+            let mut c = lock(&self.checked);
+            if c.due()
+                && let Some(me) = me
+            {
+                c.running = true;
+                tokio::task::spawn_blocking(move || Checked::look(&me.checked, || me.rt.db.integrity_apart()));
+            }
+        }
+        // The first time it is worth a moment. A large one takes longer.
+        for _ in 0..100 {
+            if lock(&self.checked).at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        lock(&self.checked).health(self.safe_mode)
     }
 
     /// Everything a dashboard shows first, in one answer. Later changes come
@@ -709,9 +970,10 @@ impl Server {
             "ping" => json!({"at": now()}),
             "daemon.info" => self.info()?,
             "daemon.health" => {
-                let problems = self.rt.db.integrity()?;
-                json!({"ok": problems.is_empty() && !self.safe_mode, "database": problems, "safe_mode": self.safe_mode,
-                    "paused": self.rt.policy.paused(), "resources": self.resources()})
+                let mut v = self.health().await;
+                v["paused"] = json!(self.rt.policy.paused());
+                v["resources"] = json!(self.resources());
+                v
             }
             "daemon.snapshot" => self.snapshot(p)?,
             "daemon.logs" => json!({"lines": self.log_tail(limit(200, 5000))?}),
@@ -765,7 +1027,20 @@ impl Server {
                 v.reverse();
                 json!(v)
             }
-            "session.export" => healix_core::redact::redact_json(&self.rt.sessions.export(&session()?.id)?),
+            "session.export" => {
+                let id = session()?.id;
+                let v = if p["pages"] == true {
+                    self.rt.sessions.export_page(&id, &p["cursor"], EXPORT_PAGE)?
+                } else {
+                    self.rt.sessions.export(&id)?
+                };
+                // Before the work of making it presentable.
+                let size = v.to_string().len();
+                if size > proto::MAX_FRAME {
+                    return Err(too_large(method, size).into());
+                }
+                healix_core::redact::redact_json(&v)
+            }
             "session.context" => {
                 let i = session()?;
                 let a = lock(&self.activity).get(&i.id).cloned().unwrap_or_default();
@@ -1065,8 +1340,14 @@ impl Server {
                 let mut p = p.clone();
                 // Session and first prompt in one request, so that a repeated
                 // request does not leave a second session behind.
-                if let Some(n) = p.as_object_mut().and_then(|o| o.remove("new_session")) {
-                    p["session"] = json!(self.create_session(serde_json::from_value(n)?)?.id);
+                match p.as_object_mut().and_then(|o| o.remove("new_session")) {
+                    None | Some(Value::Null) => {}
+                    Some(n @ Value::Object(_)) => {
+                        let mut n: CreateSession = serde_json::from_value(n).context("new_session")?;
+                        n.request_id = p["request_id"].as_str().map(String::from);
+                        p["session"] = json!(self.create_session(n)?.id);
+                    }
+                    Some(_) => bail!(Said::new("e.new_session_must_be_an_object")),
                 }
                 let mut t: Submit = serde_json::from_value(p)?;
                 t.session = self.rt.sessions.get(&t.session)?.id;
@@ -1570,5 +1851,51 @@ impl Server {
         let mut v: Vec<String> = t.lines().rev().take(n).map(healix_core::redact::redact).collect();
         v.reverse();
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_handler_that_panics_answers_and_leaves_nothing_behind() {
+        static GATES: std::sync::LazyLock<Gates> = std::sync::LazyLock::new(Default::default);
+        let work = |panics: bool| async move {
+            let turn = Turn::new(&GATES, "req");
+            let _one = turn.gate.lock().await;
+            tokio::task::yield_now().await;
+            assert!(!panics, "a mistake in a handler");
+            Ok(json!(1))
+        };
+        // The second waits for the first, and has its turn although that panics.
+        let (a, b) = tokio::join!(answered("session.shell", work(true)), answered("session.shell", work(false)));
+        assert_eq!(a.unwrap_err().data["reason"], "unknown_outcome");
+        assert_eq!(b.unwrap(), 1);
+        assert!(lock(&GATES).is_empty());
+        // Nothing is unknown after a question.
+        let e = answered("session.list", work(true)).await.unwrap_err();
+        assert_eq!((e.code, e.data["reason"].as_str()), (code::FAILED, Some("no_answer")));
+        assert!(lock(&GATES).is_empty());
+    }
+
+    #[test]
+    fn a_check_that_fails_is_done_again_and_not_called_healthy() {
+        let c = Mutex::new(Checked { running: true, ..Default::default() });
+        assert!(!lock(&c).due());
+        let ok = |safe_mode| lock(&c).health(safe_mode)["ok"].clone();
+        assert_eq!((ok(false), ok(true)), (Value::Null, json!(false)));
+        for check in [|| panic!("a mistake in the check"), || bail!("no such file")] as [fn() -> Result<Vec<String>>; 2]
+        {
+            Checked::look(&c, check);
+            let mut now = lock(&c);
+            let v = now.health(false);
+            assert_eq!((&v["ok"], &v["database_state"], now.running), (&json!(false), &json!("damaged"), false), "{v}");
+            now.at = Instant::now().checked_sub(CHECK_AGAIN * 2).map(|t| (t, String::new()));
+            assert!(now.due());
+            now.running = true;
+        }
+        Checked::look(&c, || Ok(vec![]));
+        assert_eq!(lock(&c).health(false)["ok"], true);
     }
 }

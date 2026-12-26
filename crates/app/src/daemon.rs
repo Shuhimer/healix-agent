@@ -40,13 +40,22 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 return Ok(exit::UNREACHABLE);
             }
             let c = app.open_daemon(app.identity("status")).await?;
+            if alive {
+                // Only whether it answers. A probe must not cost more, nor end
+                // a daemon that is busy.
+                c.link.get("ping", json!({})).await?;
+                let mut v = json!(c.link.hello());
+                v["running"] = json!(true);
+                app.say(&v, &crate::view::daemon(&v, false));
+                return Ok(0);
+            }
             let mut v = c.link.get("daemon.info", json!({})).await?;
             let h = c.link.get("daemon.health", json!({})).await?;
             v["running"] = json!(true);
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
             app.say(&v, &crate::view::daemon(&v, false));
-            return Ok(if alive || h["ok"] == true { 0 } else { exit::FAILED });
+            return Ok(status(&h));
         }
         DaemonCmd::Run { foreground, safe_mode } => {
             crate::logging(app, foreground || app.global.verbose > 0, true)?;
@@ -60,6 +69,12 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Not known yet is no failure: a script that has just started the daemon
+/// would take it for one. `healthy` is null then.
+fn status(health: &serde_json::Value) -> i32 {
+    if health["ok"] == false { exit::FAILED } else { 0 }
 }
 
 /// Start the daemon in the background and wait until it answers.
@@ -436,7 +451,19 @@ pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::start_again;
+    use super::{start_again, status};
+    use crate::view;
+    use serde_json::json;
+
+    #[test]
+    fn what_is_not_known_yet_is_said_and_is_no_failure() {
+        for (ok, code, says) in [(json!(true), 0, false), (json!(false), 1, false), (json!(null), 0, true)] {
+            assert_eq!(status(&json!({"ok": ok})), code, "{ok}");
+            let shown = view::daemon(&json!({"running": true, "healthy": ok}), false);
+            assert_eq!(shown.contains(&view::t("daemon.not_checked_yet")), says, "{shown}");
+        }
+        assert!(!view::daemon(&json!({"running": true}), false).contains(&view::t("daemon.not_checked_yet")));
+    }
 
     #[test]
     fn a_daemon_goes_back_to_its_service() {

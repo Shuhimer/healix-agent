@@ -299,6 +299,60 @@ pub fn legacy_encoding_label() -> Option<&'static str> {
     None
 }
 
+/// Whether standard input is a file that somebody else is reading as well, such
+/// as the list of a loop. What is taken from it is missing there.
+pub fn stdin_is_shared() -> bool {
+    use std::io::Seek;
+    #[cfg(unix)]
+    let own = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
+    #[cfg(windows)]
+    let own = std::os::windows::io::AsHandle::as_handle(&std::io::stdin()).try_clone_to_owned();
+    // The copy has the same position. Pipes have none.
+    let Ok(mut f) = own.map(std::fs::File::from) else { return false };
+    f.metadata().is_ok_and(|m| m.is_file()) && f.stream_position().is_ok_and(|p| p > 0)
+}
+
+/// Whether standard input is a pipe out of which nothing has come within `limit`.
+/// It returns as soon as there is something to read, the end included.
+///
+/// Elsewhere this is always false, because a read that waits harms nobody.
+/// On Windows such a read keeps all others from the pipe: even the question
+/// whether it is a terminal is answered only when the read is over.
+pub fn stdin_is_silent(limit: std::time::Duration) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let end = std::time::Instant::now() + limit;
+        // SAFETY: the handle stays open as long as the process, and only the
+        // count of bytes is written.
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if GetFileType(h) != FILE_TYPE_PIPE {
+                return false;
+            }
+            loop {
+                let mut n = 0;
+                // It fails when the other side has closed the pipe.
+                if PeekNamedPipe(h, null_mut(), 0, null_mut(), &mut n, null_mut()) == 0 || n > 0 {
+                    return false;
+                }
+                if std::time::Instant::now() >= end {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = limit;
+        false
+    }
+}
+
 /// Make the console read and write UTF-8, as every other output does.
 #[cfg(windows)]
 pub fn utf8_console() {

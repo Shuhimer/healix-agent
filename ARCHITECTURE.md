@@ -45,7 +45,7 @@ same protocol ([protocol](docs/architecture/protocol.md)).
 | `app` | command line, chat interface, daemon and service entry points | |
 
 Dependencies point downwards only: `app` → `tui`, `server` → `client`, `ops` → `agent` →
-`providers`, `platform`, `storage` → `core`. `client` knows only `platform` and `core`, and
+`providers`, `platform`, `storage` → `core`; `storage` also uses `platform`. `client` knows only `platform` and `core`, and
 `tui` only these three: an interface cannot reach the agent but through the protocol.
 
 ## Where to look
@@ -87,8 +87,10 @@ Dependencies point downwards only: `app` → `tui`, `server` → `client`, `ops`
 A task that was running is found by its missing owner. If the step under way
 only read, it is repeated. If it may have changed something, the task stops as
 `interrupted` and says what is uncertain; a person or the agent looks first.
-After three recoveries a task waits for a person. After four crashes of the daemon within ten
-minutes nothing starts by itself any more (safe mode).
+After three crashes a task waits for a person; restarts in order and pauses do not count.
+After four crashes of the daemon within ten minutes nothing starts by itself any more (safe
+mode), and people are told that nothing is watched. A request that was under way and cannot
+be repeated safely is not repeated ([ADR 61](docs/adr/0061-working-unattended.md)).
 
 ## Data
 

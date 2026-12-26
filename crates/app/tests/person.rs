@@ -47,6 +47,16 @@ fn a_person_is_told_and_asked_about_a_new_version() {
     let id = then.last().unwrap().to_string();
     assert!(then[then.len() - 2] == "resume" && id.starts_with("ses_"), "{then:?}");
     std::fs::remove_file(&request).unwrap();
+    // Who only watches does so in the new version too.
+    let state_before = std::fs::read(&state).unwrap();
+    std::fs::remove_file(&state).unwrap();
+    let mut t = open(&["attach", "--readonly", &id]);
+    t.wait("Version 99.0.0 is available. /update");
+    t.line("/update");
+    assert_eq!(t.exit_code(), 0);
+    assert!(asked()["then"].as_array().unwrap().ends_with(&[json!("attach"), json!("--readonly"), json!(id)]));
+    std::fs::remove_file(&request).unwrap();
+    std::fs::write(&state, state_before).unwrap();
 
     // Known at the start: a question, and Enter is no.
     let mut t = open(&[]);
@@ -1567,8 +1577,23 @@ fn a_picture_comes_from_the_clipboard() {
     t.wait("› Look at x");
     t.wait("I see 4 of them.");
 
-    // One that does not answer holds up nothing but the prompt it belongs to.
+    // A text that is left for an older prompt keeps no word for a picture that
+    // does not come any more.
     set("hang", b"");
+    t.send("half a thought ");
+    t.send("\x16");
+    t.wait("Reading the clipboard");
+    t.send("\x1b[A");
+    t.wait("› /look x [Image #");
+    t.send("!");
+    t.wait_until("changed", |s| s.contains("]!") && !s.contains("Reading the clipboard"));
+    t.send("\x1b[A");
+    let s = t.wait("› half a thought");
+    assert!(!s.contains("half a thought [Image"), "{s}");
+    t.send("\x03");
+    t.wait_until("an empty input", |s| !s.contains("› half"));
+
+    // One that does not answer holds up nothing but the prompt it belongs to.
     t.send("\x16");
     t.wait("Reading the clipboard");
     t.send(" typed meanwhile");
@@ -1839,9 +1864,8 @@ fn a_prompt_that_is_changed_keeps_its_own_pictures() {
     t.send("\x03");
     t.wait_until("an empty input", |s| !s.contains("› see"));
     attach(&t, "› [Image #1]");
-    for _ in 0..5 {
-        t.send(up);
-    }
+    // What Ctrl+C cleared is the latest of them.
+    t.send(up);
     t.wait("› see [Image #1]");
     t.send("!");
     t.wait("› see [Image #1]!");

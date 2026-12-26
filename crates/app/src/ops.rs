@@ -1393,7 +1393,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             });
         }
         SessionCmd::Export { session, output, markdown } => {
-            let v = link.get("session.export", json!({"session": session})).await?;
+            let v = link.export(&session).await?;
             let t = if markdown { transcript(&v) } else { serde_json::to_string_pretty(&v)? };
             match output {
                 Some(f) => {

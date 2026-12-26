@@ -291,7 +291,7 @@ async fn install(app: &App, v: &str, then: Vec<String>) -> Result<bool> {
 }
 
 /// `/update` in a conversation: install and come back to it.
-pub async fn from_chat(app: &App, kind: &Kind, session: &str) -> Result<bool> {
+pub async fn from_chat(app: &App, kind: &Kind, session: &str, readonly: bool) -> Result<bool> {
     if switch(app, "DISABLE_UPDATES") {
         bail!(view::t("err.updates_off"));
     }
@@ -309,7 +309,11 @@ pub async fn from_chat(app: &App, kind: &Kind, session: &str) -> Result<bool> {
     if *kind == Kind::Standalone {
         then.push("--standalone".into());
     }
-    then.extend(["resume".into(), session.into()]);
+    if readonly {
+        then.extend(["attach".into(), "--readonly".into(), session.into()]);
+    } else {
+        then.extend(["resume".into(), session.into()]);
+    }
     install(app, v, then).await
 }
 

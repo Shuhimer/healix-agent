@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The keys of the dashboard and of lists work with a Korean two-set layout: `ㅂ` is `q`.
+- `healix exec` is `healix run`, and a prompt without a command gets a hint.
+- `echo "go on" | healix --continue`, or `--resume NAME`, gives the prompt to that session. Before,
+  `--continue` was ignored there and a new session made.
 - New conversation bodies use private JSON Lines files by default. Existing
   conversations remain readable. Use [data transcripts](docs/operations/README.md#data)
   to move old bodies or return to SQLite. Data backups include the message bodies.
@@ -34,6 +38,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A [repeatable SQLite benchmark](docs/operations/performance.md#sqlite-sessions) measures
   upgrades from schema 7, reopening, appending messages and resuming long conversations.
 
+- `healix daemon status --alive` asks only whether the daemon answers. Use it for liveness probes.
+- P0 and P1 are repeated until somebody acknowledges, with growing pauses. If a channel takes no message
+  for a day, the other channels are told once.
+- `healix session export` and `/export` work for conversations of any size.
+
 ### Changed
 
 - Edits keep the encoding, byte order mark, line ends and permissions of a file. What cannot
@@ -52,8 +61,30 @@ versions follow [Semantic Versioning](https://semver.org/).
   the new `agent.max_subagents_total` for the process.
 - The model is told which tool call the output limit cut off.
 - `healix mcp list` shows no secrets of command lines and addresses.
+- These end with exit status 2 now. Most were accepted before and had no effect:
+  - an option of a new session, `--continue`, `--resume` or `--dashboard` before a command that has no use for it,
+    and the same option both before and after `run`;
+  - `run --session` with a profile, permission, directory or worktree, which that session has already;
+  - `--continue` or `--resume` with an option for a new session;
+  - standard input over 4 MiB, which was cut without a word, or not in UTF-8 when it is the prompt;
+  - `--resume` or `healix resume` without a name, and `--dashboard`, where there is no terminal.
+- With `--json`, wrong use of the command line is `{"error": …, "code": 2}` on standard output.
+- `auto_resume_session` and `startup_dashboard` do not apply when an option for a new session is given.
+- `attach --readonly` holds for the sessions you go to from there, until `/control`.
+- P0 to P2 notifications are tried for a day. Each channel works by itself, so one that never answers
+  holds up no other, and the most severe message goes first.
+- Safe mode delivers messages, and says at once and every six hours that nothing is watched.
+- A lasting problem is investigated again if it gets worse or after growing pauses, at most five times.
+- `healix daemon status` reads the whole database at most every six hours. Until the first look
+  after a start is done it says that this is not known yet (`"healthy": null`) and ends with 0.
+- After the retention, finished tasks and messages that were gone back over are also removed from sessions
+  that are still in use.
+- Database schema 14.
+
 - Pull requests build and test the macOS ARM64 package on the same machine.
   CI can retry one cancelled macOS job without a recorded runner or steps.
+- CI builds the tests once, takes no other machines for documents alone, and has one check, `gate`,
+  that says whether a pull request can be merged.
 
 - The session server and agent now use the same storage interface for conversation
   history, including shorter context, branches, pictures and rewinds.
@@ -84,6 +115,33 @@ versions follow [Semantic Versioning](https://semver.org/).
   programs, and patterns such as `sort *.txt`.
 
 ### Fixed
+
+- `… | healix run "prompt"` dropped what was piped in. It goes with the prompt now, as data. A pipe
+  that is silent for 3 seconds is left out with a note; `-` at the end waits for it. The list of a loop that
+  reads a file is left alone; one that reads a pipe needs `< /dev/null` after the command.
+- `--continue` and the list for `--resume` did not see that a session is of this directory if one of the two names went
+  over a link, such as `/var` or `/tmp` on macOS.
+- Options before `run` and `session create`, such as `--permission read_only`, had no effect.
+- A look at earlier prompts, at another session or at the dashboard, or an order that failed, turned
+  watching into control, printed a conversation again, or put a half-written prompt where the answer to a
+  question goes.
+- `/clear` in a session opened from the dashboard lost its profile, permission and directory.
+- ↑ and ↓ move by the rows on the screen. A draft is not lost by changing an older prompt, and Ctrl+C
+  keeps the text it clears in the history.
+- `@` and paths find files whose Korean names the disk holds in parts, as macOS makes them.
+- After a crash, a `!command` or another change that must not be repeated is never run twice. The answer
+  says that its outcome is unknown.
+- An answer that is too large is an error and no longer an endless reconnect. Outages with good
+  connections between them no longer add up until the client gives up.
+- An error inside the program over one request is answered, and leaves nothing behind that blocks the next.
+- Restarts and pauses no longer use up the recoveries and retries of a task. A process that has lost its
+  session to another stops at once.
+- Changing, disabling or removing a monitor leaves no incident behind that hides later alarms. A monitor that
+  cannot check is reported with its own severity, and again.
+- Monitors notice dead WebSocket connections, lose no log lines after a read error, and keep their interval
+  after the computer slept.
+- Programs that a monitor started end with it on Linux and macOS. The output of background processes is no
+  longer cut inside a Korean character.
 
 - A monitor of a log lost lines that it had read together with others if the daemon was killed
   just then. Lines and the place to go on from are now recorded in one step.

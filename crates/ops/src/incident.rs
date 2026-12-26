@@ -14,6 +14,17 @@ use std::time::{Duration, Instant};
 /// `monitoring` may fall back to `investigating`.
 pub const STATES: &[&str] = &["open", "acknowledged", "investigating", "mitigating", "monitoring", "resolved"];
 
+/// Investigations of one incident that begin by themselves, and the pause after
+/// the first one. Each further pause is four times as long, up to a day.
+const MAX_INVESTIGATIONS: i64 = 5;
+const INVESTIGATION_PAUSE: i64 = 3600;
+/// The pause between alarms that nobody takes doubles up to this many times.
+const DOUBLED: i64 = 3;
+
+fn since(t: &Value) -> Option<i64> {
+    t.as_str().and_then(parse_time).map(|t| (chrono::Utc::now() - t).num_seconds())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Open {
@@ -109,8 +120,10 @@ impl Ops {
             data["from"] = json!({"workspaces": o.workspaces});
         }
         let open = self.rt.db.row(
-            "SELECT * FROM incidents WHERE fingerprint=?1 AND status<>'resolved' ORDER BY opened_at DESC LIMIT 1",
-            [&print],
+            // One whose monitor was removed does not hide what another one of
+            // that name finds.
+            "SELECT * FROM incidents WHERE fingerprint=?1 AND status<>'resolved' AND (?2 IS NULL OR monitor=?2) ORDER BY opened_at DESC LIMIT 1",
+            params![print, o.monitor],
         )?;
         if let Some(i) = open {
             let id = text(&i, "id");
@@ -286,29 +299,83 @@ impl Ops {
         Ok(any > 0)
     }
 
-    /// Tell more people about serious incidents nobody has taken.
+    /// Its monitor has another name now.
+    pub(crate) fn monitor_renamed(&self, id: &str, old: &str, new: &str) -> Result<()> {
+        let print = |name: &str| monitor::fingerprint(name, "problem");
+        self.rt.db.tx(|c| {
+            c.execute(
+                "UPDATE incidents SET monitor=?2, fingerprint=CASE WHEN fingerprint=?3 THEN ?4 ELSE fingerprint END
+                 WHERE monitor=?1 AND status<>'resolved'",
+                params![old, new, print(old), print(new)],
+            )?;
+            c.execute(
+                "UPDATE events SET monitor=?2, fingerprint=CASE WHEN fingerprint=?3 THEN ?4 ELSE fingerprint END WHERE monitor_id=?1",
+                params![id, new, print(old), print(new)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Nobody will report the recovery any more, so a person has to decide.
+    pub(crate) fn monitor_removed(&self, monitor: &str, by: &str) -> Result<()> {
+        let open = self.rt.db.rows("SELECT id FROM incidents WHERE monitor=?1 AND status<>'resolved'", [monitor])?;
+        for i in &open {
+            let id = text(i, "id");
+            let note = format!("the monitor {monitor} was removed and will not report the recovery; close it by hand");
+            self.timeline(id, "note", by, &note, Value::Null)?;
+            self.rt.db.exec("UPDATE incidents SET monitor=NULL, updated_at=?2 WHERE id=?1", params![id, now()])?;
+            self.announce(id, "incident.updated")?;
+        }
+        Ok(())
+    }
+
+    /// Tell more people about serious incidents nobody has taken, again and
+    /// again. The time is stored, so that a restart does not begin anew.
     pub(crate) fn escalate(&self) -> Result<()> {
         let n = &self.rt.config.notifications;
         if n.escalate_after_secs == 0 {
             return Ok(());
         }
-        let before = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(n.escalate_after_secs as i64));
-        let late = self.rt.db.rows(
-            "SELECT * FROM incidents WHERE status<>'resolved' AND acknowledged_at IS NULL AND escalated=0 AND severity IN ('P0','P1') AND opened_at<?1",
-            [before],
+        let open = self.rt.db.rows(
+            "SELECT * FROM incidents WHERE status<>'resolved' AND acknowledged_at IS NULL AND severity IN ('P0','P1')",
+            [],
         )?;
-        for i in late {
-            self.escalate_one(&i, "nobody has acknowledged it")?;
+        for i in open {
+            let n_ = i["escalations"].as_i64().unwrap_or(0);
+            let pause = (n.escalate_after_secs as i64).saturating_mul(1 << n_.clamp(0, DOUBLED));
+            let last = if i["escalated_at"].is_null() { &i["opened_at"] } else { &i["escalated_at"] };
+            if since(last).is_some_and(|s| s <= pause) {
+                continue;
+            }
+            // The message is stored first and only once under this key: if the
+            // daemon ends in between, it is neither lost nor doubled.
+            self.escalate_as(&i, "nobody has acknowledged it", &format!("unacknowledged:{n_}"), true)?;
+            self.rt.db.exec(
+                "UPDATE incidents SET escalated_at=?2, escalations=escalations+1 WHERE id=?1",
+                params![text(&i, "id"), now()],
+            )?;
         }
         Ok(())
     }
-    pub(crate) fn escalate_one(&self, i: &Value, why: &str) -> Result<()> {
+
+    /// A repair of this incident has failed. It is said once; that nobody takes
+    /// the incident is another matter.
+    pub(crate) fn escalate_repair(&self, id: &str, why: &str) -> Result<()> {
+        let told = "SELECT count(*) FROM incident_timeline WHERE incident_id=?1 AND kind='escalated'
+                    AND json_extract(data,'$.reason')='remediation'";
+        if self.rt.db.count(told, [id])? > 0 {
+            return Ok(());
+        }
+        self.escalate_as(&self.find("incidents", id)?, why, "remediation", false)
+    }
+
+    fn escalate_as(&self, i: &Value, why: &str, reason: &str, once: bool) -> Result<()> {
         let id = text(i, "id");
         if self.find("incidents", id)?["status"] == "resolved" {
             return Ok(());
         }
         self.rt.db.exec("UPDATE incidents SET escalated=1, updated_at=?2 WHERE id=?1", params![id, now()])?;
-        self.timeline(id, "escalated", "daemon", why, Value::Null)?;
+        self.timeline(id, "escalated", "daemon", why, json!({"reason": reason}))?;
         self.notify(notify::Message {
             severity: monitor::severity(text(i, "severity")),
             title: (
@@ -317,11 +384,31 @@ impl Ops {
             ),
             body: why.into(),
             incident: Some(id.into()),
-            dedup: format!("escalated:{id}"),
+            dedup: format!("escalated:{id}:{reason}"),
             channels: self.rt.config.notifications.escalation_channels.clone(),
+            window: once.then_some(Duration::from_secs(365 * 24 * 3600)),
         });
         self.announce(id, "incident.updated")?;
         Ok(())
+    }
+
+    /// Why the agent does not look into it (again) by itself now. The same
+    /// problem is investigated once, and again if it got worse or after growing
+    /// pauses, but not for ever and not when a person has taken it.
+    pub(crate) fn no_investigation(&self, i: &Value) -> Option<Said> {
+        let n = i["investigations"].as_i64().unwrap_or(0);
+        if n == 0 || text(i, "severity") < text(i, "investigated_severity") {
+            return None;
+        }
+        let said = |key| Some(Said::new(key).with("count", n));
+        if n >= MAX_INVESTIGATIONS || !i["acknowledged_at"].is_null() {
+            return said("e.investigated_often_enough");
+        }
+        let pause = (INVESTIGATION_PAUSE << (2 * (n - 1)).min(10)).min(24 * 3600);
+        if since(&i["investigated_at"]).is_some_and(|s| s <= pause) {
+            return said("e.investigated_already");
+        }
+        None
     }
 
     /// Give the agent an incident to look into. Automatic requests are limited.
@@ -390,12 +477,15 @@ impl Ops {
             if last.get(&service).is_some_and(|t| t.elapsed() < Duration::from_secs(d.investigation_cooldown_secs)) {
                 bail!(Said::new("e.was_investigated_moments_ago").with("service", &service));
             }
+            if let Some(why) = self.no_investigation(&i) {
+                bail!(why);
+            }
             last.insert(service, Instant::now());
         }
         let similar = self.experiences_like(&i)?;
         let facts = json!({"id": id, "title": v["title"], "severity": v["severity"], "service": v["service"], "monitor": v["monitor"],
-            "started_at": v["started_at"], "occurrences": v["occurrences"], "description": v["description"], "timeline": v["timeline"],
-            "related": v["related"], "remediation_runs": v["remediation_runs"], "similar_past_incidents": similar});
+            "started_at": v["started_at"], "occurrences": v["occurrences"], "description": v["description"], "timeline": recent(&v["timeline"]),
+            "related": last(&v["related"], 20), "remediation_runs": last(&v["remediation_runs"], 20), "similar_past_incidents": similar});
         let actions: Vec<Value> = self
             .rt
             .config
@@ -434,6 +524,12 @@ impl Ops {
             })
             .await?;
         self.rt.db.exec("UPDATE incidents SET session_id=?2 WHERE id=?1", params![id, text(&t, "session")])?;
+        if !asked {
+            self.rt.db.exec(
+                "UPDATE incidents SET investigations=investigations+1, investigated_at=?2, investigated_severity=?3 WHERE id=?1",
+                params![id, now(), text(&i, "severity")],
+            )?;
+        }
         self.step(&id, "investigating")?;
         self.timeline(
             &id,
@@ -462,7 +558,7 @@ impl Ops {
                     && let Ok(i) = me.find("incidents", &id)
                     && i["status"] != "resolved"
                 {
-                    let _ = me.escalate_one(&i, &m);
+                    let _ = me.escalate_as(&i, &m, "investigation", false);
                 }
             });
         }
@@ -487,4 +583,39 @@ impl Ops {
     pub(crate) fn incident_ref(&self, key: Option<&str>) -> Result<Value> {
         self.incident(key.context(Said::new("e.say_which_incident"))?)
     }
+}
+
+fn last(all: &Value, n: usize) -> Value {
+    let all = all.as_array().map(Vec::as_slice).unwrap_or_default();
+    json!(all[all.len().saturating_sub(n)..])
+}
+
+/// What an investigation has to know of the history: how it began and what
+/// came last. The rest can be read with the tools.
+fn recent(timeline: &Value) -> Value {
+    const FIRST: usize = 3;
+    const LAST: usize = 30;
+    const LONG: usize = 1000;
+    const ALL: usize = 30_000;
+    let all = timeline.as_array().map(Vec::as_slice).unwrap_or_default();
+    let brief = |t: &Value| {
+        let mut data = t["data"].clone();
+        if data.to_string().len() > LONG {
+            data = json!("[left out]");
+        }
+        json!({"at": t["at"], "kind": t["kind"], "actor": t["actor"], "message": tx::truncate_middle(text(t, "message"), LONG).0, "data": data})
+    };
+    let first: Vec<Value> = all.iter().take(FIRST).map(brief).collect();
+    let mut rest = vec![];
+    let mut size = 0;
+    for t in all.iter().skip(FIRST).rev().take(LAST).map(brief) {
+        size += t.to_string().len();
+        if size > ALL {
+            break;
+        }
+        rest.push(t);
+    }
+    let missing = all.len() - first.len() - rest.len();
+    let gap = (missing > 0).then(|| json!(format!("[{missing} entries left out]")));
+    json!(first.into_iter().chain(gap).chain(rest.into_iter().rev()).collect::<Vec<_>>())
 }

@@ -1182,7 +1182,6 @@ dependencies = [
  "healix-storage",
  "healix-tui",
  "portable-pty",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1195,7 +1194,6 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "vt100",
- "windows-service",
 ]
 
 [[package]]
@@ -1224,6 +1222,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
