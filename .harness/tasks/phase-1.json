@@ -1467,6 +1467,9 @@
       "crates/agent/tests/lines.rs::no_line_is_too_odd_to_be_judged",
       "crates/agent/tests/lines.rs::the_words_of_harmless_lines_are_those_of_the_shell",
       "crates/agent/src/rules.rs::a_rule_allows_only_what_certainly_runs",
+      "crates/agent/tests/named.rs::a_line_that_is_worse_than_its_commands_asks",
+      "crates/agent/tests/named.rs::names_that_become_options_ask",
+      "crates/agent/src/tools/named.rs::a_directory_has_to_be_certain",
       "crates/agent/tests/named.rs::a_denied_file_is_found_from_where_the_command_runs",
       "crates/agent/tests/named.rs::rules_for_files_hold_in_other_directories",
       "crates/agent/tests/named.rs::the_environment_of_programs_is_not_shown",
@@ -1542,6 +1545,7 @@
       "After a third review the default was turned: words are uncertain unless known. Its lines are in the tables of command.rs and in named.rs, engine.rs, net.rs and lines.rs; those of command.rs, named.rs, lines.rs and engine.rs were run against the sources before that and failed there. The parts of new files (cmdlets.rs, paths.rs, words.rs, net.rs) had nothing to run against",
       "lines.rs with 221 other seeds, up to 12,000 harmless lines each, against bash 5.2.21: no difference but those that were mended",
       "After that review: cargo test --workspace, 807 passed, 0 failed, 7 ignored, same machine, 2026-12-26",
+      "A last review found that the decision did not follow a line that is worse than its commands, and programs that differ between systems. All it found but the parts for files on other computers has tests: cargo test --workspace, 809 passed, 1 failed, 7 ignored, same machine, 2026-12-26. The one missed translations of new reasons; added, and the tests of the crates agent and core passed after it",
       "Compiled only: cargo xtask lint --target x86_64-pc-windows-gnu"
     ]
   }
