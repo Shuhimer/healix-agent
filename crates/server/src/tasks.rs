@@ -624,7 +624,7 @@ impl Server {
         // Another process may have resumed the same stop. An old decision
         // must never reopen a subsequent attempt, or interrupt a newer turn.
         let n = self.rt.db.exec(
-            "UPDATE agent_tasks SET state='queued', recovery='continuing', error='', result=NULL,
+            "UPDATE agent_tasks SET state='queued', recovery='continuing', error='', result='',
                finished_at=NULL, updated_at=?2, failures=0, recoveries=0, origin='operator'
              WHERE id=?1 AND state='failed' AND attempt=?3 AND recovery=?4
                AND (deadline IS NULL OR deadline>?2)
