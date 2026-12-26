@@ -935,7 +935,7 @@ impl Server {
                  WHERE t.id=?1 AND t.session_id=?2 AND t.state='running' AND l.owner=?3 AND l.expires_at>?4)",
                 params![joined.unwrap_or(id),session,self.owner(),now()],|r| r.get(0)
             )?;
-            anyhow::ensure!(current,"task no longer owns the session");
+            anyhow::ensure!(current, Said::new("e.task_lost_ownership"));
             let n = match joined {
                 None => c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1 AND started=0", [id])?,
                 Some(to) => c.execute(
