@@ -135,7 +135,7 @@ impl Db {
     /// Last full records strictly before the cursor, oldest first. Never
     /// decode earlier pages or use the shortened model-facing body.
     pub fn history_page(&self, session: &str, before: i64, limit: usize) -> Result<Vec<(i64, String)>> {
-        let c = self.reader();
+        let c = self.reader()?;
         let mut stmt=c.prepare_cached(
             "SELECT seq,body FROM messages WHERE session_id=?1 AND seq<?2 AND rewound IS NULL ORDER BY seq DESC LIMIT ?3"
         )?;
