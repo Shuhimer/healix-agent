@@ -1,3 +1,4 @@
+"e.task_lost_ownership" = "작업이 더 이상 세션을 소유하지 않습니다."
 "notify.task_completed" = "작업 완료: {title} ({session})"
 "notify.task_failed" = "작업 실패: {title} ({session})"
 "notify.report" = "보고서: {title}"
