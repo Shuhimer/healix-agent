@@ -1,5 +1,5 @@
 //! Prompts as durable tasks: queueing, dispatching, running, recovery.
-use crate::server::{Activity, Mode, Question, Reply, Server, lock};
+use crate::server::{Activity, LEASE, Mode, Question, Reply, Server, lock};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::image::Picture;
@@ -59,6 +59,7 @@ fn unheard(end: &End, reason: &Mutex<Option<Stop>>) -> Option<String> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct End {
     task: String,
+    attempt: i64,
     session: String,
     at: String,
     state: &'static str,
@@ -112,6 +113,39 @@ pub(crate) struct Running {
     pub ends: Option<(Instant, Stop)>,
     /// Another process has the session now. Ends the work at once.
     pub lost: CancellationToken,
+    confirmed: Mutex<Confirmation>,
+}
+
+type Confirmation = (Instant, chrono::DateTime<chrono::Utc>);
+
+fn clocks() -> Confirmation {
+    (Instant::now(), chrono::Utc::now())
+}
+
+impl Running {
+    pub(crate) fn lose(&self) {
+        self.lost.cancel();
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn confirm(&self, since: Confirmation) {
+        *lock(&self.confirmed) = since;
+    }
+
+    pub(crate) fn check_time(&self) {
+        let (at, wall) = *lock(&self.confirmed);
+        // Leave one renewal interval for stopping work. On some platforms
+        // monotonic time stops while the machine is asleep.
+        let safe = LEASE - LEASE / 4;
+        if at.elapsed() >= safe || chrono::Utc::now() >= wall + safe {
+            self.lose();
+        } else if let Some((end, why)) = &self.ends
+            && Instant::now() >= *end
+        {
+            lock(&self.reason).get_or_insert(why.clone());
+            self.cancel.cancel();
+        }
+    }
 }
 
 /// Longer prompts are hardly typed.
@@ -620,15 +654,6 @@ impl Server {
 
     pub(crate) async fn dispatch(&self) -> Result<()> {
         let _one = self.dispatching.lock().await;
-        let at = Instant::now();
-        for r in lock(&self.running).values() {
-            if let Some((end, why)) = &r.ends
-                && at >= *end
-            {
-                lock(&r.reason).get_or_insert(why.clone());
-                r.cancel.cancel();
-            }
-        }
         if self.stop.is_cancelled() || self.safe_mode {
             return Ok(());
         }
@@ -697,6 +722,7 @@ impl Server {
                 let Some(r) = self.try_reserve(session) else { continue };
                 r
             };
+            let since = clocks();
             if !reserved.claim()? {
                 continue;
             }
@@ -715,7 +741,7 @@ impl Server {
                     continue;
                 }
             }
-            self.launch(&t)?;
+            self.launch(&t, since)?;
         }
         Ok(())
     }
@@ -739,29 +765,31 @@ impl Server {
         Ok(Some(ready))
     }
 
-    fn launch(&self, t: &Value) -> Result<()> {
+    fn launch(&self, t: &Value, since: Confirmation) -> Result<()> {
         let _control = lock(&self.task_control);
         let id = t["id"].as_str().unwrap_or_default();
         // The claim itself changes which steps belong to the current task.
         let steps = self.steps_or_none(t["session_id"].as_str().unwrap_or_default());
-        let claim = self.rt.db.exec(
+        let claim = self.rt.db.tx(|c| Ok(c.execute(
             &format!("UPDATE agent_tasks SET state='running', attempt=attempt+1, started_at=coalesce(started_at,?2), updated_at=?2
                       WHERE id=?1 AND state IN ({WAITING}) AND attempt=?3
+                      AND EXISTS (SELECT 1 FROM locks WHERE resource='session:'||agent_tasks.session_id
+                                  AND owner=?4 AND expires_at>?2)
                       AND EXISTS (SELECT 1 FROM sessions WHERE id=agent_tasks.session_id
                                   AND status='active' AND state NOT IN ('paused','stopped'))"),
-            params![id, now(), t["attempt"].as_i64()],
-        );
+            params![id, now(), t["attempt"].as_i64(), self.owner()],
+        )?));
         match claim {
             Ok(0) => Ok(()),
             Err(e) => self.mark_waiting(id, "failed", &format!("{e:#}")),
-            Ok(_) => match self.start_claimed(t, &steps) {
+            Ok(_) => match self.start_claimed(t, &steps, since) {
                 Ok(()) => Ok(()),
                 Err(e) => self.mark(id, "failed", &format!("{e:#}")),
             },
         }
     }
 
-    fn start_claimed(&self, t: &Value, steps: &Value) -> Result<()> {
+    fn start_claimed(&self, t: &Value, steps: &Value, since: Confirmation) -> Result<()> {
         let me = self.me.upgrade().context("shutting down")?;
         let id = t["id"].as_str().unwrap_or_default().to_string();
         let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
@@ -779,15 +807,6 @@ impl Server {
             .map(|d| (at + (d - chrono::Utc::now()).to_std().unwrap_or_default(), Stop::Deadline));
         let timeout = t["timeout_secs"].as_u64().map(|s| (at + Duration::from_secs(s), Stop::Timeout));
         let ends = [deadline, timeout].into_iter().flatten().min_by_key(|(t, _)| *t);
-        if let Some((end, _)) = &ends {
-            let (end, me) = (*end, self.me.clone());
-            tokio::spawn(async move {
-                tokio::time::sleep_until(end.into()).await;
-                if let Some(me) = me.upgrade() {
-                    me.wake.notify_one();
-                }
-            });
-        }
         // The same after an interruption, so that all of the work is one.
         let prompt = t["prompt"].as_str().unwrap_or("");
         let mut turn = healix_agent::session::Turn::new(&id, &info.id, prompt);
@@ -800,17 +819,17 @@ impl Server {
         let cancel = CancellationToken::new();
         let reason = Arc::new(Mutex::new(None));
         let lost = CancellationToken::new();
-        lock(&self.running).insert(
-            info.id.clone(),
-            Running {
-                task: id.clone(),
-                cancel: cancel.clone(),
-                reason: reason.clone(),
-                session: session.clone(),
-                ends,
-                lost: lost.clone(),
-            },
-        );
+        let running = Arc::new(Running {
+            task: id.clone(),
+            cancel: cancel.clone(),
+            reason: reason.clone(),
+            session: session.clone(),
+            ends,
+            lost: lost.clone(),
+            confirmed: Mutex::new(since),
+        });
+        lock(&self.running).insert(info.id.clone(), running.clone());
+        lock(&self.watches).push(Arc::downgrade(&running));
         if let Err(e) = self.announce(&id, "running") {
             // Nothing runs, and nothing else would ever let go of the session.
             lock(&self.running).remove(&info.id);
@@ -828,6 +847,11 @@ impl Server {
         let mut row = t.clone();
         row["attempt"] = json!(t["attempt"].as_i64().unwrap_or(0) + 1);
         tokio::spawn(async move {
+            running.check_time();
+            if lost.is_cancelled() {
+                me.gone(&info.id, &id);
+                return;
+            }
             let ui = Arc::new(HubUi::new(&me, &info.id, &id));
             // A separate task, so that a panic ends this turn and not the server.
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
@@ -849,24 +873,31 @@ impl Server {
                 rt.run_turn_for(kind, &s, "", u, &c).await
             });
             let r = tokio::select! {
-                r = &mut turn => r,
+                biased;
                 // Not asked to stop: an answer that it gives now would stand
                 // beside the one that the other process has written.
                 _ = lost.cancelled() => {
                     turn.abort();
                     let _ = turn.await;
-                    ui.flush();
                     me.gone(&info.id, &id);
                     return;
                 }
+                r = &mut turn => r,
             };
             let r = r.unwrap_or_else(|e| Err(anyhow::anyhow!(Said::new("e.the_task_crashed").with("error", &e))));
             ui.flush();
             let why = lock(&reason).clone();
-            let row = me.task_row(&id).unwrap_or(row);
+            let row = me.task_row(&id).ok().filter(|fresh| fresh["attempt"] == row["attempt"]).unwrap_or(row);
+            if lost.is_cancelled() {
+                me.gone(&info.id, &id);
+                return;
+            }
             let end = me.outcome(&info.id, &row, r, why);
             me.conclude(end, &row, &reason, &stopped).await;
-            if me.mode == Mode::Daemon && !lock(&me.owned).contains(&info.id) {
+            if me.mode == Mode::Daemon
+                && !lock(&me.owned).contains(&info.id)
+                && let Some(_guard) = me.try_reserve(&info.id)
+            {
                 let _ = me.rt.db.unlock(&format!("session:{}", info.id), &me.owner());
             }
             me.wake.notify_one();
@@ -928,7 +959,14 @@ impl Server {
     /// process dies right here. With `joined`, the task ends with that, as
     /// part of the one named. False if it is not waiting any more.
     fn enter(&self, session: &str, id: &str, prompt: &str, origin: &str, joined: Option<&str>) -> Result<bool> {
-        let entered = self.rt.db.tx(|c| {
+        let body = serde_json::to_string(&Message::user(prompt))?;
+        let entered = self.rt.db.message_tx(session, &body, |c, put| {
+            let current: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM locks l JOIN agent_tasks t ON l.resource='session:'||t.session_id
+                 WHERE t.id=?1 AND t.session_id=?2 AND t.state='running' AND l.owner=?3 AND l.expires_at>?4)",
+                params![joined.unwrap_or(id),session,self.owner(),now()],|r| r.get(0)
+            )?;
+            anyhow::ensure!(current,"task no longer owns the session");
             let n = match joined {
                 None => c.execute("UPDATE agent_tasks SET started=1 WHERE id=?1 AND started=0", [id])?,
                 Some(to) => c.execute(
@@ -938,8 +976,7 @@ impl Server {
                 )?,
             };
             if n > 0 {
-                let body = serde_json::to_string(&Message::user(prompt))?;
-                let seq = self.rt.db.session_store().append(c, session, "user", &body, &now())?;
+                let seq = put("user", &now())?;
                 c.execute(
                     "UPDATE agent_tasks SET overrides=json_set(overrides,'$.entered',?2)
                      WHERE id=?1 AND json_extract(overrides,'$.images') IS NOT NULL",
@@ -970,6 +1007,7 @@ impl Server {
         let mut end = End {
             session: session.into(),
             task: t["id"].as_str().unwrap_or("").into(),
+            attempt: t["attempt"].as_i64().unwrap_or_default(),
             at: now(),
             idle: "idle",
             steps: self.steps_or_none(session),
@@ -1020,18 +1058,24 @@ impl Server {
 
     /// Store how a task ended, and announce it. After an error it can be
     /// called again: an outcome that is recorded, this one or another, stays.
-    fn record(&self, end: &mut End) -> Result<()> {
+    fn record(&self, end: &mut End, active: bool) -> Result<()> {
         let (session, id) = (end.session.as_str(), end.task.as_str());
         if !end.recorded {
             let [steps, input, output] = end.used;
             let open = if end.cancelled { format!("{LIVE},{WAITING},'recovering','paused'") } else { LIVE.into() };
-            let n = self.rt.db.exec(
+            // While running, never commit past a lost lease. When replaying a
+            // buffered outcome after release, another process must not own it.
+            let n = self.rt.db.tx(|c| Ok(c.execute(
                 &format!(
                     "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
                      finished_at=?5, result=coalesce(?6,result), steps=steps+?7, input_tokens=input_tokens+?8,
                      output_tokens=output_tokens+?9, not_before=coalesce(?10,not_before), recovery=coalesce(?11,recovery),
                      failures=failures+(?2='retrying')
-                     WHERE id=?1 AND state IN ({open})"
+                     WHERE id=?1 AND state IN ({open}) AND attempt=?12
+                       AND NOT EXISTS (SELECT 1 FROM locks WHERE resource='session:'||agent_tasks.session_id
+                                       AND owner<>?13)
+                       AND (NOT ?14 OR EXISTS (SELECT 1 FROM locks WHERE resource='session:'||agent_tasks.session_id
+                                                AND owner=?13 AND expires_at>?15))"
                 ),
                 params![
                     id,
@@ -1044,15 +1088,21 @@ impl Server {
                     input,
                     output,
                     end.not_before,
-                    end.recovery
+                    end.recovery,
+                    end.attempt,
+                    self.owner(),
+                    active,
+                    now()
                 ],
-            )?;
+            )?))?;
             end.recorded = true;
             end.used = [0; 3];
             lock(&self.ends).remove(id);
-            if n > 0 {
-                self.announce(id, end.state)?;
+            if n == 0 {
+                // A late result must not change the session of a newer attempt.
+                return Ok(());
             }
+            self.announce(id, end.state)?;
         }
         self.tell_new_steps(session, &end.steps);
         if self.rt.db.count("SELECT count(*) FROM sessions WHERE id=?1", [session])? == 0 {
@@ -1094,7 +1144,7 @@ impl Server {
                 (end.at, end.idle, end.not_before, end.recovery) = (now(), "idle", None, None);
                 (end.cancelled, end.recorded, told) = (true, false, false);
             }
-            let stored = self.record(&mut end);
+            let stored = self.record(&mut end, true);
             if let Err(e) = &stored {
                 tracing::error!(task = %end.task, "recording the outcome failed: {e:#}");
                 if !std::mem::replace(&mut told, true) {
@@ -1123,11 +1173,12 @@ impl Server {
     /// Work stopped because another process has the session. What that says of
     /// the task counts.
     fn gone(&self, session: &str, id: &str) {
+        self.hub.invalidate_preview(session);
         lock(&self.questions).remove(session);
         lock(&self.activity).remove(session);
-        self.hub.drop_deltas(session);
+        lock(&self.owned).remove(session);
         lock(&self.running).remove(session);
-        tracing::error!(task = %id, session = %session, "another process has taken the session");
+        tracing::error!(task = %id, session = %session, "session ownership is no longer certain");
         // Nobody deals with it if the lease was only removed.
         if matches!(self.claim(session), Ok(true)) {
             if let Err(e) = self.recover(Some(session)) {
@@ -1161,7 +1212,7 @@ impl Server {
             if lock(&self.running).get(&end.session).is_some_and(|r| r.task == end.task) {
                 continue;
             }
-            if let Err(e) = self.record(&mut end) {
+            if let Err(e) = self.record(&mut end, false) {
                 tracing::error!(task = %end.task, "recording the outcome failed again: {e:#}");
             }
         }
@@ -1337,7 +1388,7 @@ impl HubUi {
             std::mem::take(&mut b.0)
         };
         if let (false, Some(s)) = (t.is_empty(), self.server.upgrade()) {
-            self.emit(&s, "message.delta", json!({"text": t}));
+            s.hub.preview(&self.session, &self.task, t);
         }
     }
     fn wait(&self, s: &Server, state: &str) {
@@ -1623,7 +1674,8 @@ mod tests {
             s.mark_waiting(id, "queued", "").unwrap();
             s.mark_waiting(id, "waiting_for_dependency", "").unwrap();
             s.mark_waiting(id, "failed", "deadline").unwrap();
-            s.launch(&snapshot).unwrap();
+            assert!(s.claim(&session).unwrap());
+            s.launch(&snapshot, clocks()).unwrap();
             let row = s.task_row(id).unwrap();
             assert_eq!(row["state"], state);
             assert_eq!(row["attempt"], 0);
@@ -1658,6 +1710,7 @@ mod tests {
         };
         let end = |id: &str| End {
             task: id.into(),
+            attempt: 1,
             session: ses.clone(),
             at: now(),
             state: "completed",
@@ -1684,14 +1737,15 @@ mod tests {
         s.rt.sessions.set_state(&ses, "running").unwrap();
         lock(&s.running).insert(
             ses.clone(),
-            Running {
+            Arc::new(Running {
                 task: "other".into(),
                 cancel: CancellationToken::new(),
                 reason: Default::default(),
                 session: s.session(&s.rt.sessions.get(&ses).unwrap(), &Value::Null).unwrap(),
                 ends: None,
                 lost: Default::default(),
-            },
+                confirmed: Mutex::new(clocks()),
+            }),
         );
         s.recover(None).unwrap();
         assert_eq!(state(&late), "completed");
@@ -1717,8 +1771,22 @@ mod tests {
         // What is recorded stays, whatever comes later.
         let two = submit("two");
         s.rt.db.exec("UPDATE agent_tasks SET state='cancelled' WHERE id=?1", [&two]).unwrap();
-        s.record(&mut end(&two)).unwrap();
+        s.record(&mut end(&two), false).unwrap();
         assert_eq!(state(&two), "cancelled");
+        // A late result must not complete a newer attempt or another owner's task.
+        let stale = submit("stale");
+        s.rt.db.exec("UPDATE agent_tasks SET attempt=2 WHERE id=?1", [&stale]).unwrap();
+        s.record(&mut end(&stale), false).unwrap();
+        assert_eq!(state(&stale), "running");
+        let key = format!("session:{ses}");
+        assert!(s.rt.db.lock(&key, "other", LEASE).unwrap());
+        s.record(&mut End { attempt: 2, ..end(&stale) }, false).unwrap();
+        assert_eq!(state(&stale), "running");
+        s.rt.db.unlock(&key, "other").unwrap();
+        s.record(&mut End { attempt: 2, ..end(&stale) }, true).unwrap();
+        assert_eq!(state(&stale), "running", "a running task needs a lease");
+        s.record(&mut End { attempt: 2, ..end(&stale) }, false).unwrap();
+        assert_eq!(state(&stale), "completed");
         // Without an end it was a crash, and goes on.
         let three = submit("three");
         s.recover(None).unwrap();
@@ -1736,6 +1804,53 @@ mod tests {
         s.rt.db.exec(crash, [&three]).unwrap();
         s.recover(None).unwrap();
         assert_eq!(state(&three), "queued");
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deadlines_and_uncertain_leases_stop_work_even_if_the_executor_and_writer_are_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Standalone, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let info = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap();
+        let make = |ends| {
+            let r = Arc::new(Running {
+                task: "work".into(),
+                cancel: CancellationToken::new(),
+                reason: Default::default(),
+                session: s.session(&info, &Value::Null).unwrap(),
+                ends,
+                lost: Default::default(),
+                confirmed: Mutex::new(clocks()),
+            });
+            lock(&s.watches).push(Arc::downgrade(&r));
+            r
+        };
+        let late = make(Some((Instant::now() + Duration::from_millis(100), Stop::Timeout)));
+        let asleep = make(None);
+        let fresh = make(None);
+        asleep.confirm((Instant::now(), chrono::Utc::now() - LEASE));
+        // This is the only Tokio thread. No heartbeat can make progress.
+        s.rt.db
+            .tx(|_| {
+                let _held = lock(&s.running);
+                let end = Instant::now() + Duration::from_secs(5);
+                while !late.cancel.is_cancelled() || !asleep.cancel.is_cancelled() {
+                    assert!(Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(*lock(&late.reason), Some(Stop::Timeout));
+                assert!(!late.lost.is_cancelled());
+                assert!(asleep.lost.is_cancelled());
+                assert!(!fresh.cancel.is_cancelled());
+                Ok(())
+            })
+            .unwrap();
         s.shutdown().await;
     }
 

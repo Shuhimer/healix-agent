@@ -127,3 +127,23 @@ the configured retention policy.
 
 `healix policy pause` stops every action of every agent; `resume` goes on.
 `healix policy remediation off` stops automatic repairs only.
+
+### Data volume pressure
+
+Check daemon logs for `data volume pressure`. At 20% free the daemon warns.
+At 256 MiB free, or at most 10% free with at most 4 GiB left, it skips
+resource samples and learning and checks retention hourly. At 64 MiB free,
+or at most 5% with at most 1 GiB left, it also defers scheduled launches,
+optional model checks and automatic investigations. Missed schedules follow
+their configured misfire policy. Free space on the data volume, then check for
+`data volume recovered`. A failed measurement preserves the previous level.
+Retention commits small batches, so a later failure leaves earlier batches
+in place. No extra conversations are selected for deletion under pressure.
+
+데이터 볼륨 여유 공간이 20% 이하이면 데몬이 경고를 기록합니다.
+256 MiB 이하이거나 10% 이하이면서 4 GiB 이하면 자원 표본 수집과 학습을
+중단하고 매시간 보존 기간을 확인합니다. 64 MiB 이하이거나 5% 이하이면서
+1 GiB 이하면 예약 실행, 선택적 모델 점검과 자동 조사도 미룹니다.
+놓친 예약에는 설정된 누락 처리 정책이 적용됩니다. 공간을 확보한 뒤
+`data volume recovered` 로그를 확인하세요. 측정 실패 시 직전 상태를 유지합니다.
+정리는 작은 단위로 커밋하며 공간 부족을 이유로 삭제 대상을 늘리지 않습니다.
