@@ -7,7 +7,7 @@ use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::{fmt_time, new_id, now, parse_time, redact::redact, text as tx};
 use healix_platform::ExecSpec;
-use healix_storage::rusqlite::params;
+use healix_storage::rusqlite::{Connection, params};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -178,6 +178,48 @@ struct Watch {
     state: Value,
     /// Times of recent distinct events.
     recent: VecDeque<Instant>,
+}
+
+/// An event that was recorded and has to be acted on.
+struct Event {
+    id: String,
+    kind: String,
+    message: String,
+    print: String,
+}
+
+impl Watch {
+    /// Record an event. Known ones within the cooldown are only counted.
+    fn note(&mut self, c: &Connection, kind: &str, message: &str, print: Option<String>) -> Result<Option<Event>> {
+        let print = print.unwrap_or_else(|| fingerprint(&self.spec.name, message));
+        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(self.spec.cooldown_secs as i64));
+        let n = c.execute(
+            "UPDATE events SET count=count+1, updated_at=?4, message=?5 WHERE id=(SELECT id FROM events WHERE monitor=?1 AND fingerprint=?2 AND created_at>?3 AND kind<>'recovery' ORDER BY created_at DESC LIMIT 1)",
+            params![self.spec.name, print, since, now(), message],
+        )?;
+        if n > 0 {
+            return Ok(None);
+        }
+        // A flood of different events must not bury the first ones.
+        while self.recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.recent.pop_front();
+        }
+        if kind == "line" && self.recent.len() >= MAX_PER_MINUTE {
+            // Kept with the monitor: how many is known also after a restart.
+            for k in ["summed_up", "summed_up_total"] {
+                self.state[k] = json!(self.state[k].as_u64().unwrap_or(0) + 1);
+            }
+            return Ok(None);
+        }
+        self.recent.push_back(Instant::now());
+        let id = new_id("evt");
+        self.state["last_event_at"] = json!(now());
+        c.execute(
+            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+            params![id, self.id, self.spec.name, kind, self.spec.severity, message, print, now()],
+        )?;
+        Ok(Some(Event { id, kind: kind.into(), message: message.into(), print }))
+    }
 }
 
 impl Ops {
@@ -755,7 +797,7 @@ impl Ops {
                 if n >= u64::from(w.spec.failures) {
                     w.state["firing"] = json!(true);
                     // Repeated problems are counted; after the cooldown they are told again.
-                    self.raise(w, "problem", &m, Some(fingerprint(&w.spec.name, "problem"))).await?;
+                    self.raise(w, "problem", &[m], Some(fingerprint(&w.spec.name, "problem"))).await?;
                 }
             }
             Outcome::Broken(m) => {
@@ -782,17 +824,11 @@ impl Ops {
             Outcome::Lines(l) => {
                 w.state["broken"] = json!(0);
                 w.state["last_error"] = Value::Null;
-                for l in l {
-                    let l = redact(&tx::fit(&tx::strip_ansi(&l), 2000));
+                let l: Vec<String> = l.iter().map(|l| redact(&tx::fit(&tx::strip_ansi(l), 2000))).collect();
+                if let Some(l) = l.last() {
                     w.state["message"] = json!(l);
-                    self.raise(w, "line", &l, None).await?;
                 }
-                let n = w.state["summed_up"].as_u64().unwrap_or(0);
-                if n > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                    w.state["summed_up"] = json!(0);
-                    w.recent.clear();
-                    self.raise(w, "summary", &format!("{n} further events were summed up"), None).await?;
-                }
+                self.raise(w, "line", &l, None).await?;
             }
         }
         let changed = before != health(&w.spec, true, &w.state);
@@ -808,39 +844,31 @@ impl Ops {
         Ok(())
     }
 
-    /// Something happened. Known events within the cooldown are only counted.
-    async fn raise(&self, w: &mut Watch, kind: &str, message: &str, print: Option<String>) -> Result<()> {
-        let print = print.unwrap_or_else(|| fingerprint(&w.spec.name, message));
-        let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(w.spec.cooldown_secs as i64));
-        let n = self.rt.db.exec(
-            "UPDATE events SET count=count+1, updated_at=?4, message=?5 WHERE id=(SELECT id FROM events WHERE monitor=?1 AND fingerprint=?2 AND created_at>?3 AND kind<>'recovery' ORDER BY created_at DESC LIMIT 1)",
-            params![w.spec.name, print, since, now(), message],
-        )?;
-        if n > 0 {
-            return Ok(());
-        }
-        // A flood of different events must not bury the first ones.
-        while w.recent.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
-            w.recent.pop_front();
-        }
-        if kind == "line" && w.recent.len() >= MAX_PER_MINUTE {
-            // Kept with the monitor: how many is known also after a restart.
-            for k in ["summed_up", "summed_up_total"] {
-                w.state[k] = json!(w.state[k].as_u64().unwrap_or(0) + 1);
+    /// Something happened. What was read together is recorded together with the
+    /// place to go on from, so that a crash neither loses nor repeats a part.
+    async fn raise(&self, w: &mut Watch, kind: &str, messages: &[String], print: Option<String>) -> Result<()> {
+        let new = self.rt.db.tx(|c| {
+            let mut new = vec![];
+            for m in messages {
+                new.extend(w.note(c, kind, m, print.clone())?);
             }
-            return Ok(());
+            let n = w.state["summed_up"].as_u64().unwrap_or(0);
+            if kind == "line" && n > 0 && w.recent.front().is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                w.state["summed_up"] = json!(0);
+                w.recent.clear();
+                new.extend(w.note(c, "summary", &format!("{n} further events were summed up"), None)?);
+            }
+            c.execute("UPDATE monitors SET state=?2 WHERE id=?1", params![w.id, w.state.to_string()])?;
+            Ok(new)
+        })?;
+        for e in &new {
+            self.emit("monitor.event", json!({"id": e.id, "monitor": w.spec.name, "monitor_id": w.id, "kind": e.kind, "severity": w.spec.severity, "message": e.message}));
         }
-        w.recent.push_back(Instant::now());
-        let id = new_id("evt");
-        w.state["last_event_at"] = json!(now());
-        self.rt.db.exec(
-            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![id, w.id, w.spec.name, kind, w.spec.severity, message, print, now()],
-        )?;
-        self.store(w, false)?;
-        self.emit("monitor.event", json!({"id": id, "monitor": w.spec.name, "monitor_id": w.id, "kind": kind, "severity": w.spec.severity, "message": message}));
-        let since = w.state["failing_since"].as_str().filter(|_| kind == "problem").map(String::from);
-        self.handle(&w.spec, &id, kind, message, &print, since).await
+        for e in new {
+            let since = w.state["failing_since"].as_str().filter(|_| kind == "problem").map(String::from);
+            self.handle(&w.spec, &e.id, &e.kind, &e.message, &e.print, since).await?;
+        }
+        Ok(())
     }
 
     /// Act on a recorded event. Runs again after a crash, so every step must

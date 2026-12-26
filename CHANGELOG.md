@@ -69,6 +69,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A monitor of a log lost lines that it had read together with others if the daemon was killed
+  just then. Lines and the place to go on from are now recorded in one step.
 - A change of a monitor by the agent leaves its command in the directory where it ran, and the question is about
   the whole monitor.
 - A command line that is very long or has very many commands in each other cannot stop the daemon.

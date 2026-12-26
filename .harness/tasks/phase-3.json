@@ -18,6 +18,7 @@
     "status": "verified",
     "tests": [
       "crates/ops/tests/engine.rs::a_due_time_is_claimed_with_its_run_or_not_at_all",
+      "crates/ops/tests/engine.rs::lines_read_together_are_recorded_together_or_read_again",
       "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report",
       "crates/app/tests/operations.rs::scheduled_prompts_and_investigations_are_ordinary_sessions",
       "crates/server/tests/sessions.rs::scheduled_prompts_follow_the_schedule_and_workspace_unless_a_session_is_explicit",

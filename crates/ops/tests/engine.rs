@@ -214,6 +214,32 @@ async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn lines_read_together_are_recorded_together_or_read_again() {
+    let d = dir();
+    let log = d.path().join("app.log");
+    std::fs::write(&log, "").unwrap();
+    let r = Rig::started(d.path(), "");
+    r.monitor(json!({"name": "log", "check": {"type": "log", "path": log}, "interval_secs": 1})).await;
+    r.health("log", "ok").await;
+    // The daemon ends between the first line and the second.
+    let stop =
+        "CREATE TRIGGER stop BEFORE INSERT ON events WHEN NEW.message='second' BEGIN SELECT RAISE(ABORT,'ended'); END";
+    r.ops.rt.db.exec(stop, []).unwrap();
+    std::fs::write(&log, "first\nsecond\nthird\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    r.stop.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.ops.rt.db.exec("DROP TRIGGER stop", []).unwrap();
+    drop(r);
+    let r = Rig::started(d.path(), "");
+    let all = async || (r.count("SELECT count(*) FROM events") >= 3).then_some(());
+    until("all lines", all).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let once = "SELECT count(*) FROM events WHERE count=1 AND message IN ('first','second','third')";
+    assert_eq!((r.count(once), r.count("SELECT count(*) FROM events")), (3, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_lines_are_filtered_grouped_and_not_lost_over_a_restart() {
     let d = dir();
     let log = d.path().join("앱.log");
