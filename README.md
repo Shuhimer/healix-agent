@@ -32,12 +32,12 @@ It tells you about new versions and asks whether to install them.
 Release archives contain an installer that needs neither npm nor a network:
 
 ```sh
-tar -xzf healix-v0.1.4-linux-x86_64.tar.gz
-sh healix-v0.1.4-linux-x86_64/install.sh
+tar -xzf healix-v0.1.5-linux-x86_64.tar.gz
+sh healix-v0.1.5-linux-x86_64/install.sh
 ```
 
 ```powershell
-Expand-Archive healix-v0.1.4-windows-x86_64.zip healix
+Expand-Archive healix-v0.1.5-windows-x86_64.zip healix
 powershell -ExecutionPolicy Bypass -File healix\install.ps1
 ```
 
