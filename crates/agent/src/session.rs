@@ -363,7 +363,7 @@ impl Sessions {
     pub fn get(&self, id: &str) -> Result<SessionInfo> {
         let find = |which: &str| -> Result<Vec<SessionInfo>> {
             let sql = format!("SELECT {} FROM sessions WHERE {which}", Self::COLS);
-            self.db.with(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())
+            self.db.read(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())
         };
         // An exact name wins over an identifier, and both over the end of one,
         // for which every session has to be looked at.
@@ -383,7 +383,7 @@ impl Sessions {
             "SELECT {} FROM sessions WHERE status='active' OR ?2 ORDER BY updated_at DESC, id DESC LIMIT ?1",
             Self::COLS
         );
-        self.db.with(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
+        self.db.read(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
     /// The subagents of a session, and theirs.
@@ -391,7 +391,7 @@ impl Sessions {
         let sql =
             "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN below b ON s.parent_id=b.id
                      WHERE s.kind='subagent') SELECT id FROM below WHERE id<>?1";
-        self.db.with(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
+        self.db.read(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
     }
 
     /// Most recent conversation started by a person.
@@ -721,7 +721,7 @@ impl Sessions {
             "SELECT {} FROM sessions WHERE status='active' AND id IN (SELECT session_id FROM checkpoints WHERE phase<>'idle')",
             Self::COLS
         );
-        self.db.with(|c| c.prepare(&sql)?.query_map([], Self::map)?.collect())
+        self.db.read(|c| c.prepare(&sql)?.query_map([], Self::map)?.collect())
     }
 
     /// Give every tool call an answer, even if its output was lost.

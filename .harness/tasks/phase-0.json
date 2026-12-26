@@ -14,6 +14,8 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/storage/tests/contention.rs::a_blocked_writer_does_not_hold_readers_hostage",
+      "crates/storage/tests/contention.rs::saturated_queue_refuses_excess_work_without_blocking_the_runtime",
       "crates/storage/src/hybrid.rs::missing_session_does_not_block_backup_or_pre_migration_copy",
       "crates/storage/src/hybrid.rs::backup_recovers_good_records_on_both_sides_of_a_bad_checksum",
       "crates/storage/src/hybrid.rs::cleanup_retries_failed_files_without_blocking_retention_or_later_files",
