@@ -569,3 +569,60 @@ async fn turns_of_one_session_come_one_after_the_other() {
     let texts: Vec<&str> = h.iter().map(|(_, m)| m.text()).collect();
     assert_eq!(texts, ["one", "FIRST", "two", "SECOND"]);
 }
+
+#[tokio::test]
+async fn the_record_of_the_state_says_the_same_once() {
+    let e = env(json!([{"text": "ok"}]), Approval::Once);
+    let (s, _) = e.go("objective").await;
+    let n = std::cell::Cell::new(0);
+    let add = |summary: &str, status: &str, rewound: bool| {
+        n.set(n.get() + 1);
+        // Two at a time in the same moment.
+        let at = format!("2026-01-01T00:{:02}:{:02}.000Z", n.get() / 2 / 60, n.get() / 2 % 60);
+        let sql = "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,args,status,summary,mutates,started_at,rewound)
+                   VALUES(?1,?2,?1,'edit','R2','{}',?3,?4,1,?5,?6)";
+        let id = format!("x{}", 1000 - n.get());
+        e.rt.db.exec(sql, (id, &s.id, status, summary, at, rewound.then_some("r"))).unwrap();
+    };
+    let section = |title: &str| {
+        let info = e.rt.sessions.get(&s.id).unwrap();
+        let t = healix_agent::context::state_record(&e.rt, &s, &info).unwrap();
+        assert_eq!(t, healix_agent::context::state_record(&e.rt, &s, &info).unwrap());
+        let part = t.split("\n## ").find(|p| p.starts_with(title)).unwrap_or("").to_string();
+        part.lines().skip(1).map(|l| l.trim_start_matches("- ").to_string()).collect::<Vec<_>>()
+    };
+    add("write first", "ok", false);
+    add("edit a", "interrupted", false);
+    for _ in 0..4 {
+        add("edit a", "ok", false);
+        add("shell make", "error", false);
+    }
+    add("edit b", "ok", false);
+    add("shell make", "denied", false);
+    add("edit a", "ok", false);
+    add("shell test", "error", false);
+    add("edit c", "interrupted", false);
+    add("edit c", "interrupted", false);
+    add("edit b", "ok", true);
+    add("shell make", "error", true);
+    assert_eq!(
+        section("Changes made"),
+        [
+            "write first",
+            "edit a (INTERRUPTED, effect unknown)",
+            "edit b",
+            "edit a (5 times)",
+            "edit c (INTERRUPTED, effect unknown; 2 times)"
+        ]
+    );
+    assert_eq!(
+        section("Operations that failed"),
+        ["shell make (error, 4 times)", "shell make (denied)", "shell test (error)"]
+    );
+    // What is said once leaves room for the rest.
+    (0..200).for_each(|_| add("edit d", "ok", false));
+    (0..200).for_each(|_| add("shell lint", "error", false));
+    let changes = section("Changes made");
+    assert!(changes[0] == "write first" && changes.last().unwrap() == "edit d (200 times)", "{changes:?}");
+    assert_eq!(section("Operations that failed").len(), 4);
+}
