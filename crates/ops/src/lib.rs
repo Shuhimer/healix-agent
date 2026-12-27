@@ -428,15 +428,22 @@ impl Ops {
         let key = match state {
             "completed" => "notify.task_completed",
             "cancelled" => return,
+            "failed" if t["limit_kind"].is_string() => "notify.task_limited",
             _ => "notify.task_failed",
         };
         let severity = if state == "completed" { "P4" } else { "P3" };
-        let body = [text(t, "result"), text(t, "error")].join("\n");
+        let mut dedup = text(t, "id").to_string();
+        let body = if let Some(why) = self.rt.config.language.notification().task_limit(text(t, "limit_kind")) {
+            dedup = format!("{dedup}-limit-{}", t["attempt"]);
+            format!("{why}\n{}", text(t, "result"))
+        } else {
+            [text(t, "result"), text(t, "error")].join("\n")
+        };
         self.notify(notify::Message {
             severity,
             title: (key, vec![("title", text(t, "title").into()), ("session", text(t, "session_name").into())]),
             body: healix_core::text::truncate_middle(body.trim(), 1500).0,
-            dedup: text(t, "id").to_string(),
+            dedup,
             ..Default::default()
         });
     }

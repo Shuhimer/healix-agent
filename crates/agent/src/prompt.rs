@@ -364,6 +364,9 @@ const PERMISSION: &str = "permission";
 const PLANNING: &str = "\nplanning: ";
 
 fn title_below(dir: &str) -> String {
+    if dir.starts_with("./rules/") {
+        return format!("Rule for matching files ({})", &healix_core::sha256_hex(dir)[..12]);
+    }
     format!("Instructions for files in {dir}/")
 }
 
@@ -461,6 +464,13 @@ fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Sections {
     for t in rt.registry.all(workspace) {
         if !t.core && rt.allowed_by(settings, &t.name) {
             groups.entry(t.category).or_default().push(t.name.clone());
+        }
+    }
+    for prefix in rt.mcp.prefixes(workspace) {
+        if rt.allowed_by(settings, &prefix)
+            && !groups.get("mcp").is_some_and(|v| v.iter().any(|n| n.starts_with(&prefix)))
+        {
+            groups.entry("mcp").or_default().push(format!("{prefix}*"));
         }
     }
     if !groups.is_empty() {

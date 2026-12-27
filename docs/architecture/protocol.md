@@ -53,6 +53,13 @@ snapshot format. On older daemons the dashboard requests 500 ordinary tasks.
 
 ### Tasks and tools
 
+With `tasks.limits`, a terminal `failed` task may have `limit_kind` (
+`steps`, `tokens`, `time`, `loop` or `timeout`)
+and `can_resume`. The task, page and event carry the same fields.
+For a loop or task timeout, send `task.resume` with `id` and `reviewed_attempt` equal to the
+attempt shown to the operator. A changed attempt invalidates that decision.
+A daemon without these fields has no limit continuation controls.
+
 `task.submit` with `join` gives the prompt to the task that runs in the session
 (capability `tasks.join`). It is stored as a task of its own first. The running
 task takes it over between two steps, in one transaction with the message; if it
@@ -69,6 +76,13 @@ fails if the file has changed. `session.shell` is a command that a person typed:
 it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
+
+The optional capability `mcp.oauth` advertises three operator methods.
+`mcp.oauth.login` takes `name`, `session`, optional `client_id` and returns
+`address`. `mcp.oauth.complete` takes the same name and session and a one-use
+`callback`. `mcp.oauth.logout` takes the name. Use a request ID and a single
+connection. These requests are ephemeral and never replayed. No token crosses
+the link. `mcp.list` also reports `connecting` and `login_required`.
 
 `hooks.list` gives the `hooks` for a directory, each with its `source` and `state`
 (`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
@@ -256,6 +270,16 @@ session; others watch, and may take control only by asking for it explicitly.
 New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
+
+### Cost estimates
+
+`session.context`, `session.get`, the session on attach and each row of
+`daemon.snapshot.usage` may include `cost`. Its `amounts` maps currency codes
+to numeric estimates. `unknown` counts responses missing complete metering
+and `unpriced` counts metered responses missing a rate. Session totals include
+subagents. Daily model rows count each answer once. An absent field means
+that the daemon cannot provide this estimate. Active Markdown rules appear
+in the existing instruction list.
 
 ### Individual advance approvals
 

@@ -1132,6 +1132,10 @@ impl Ui {
             (Pause, Kind::Session) => {
                 Some(Effect::Call(call(if state == "paused" { "session.resume" } else { "session.pause" }, session)))
             }
+            (Pause | Retry, Kind::Task) if v["can_resume"] == true && v["limit_kind"].is_string() => {
+                let params = json!({"id": r.id, "reviewed_attempt":v["attempt"]});
+                self.confirm("dash.continue_task", &r, Effect::Call(call("task.resume", params)), false)
+            }
             (Pause, Kind::Task) => {
                 Some(Effect::Call(call(if state == "paused" { "task.resume" } else { "task.pause" }, id)))
             }
@@ -1443,6 +1447,11 @@ impl Ui {
         ];
         let state = self.lang.word("dash.state", &rows::state(h, r.kind, &v));
         lines.push(format!("{}: {state}", self.t("dash.col.state")));
+        if r.kind == Kind::Task
+            && let Some(why) = self.lang.task_limit(str(&v, "limit_kind"))
+        {
+            lines.push(why);
+        }
         if r.kind == Kind::Session {
             let n = h.count(Kind::Task, |t| t["session"] == r.id.as_str() && !finished(str(t, "state")));
             lines.push(format!("{}: {n}", self.t("dash.unfinished")));

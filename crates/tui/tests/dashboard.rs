@@ -626,6 +626,30 @@ fn older_events_are_those_before_the_first_with_a_number() {
 }
 
 #[test]
+fn a_loop_needs_review_before_continuing_the_same_attempt() {
+    let mut ui = ui(&["local"]);
+    live(
+        &mut ui,
+        "local",
+        "srv",
+        json!({"tasks":[{
+            "id":"tsk_1","session":"ses_1","state":"failed","title":"review",
+            "updated_at":healix_core::now(),"finished_at":healix_core::now(),
+            "limit_kind":"loop","attempt":2,"can_resume":true
+        }]}),
+    );
+    ui.go(View::Tasks);
+    ui.refresh(true);
+    assert!(ui.act(healix_tui::keys::Action::Pause).is_empty());
+    let Some(Modal::Confirm { call: Effect::Call(c), lines, yes, .. }) = ui.modal else { panic!("review missing") };
+    assert!(!yes);
+    assert!(lines.join(" ").contains("repeated"));
+    assert_eq!(c.method, "task.resume");
+    assert_eq!(c.params["reviewed_attempt"], 2);
+    assert_eq!(c.params["id"], "tsk_1");
+}
+
+#[test]
 fn preapproval_is_one_item_on_the_live_operator_connection_only() {
     for case in ["approve", "refuse", "withdraw", "readonly", "disconnect", "changed", "default"] {
         let mut u = ui(&["local"]);

@@ -292,6 +292,20 @@ pub enum Scope {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum McpCmd {
+    /// Authorize a user HTTP server for one session of this local daemon
+    Login {
+        name: String,
+        /// Session name or ID. If omitted, prompt for it.
+        #[arg(long)]
+        session: Option<String>,
+        /// Registered public OAuth client ID. Otherwise request dynamic registration.
+        #[arg(long)]
+        client_id: Option<String>,
+    },
+    /// Forget an HTTP server's authorization in this local daemon
+    Logout {
+        name: String,
+    },
     /// Servers for this directory and their state
     List,
     Show {
@@ -1101,6 +1115,9 @@ pub enum TaskCmd {
     },
     Resume {
         id: String,
+        /// Confirm the numbered attempt after checking a loop or timeout
+        #[arg(long)]
+        reviewed_attempt: Option<u64>,
     },
     Cancel {
         id: String,

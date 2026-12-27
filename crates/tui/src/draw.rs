@@ -626,6 +626,14 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
                     let (s, t) = cell(k);
                     add(k, s, t);
                 }
+                for row in h.usage.as_array().into_iter().flatten().take(10) {
+                    let cost = healix_core::cost::display(&row["cost"], ui.lang);
+                    add(
+                        "cost",
+                        format!("{} · {} · {}", clean(str(row, "day")), clean(str(row, "model")), clean(&cost)),
+                        Tone::Plain,
+                    );
+                }
                 for p in h.providers.as_array().into_iter().flatten() {
                     let s = str(p, "state");
                     let line = format!(
@@ -731,7 +739,11 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
             add("created", time("created_at"), Tone::Plain);
             add("finished", time("finished_at"), Tone::Plain);
-            add("error", raw("error"), Tone::Bad);
+            if let Some(why) = ui.lang.task_limit(str(&v, "limit_kind")) {
+                add("error", why, Tone::Warn);
+            } else {
+                add("error", raw("error"), Tone::Bad);
+            }
             add("prompt", raw("prompt"), Tone::Plain);
             add("result", raw("result"), Tone::Plain);
             for t in v["tools"].as_array().into_iter().flatten() {

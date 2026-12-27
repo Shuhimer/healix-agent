@@ -89,6 +89,9 @@ impl End {
         if !self.error.is_empty() {
             t["error"] = json!(self.error);
         }
+        if let Some(reason) = self.recovery {
+            t["recovery"] = json!(reason);
+        }
         if let Some(r) = &self.result {
             t["result"] = json!(r);
         }
@@ -360,6 +363,7 @@ impl Server {
     /// Public form of a task row, with long texts shortened.
     pub(crate) fn task_json(&self, r: &Value) -> Value {
         let mut t = r.clone();
+        limit_fields(&mut t);
         for (k, n) in [("prompt", 2000), ("result", 4000), ("error", 1000)] {
             t[k] = json!(text::truncate_middle(r[k].as_str().unwrap_or(""), n).0);
         }
@@ -406,7 +410,7 @@ impl Server {
                 "SELECT t.id, t.session_id AS session, coalesce(s.name,substr(s.id,-8)) AS session_name,
                         substr(t.title,1,160) AS title, substr(t.origin,1,120) AS origin, substr(t.error,1,160) AS error,
                         t.state, t.priority, t.attempt, t.created_at, t.updated_at, t.started_at, t.finished_at,
-                        t.state IN ({LIVE}) AS is_live
+                        t.started, t.depth, substr(t.recovery,1,32) AS recovery, t.state IN ({LIVE}) AS is_live
                  FROM agent_tasks t JOIN sessions s ON s.id=t.session_id
                  WHERE (t.state IN ({LIVE}), t.created_at, t.id) <= (?1,?2,?3)
                  ORDER BY is_live DESC, t.created_at DESC, t.id DESC LIMIT ?4"
@@ -416,9 +420,13 @@ impl Server {
         let mut items = Vec::with_capacity(limit);
         for row in rows {
             let mut t = self.known(row);
+            limit_fields(&mut t);
             let live = t["is_live"].as_i64().unwrap_or_default();
             if let Some(o) = t.as_object_mut() {
                 o.remove("is_live");
+                o.remove("started");
+                o.remove("depth");
+                o.remove("recovery");
                 // An end that was not yet stored may supply both fields.
                 o.remove("result");
             }
@@ -502,6 +510,7 @@ impl Server {
         let open = healix_agent::grants::left_open(&self.rt.db, session, t["id"].as_str()).unwrap_or_default();
         let alone = t["background"] == true || t["notify"] == true || !followed || open > 0;
         let kind = match state {
+            "failed" if t["limit_kind"].is_string() => "agent_needs_input",
             "interrupted" => "agent_needs_input",
             "completed" | "failed" if alone => "agent_completed",
             _ => return,
@@ -595,11 +604,27 @@ impl Server {
 
     /// Continue a paused or interrupted task from its last completed step.
     pub fn resume_task(&self, id: &str) -> Result<Value> {
+        // A session-wide resume may release paused work only.
+        self.resume_reviewed(id, None, |_| bail!(Said::new("e.limit_unavailable")))
+    }
+
+    pub(crate) fn resume_reviewed(
+        &self,
+        id: &str,
+        reviewed: Option<u64>,
+        check: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Value> {
         let _control = lock(&self.task_control);
         let t = self.task_row(id)?;
         let id = t["id"].as_str().unwrap_or_default();
         let state = t["state"].as_str().unwrap_or("");
-        if state == "running"
+        if reviewed.is_some() && (reviewed != t["attempt"].as_u64() || limited(&t).is_none()) {
+            bail!(Said::new("e.limit_changed"));
+        }
+        if let Some(kind) = limited(&t) {
+            check(t["session_id"].as_str().unwrap_or(""))?;
+            self.continue_task(&t, kind, reviewed)?;
+        } else if state == "running"
             && let Some(r) = lock(&self.running).values().find(|r| r.task == id)
         {
             r.session.pause.store(false, Ordering::Relaxed);
@@ -614,9 +639,49 @@ impl Server {
         self.task(id)
     }
 
+    fn continue_task(&self, t: &Value, kind: &str, reviewed: Option<u64>) -> Result<()> {
+        if !resumable(t) || self.safe_mode {
+            bail!(Said::new("e.limit_unavailable"));
+        }
+        let id = t["id"].as_str().unwrap_or_default();
+        let attempt = t["attempt"].as_i64().unwrap_or_default();
+        if reviewed.is_none() && matches!(kind, "loop" | "timeout") {
+            let reason = if kind == "loop" { "e.review_loop" } else { "e.review_timeout" };
+            bail!(Said::new(reason).with("attempt", attempt));
+        }
+        let sid = t["session_id"].as_str().unwrap_or_default();
+        self.adopt(sid)?;
+        let session = self.rt.sessions.get(sid)?;
+        if session.settings.token_budget.is_some_and(|max| session.input_tokens + session.output_tokens >= max) {
+            bail!(Said::new("e.session_budget"));
+        }
+        // Another process may have resumed the same stop. An old decision
+        // must never reopen a subsequent attempt, or interrupt a newer turn.
+        let n = self.rt.db.exec(
+            "UPDATE agent_tasks SET state='queued', recovery='continuing', error='', result='',
+               finished_at=NULL, updated_at=?2, failures=0, recoveries=0, origin='operator'
+             WHERE id=?1 AND state='failed' AND attempt=?3 AND recovery=?4
+               AND (deadline IS NULL OR deadline>?2)
+               AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE session_id=?5 AND status='started' AND mutates=1)
+               AND NOT EXISTS (SELECT 1 FROM agent_tasks x WHERE x.session_id=?5 AND x.id!=?1
+                 AND (x.started_at>agent_tasks.finished_at OR x.state NOT IN ('completed','failed','interrupted','cancelled')))
+               AND EXISTS (SELECT 1 FROM sessions WHERE id=?5 AND status='active' AND state NOT IN ('paused','stopped'))",
+            params![id,now(),attempt,t["recovery"].as_str(),sid],
+        )?;
+        if n != 1 {
+            bail!(Said::new("e.limit_changed"));
+        }
+        self.announce(id, "queued")?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
     /// Run the same prompt again as a new task.
     pub fn retry_task(&self, id: &str, request_id: Option<String>) -> Result<Value> {
         let t = self.task_row(id)?;
+        if limited(&t).is_some() {
+            bail!(Said::new("e.use_task_resume"));
+        }
         if !finished(t["state"].as_str().unwrap_or("")) || t["state"] == "completed" {
             bail!(Said::new("e.only_a_failed_cancelled_or_interrupted_task"));
         }
@@ -796,6 +861,14 @@ impl Server {
         let session = self.session(&info, &t["overrides"])?;
         session.pause.store(false, Ordering::Relaxed);
         self.rt.sessions.repair(&info.id)?;
+        if t["recovery"] == "continuing" {
+            let notice = Message::notice(
+                "The operator requested a new turn after a limit. Continue the unfinished work. \
+                 Use recorded results, avoid repeating completed calls and verify uncertain changes before proceeding.",
+            );
+            self.rt.sessions.append(&info.id, &notice)?;
+            self.rt.db.exec("UPDATE agent_tasks SET recovery=NULL WHERE id=?1 AND recovery='continuing'", [&id])?;
+        }
         let first = (t["started"] == 0).then(|| {
             let text = |k: &str| t[k].as_str().unwrap_or("").to_string();
             (text("prompt"), text("origin"))
@@ -1032,14 +1105,25 @@ impl Server {
             (Ok(o), None) if o.stop == StopKind::Paused => ("paused", String::new()),
             (_, Some(Stop::Operator(by))) => ("cancelled", format!("cancelled by {by}")),
             (_, Some(Stop::Deadline)) => ("failed", "the deadline passed".into()),
-            (_, Some(Stop::Timeout)) => ("failed", "the time limit was reached".into()),
+            (_, Some(Stop::Timeout)) => {
+                end.recovery = Some("limit.timeout");
+                ("failed", Said::new("task.limit.timeout").to_string())
+            }
             (Ok(o), None) if o.stop == StopKind::Incomplete => {
                 ("failed", Said::new("reason.the_model_did_not_finish_the_answer").to_string())
             }
             (Ok(o), None) if o.stop == StopKind::Refused => {
                 ("failed", Said::new("reason.the_model_declined_to_answer").to_string())
             }
-            (Ok(o), None) => ("failed", format!("stopped at a limit: {}", limit_name(o.stop))),
+            (Ok(o), None) => {
+                end.recovery = o.stop.limit();
+                let why = end
+                    .recovery
+                    .and_then(|k| k.strip_prefix("limit."))
+                    .and_then(|k| healix_core::Lang::En.task_limit(k))
+                    .unwrap_or_else(|| Said::new("e.task_stopped").to_string());
+                ("failed", why)
+            }
             (Err(e), None) => {
                 let (n, max) = (t["failures"].as_i64().unwrap_or(0) + 1, t["max_attempts"].as_i64().unwrap_or(1));
                 if n < max {
@@ -1319,14 +1403,24 @@ impl Server {
     }
 }
 
-fn limit_name(s: StopKind) -> &'static str {
-    match s {
-        StopKind::StepBudget => "number of steps",
-        StopKind::TokenBudget => "tokens",
-        StopKind::TimeBudget => "running time",
-        StopKind::Loop => "repeated identical actions",
-        StopKind::Cancelled => "cancelled",
-        StopKind::Completed | StopKind::Paused | StopKind::Incomplete | StopKind::Refused => "none",
+/// Only a server-recorded boundary can permit continuation. Error prose
+/// and the text of a model response have no bearing on this decision.
+fn limited(row: &Value) -> Option<&str> {
+    if row["state"] != "failed" {
+        return None;
+    }
+    let kind = row["recovery"].as_str()?.strip_prefix("limit.")?;
+    matches!(kind, "steps" | "tokens" | "time" | "loop" | "timeout").then_some(kind)
+}
+
+fn resumable(t: &Value) -> bool {
+    t["started"] == 1 && t["depth"] == 0 && by_person(t["origin"].as_str().unwrap_or(""))
+}
+
+fn limit_fields(t: &mut Value) {
+    if let Some(kind) = limited(t) {
+        t["limit_kind"] = json!(kind);
+        t["can_resume"] = json!(resumable(t));
     }
 }
 

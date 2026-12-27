@@ -1,5 +1,5 @@
 //! Commands about this installation: configuration, providers, skills,
-//! remotes and stored data. None of them needs a running server.
+//! remotes and stored data. OAuth requires a running local daemon.
 use crate::cli::{self, *};
 use crate::connect::{App, Exit, exit};
 use crate::view;
@@ -758,6 +758,8 @@ pub async fn mcp(app: &App, cmd: McpCmd) -> Result<(Value, String)> {
         std::fs::write(&file, new).with_context(|| file.display().to_string())
     };
     match cmd {
+        McpCmd::Login { name, session, client_id } => oauth(app, name, Some((session, client_id))).await,
+        McpCmd::Logout { name } => oauth(app, name, None).await,
         McpCmd::Add { name, target, scope, env, header, token, risk } => {
             let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
             if name.is_empty() || name.len() > 40 || name.contains("__") || !name.chars().all(ok) {
@@ -962,4 +964,85 @@ pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {
     let Some(v) = work else { return Ok(0) };
     app.say(&v, &view::clean(&a2a::describe(&v)));
     Ok(if matches!(v["state"].as_str(), Some("failed" | "rejected")) { exit::FAILED } else { 0 })
+}
+
+/// The redirect contains a short-lived code. Keep it off the screen and out
+/// of the shell history, command line and environment.
+fn callback() -> Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let _restore = Restore;
+    let mut line = String::new();
+    while line.len() < 8192 {
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(line),
+            KeyCode::Esc => break,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Char(c) => line.push(c),
+            _ => {}
+        }
+    }
+    bail!(view::t("e.mcp_auth_failed"))
+}
+
+async fn oauth(app: &App, name: String, login: Option<(Option<String>, Option<String>)>) -> Result<(Value, String)> {
+    if app.global.remote.is_some() || app.global.standalone || login.is_some() && !App::interactive() {
+        bail!(view::t("local.mcp_auth_local"));
+    }
+    let conn = app.open_daemon(app.identity("command")).await?;
+    let result = async {
+        if !conn.link.hello().capabilities.iter().any(|c| c == "mcp.oauth") {
+            bail!(view::t("local.mcp_auth_local"));
+        }
+        let client = conn.link.live().with_context(|| view::t("local.mcp_auth_local"))?;
+        let send = async |method: &str, mut p: Value| {
+            p["name"] = json!(name);
+            p["request_id"] = json!(healix_core::new_id("mcp"));
+            client.call(method, p).await
+        };
+        if let Some((session, id)) = login {
+            let session = match session {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", view::t("local.mcp_auth_session"));
+                    let mut s = String::new();
+                    std::io::stdin().read_line(&mut s)?;
+                    s.trim().to_string()
+                }
+            };
+            if session.is_empty() {
+                bail!(view::t("e.mcp_auth_failed"));
+            }
+            let reply = send("mcp.oauth.login", json!({"session":session,"client_id":id})).await?;
+            let address = reply["address"].as_str().with_context(|| view::t("e.mcp_auth_failed"))?;
+            eprintln!(
+                "{}\n{}\n{}",
+                view::t("local.mcp_auth_open"),
+                view::clean(address),
+                view::t("local.mcp_auth_paste")
+            );
+            let url = callback()?;
+            let done = send("mcp.oauth.complete", json!({"session":session,"callback":url})).await?;
+            Ok((done, view::t("local.mcp_auth_done")))
+        } else {
+            let done = send("mcp.oauth.logout", json!({})).await?;
+            Ok((done, view::t("local.mcp_auth_out")))
+        }
+    }
+    .await;
+    conn.close().await;
+    result
 }
