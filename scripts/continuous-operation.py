@@ -10,7 +10,7 @@ The default cycle holds a separate SQLite write transaction for 30 and 60
 seconds in turn. --seconds repeats whole cycles for at least this duration.
 Latency includes starting a fresh CLI process. The per-round p95 limit is
 500 ms for BOTH probes. A timeout, a lost response or duplicate work fails
-the check. After a long lock an explicit stop with an explanation is allowed
+the check. After a lock over 30 seconds an explicit stop with an explanation is allowed
 only if new work on the same session still succeeds. Watch rss_mb and, with
 optional psutil installed, descriptors/handles across rounds for growth.
 All test data and daemon logs are temporary. Only summaries go to stdout.
@@ -91,7 +91,12 @@ def exercise(cli, db, daemon, gate, args):
         require(row, "accepted task disappeared")
         return row
 
+    def requests():
+        return db.execute("SELECT coalesce(sum(requests),0) FROM usage_daily WHERE session_id=?",
+                          (session,)).fetchone()[0]
+
     def run_round(number, hold):
+        before = requests()
         gate.unlink(missing_ok=True)
         prompt = f"wait {number}"
         task = cli("run", "--background", "--session", session, prompt)["id"]
@@ -120,6 +125,12 @@ def exercise(cli, db, daemon, gate, args):
             return row if row[0] in ("completed", "failed", "interrupted") else None
 
         state, result, error = wait(terminal, 45, "task still pending after unlock")
+        attempt, recoveries = db.execute(
+            "SELECT attempt, recoveries FROM agent_tasks WHERE id=?", (task,)).fetchone()
+        if hold <= 30:
+            require(state == "completed", f"answer lost during {hold}s lock: {state} {error}")
+            require((attempt, recoveries) == (1, 0), "task restarted after contention")
+            require(requests() == before + 1, "missing or duplicate usage")
         if state == "completed":
             require(result == "gate opened", "incorrect answer after unlock")
         else:
@@ -140,7 +151,7 @@ def exercise(cli, db, daemon, gate, args):
         status = cli("daemon", "status")
         alive()
         print(json.dumps({"round": number, "lock_seconds": hold, **stats,
-                          "task": state, "reason": (error or "")[:200],
+                          "task": state, "attempt": attempt, "recoveries": recoveries, "reason": (error or "")[:200],
                           "recovery": "completed", **resources(daemon.pid),
                           "rss_mb": status["resources"]["daemon"]["rss_mb"]}), flush=True)
         for name, s in stats.items():

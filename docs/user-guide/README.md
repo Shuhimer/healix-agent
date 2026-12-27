@@ -425,6 +425,11 @@ A failed dependent task must be started separately.
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 
+If another writer delays usage recording, HEALIX holds the answer in memory
+and briefly retries opening the transaction. Wait for the task status before
+sending the prompt again. A long stall can still interrupt the task if the
+daemon cannot confirm control of the session.
+
 If the daemon stops during a change or before its result reaches the conversation,
 the task stays `interrupted` with `requires_verification`. A tool can already have
 changed files or a service even if it reported an error. Check `healix task show ID`

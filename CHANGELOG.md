@@ -48,6 +48,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
   asks for a second reason, it is shown.
 - `cd` to a relative directory asks if `CDPATH` is set.
+- Brief contention when recording model usage no longer discards a completed
+  answer on the first SQLite busy timeout.
 
 ## [0.1.5] - 2026-12-26
 

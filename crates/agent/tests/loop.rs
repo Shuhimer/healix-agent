@@ -688,3 +688,71 @@ async fn what_is_denied_is_not_looked_for() {
     let r = e.results(&s);
     assert!(r.iter().all(|r| r.starts_with("DENIED by policy")), "{r:?}");
 }
+
+/// Lock the file exactly when the mock streams its answer, before usage is recorded.
+struct LockedAnswer {
+    cancel: Option<CancellationToken>,
+    db: Db,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[async_trait]
+impl Ui for LockedAnswer {
+    fn event(&self, e: AgentEvent) {
+        if let AgentEvent::Text { delta } = e {
+            assert_eq!(delta, "answer");
+            let mut writer = self.writer.lock().unwrap();
+            assert!(writer.is_none(), "the model was called again");
+            let db = self.db.clone();
+            let other = healix_storage::rusqlite::Connection::open(db.path()).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let cancel = self.cancel.clone();
+            *writer = Some(std::thread::spawn(move || {
+                let start = Instant::now();
+                while db.storage_stats()["busy"] == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(5), "did not hit contention");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if let Some(token) = cancel {
+                    token.cancel();
+                }
+                other.execute_batch("ROLLBACK").unwrap();
+            }));
+        }
+    }
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        Approval::Deny
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_answer_survives_busy_usage_admission_once() {
+    let e = env(json!([{"text":"answer"}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.db.with(|c| c.busy_timeout(Duration::from_millis(25))).unwrap();
+    let ui = Arc::new(LockedAnswer { cancel: None, db: e.rt.db.clone(), writer: Mutex::new(None) });
+    let out = e.rt.run_turn(&s, "go", ui.clone(), &CancellationToken::new()).await;
+    ui.writer.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(out.unwrap().text, "answer");
+    assert_eq!(e.rt.db.count("SELECT sum(requests) FROM usage_daily WHERE session_id=?1", [&s.id]).unwrap(), 1);
+    let history = e.rt.sessions.history(&s.id).unwrap();
+    assert_eq!(history.iter().filter(|(_, m)| matches!(m, Message::Assistant { .. })).count(), 1);
+    assert_eq!(history.last().unwrap().1.text(), "answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_busy_answer_stops_the_retry() {
+    let e = env(json!([{"text":"answer"}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.db.with(|c| c.busy_timeout(Duration::from_millis(25))).unwrap();
+    let token = CancellationToken::new();
+    let ui = Arc::new(LockedAnswer { cancel: Some(token.clone()), db: e.rt.db.clone(), writer: Mutex::new(None) });
+    let out = e.rt.run_turn(&s, "go", ui.clone(), &token).await;
+    ui.writer.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(out.unwrap().stop, StopKind::Cancelled);
+    assert_eq!(e.rt.db.count("SELECT count(*) FROM usage_daily WHERE session_id=?1", [&s.id]).unwrap(), 0);
+    assert!(!e.rt.sessions.history(&s.id).unwrap().iter().any(|(_, m)| matches!(m, Message::Assistant { .. })));
+}
