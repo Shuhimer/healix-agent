@@ -361,15 +361,6 @@ impl Subagents {
         }
     }
 
-    /// Fails if `id`, taken for that of a process, is a subagent of `caller`.
-    /// Of others it says nothing, so that nobody learns of them.
-    pub(crate) fn no_process(&self, rt: &Runtime, caller: &Session, id: &str) -> Result<()> {
-        if self.own(rt, caller, id).is_ok() {
-            bail!("{id:?} is a subagent, not a process. Use agent_status for it, or agent_cancel to stop it.");
-        }
-        Ok(())
-    }
-
     /// Those that work for a session, also indirectly.
     pub fn below(&self, rt: &Runtime, caller: &Session) -> Result<Vec<AgentStatus>> {
         let below = rt.sessions.below(&caller.id)?;

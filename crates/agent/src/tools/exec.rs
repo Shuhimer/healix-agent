@@ -275,7 +275,7 @@ pub fn tools() -> Vec<Tool> {
             .run(|a, c| async move {
                 Ok(match opt(&a, "id") {
                     Some(id) => {
-                        c.rt.subagents.no_process(&c.rt, &c.session, id)?;
+                        super::agent::no_process(&c, id)?;
                         ToolOutput::json(&c.rt.procs.status(id)?)
                     }
                     None => {
@@ -294,7 +294,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| of_process(a, c, "output of", Risk::R0))
         .run(|a, c| async move {
             let (id, since) = (s(&a, "id"), a["since"].as_u64().unwrap_or(0));
-            c.rt.subagents.no_process(&c.rt, &c.session, id)?;
+            super::agent::no_process(&c, id)?;
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
             loop {
                 let (t, next) = c.rt.procs.output(id, since)?;
@@ -313,7 +313,7 @@ pub fn tools() -> Vec<Tool> {
             .output("JSON")
             .assess(|a, c| of_process(a, c, "stop", Risk::R1).mutating(true))
             .run(|a, c| async move {
-                c.rt.subagents.no_process(&c.rt, &c.session, s(&a, "id"))?;
+                super::agent::no_process(&c, s(&a, "id"))?;
                 Ok(ToolOutput::json(&c.rt.procs.stop(s(&a, "id")).await?))
             }),
         Tool::new(

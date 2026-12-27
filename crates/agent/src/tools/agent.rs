@@ -1,7 +1,7 @@
 use crate::policy::{Assessment, Risk};
 use crate::steps::THIS;
 use crate::subagent::Who;
-use crate::tool::{Tool, ToolOutput, opt, s};
+use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s};
 use crate::ui::AgentEvent;
 use crate::{memory, runtime};
 use anyhow::{Context, bail};
@@ -9,6 +9,15 @@ use healix_core::{new_id, now, redact::redact};
 use healix_storage::rusqlite::params;
 use serde_json::json;
 use std::time::Duration;
+
+/// Fails if `id`, taken for that of a process, is a subagent of this session.
+/// Of others it says nothing, so that nobody learns of them.
+pub(super) fn no_process(c: &ToolCtx, id: &str) -> anyhow::Result<()> {
+    if c.rt.subagents.own(&c.rt, &c.session, id).is_ok() {
+        bail!("{id:?} is a subagent, not a process. Use agent_status for it, or agent_cancel to stop it.");
+    }
+    Ok(())
+}
 
 pub fn tools() -> Vec<Tool> {
     let string = json!({"type": "string"});
