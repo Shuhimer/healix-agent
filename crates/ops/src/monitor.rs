@@ -1008,7 +1008,7 @@ impl Ops {
             return Ok(());
         }
         let title = if kind == "problem" { spec.name.clone() } else { tx::fit(message, 120) };
-        let i = self.open_incident(
+        let i = self.open_for_event(
             incident::Open {
                 title,
                 severity: spec.severity.clone(),
@@ -1020,8 +1020,8 @@ impl Ops {
                 from: self.origin(spec)?,
             },
             &format!("monitor:{}", spec.name),
+            Some(event),
         )?;
-        done("incident")?;
         let from = self.origin(spec)?;
         let id = text(&i, "id").to_string();
         // The rest takes long and must not hold up the monitor.

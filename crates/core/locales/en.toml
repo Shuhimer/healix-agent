@@ -2011,6 +2011,7 @@
 "e.this_action_can_only_be_approved_once" = "this action can only be approved once at a time"
 "e.this_request_is_no_longer_pending" = "this request is no longer pending"
 "e.too_many_event_kinds" = "too many event kinds"
+"e.event_not_pending" = "The monitor event is no longer pending."
 "e.too_many_subscriptions_on_this_connection" = "too many subscriptions on this connection"
 "e.only_an_operator_may_name_a_directory" = "only an operator may name a directory"
 "e.this_is_not_a_daemon" = "this is not a daemon"

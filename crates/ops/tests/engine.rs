@@ -1987,3 +1987,27 @@ async fn a_relay_cannot_see_half_a_batch_of_destinations() {
     r.ops.notify(alarm("P0", "partial"));
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 2);
 }
+
+#[tokio::test]
+async fn a_failed_event_acknowledgement_rolls_back_the_incident() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    *r.host.answer.lock().unwrap() = json!({"state": "completed", "result": "PROBLEM: slow"});
+    r.monitor(json!({"name": "ai", "check": {"type": "agent", "prompt": "Is it slow?"}, "failures": 1, "on_event": "incident"})).await;
+    r.ops.rt.db.exec(
+        "INSERT INTO events(id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES('evt_before','ai','line','P2','from before','before',?1,?1)", [now()]).unwrap();
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.id='evt_before'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.run().unwrap();
+    // Recovery processes pending events before the first fresh check.
+    r.health("ai", "firing").await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE id='evt_before' AND handled='pending'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM incidents WHERE fingerprint='before'"), 0);
+}
