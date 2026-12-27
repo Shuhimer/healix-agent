@@ -1,0 +1,36 @@
+{
+  "name": "@shuhimer/healix-sdk",
+  "version": "0.0.0-dev",
+  "description": "HEALIX session protocol client for Node.js",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "examples"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shuhimer/healix-agent.git",
+    "directory": "sdk"
+  },
+  "scripts": {
+    "generate": "node generate.mjs",
+    "build": "node generate.mjs --check && tsc",
+    "test": "npm run build && node --test test/bridge.mjs test/compat.mjs test/session.mjs test/package.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.6",
+    "typescript": "5.9.3"
+  }
+}

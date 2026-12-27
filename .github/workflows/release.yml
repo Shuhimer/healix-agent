@@ -41,8 +41,29 @@ jobs:
     needs: check
     if: needs.check.outputs.made != 'true'
     uses: ./.github/workflows/package.yml
+  sdk:
+    needs: check
+    if: needs.check.outputs.made != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, package-manager-cache: false }
+      - name: Pack the SDK at the release version
+        working-directory: sdk
+        env: { TAG: "${{ needs.check.outputs.tag }}" }
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm pkg set version="${TAG#v}"
+          npm pack
+          mv "shuhimer-healix-sdk-${TAG#v}.tgz" "healix-sdk-${TAG#v}.tgz"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: healix-sdk
+          path: sdk/healix-sdk-*.tgz
+          if-no-files-found: error
   draft:
-    needs: [check, package]
+    needs: [check, package, sdk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

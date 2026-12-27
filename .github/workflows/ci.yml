@@ -39,6 +39,7 @@ jobs:
       - run: cargo xtask fmt --check
       - run: cargo xtask lint
       - run: cargo xtask harness-check
+      - run: node sdk/generate.mjs --check
       - run: bash .github/tests/retry-macos.sh
       - run: bash .github/tests/changes-test.sh
       - run: bash .github/tests/gate-test.sh
@@ -59,6 +60,15 @@ jobs:
         with: { save-if: "${{ github.ref == 'refs/heads/main' }}" }
       - run: cargo xtask doctor
       - run: cargo test --workspace --locked --no-run
+      - uses: actions/setup-node@v6
+        with: { node-version: 24, package-manager-cache: false }
+      - name: SDK against the native bridge and an offline package install
+        working-directory: sdk
+        env:
+          HEALIX_BIN: ${{ github.workspace }}/target/debug/healix${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Lint for this system
         if: runner.os != 'Linux'
         run: cargo xtask lint

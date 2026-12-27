@@ -232,6 +232,31 @@ pub async fn read_frame_within<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Stable fields clients can use from session.create, session.get and session.list.
+/// The server also sends optional display details.
+#[derive(Debug, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub name: String,
+    pub workspace: String,
+    pub state: String,
+    pub model: Option<String>,
+    pub permission: healix_core::config::Profile,
+    pub controller: Option<String>,
+    pub updated_at: String,
+}
+
+/// Common fields of task.get, task.list and the end of a task.
+#[derive(Debug, Deserialize)]
+pub struct TaskSummary {
+    pub id: String,
+    pub session: String,
+    pub state: String,
+    pub prompt: String,
+    pub result: String,
+    pub error: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -404,14 +404,26 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
     Ok(0)
 }
 
-/// Connect standard streams to the local daemon. Standard output carries only
+/// Connect standard streams to the local or embedded session server. Standard output carries only
 /// protocol lines; everything else goes to standard error.
-pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
+pub async fn bridge(app: &App, start_daemon: bool, embedded: bool) -> Result<i32> {
     use tokio::io::AsyncWriteExt;
     // Read by the program that asked, maybe on a machine with another language.
     healix_core::i18n::set_screen(healix_core::Lang::En);
     let app = &App { lang: healix_core::Lang::En, ..app.clone() };
-    let mut out = tokio::io::stdout();
+    if crate::update::by_agent() {
+        // A raw stream lets the other side supply its own hello. In particular
+        // a child must not become the embedded server's operator.
+        bail!(view::t("err.agent_reach"));
+    }
+    if embedded {
+        let server = Server::start(app.runtime(None)?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(server.clone().serve(Box::new(b), Default::default()));
+        let result = relay(Box::new(a), json!({BRIDGE_READY: brand::VERSION, "embedded": true})).await;
+        server.shutdown().await;
+        return result;
+    }
     let c = Local::new(&app.paths);
     let mut r = c.open().await;
     if r.as_ref().is_err_and(|e| e.transient()) && start_daemon {
@@ -430,12 +442,19 @@ pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
             };
             let line: Value =
                 json!({BRIDGE_READY: brand::VERSION, "error": format!("{}{hint}", e.message), "kind": e.kind});
+            let mut out = tokio::io::stdout();
             out.write_all(format!("{line}\n").as_bytes()).await?;
             out.flush().await?;
             return Ok(exit::UNREACHABLE);
         }
     };
-    out.write_all(format!("{}\n", json!({BRIDGE_READY: brand::VERSION})).as_bytes()).await?;
+    relay(stream, json!({BRIDGE_READY: brand::VERSION})).await
+}
+
+async fn relay(stream: ipc::Stream, ready: Value) -> Result<i32> {
+    use tokio::io::AsyncWriteExt;
+    let mut out = tokio::io::stdout();
+    out.write_all(format!("{ready}\n").as_bytes()).await?;
     out.flush().await?;
     let (mut from, mut to) = tokio::io::split(stream);
     let up = tokio::spawn(async move {
@@ -453,8 +472,8 @@ pub async fn bridge(app: &App, start_daemon: bool) -> Result<i32> {
             break;
         }
     }
-    // The blocking standard input reader would otherwise keep the process.
-    std::process::exit(0)
+    up.abort();
+    Ok(0)
 }
 
 #[cfg(test)]
