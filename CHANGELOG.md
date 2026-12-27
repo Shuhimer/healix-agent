@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Live text previews and task deadlines can progress during a database stall. A task stops if its session lease cannot be confirmed.
+
 - A conversation sync releases the database writer. History requests now decode only the requested page.
 
 - Session queries can read committed data while a database writer waits. Server information includes storage wait times and queue pressure.

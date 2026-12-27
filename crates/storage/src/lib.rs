@@ -388,20 +388,26 @@ impl Db {
 
     /// Take a named lock unless someone else holds an unexpired one.
     pub fn lock(&self, resource: &str, owner: &str, ttl: Duration) -> Result<bool> {
-        let n = self.exec(
-            "INSERT INTO locks VALUES(?1,?2,?3) ON CONFLICT(resource) DO UPDATE SET owner=?2, expires_at=?3
-             WHERE locks.owner=?2 OR locks.expires_at<=?4",
-            params![resource, owner, fmt_time(chrono::Utc::now() + ttl), now()],
-        )?;
-        Ok(n > 0)
+        // Time spent waiting for another writer must not consume the lease.
+        self.tx(|c| {
+            let at = chrono::Utc::now();
+            Ok(c.execute(
+                "INSERT INTO locks VALUES(?1,?2,?3) ON CONFLICT(resource) DO UPDATE SET owner=?2, expires_at=?3
+                 WHERE locks.owner=?2 OR locks.expires_at<=?4",
+                params![resource, owner, fmt_time(at + ttl), fmt_time(at)],
+            )? > 0)
+        })
     }
     /// Hold it for longer. False if it is not the owner's any more, even if
     /// nobody has it now: somebody may have had it.
     pub fn renew(&self, resource: &str, owner: &str, ttl: Duration) -> Result<bool> {
-        let until = fmt_time(chrono::Utc::now() + ttl);
-        let n = self
-            .exec("UPDATE locks SET expires_at=?3 WHERE resource=?1 AND owner=?2", params![resource, owner, until])?;
-        Ok(n > 0)
+        self.tx(|c| {
+            let at = chrono::Utc::now();
+            Ok(c.execute(
+                "UPDATE locks SET expires_at=?3 WHERE resource=?1 AND owner=?2 AND expires_at>?4",
+                params![resource, owner, fmt_time(at + ttl), fmt_time(at)],
+            )? > 0)
+        })
     }
     pub fn unlock(&self, resource: &str, owner: &str) -> Result<()> {
         self.exec("DELETE FROM locks WHERE resource=?1 AND owner=?2", params![resource, owner])?;
@@ -1302,7 +1308,10 @@ mod tests {
         let long = Duration::from_secs(60);
         assert!(db.lock("r", "a", Duration::ZERO).unwrap());
         std::thread::sleep(Duration::from_millis(3));
+        assert!(!db.renew("r", "a", long).unwrap(), "late renewal cannot resurrect an expired lease");
         assert!(db.lock("r", "b", long).unwrap(), "expired lock can be taken");
+        assert!(db.renew("r", "b", long).unwrap());
+        assert!(!db.renew("r", "a", long).unwrap());
         assert!(!db.lock("r", "c", long).unwrap());
         db.unlock("r", "c").unwrap();
         assert!(!db.lock("r", "c", long).unwrap(), "only the owner unlocks");
