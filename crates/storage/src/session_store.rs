@@ -132,6 +132,23 @@ impl Db {
         Ok(out)
     }
 
+    /// Last full records strictly before the cursor, oldest first. Never
+    /// decode earlier pages or use the shortened model-facing body.
+    pub fn history_page(&self, session: &str, before: i64, limit: usize) -> Result<Vec<(i64, String)>> {
+        let c = self.reader()?;
+        let mut stmt=c.prepare_cached(
+            "SELECT seq,body FROM messages WHERE session_id=?1 AND seq<?2 AND rewound IS NULL ORDER BY seq DESC LIMIT ?3"
+        )?;
+        let mut rows = stmt.query(params![session, before, i64::try_from(limit)?])?;
+        let mut read = self.store.reader(&c, session);
+        let mut page = Vec::new();
+        while let Some(row) = rows.next()? {
+            page.push((row.get(0)?, read(row.get(1)?)?));
+        }
+        page.reverse();
+        Ok(page)
+    }
+
     /// Find the latest user prompt without loading the whole conversation.
     /// Notices also have the user role. Read bodies only until a prompt matches.
     pub fn last_prompt_at(&self, session: &str, is_prompt: impl Fn(&str) -> Result<bool>) -> Result<Option<String>> {

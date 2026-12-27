@@ -1011,13 +1011,9 @@ impl Server {
             "session.history" => {
                 let i = session()?;
                 let before = p["before"].as_i64().unwrap_or(i64::MAX);
-                let h = self.rt.sessions.history(&i.id)?;
-                let n = limit(100, 1000);
-                let mut v: Vec<Value> = h
+                let h = self.rt.sessions.history_page(&i.id, before, limit(100, 1000))?;
+                let v: Vec<Value> = h
                     .into_iter()
-                    .rev()
-                    .filter(|(q, _)| *q < before)
-                    .take(n)
                     .map(|(q, m)| {
                         let mut m = json!(m);
                         // Provider metadata may contain private reasoning.
@@ -1025,7 +1021,6 @@ impl Server {
                         json!({"seq": q, "message": m})
                     })
                     .collect();
-                v.reverse();
                 json!(v)
             }
             "session.export" => {

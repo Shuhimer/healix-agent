@@ -14,6 +14,8 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/storage/tests/history.rs::history_reads_only_the_requested_page_and_validates_it",
+      "crates/storage/src/append.rs::sync_releases_both_writer_locks_and_never_publishes_early",
       "crates/storage/tests/contention.rs::a_blocked_writer_does_not_hold_readers_hostage",
       "crates/storage/tests/contention.rs::saturated_queue_refuses_excess_work_without_blocking_the_runtime",
       "crates/storage/src/hybrid.rs::missing_session_does_not_block_backup_or_pre_migration_copy",

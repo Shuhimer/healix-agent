@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const PREFIX: &str = "@jsonl1/";
+pub(crate) const PREFIX: &str = "@jsonl1/";
 
 pub(crate) struct Hybrid(pub PathBuf);
 

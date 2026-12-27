@@ -1,3 +1,4 @@
+"e.task_lost_ownership" = "The task no longer owns the session."
 "notify.task_completed" = "Task finished: {title} ({session})"
 "notify.task_failed" = "Task failed: {title} ({session})"
 "notify.report" = "Report: {title}"
