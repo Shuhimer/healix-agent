@@ -16,6 +16,8 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/agent/tests/loop.rs::a_completed_answer_survives_busy_usage_admission_once",
+      "crates/agent/tests/loop.rs::cancelling_a_busy_answer_stops_the_retry",
       "crates/server/tests/control.rs::request_records_do_not_block_the_only_runtime_thread",
       "crates/server/src/hub.rs::previews_need_no_database_and_never_replay_after_the_answer",
       "crates/server/src/tasks.rs::deadlines_and_uncertain_leases_stop_work_even_if_the_executor_and_writer_are_stuck",
@@ -40,6 +42,7 @@
     ],
     "limitations": [],
     "evidence": [
+      "Linux x86_64, mock model and a second SQLite writer. Both loop tests failed with SQLITE_BUSY before the fix and passed afterwards.",
       "Linux x86_64, Rust 1.97.0: local SQLite and a loopback model, 30 cache tests covering compaction, pictures and rewinds, plus 19 task and 8 step tests.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
       "Linux x86_64, Rust 1.97.0: dispatch with a stale queue snapshot after cancellation or pause, scripted provider and local SQLite"
