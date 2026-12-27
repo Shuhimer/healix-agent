@@ -137,6 +137,8 @@ impl Acc {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             self.usage = Usage {
                 input: n("prompt_tokens"),
+                cache_write: u["prompt_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
+                incomplete: !u["prompt_tokens"].is_u64() || !u["completion_tokens"].is_u64(),
                 output: n("completion_tokens"),
                 cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(n("prompt_cache_hit_tokens")),
             };

@@ -3,6 +3,12 @@
 [Configuration](configuration.md) · [Dashboard](dashboard.md) · [한국어](ko.md) ·
 [Skills](skills.md)
 
+## Instructions and usage
+
+Use [file rules](configuration.md#rules-for-files) to scope instructions to
+matching files. See [cost estimates](configuration.md#cost-estimates) to
+set your own rates for `healix usage`, `/context` and dashboard host details.
+
 ## Sessions
 
 `healix` starts a session in the current directory. Type a request; Enter
@@ -378,6 +384,22 @@ If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot
 start it.
 
+When a turn reaches its step, token or time limit, check `healix task show ID`.
+Use `healix task resume ID` or `/task resume ID` in chat to continue in the same
+conversation. In the dashboard, select the task and choose **Pause or resume**.
+Check the reason and confirm. After a task timeout or a tool repeated without progress, read
+the warning first, then add `--reviewed-attempt N` with the displayed attempt
+number if you still want to proceed. A new turn uses a fresh turn allowance.
+It does not raise a session budget. Review any change with an unknown result.
+Only a task from a person can continue. If the session has moved on or the
+deadline has passed, start a new request with the remaining work instead.
+In standalone mode the command waits for the result. With a daemon, use
+`healix task wait ID` after the daemon accepts the request.
+
+`run` and `task wait` return a nonzero exit code at a limit. In JSON look for
+`limit_kind` on a failed task. Scheduled runs stop without retry at a limit.
+A failed dependent task must be started separately.
+
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 
@@ -563,6 +585,26 @@ entry and `/mcp approve NAME` or `healix mcp approve NAME` allows it. When the
 entry changes, you are asked again. Approving means that its program runs with
 your rights, so look at what it starts.
 
+Discovery runs in the background. Check `/mcp` or `healix mcp list` for
+connecting, connected, failed or login required. To use OAuth, register a
+user HTTP endpoint without a token or custom headers. Start the local daemon,
+choose an existing session and run:
+
+```sh
+healix mcp add issues https://issues.example/mcp
+healix mcp login issues --session mywork
+healix mcp logout issues
+```
+
+Omit `--session` to be asked. Use `--client-id ID` for a registered public
+client with redirect URI `http://127.0.0.1:8493/callback`. Otherwise the server
+must allow dynamic registration. Open the displayed address in a trusted
+browser. Paste the complete resulting address into the terminal within five
+minutes, even if the browser reports that the local page is unavailable.
+The daemon keeps one login per server, for that session only, until replaced,
+logged out or restarted. Revoke it separately at the provider. Use HTTPS
+except on loopback. Proxies and redirects are disabled for OAuth traffic.
+
 Agents elsewhere that speak the Agent2Agent protocol can be given work:
 
 ```sh
@@ -618,6 +660,19 @@ add `"WebSearch"` to `ask` under `permissions`, or to `deny` to forbid it. All k
 
 The installers set it up. Otherwise:
 `healix completions bash > ~/.local/share/bash-completion/completions/healix`
+
+### Individual advance approvals
+
+Select a row and press Ctrl+G to see proposals and current grants on that
+host. Select one item, review its command and scope, then confirm approval,
+refusal or withdrawal. The default does nothing. Reopen after a connection
+or list change. Older daemons may require chat for decisions.
+
+After you approve the exact same supported Cargo command three times in
+local chat, you may see a suggested rule. Ignore it to decline. Only typing
+the displayed command saves it to the user settings.json. This authorizes
+project code across workspaces after restart. Review permissions.allow to
+remove the rule. The [audit](../development/command-audit.md) lists prompts.
 
 ## TypeScript SDK
 

@@ -338,6 +338,13 @@ impl Classifier<'_> {
             "fc" if cfg!(windows) => read("read-only"),
             // With arguments it runs a program on macOS.
             "env" | "arch" if args.is_empty() => read("read-only"),
+            // Plain input paths only. In particular never trust file lists
+            // supplied to a checksum verifier, or infer options from globs.
+            "cksum" | "b2sum" | "fold"
+                if !args.is_empty() && args.iter().all(|w| w.certain() && !w.text.starts_with('-')) =>
+            {
+                read("read-only")
+            }
             "test" | "[" => check(programs::test_reads(args), read("read-only")),
             // `-v` assigns, and some shells compute numbers.
             "printf" => {

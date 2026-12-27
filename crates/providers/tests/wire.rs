@@ -236,7 +236,7 @@ async fn openai_calls_tools_through_responses() {
     let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"});
     let call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "exec", "arguments": "{\"program\":\"df\"}"});
     let message = json!({"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "점검"}]});
-    let usage = json!({"input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 64}});
+    let usage = json!({"input_tokens": 100, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 64,"cache_write_tokens":20}});
     let stream = |body: String| (200, "text/event-stream", body);
     let failed = |code: &str| {
         stream(sse(&[json!({"type": "response.failed", "response": {"error": {"code": code, "message": "no"}}})]))
@@ -275,6 +275,7 @@ async fn openai_calls_tools_through_responses() {
     assert_eq!((r.tool_calls[0].id.as_str(), &r.tool_calls[0].arguments["program"]), ("call_1", &json!("df")));
     assert_eq!((r.usage.input, r.usage.output, r.usage.cached), (100, 20, 64));
 
+    assert_eq!(json!(r.usage)["cache_write"], 20);
     let second = next(first, &r);
     let mut again = vec![];
     for _ in 0..4 {

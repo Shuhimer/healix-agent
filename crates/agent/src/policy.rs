@@ -612,6 +612,43 @@ fn fold(p: &Path) -> String {
     if CASE_INSENSITIVE_PATHS { s.to_lowercase() } else { s.into_owned() }
 }
 
+const SUGGESTIONS: &[(&str, &str)] = &[
+    ("check", "exec(cargo check)"),
+    ("test", "exec(cargo test)"),
+    ("build", "exec(cargo build)"),
+    ("clippy", "exec(cargo clippy)"),
+];
+
+/// A local client may only offer a literal it understands, including when
+/// connected to a newer daemon.
+pub fn known_suggestion(rule: &str) -> bool {
+    SUGGESTIONS.iter().any(|(_, allowed)| *allowed == rule)
+}
+
+// Only approval records created by the daemon reach this function. Return
+// literals, never interpolate program arguments or a model's display text.
+pub fn suggested_rule(a: &serde_json::Value) -> Option<&'static str> {
+    let ctx = &a["context"];
+    let caller = &ctx["caller"];
+    let args = &a["args"];
+    if a["risk"] != "R3"
+        || a["tool"] != "exec"
+        || a["session_id"] != caller["session"]
+        || caller["attended"] != true
+        || caller["subagent"] != false
+        || ctx["operation"]["certain"] != true
+        || !ctx["lost"].is_null()
+        || !ctx["deferred"].is_null()
+        || args["program"] != "cargo"
+        || args.as_object()?.len() != 2
+        || args["args"].as_array()?.len() != 1
+    {
+        return None;
+    }
+    let subcommand = args["args"][0].as_str()?;
+    SUGGESTIONS.iter().find_map(|(name, rule)| (*name == subcommand).then_some(*rule))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

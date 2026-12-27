@@ -44,6 +44,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/side PROMPT", "chat.help.side"),
     ("/background PROMPT", "chat.help.background"),
     ("/tasks", "chat.help.tasks"),
+    ("/task resume ID", "chat.help.task_resume"),
     ("/steps", "chat.help.steps"),
     ("/foreground [TASK]", "chat.help.foreground"),
     ("/cancel", "chat.help.cancel"),
@@ -97,7 +98,7 @@ impl Chat<'_> {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, confirm: None, write: &write, place, lang };
+            let out = Out { json: false, standalone_command: false, confirm: None, write: &write, place, lang };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&view::error(&e))));
             }

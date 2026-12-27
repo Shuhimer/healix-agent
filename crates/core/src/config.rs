@@ -40,6 +40,8 @@ pub struct Config {
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub dashboard: DashboardConfig,
     pub status_line: StatusLineConfig,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub prices: BTreeMap<String, crate::cost::Price>,
     pub updates: UpdateConfig,
     #[serde(skip)]
     pub shared: Shared,
@@ -65,6 +67,7 @@ defaults!(Config {
     remotes: Default::default(),
     dashboard: Default::default(),
     status_line: Default::default(),
+    prices: Default::default(),
     updates: Default::default(),
     shared: Default::default(),
 });
@@ -1093,6 +1096,9 @@ impl Config {
             {
                 bad(format!("providers.{name}.api_key: {e}"));
             }
+        }
+        if self.prices.values().any(|price| !price.valid()) {
+            bad(crate::i18n::screen().t("cost.invalid"));
         }
         for p in self.search.problems() {
             bad(format!("search.{p}"));

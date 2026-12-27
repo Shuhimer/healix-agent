@@ -403,6 +403,7 @@ pub fn title(kind: Kind, v: &Value) -> String {
 pub fn state(h: &Host, kind: Kind, v: &Value) -> String {
     let s = match kind {
         Kind::Host => return if h.profile.enabled { h.state.label().into() } else { "disabled".into() },
+        Kind::Task if v["state"] == "failed" && v["limit_kind"].is_string() => "limited",
         Kind::Monitor if !h.live() => return "unknown".into(),
         Kind::Monitor => str(v, "health"),
         Kind::Schedule => {
@@ -424,6 +425,7 @@ pub fn tone(s: &str) -> Tone {
         | "enabled" => Tone::Busy,
         "waiting_for_input"
         | "waiting_for_approval"
+        | "limited"
         | "paused"
         | "retrying"
         | "recovering"

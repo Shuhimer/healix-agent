@@ -5,7 +5,7 @@ use healix_agent::sandbox::Origin;
 use healix_core::i18n::Said;
 use healix_core::redact::redact;
 use healix_core::{fmt_time, new_id, now, parse_time, text as tx};
-use healix_storage::rusqlite::params;
+use healix_storage::rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -84,7 +84,18 @@ impl Ops {
     }
 
     pub(crate) fn timeline(&self, id: &str, kind: &str, actor: &str, message: &str, data: Value) -> Result<()> {
-        self.rt.db.exec(
+        self.rt.db.with(|db| Self::append_timeline(db, id, kind, actor, message, data))
+    }
+
+    fn append_timeline(
+        db: &Connection,
+        id: &str,
+        kind: &str,
+        actor: &str,
+        message: &str,
+        data: Value,
+    ) -> healix_storage::rusqlite::Result<()> {
+        db.execute(
             "INSERT INTO incident_timeline(incident_id,at,kind,actor,message,data) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id, now(), kind, actor, redact(message), healix_core::redact::redact_json(&data).to_string()],
         )?;
@@ -99,6 +110,10 @@ impl Ops {
 
     /// Open an incident, or count another occurrence of the one that is open.
     pub fn open_incident(&self, o: Open, by: &str) -> Result<Value> {
+        self.open_for_event(o, by, None)
+    }
+
+    pub(crate) fn open_for_event(&self, o: Open, by: &str, event: Option<&str>) -> Result<Value> {
         let title = redact(&tx::fit(o.title.trim(), 200));
         if title.is_empty() {
             bail!(Said::new("e.the_incident_needs_a_title"));
@@ -119,52 +134,57 @@ impl Ops {
         if let Some(o) = from.filter(|o| o.sandbox || o.workspaces.iter().any(|w| self.limited(w))) {
             data["from"] = json!({"workspaces": o.workspaces});
         }
-        let open = self.rt.db.row(
-            // One whose monitor was removed does not hide what another one of
-            // that name finds.
-            "SELECT * FROM incidents WHERE fingerprint=?1 AND status<>'resolved' AND (?2 IS NULL OR monitor=?2) ORDER BY opened_at DESC LIMIT 1",
-            params![print, o.monitor],
-        )?;
-        if let Some(i) = open {
-            let id = text(&i, "id");
-            let worse = severity < text(&i, "severity");
-            self.rt.db.exec(
-                "UPDATE incidents SET occurrences=occurrences+1, severity=min(severity,?2), updated_at=?3,
-                 status=CASE WHEN status='monitoring' THEN 'investigating' ELSE status END WHERE id=?1",
-                params![id, severity, now()],
-            )?;
-            self.timeline(id, "occurrence", by, &o.description, if data == json!({}) { Value::Null } else { data })?;
-            let v = self.announce(id, "incident.updated")?;
-            if worse {
-                self.tell(&v, "notify.incident_updated", &o.description);
+        // Recovery must never see a pending event whose occurrence was already counted.
+        let (id, created, worse) = self.rt.db.tx(|db| {
+            if let Some(event) = event {
+                let claimed = db.execute(
+                    "UPDATE events SET handled='incident', updated_at=?2 WHERE id=?1 AND handled='pending'",
+                    params![event, now()],
+                )?;
+                anyhow::ensure!(claimed == 1, Said::new("e.event_not_pending"));
             }
-            return Ok(v);
+            // A monitor that was removed does not hide what its replacement finds.
+            let open = db.query_row(
+                "SELECT id,severity FROM incidents WHERE fingerprint=?1 AND status<>'resolved' AND (?2 IS NULL OR monitor=?2) ORDER BY opened_at DESC LIMIT 1",
+                params![print, o.monitor],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            ).optional()?;
+            if let Some((id, previous)) = open {
+                db.execute(
+                    "UPDATE incidents SET occurrences=occurrences+1, severity=min(severity,?2), updated_at=?3,
+                     status=CASE WHEN status='monitoring' THEN 'investigating' ELSE status END WHERE id=?1",
+                    params![id, severity, now()],
+                )?;
+                Self::append_timeline(db, &id, "occurrence", by, &o.description, if data == json!({}) { Value::Null } else { data })?;
+                return Ok((id, false, severity < previous.as_str()));
+            }
+            let related = if o.service.is_empty() {
+                None
+            } else {
+                db.query_row(
+                    "SELECT id FROM incidents WHERE service=?1 AND status<>'resolved' ORDER BY opened_at LIMIT 1",
+                    [&o.service], |row| row.get::<_, String>(0),
+                ).optional()?
+            };
+            let id = new_id("inc");
+            let started = o.started_at.as_deref().and_then(parse_time).map_or_else(now, fmt_time);
+            db.execute(
+                "INSERT INTO incidents(id,title,severity,status,service,fingerprint,monitor,related_to,description,human_involved,started_at,opened_at,updated_at)
+                 VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                params![id, title, severity, o.service, print, o.monitor, related, redact(&o.description),
+                    by.starts_with("operator:"), started, now()],
+            )?;
+            data["description"] = json!(o.description);
+            Self::append_timeline(db, &id, "opened", by, &format!("{severity} {title}"), data)?;
+            if let Some(r) = related {
+                Self::append_timeline(db, &id, "related", "daemon", &format!("same service as {r}"), Value::Null)?;
+            }
+            Ok((id, true, false))
+        })?;
+        let v = self.announce(&id, if created { "incident.created" } else { "incident.updated" })?;
+        if created || worse {
+            self.tell(&v, if created { "notify.incident_opened" } else { "notify.incident_updated" }, &o.description);
         }
-        // Another open incident of the same service probably belongs to it.
-        let related = if o.service.is_empty() {
-            None
-        } else {
-            self.rt.db.row(
-                "SELECT id FROM incidents WHERE service=?1 AND status<>'resolved' ORDER BY opened_at LIMIT 1",
-                [&o.service],
-            )?
-        };
-        let id = new_id("inc");
-        let started = o.started_at.as_deref().and_then(parse_time).map_or_else(now, fmt_time);
-        self.rt.db.exec(
-            "INSERT INTO incidents(id,title,severity,status,service,fingerprint,monitor,related_to,description,human_involved,started_at,opened_at,updated_at)
-             VALUES(?1,?2,?3,'open',?4,?5,?6,?7,?8,?9,?10,?11,?11)",
-            params![id, title, severity, o.service, print, o.monitor, related.as_ref().and_then(|r| r["id"].as_str()), redact(&o.description),
-                by.starts_with("operator:"), started, now()],
-        )?;
-        data["description"] = json!(o.description);
-        self.timeline(&id, "opened", by, &format!("{severity} {title}"), data)?;
-        if let Some(r) = related {
-            self.timeline(&id, "related", "daemon", &format!("same service as {}", text(&r, "id")), Value::Null)?;
-        }
-        let v = self.announce(&id, "incident.created")?;
-        // People hear of it before any analysis begins.
-        self.tell(&v, "notify.incident_opened", &o.description);
         Ok(v)
     }
 
@@ -462,6 +482,9 @@ impl Ops {
             session = None;
         }
         if !asked {
+            if self.disk_critical() {
+                bail!(Said::new("e.the_daemon_is_busy"));
+            }
             if host.busy() {
                 bail!(Said::new("e.the_daemon_is_short_of_memory_or"));
             }

@@ -347,6 +347,10 @@ impl Ops {
         self.resume_runs()?;
         loop {
             tokio::select! { _ = self.stop.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+            // Leave the due time for the schedule's normal misfire policy.
+            if self.disk_critical() {
+                continue;
+            }
             let due = self.rt.db.rows(
                 "SELECT id,name,created_at,updated_at,next_run,spec AS definition
                  FROM schedules WHERE enabled=1 AND next_run<=?1",
@@ -543,6 +547,7 @@ impl Ops {
                 // Another attempt creates another task. Respect cancellation
                 // and leave a potentially changed system for a person to check.
                 match text(&t, "state") {
+                    "failed" if t["limit_kind"].is_string() => Ok(("failed", detail.to_string())),
                     "interrupted" => Ok(("interrupted", detail.to_string())),
                     "cancelled" => Ok(("cancelled", detail.to_string())),
                     _ => bail!(detail),

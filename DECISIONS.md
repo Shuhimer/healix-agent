@@ -70,4 +70,8 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0060 | [When a turn ends, and what a file keeps](docs/adr/0060-when-a-turn-ends-and-what-a-file-keeps.md) |
 | 0061 | [Working for weeks without anybody](docs/adr/0061-working-unattended.md) |
 | 0062 | [What a person gives is used or refused](docs/adr/0062-nothing-given-is-dropped.md) |
+| 0063 | [Discover MCP tools in the background and sign in for one session](docs/adr/0063-mcp-session-login.md) |
+| 0064 | [Scoped instructions and estimates from measured usage](docs/adr/0064-rules-and-usage.md) |
+| 0065 | [Continuing after a turn limit](docs/adr/0065-turn-limits.md) |
+| 0066 | [Decide one proposal at a time](docs/adr/0066-approval-choices.md) |
 | 0068 | [A Node client on the session protocol](docs/adr/0068-node-client.md) |

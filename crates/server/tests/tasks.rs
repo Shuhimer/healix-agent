@@ -246,7 +246,19 @@ async fn after_a_crash_reads_resume_and_changes_wait_for_a_person() {
         let l = link(&s, "a", Role::Operator).await;
         let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
         let t = act(&l, "task.submit", json!({"session": sid, "prompt": prompt, "background": true})).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        // A requested call is not an execution. Snapshot only after the
+        // daemon has durably recorded the in-flight operation.
+        let sql = "SELECT status, mutates FROM tool_executions WHERE session_id=?1 AND tool='exec'";
+        let start = Instant::now();
+        loop {
+            if let Some(call) = s.rt.db.row(sql, [&sid]).unwrap() {
+                assert_eq!(call["status"], "started", "{call}");
+                assert_eq!(call["mutates"], i64::from(risk == "R2"), "{call}");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{prompt} never started exec");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         crash(&h, s).await;
         let s = h.start(Mode::Daemon).await;
         let l = link(&s, "b", Role::Operator).await;

@@ -36,6 +36,32 @@ impl Terms {
 }
 
 impl Server {
+    // Count successful one-time, interactive answers. Persist the fact that a
+    // suggestion was shown even when the client ignores or declines it.
+    pub(crate) fn offer_rule(&self, a: &Value, user: &str) -> Result<Option<&'static str>> {
+        let Some(rule) = healix_agent::policy::suggested_rule(a) else { return Ok(None) };
+        let id = a["id"].as_str().context("approval id")?;
+        let sid = a["session_id"].as_str().context("approval session")?;
+        self.rt.db.tx(|c| {
+            let changed = c.execute(
+                "UPDATE approvals SET context=json_set(context,'$.direct_rule',?1)
+                WHERE id=?2 AND status IN ('approved','used') AND decided_by=?3
+                AND json_extract(context,'$.direct_rule') IS NULL",
+                params![rule, id, user],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let count: i64 = c.query_row(
+                "SELECT count(*) FROM approvals WHERE session_id=?1 AND decided_by=?2
+                AND json_extract(context,'$.direct_rule')=?3",
+                params![sid, user, rule],
+                |r| r.get(0),
+            )?;
+            Ok((count == 3).then_some(rule))
+        })
+    }
+
     /// The work that runs in a session, or that can still go on.
     fn work(&self, session: &str, task: Option<&str>) -> Option<String> {
         let running = lock(&self.running).get(session).map(|r| r.task.clone());
@@ -344,6 +370,10 @@ impl Server {
             }
             refused.push(i);
         }
+        let single = p["item_only"] == true;
+        if single && chosen.len() + refused.len() != 1 {
+            bail!(Said::new("e.this_list_has_no_such_operation"));
+        }
         let waited = |i: &Value| i["approval"].as_str().map(String::from);
         // Who asked for what waits, so that the grant is for them.
         let mut asked = vec![];
@@ -360,7 +390,11 @@ impl Server {
         // What waits and was not decided goes on waiting.
         let open: Vec<&Value> = items
             .iter()
-            .filter(|i| waited(i).is_some() && !refused.contains(i) && !chosen.iter().any(|(c, _, _)| c["n"] == i["n"]))
+            .filter(|i| {
+                (single || waited(i).is_some())
+                    && !refused.contains(i)
+                    && !chosen.iter().any(|(c, _, _)| c["n"] == i["n"])
+            })
             .collect();
         let left = json!(open).to_string();
         let host = &self.rt.host.hostname;

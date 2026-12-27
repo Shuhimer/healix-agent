@@ -61,6 +61,18 @@ impl Lang {
             .unwrap_or_default()
     }
 
+    /// A stable stop code, also when the daemon speaks a different language.
+    pub fn task_limit(self, kind: &str) -> Option<String> {
+        Some(self.t(match kind {
+            "steps" => "task.limit.steps",
+            "tokens" => "task.limit.tokens",
+            "time" => "task.limit.time",
+            "loop" => "task.limit.loop",
+            "timeout" => "task.limit.timeout",
+            _ => return None,
+        }))
+    }
+
     pub fn t(self, key: &str) -> String {
         let table = match self {
             Lang::En => &EN,

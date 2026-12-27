@@ -626,6 +626,14 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
                     let (s, t) = cell(k);
                     add(k, s, t);
                 }
+                for row in h.usage.as_array().into_iter().flatten().take(10) {
+                    let cost = healix_core::cost::display(&row["cost"], ui.lang);
+                    add(
+                        "cost",
+                        format!("{} · {} · {}", clean(str(row, "day")), clean(str(row, "model")), clean(&cost)),
+                        Tone::Plain,
+                    );
+                }
                 for p in h.providers.as_array().into_iter().flatten() {
                     let s = str(p, "state");
                     let line = format!(
@@ -731,7 +739,11 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
             add("created", time("created_at"), Tone::Plain);
             add("finished", time("finished_at"), Tone::Plain);
-            add("error", raw("error"), Tone::Bad);
+            if let Some(why) = ui.lang.task_limit(str(&v, "limit_kind")) {
+                add("error", why, Tone::Warn);
+            } else {
+                add("error", raw("error"), Tone::Bad);
+            }
             add("prompt", raw("prompt"), Tone::Plain);
             add("result", raw("result"), Tone::Plain);
             for t in v["tools"].as_array().into_iter().flatten() {
@@ -1054,12 +1066,15 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 put(f.buffer_mut(), i.x + 2, i.y + 2 + n as u16, i.width - 2, &ui.t(k), on(n == *choice));
             }
         }
-        Modal::Confirm { title, lines, word, input, yes, .. } => {
-            let i = open(f, format!("{title}?"), 74, lines.len() as u16 + 6);
-            for (y, l) in lines.iter().enumerate() {
-                put(f.buffer_mut(), i.x, i.y + y as u16, i.width, &clean(l), Style::default());
-            }
-            let y = i.y + lines.len() as u16 + 1;
+        Modal::Confirm { title, lines, word, input, yes, scroll, .. } => {
+            let width = usize::from(area.width.min(74).saturating_sub(6)).max(1);
+            let rows: Vec<Text> = lines.iter().flat_map(|l| wrap(&clean(l), width)).map(Text::from).collect();
+            let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+            let i = open(f, format!("{title}?"), 74, count.saturating_add(6));
+            let height = i.height.saturating_sub(2);
+            *scroll = (*scroll).min(count.saturating_sub(height));
+            Paragraph::new(rows).scroll((*scroll, 0)).render(Rect { height, ..i }, f.buffer_mut());
+            let y = i.y + height + 1;
             match word {
                 Some(w) => typed(f, ui, look, i, y, w, input),
                 None => {
