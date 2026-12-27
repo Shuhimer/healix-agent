@@ -97,9 +97,30 @@ impl Gateway {
     }
 }
 
-// Until the browser client lands this transport only serves protocol traffic.
-fn asset(_: &str) -> Option<(&'static str, &'static [u8])> {
-    None
+/// Browser assets are local even on installations without a JavaScript toolchain.
+fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    use std::sync::LazyLock;
+    static WORDS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let words = |src: &str| {
+            let table: std::collections::BTreeMap<String, String> = toml::from_str(src).expect("tested locale");
+            table
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.strip_prefix("browser.")?.to_owned(), value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let en = words(include_str!("../../../core/locales/en.toml"));
+        let ko = words(include_str!("../../../core/locales/ko.toml"));
+        json!({"en":en,"ko":ko}).to_string().into_bytes()
+    });
+    Some(match path {
+        "/" => ("text/html; charset=utf-8", include_bytes!("../../../../web/index.html")),
+        "/app.css" => ("text/css", include_bytes!("../../../../web/app.css")),
+        "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/app.js")),
+        "/wire.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/wire.js")),
+        "/mark.svg" => ("image/svg+xml", include_bytes!("../../../../web/mark.svg")),
+        "/words.json" => ("application/json", &WORDS),
+        _ => return None,
+    })
 }
 
 struct Listener {
@@ -268,4 +289,25 @@ fn show(app: &App, mut info: Value, code: String, temporary: bool) {
     info["code"] = json!(code);
     info["expires_in"] = json!(120);
     app.say(&info, &text);
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn the_browser_is_embedded_and_only_named_assets_are_public() {
+        for path in ["/", "/app.js", "/wire.js", "/app.css", "/mark.svg"] {
+            let (_, bytes) = asset(path).unwrap();
+            assert!(!bytes.is_empty());
+        }
+        let words: Value = serde_json::from_slice(asset("/words.json").unwrap().1).unwrap();
+        for (k, v) in words["en"].as_object().unwrap() {
+            assert!(!v.as_str().unwrap().is_empty() && !words["ko"][k].as_str().unwrap().is_empty());
+        }
+        assert_eq!(words["ko"]["send"], "프롬프트 전송");
+        for path in ["/settings.json", "/../index.html", "/web-access/ticket", "/proc/self/environ"] {
+            assert!(asset(path).is_none());
+        }
+    }
 }

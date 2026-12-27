@@ -38,5 +38,43 @@
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
       "Local Linux x86_64: dashboard_pages failed on 8d5523d with a prompt in a summary. After pagination, 5,000 tasks with Korean results passed over in-memory RPC, including an observer reconnect and task.get. Active approval parity and two TUI connection tests passed."
     ]
+  },
+  {
+    "id": "D-02",
+    "title": "An embedded browser client",
+    "description": "Operate the local session server from an authenticated browser.",
+    "phase": 5,
+    "priority": "P1",
+    "dependencies": [
+      "S-09"
+    ],
+    "acceptance": [
+      "Use the terminal session protocol and control rules",
+      "Disable actions while disconnected",
+      "Handle Korean composition and 360 pixel displays",
+      "Keep untrusted output inert and bound visible events"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "docs/adr/0070-local-browser-client.md",
+      "web/index.html",
+      "web/app.js",
+      "web/wire.js",
+      "web/proto.d.ts",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "One server per page. No persistent drafts."
+    ],
+    "evidence": [
+      "The Linux browser check uses Chromium and a temporary mock provider."
+    ]
   }
 ]

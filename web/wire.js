@@ -1,0 +1,70 @@
+// @ts-check
+// The declarations are the SDK generator's output. The browser owns no retry
+// queue. In particular a disconnect never turns an action into a new action.
+/** @typedef {import('./proto').Event} SessionEvent */
+/** @typedef {import('./proto').Hello} Hello */
+export class Wire {
+  /** @param {(event:SessionEvent, sub:string)=>void} receive
+   * @param {()=>void} lost */
+  constructor(receive, lost) {
+    this.seq = 0;
+    this.socket = new WebSocket(
+      (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws",
+    );
+    this.pending = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.socket.onopen = () => resolve(true);
+      this.socket.onclose = () => {
+        reject(new Error());
+        for (const p of this.pending.values()) p.reject(new Error());
+        this.pending.clear();
+        lost();
+      };
+    });
+    this.socket.onmessage = ({ data }) => {
+      try {
+        const msg = JSON.parse(data);
+        if (msg.method === "event") return receive(msg.params.event, msg.params.sub);
+        const call = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (call) msg.error ? call.reject(new Error(msg.error.message)) : call.resolve(msg.result);
+      } catch {
+        this.socket.close();
+      }
+    };
+  }
+  /** @returns {Promise<Hello>} */
+  async hello() {
+    await this.ready;
+    return this.call("hello", { protocol: 1, protocol_min: 1, role: "operator" });
+  }
+  /** @returns {Promise<import('./proto').SessionSummary[]>} */
+  list() {
+    return this.call("session.list");
+  }
+  /** @param {import('./proto').Submit} body */
+  submit(body) {
+    return this.call("task.submit", body, true);
+  }
+  /** @param {import('./proto').CreateSession} body */
+  create(body) {
+    return this.call("session.create", body, true);
+  }
+  /** @param {string} method @param {object} [params] @returns {Promise<any>} */
+  async call(method, params = {}, change = false) {
+    if (this.socket.readyState !== WebSocket.OPEN || this.pending.size >= 64) throw new Error();
+    const id = ++this.seq;
+    if (change) params = { ...params, request_id: crypto.randomUUID() };
+    const data = JSON.stringify({ jsonrpc: "2.0", method, id, params });
+    const timer = setTimeout(() => this.socket.close(), 30000);
+    try {
+      return await new Promise((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        this.socket.send(data);
+      });
+    } finally {
+      this.pending.delete(id);
+      clearTimeout(timer);
+    }
+  }
+}

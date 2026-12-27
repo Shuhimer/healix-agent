@@ -19,7 +19,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   Set `healix.execution.on_start` to `new` to skip the list.
 - A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
 - Optional authenticated WebSocket transport for the session protocol.
-  It stays off by default. The browser client is a separate change.
+  It stays off by default.
+- An embedded browser client for the local server with live messages, tool
+  details, changes, approvals and manual control transfer.
 
 ### Changed
 
