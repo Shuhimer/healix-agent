@@ -794,6 +794,24 @@ settings.json에 저장됩니다. 재시작 후 모든 작업공간에서 프로
 실행할 수 있는 권한입니다. 철회하려면 permissions.allow에서 지우세요.
 [명령별 판정표](../development/command-audit.md)에서 승인 여부를 확인하세요.
 
+### 웹 전송 계층 미리보기
+
+이 변경은 전송 계층 시험용이며 브라우저 화면은 포함하지 않습니다.
+`healix web --no-open --port 0 --json`으로 임시 접속을 시작합니다.
+출력은 비공개로 유지하세요. 데몬이 없으면 이 프로세스를 종료할 때 작업도
+멈춥니다. `--read-only`로 관찰자 권한만 요청할 수 있습니다. 기본 주소는
+127.0.0.1:4371입니다. TLS 인증서와 키는 `--tls-cert`, `--tls-key`로
+절대 경로를 지정하세요.
+
+사용자 설정에 `{"healix":{"web":{"enabled":true,"host":"127.0.0.1","port":4371}}}`을
+넣으면 데몬과 함께 시작합니다. `healix web status`, `healix daemon status`,
+`healix doctor`로 상태를 확인하세요. `healix web login`은 2분간 유효한
+코드를 발급하고 `healix web revoke`는 모든 웹 접속을 끊습니다.
+`allowed_hosts`에는 외부 호스트와 비표준 포트를, `trusted_proxies`에는
+프록시 IP를 지정하세요. 프록시가 X-Forwarded-Host와 X-Forwarded-Proto를
+덮어쓰고 HTTPS를 제공해야 합니다. 루프백 밖에서는 TLS가 필수입니다.
+구버전으로 돌아가기 전에 웹 설정을 제거하세요.
+
 ## TypeScript SDK
 
 Node 22 이상과 HEALIX 실행 파일이 필요합니다. SDK가 포함된 버전이 배포되면

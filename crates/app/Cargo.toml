@@ -16,6 +16,13 @@ name = "healix"
 path = "src/main.rs"
 
 [dependencies]
+rand.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 healix-core.workspace = true
 healix-storage.workspace = true
 healix-platform.workspace = true

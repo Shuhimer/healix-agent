@@ -38,7 +38,7 @@ rules and hooks; what is special to HEALIX is under one key.
 session is joined and no daemon started unless asked for or configured.
 
 **Remote.** Daemons over SSH and `kubectl exec`, with identity checks, limited
-reconnection and no repeated actions. No open TCP port.
+reconnection and no repeated actions. No open TCP port by default. An operator may explicitly enable the authenticated [web transport](docs/adr/0069-browser-transport.md).
 
 **Dashboard.** All hosts, sessions, tasks, agents, monitors, incidents,
 approvals, events and resources in one terminal; attach and return; actions

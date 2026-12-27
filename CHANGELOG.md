@@ -18,6 +18,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   connected to the local daemon. Enter starts a new session by default.
   Set `healix.execution.on_start` to `new` to skip the list.
 - A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
+- Optional authenticated WebSocket transport for the session protocol.
+  It stays off by default. The browser client is a separate change.
 
 ### Changed
 

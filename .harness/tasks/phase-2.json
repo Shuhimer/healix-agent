@@ -330,5 +330,47 @@
     "evidence": [
       "Linux x86_64, Node 24, mock provider and temporary homes. The original executable rejected --embedded. All ten SDK tests passed, including an offline package install. The 0.1.5 Linux daemon also passed the reconnect test."
     ]
+  },
+  {
+    "id": "S-09",
+    "title": "An authenticated web transport",
+    "description": "Opt in to a bounded WebSocket connection to the owning session server.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "No TCP listener until enabled",
+      "Require login even on loopback",
+      "Enforce observer rights in the session server",
+      "Keep daemon service running through bind failure"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/web.rs::off_by_default_and_project_files_cannot_enable_web",
+      "crates/app/tests/web.rs::disabling_web_leaves_the_configured_port_free",
+      "crates/app/tests/web.rs::only_a_local_operator_can_issue_a_single_use_login",
+      "crates/app/tests/web.rs::a_busy_port_does_not_stop_the_daemon",
+      "crates/app/tests/web.rs::plaintext_external_binds_are_rejected",
+      "crates/app/tests/web.rs::a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon",
+      "crates/agent/tests/sandbox.rs::a_sandboxed_network_client_cannot_replace_the_web_login_verifier"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "docs/adr/0069-browser-transport.md",
+      "crates/app/src/web/mod.rs",
+      "crates/app/src/web/auth.rs",
+      "crates/app/src/web/transport.rs"
+    ],
+    "limitations": [
+      "Transport only. The browser client is a separate change."
+    ],
+    "evidence": [
+      "Linux x86_64. Six command and daemon tests, seven authentication and transport unit tests."
+    ]
   }
 ]

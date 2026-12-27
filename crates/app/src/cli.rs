@@ -152,6 +152,8 @@ pub enum Cmd {
     /// Dashboard of all hosts and sessions
     #[command(visible_aliases = ["top", "tui"])]
     Dashboard(Dashboard),
+    /// Serve the session protocol in a browser
+    Web(crate::web::Args),
     /// Manage the background daemon
     Daemon {
         #[command(subcommand)]

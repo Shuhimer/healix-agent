@@ -52,9 +52,15 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             let mut v = c.link.get("daemon.info", json!({})).await?;
             let h = c.link.get("daemon.health", json!({})).await?;
             v["running"] = json!(true);
+            v["web"] = crate::web::status(app);
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
-            app.say(&v, &crate::view::daemon(&v, false));
+            let mut text = crate::view::daemon(&v, false);
+            if v["web"]["state"] != "off" {
+                text.push('\n');
+                text.push_str(&crate::web::describe(&v["web"]));
+            }
+            app.say(&v, &text);
             return Ok(status(&h));
         }
         DaemonCmd::Run { foreground, safe_mode } => {
@@ -151,6 +157,8 @@ pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<
     let others: Vec<u32> = d.operators.iter().chain(&d.observers).filter_map(|u| sys::uid_of(u)).collect();
     // Recovery comes first; clients are accepted when it is complete.
     let server = Server::start(rt.clone(), Options { mode: Mode::Daemon, safe_mode }).await?;
+    // Local clients use the IPC bind as the readiness signal. Publish the web outcome first.
+    let _web = crate::web::daemon(app, server.clone()).await;
     let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
     tracing::info!(version = brand::VERSION, safe_mode, address = ipc::address(&app.paths), "daemon ready");
     sys::sd_notify("READY=1");

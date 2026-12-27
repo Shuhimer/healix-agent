@@ -2,6 +2,41 @@
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
+/// Best effort only. Never put a login code in an argument or use a shell.
+pub fn open_local_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("CI").is_some() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    let launch = {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        "/usr/bin/xdg-open"
+    };
+    #[cfg(target_os = "macos")]
+    let launch = {
+        if !owner_of(Path::new("/dev/console")).is_some_and(same_user) {
+            return;
+        }
+        "/usr/bin/open"
+    };
+    #[cfg(windows)]
+    let launch = {
+        if std::env::var_os("SESSIONNAME").is_none_or(|s| s.eq_ignore_ascii_case("Services")) {
+            return;
+        }
+        let Some(windows) = std::env::var_os("SystemRoot") else { return };
+        std::path::PathBuf::from(windows).join("explorer.exe")
+    };
+    let mut open = Command::new(launch);
+    open.arg(url).env_remove("BROWSER").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    std::thread::spawn(move || {
+        let _ = open.status();
+    });
+}
+
 /// Whether the process has root or elevated administrator rights.
 pub fn is_privileged() -> bool {
     #[cfg(unix)]
