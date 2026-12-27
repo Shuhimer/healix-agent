@@ -247,13 +247,14 @@ the counts as `step`. These are not the tasks of `task.`
 `task.`, `steps.`, `message.`, `tool.`, `agent.`, `process.`, `approval.`, `grant.`, `grants.`, `input.`,
 `monitor.`, `schedule.`, `incident.`, `remediation.`, `report.`, `policy.`,
 `client.`, `daemon.`, `workspace.`). Unknown kinds must be ignored. Text pieces
-(`message.delta`) are kept only until the message is complete.
+(`message.delta`) are live previews with sequence zero. They may be absent
+after reconnect or lag. Replace any preview with the complete
+`message.assistant` event. Never advance a replay cursor for a preview.
 
 `session.attach` returns a snapshot and the number it corresponds to, so
 subscribing from there shows everything that came later. With
 `without_steps` its `events` leave out `steps.changed` and calls that changed
-steps without an error, because `steps` says the result. An event with `seq` 0 could not be
-stored: it is sent once to whoever is subscribed, and is no place to read on from.
+steps without an error, because `steps` says the result. An event with `seq` 0 is transient. it is sent once to whoever is subscribed, and is no place to read on from.
 The end of a task may come again with a number, once it could be stored. One client controls a
 session; others watch, and may take control only by asking for it explicitly.
 
