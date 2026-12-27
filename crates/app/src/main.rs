@@ -280,6 +280,7 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
     let local = !matches!(conn.kind, connect::Kind::Remote(_));
     let place = if local { serde_json::json!({"workspace": std::env::current_dir()?}) } else { serde_json::json!({}) };
     let out = ops::Out {
+        standalone_command: conn.kind == connect::Kind::Standalone,
         json: app.global.json,
         confirm: App::interactive().then_some(&ask),
         write: &write,

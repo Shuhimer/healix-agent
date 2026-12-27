@@ -24,6 +24,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "tasks",
     "tasks.join",
+    "tasks.limits",
     "summary",
     "events.resume",
     "snapshot",
@@ -223,6 +224,7 @@ impl Checked {
 /// stored the answer: it sets something to what the request says, or finds by
 /// an id made from the request that it was done. In doubt it may not.
 fn repeatable(method: &str) -> bool {
+    // A second task.resume could spend another turn budget after a crash.
     matches!(
         method,
         "session.create"
@@ -240,7 +242,6 @@ fn repeatable(method: &str) -> bool {
             | "task.submit"
             | "task.cancel"
             | "task.pause"
-            | "task.resume"
             | "task.retry"
             | "task.priority"
             | "agent.cancel"
@@ -1406,7 +1407,9 @@ impl Server {
             }
             "task.cancel" => self.cancel_task(s("id"), &conn.user)?,
             "task.pause" => self.pause_task(s("id"))?,
-            "task.resume" => self.resume_task(s("id"))?,
+            "task.resume" => {
+                self.resume_reviewed(s("id"), p["reviewed_attempt"].as_u64(), |sid| self.check_control(conn, sid))?
+            }
             "task.retry" => self.retry_task(s("id"), p["request_id"].as_str().map(String::from))?,
             "task.priority" => {
                 self.set_priority(s("id"), serde_json::from_value::<Priority>(p["priority"].clone())?)?

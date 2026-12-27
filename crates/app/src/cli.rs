@@ -1115,6 +1115,9 @@ pub enum TaskCmd {
     },
     Resume {
         id: String,
+        /// Confirm the numbered attempt after checking a loop or timeout
+        #[arg(long)]
+        reviewed_attempt: Option<u64>,
     },
     Cancel {
         id: String,

@@ -384,6 +384,22 @@ If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot
 start it.
 
+When a turn reaches its step, token or time limit, check `healix task show ID`.
+Use `healix task resume ID` or `/task resume ID` in chat to continue in the same
+conversation. In the dashboard, select the task and choose **Pause or resume**.
+Check the reason and confirm. After a task timeout or a tool repeated without progress, read
+the warning first, then add `--reviewed-attempt N` with the displayed attempt
+number if you still want to proceed. A new turn uses a fresh turn allowance.
+It does not raise a session budget. Review any change with an unknown result.
+Only a task from a person can continue. If the session has moved on or the
+deadline has passed, start a new request with the remaining work instead.
+In standalone mode the command waits for the result. With a daemon, use
+`healix task wait ID` after the daemon accepts the request.
+
+`run` and `task wait` return a nonzero exit code at a limit. In JSON look for
+`limit_kind` on a failed task. Scheduled runs stop without retry at a limit.
+A failed dependent task must be started separately.
+
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
 

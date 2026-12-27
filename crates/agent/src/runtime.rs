@@ -106,6 +106,19 @@ pub enum StopKind {
     Loop,
 }
 
+impl StopKind {
+    /// A stable reason for a terminal turn that did not fail in a provider.
+    pub fn limit(self) -> Option<&'static str> {
+        match self {
+            Self::StepBudget => Some("limit.steps"),
+            Self::TokenBudget => Some("limit.tokens"),
+            Self::TimeBudget => Some("limit.time"),
+            Self::Loop => Some("limit.loop"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnOutcome {
     pub session: String,

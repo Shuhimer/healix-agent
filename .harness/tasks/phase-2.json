@@ -162,5 +162,50 @@
     "evidence": [
       "Local Linux x86_64 container, 2026-12-23: the listed tests"
     ]
+  },
+  {
+    "id": "S-05",
+    "title": "Continue a task after a turn limit",
+    "description": "Keep the terminal outcome for old clients and allow deliberate continuation with a fresh turn budget.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Turn step, token, time and loop stops continue only after operator action",
+      "Continuing reuses the admitted prompt and tool outcomes",
+      "A loop warning is bound to the reviewed attempt",
+      "The CLI returns a nonzero exit code and JSON names the reason",
+      "Scheduled work and subagents cannot use retries to bypass a limit"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/limits.rs::a_resume_needs_a_durable_request_marker",
+      "crates/server/tests/limits.rs::step_limit",
+      "crates/server/tests/limits.rs::token_limit",
+      "crates/server/tests/limits.rs::time_limit",
+      "crates/server/tests/limits.rs::loop_limit",
+      "crates/server/tests/limits.rs::task_timeout_preserves_the_admitted_prompt",
+      "crates/app/tests/limits.rs::limit_is_not_script_success_and_resume_keeps_the_task",
+      "crates/tui/tests/dashboard.rs::a_loop_needs_review_before_continuing_the_same_attempt",
+      "crates/ops/tests/engine.rs::a_limit_does_not_spend_a_schedule_retry",
+      "crates/agent/tests/plan.rs::a_child_cannot_be_restarted_by_its_parent_after_a_limit"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "docs/adr/0065-turn-limits.md",
+      "crates/server/src/tasks.rs",
+      "crates/agent/src/subagent.rs"
+    ],
+    "limitations": [
+      "A session budget or expired deadline cannot be renewed by task continuation"
+    ],
+    "evidence": [
+      "Linux x86_64, 2026-12-26, scripted model and temporary homes. All ten listed regressions passed after reproduction on older code.",
+      "Manual CLI check against the Linux x86_64 0.1.5 release in both directions. A limited task was terminal with exit code 1. The new program also resumed with the daemon and in standalone mode."
+    ]
   }
 ]
