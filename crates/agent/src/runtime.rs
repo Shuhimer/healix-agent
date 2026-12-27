@@ -282,7 +282,7 @@ impl Runtime {
         if s.depth == 0 && !input.is_empty() {
             s.live().turn = Some(crate::session::Turn::new(&new_id("turn"), &s.id, input));
         }
-        self.mcp.connect_all(self, &s.workspace, cancel).await;
+        self.mcp.start(self, s, cancel);
         crate::a2a::offer(self);
         let r = self.run_loop(task, s, ui, cancel).await;
         if let Err(e) = &r {
@@ -856,6 +856,12 @@ impl Runtime {
         };
         if cancel.is_cancelled() {
             return fail(call, CANCELLED.into());
+        }
+        if call.name.starts_with("mcp__")
+            && self.registry.get(&call.name, &s.workspace).is_none()
+            && let Err(e) = self.mcp.wait_for(self, s, &call.name, cancel).await
+        {
+            return fail(call, e.to_string());
         }
         let Some(tool) = self.registry.get(&call.name, &s.workspace) else {
             let near: Vec<String> =

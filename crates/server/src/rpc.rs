@@ -45,6 +45,7 @@ pub const CAPABILITIES: &[&str] = &[
     "undo",
     "shell",
     "mcp",
+    "mcp.oauth",
     "hooks",
     "models",
     "files",
@@ -164,6 +165,9 @@ fn access(method: &str) -> Option<Access> {
         | "mcp.decide"
         | "hooks.decide"
         | "mcp.test"
+        | "mcp.oauth.login"
+        | "mcp.oauth.complete"
+        | "mcp.oauth.logout"
         | "instruction.decide"
         | "provider.reload" => Write,
         _ => return None,
@@ -542,6 +546,11 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
+        // Authorization URLs and callbacks are single-use capabilities. Keep
+        // them out of the durable request journal. The CLI never retries them.
+        if method.starts_with("mcp.oauth.") {
+            return self.call(conn, method, p).await.map_err(RpcError::from);
+        }
         let turn = Turn::new(&self.inflight, id);
         let _one = turn.gate.lock().await;
         self.once(conn, method, id, p).await
@@ -1522,6 +1531,19 @@ impl Server {
             }
             "command.expand" => {
                 json!({"prompt": healix_agent::custom::expand(&self.rt, &place()?, s("name"), s("arguments"))?})
+            }
+            "mcp.oauth.login" => {
+                let address =
+                    self.rt.mcp.login(&self.rt, conn.no, s("name"), s("session"), p["client_id"].as_str()).await?;
+                json!({"address":address})
+            }
+            "mcp.oauth.complete" => {
+                self.rt.mcp.complete(&self.rt, conn.no, s("name"), s("session"), s("callback")).await?;
+                json!({"authorized":true})
+            }
+            "mcp.oauth.logout" => {
+                self.rt.mcp.logout(&self.rt, s("name")).await?;
+                json!({"authorized":false})
             }
             "mcp.list" => json!(self.rt.mcp.status(&self.rt, &place()?).await),
             "mcp.test" => json!({"tools": self.rt.mcp.test(&self.rt, &place()?, s("name")).await?}),

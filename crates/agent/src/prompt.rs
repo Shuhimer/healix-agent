@@ -466,6 +466,13 @@ fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Sections {
             groups.entry(t.category).or_default().push(t.name.clone());
         }
     }
+    for prefix in rt.mcp.prefixes(workspace) {
+        if rt.allowed_by(settings, &prefix)
+            && !groups.get("mcp").is_some_and(|v| v.iter().any(|n| n.starts_with(&prefix)))
+        {
+            groups.entry("mcp").or_default().push(format!("{prefix}*"));
+        }
+    }
     if !groups.is_empty() {
         tools.push_str(
             "\n# More tools\nThese are not loaded at first. Load them with tool_search before calling them, all that \

@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use `mcp login NAME` and `mcp logout NAME` for a single session on a local daemon.
+- MCP servers connect in the background. Check progress in `mcp list` or `/mcp`.
 - Personal and project Markdown rules can apply to matching files.
 - Optional model rates for cost estimates in usage, chat and the dashboard.
   Schema 15 distinguishes cache writes and incomplete measurements.

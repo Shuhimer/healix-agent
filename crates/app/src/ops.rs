@@ -99,6 +99,16 @@ pub fn mcp_list(v: &Value) -> String {
             s["error"] = healix_client::in_words(view::screen(), e, &s["error_say"]).into();
         }
     }
+    for s in v.as_array_mut().into_iter().flatten() {
+        let key = match s["state"].as_str() {
+            Some("connecting") => "ops.mcp_connecting",
+            Some("login_required") => "ops.mcp_login",
+            Some("connected") => "ops.mcp_connected",
+            Some("failed") => "ops.mcp_failed",
+            _ => continue,
+        };
+        s["state"] = view::t(key).into();
+    }
     let v = &v;
     let mut t = view::list(
         v,
@@ -258,7 +268,9 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
             let done = if allow { out.lang.t("ops.mcp_approved") } else { "refused".into() };
             out.done(&v, &done);
         }
-        McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!(view::t("err.mcp_local_only")),
+        McpCmd::Add { .. } | McpCmd::Remove { .. } | McpCmd::Login { .. } | McpCmd::Logout { .. } => {
+            bail!(view::t("err.mcp_local_only"))
+        }
     }
     Ok(0)
 }
