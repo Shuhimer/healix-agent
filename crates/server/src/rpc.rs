@@ -1426,13 +1426,9 @@ impl Server {
 
             "agent.list" => json!(self.rt.subagents.list()),
             "agent.get" => {
-                let a = self
-                    .rt
-                    .subagents
-                    .list()
-                    .into_iter()
-                    .find(|a| a.id == s("id"))
-                    .context(Said::new("e.no_such_subagent"))?;
+                let id = self.rt.subagents.find(s("id"))?;
+                let a = self.rt.subagents.list().into_iter().find(|a| a.id == id);
+                let a = a.context(Said::new("e.no_such_subagent"))?;
                 let mut v = json!(a);
                 v["tools"] = json!(self.rt.db.rows(
                     "SELECT tool,summary,status,duration_ms,started_at FROM tool_executions WHERE session_id=?1 ORDER BY started_at DESC LIMIT 50",
@@ -1441,7 +1437,7 @@ impl Server {
                 v
             }
             "agent.cancel" => {
-                self.rt.subagents.cancel(s("id"))?;
+                self.rt.subagents.cancel(&self.rt.subagents.find(s("id"))?)?;
                 json!({})
             }
 
@@ -1809,6 +1805,11 @@ impl Server {
         // to a plan.
         let _one = lock(&self.modes);
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        // Before anything of the request is done.
+        let raises = !p["permission"].is_null() && p["permission"] != "read_only" || p["accept_edits"] == true;
+        if raises && i.only_reads() {
+            bail!(Said::new("e.the_subagent_only_reads"));
+        }
         if self.permits_more(&i, p)? {
             self.check_control(conn, &i.id)?;
         }

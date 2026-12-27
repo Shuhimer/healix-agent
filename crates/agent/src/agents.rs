@@ -458,12 +458,17 @@ pub(crate) struct Given {
 
 impl Given {
     /// At most what `parent` has, and with a definition what that leaves.
-    pub fn new(rt: &Runtime, parent: &Session, d: Option<&Definition>) -> Result<Self> {
+    /// `read_only`: it was asked for one that never changes anything.
+    pub fn new(rt: &Runtime, parent: &Session, d: Option<&Definition>, read_only: bool) -> Result<Self> {
         let mut set = parent.settings.clone();
         if let Some(at) = set.instructions.find(ROLE) {
             set.instructions.truncate(at);
         }
-        let mut given = Given { settings: set, profile: parent.permission(), loaded: vec![], notes: vec![] };
+        // What the session above was created with is no promise about this one.
+        let read_only = read_only || parent.live().only_reads;
+        set.permission = read_only.then_some(Profile::ReadOnly);
+        let profile = set.permission.unwrap_or(parent.permission());
+        let mut given = Given { settings: set, profile, loaded: vec![], notes: vec![] };
         let Some(d) = d else { return Ok(given) };
         given.apply(rt, parent, d)?;
         Ok(given)

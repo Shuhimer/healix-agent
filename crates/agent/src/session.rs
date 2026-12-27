@@ -106,6 +106,9 @@ pub struct Live {
     pub proposing: Option<String>,
     /// The settings let `interactive` edit files without asking.
     pub auto_edits: bool,
+    /// Of a subagent that was started to only read: nothing raises its level,
+    /// nor that of those below it. See [`SessionInfo::only_reads`].
+    pub only_reads: bool,
 }
 
 /// What a session may do now, for the subagents that it has started.
@@ -118,7 +121,7 @@ pub struct Above {
 fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
     let (own, above, edits) = {
         let live = live.lock().unwrap_or_else(|e| e.into_inner());
-        if planning_counts && live.planning.load(Ordering::SeqCst) {
+        if live.only_reads || planning_counts && live.planning.load(Ordering::SeqCst) {
             return Profile::ReadOnly;
         }
         (live.permission.unwrap_or(own), live.above.clone(), live.auto_edits)
@@ -207,6 +210,11 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// Whether it is a subagent that was started to only read. That stands in
+    /// its settings, which nobody changes later, unlike `profile`.
+    pub fn only_reads(&self) -> bool {
+        self.kind == "subagent" && self.settings.permission == Some(Profile::ReadOnly)
+    }
     /// Name if it has one, otherwise a short identifier.
     pub fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.id[self.id.len().saturating_sub(8)..].to_string())

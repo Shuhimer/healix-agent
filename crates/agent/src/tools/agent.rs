@@ -1,5 +1,6 @@
 use crate::policy::{Assessment, Risk};
 use crate::steps::THIS;
+use crate::subagent::Who;
 use crate::tool::{Tool, ToolOutput, opt, s};
 use crate::ui::AgentEvent;
 use crate::{memory, runtime};
@@ -63,8 +64,8 @@ pub fn tools() -> Vec<Tool> {
         }),
         Tool::new(
             "agents", "agent_spawn",
-            "Start a subagent on an independent task. It has its own context, so give it everything it needs to know. Without wait you are told its result when it has finished; do not keep asking.",
-            json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
+            "Start a subagent on an independent task. It has its own context, so give it everything it needs to know. Without wait you are told its result when it has finished; do not keep asking. Set read_only if it must not change anything, as in a review.",
+            json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "read_only?": {"type": "boolean", "description": "Every change is denied to it, whatever its task says"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
         )
         .output("JSON status, including the result if waited for")
         .timeout(3600)
@@ -73,7 +74,8 @@ pub fn tools() -> Vec<Tool> {
             Assessment::new(Risk::R0, crate::tool::summarize("agent_spawn", a)).target(opt(a, "agent").or(opt(a, "role")).unwrap_or("general"))
         })
         .run(|a, c| async move {
-            let who = (opt(&a, "agent"), opt(&a, "role").unwrap_or("general"));
+            let role = opt(&a, "role").unwrap_or("general");
+            let who = Who { agent: opt(&a, "agent"), role, read_only: a["read_only"] == true };
             let (mut st, notes) = c.rt.subagents.spawn(&c.rt, &c.session, c.ui.clone(), who, s(&a, "task"), &c.cancel).await?;
             let mut failed = false;
             if a["wait"] == true {

@@ -243,6 +243,7 @@ impl Runtime {
         let live = Live {
             activated: self.sessions.loaded(&info.id)?,
             auto_edits: self.config.policy.auto_accept_edits,
+            only_reads: info.only_reads(),
             ..Default::default()
         };
         live.planning.store(info.planning, Relaxed);

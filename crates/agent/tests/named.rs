@@ -776,3 +776,28 @@ async fn a_memory_of_another_scope_is_not_changed() {
     // People change any.
     memory::update(&e.rt.db, &foreign, "after").unwrap();
 }
+
+#[tokio::test]
+async fn a_subagent_taken_for_a_process_is_named_as_one() {
+    let e = env(|c| {
+        let f = std::env::temp_dir().join("no script");
+        *c = Config::parse_toml("[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n", &f).unwrap();
+    });
+    let other = e.rt.create_session("chat", &e.s.workspace).unwrap();
+    let cancel = CancellationToken::new();
+    let start = async |s: &session::Session| {
+        let ui: Arc<dyn Ui> = Arc::new(QuietUi);
+        e.rt.subagents.spawn(&e.rt, s, ui, (None, "worker"), "look", &cancel).await.unwrap().0.id
+    };
+    let (own, foreign) = (start(&e.s).await, start(&other).await);
+    for tool in ["process_status", "process_output", "process_stop"] {
+        let t = e.rt.registry.get(tool, &e.s.workspace).unwrap();
+        let said = async |id: &str| t.call(json!({"id": id}), e.ctx(&e.s)).await.unwrap_err().to_string();
+        let r = said(&own).await;
+        assert!(r.contains("is a subagent") && r.contains("agent_status"), "{tool}: {r}");
+        // Nothing tells one of another session from one that there is not.
+        for id in [foreign.as_str(), "agent_zzzzzz", "proc_99"] {
+            assert_eq!(said(id).await, format!("no background process {id:?}"), "{tool}");
+        }
+    }
+}
