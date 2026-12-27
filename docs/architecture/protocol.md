@@ -123,7 +123,9 @@ ends that and leaves the files as they are.
 
 `session.update` with `planning` begins or ends planning (capability `plan`); a
 `permission` ends it as well. Of a subagent `permission` is never more than that of the
-session above it. Meanwhile a session says `planning`, `permission` is
+session above it, and one that was started to only read (`read_only` in `agent.list`,
+[ADR 72](../adr/0072-subagents-that-only-read.md)) refuses more with an error. `agent.get` and
+`agent.cancel` take the whole `id` or the end of it that only one has. Meanwhile a session says `planning`, `permission` is
 `read_only`, and `permission_after` is what applies afterwards. A plan is a question
 with `plan`: its `text`, `fingerprint`, `permission_after`, `can_accept_edits`,
 `asks_after` (whether edits are asked about after a yes, with the rules of the settings) and `limited_by` (the setting that
