@@ -604,7 +604,10 @@ impl Runtime {
             out.model = resp.model.clone();
             out.cached_tokens += resp.usage.cached;
             fresh += resp.usage.input.saturating_sub(resp.usage.cached) + resp.usage.output;
-            self.sessions.add_usage(&s.id, &resp.model, &resp.usage)?;
+            if !self.sessions.record_answer_usage(&s.id, &resp.model, &resp.usage, cancel).await? {
+                out.stop = StopKind::Cancelled;
+                return Ok(out);
+            }
             ui.event(AgentEvent::Usage {
                 model: resp.model.clone(),
                 input: out.input_tokens,

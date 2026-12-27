@@ -35,6 +35,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Session queries can read committed data while a database writer waits. Server information includes storage wait times and queue pressure.
 
+### Fixed
+
+- Brief contention when recording model usage no longer discards a completed
+  answer on the first SQLite busy timeout.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
