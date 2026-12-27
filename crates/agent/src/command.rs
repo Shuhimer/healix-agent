@@ -352,6 +352,8 @@ impl Classifier<'_> {
                 Ok(g) if g.operands.is_empty() => ask("options are not analyzed"),
                 Ok(_) => match args.iter().find(|a| !a.certain()) {
                     Some(a) => ask(&format!("{} is not known before it runs", a.text)),
+                    // `-p` makes `a` on the way of `a/../b`, wherever that is.
+                    None if args.iter().any(|a| goes_back(&a.text)) => ask("options are not analyzed"),
                     None => (Risk::R2, format!("{name}: makes directories")),
                 },
                 Err(why) => ask(&why),
@@ -643,7 +645,7 @@ impl Classifier<'_> {
     }
 
     /// One command of a script.
-    fn judge_for(&self, kind: ShellKind, c: &[Word]) -> Verdict {
+    pub fn judge_for(&self, kind: ShellKind, c: &[Word]) -> Verdict {
         match kind {
             ShellKind::PowerShell => self.cmdlet(c),
             ShellKind::Posix => self.judge(c),
@@ -795,6 +797,11 @@ impl Classifier<'_> {
 }
 
 /// Whether `sort` may write: in `cmd` its option `/o` names a file.
+/// Whether a path goes up again behind a directory that it named.
+fn goes_back(path: &str) -> bool {
+    path.split('/').filter(|p| !matches!(*p, "" | ".")).skip_while(|p| *p == "..").any(|p| p == "..")
+}
+
 fn sorts_into(commands: &[Vec<Word>]) -> bool {
     commands.iter().any(|c| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/')))
 }

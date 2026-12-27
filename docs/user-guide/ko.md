@@ -613,7 +613,7 @@ healix --json run "실패하는 테스트를 알려줘" | jq -r .result
 
 터미널이 없으면 승인할 사람이 없으므로 승인이 필요한 작업은 거절되고, 모델에는 사람이
 거절한 것이 아니라고 알립니다. 필요한 작업은 `permissions.allow` 규칙,
-`--permission auto`, 미리 승인으로 먼저 허용해 두세요.
+`permissions`의 `"defaultMode": "auto"`, 미리 승인으로 먼저 허용해 두세요.
 
 모델이 다 했다고 답해도 남은 일이 있을 수 있습니다. 그래서 `healix run`, `task show`,
 `task wait`와 종료 알림은 끝나지 않은 단계와 아직 승인을 기다리는 요청의 수를 따로 보여

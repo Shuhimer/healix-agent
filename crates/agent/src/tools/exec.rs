@@ -1,8 +1,9 @@
 use super::named::{Named, named};
-use crate::command::{Classifier, Script, Word};
+use crate::command::{Classifier, Script, Word, base_name};
 use crate::policy::{Assessment, Risk};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
 use anyhow::{Context, Result};
+use healix_platform::shell::ShellKind;
 use healix_platform::{ExecOutput, ExecSpec, Shell};
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -40,6 +41,7 @@ pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<Stri
         || !program.contains(char::is_whitespace)
         // To look there is for the policy to decide.
         || healix_platform::paths::is_remote(program)
+        || opt(a, "cwd").is_some_and(healix_platform::paths::is_remote)
     {
         return None;
     }
@@ -101,6 +103,11 @@ fn assess(
     if risk == Risk::R2 {
         let own = classifier(c);
         a.writes = n.makes.into_iter().filter(|m| !own.has_rule(&read.commands[m.0])).map(|m| m.1).collect();
+        let kind = read.kind.unwrap_or(ShellKind::Posix);
+        a.elsewhere = read.commands.iter().any(|c| {
+            let makes = c.first().is_some_and(|p| base_name(&p.text) == "mkdir") && !own.has_rule(c);
+            !makes && own.judge_for(kind, c).0 > Risk::R1
+        });
     }
     a
 }

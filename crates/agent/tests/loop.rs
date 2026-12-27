@@ -669,3 +669,22 @@ async fn going_back_forgets_what_was_read_for_good() {
     let r = e.results(&again);
     assert!(r.last().unwrap().contains("was not read in this session"), "{r:?}");
 }
+
+/// Whether a file is there is not told where the policy refuses the call.
+#[tokio::test]
+async fn what_is_denied_is_not_looked_for() {
+    let e = env_with(
+        json!([
+            {"step": 0, "tool_calls": [
+                call("exec", json!({"program": "x y/../there"})), call("exec", json!({"program": "x y/../nothing"}))]},
+            {"step": 1, "text": "done"}
+        ]),
+        Approval::Once,
+        |c| c.policy.profile = healix_core::config::Profile::ReadOnly,
+    );
+    std::fs::create_dir_all(e.ws().join("x y")).unwrap();
+    std::fs::write(e.ws().join("there"), "").unwrap();
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r.iter().all(|r| r.starts_with("DENIED by policy")), "{r:?}");
+}

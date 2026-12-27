@@ -1854,7 +1854,8 @@
     "evidence": [
       "Found with 0.1.5 and free models of OpenRouter on Linux, 2026-12-26",
       "Linux 6.18 x86_64 container, 2026-12-27: before the change on 243c146 three tests of named.rs, two of loop.rs and the three of alone.rs failed; after it they pass",
-      "The stored call of 8,563 bytes that had asked was judged again with the new code and the same rule: allowed"
+      "The stored call of 8,563 bytes that had asked was judged again with the new code and the same rule: allowed",
+      "A review found that mkdir -p a/../b made a outside the workspace unasked; the three tests that were added for its findings failed before the correction and pass now"
     ]
   }
 ]

@@ -179,14 +179,17 @@ pub struct Seen {
     /// First and last line of what was shown, in order and apart.
     parts: Vec<(usize, usize)>,
     total: usize,
+    /// When, in milliseconds.
+    #[serde(default)]
+    at: u64,
 }
 impl Seen {
     pub fn whole(hash: String) -> Self {
-        Self { hash, ..Default::default() }
+        Self { hash, at: millis(), ..Default::default() }
     }
     /// Of a file that has other lines now than those that were shown.
     pub fn partly(hash: String, total: usize) -> Self {
-        Self { hash, parts: vec![], total }
+        Self { hash, parts: vec![], total, at: millis() }
     }
     pub fn is(&self, text: &str) -> bool {
         self.hash == sha256_hex(text)
@@ -204,6 +207,7 @@ impl Seen {
         out
     }
     fn add(&mut self, part: (usize, usize)) {
+        self.at = millis();
         self.parts.push(part);
         self.parts.sort_unstable();
         let mut out: Vec<(usize, usize)> = vec![];
@@ -217,14 +221,21 @@ impl Seen {
     }
 }
 
+fn millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
 /// More files are not kept over a restart. It is stored with every step.
 const MAX_KEPT: usize = 500;
+/// Of a file that was read in more pieces nothing is kept.
+const MAX_PARTS: usize = 50;
 
 /// What a session has seen, for the process that continues it. The content is
 /// compared again then, so nothing that changed meanwhile is overwritten.
 pub(crate) fn stored(seen: &HashMap<PathBuf, Seen>) -> Value {
-    let mut all: Vec<_> = seen.iter().filter_map(|(p, s)| Some((p.to_str()?, s))).collect();
-    all.sort_unstable_by_key(|(p, _)| *p);
+    let some = seen.iter().filter(|(_, s)| s.parts.len() <= MAX_PARTS);
+    let mut all: Vec<_> = some.filter_map(|(p, s)| Some((p.to_str()?, s))).collect();
+    all.sort_unstable_by_key(|(p, s)| (std::cmp::Reverse(s.at), *p));
     all.truncate(MAX_KEPT);
     json!(all.into_iter().collect::<BTreeMap<_, _>>())
 }
@@ -274,7 +285,7 @@ impl Page {
 
     /// Remember what was shown, together with earlier parts of the same state.
     pub fn seen(&self, before: Option<&Seen>, (first, last): (usize, usize)) -> Seen {
-        let new = || Seen { hash: self.hash.clone(), parts: vec![], total: self.total };
+        let new = || Seen::partly(self.hash.clone(), self.total);
         let mut s = before.filter(|s| s.hash == self.hash).cloned().unwrap_or_else(new);
         let mut from = first;
         for &n in self.cut.iter().filter(|n| (first..=last).contains(*n)) {
@@ -287,5 +298,21 @@ impl Page {
             s.add((from, last));
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_files_are_kept() {
+        let at = |at| Seen { at, ..Seen::whole("h".into()) };
+        let mut seen: HashMap<_, _> = (0..600).map(|n| (PathBuf::from(format!("/{n:03}")), at(n))).collect();
+        let parts = (0..60).map(|n| (n * 2 + 1, n * 2 + 1)).collect();
+        seen.insert("/pieces".into(), Seen { parts, ..at(1000) });
+        let kept = stored(&seen);
+        assert_eq!(kept.as_object().unwrap().len(), MAX_KEPT);
+        assert!(kept["/599"].is_object() && kept["/099"].is_null() && kept["/pieces"].is_null());
     }
 }

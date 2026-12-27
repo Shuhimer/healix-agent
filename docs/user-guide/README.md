@@ -369,7 +369,7 @@ Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 
 Without a terminal nobody can approve, so what needs approval is refused, and the model
 is told that no person decided it. Allow what the work needs before: with a rule in
-`permissions.allow`, `--permission auto`, or [approval in advance](#approval-in-advance).
+`permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
 
 A model may say that everything is done when it is not. `healix run`, `task show`,
 `task wait` and the notification at the end therefore name steps that are not finished and

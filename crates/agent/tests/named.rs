@@ -826,6 +826,10 @@ fn making_a_directory_is_judged_like_writing_a_file() {
         "mkdir --context=x a",
         "mkdir ../a",
         "mkdir -p a/../../b",
+        // The way there is made as well.
+        "mkdir -p a/../b",
+        "mkdir -p ../new/../work/x",
+        "mkdir -p {a,../new/../b}",
         "mkdir ~/a",
         "mkdir /tmp/healix-never",
         "mkdir out/a",
@@ -873,6 +877,18 @@ fn rules_hold_for_a_directory_that_is_made() {
     assert_eq!(with(&[], &[], &["Edit(secret/**)"], true).shell("mkdir secret/a"), Refused);
     assert_eq!(with(&[], &[], &[], true).shell("mkdir a"), Runs, "edits are accepted");
     assert_eq!(with(&[], &[], &[], true).shell("nohup ls && mkdir a"), Asks, "that writes another file");
+    // One directory that is judged does not speak for another that is not.
+    let fixed = healix_core::config::CommandRule {
+        program: "mkdir".into(),
+        args: vec!["../b".into()],
+        any_args: false,
+        risk: "R2".into(),
+    };
+    let e = env(|c| {
+        c.policy.auto_accept_edits = true;
+        c.policy.commands.push(fixed);
+    });
+    assert_eq!((e.shell("mkdir ../b"), e.shell("mkdir a && mkdir ../b")), (Asks, Asks));
     // A class that the operator gave stays what it was.
     let rule = |risk: &str| healix_core::config::CommandRule {
         program: "mkdir".into(),

@@ -1,5 +1,4 @@
 //! The authority on what may run. The model proposes; this module decides.
-use crate::command::base_name;
 use crate::rules::{self, Rules};
 use crate::sandbox::Sandbox;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -57,6 +56,8 @@ pub struct Assessment {
     pub mutates: bool,
     pub reads: Vec<PathBuf>,
     pub writes: Vec<PathBuf>,
+    /// A command changes more than `writes` says.
+    pub elsewhere: bool,
     /// One line for prompts and logs.
     pub summary: String,
     pub reason: String,
@@ -80,11 +81,9 @@ pub struct Assessment {
 }
 
 impl Assessment {
-    /// Whether all that it changes are the files in `writes`. Of commands only
-    /// `mkdir` says where; others of its class write something else.
+    /// Whether all that it changes are the files in `writes`.
     fn only_writes_files(&self) -> bool {
-        !self.writes.is_empty()
-            && self.commands.iter().all(|(r, c)| *r <= Risk::R1 || c.first().is_some_and(|p| base_name(p) == "mkdir"))
+        !self.writes.is_empty() && !self.elsewhere
     }
     pub fn new(risk: Risk, summary: impl Into<String>) -> Self {
         Self {
@@ -92,6 +91,7 @@ impl Assessment {
             mutates: risk >= Risk::R2,
             reads: vec![],
             writes: vec![],
+            elsewhere: false,
             summary: summary.into(),
             reason: String::new(),
             scope: None,

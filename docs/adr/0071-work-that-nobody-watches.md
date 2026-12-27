@@ -18,13 +18,15 @@ have helped it on:
 ## Decision
 
 **Making a directory is judged by its place, like writing a file.** `mkdir` is R2 if every word is certain and the
-only options are `-p` and `-v`. Its directories count as files that are written, so the policy asks about what is
+only options are `-p` and `-v`. A path that goes up again behind a directory (`a/../b`) stays R3, because `-p` makes `a`
+too. Its directories count as files that are written, so the policy asks about what is
 outside the workspace, also by a link, about `.git` and about protected files. Behind another program (`nice mkdir`),
 in PowerShell and in `cmd` it stays R3. The principle of [ADR 59](0059-how-commands-are-classed.md) stays. A class
 that an operator gave to `mkdir` counts instead of all this.
 
 **What cannot start is refused before anybody is asked.** This is only for a `program` with a blank in it that is not
-there, neither as a path nor in `PATH`. If the call sets its own `PATH`, nothing is checked.
+there, neither as a path nor in `PATH`, and only if the policy does not deny the call anyway, so that a denial does not
+tell which files exist. If the call sets its own `PATH`, nothing is checked.
 
 **A client that has nobody says so.** It adds `nobody` to its refusal. The model then hears that no person decided, that
 other ways to the same are refused as well, and to go on with other work or to report at the end. The refusal itself stays,
@@ -34,8 +36,8 @@ and `nobody` cannot approve.
 for a task that has ended. They change no state and start nothing. So a step that is finished later is not
 counted any more.
 
-**What a session has read is part of its checkpoint.** It holds the hash of the content, or of the parts, for at most 500
-files, not the content. Before a file is changed the hash is compared as before. Going back in the conversation removes it.
+**What a session has read is part of its checkpoint.** It holds the hash of the content, or of the parts, for the 500 files that
+were read last, not the content. Before a file is changed the hash is compared as before. Going back in the conversation removes it.
 
 **A long word asks only if it can be a path.** Above 4,096 bytes it cannot be one if a part between two `/` has more than
 1,024 bytes and no part is `..`. Then a rule that allows the command counts. A pattern, and everything on Windows, still asks.

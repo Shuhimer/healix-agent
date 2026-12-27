@@ -906,9 +906,6 @@ impl Runtime {
             return fail(call, m);
         }
         let ctx = self.ctx(s, ui, cancel, &call);
-        if let Some(m) = crate::tools::exec::no_such_program(&tool.name, &call.arguments, &ctx) {
-            return fail(call, m);
-        }
         let a = tool.assessment(&call.arguments, &ctx);
         let summary = redact(&a.summary);
         let exec_id = new_id("exe");
@@ -932,6 +929,13 @@ impl Runtime {
         };
         // Asked anew each time, because the answer may change meanwhile.
         let judge = || self.judge(s, &tool, &a);
+        // What is denied must not tell whether a file is there.
+        if self.tool_allowed(s, &tool.name)
+            && !matches!(judge(), Decision::Deny { .. })
+            && let Some(m) = crate::tools::exec::no_such_program(&tool.name, &call.arguments, &ctx)
+        {
+            return fail(call, m);
+        }
         let (mut by_hook, mut granted);
         let mut waits = None;
         let denied = loop {
