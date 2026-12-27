@@ -415,7 +415,8 @@ impl ProviderError {
         let detail = said.map(|m| m.as_str().map_or_else(|| m.to_string(), String::from)).unwrap_or(body);
         let detail = healix_core::redact::redact(&healix_core::text::truncate_middle(&detail, 600).0);
         let message = format!("HTTP {status}: {}", reason::told(&detail, error.as_ref().unwrap_or(&Value::Null)));
-        // The reason behind it is only for people: it decides nothing.
+        // The reason that was added is only for people. Without a `message` the
+        // whole error decides, as it always did.
         let lower = detail.to_lowercase();
         match status {
             401 | 403 => Self::Auth(message),

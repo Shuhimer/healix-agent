@@ -43,7 +43,8 @@ Making every subagent with a low profile permanent. One that began while its ses
 definition says `plan`, can be raised by a person as before, up to what its session has.
 
 The stricter rules of planning, which also deny what leaves something behind. A subagent that only reads may do what
-a `read_only` session may: note a memory, or stop a process that it started itself.
+a `read_only` session may: note a memory, send a notification, record an incident, make a monitor whose check only reads or
+a schedule that only reports, and stop a process that it started itself. Such a monitor or schedule has no more rights than it.
 
 ## Consequences
 

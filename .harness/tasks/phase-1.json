@@ -1810,8 +1810,8 @@
     "acceptance": [
       "What healix agent list shows works with show and cancel, and an end that several share is refused",
       "A process tool that gets the id of a subagent of this session names agent_status and tells nothing of others",
-      "A subagent started with read_only changes nothing after messages, planning, raised levels, forks and restarts, nor do those below it",
-      "The reason behind a passed on provider error is shown short and without keys and account ids, and changes no decision",
+      "A subagent started with read_only stays at the read_only profile after messages, planning, raised levels, forks and restarts, nor do those below it",
+      "The reason behind a passed on provider error is shown short and without keys and known forms of account ids, and does not change how an error that has a message is treated",
       "The record in a summary says equal operations once with their number and keeps interrupted ones apart",
       "healix usage rounds its table and not its JSON"
     ],

@@ -74,7 +74,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "agents", "agent_spawn",
             "Start a subagent on an independent task. It has its own context, so give it everything it needs to know. Without wait you are told its result when it has finished; do not keep asking. Set read_only if it must not change anything, as in a review.",
-            json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "read_only?": {"type": "boolean", "description": "Every change is denied to it, whatever its task says"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
+            json!({"task": {"type": "string", "minLength": 1}, "agent?": {"type": "string", "description": "Name of one from the list of subagents in your instructions, if one fits"}, "role?": {"type": "string", "description": "Otherwise a short name of its job, e.g. database analysis"}, "read_only?": {"type": "boolean", "description": "It cannot change files or systems, whatever its task says"}, "wait?": {"type": "boolean", "description": "Wait for the result"}}),
         )
         .output("JSON status, including the result if waited for")
         .timeout(3600)
