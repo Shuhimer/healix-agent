@@ -128,6 +128,8 @@ pub fn tools() -> Vec<Tool> {
             let mut found = vec![];
             // Several exact names may be requested at once.
             for q in s(&a, "query").split(',') {
+                c.rt.mcp.wait_for(&c.rt, &c.session, q, &c.cancel).await?;
+                let q=q.trim().strip_suffix('*').filter(|p|p.starts_with("mcp__") && p.ends_with("__")).unwrap_or(q);
                 let hits = c.rt.registry.search(q, 6, &c.session.workspace);
                 let exact = hits.first().filter(|t| t.name == q.trim().to_lowercase()).cloned();
                 found.extend(exact.map_or(hits, |t| vec![t]));

@@ -24,6 +24,7 @@ globset.workspace = true
 ignore.workspace = true
 jsonschema.workspace = true
 regex.workspace = true
+http.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
