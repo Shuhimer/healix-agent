@@ -407,12 +407,11 @@ jq -r '"\(.model.display_name) in \(.workspace.current_dir) \(.context_window.us
 | `model` | `id`, `display_name` |
 | `workspace` | `current_dir`, `project_dir`, `added_dirs` |
 | `context_window` | `used_percentage` and `remaining_percentage` (`null` before the first answer), `context_window_size`, `total_input_tokens`, `total_output_tokens` |
-| `cost` | only `total_duration_ms` |
+| `cost` | `total_duration_ms` and [`total_cost_usd`](#cost-estimates) when known |
 | `remote` | `name`, if the session is on another computer |
 | `healix` | `permission`, `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens`; `steps` with `done`, `total` and `current`, if there are any |
 
-Other fields of Claude Code are missing or `null`, above all `cost.total_cost_usd`:
-prices are not known here. Colors are kept, everything else that controls a
+Other fields of Claude Code are missing or `null`. Colors are kept, everything else that controls a
 terminal is removed, links too. Up to five lines are shown. The program has five
 seconds. If it fails, its lines disappear and the reason is said once. Only your
 own file can name it, not one of a project, and `disableAllHooks` switches it off.
@@ -827,3 +826,62 @@ See [installation](../installation/README.md#updates).
 | `mode` | `"ask"` | `ask`: say that there is a new version and ask whether to install it. `auto`: install it when the program ends. `notify`: only say that there is one. `off`: do not look. |
 | `minimum_version` | `""` | Never install an older version than this. `minimumVersion` sets it too. |
 
+
+## Rules for files
+
+Put Markdown files under `.claude/rules/` in a project or `~/.claude/rules/`
+for all projects. An absolute `CLAUDE_CONFIG_DIR` replaces `~/.claude`.
+Subfolders work. Linked directories are skipped. Project links to files outside
+the project need the same approval as imported instructions. Policy and size
+limits still apply. Instructions cannot grant permissions.
+
+Without `paths` the rules are loaded with the directory's instructions. To
+scope a rule, start its file with a list like this or a comma-separated string.
+
+```markdown
+---
+paths:
+  - 'src/**/*.{ts,tsx}'
+  - '*.css'
+---
+Check keyboard navigation after changing the interface.
+```
+
+Project patterns start at the directory containing `.claude`. Personal patterns
+start at the workspace. A basename matches anywhere, a leading slash anchors
+it to the base. A successful read, write or edit with a file tool appends a
+matching rule once. Compaction preserves it. Shell commands do not trigger it.
+Check `/memory` or `/context` for active files.
+
+## Cost estimates
+
+Set rates only for models you want to price. This example uses invented
+numbers per million tokens. Use the exact provider and model from `healix usage`.
+
+```json
+{
+  "healix": {
+    "prices": {
+      "local/example": {
+        "currency": "USD",
+        "input": 1,
+        "cache_read": 0.25,
+        "cache_write": 1.5,
+        "output": 3
+      }
+    }
+  }
+}
+```
+
+Restart the daemon after editing settings. Current rates also reprice historical
+measurements. Estimates count fresh input, cache reads, cache writes and output
+separately. A service that omits cache details has its input counted as fresh.
+Pre-upgrade rows and answers without complete usage are marked unknown and
+excluded. A missing price is shown explicitly. No prices are built in or fetched.
+
+`healix usage` and `healix usage --json` show daily model rows. Host details in
+the dashboard show recent rows. `/context` includes the session, its subagents,
+summaries and titles. Currency totals stay separate. Only complete estimates
+in USD set `cost.total_cost_usd`. Estimates cover recorded answers, so a service
+bill can differ, for example after a failed connection.

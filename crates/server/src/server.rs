@@ -647,7 +647,9 @@ impl Server {
     /// One line of the session list. Contains no conversation content except
     /// the titles of the session and of its current step.
     pub fn summary(&self, s: &SessionInfo) -> Result<Value> {
-        Ok(self.summaries(std::slice::from_ref(s))?.remove(0))
+        let mut v = self.summaries(std::slice::from_ref(s))?.remove(0);
+        v["cost"] = json!(self.session_cost(&s.id)?);
+        Ok(v)
     }
 
     pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {

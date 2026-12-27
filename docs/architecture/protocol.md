@@ -77,6 +77,13 @@ it is not asked about, but what the policy forbids stays forbidden. Its output
 comes as the event `shell.completed`. These need the capabilities `mcp`,
 `shell`, `undo` and `commands`.
 
+The optional capability `mcp.oauth` advertises three operator methods.
+`mcp.oauth.login` takes `name`, `session`, optional `client_id` and returns
+`address`. `mcp.oauth.complete` takes the same name and session and a one-use
+`callback`. `mcp.oauth.logout` takes the name. Use a request ID and a single
+connection. These requests are ephemeral and never replayed. No token crosses
+the link. `mcp.list` also reports `connecting` and `login_required`.
+
 `hooks.list` gives the `hooks` for a directory, each with its `source` and `state`
 (`active`, `unapproved`, `changed`, `refused`, `off`, `invalid`), and under `project` the
 `fingerprint` of those that the project proposes and the files that count for it.
@@ -263,3 +270,13 @@ session; others watch, and may take control only by asking for it explicitly.
 New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
+
+### Cost estimates
+
+`session.context`, `session.get`, the session on attach and each row of
+`daemon.snapshot.usage` may include `cost`. Its `amounts` maps currency codes
+to numeric estimates. `unknown` counts responses missing complete metering
+and `unpriced` counts metered responses missing a rate. Session totals include
+subagents. Daily model rows count each answer once. An absent field means
+that the daemon cannot provide this estimate. Active Markdown rules appear
+in the existing instruction list.

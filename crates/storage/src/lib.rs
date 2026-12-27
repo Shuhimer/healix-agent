@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/012_schedule_sessions.sql"),
     include_str!("migrations/013_transcripts.sql"),
     include_str!("migrations/014_unattended.sql"),
+    include_str!("migrations/015_metered_usage.sql"),
 ];
 
 /// Clones share a writer and a small pool of WAL readers.

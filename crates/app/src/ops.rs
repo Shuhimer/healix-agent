@@ -101,6 +101,16 @@ pub fn mcp_list(v: &Value) -> String {
             s["error"] = healix_client::in_words(view::screen(), e, &s["error_say"]).into();
         }
     }
+    for s in v.as_array_mut().into_iter().flatten() {
+        let key = match s["state"].as_str() {
+            Some("connecting") => "ops.mcp_connecting",
+            Some("login_required") => "ops.mcp_login",
+            Some("connected") => "ops.mcp_connected",
+            Some("failed") => "ops.mcp_failed",
+            _ => continue,
+        };
+        s["state"] = view::t(key).into();
+    }
     let v = &v;
     let mut t = view::list(
         v,
@@ -260,7 +270,9 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
             let done = if allow { out.lang.t("ops.mcp_approved") } else { "refused".into() };
             out.done(&v, &done);
         }
-        McpCmd::Add { .. } | McpCmd::Remove { .. } => bail!(view::t("err.mcp_local_only")),
+        McpCmd::Add { .. } | McpCmd::Remove { .. } | McpCmd::Login { .. } | McpCmd::Logout { .. } => {
+            bail!(view::t("err.mcp_local_only"))
+        }
     }
     Ok(0)
 }
@@ -1107,6 +1119,10 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         Op::Usage => {
             let v = link.get("daemon.snapshot", json!({"tasks": 0})).await?;
             out.put(&json!({"usage": v["usage"], "providers": v["providers"]}), |v| {
+                let mut daily = v["usage"].clone();
+                for row in daily.as_array_mut().into_iter().flatten() {
+                    row["estimate"] = json!(healix_core::cost::display(&row["cost"], out.lang));
+                }
                 let models: Vec<Value> = v["providers"]
                     .as_array()
                     .into_iter()
@@ -1128,14 +1144,15 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                 format!(
                     "{}\n\n{}",
                     view::list(
-                        &v["usage"],
+                        &daily,
                         &[
                             ("day", "DAY"),
                             ("model", "MODEL"),
                             ("requests", "REQUESTS"),
                             ("input", "TOKENS IN"),
                             ("cached", "FROM CACHE"),
-                            ("output", "TOKENS OUT")
+                            ("output", "TOKENS OUT"),
+                            ("estimate", &out.lang.t("dash.col.cost"))
                         ]
                     ),
                     view::list(
