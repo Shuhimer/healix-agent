@@ -17,6 +17,8 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/ops/src/pressure.rs::pressure_needs_a_valid_sample_and_resumes_after_recovery",
+      "crates/storage/tests/maintenance.rs::interrupted_prune_commits_only_complete_batches_and_resumes",
       "crates/ops/tests/engine.rs::a_due_time_is_claimed_with_its_run_or_not_at_all",
       "crates/ops/tests/engine.rs::lines_read_together_are_recorded_together_or_read_again",
       "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report",

@@ -195,21 +195,26 @@ impl Db {
         use healix_core::i18n::{Said, screen};
         use std::io::{ErrorKind, Write};
 
-        self.tx(|c| {
-            // Advance even past failures. Only try each stream once per pass.
-            let mut next =
-                c.prepare("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
-            let mut cursor = String::new();
-            let current =
-                c.query_row("SELECT generation FROM transcript_config", [], |r| r.get::<_, String>(0)).optional()?;
-            let dir = root(&self.path);
-            while let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? {
+        // A session id may be reused between batches. Never separate the
+        // reuse check from unlink, but release the writer after each file.
+        let mut cursor = String::new();
+        let dir = root(&self.path);
+        loop {
+            let mut warning = None;
+            let more = self.tx(|c| {
+                let mut next =
+                    c.prepare_cached("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
+                let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? else {
+                    return Ok(false);
+                };
                 cursor = stream;
                 let (id, session) = cursor.split_once('/').context("invalid stream identifier")?;
-                let reused = current.as_deref() == Some(id)
-                    && c.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [session], |r| {
-                        r.get::<_, bool>(0)
-                    })?;
+                let reused: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM transcript_config WHERE generation=?1)
+                     AND EXISTS(SELECT 1 FROM sessions WHERE id=?2)",
+                    params![id, session],
+                    |r| r.get(0),
+                )?;
                 if !reused {
                     let file = transcript::path(&dir, &cursor);
                     let result = match dir.symlink_metadata() {
@@ -223,17 +228,24 @@ impl Db {
                     if let Err(e) = result
                         && e.kind() != ErrorKind::NotFound
                     {
-                        let name = file.file_name().unwrap_or_default().to_string_lossy();
-                        let warning =
-                            screen().tf("e.transcript_cleanup_deferred", &[("file", &name), ("error", &e.to_string())]);
-                        let _ = writeln!(std::io::stderr(), "{warning}");
-                        continue;
+                        warning = Some((file, e));
+                        return Ok(true);
                     }
                 }
                 c.execute("DELETE FROM transcript_cleanup WHERE stream=?1", [&cursor])?;
+                Ok(true)
+            })?;
+            if !more {
+                return Ok(());
             }
-            Ok(())
-        })
+            if let Some((file, e)) = warning {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                let warning =
+                    screen().tf("e.transcript_cleanup_deferred", &[("file", &name), ("error", &e.to_string())]);
+                let _ = writeln!(std::io::stderr(), "{warning}");
+            }
+            std::thread::yield_now();
+        }
     }
 }
 
