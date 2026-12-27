@@ -2,6 +2,7 @@
 //! locks, retention, backup and integrity checks.
 //!
 //! Domain queries live next to their domain logic and go through [`Db::with`].
+mod access;
 mod hybrid;
 pub use hybrid::TranscriptMode;
 mod session_store;
@@ -35,11 +36,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/014_unattended.sql"),
 ];
 
-/// Cheap to clone. Calls are short and serialized by a mutex; several
-/// processes may use the same file because it runs in WAL mode.
+/// Clones share a writer and a small pool of WAL readers.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    access: Arc<access::Access>,
     store: Arc<dyn SessionStore>,
     path: PathBuf,
 }
@@ -72,6 +73,17 @@ impl LockedDatabase {
 
     pub fn restore(&self, from: &Path) -> Result<PathBuf> {
         Db::restore_locked(self, from)
+    }
+}
+
+// Hand off the runtime worker before a synchronous writer waits on a
+// process mutex or an external SQLite transaction.
+fn blocking_write<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
     }
 }
 
@@ -113,10 +125,12 @@ impl Db {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("the database file is unreadable or damaged; see `doctor` and `db restore`")?;
         let store = Arc::new(hybrid::Hybrid(hybrid::root(&path)));
-        let db = Self { conn: Arc::new(Mutex::new(conn)), path, store };
+        let mut db = Self { access: Default::default(), conn: Arc::new(Mutex::new(conn)), path, store };
         db.migrate(existed, owner)?;
         if db.path == Path::new(":memory:") {
             db.exec("DELETE FROM transcript_config", [])?;
+        } else {
+            db.access = Arc::new(access::Access::open(&db.path)?);
         }
         Ok(db)
     }
@@ -127,17 +141,20 @@ impl Db {
 
     /// Run a closure with the connection.
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(f(&conn)?)
+        blocking_write(|| self.access.observe(f(&self.writer()).map_err(Into::into)))
     }
 
     /// Run a closure in a write transaction, rolled back on error.
     pub fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
-        tx.commit()?;
-        Ok(out)
+        blocking_write(|| {
+            let mut conn = self.writer();
+            self.access.transaction(|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = f(&tx)?;
+                tx.commit()?;
+                Ok(out)
+            })
+        })
     }
 
     pub fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
@@ -148,19 +165,19 @@ impl Db {
     /// [`JSON_COLUMNS`] are returned parsed; all other text stays text, even
     /// if somebody's log line or answer happens to be JSON.
     pub fn rows(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Value>> {
-        self.with(|c| c.prepare_cached(sql)?.query_map(p, row_json)?.collect())
+        self.read(|c| c.prepare_cached(sql)?.query_map(p, row_json)?.collect())
     }
 
     pub fn row(&self, sql: &str, p: impl rusqlite::Params) -> Result<Option<Value>> {
-        self.with(|c| c.prepare_cached(sql)?.query_row(p, row_json).optional())
+        self.read(|c| c.prepare_cached(sql)?.query_row(p, row_json).optional())
     }
 
     pub fn count(&self, sql: &str, p: impl rusqlite::Params) -> Result<i64> {
-        self.with(|c| c.prepare_cached(sql)?.query_row(p, |r| Ok(r.get::<_, Option<i64>>(0)?.unwrap_or(0))))
+        self.read(|c| c.prepare_cached(sql)?.query_row(p, |r| Ok(r.get::<_, Option<i64>>(0)?.unwrap_or(0))))
     }
 
     pub fn schema_version(&self) -> Result<usize> {
-        self.with(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).map(|v| v as usize)
+        self.read(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))).map(|v| v as usize)
     }
 
     fn migrate(&self, existed: bool, owner: Option<&LockedDatabase>) -> Result<()> {
@@ -202,7 +219,7 @@ impl Db {
     // ---- key/value ----
 
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0)).optional())
+        self.read(|c| c.query_row("SELECT value FROM kv WHERE key=?1", [key], |r| r.get(0)).optional())
     }
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         self.exec(
@@ -320,7 +337,7 @@ impl Db {
 
     pub fn approval_status(&self, id: &str) -> Result<String> {
         self.expire_approvals()?;
-        self.with(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
+        self.read(|c| c.query_row("SELECT status FROM approvals WHERE id=?1", [id], |r| r.get(0)))
     }
 
     /// Use up the answer to this request. Each approval authorizes a single
@@ -488,7 +505,13 @@ impl Db {
         let look = || {
             let conn = Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             conn.busy_timeout(Duration::from_secs(10))?;
-            Self { conn: Arc::new(Mutex::new(conn)), store: self.store.clone(), path: self.path.clone() }.integrity()
+            Self {
+                access: Default::default(),
+                conn: Arc::new(Mutex::new(conn)),
+                store: self.store.clone(),
+                path: self.path.clone(),
+            }
+            .integrity()
         };
         // A session that is deleted meanwhile takes its files along.
         match look()? {

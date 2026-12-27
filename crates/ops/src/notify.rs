@@ -99,6 +99,7 @@ impl Ops {
         self.tell_hooks(m, &l.tf(m.title.0, &args), &body);
         let window = m.window.map_or(c.dedup_secs, |w| w.as_secs());
         let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(window as i64));
+        let mut recipients = Vec::new();
         for (name, ch) in &c.channels {
             let wanted = if m.channels.is_empty() {
                 level <= parse_severity(&ch.min_severity).unwrap_or(4)
@@ -108,19 +109,37 @@ impl Ops {
             if !ch.enabled || !wanted {
                 continue;
             }
-            if !m.dedup.is_empty()
-                && self.rt.db.count(
-                    "SELECT count(*) FROM notifications WHERE channel=?1 AND dedup_key=?2 AND created_at>?3",
-                    params![name, m.dedup, since],
-                )? > 0
-            {
-                continue;
-            }
-            self.rt.db.exec(
-                "INSERT INTO notifications(id,channel,severity,title,body,dedup_key,incident_id,next_attempt,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-                params![new_id("ntf"), name, m.severity, redact(&self.lang(ch).tf(m.title.0, &args)), body, m.dedup, m.incident, now()],
-            )?;
+            recipients.push((name, redact(&self.lang(ch).tf(m.title.0, &args))));
         }
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        // A failed delivery may be relayed immediately. Publish all its
+        // original destinations together so the relay sees the whole set.
+        let at = now();
+        self.rt.db.tx(|db| {
+            let mut insert = db.prepare_cached(
+                "INSERT INTO notifications(id,channel,severity,title,body,dedup_key,incident_id,next_attempt,created_at)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?8
+                 WHERE ?6='' OR NOT EXISTS (
+                   SELECT 1 FROM notifications WHERE channel=?2 AND dedup_key=?6 AND created_at>?9
+                 )",
+            )?;
+            for (name, title) in recipients {
+                insert.execute(params![
+                    new_id("ntf"),
+                    name,
+                    m.severity,
+                    title,
+                    body,
+                    m.dedup,
+                    m.incident,
+                    at,
+                    since
+                ])?;
+            }
+            Ok(())
+        })?;
         self.outbox.notify_one();
         Ok(())
     }

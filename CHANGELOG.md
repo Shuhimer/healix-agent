@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Session queries can read committed data while a database writer waits. Server information includes storage wait times and queue pressure.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
