@@ -36,14 +36,25 @@ async fn serve(f: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static)
                     let len = low.split("content-length: ").nth(1).and_then(|l| l.lines().next()?.trim().parse().ok());
                     let mut body = vec![0; len.unwrap_or(0)];
                     s.read_exact(&mut body).await.unwrap();
-                    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let body: Value = if low.contains("application/x-www-form-urlencoded") {
+                        let url = reqwest::Url::parse(&format!("http://localhost/?{}", String::from_utf8_lossy(&body)))
+                            .unwrap();
+                        json!(url.query_pairs().collect::<std::collections::BTreeMap<_, _>>())
+                    } else {
+                        serde_json::from_slice(&body).unwrap_or(Value::Null)
+                    };
                     let path = head.split_whitespace().nth(1).unwrap().to_string();
                     let (code, v) =
                         if head.starts_with("GET") && path == "/mcp" { (405, Value::Null) } else { f(&path, &body) };
                     log.lock().unwrap().push((path, low, body));
                     let text = if v.is_null() { String::new() } else { v.to_string() };
+                    let location = if code == 302 {
+                        format!("Location: {}\r\n", v["location"].as_str().unwrap())
+                    } else {
+                        String::new()
+                    };
                     let r = format!(
-                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                        "HTTP/1.1 {code} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
                         text.len()
                     );
                     if s.write_all(r.as_bytes()).await.is_err() {
@@ -396,4 +407,115 @@ async fn how_a_server_is_started_shows_no_secret() {
     }
     assert!(shown[0].starts_with("npx server --port 8080 --api-key "), "{shown:?}");
     assert!(shown[2].contains("h.example:8443/v1/mcp") && shown[3].contains("h.example/s/"), "{shown:?}");
+}
+
+#[tokio::test]
+async fn a_silent_mcp_server_does_not_delay_the_first_model_answer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let e = env(json!([{"text": "first answer"}]));
+    let c = McpServerConfig {
+        url: format!("http://{}/mcp", listener.local_addr().unwrap()),
+        timeout_secs: 30,
+        ..Default::default()
+    };
+    e.register(|v| v["mcp"]["sleeping"] = json!(c));
+    let deadline = Duration::from_secs(3);
+    assert_eq!(tokio::time::timeout(deadline, e.go("a", "go")).await.unwrap(), "first answer");
+    let (_s, _) = tokio::time::timeout(deadline, listener.accept()).await.unwrap().unwrap();
+    assert_eq!(e.state(&e.ws("a")).await, [("sleeping".into(), "connecting", 0)]);
+    tokio::time::timeout(deadline, e.rt.mcp.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_http_challenge_asks_for_an_explicit_login() {
+    let (base, _) = serve(|_, _| (401, json!({}))).await;
+    let e = env(json!([]));
+    let c = McpServerConfig { url: format!("{base}/mcp"), ..Default::default() };
+    e.register(|v| v["mcp"]["protected"] = json!(c));
+    let _ = e.rt.mcp.test(&e.rt, &e.ws("a"), "protected").await.unwrap_err();
+    assert_eq!(e.state(&e.ws("a")).await, [("protected".into(), "login_required", 0)]);
+}
+
+#[tokio::test]
+async fn login_binds_the_issuer_state_resource_and_session() {
+    let address = Arc::new(std::sync::OnceLock::<String>::new());
+    let a = address.clone();
+    let (base, seen) = serve(move |p, b| {
+        let issuer = a.get().unwrap();
+        match p {
+            "/.well-known/oauth-protected-resource/mcp" | "/.well-known/oauth-protected-resource" =>
+                (200, json!({"resource": format!("{issuer}/mcp"),"authorization_servers":[issuer]})),
+            "/.well-known/oauth-authorization-server" => (200,json!({"issuer": issuer, "authorization_endpoint":format!("{issuer}/authorize"),
+                "token_endpoint":format!("{issuer}/token"),"code_challenge_methods_supported":["S256"],
+                "authorization_response_iss_parameter_supported":true,"response_types_supported":["code"]})),
+            "/token" if b["grant_type"] == "refresh_token" => (400,json!({"error":"invalid_grant"})),
+            "/token" => (200,json!({"access_token":"private-access-value","refresh_token":"private-renewal-value","token_type":"Bearer",
+                "expires_in":if b["code"]=="stale" {0} else {3600}})),
+            _ => mcp(p,b)
+        }
+    }).await;
+    address.set(base.clone()).unwrap();
+    let e = env(use_tool("mcp__secure__look", json!({"q":"go"})));
+    let c = McpServerConfig { url: format!("{base}/mcp"), ..Default::default() };
+    e.register(|v| v["mcp"]["secure"] = json!(c));
+    let session = e.rt.create_session("chat", &e.ws("a")).unwrap();
+    let start = async || {
+        let url = e.rt.mcp.login(&e.rt, 7, "secure", &session.id, Some("client")).await.unwrap();
+        let u = reqwest::Url::parse(&url).unwrap();
+        let q = u.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["resource"], format!("{base}/mcp"));
+        format!("{}?state={}&iss={base}", q["redirect_uri"], q["state"])
+    };
+    let finish = async |url: String| e.rt.mcp.complete(&e.rt, 7, "secure", &session.id, &url).await;
+    assert!(finish(format!("{}&error=access_denied", start().await)).await.is_err());
+    assert!(finish(format!("{}&code=wrong", start().await.replace("state=", "state=X"))).await.is_err());
+    assert!(finish(format!("{}&code=wrong", start().await.replace(&base, "http://127.0.0.1:8"))).await.is_err());
+    assert!(!seen.lock().unwrap().iter().any(|(p, _, _)| p == "/token"));
+    let good = format!("{}&code=ok", start().await);
+    assert!(e.rt.mcp.complete(&e.rt, 8, "secure", &session.id, &good).await.is_err());
+    finish(good.clone()).await.unwrap();
+    assert!(finish(good).await.is_err());
+    let go = async || e.rt.run_turn(&session, "go", e.ui.clone(), &CancellationToken::new()).await.unwrap().text;
+    assert!(go().await.contains("found"));
+    let n = || seen.lock().unwrap().iter().filter(|(_, h, _)| h.contains("bearer private-access-value")).count();
+    assert!(n() > 0);
+    let before = n();
+    assert!(!e.go("a", "go").await.contains("found \"go\""));
+    assert_eq!(n(), before);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(p, _, b)| p == "/token" && b["resource"] == format!("{base}/mcp") && b["code_verifier"].is_string())
+    );
+    let (other, requests) = serve(mcp).await;
+    e.register(|v| v["mcp"]["secure"]["url"] = json!(format!("{other}/different")));
+    let _ = go().await;
+    assert!(!requests.lock().unwrap().iter().any(|(_, h, _)| h.contains("private-access-value")));
+    e.register(|v| v["mcp"]["secure"] = json!(c));
+    let _ = e.state(&e.ws("a")).await;
+    e.rt.mcp.logout(&e.rt, "secure").await.unwrap();
+    finish(format!("{}&code=stale", start().await)).await.unwrap();
+    let _ = go().await;
+    assert!(seen.lock().unwrap().iter().any(|(p, _, b)| p == "/token" && b["grant_type"] == "refresh_token"));
+    assert_eq!(e.state(&e.ws("a")).await[0].1, "login_required");
+    assert!(!json!(e.rt.mcp.status(&e.rt, &e.ws("a")).await).to_string().contains("private-"));
+}
+
+#[tokio::test]
+async fn oauth_discovery_never_follows_a_redirect_or_starts_a_project_server() {
+    let (target, hits) = serve(mcp).await;
+    let (base, attempts) = serve(move |_, _| (302, json!({"location":target}))).await;
+    let e = env(json!([]));
+    let s = e.rt.create_session("chat", &e.ws("a")).unwrap();
+    let url = format!("{base}/mcp");
+    let project = json!({"mcpServers":{"proposed":{"type":"http","url":url}}});
+    std::fs::write(e.ws("a").join(mcp_json::FILE), project.to_string()).unwrap();
+    assert!(e.rt.mcp.login(&e.rt, 1, "proposed", &s.id, None).await.is_err());
+    assert!(attempts.lock().unwrap().is_empty());
+    e.register(|v| v["mcp"]["own"] = json!(McpServerConfig { url, ..Default::default() }));
+    assert!(e.rt.mcp.login(&e.rt, 1, "own", &s.id, None).await.is_err());
+    assert!(!attempts.lock().unwrap().is_empty());
+    assert!(hits.lock().unwrap().is_empty());
 }

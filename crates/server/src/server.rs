@@ -37,7 +37,7 @@ pub struct Options {
 }
 
 /// How long a session lock outlives a process that died holding it.
-const LEASE: Duration = Duration::from_secs(60);
+pub(crate) const LEASE: Duration = Duration::from_secs(60);
 /// How long a disconnected client keeps control of a session.
 pub(crate) const CONTROL_GRACE: Duration = Duration::from_secs(30);
 
@@ -103,7 +103,9 @@ pub struct Server {
     pub started_at: String,
     pub(crate) me: Weak<Server>,
     pub(crate) open: Mutex<HashMap<String, Arc<Session>>>,
-    pub(crate) running: Mutex<HashMap<String, Running>>,
+    pub(crate) running: Mutex<HashMap<String, Arc<Running>>>,
+    /// Kept apart from running: a caller may hold that lock during database I/O.
+    pub(crate) watches: Arc<Mutex<Vec<Weak<Running>>>>,
     /// Sessions that nothing may start in, because their files or conversation
     /// go back or a task is about to run. Only changed while `running` is held.
     pub(crate) reserved: Mutex<HashSet<String>>,
@@ -207,6 +209,7 @@ impl Server {
             me: me.clone(),
             open: Default::default(),
             running: Default::default(),
+            watches: Default::default(),
             reserved: Default::default(),
             ends: Default::default(),
             questions: Default::default(),
@@ -237,7 +240,9 @@ impl Server {
             s.reconcile_processes()?;
             s.recover(None)?;
         }
+        Self::watch_tasks(&s.watches)?;
         s.start_ops()?;
+        tokio::spawn(s.clone().renew_sessions());
         tokio::spawn(s.clone().housekeeping());
         Ok(s)
     }
@@ -253,7 +258,6 @@ impl Server {
     }
 
     async fn housekeeping(self: Arc<Self>) {
-        let mut last_locks = chrono::Utc::now();
         let mut last_recovery = Instant::now();
         // Not before clients are answered: a disk may keep it waiting.
         if self.mode == Mode::Daemon
@@ -269,13 +273,6 @@ impl Server {
             }
             *lock(&self.beat) = Instant::now();
             let r = async {
-                // First, and whatever else fails: others take what is not
-                // renewed. The time that a computer sleeps counts for them.
-                let since = (chrono::Utc::now() - last_locks).to_std().unwrap_or(LEASE);
-                if since > LEASE / 4 {
-                    self.renew()?;
-                    last_locks = chrono::Utc::now();
-                }
                 self.dispatch().await?;
                 self.expire_control();
                 self.record_processes()?;
@@ -293,26 +290,67 @@ impl Server {
         }
     }
 
-    /// Hold on to the sessions of this process. One whose lease is gone was
-    /// held up for too long: another process may have dealt with its work.
+    /// Signal deadlines and uncertain ownership even when every executor worker
+    /// is waiting for a synchronous database call. Never wait for I/O here.
+    fn watch_tasks(watches: &Arc<Mutex<Vec<Weak<Running>>>>) -> Result<()> {
+        let watches = Arc::downgrade(watches);
+        std::thread::Builder::new().name("session-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let Some(watches) = watches.upgrade() else { return };
+                lock(&watches).retain(|weak| {
+                    let Some(r) = weak.upgrade() else { return false };
+                    r.check_time();
+                    true
+                });
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn renew_sessions(self: Arc<Self>) {
+        let mut delay = LEASE / 4;
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let me = self.clone();
+            delay = match tokio::task::spawn_blocking(move || me.renew()).await {
+                Ok(Ok(())) => LEASE / 4,
+                err => {
+                    tracing::error!("session renewal: {err:?}");
+                    Duration::from_secs(1)
+                }
+            };
+        }
+    }
+
+    /// A timed-out renewal cannot release another owner's lease. The watchdog
+    /// stops active work independently if successes have ceased for too long.
     pub(crate) fn renew(&self) -> Result<()> {
-        let mine = || {
-            let mut held: HashSet<String> = lock(&self.running).keys().cloned().collect();
-            held.extend(lock(&self.owned).iter().cloned());
-            held
-        };
-        let mut held = mine();
+        let running = lock(&self.running).clone();
+        let mut held: HashSet<String> = running.keys().cloned().collect();
+        held.extend(lock(&self.owned).iter().cloned());
         held.extend(lock(&self.reserved).iter().cloned());
-        let keep = |id: &str| self.rt.db.renew(&format!("session:{id}"), &self.owner(), LEASE);
         for id in held {
-            // Its work may have ended meanwhile, and let go of it.
-            if keep(&id)? || !mine().contains(&id) || keep(&id)? {
+            let keep = || self.rt.db.renew(&format!("session:{id}"), &self.owner(), LEASE);
+            let since = (Instant::now(), chrono::Utc::now());
+            if keep()? {
+                if let Some(r) = running.get(&id) {
+                    r.confirm(since);
+                }
+                continue;
+            }
+            // The reservation might have just claimed this session.
+            if !running.contains_key(&id) && !lock(&self.owned).contains(&id) || keep()? {
                 continue;
             }
             lock(&self.owned).remove(&id);
-            match lock(&self.running).get(&id) {
-                Some(r) => r.lost.cancel(),
-                None => tracing::warn!(session = %id, "another process has taken the session"),
+            if let Some(r) = running.get(&id) {
+                r.lose();
+            } else {
+                tracing::warn!(session = %id, "another process has taken the session");
             }
         }
         Ok(())
@@ -609,7 +647,9 @@ impl Server {
     /// One line of the session list. Contains no conversation content except
     /// the titles of the session and of its current step.
     pub fn summary(&self, s: &SessionInfo) -> Result<Value> {
-        Ok(self.summaries(std::slice::from_ref(s))?.remove(0))
+        let mut v = self.summaries(std::slice::from_ref(s))?.remove(0);
+        v["cost"] = json!(self.session_cost(&s.id)?);
+        Ok(v)
     }
 
     pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {

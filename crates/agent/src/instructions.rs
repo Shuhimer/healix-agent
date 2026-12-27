@@ -3,6 +3,7 @@
 //!
 //! A project is data. Its files may not bring in others from outside it unless
 //! the person allowed that, and nothing brings in what may not be read.
+mod claude;
 use crate::aside::beside;
 use crate::policy::normalize;
 use crate::runtime::Runtime;
@@ -209,6 +210,17 @@ impl<'a> Reader<'a> {
     /// Take in a file and what it names. `within`: where files may come from
     /// without a question; `None` if the person's own file names it.
     fn take(&mut self, p: &Path, from: Option<&str>, depth: usize, within: Option<&Path>) {
+        self.inspect(p, from, depth, within, None);
+    }
+
+    fn inspect(
+        &mut self,
+        p: &Path,
+        from: Option<&str>,
+        depth: usize,
+        within: Option<&Path>,
+        rule: Option<claude::Rule<'_>>,
+    ) {
         let mut f = File { scope: self.scope, from: from.map(String::from), state: "left", ..Default::default() };
         // The text decides, because asking the system may already contact it.
         let near = || p.starts_with(&self.rt.paths.config_dir) || self.in_project(p);
@@ -248,18 +260,28 @@ impl<'a> Reader<'a> {
         // What a file of the project says and names, the project says and
         // names, also if the person's own file led there.
         let theirs = within.is_some() || project;
-        if project && !ours(self.rt, &real, self.workspace) {
+        if (project || rule.is_some() && self.scope == "person") && !ours(self.rt, &real, self.workspace) {
             f.why = "owner";
             return self.leave(f);
         }
-        let body = match read(&real) {
-            Ok(t) if theirs => tame(&redact(&without_comments(&visible(&t)))),
-            Ok(t) => redact(&without_comments(&t)),
+        let raw = match read(&real) {
+            Ok(t) => t,
             Err(why) => {
                 f.why = why;
                 return self.leave(f);
             }
         };
+        // An explicit import of a conditional rule also respects its scope.
+        let imported_rule = || real.ancestors().any(|d| d.ends_with(".claude/rules"));
+        let rule = rule.or_else(|| (from.is_some() && imported_rule()).then_some(claude::Rule::Initial));
+        let raw = if let Some(rule) = rule {
+            let Some(t) = rule.apply(raw) else { return };
+            t
+        } else {
+            raw
+        };
+        let body =
+            if theirs { tame(&redact(&without_comments(&visible(&raw)))) } else { redact(&without_comments(&raw)) };
         let name = f.path.clone();
         let local = p.file_name().is_some_and(|n| n == LOCAL);
         let marked = |part: &str| match theirs {
@@ -386,6 +408,9 @@ pub fn person(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
     if p.exists() {
         r.take(&p, None, 0, None);
     }
+    if let Some(own) = claude::own() {
+        r.rules(&own, None);
+    }
     r.finish()
 }
 
@@ -399,6 +424,7 @@ pub fn project(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
     let mut parts = vec![];
     for d in ws.ancestors().take_while(|d| d.starts_with(&root)) {
         r.directory(d);
+        r.rules(&d.join(".claude"), Some(&within(&root, d)));
         parts.push((std::mem::take(&mut r.out), std::mem::take(&mut r.files)));
     }
     for (out, files) in parts.into_iter().rev() {
@@ -414,11 +440,16 @@ pub fn project(rt: &Runtime, workspace: &Path) -> (String, Vec<File>) {
 
 /// Of one directory of the project, named as [`below`] does.
 pub fn directory(rt: &Runtime, workspace: &Path, name: &str) -> (String, Vec<File>) {
+    if let Some(key) = name.strip_prefix(claude::PREFIX) {
+        return claude::known(rt, workspace, key).unwrap_or_default();
+    }
     let mut r = Reader::new(rt, workspace, "below", BELOW);
     let d = r.root().join(name);
     // It may have become a link since.
     if normalize(&d).starts_with(r.root()) {
         r.directory(&d);
+        let limit = within(r.root(), &d);
+        r.rules(&d.join(".claude"), Some(&limit));
     }
     r.finish()
 }
@@ -465,6 +496,10 @@ pub(crate) fn below(rt: &Runtime, workspace: &Path, used: &[String]) -> Vec<Stri
             }
         }
         found.into_iter().rev().filter(|n| !out.contains(n)).collect::<Vec<_>>().into_iter().for_each(|n| out.push(n));
+    }
+    if !used.is_empty() {
+        let scoped = claude::matching(rt, workspace, &root, &ws, used, &out);
+        out.extend(scoped);
     }
     out
 }

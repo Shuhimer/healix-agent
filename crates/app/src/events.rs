@@ -218,6 +218,16 @@ impl Printer {
                 let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
                 format!("{} {}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
             }
+            "task.failed" if p["limit_kind"].is_string() => {
+                let why = self.lang.task_limit(&s("limit_kind")).unwrap_or_else(|| s("error"));
+                let mut line = format!("‖ {why}");
+                if p["can_resume"] == true {
+                    let key = if self.live { "task.limit.chat" } else { "task.limit.command" };
+                    line.push(' ');
+                    line.push_str(&self.lang.tf(key, &[("id", &s("id"))]));
+                }
+                yellow(&line)
+            }
             "task.failed" => {
                 format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), self.lang.reason(&s("error")))
             }

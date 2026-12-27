@@ -78,6 +78,7 @@ actions! {
     Acknowledge "acknowledge" ["shift+a"];
     Resolve "resolve" [];
     Review "review" [];
+    Grants "grants" ["ctrl+g"];
     RunNow "run_now" [];
     Enable "enable" [];
     Disable "disable" [];

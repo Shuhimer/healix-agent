@@ -1,5 +1,6 @@
 //! State of the interface. Keys change it and may ask for effects; nothing in
 //! here waits for a host.
+mod grants;
 use crate::editor::Editor;
 use crate::keys::{self, Action, Hit, Keys};
 use crate::model::*;
@@ -75,6 +76,7 @@ pub enum Effect {
 pub enum Purpose {
     Details,
     Approval,
+    Grants,
     Text(String),
     Older,
 }
@@ -136,6 +138,7 @@ pub enum Modal {
         word: Option<String>,
         input: Editor,
         yes: bool,
+        scroll: u16,
     },
     Review {
         target: Ref,
@@ -162,6 +165,8 @@ pub enum Modal {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pick {
+    Grant(Box<grants::Choice>),
+    Back,
     Action(Action),
     Session(Ref),
     Filter(String),
@@ -339,6 +344,14 @@ impl Ui {
             *closed = Some(format!("{status} ({})", clean(str(&e.payload, "decided_by"))));
         }
         let gone = matches!(&u, Update::State(s) if !s.is_live());
+        if self.needs_reset(host)
+            && (gone
+                || matches!(&u,Update::Event(e) if e.kind=="grants.changed")
+                || matches!(&u,Update::Snapshot(h,_) if self.host(host).is_some_and(|old| old.server!=h.server_id || old.hello.instance_id!=h.instance_id || old.hello.role!=h.role)))
+        {
+            self.modal = None;
+            self.toast(self.t("dash.grant_refresh"), true);
+        }
         let events_only = matches!(&u, Update::Event(e) if e.kind.starts_with("message.") || e.kind == "usage");
         if let Update::Event(e) = &u
             && let Some((r, _)) = &self.detail
@@ -548,6 +561,7 @@ impl Ui {
                 }
             }
             (Purpose::Details, Err(_)) => {}
+            (Purpose::Grants, Ok(v)) => self.grants(target, &v),
             (Purpose::Approval, Ok(v)) => {
                 // Dangerous or production changes ask for the host's name.
                 let danger = str(&v, "risk") >= "R4" || self.host(&target.host).is_some_and(Host::production);
@@ -880,6 +894,18 @@ impl Ui {
             Monitors => self.go(View::Monitors),
             Incidents => self.go(View::Incidents),
             Approvals => self.go(View::Approvals),
+            Grants => {
+                if let Some(target) = self.current()
+                    && self.host(&target.host).is_some_and(Host::live)
+                {
+                    return vec![Effect::Fetch {
+                        target,
+                        method: "grant.list",
+                        params: json!({}),
+                        purpose: Purpose::Grants,
+                    }];
+                }
+            }
             Events => self.go(View::Events),
             Resources => self.go(View::Resources),
             Agents => self.go(View::Agents),
@@ -1106,6 +1132,10 @@ impl Ui {
             (Pause, Kind::Session) => {
                 Some(Effect::Call(call(if state == "paused" { "session.resume" } else { "session.pause" }, session)))
             }
+            (Pause | Retry, Kind::Task) if v["can_resume"] == true && v["limit_kind"].is_string() => {
+                let params = json!({"id": r.id, "reviewed_attempt":v["attempt"]});
+                self.confirm("dash.continue_task", &r, Effect::Call(call("task.resume", params)), false)
+            }
             (Pause, Kind::Task) => {
                 Some(Effect::Call(call(if state == "paused" { "task.resume" } else { "task.pause" }, id)))
             }
@@ -1239,6 +1269,7 @@ impl Ui {
             Priority => k(&[Kind::Task, Kind::Session]),
             Stop => k(&[Kind::Task, Kind::Session, Kind::Agent]),
             Acknowledge | Resolve => k(&[Kind::Incident]),
+            Grants => kind.is_some(),
             Review => k(&[Kind::Approval]),
             RunNow => k(&[Kind::Monitor, Kind::Schedule]),
             Enable | Disable => k(&[Kind::Monitor, Kind::Schedule, Kind::Host]),
@@ -1416,6 +1447,11 @@ impl Ui {
         ];
         let state = self.lang.word("dash.state", &rows::state(h, r.kind, &v));
         lines.push(format!("{}: {state}", self.t("dash.col.state")));
+        if r.kind == Kind::Task
+            && let Some(why) = self.lang.task_limit(str(&v, "limit_kind"))
+        {
+            lines.push(why);
+        }
         if r.kind == Kind::Session {
             let n = h.count(Kind::Task, |t| t["session"] == r.id.as_str() && !finished(str(t, "state")));
             lines.push(format!("{}: {n}", self.t("dash.unfinished")));
@@ -1434,6 +1470,7 @@ impl Ui {
             word,
             input: Editor::default(),
             yes: false,
+            scroll: 0,
         });
         None
     }
@@ -1662,6 +1699,11 @@ impl Ui {
                     let p = picks.into_iter().nth(*index);
                     self.modal = None;
                     return match p.map(|p| p.1) {
+                        Some(Pick::Back) => vec![],
+                        Some(Pick::Grant(choice)) => {
+                            self.grant_choice(*choice);
+                            vec![]
+                        }
                         Some(Pick::Action(a)) => self.act(a),
                         Some(Pick::Session(r)) => self.attach(r, Mode::Interactive).into_iter().collect(),
                         Some(Pick::Filter(f)) if f == "*finished" => {
@@ -1699,7 +1741,8 @@ impl Ui {
                 }
                 _ => {}
             },
-            Modal::Confirm { call, word, input, yes, .. } => match code {
+            Modal::Confirm { call, word, input, yes, scroll, .. } => match code {
+                KeyCode::PageUp | KeyCode::PageDown => scrolled(scroll),
                 KeyCode::Enter => {
                     let ok = match word {
                         Some(w) => input.buf.trim() == w,
@@ -1707,6 +1750,17 @@ impl Ui {
                     };
                     let call = call.clone();
                     self.modal = None;
+                    if let Effect::Call(c) = &call
+                        && c.method.starts_with("grant.")
+                        && (self.readonly
+                            || self.host(&c.target.host).is_none_or(|h| {
+                                !h.live()
+                                    || h.server != c.target.server
+                                    || h.hello.role != healix_client::Role::Operator
+                            }))
+                    {
+                        return vec![];
+                    }
                     if ok {
                         return vec![call];
                     }

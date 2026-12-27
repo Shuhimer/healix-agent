@@ -8,6 +8,7 @@ pub mod learning;
 pub mod maker;
 pub mod monitor;
 pub mod notify;
+mod pressure;
 pub mod remediate;
 pub mod report;
 pub mod schedule;
@@ -22,6 +23,7 @@ use healix_core::now;
 use healix_platform::sandbox::real;
 use healix_storage::rusqlite::params;
 pub use maker::Maker;
+use pressure::Pressure;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,6 +91,7 @@ pub struct Ops {
     stop: CancellationToken,
     /// Whether this process runs the engines.
     active: AtomicBool,
+    disk_critical: AtomicBool,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -156,6 +159,7 @@ impl Ops {
             told: Default::default(),
             stop,
             active: Default::default(),
+            disk_critical: Default::default(),
         });
         tools::register(&me);
         me
@@ -253,6 +257,10 @@ impl Ops {
         }
     }
 
+    fn disk_critical(&self) -> bool {
+        self.disk_critical.load(Ordering::Relaxed)
+    }
+
     /// Resource history, retention and escalation. Each does its part although
     /// another one cannot.
     async fn upkeep(self: Arc<Self>) -> Result<()> {
@@ -261,20 +269,41 @@ impl Ops {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // When old data is removed next. After an error it is tried sooner.
         let mut clean = Instant::now();
+        let mut pressure = Pressure::Normal;
         loop {
             tokio::select! { _ = tick.tick() => {}, _ = self.stop.cancelled() => return Ok(()) }
+            let previous = pressure;
+            pressure = previous.sample(self.rt.paths.data_dir.clone()).await;
+            self.disk_critical.store(pressure == Pressure::Critical, Ordering::Relaxed);
             if let Err(e) = self.escalate() {
                 tracing::error!("alarms that nobody takes: {e:#}");
             }
-            if Instant::now() >= clean {
-                let hours = if self.clean().await { 24 } else { 1 };
+            let conserve = pressure >= Pressure::Conserve;
+            if Instant::now() >= clean || (conserve && pressure > previous) {
+                let hours = if self.clean(conserve).await && !conserve { 24 } else { 1 };
                 clean = Instant::now() + Duration::from_secs(hours * 3600);
             }
-            let u = sampler.usage();
-            let stored = self.rt.db.exec(
-                "INSERT OR REPLACE INTO samples VALUES(?1,?2,?3,?4,?5)",
-                params![now(), u.cpu_percent, u.memory_percent, u.disk_percent, sampler.own_rss_mb() as f64],
-            );
+            if conserve {
+                continue;
+            }
+            let (next, u, rss) = tokio::task::spawn_blocking(move || {
+                let u = sampler.usage();
+                let rss = sampler.own_rss_mb();
+                (sampler, u, rss)
+            })
+            .await?;
+            sampler = next;
+            let at = now();
+            let stored = self
+                .rt
+                .db
+                .write_async(move |db| {
+                    db.exec(
+                        "INSERT OR REPLACE INTO samples VALUES(?1,?2,?3,?4,?5)",
+                        params![at, u.cpu_percent, u.memory_percent, u.disk_percent, rss as f64],
+                    )
+                })
+                .await;
             if let Err(e) = stored {
                 tracing::error!("the use of resources cannot be stored: {e:#}");
                 // Perhaps the disk is full.
@@ -285,19 +314,24 @@ impl Ops {
 
     /// Remove what is old. The files come first: they make room without needing
     /// any. True if all of it was possible.
-    async fn clean(&self) -> bool {
+    async fn clean(&self, conserve: bool) -> bool {
         let s = self.rt.config.storage.clone();
         let dir = self.rt.paths.artifacts();
         let files = tokio::task::spawn_blocking(move || quota(&dir, s.artifact_quota_mb * 1024 * 1024)).await;
         if let Err(e) = &files {
             tracing::error!("removing old artifacts: {e}");
         }
-        let old = self.rt.db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days);
+        let db = self.rt.db.clone();
+        let old = tokio::task::spawn_blocking(move || {
+            db.retention(s.event_retention_days, s.session_retention_days, s.audit_retention_days)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()));
         match &old {
             Ok(r) => tracing::info!("old records removed: {r}"),
             Err(e) => tracing::error!("removing old records: {e:#}"),
         }
-        if let Err(e) = self.learn() {
+        if !conserve && let Err(e) = self.learn() {
             tracing::warn!("learning: {e:#}");
         }
         files.is_ok() && old.is_ok()
@@ -394,15 +428,22 @@ impl Ops {
         let key = match state {
             "completed" => "notify.task_completed",
             "cancelled" => return,
+            "failed" if t["limit_kind"].is_string() => "notify.task_limited",
             _ => "notify.task_failed",
         };
         let severity = if state == "completed" { "P4" } else { "P3" };
-        let body = [text(t, "result"), text(t, "error")].join("\n");
+        let mut dedup = text(t, "id").to_string();
+        let body = if let Some(why) = self.rt.config.language.notification().task_limit(text(t, "limit_kind")) {
+            dedup = format!("{dedup}-limit-{}", t["attempt"]);
+            format!("{why}\n{}", text(t, "result"))
+        } else {
+            [text(t, "result"), text(t, "error")].join("\n")
+        };
         self.notify(notify::Message {
             severity,
             title: (key, vec![("title", text(t, "title").into()), ("session", text(t, "session_name").into())]),
             body: healix_core::text::truncate_middle(body.trim(), 1500).0,
-            dedup: text(t, "id").to_string(),
+            dedup,
             ..Default::default()
         });
     }
@@ -439,6 +480,10 @@ fn quota(dir: &std::path::Path, max: u64) {
     let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = vec![];
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(d) = dirs.pop() {
+        // The root itself may have been replaced by a link.
+        if !d.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             match e.metadata() {
                 Ok(m) if m.is_dir() => dirs.push(e.path()),

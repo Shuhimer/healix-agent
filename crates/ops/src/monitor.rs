@@ -676,6 +676,11 @@ impl Ops {
             }
             let limit = Duration::from_secs(w.spec.timeout_secs);
             let o = if let Check::Agent { prompt, cwd } = &w.spec.check {
+                // A deferred check is neither a failure nor a recovery.
+                if self.disk_critical() {
+                    rhythm.looked(began, Utc::now());
+                    continue;
+                }
                 let (p, c) = (prompt.clone(), cwd.clone());
                 tokio::select! { o = self.ask_agent(w, &p, &c) => o, _ = stop.cancelled() => return Ok(()) }
             } else {
@@ -1008,7 +1013,7 @@ impl Ops {
             return Ok(());
         }
         let title = if kind == "problem" { spec.name.clone() } else { tx::fit(message, 120) };
-        let i = self.open_incident(
+        let i = self.open_for_event(
             incident::Open {
                 title,
                 severity: spec.severity.clone(),
@@ -1020,8 +1025,8 @@ impl Ops {
                 from: self.origin(spec)?,
             },
             &format!("monitor:{}", spec.name),
+            Some(event),
         )?;
-        done("incident")?;
         let from = self.origin(spec)?;
         let id = text(&i, "id").to_string();
         // The rest takes long and must not hold up the monitor.
