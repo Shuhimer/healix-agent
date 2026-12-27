@@ -17,6 +17,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Review individual advance approvals from the dashboard. Local chat can suggest an exact permission after repeated approvals. Simple checksum and fold commands ask less often.
+
 - Retention commits in batches. Low disk space reduces background work and can defer schedules.
 
 - Live text previews and task deadlines can progress during a database stall. A task stops if its session lease cannot be confirmed.

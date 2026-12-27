@@ -648,3 +648,67 @@ fn a_loop_needs_review_before_continuing_the_same_attempt() {
     assert_eq!(c.params["reviewed_attempt"], 2);
     assert_eq!(c.params["id"], "tsk_1");
 }
+
+#[test]
+fn preapproval_is_one_item_on_the_live_operator_connection_only() {
+    for case in ["approve", "refuse", "withdraw", "readonly", "disconnect", "changed", "default"] {
+        let mut u = ui(&["local"]);
+        let mut h = hello("srv");
+        h.role = healix_client::Role::Operator;
+        h.capabilities.push("grant_item".into());
+        u.update("local", Update::State(LinkState::Connected { latency_ms: 1 }));
+        u.update("local", Update::Snapshot(h, json!({"sessions":[session("sid","my session","running")]})));
+        u.refresh(true);
+        u.readonly = case == "readonly";
+        let fetch = press(&mut u, "3 ctrl+g")
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Fetch { target, purpose, method: "grant.list", .. } => Some((target, purpose)),
+                _ => None,
+            })
+            .expect("a list on the selected host");
+        u.fetched(&fetch.0,fetch.1,Ok(json!({
+            "waiting":[{"id":"proposal","session":"sid","fingerprint":"fp","items":[
+                {"n":7,"summary":"cargo check","risk":"R3","grantable":true}]}],
+            "grants":[{"id":"grt_77","session_id":"sid","status":"active","reach":"session","summary":"cargo test","expires_at":"2030"}]
+        })));
+        let screen = shot(&mut u, 160, 34);
+        assert!(screen.contains("cargo check") && screen.contains("cargo test"), "{screen}");
+        let keys = match case {
+            "withdraw" => "down enter",
+            "refuse" => "enter down enter",
+            _ => "enter down down enter",
+        };
+        let mut effects = press(&mut u, keys);
+        if case == "disconnect" {
+            u.update("local", Update::State(LinkState::Connecting));
+        }
+        if case == "changed" {
+            u.update("local", event(10, "grants.changed", "sid", json!({})));
+        }
+        effects.extend(press(&mut u, if case == "default" { "enter" } else { "y enter" }));
+        let calls: Vec<_> =
+            effects.into_iter().filter_map(|e| if let Effect::Call(c) = e { Some(c) } else { None }).collect();
+        match case {
+            "approve" | "refuse" => {
+                assert_eq!(calls.len(), 1);
+                let c = &calls[0];
+                assert_eq!(c.method, "grant.answer");
+                assert_eq!(c.params["fingerprint"], "fp");
+                assert_eq!(c.params["id"], "proposal");
+                assert_eq!(c.params["item_only"], true);
+                if case == "approve" {
+                    assert_eq!(c.params["chosen"], json!([{"n":7,"covers":"exact"}]));
+                } else {
+                    assert_eq!(c.params["refused"], json!([7]));
+                }
+            }
+            "withdraw" => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].method, "grant.withdraw");
+                assert_eq!(calls[0].params["id"], "grt_77");
+            }
+            _ => assert!(calls.is_empty(), "{case}"),
+        }
+    }
+}

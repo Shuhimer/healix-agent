@@ -73,3 +73,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0063 | [Discover MCP tools in the background and sign in for one session](docs/adr/0063-mcp-session-login.md) |
 | 0064 | [Scoped instructions and estimates from measured usage](docs/adr/0064-rules-and-usage.md) |
 | 0065 | [Continuing after a turn limit](docs/adr/0065-turn-limits.md) |
+| 0066 | [Decide one proposal at a time](docs/adr/0066-approval-choices.md) |
