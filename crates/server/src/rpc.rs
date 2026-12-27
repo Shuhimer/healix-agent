@@ -24,6 +24,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "tasks",
     "tasks.join",
+    "tasks.limits",
     "summary",
     "events.resume",
     "snapshot",
@@ -45,6 +46,7 @@ pub const CAPABILITIES: &[&str] = &[
     "undo",
     "shell",
     "mcp",
+    "mcp.oauth",
     "hooks",
     "models",
     "files",
@@ -55,6 +57,7 @@ pub const CAPABILITIES: &[&str] = &[
     "plan",
     "images",
     "grants",
+    "grant_item",
     "session.export_pages",
 ];
 
@@ -164,6 +167,9 @@ fn access(method: &str) -> Option<Access> {
         | "mcp.decide"
         | "hooks.decide"
         | "mcp.test"
+        | "mcp.oauth.login"
+        | "mcp.oauth.complete"
+        | "mcp.oauth.logout"
         | "instruction.decide"
         | "provider.reload" => Write,
         _ => return None,
@@ -219,6 +225,7 @@ impl Checked {
 /// stored the answer: it sets something to what the request says, or finds by
 /// an id made from the request that it was done. In doubt it may not.
 fn repeatable(method: &str) -> bool {
+    // A second task.resume could spend another turn budget after a crash.
     matches!(
         method,
         "session.create"
@@ -236,7 +243,6 @@ fn repeatable(method: &str) -> bool {
             | "task.submit"
             | "task.cancel"
             | "task.pause"
-            | "task.resume"
             | "task.retry"
             | "task.priority"
             | "agent.cancel"
@@ -542,6 +548,11 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
+        // Authorization URLs and callbacks are single-use capabilities. Keep
+        // them out of the durable request journal. The CLI never retries them.
+        if method.starts_with("mcp.oauth.") {
+            return self.call(conn, method, p).await.map_err(RpcError::from);
+        }
         let turn = Turn::new(&self.inflight, id);
         let _one = turn.gate.lock().await;
         self.once(conn, method, id, p).await
@@ -567,14 +578,23 @@ impl Server {
                 Err(_) => Ok(k["response"]["result"].clone()),
             };
         }
-        let store = |response: Value| {
-            self.rt.db.exec(
-                "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
-                params![id, method, response.to_string(), now()],
-            )
+        // Keep the gate until the worker answers. In particular a delayed
+        // marker must never race a second execution of a non-repeatable job.
+        let store = |response: Value, audit: Option<(String, String, Value)>| {
+            let (id, method) = (id.to_owned(), method.to_owned());
+            self.rt.db.finish_write(move |db| {
+                db.exec(
+                    "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                    params![id, method, response.to_string(), now()],
+                )?;
+                if let Some((actor, target, detail)) = audit {
+                    db.audit(&actor, &method, &target, &detail)?;
+                }
+                Ok(())
+            })
         };
         if !repeatable(method)
-            && let Err(e) = store(json!({"started": self.instance_id}))
+            && let Err(e) = store(json!({"started": self.instance_id}), None).await
         {
             // Without a record nobody would know that it was done. Only
             // stopping the daemon must be possible with any database.
@@ -589,9 +609,9 @@ impl Server {
         };
         let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
         let what = json!({"client": conn.name, "ok": r.is_ok()});
-        let audited = || self.rt.db.audit(&format!("client:{}", conn.user), method, target, &what);
+        let audit = (format!("client:{}", conn.user), target.to_owned(), what);
         // It is done, whatever becomes of its record.
-        if let Err(e) = store(stored).and_then(|_| audited()) {
+        if let Err(e) = store(stored, Some(audit)).await {
             tracing::error!(method, "keeping the answer to a request failed: {e:#}");
         }
         r
@@ -717,7 +737,15 @@ impl Server {
         if !done {
             bail!(Said::new("e.this_request_is_no_longer_pending"));
         }
-        let a = self.resolved_approval(id)?;
+        let mut a = self.resolved_approval(id)?;
+        if yes
+            && p["suggest_rule"] == true
+            && p["remember"] != true
+            && !p["grant"].is_object()
+            && let Ok(Some(rule)) = self.offer_rule(&a, &conn.user)
+        {
+            a["suggestion"] = json!(rule);
+        }
         if yes && p["grant"].is_object() {
             self.settle_waiting(&conn.user)?;
         }
@@ -748,6 +776,7 @@ impl Server {
         let server_stop = self.stop.clone();
         // From the moment of the answer on; these cannot be read later.
         let mut lost = hub.lost(&filter);
+        let mut previews = hub.previews();
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {
@@ -761,7 +790,24 @@ impl Server {
                     }
                 };
                 let full = events.len() == batch;
-                for e in lost.among(events, full) {
+                let mut pending = lost.among(events, full).into_iter();
+                // Drain completed records first. Only a durable event or a
+                // periodic check for other processes needs another SQL read.
+                let check = tokio::time::sleep(Duration::from_secs(1));
+                tokio::pin!(check);
+                loop {
+                    let e = match pending.next() {
+                        Some(e) => e,
+                        None if full => break,
+                        None => tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return,
+                            _ = server_stop.cancelled() => return,
+                            _ = tip.changed() => break,
+                            _ = &mut check => break,
+                            e = previews.next(&filter) => e,
+                        },
+                    };
                     if e.seq > 0 {
                         after = e.seq;
                     }
@@ -775,15 +821,6 @@ impl Server {
                     if !sent {
                         return;
                     }
-                }
-                if full {
-                    continue;
-                }
-                tokio::select! {
-                    // Another process may write to the same database.
-                    _ = tokio::time::timeout(Duration::from_secs(1), tip.changed()) => {}
-                    _ = stop.cancelled() => return,
-                    _ = server_stop.cancelled() => return,
                 }
             }
         });
@@ -935,6 +972,7 @@ impl Server {
         v["safe_mode"] = json!(self.safe_mode);
         v["paused"] = json!(self.rt.policy.paused());
         v["schema"] = json!(self.rt.db.schema_version()?);
+        v["storage"] = self.rt.db.storage_stats();
         v["model"] = json!(self.rt.router.resolve("default").ok().map(|m| m.to_string()));
         v["clients"] = json!(lock(&self.conns).len());
         v["running_tasks"] = json!(lock(&self.running).len());
@@ -945,11 +983,34 @@ impl Server {
 
     /// Tokens per day and model for the last 30 days.
     fn usage(&self) -> Result<Vec<Value>> {
-        self.rt.db.rows(
-            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached FROM usage_daily
-             GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
+        let mut rows=self.rt.db.rows(
+            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached,
+             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated
+             FROM usage_daily GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
             [],
-        )
+        )?;
+        for row in &mut rows {
+            let mut cost = healix_core::cost::Cost::default();
+            cost.add(&self.rt.config.prices, row);
+            row["cost"] = json!(cost);
+        }
+        Ok(rows)
+    }
+
+    /// A fork is a new conversation, only subagent work belongs to the parent.
+    pub(crate) fn session_cost(&self, id: &str) -> Result<healix_core::cost::Cost> {
+        let mut cost = healix_core::cost::Cost::default();
+        for row in self.rt.db.rows(
+            "WITH RECURSIVE family(id) AS (
+             VALUES(?1) UNION SELECT s.id FROM sessions s JOIN family f ON f.id=s.parent_id WHERE s.kind='subagent')
+             SELECT model,sum(requests) requests,sum(metered) metered,sum(fresh) fresh,sum(cache_read) cache_read,
+             sum(cache_write) cache_write,sum(generated) generated FROM usage_daily
+             WHERE session_id IN (SELECT id FROM family) GROUP BY model",
+            [id],
+        )? {
+            cost.add(&self.rt.config.prices, &row);
+        }
+        Ok(cost)
     }
 
     async fn call(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value> {
@@ -1010,13 +1071,9 @@ impl Server {
             "session.history" => {
                 let i = session()?;
                 let before = p["before"].as_i64().unwrap_or(i64::MAX);
-                let h = self.rt.sessions.history(&i.id)?;
-                let n = limit(100, 1000);
-                let mut v: Vec<Value> = h
+                let h = self.rt.sessions.history_page(&i.id, before, limit(100, 1000))?;
+                let v: Vec<Value> = h
                     .into_iter()
-                    .rev()
-                    .filter(|(q, _)| *q < before)
-                    .take(n)
                     .map(|(q, m)| {
                         let mut m = json!(m);
                         // Provider metadata may contain private reasoning.
@@ -1024,7 +1081,6 @@ impl Server {
                         json!({"seq": q, "message": m})
                     })
                     .collect();
-                v.reverse();
                 json!(v)
             }
             "session.export" => {
@@ -1057,7 +1113,7 @@ impl Server {
                     (healix_agent::context::usage(&rt, &info, open.as_deref(), kind).ok(), files.ok())
                 });
                 let (usage, files) = look.await.unwrap_or_default();
-                json!({"instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
+                json!({"cost": self.session_cost(&i.id)?, "instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
                     "last_request_tokens": a.context_tokens, "last_request_cached": a.context_cached, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }
@@ -1360,7 +1416,9 @@ impl Server {
             }
             "task.cancel" => self.cancel_task(s("id"), &conn.user)?,
             "task.pause" => self.pause_task(s("id"))?,
-            "task.resume" => self.resume_task(s("id"))?,
+            "task.resume" => {
+                self.resume_reviewed(s("id"), p["reviewed_attempt"].as_u64(), |sid| self.check_control(conn, sid))?
+            }
             "task.retry" => self.retry_task(s("id"), p["request_id"].as_str().map(String::from))?,
             "task.priority" => {
                 self.set_priority(s("id"), serde_json::from_value::<Priority>(p["priority"].clone())?)?
@@ -1485,6 +1543,19 @@ impl Server {
             }
             "command.expand" => {
                 json!({"prompt": healix_agent::custom::expand(&self.rt, &place()?, s("name"), s("arguments"))?})
+            }
+            "mcp.oauth.login" => {
+                let address =
+                    self.rt.mcp.login(&self.rt, conn.no, s("name"), s("session"), p["client_id"].as_str()).await?;
+                json!({"address":address})
+            }
+            "mcp.oauth.complete" => {
+                self.rt.mcp.complete(&self.rt, conn.no, s("name"), s("session"), s("callback")).await?;
+                json!({"authorized":true})
+            }
+            "mcp.oauth.logout" => {
+                self.rt.mcp.logout(&self.rt, s("name")).await?;
+                json!({"authorized":false})
             }
             "mcp.list" => json!(self.rt.mcp.status(&self.rt, &place()?).await),
             "mcp.test" => json!({"tools": self.rt.mcp.test(&self.rt, &place()?, s("name")).await?}),

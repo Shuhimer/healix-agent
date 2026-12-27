@@ -1,13 +1,56 @@
 //! Stored, ordered events. A subscriber reads them from the database at its
 //! own pace, so a slow client neither loses events nor delays anybody.
+use crate::server::lock;
 use anyhow::Result;
 use healix_client::{Event, Filter};
 use healix_core::{now, redact::redact_json};
 use healix_storage::Db;
 use healix_storage::rusqlite::{ToSql, params_from_iter};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, watch};
+
+// Keep previews separate from the fallback channel for critical events.
+// A slow subscriber may miss the preview, never the stored final response.
+const PREVIEW_SLOTS: usize = 256;
+const PREVIEW_BYTES: usize = 16 * 1024;
+type ActiveAnswers = HashMap<String, Option<Arc<()>>>;
+
+#[derive(Clone)]
+struct Piece {
+    answer: Weak<()>,
+    first: bool,
+    event: Arc<Event>,
+}
+
+pub(crate) struct Previews {
+    from: broadcast::Receiver<Piece>,
+    // A subscriber joining late or falling behind must not print a suffix
+    // and then the whole answer. Only accept contiguous prefixes.
+    seen: Vec<Weak<()>>,
+}
+
+impl Previews {
+    pub(crate) async fn next(&mut self, filter: &Filter) -> Event {
+        loop {
+            match self.from.recv().await {
+                Ok(p) if p.answer.strong_count() != 0 && chosen(filter, &p.event) => {
+                    if p.first {
+                        self.seen.retain(|a| a.strong_count() != 0);
+                        self.seen.push(p.answer);
+                    } else if !self.seen.iter().any(|a| a.ptr_eq(&p.answer)) {
+                        continue;
+                    }
+                    return (*p.event).clone();
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => self.seen.clear(),
+                Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Hub {
@@ -15,6 +58,8 @@ pub struct Hub {
     tip: watch::Sender<i64>,
     /// Events that could not be stored, each with the latest number before it.
     lost: broadcast::Sender<(i64, Event)>,
+    previews: broadcast::Sender<Piece>,
+    answers: Arc<Mutex<ActiveAnswers>>,
 }
 
 /// What a subscriber gets of the events that could not be stored. They have
@@ -65,7 +110,13 @@ fn chosen(f: &Filter, e: &Event) -> bool {
 impl Hub {
     pub fn new(db: Db) -> Result<Self> {
         let tip = db.count("SELECT max(seq) FROM session_events", [])?;
-        Ok(Self { db, tip: watch::channel(tip).0, lost: broadcast::channel(1024).0 })
+        Ok(Self {
+            db,
+            tip: watch::channel(tip).0,
+            lost: broadcast::channel(1024).0,
+            previews: broadcast::channel(PREVIEW_SLOTS).0,
+            answers: Default::default(),
+        })
     }
 
     /// Store an event and wake subscribers. Secrets are masked here so that
@@ -113,8 +164,43 @@ impl Hub {
         Lost { from: self.lost.subscribe(), filter: filter.clone(), waiting: VecDeque::new() }
     }
 
+    pub(crate) fn previews(&self) -> Previews {
+        Previews { from: self.previews.subscribe(), seen: vec![] }
+    }
+
+    /// Provider callbacks must never wait for a database write. The text of
+    /// the completed answer still goes through the ordinary durable event log.
+    pub(crate) fn preview(&self, session: &str, task: &str, text: String) {
+        // A provider may deliver an entire answer in one callback.
+        if text.len() > PREVIEW_BYTES {
+            lock(&self.answers).insert(session.into(), None);
+            return;
+        }
+        let event = Event {
+            seq: 0,
+            at: now(),
+            session: session.into(),
+            task: Some(task.into()),
+            kind: "message.delta".into(),
+            payload: redact_json(&serde_json::json!({"text":text})),
+            v: 1,
+        };
+        let mut answers = lock(&self.answers);
+        let first = !answers.contains_key(session);
+        let answer = answers.entry(session.into()).or_insert_with(|| Some(Arc::new(())));
+        let Some(token) = answer else { return };
+        let _ = self.previews.send(Piece { answer: Arc::downgrade(token), first, event: Arc::new(event) });
+    }
+
+    pub(crate) fn invalidate_preview(&self, session: &str) {
+        lock(&self.answers).remove(session);
+    }
+
     /// Streamed pieces are replaced by the complete message.
     pub fn drop_deltas(&self, session: &str) {
+        // Invalidate any previews still queued before publishing a final or reset.
+        lock(&self.answers).remove(session);
+        // Also retire deltas stored by earlier versions.
         let _ = self.db.exec("DELETE FROM session_events WHERE session_id=?1 AND kind='message.delta'", [session]);
     }
 
@@ -150,7 +236,7 @@ impl Hub {
     }
 
     fn load(&self, (sql, p): (String, Vec<Box<dyn ToSql>>)) -> Result<Vec<Event>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             c.prepare_cached(&sql)?
                 .query_map(params_from_iter(p), |r| {
                     Ok(Event {
@@ -220,6 +306,68 @@ impl Hub {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn previews_need_no_database_and_never_replay_after_the_answer() {
+        let h = Hub::new(Db::memory().unwrap()).unwrap();
+        let f = Filter { session: "a".into(), ..Default::default() };
+        let mut live = h.previews();
+        let mut tip = h.watch();
+        let mut lost = h.lost(&f);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready, begun) = std::sync::mpsc::channel();
+        let db = h.db.clone();
+        let held = std::thread::spawn(move || {
+            db.tx(|_| {
+                ready.send(()).unwrap();
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                Ok(())
+            })
+        });
+        begun.recv().unwrap();
+        h.preview("b", "u", "other".into());
+        h.preview("a", "t", "password=hunter22".into());
+        let e = tokio::time::timeout(std::time::Duration::from_secs(1), live.next(&f)).await.unwrap();
+        tx.send(()).unwrap();
+        held.join().unwrap().unwrap();
+        assert_eq!((e.seq, e.kind.as_str(), e.session.as_str()), (0, "message.delta", "a"));
+        assert!(!e.payload.to_string().contains("hunter22"));
+        assert!(!tip.has_changed().unwrap());
+        assert!(h.after(&f, 0, 10).unwrap().is_empty());
+        let mut late = h.previews();
+        h.preview("a", "t", "suffix".into());
+        assert_eq!(live.next(&f).await.payload["text"], "suffix");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), late.next(&f)).await.is_err());
+        h.preview("a", "t", "stale".into());
+        h.drop_deltas("a");
+        h.emit("a", Some("t"), "message.assistant", json!({"text":"complete"}));
+        tip.changed().await.unwrap();
+        assert_eq!(h.after(&f, 0, 10).unwrap()[0].payload["text"], "complete");
+        h.preview("a", "t", "next".into());
+        assert_eq!(live.next(&f).await.payload["text"], "next");
+        lost.look();
+        assert!(lost.among(vec![], false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lagging_preview_waits_for_the_next_answer_and_keeps_critical_events() {
+        let h = Hub::new(Db::memory().unwrap()).unwrap();
+        let f = Filter::default();
+        let mut slow = h.previews();
+        let mut critical = h.lost(&f);
+        h.tell("a", Some("t"), "task.completed", json!({}));
+        h.preview("a", "u", "start".into());
+        slow.next(&f).await;
+        for _ in 0..=PREVIEW_SLOTS {
+            h.preview("a", "u", "gap".into());
+        }
+        h.preview("b", "v", "x".repeat(PREVIEW_BYTES + 1));
+        h.preview("b", "v", "suffix".into());
+        h.preview("c", "w", "fresh".into());
+        assert_eq!(slow.next(&f).await.payload["text"], "fresh");
+        critical.look();
+        assert_eq!(critical.among(vec![], false)[0].kind, "task.completed");
+    }
 
     #[test]
     fn steps_do_not_push_the_conversation_out() {

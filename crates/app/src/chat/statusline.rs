@@ -333,6 +333,11 @@ impl Chat<'_> {
         if let Kind::Remote(r) = &self.kind {
             v["remote"] = json!({ "name": r });
         }
+        if let Ok(cost) = serde_json::from_value::<healix_core::cost::Cost>(i["cost"].clone())
+            && let Some(usd) = cost.usd()
+        {
+            v["cost"]["total_cost_usd"] = json!(usd);
+        }
         if let Some(p) = self.context_used() {
             let p = p.round().clamp(0.0, 100.0) as u64;
             v["context_window"]["used_percentage"] = json!(p);

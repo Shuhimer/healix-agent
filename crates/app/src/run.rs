@@ -367,6 +367,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             "{}",
             serde_json::to_string_pretty(
                 &json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
+            "limit_kind":end["limit_kind"], "can_resume":end["can_resume"], "attempt":end["attempt"],
             "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]})
             )?
         );

@@ -195,6 +195,11 @@ pub struct Usage {
     pub input: u64,
     pub output: u64,
     pub cached: u64,
+    /// Included in input, separate from cached reads.
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

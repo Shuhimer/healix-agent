@@ -11,12 +11,16 @@ fn a_repository_in_the_home_directory_is_not_the_project() {
     unsafe {
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("CLAUDE_CONFIG_DIR", home.join("personal"));
     }
     let write = |p: &str, t: &str| {
         std::fs::create_dir_all(home.join(p).parent().unwrap()).unwrap();
         std::fs::write(home.join(p), t).unwrap();
     };
     write(".git/HEAD", "");
+    write(".claude/rules/default.md", "DEFAULT RULE");
+    write("personal/rules/sub/one.md", "CUSTOM RULE");
+    write("personal/rules/two.md", "---\npaths: '*.rs'\n---\nLATER RULE");
     write("AGENTS.md", "HOME @notes.md");
     write("notes.md", "NOTES");
     write("got/AGENTS.md", "GOT @~/notes.md @here.md");
@@ -34,4 +38,6 @@ fn a_repository_in_the_home_directory_is_not_the_project() {
     assert!(t.contains("HOME") && t.contains("NOTES"), "{t}");
     let t = instructions::directory(&rt, &home, "got").0;
     assert!(t.contains("GOT") && !t.contains("NOTES"), "{t}");
+    let t = instructions::person(&rt, &home.join("got")).0;
+    assert!(t.contains("CUSTOM RULE") && !t.contains("DEFAULT RULE") && !t.contains("LATER RULE"), "{t}");
 }
