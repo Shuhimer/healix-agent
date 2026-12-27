@@ -17,6 +17,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A plain terminal offers active sessions in the current directory when
   connected to the local daemon. Enter starts a new session by default.
   Set `healix.execution.on_start` to `new` to skip the list.
+- A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
 
 ### Changed
 

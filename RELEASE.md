@@ -12,7 +12,7 @@ For [maintainers](docs/development/maintainers.md).
    macOS, a release may not, because it needs all files.
 3. Look at the draft: the commit, the files, the checksums, an installation.
 4. Publish it. GitHub makes the tag, and the workflow "npm" publishes the
-   seven npm packages of that release, unchanged. **npm never accepts the same version
+   seven CLI packages of that release, and the SDK when enabled, unchanged. **npm never accepts the same version
    twice, so this cannot be undone.**
 5. Install it from npm, and update an older version. Then make a second pull
    request that records what was seen in `.harness/evidence` and brings [PROGRESS.md](PROGRESS.md) and
@@ -24,6 +24,7 @@ For [maintainers](docs/development/maintainers.md).
 | `healix-vX.Y.Z-macos-{aarch64,x86_64}.tar.gz` | macOS |
 | `healix-vX.Y.Z-windows-{x86_64,aarch64}.zip`, `.msi` | Windows |
 | `healix-agent-*.tgz` | the npm packages, with the same programs |
+| `healix-sdk-*.tgz` | Node SDK with declarations and examples |
 | `*.cdx.json`, `SHA256SUMS` | |
 
 ## Trying it without publishing
@@ -71,3 +72,14 @@ sign between `package` and `draft`. Provenance is checked with
 A minor version may migrate the database forward; older
 programs refuse a newer one. The protocol of the previous minor version stays
 supported.
+
+### Optional TypeScript SDK
+
+The draft includes an attested `healix-sdk-VERSION.tgz` built from `sdk/`.
+Publishing it is disabled by default. The owner must establish the public
+package `@shuhimer/healix-sdk` under their npm scope, then configure npm
+trusted publishing for GitHub Actions, repository `Shuhimer/healix-agent`,
+workflow `npm.yml`, environment `npm`. Set the GitHub Actions repository
+variable `HEALIX_PUBLISH_SDK` to `true` only when ready. Run the manual trust
+check with the tag empty before publishing a release. Do not use this option
+for an older release without the SDK archive. No additional token is needed.

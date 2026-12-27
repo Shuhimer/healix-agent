@@ -75,3 +75,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0065 | [Continuing after a turn limit](docs/adr/0065-turn-limits.md) |
 | 0066 | [Decide one proposal at a time](docs/adr/0066-approval-choices.md) |
 | 0067 | [Starting near active sessions](docs/adr/0067-starting-near-active-sessions.md) |
+| 0068 | [A Node client on the session protocol](docs/adr/0068-node-client.md) |

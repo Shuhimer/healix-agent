@@ -25,6 +25,7 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       GH_TOKEN: ${{ github.token }}
+      SDK_ENABLED: ${{ vars.HEALIX_PUBLISH_SDK }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/setup-node@v6
@@ -39,8 +40,10 @@ jobs:
           const got = await fetch(`${url}&audience=npm:registry.npmjs.org`, { headers: { authorization: `Bearer ${bearer}` } });
           const id = (await got.json()).value;
           let missing = 0;
-          for (const end of ["", "-linux-x64", "-linux-arm64", "-darwin-x64", "-darwin-arm64", "-win32-x64", "-win32-arm64"]) {
-            const name = `@shuhimer/healix-agent${end}`;
+          const names = ["", "-linux-x64", "-linux-arm64", "-darwin-x64", "-darwin-arm64", "-win32-x64", "-win32-arm64"]
+            .map(end => `@shuhimer/healix-agent${end}`);
+          if (process.env.SDK_ENABLED === "true") names.push("@shuhimer/healix-sdk");
+          for (const name of names) {
             const at = `https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`;
             const r = await fetch(at, { method: "POST", headers: { authorization: `Bearer ${id}` } });
             const body = await r.json().catch(() => ({}));
@@ -62,6 +65,9 @@ jobs:
           gh release download "$TAG" --pattern '*.tgz' --pattern SHA256SUMS
           sha256sum --check --ignore-missing SHA256SUMS
           test "$(ls healix-agent-*.tgz | wc -l)" = 7
+          if [ "$SDK_ENABLED" = true ]; then
+            test -f "healix-sdk-${TAG#v}.tgz"
+          fi
           for f in *.tgz; do gh attestation verify "$f" --repo "$GH_REPO"; done
       - name: Publish
         if: env.TAG != ''
@@ -69,7 +75,11 @@ jobs:
           v=${TAG#v}
           case $v in *-*) tag=next ;; *) tag=latest ;; esac
           # The one that people install comes last, when all it needs is there.
-          for f in healix-agent-*-*-"$v".tgz "healix-agent-$v.tgz"; do
+          files=(healix-agent-*-*-"$v".tgz "healix-agent-$v.tgz")
+          if [ "$SDK_ENABLED" = true ]; then
+            files+=("healix-sdk-$v.tgz")
+          fi
+          for f in "${files[@]}"; do
             name=@shuhimer/${f%-"$v".tgz}
             if [ "$name" = @shuhimer/healix-agent ]; then
               # npm takes minutes before a new version can be downloaded.
