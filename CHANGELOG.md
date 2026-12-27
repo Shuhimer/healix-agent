@@ -14,6 +14,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   Schema 15 distinguishes cache writes and incomplete measurements.
 - Continue a task after a turn limit from chat, the dashboard or `task resume`.
   Schedules stop at the limit even if retries are enabled.
+- A plain terminal offers active sessions in the current directory when
+  connected to the local daemon. Enter starts a new session by default.
+  Set `healix.execution.on_start` to `new` to skip the list.
 - A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
 
 ### Changed

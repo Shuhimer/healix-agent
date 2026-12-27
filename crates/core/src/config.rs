@@ -554,6 +554,8 @@ pub struct ExecutionConfig {
     /// Continue the latest session of the current directory instead of
     /// starting a new one.
     pub auto_resume_session: bool,
+    /// What a plain terminal does when this directory has active work.
+    pub on_start: OnStart,
     /// What Enter does while the agent works: `join` gives the text to the
     /// running task at its next step, `queue` runs it afterwards.
     pub while_busy: WhileBusy,
@@ -577,6 +579,7 @@ defaults!(ExecutionConfig {
     default_mode: "auto".into(),
     auto_start_daemon: false,
     auto_resume_session: false,
+    on_start: OnStart::Ask,
     while_busy: WhileBusy::Join,
     shell: "auto".into(),
     encoding: "auto".into(),
@@ -587,6 +590,14 @@ defaults!(ExecutionConfig {
     scrub_env: ["*_API_KEY", "*_SECRET", "*_SECRET_*", "*_TOKEN", "*_PASSWORD"].map(String::from).to_vec(),
     sandbox_network: false,
 });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnStart {
+    #[default]
+    Ask,
+    New,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
