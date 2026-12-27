@@ -11,7 +11,20 @@ set your own rates for `healix usage`, `/context` and dashboard host details.
 
 ## Sessions
 
-`healix` starts a session in the current directory. Type a request; Enter
+Run `healix` in the directory where you want to work. The opening message
+says whether you are connected to the local daemon or running standalone.
+If the daemon has work running or waiting for an answer in this directory,
+use the arrow keys and Enter to join a session. Enter alone starts a new one.
+Tab shows active sessions in other directories. Esc leaves without joining
+or starting anything. When another client has control you can watch. Use
+`/control` to ask for control. Once you have it, Enter obeys `execution.while_busy`.
+
+Set `healix.execution.on_start` to `"new"` to always start fresh. The default
+`"ask"` honors `auto_resume_session` before offering the list. A configured
+startup dashboard takes precedence over both. Explicit startup options,
+a remote host and piped input skip the list.
+
+Type a request. Enter
 sends, Alt+Enter or a trailing `\` starts a new line. `/` lists commands and `@`
 files while you type: arrows choose, Tab or Enter takes one, Esc closes.
 Esc also interrupts the work and keeps what you have typed; Ctrl+C does too, and
@@ -367,7 +380,7 @@ the Windows service manager.
 From now on sessions belong to the daemon. Closing the terminal, or Ctrl+B d,
 only detaches. `healix attach NAME` shows what happened meanwhile and goes on
 live. `default_mode` and `auto_start_daemon` in `healix.execution` change when the daemon
-is used; a session is never joined unless you name it or use `--continue`.
+is used. The startup list opens only for work on the local daemon.
 
 ```sh
 healix session create api --cwd ~/src/api

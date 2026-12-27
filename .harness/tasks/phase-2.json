@@ -244,5 +244,56 @@
     "evidence": [
       "Linux mock daemon and dashboard tests, including stale list, disconnect, read-only, and third direct approval. 179 supervised policy cases, 93 prompts before and 87 after."
     ]
+  },
+  {
+    "id": "S-07",
+    "title": "Choose active work at startup",
+    "description": "Offer live local sessions before creating a new one in a terminal.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "Offer current-directory running and waiting sessions without attaching or sending a prompt in advance",
+      "Default to a new session and allow an explicit switch to other directories",
+      "Open controlled sessions for viewing only and honor the busy prompt setting on interactive joins",
+      "Keep explicit startup options, redirected input and standalone use working",
+      "Accept older daemon summaries and show the connection mode"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/startup.rs::a_visitor_does_not_take_control_or_send_a_prompt",
+      "crates/app/tests/startup.rs::a_new_session_is_the_default_and_explicit_options_skip_the_menu",
+      "crates/app/tests/startup.rs::no_daemon_or_no_local_work_goes_straight_to_chat",
+      "crates/app/tests/startup.rs::redirected_input_never_sees_the_picker",
+      "crates/app/tests/startup.rs::a_setting_can_disable_the_picker",
+      "crates/app/tests/startup.rs::a_question_in_another_directory_is_an_explicit_choice",
+      "crates/app/tests/startup.rs::an_explicit_preference_preserves_automatic_continuation",
+      "crates/app/tests/startup.rs::joining_keeps_the_selected_busy_behavior",
+      "crates/app/tests/startup.rs::always_new_overrides_automatic_continuation",
+      "crates/app/tests/startup.rs::an_empty_daemon_needs_no_choice",
+      "crates/app/tests/startup.rs::a_configured_dashboard_wins_over_the_startup_preference",
+      "crates/app/src/chat/startup.rs::an_older_summary_without_a_controller_or_task_pages_cannot_claim_control"
+    ],
+    "verify": [
+      "cargo test --locked -p healix --test startup",
+      "cargo test --locked -p healix --bin healix an_older_summary",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "docs/adr/0067-starting-near-active-sessions.md",
+      "crates/app/src/chat/startup.rs",
+      "crates/app/src/run.rs",
+      "crates/core/src/config.rs"
+    ],
+    "limitations": [
+      "The picker is a snapshot. Sessions outside the first task page use the current activity or tool.",
+      "Leave the optional on_start field out when sharing the settings file with 0.1.5. That binary rejects unknown keys at startup."
+    ],
+    "evidence": [
+      "Linux x86_64, 2026-12-26. Scripted model and temporary homes. The new terminal joined a session served by the 0.1.5 release after an explicit choice.",
+      "The picker was missing before the change. All 11 startup tests and all 48 app unit tests passed, including the legacy summary case. Piped input continued to work before and after."
+    ]
   }
 ]
