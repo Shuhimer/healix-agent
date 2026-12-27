@@ -69,3 +69,18 @@ Full history scans and backups cost more file operations. Individual appends syn
 once per message and forks once per nonempty destination batch, both while
 holding the SQLite writer lock. Measure these separately from
 schema upgrades. There is no claim that the Windows migration time will improve.
+
+## Releasing the writer during sync
+
+For normal conversation appends, including task admission, the first immediate
+transaction serializes tail repair and the append with older writers. It
+publishes no reference. The file sync runs outside the transaction. A second
+immediate transaction checks the generation, session creation time and exact
+record before publishing the reference and any associated task changes.
+Another append can commit first. Sequence numbers follow commit order, and
+the high water mark can only advance. A failed sync or rejected admission can
+leave unreferenced bytes. Neither readers nor recovery replay those bytes.
+
+Fork, conversion and replacement retain their existing transaction protocols.
+History RPCs select a bounded page before decoding. A broken record still
+fails a request for its page and a full read, but cannot hide newer pages.

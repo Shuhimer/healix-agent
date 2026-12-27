@@ -576,14 +576,23 @@ impl Server {
                 Err(_) => Ok(k["response"]["result"].clone()),
             };
         }
-        let store = |response: Value| {
-            self.rt.db.exec(
-                "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
-                params![id, method, response.to_string(), now()],
-            )
+        // Keep the gate until the worker answers. In particular a delayed
+        // marker must never race a second execution of a non-repeatable job.
+        let store = |response: Value, audit: Option<(String, String, Value)>| {
+            let (id, method) = (id.to_owned(), method.to_owned());
+            self.rt.db.finish_write(move |db| {
+                db.exec(
+                    "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                    params![id, method, response.to_string(), now()],
+                )?;
+                if let Some((actor, target, detail)) = audit {
+                    db.audit(&actor, &method, &target, &detail)?;
+                }
+                Ok(())
+            })
         };
         if !repeatable(method)
-            && let Err(e) = store(json!({"started": self.instance_id}))
+            && let Err(e) = store(json!({"started": self.instance_id}), None).await
         {
             // Without a record nobody would know that it was done. Only
             // stopping the daemon must be possible with any database.
@@ -598,9 +607,9 @@ impl Server {
         };
         let target = ["id", "session", "name"].iter().find_map(|k| p[*k].as_str()).unwrap_or("");
         let what = json!({"client": conn.name, "ok": r.is_ok()});
-        let audited = || self.rt.db.audit(&format!("client:{}", conn.user), method, target, &what);
+        let audit = (format!("client:{}", conn.user), target.to_owned(), what);
         // It is done, whatever becomes of its record.
-        if let Err(e) = store(stored).and_then(|_| audited()) {
+        if let Err(e) = store(stored, Some(audit)).await {
             tracing::error!(method, "keeping the answer to a request failed: {e:#}");
         }
         r
@@ -757,6 +766,7 @@ impl Server {
         let server_stop = self.stop.clone();
         // From the moment of the answer on; these cannot be read later.
         let mut lost = hub.lost(&filter);
+        let mut previews = hub.previews();
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {
@@ -770,7 +780,24 @@ impl Server {
                     }
                 };
                 let full = events.len() == batch;
-                for e in lost.among(events, full) {
+                let mut pending = lost.among(events, full).into_iter();
+                // Drain completed records first. Only a durable event or a
+                // periodic check for other processes needs another SQL read.
+                let check = tokio::time::sleep(Duration::from_secs(1));
+                tokio::pin!(check);
+                loop {
+                    let e = match pending.next() {
+                        Some(e) => e,
+                        None if full => break,
+                        None => tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return,
+                            _ = server_stop.cancelled() => return,
+                            _ = tip.changed() => break,
+                            _ = &mut check => break,
+                            e = previews.next(&filter) => e,
+                        },
+                    };
                     if e.seq > 0 {
                         after = e.seq;
                     }
@@ -784,15 +811,6 @@ impl Server {
                     if !sent {
                         return;
                     }
-                }
-                if full {
-                    continue;
-                }
-                tokio::select! {
-                    // Another process may write to the same database.
-                    _ = tokio::time::timeout(Duration::from_secs(1), tip.changed()) => {}
-                    _ = stop.cancelled() => return,
-                    _ = server_stop.cancelled() => return,
                 }
             }
         });
@@ -944,6 +962,7 @@ impl Server {
         v["safe_mode"] = json!(self.safe_mode);
         v["paused"] = json!(self.rt.policy.paused());
         v["schema"] = json!(self.rt.db.schema_version()?);
+        v["storage"] = self.rt.db.storage_stats();
         v["model"] = json!(self.rt.router.resolve("default").ok().map(|m| m.to_string()));
         v["clients"] = json!(lock(&self.conns).len());
         v["running_tasks"] = json!(lock(&self.running).len());
@@ -1019,13 +1038,9 @@ impl Server {
             "session.history" => {
                 let i = session()?;
                 let before = p["before"].as_i64().unwrap_or(i64::MAX);
-                let h = self.rt.sessions.history(&i.id)?;
-                let n = limit(100, 1000);
-                let mut v: Vec<Value> = h
+                let h = self.rt.sessions.history_page(&i.id, before, limit(100, 1000))?;
+                let v: Vec<Value> = h
                     .into_iter()
-                    .rev()
-                    .filter(|(q, _)| *q < before)
-                    .take(n)
                     .map(|(q, m)| {
                         let mut m = json!(m);
                         // Provider metadata may contain private reasoning.
@@ -1033,7 +1048,6 @@ impl Server {
                         json!({"seq": q, "message": m})
                     })
                     .collect();
-                v.reverse();
                 json!(v)
             }
             "session.export" => {

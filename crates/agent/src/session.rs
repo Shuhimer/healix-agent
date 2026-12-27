@@ -363,7 +363,7 @@ impl Sessions {
     pub fn get(&self, id: &str) -> Result<SessionInfo> {
         let find = |which: &str| -> Result<Vec<SessionInfo>> {
             let sql = format!("SELECT {} FROM sessions WHERE {which}", Self::COLS);
-            self.db.with(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())
+            self.db.read(|c| c.prepare(&sql)?.query_map([id], Self::map)?.collect())
         };
         // An exact name wins over an identifier, and both over the end of one,
         // for which every session has to be looked at.
@@ -383,7 +383,7 @@ impl Sessions {
             "SELECT {} FROM sessions WHERE status='active' OR ?2 ORDER BY updated_at DESC, id DESC LIMIT ?1",
             Self::COLS
         );
-        self.db.with(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
+        self.db.read(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
     /// The subagents of a session, and theirs.
@@ -391,7 +391,7 @@ impl Sessions {
         let sql =
             "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT s.id FROM sessions s JOIN below b ON s.parent_id=b.id
                      WHERE s.kind='subagent') SELECT id FROM below WHERE id<>?1";
-        self.db.with(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
+        self.db.read(|c| c.prepare(sql)?.query_map([id], |r| r.get(0))?.collect())
     }
 
     /// Most recent conversation started by a person.
@@ -406,8 +406,8 @@ impl Sessions {
             Message::Tool { .. } => "tool",
         };
         let t = now();
-        self.db.tx(|c| {
-            let seq = self.db.session_store().append(c, id, role, &serde_json::to_string(m)?, &t)?;
+        self.db.message_tx(id, &serde_json::to_string(m)?, |c, put| {
+            let seq = put(role, &t)?;
             c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
             Ok(seq)
         })
@@ -421,6 +421,9 @@ impl Sessions {
     /// person has gone back over.
     pub fn history(&self, id: &str) -> Result<Vec<(i64, Message)>> {
         self.load(id, false)
+    }
+    pub fn history_page(&self, id: &str, before: i64, limit: usize) -> Result<Vec<(i64, Message)>> {
+        self.db.history_page(id, before, limit)?.into_iter().map(|(s, b)| Ok((s, serde_json::from_str(&b)?))).collect()
     }
     fn load(&self, id: &str, active: bool) -> Result<Vec<(i64, Message)>> {
         let rows = self.db.messages(id, active)?;
@@ -721,7 +724,7 @@ impl Sessions {
             "SELECT {} FROM sessions WHERE status='active' AND id IN (SELECT session_id FROM checkpoints WHERE phase<>'idle')",
             Self::COLS
         );
-        self.db.with(|c| c.prepare(&sql)?.query_map([], Self::map)?.collect())
+        self.db.read(|c| c.prepare(&sql)?.query_map([], Self::map)?.collect())
     }
 
     /// Give every tool call an answer, even if its output was lost.

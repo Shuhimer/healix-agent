@@ -98,3 +98,20 @@ the full history. Timings are observations and have no pass threshold.
 ## Not measured
 
 Real networks with latency, real models, 50 real daemons, Windows figures.
+
+## Storage contention
+
+On disk, three read-only WAL connections serve committed queries. A transaction
+uses its own writer throughout. In-memory databases keep a single connection.
+The storage worker admits at most 64 asynchronous writes including the one
+running. A completed RPC waits for a slot to record its result. Other jobs may be refused. Admission failure must not trigger replay of a side effect. SQLite
+waits up to ten seconds for a writer per busy episode. This does not bound a
+whole RPC. Synchronous transactions still share the writer with queued work.
+
+The server information response includes `storage`. Read `pending` and
+`rejected` for the asynchronous queue, and `busy` for observed SQLite busy
+or locked errors. The `max_*_us` fields measure the longest connection wait,
+queue delay and transaction duration in microseconds since opening the database.
+A transaction includes the time to acquire SQLite's write lock. Counters contain
+no prompts or paths. Run `cargo test -p healix-storage --test contention` to
+exercise read visibility, refusal under load and recovery after contention.

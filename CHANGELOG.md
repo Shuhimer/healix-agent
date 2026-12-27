@@ -10,6 +10,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Use `mcp login NAME` and `mcp logout NAME` for a single session on a local daemon.
 - MCP servers connect in the background. Check progress in `mcp list` or `/mcp`.
 
+### Changed
+
+- Retention commits in batches. Low disk space reduces background work and can defer schedules.
+
+- Live text previews and task deadlines can progress during a database stall. A task stops if its session lease cannot be confirmed.
+
+- A conversation sync releases the database writer. History requests now decode only the requested page.
+
+- Session queries can read committed data while a database writer waits. Server information includes storage wait times and queue pressure.
+
 ## [0.1.5] - 2026-12-26
 
 ### Added
