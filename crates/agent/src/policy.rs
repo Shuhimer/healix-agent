@@ -1,4 +1,5 @@
 //! The authority on what may run. The model proposes; this module decides.
+use crate::command::base_name;
 use crate::rules::{self, Rules};
 use crate::sandbox::Sandbox;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -79,6 +80,12 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// Whether all that it changes are the files in `writes`. Of commands only
+    /// `mkdir` says where; others of its class write something else.
+    fn only_writes_files(&self) -> bool {
+        !self.writes.is_empty()
+            && self.commands.iter().all(|(r, c)| *r <= Risk::R1 || c.first().is_some_and(|p| base_name(p) == "mkdir"))
+    }
     pub fn new(risk: Risk, summary: impl Into<String>) -> Self {
         Self {
             risk,
@@ -500,7 +507,7 @@ impl PolicyEngine {
         match profile {
             Profile::ReadOnly => ask(),
             Profile::Interactive
-                if risk <= Risk::R2 && !a.writes.is_empty() && self.config.policy.auto_accept_edits =>
+                if risk <= Risk::R2 && a.only_writes_files() && self.config.policy.auto_accept_edits =>
             {
                 Decision::Allow
             }

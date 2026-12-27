@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail};
 use healix_core::redact::MASK;
 use healix_core::sha256_hex;
 use healix_core::text::{self, Encoding};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 /// Larger files are for programs that do not take all of them in.
 const MAX_READ: u64 = 32 * 1024 * 1024;
@@ -169,7 +172,7 @@ pub(crate) fn keeps_secrets(old: &str, new: &str) -> Result<()> {
 }
 
 /// What the model has seen of a file in one state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Seen {
     /// Of the text.
     hash: String,
@@ -212,6 +215,18 @@ impl Seen {
         }
         self.parts = out;
     }
+}
+
+/// More files are not kept over a restart. It is stored with every step.
+const MAX_KEPT: usize = 500;
+
+/// What a session has seen, for the process that continues it. The content is
+/// compared again then, so nothing that changed meanwhile is overwritten.
+pub(crate) fn stored(seen: &HashMap<PathBuf, Seen>) -> Value {
+    let mut all: Vec<_> = seen.iter().filter_map(|(p, s)| Some((p.to_str()?, s))).collect();
+    all.sort_unstable_by_key(|(p, _)| *p);
+    all.truncate(MAX_KEPT);
+    json!(all.into_iter().collect::<BTreeMap<_, _>>())
 }
 
 /// Lines of a file as a result shows them. How many of them there is room for

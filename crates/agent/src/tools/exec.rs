@@ -31,6 +31,43 @@ pub fn as_meant(name: &mut String, args: &mut Value, has: impl Fn(&str) -> bool)
     }
 }
 
+/// Why a call cannot run as it is, before anybody is asked about it: models
+/// write a whole command line where only the program belongs. A program may have
+/// blanks in its name, so what is there runs.
+pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<String> {
+    let program = s(a, "program");
+    if !matches!(tool, "exec" | "process_start" | "terminal")
+        || !program.contains(char::is_whitespace)
+        // To look there is for the policy to decide.
+        || healix_platform::paths::is_remote(program)
+    {
+        return None;
+    }
+    let sets_path = |k: &String| k.eq_ignore_ascii_case("PATH");
+    if a["env"].as_object().is_some_and(|e| e.keys().any(sets_path)) || c.rt.config.shared.env.keys().any(sets_path) {
+        return None;
+    }
+    let cwd = opt(a, "cwd").map_or_else(|| c.session.workspace.clone(), |d| c.path(d));
+    let there = |p: &std::path::Path| p.exists() || healix_platform::which(&p.to_string_lossy()).is_some();
+    if healix_platform::which(program).is_some() || program.contains(['/', '\\']) && there(&cwd.join(program)) {
+        return None;
+    }
+    let split = match crate::command::split_posix(program) {
+        Ok((mut l, None)) if l.len() == 1 => l.pop().filter(|w| w.len() > 1),
+        _ => None,
+    };
+    let split = split.map_or(String::new(), |mut w| {
+        w.extend(strings(a, "args"));
+        format!(", here program={:?} and args={}", w[0], json!(w[1..]))
+    });
+    let shell = c.rt.shell.is_some() && c.rt.tool_allowed(&c.session, "shell");
+    let shell = if shell { ", or give the whole line to `shell`" } else { "" };
+    Some(format!(
+        "NOT EXECUTED: There is no program named {program:?}. `program` takes only the name or path of the program. Put \
+         each word after it into `args`{split}{shell}."
+    ))
+}
+
 fn classifier(c: &ToolCtx) -> Classifier<'_> {
     let p = &c.rt.config.policy;
     Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() || !p.allow_private_hosts }
@@ -38,10 +75,20 @@ fn classifier(c: &ToolCtx) -> Classifier<'_> {
 
 /// Turn a classification into an assessment, and check the files that the
 /// words name. `known`: the commands are certainly all that it does.
-fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, n: Named, scope: String, known: bool) -> Assessment {
+fn assess(
+    c: &ToolCtx,
+    read: &Script,
+    (risk, why): (Risk, String),
+    shown: String,
+    n: Named,
+    scope: String,
+    known: bool,
+) -> Assessment {
     let analyzed = known && n.ask.is_none();
     let (risk, why) = match n.ask {
         Some(ask) if risk < Risk::R3 => (Risk::R3, ask),
+        // Otherwise nobody would know why a rule that allows it does not count.
+        Some(ask) if risk == Risk::R3 && why != ask => (risk, format!("{why}; {ask}")),
         _ => (risk, why),
     };
     let mut a = Assessment::new(risk, shown).mutating(risk >= Risk::R2).because(why).scope(scope);
@@ -49,6 +96,12 @@ fn assess(c: &ToolCtx, (risk, why): (Risk, String), shown: String, n: Named, sco
     a.mentions = n.mentions.into_iter().collect();
     a.analyzed = analyzed;
     a.reads = n.reads.into_iter().filter(|p| *p != c.session.workspace).collect();
+    // With this the policy judges the place, as for a file that is written.
+    // Above this class it asks anyway, and a class of the operator is the last word.
+    if risk == Risk::R2 {
+        let own = classifier(c);
+        a.writes = n.makes.into_iter().filter(|m| !own.has_rule(&read.commands[m.0])).map(|m| m.1).collect();
+    }
     a
 }
 
@@ -61,7 +114,7 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
     let commands = vec![(v.0, command)];
     let n = named(c, opt(a, "cwd"), &read, &[]);
-    let x = assess(c, with_env(a, v), shown, n, format!("exec:{prog}"), !has_env(a));
+    let x = assess(c, &read, with_env(a, v), shown, n, format!("exec:{prog}"), !has_env(a));
     Assessment { commands, ..x }
 }
 
@@ -132,8 +185,8 @@ pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
     let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
-    let x =
-        assess(c, with_env(a, with_input(a, &read, v)), script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
+    let v = with_env(a, with_input(a, &read, v));
+    let x = assess(c, &read, v, script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
     Assessment { commands, script: Some(script.into()), ..x }
 }
 

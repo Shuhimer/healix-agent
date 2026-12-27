@@ -109,6 +109,10 @@ fn standalone_and_scripted_use() {
     let o = e.run(&["run", "메모"]);
     assert_eq!(o.status.code(), Some(3), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!e.work().join("메모.txt").exists());
+    // The model knows that this was no decision of a person.
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let log = e.ok(&["session", "export", &id]);
+    assert!(log.contains("NOT APPROVED: nobody can approve") && !log.contains("DENIED by the operator"), "{log}");
     let o = e.run(&["run", "--background", "hello"]);
     assert_eq!(o.status.code(), Some(4));
     assert_eq!(e.run(&["run", ""]).status.code(), Some(2));

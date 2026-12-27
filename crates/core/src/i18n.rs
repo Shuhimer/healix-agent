@@ -73,6 +73,18 @@ impl Lang {
         }))
     }
 
+    /// What work that has ended leaves open: steps, and requests that nobody
+    /// has decided. Nothing if there is none, or if an older daemon says nothing.
+    pub fn left_over(self, task: &serde_json::Value) -> Option<String> {
+        let part = |field: &str, key: &str| {
+            let n = task[field].as_i64().filter(|n| *n > 0)?;
+            Some(self.tf(key, &[("n", &n.to_string())]))
+        };
+        let parts = [part("unfinished_steps", "task.left.steps"), part("open_approvals", "task.left.approvals")];
+        let what = parts.into_iter().flatten().collect::<Vec<_>>();
+        (!what.is_empty()).then(|| self.tf("task.left", &[("what", &what.join(", "))]))
+    }
+
     pub fn t(self, key: &str) -> String {
         let table = match self {
             Lang::En => &EN,
@@ -117,7 +129,12 @@ impl Lang {
             // What a hook added stays after the reason.
             .or_else(|| {
                 let (a, b) = reason.split_once("; ").filter(|(a, _)| !a.starts_with("read-only"))?;
-                Some(format!("{}; {b}", self.known_reason(a)?))
+                // Two reasons of the program itself, or one and the words of a hook.
+                let second = || match b.rsplit_once(": ") {
+                    Some((n, r)) => Some(format!("{n}: {}", self.fixed(r)?)),
+                    None => self.fixed(b),
+                };
+                Some(format!("{}; {}", self.known_reason(a)?, second().unwrap_or_else(|| b.into())))
             })
     }
 

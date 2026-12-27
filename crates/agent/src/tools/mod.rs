@@ -2,7 +2,7 @@
 mod agent;
 mod approval;
 pub(crate) mod body;
-mod exec;
+pub(crate) mod exec;
 pub(crate) mod files;
 mod named;
 mod net;

@@ -60,6 +60,11 @@ For a loop or task timeout, send `task.resume` with `id` and `reviewed_attempt` 
 attempt shown to the operator. A changed attempt invalidates that decision.
 A daemon without these fields has no limit continuation controls.
 
+A task that has ended has `unfinished_steps` and `open_approvals` in `task.get` and in the
+event of its end: how many steps of the session are open, and how many requests of the task
+nobody has decided. They are null if they could not be counted, and absent in lists and from
+older daemons. The state says nothing about them.
+
 `task.submit` with `join` gives the prompt to the task that runs in the session
 (capability `tasks.join`). It is stored as a task of its own first. The running
 task takes it over between two steps, in one transaction with the message; if it
@@ -142,6 +147,8 @@ repeats that with the `fingerprint`. The terms are `covers` (`exact`, `similar`)
 (`session`, `subagents`, `workspace`), and `until` (`work`, `withdrawn` or a time) or
 `for_secs`. `grant.withdraw` takes an `id`, or `all`. `approval.resolve` takes the same terms
 as `grant` to approve more than this one time, if the `context` has `grantable` or `similar`.
+A client that refuses because it has no person adds `nobody: true`. The model then does not
+take it for the decision of a person. With `approve` it is an error.
 
 A list of operations that need approval comes as the event `grants.proposed`, as
 `approval_list` in `session.attach`, and in `waiting` of `grant.list`: `id`, `fingerprint` and

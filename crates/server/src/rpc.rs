@@ -724,6 +724,11 @@ impl Server {
             Some("deny") => false,
             _ => bail!(Said::new("e.decision_must_be_approve_or_deny")),
         };
+        // A client without a person can only refuse.
+        let nobody = p["nobody"] == true;
+        if yes && nobody {
+            bail!(Said::new("e.nobody_is_there_to_approve"));
+        }
         let done = if yes && p["grant"].is_object() {
             self.grant_from_approval(&a, &p["grant"], &conn.user)?
         } else if yes && p["remember"] == true {
@@ -731,6 +736,15 @@ impl Server {
                 bail!(Said::new("e.this_action_can_only_be_approved_once"));
             }
             self.rt.db.approve_for_session(id, &conn.user)?
+        } else if nobody {
+            self.rt.db.tx(|c| {
+                let done = healix_storage::decide_in(c, id, "denied", &conn.user)?;
+                if done {
+                    let sql = "UPDATE approvals SET context=json_set(context,'$.nobody',json('true')) WHERE id=?1";
+                    c.execute(sql, [id])?;
+                }
+                Ok(done)
+            })?
         } else {
             self.rt.db.decide_approval(id, yes, &conn.user)?
         };

@@ -267,7 +267,7 @@ impl Classifier<'_> {
             return (Risk::R3, format!("{} is not in a system directory", program.text));
         }
         let (risk, why) = self.builtin(&name, args, depth);
-        if risk > Risk::R1 {
+        if risk > Risk::R2 {
             return (risk, why);
         }
         // Another spelling is another program, but on systems where it is not.
@@ -346,6 +346,16 @@ impl Classifier<'_> {
                 read("read-only")
             }
             "test" | "[" => check(programs::test_reads(args), read("read-only")),
+            // Where they are made is judged like the place of a file that is
+            // written, so nothing about it may be open.
+            "mkdir" => match known() {
+                Ok(g) if g.operands.is_empty() => ask("options are not analyzed"),
+                Ok(_) => match args.iter().find(|a| !a.certain()) {
+                    Some(a) => ask(&format!("{} is not known before it runs", a.text)),
+                    None => (Risk::R2, format!("{name}: makes directories")),
+                },
+                Err(why) => ask(&why),
+            },
             // `-v` assigns, and some shells compute numbers.
             "printf" => {
                 let odd = |a: &Word| a.text.contains(['$', '`']) && !a.number();
@@ -581,6 +591,10 @@ impl Classifier<'_> {
             return (r.max(Risk::R3), format!("{name}: options are not analyzed; {why}"));
         };
         let (risk, why) = self.judge_in(&args[at..], depth + 1);
+        // Whoever looks at where a directory is made sees only plain calls.
+        if risk == Risk::R2 && base_name(&args[at].text) == "mkdir" {
+            return (Risk::R3, format!("{}: not known to be read-only", args[at].text));
+        }
         // In a terminal, into `nohup.out`.
         if name == "nohup" && risk < Risk::R2 {
             return (Risk::R2, "nohup: writes output to a file".into());
@@ -620,10 +634,33 @@ impl Classifier<'_> {
         }
     }
 
-    fn worst(&self, commands: &[Vec<Word>], floor: Option<Verdict>) -> Verdict {
+    /// Whether a person has given this command a class.
+    pub fn has_rule(&self, words: &[Word]) -> bool {
+        words.split_first().is_some_and(|(p, args)| {
+            let name = base_name(&p.text);
+            self.rules.iter().any(|r| self.rule_matches(r, &name, args))
+        })
+    }
+
+    /// One command of a script.
+    fn judge_for(&self, kind: ShellKind, c: &[Word]) -> Verdict {
+        match kind {
+            ShellKind::PowerShell => self.cmdlet(c),
+            ShellKind::Posix => self.judge(c),
+            // There it is a command of the shell itself, with other options.
+            ShellKind::Cmd => match self.judge(c) {
+                (r, _) if r == Risk::R2 && !self.has_rule(c) && base_name(&c[0].text) == "mkdir" => {
+                    (Risk::R3, format!("{}: not known to be read-only", c[0].text))
+                }
+                v => v,
+            },
+        }
+    }
+
+    fn worst(&self, kind: ShellKind, commands: &[Vec<Word>], floor: Option<Verdict>) -> Verdict {
         let mut worst = floor.unwrap_or((Risk::R0, "read-only".into()));
         for c in commands {
-            let v = self.judge(c);
+            let v = self.judge_for(kind, c);
             if v.0 > worst.0 {
                 worst = v;
             }
@@ -649,11 +686,7 @@ impl Classifier<'_> {
             all
         });
         let text = |c: Vec<Word>| c.into_iter().map(|w| w.text).collect();
-        let judge = |c: &[Word]| match kind {
-            ShellKind::PowerShell => self.cmdlet(c),
-            _ => self.judge(c),
-        };
-        (all.into_iter().map(|c| (judge(&c).0, text(c))).collect(), known)
+        (all.into_iter().map(|c| (self.judge_for(kind, &c).0, text(c))).collect(), known)
     }
 
     /// Whether a script is more than its commands are by themselves.
@@ -675,7 +708,7 @@ impl Classifier<'_> {
         });
         let floor =
             floor.or_else(|| made_up(s).then(|| (Risk::R3, "xargs: which files it is given is not known".into())));
-        self.worst(&s.commands, floor)
+        self.worst(ShellKind::Posix, &s.commands, floor)
     }
 
     fn powershell(&self, script: &str) -> Verdict {
@@ -741,7 +774,13 @@ impl Classifier<'_> {
         if name.contains('-') && name.chars().next().is_some_and(char::is_alphabetic) && !name.ends_with(".exe") {
             return (Risk::R3, format!("{name}: not known to be read-only"));
         }
-        self.judge(words)
+        match self.judge(words) {
+            // A function there, whose parameters are others.
+            (r, _) if r == Risk::R2 && !self.has_rule(words) && base_name(&name) == "mkdir" => {
+                (Risk::R3, format!("{name}: not known to be read-only"))
+            }
+            v => v,
+        }
     }
 
     fn cmd(&self, s: &Script) -> Verdict {
@@ -751,7 +790,7 @@ impl Classifier<'_> {
             .clone()
             .map(|why| (Risk::R3, why))
             .or_else(|| sorts_into(commands).then(|| (Risk::R3, "sort: options are not analyzed".into())));
-        self.worst(commands, floor)
+        self.worst(ShellKind::Cmd, commands, floor)
     }
 }
 
