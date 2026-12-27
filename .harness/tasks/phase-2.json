@@ -16,6 +16,9 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/server/tests/control.rs::request_records_do_not_block_the_only_runtime_thread",
+      "crates/server/src/hub.rs::previews_need_no_database_and_never_replay_after_the_answer",
+      "crates/server/src/tasks.rs::deadlines_and_uncertain_leases_stop_work_even_if_the_executor_and_writer_are_stuck",
       "crates/storage/src/session_store.rs::fork_copies_full_messages_inline_context_and_only_referenced_images",
       "crates/storage/src/session_store.rs::unreadable_messages_abort_replay_and_fork_without_partial_writes",
       "crates/server/tests/sessions.rs::work_continues_without_clients_and_output_is_replayed",

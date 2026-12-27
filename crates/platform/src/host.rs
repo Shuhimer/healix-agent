@@ -23,6 +23,38 @@ pub fn info() -> HostInfo {
     }
 }
 
+/// Bytes available to this user and total bytes on the volume hosting
+/// this directory. The fullest mounted disk may be an unrelated volume.
+pub fn disk_space(dir: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        // fsblkcnt_t is u32 on macOS and u64 on Linux.
+        fn bytes(blocks: impl Into<u64>, size: impl Into<u64>) -> u64 {
+            blocks.into().saturating_mul(size.into())
+        }
+        let fs = nix::sys::statvfs::statvfs(dir)?;
+        let size = fs.fragment_size();
+        Ok((bytes(fs.blocks_available(), size), bytes(fs.blocks(), size)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut name: Vec<_> = dir.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        let (mut available, mut total) = (0, 0);
+        // SAFETY: name is NUL terminated, both outputs are valid u64s and
+        // the optional total free space pointer may be null.
+        if unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut available, &mut total, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((available, total))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
@@ -135,6 +167,14 @@ fn round(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_is_measured_on_the_requested_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (available, total) = disk_space(dir.path()).unwrap();
+        assert!(total > 0 && available <= total);
+        assert!(disk_space(&dir.path().join("absent")).is_err());
+    }
 
     #[test]
     fn samples_are_plausible() {
