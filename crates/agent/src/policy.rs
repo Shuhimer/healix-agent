@@ -56,6 +56,8 @@ pub struct Assessment {
     pub mutates: bool,
     pub reads: Vec<PathBuf>,
     pub writes: Vec<PathBuf>,
+    /// A command changes more than `writes` says.
+    pub elsewhere: bool,
     /// One line for prompts and logs.
     pub summary: String,
     pub reason: String,
@@ -79,12 +81,17 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// Whether all that it changes are the files in `writes`.
+    fn only_writes_files(&self) -> bool {
+        !self.writes.is_empty() && !self.elsewhere
+    }
     pub fn new(risk: Risk, summary: impl Into<String>) -> Self {
         Self {
             risk,
             mutates: risk >= Risk::R2,
             reads: vec![],
             writes: vec![],
+            elsewhere: false,
             summary: summary.into(),
             reason: String::new(),
             scope: None,
@@ -500,7 +507,7 @@ impl PolicyEngine {
         match profile {
             Profile::ReadOnly => ask(),
             Profile::Interactive
-                if risk <= Risk::R2 && !a.writes.is_empty() && self.config.policy.auto_accept_edits =>
+                if risk <= Risk::R2 && a.only_writes_files() && self.config.policy.auto_accept_edits =>
             {
                 Decision::Allow
             }

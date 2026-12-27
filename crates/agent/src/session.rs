@@ -55,8 +55,8 @@ impl Extend<String> for Loaded {
     }
 }
 
-/// State that matters only while the session is open, except `activated`,
-/// which is part of the checkpoint, and `frame`, which is stored.
+/// State that matters only while the session is open, except `activated` and
+/// `seen`, which are part of the checkpoint, and `frame`, which is stored.
 #[derive(Default)]
 pub struct Live {
     /// On-demand tools the model has loaded.
@@ -774,6 +774,12 @@ impl Sessions {
             out.extend(names.filter_map(|v| v.as_str().map(String::from)));
         }
         Ok(out)
+    }
+    /// Files as the model had seen them at the last checkpoint.
+    pub fn seen(&self, id: &str) -> Result<HashMap<PathBuf, crate::tools::body::Seen>> {
+        let state = self.load_checkpoint(id)?.map(|mut c| c["state"]["seen"].take());
+        // What cannot be read is read again by the model.
+        Ok(state.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
     }
     /// Sessions whose turn never finished.
     pub fn interrupted(&self) -> Result<Vec<SessionInfo>> {

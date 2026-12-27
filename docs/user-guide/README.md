@@ -367,6 +367,15 @@ existing session with `run --session`. With `--json`, wrong use is JSON too:
 Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 4 cannot reach the daemon or host, 130 interrupted.
 
+Without a terminal nobody can approve, so what needs approval is refused, and the model
+is told that no person decided it. Allow what the work needs before: with a rule in
+`permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
+
+A model may say that everything is done when it is not. `healix run`, `task show`,
+`task wait` and the notification at the end therefore name steps that are not finished and
+requests that still wait for you. With `--json` these are `unfinished_steps` and
+`open_approvals`. The state of the task stays `completed`.
+
 ## With a daemon
 
 ```sh

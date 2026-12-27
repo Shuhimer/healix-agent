@@ -616,6 +616,15 @@ healix --json run "실패하는 테스트를 알려줘" | jq -r .result
 있는 세션의 권한이나 폴더를 바꾸는 것도 오류입니다. `--json`을 쓰면 잘못된 사용도
 `{"error": …, "code": 2}`로 출력됩니다.
 
+터미널이 없으면 승인할 사람이 없으므로 승인이 필요한 작업은 거절되고, 모델에는 사람이
+거절한 것이 아니라고 알립니다. 필요한 작업은 `permissions.allow` 규칙,
+`permissions`의 `"defaultMode": "auto"`, 미리 승인으로 먼저 허용해 두세요.
+
+모델이 다 했다고 답해도 남은 일이 있을 수 있습니다. 그래서 `healix run`, `task show`,
+`task wait`와 종료 알림은 끝나지 않은 단계와 아직 승인을 기다리는 요청의 수를 따로 보여
+줍니다. `--json`에서는 `unfinished_steps`와 `open_approvals`입니다. 작업 상태는 그대로
+`completed`입니다.
+
 ## 백그라운드 작업
 
 출력 한도로 답변이 끊기면 최대 세 번 이어서 답하도록 요청합니다. 그래도

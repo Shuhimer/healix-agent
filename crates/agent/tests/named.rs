@@ -776,3 +776,168 @@ async fn a_memory_of_another_scope_is_not_changed() {
     // People change any.
     memory::update(&e.rt.db, &foreign, "after").unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn making_a_directory_is_judged_like_writing_a_file() {
+    let e = env(|_| {});
+    let ws = e.s.workspace.clone();
+    let outside = e.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing"), ws.join("dangling")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    let decide = |tool: &str, args: Value, p: Profile| {
+        let a = e.rt.registry.get(tool, &ws).unwrap().assessment(&args, &e.ctx(&e.s));
+        match e.rt.policy.decide(tool, &a, p, &ws) {
+            Decision::Allow => (Runs, a.risk.to_string()),
+            Decision::Ask { risk, .. } => (Asks, risk.to_string()),
+            Decision::Deny { .. } => (Refused, a.risk.to_string()),
+        }
+    };
+    let shell = |s: &str, p| decide("shell", json!({"command": s}), p);
+    let r2 = |d| (d, "R2".to_string());
+    let args = json!({"program": "mkdir", "args": ["-p", "ledger", "tests"]});
+    assert_eq!(decide("exec", args.clone(), Profile::Autonomous), r2(Runs));
+    for s in [
+        "mkdir -p ledger tests",
+        "mkdir a",
+        "mkdir --parents -v -- a/b -c",
+        "mkdir -p src/{a,b}",
+        "/bin/mkdir a",
+        "cd sub && mkdir x && ls",
+        "mkdir -p \"$PWD/a\"",
+    ] {
+        assert_eq!(shell(s, Profile::Autonomous), r2(Runs), "{s}");
+        // As for a file, others are asked and nothing is changed while reading.
+        assert_eq!(shell(s, Profile::Supervised), r2(Asks), "{s}");
+        assert_eq!(shell(s, Profile::Interactive), r2(Asks), "{s}");
+        assert_eq!(shell(s, Profile::ReadOnly).0, Refused, "{s}");
+    }
+    for s in [
+        "mkdir",
+        "mkdir -p",
+        "mkdir $X",
+        "mkdir a$X",
+        "mkdir $$",
+        "mkdir s*",
+        "mkdir -m 777 a",
+        "mkdir -Z a",
+        "mkdir --context=x a",
+        "mkdir ../a",
+        "mkdir -p a/../../b",
+        // The way there is made as well.
+        "mkdir -p a/../b",
+        "mkdir -p ../new/../work/x",
+        "mkdir -p {a,../new/../b}",
+        "mkdir ~/a",
+        "mkdir /tmp/healix-never",
+        "mkdir out/a",
+        "mkdir dangling",
+        "cd out && mkdir a",
+        "cd .. ; mkdir a",
+        "cd $X && mkdir a",
+        "mkdir .git",
+        "mkdir -p .git/hooks",
+        "mkdir sub/.git",
+        "MKDIR a",
+        "./mkdir a",
+        "mkdir a > b",
+        "mkdir a && touch b",
+        "X=1 mkdir a",
+        "nice mkdir a",
+        "ls | xargs mkdir",
+        "sudo mkdir a",
+    ] {
+        assert_ne!(shell(s, Profile::Autonomous).0, Runs, "{s}");
+    }
+    // What belongs to HEALIX itself, and what rules close.
+    assert_ne!(shell(&format!("mkdir '{}/x'", e.data()), Profile::Autonomous).0, Runs);
+    let env = json!({"program": "mkdir", "args": ["a"], "env": {"LD_PRELOAD": "x"}});
+    assert_eq!(decide("exec", env, Profile::Autonomous).0, Asks);
+    let cwd = json!({"program": "mkdir", "args": ["a"], "cwd": "out"});
+    assert_eq!(decide("exec", cwd, Profile::Autonomous).0, Asks);
+}
+
+/// The settings of a person still say more than the class.
+#[cfg(unix)]
+#[test]
+fn rules_hold_for_a_directory_that_is_made() {
+    let with = |allow: &[&str], ask: &[&str], deny: &[&str], accept: bool| {
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (allow, ask, deny) = (v(allow), v(ask), v(deny));
+        env(move |c| {
+            (c.shared.allow, c.shared.ask, c.shared.deny) = (allow, ask, deny);
+            c.policy.auto_accept_edits = accept;
+        })
+    };
+    assert_eq!(with(&["Bash(mkdir:*)"], &[], &[], false).shell("mkdir a"), Runs);
+    assert_eq!(with(&["Bash(mkdir:*)"], &[], &[], false).shell("mkdir ../a"), Runs, "as before");
+    assert_eq!(with(&[], &["Bash(mkdir:*)"], &[], true).shell("mkdir a"), Asks);
+    assert_eq!(with(&[], &[], &["Edit(secret/**)"], true).shell("mkdir secret/a"), Refused);
+    assert_eq!(with(&[], &[], &[], true).shell("mkdir a"), Runs, "edits are accepted");
+    assert_eq!(with(&[], &[], &[], true).shell("nohup ls && mkdir a"), Asks, "that writes another file");
+    // One directory that is judged does not speak for another that is not.
+    let fixed = healix_core::config::CommandRule {
+        program: "mkdir".into(),
+        args: vec!["../b".into()],
+        any_args: false,
+        risk: "R2".into(),
+    };
+    let e = env(|c| {
+        c.policy.auto_accept_edits = true;
+        c.policy.commands.push(fixed);
+    });
+    assert_eq!((e.shell("mkdir ../b"), e.shell("mkdir a && mkdir ../b")), (Asks, Asks));
+    // A class that the operator gave stays what it was.
+    let rule = |risk: &str| healix_core::config::CommandRule {
+        program: "mkdir".into(),
+        args: vec![],
+        any_args: true,
+        risk: risk.into(),
+    };
+    assert_eq!(env(|c| c.policy.commands.push(rule("R1"))).shell("mkdir ../a"), Runs);
+    assert_eq!(env(|c| c.policy.commands.push(rule("R4"))).shell("mkdir a"), Asks);
+}
+
+/// A program as an argument is often longer than any path can be. That says
+/// nothing against a rule that allows it.
+#[cfg(unix)]
+#[test]
+fn a_long_argument_that_is_no_path_does_not_undo_a_rule() {
+    let e = env(|c| c.shared.allow = vec!["Bash(python3:*)".into(), "Bash(cat:*)".into()]);
+    let ws = e.s.workspace.display().to_string();
+    let line = |n| format!("print('=== feature {n} ===', result.stdout.strip() == 'x{n}', {{'a': [1, 2]}})\n");
+    for n in [10, 130] {
+        let code = format!("\nimport os, sys\nsys.path.insert(0, '.')\n{}", (0..n).map(line).collect::<String>());
+        let s = format!("cd '{ws}' && python3 -c \"{code}\"");
+        let a = e.rt.registry.get("shell", &e.s.workspace).unwrap();
+        let a = a.assessment(&json!({"command": s}), &e.ctx(&e.s));
+        assert_eq!(e.shell(&s), Runs, "{n} lines: {} {}", a.reason, a.analyzed);
+        assert_eq!(e.decide("exec", json!({"program": "python3", "args": ["-c", code]})), Runs, "{n} lines");
+    }
+    // Where a program might still make a shorter path of it.
+    let up = "a/../".repeat(1000);
+    for s in [format!("cat {up}x"), format!("cat {}x", "./".repeat(3000)), format!("cat {}*", "a/".repeat(3000))] {
+        assert_eq!(e.shell(&s), Asks, "{}", &s[..20]);
+    }
+    // Then the reason is said, also if there is one more.
+    let a = e.rt.registry.get("shell", &e.s.workspace).unwrap();
+    let a = a.assessment(&json!({"command": format!("python3 {up}x")}), &e.ctx(&e.s));
+    assert_eq!(a.reason, "python3: not known to be read-only; a path that is too long to look at");
+    let ko = healix_core::i18n::Lang::Ko.reason(&a.reason);
+    assert!(ko.starts_with("python3: ") && !ko.contains("read-only") && !ko.contains("too long"), "{ko}");
+}
+
+#[cfg(unix)]
+#[test]
+fn where_cd_searches_is_not_known() {
+    let e = env(|c| {
+        c.shared.env.insert("CDPATH".into(), "/tmp".into());
+    });
+    std::fs::create_dir_all(e.s.workspace.join("sub")).unwrap();
+    std::fs::write(e.s.workspace.join("sub/a"), "").unwrap();
+    assert_eq!(e.shell("cd sub && cat a"), Asks);
+    assert_eq!(e.shell("cd ./sub && cat a"), Runs);
+    assert_eq!(env(|_| {}).shell("cd . && ls"), Runs);
+}

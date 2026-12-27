@@ -368,11 +368,18 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             serde_json::to_string_pretty(
                 &json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
             "limit_kind":end["limit_kind"], "can_resume":end["can_resume"], "attempt":end["attempt"],
+            "unfinished_steps": end["unfinished_steps"], "open_approvals": end["open_approvals"],
             "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]})
             )?
         );
     } else if !r.stream && end["state"] == "completed" {
         println!("{}", if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
+    }
+    if !json_out
+        && !r.stream
+        && let Some(left) = app.lang.left_over(&end)
+    {
+        eprintln!("{}", view::yellow(&left));
     }
     Ok(match ops::task_exit(&end) {
         0 if declined => exit::DECLINED,
@@ -396,7 +403,12 @@ async fn approve(conn: &Conn, r: &Run, a: &Value, tty: bool, lang: healix_core::
     } else {
         eprintln!("{}", view::yellow(&lang.tf("run.declined", &[("action", &view::cell(&a["context"]["summary"]))])));
     }
-    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if yes { "approve" } else { "deny" }});
+    let mut p =
+        json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": if yes { "approve" } else { "deny" }});
+    if !tty {
+        // So that the model does not take it for the decision of a person.
+        p["nobody"] = json!(true);
+    }
     if let Err(e) = conn.link.act("approval.resolve", p).await {
         eprintln!("{}", view::clean(&e.text(lang)));
     }

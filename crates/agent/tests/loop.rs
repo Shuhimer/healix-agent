@@ -570,6 +570,125 @@ async fn turns_of_one_session_come_one_after_the_other() {
     assert_eq!(texts, ["one", "FIRST", "two", "SECOND"]);
 }
 
+#[tokio::test]
+async fn a_whole_line_as_a_program_is_refused_before_anybody_is_asked() {
+    let line = "mkdir -p ledger tests";
+    let e = env(
+        json!([
+            {"step": 0, "tool_calls": [call("exec", json!({"program": line}))]},
+            {"step": 1, "tool_calls": [call("process_start", json!({"program": line}))]},
+            {"step": 2, "tool_calls": [call("terminal", json!({"program": "no such/tool here", "args": ["x"]}))]},
+            {"step": 3, "text": "done"}
+        ]),
+        Approval::Once,
+    );
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(e.ui.asked.lock().unwrap().is_empty(), "{r:?}");
+    assert!(r.iter().all(|r| r.contains("There is no program named") && r.contains("args")), "{r:?}");
+    assert!(r[0].contains(r#"args=["-p","ledger","tests"]"#), "{}", r[0]);
+    assert_eq!(e.rt.db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_with_a_space_in_its_name_runs() {
+    let e = env(
+        json!([
+            {"step": 0, "tool_calls": [call("exec", json!({"program": "./my tool", "args": ["one"]}))]},
+            {"step": 1, "tool_calls": [call("exec", json!({"program": "./my tool", "cwd": "sub dir"}))]},
+            {"step": 2, "tool_calls": [call("exec", json!({"program": "my tool", "env": {"PATH": "WS:/usr/bin:/bin"}}))]},
+            {"step": 3, "text": "done"}
+        ]),
+        Approval::Once,
+    );
+    let script = std::fs::read_to_string(e.dir.path().join("script.json")).unwrap();
+    std::fs::write(e.dir.path().join("script.json"), script.replace("WS", e.ws().to_str().unwrap())).unwrap();
+    std::fs::create_dir_all(e.ws().join("sub dir")).unwrap();
+    for (f, says) in [("my tool", "first"), ("sub dir/my tool", "second")] {
+        std::fs::write(e.ws().join(f), format!("#!/bin/sh\necho {says} $1\n")).unwrap();
+        std::fs::set_permissions(e.ws().join(f), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r[0].contains("first one") && r[1].contains("second") && r[2].contains("first"), "{r:?}");
+}
+
+#[tokio::test]
+async fn files_that_were_read_are_known_after_a_restart() {
+    let e = env(
+        json!([
+            {"when": "read", "step": 0, "tool_calls": [
+                call("read", json!({"path": "a"})), call("read", json!({"path": "b"})),
+                call("read", json!({"path": "part", "limit": 1}))]},
+            {"when": "read", "step": 1, "text": "read"},
+            {"when": "work", "step": 0, "tool_calls": [call("edit", json!({"path": "a", "old": "old", "new": "new"}))]},
+            {"when": "work", "step": 1, "tool_calls": [call("write", json!({"path": "b", "content": "mine"}))]},
+            {"when": "work", "step": 2, "tool_calls": [call("write", json!({"path": "part", "content": "mine"}))]},
+            {"when": "work", "step": 3, "tool_calls": [call("write", json!({"path": "c", "content": "mine"}))]},
+            {"when": "work", "step": 4, "text": "done"}
+        ]),
+        Approval::Once,
+    );
+    for f in ["a", "b", "c"] {
+        std::fs::write(e.ws().join(f), "old").unwrap();
+    }
+    std::fs::write(e.ws().join("part"), "one\ntwo\n").unwrap();
+    let (s, _) = e.go("read").await;
+    let id = s.id.clone();
+    drop(s);
+    std::fs::write(e.ws().join("b"), "changed by someone").unwrap();
+    // Another process knows only what is stored.
+    let again = e.rt.open(&e.rt.sessions.get(&id).unwrap()).unwrap();
+    e.turn(&again, "work").await;
+    let r = e.results(&again);
+    let r = &r[3..];
+    assert_eq!(std::fs::read_to_string(e.ws().join("a")).unwrap(), "new", "{r:?}");
+    assert!(r[1].contains("changed since it was read"), "{r:?}");
+    assert!(r[2].contains("Only parts of"), "{r:?}");
+    assert!(r[3].contains("was not read in this session"), "{r:?}");
+}
+
+#[tokio::test]
+async fn going_back_forgets_what_was_read_for_good() {
+    let e = env(
+        json!([
+            {"when": "read", "step": 0, "tool_calls": [call("read", json!({"path": "a"}))]},
+            {"when": "read", "step": 1, "text": "read"},
+            {"when": "work", "step": 0, "tool_calls": [call("write", json!({"path": "a", "content": "mine"}))]},
+            {"when": "work", "step": 1, "text": "done"}
+        ]),
+        Approval::Once,
+    );
+    std::fs::write(e.ws().join("a"), "old").unwrap();
+    let (s, _) = e.go("read").await;
+    let first = e.rt.sessions.history(&s.id).unwrap()[0].0;
+    rewind::conversation(&e.rt, &s, first).unwrap();
+    let again = e.rt.open(&e.rt.sessions.get(&s.id).unwrap()).unwrap();
+    e.turn(&again, "work").await;
+    let r = e.results(&again);
+    assert!(r.last().unwrap().contains("was not read in this session"), "{r:?}");
+}
+
+/// Whether a file is there is not told where the policy refuses the call.
+#[tokio::test]
+async fn what_is_denied_is_not_looked_for() {
+    let e = env_with(
+        json!([
+            {"step": 0, "tool_calls": [
+                call("exec", json!({"program": "x y/../there"})), call("exec", json!({"program": "x y/../nothing"}))]},
+            {"step": 1, "text": "done"}
+        ]),
+        Approval::Once,
+        |c| c.policy.profile = healix_core::config::Profile::ReadOnly,
+    );
+    std::fs::create_dir_all(e.ws().join("x y")).unwrap();
+    std::fs::write(e.ws().join("there"), "").unwrap();
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r.iter().all(|r| r.starts_with("DENIED by policy")), "{r:?}");
+}
+
 /// Lock the file exactly when the mock streams its answer, before usage is recorded.
 struct LockedAnswer {
     cancel: Option<CancellationToken>,

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use healix_agent::image::Picture;
 use healix_agent::session::Session;
+use healix_agent::steps::ENDED;
 use healix_agent::{AgentEvent, Approval, ApprovalRequest, PlanAnswer, StopKind, TurnOutcome, Ui};
 use healix_client::proto::{RpcError, code};
 use healix_core::config::Priority;
@@ -357,7 +358,29 @@ impl Server {
         }
     }
     pub fn task(&self, id: &str) -> Result<Value> {
-        Ok(self.task_json(&self.task_row(id)?))
+        let row = self.task_row(id)?;
+        let mut t = self.task_json(&row);
+        if finished(row["state"].as_str().unwrap_or("")) {
+            self.left_over(&mut t);
+        }
+        Ok(t)
+    }
+
+    /// What is still open of work that has ended, as the program knows it. The
+    /// model may say that everything is done. This changes no state.
+    fn left_over(&self, t: &mut Value) {
+        let session = t["session"].as_str().unwrap_or("");
+        let steps = self.rt.db.count(
+            &format!(
+                "SELECT count(*) FROM tasks WHERE session_id=?1 AND rewound IS NULL AND status NOT IN ({ENDED})
+                 AND created_at<=?2"
+            ),
+            params![session, t["finished_at"].as_str().unwrap_or("")],
+        );
+        let approvals = healix_agent::grants::left_open(&self.rt.db, session, t["id"].as_str());
+        // Unknown is not none.
+        let known = |n: Result<i64>| n.map_or(Value::Null, |n| json!(n));
+        (t["unfinished_steps"], t["open_approvals"]) = (known(steps), known(approvals));
     }
 
     /// Public form of a task row, with long texts shortened.
@@ -518,7 +541,8 @@ impl Server {
         let title = t["title"].as_str().unwrap_or("");
         let end = if state == "completed" { &t["result"] } else { &t["error"] };
         let message = format!("{state}: {title}\n{}", text::truncate_middle(end.as_str().unwrap_or(""), 1500).0);
-        let input = json!({"message": message, "title": title, "task_id": t["id"], "waiting_approvals": open});
+        let input = json!({"message": message, "title": title, "task_id": t["id"], "waiting_approvals": open,
+            "unfinished_steps": t["unfinished_steps"]});
         self.tell_hooks(session, "Notification", kind, input);
     }
 

@@ -439,6 +439,11 @@ impl Ops {
         } else {
             [text(t, "result"), text(t, "error")].join("\n")
         };
+        // First, so that a long result does not push it out.
+        let body = match self.rt.config.language.notification().left_over(t) {
+            Some(left) => format!("{left}\n{body}"),
+            None => body,
+        };
         self.notify(notify::Message {
             severity,
             title: (key, vec![("title", text(t, "title").into()), ("session", text(t, "session_name").into())]),

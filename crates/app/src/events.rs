@@ -216,7 +216,8 @@ impl Printer {
             }
             "task.completed" if self.all || p["background"] == true => {
                 let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
-                format!("{} {}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
+                let left = self.lang.left_over(p).map_or(String::new(), |l| format!("\n  {}", yellow(&l)));
+                format!("{} {}{left}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
             }
             "task.failed" if p["limit_kind"].is_string() => {
                 let why = self.lang.task_limit(&s("limit_kind")).unwrap_or_else(|| s("error"));
