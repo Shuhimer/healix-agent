@@ -169,6 +169,8 @@ struct Acc {
     /// Content blocks by stream index; `partial` collects tool input text.
     blocks: Vec<(Value, String)>,
     usage: Usage,
+    input_known: bool,
+    output_known: bool,
     stop: Option<String>,
     done: bool,
 }
@@ -178,11 +180,15 @@ impl Acc {
         let n = |k: &str| u[k].as_u64();
         if let Some(i) = n("input_tokens") {
             self.usage.cached = n("cache_read_input_tokens").unwrap_or(0);
-            self.usage.input = i + self.usage.cached + n("cache_creation_input_tokens").unwrap_or(0);
+            self.input_known = true;
+            self.usage.cache_write = n("cache_creation_input_tokens").unwrap_or(0);
+            self.usage.input = i.saturating_add(self.usage.cached).saturating_add(self.usage.cache_write);
         }
         if let Some(o) = n("output_tokens") {
             self.usage.output = o;
+            self.output_known = true;
         }
+        self.usage.incomplete = !self.input_known || !self.output_known;
     }
 
     fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {

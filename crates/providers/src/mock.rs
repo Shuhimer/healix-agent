@@ -213,7 +213,7 @@ impl Provider for Mock {
         let output = healix_core::text::estimate_tokens(&text) as u64 + 10;
         Ok(ChatResponse {
             stop,
-            usage: rule.and_then(|r| r.usage).unwrap_or(Usage { input: input as u64, output, cached: 0 }),
+            usage: rule.and_then(|r| r.usage).unwrap_or(Usage { input: input as u64, output, ..Default::default() }),
             text,
             dropped: left_out(stop, &mut tool_calls),
             tool_calls,

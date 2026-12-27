@@ -2400,3 +2400,10 @@
 "help.Forget an HTTP server's authorization in this local daemon" = "로컬 데몬에서 HTTP 서버의 로그인 정보 삭제"
 "help.Registered public OAuth client ID. Otherwise request dynamic registration" = "등록된 공개 OAuth 클라이언트 ID. 생략하면 동적 등록 요청"
 "help.Session name or ID. If omitted, prompt for it" = "세션 이름 또는 ID. 생략하면 직접 입력"
+
+"cost.invalid" = "healix.prices에 통화는 영문 대문자 세 글자, 단가는 0 이상의 유한한 수로 입력하세요."
+"cost.unpriced" = "단가 없음 {n}건"
+"cost.unknown" = "사용량을 알 수 없는 요청 {n}건 제외"
+"cost.empty" = "요청 없음"
+"cost.unavailable" = "비용 확인 불가"
+"dash.col.cost" = "예상 비용"

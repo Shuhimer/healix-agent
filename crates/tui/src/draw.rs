@@ -626,6 +626,14 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
                     let (s, t) = cell(k);
                     add(k, s, t);
                 }
+                for row in h.usage.as_array().into_iter().flatten().take(10) {
+                    let cost = healix_core::cost::display(&row["cost"], ui.lang);
+                    add(
+                        "cost",
+                        format!("{} · {} · {}", clean(str(row, "day")), clean(str(row, "model")), clean(&cost)),
+                        Tone::Plain,
+                    );
+                }
                 for p in h.providers.as_array().into_iter().flatten() {
                     let s = str(p, "state");
                     let line = format!(

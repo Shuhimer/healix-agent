@@ -973,11 +973,34 @@ impl Server {
 
     /// Tokens per day and model for the last 30 days.
     fn usage(&self) -> Result<Vec<Value>> {
-        self.rt.db.rows(
-            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached FROM usage_daily
-             GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
+        let mut rows=self.rt.db.rows(
+            "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached,
+             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated
+             FROM usage_daily GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
             [],
-        )
+        )?;
+        for row in &mut rows {
+            let mut cost = healix_core::cost::Cost::default();
+            cost.add(&self.rt.config.prices, row);
+            row["cost"] = json!(cost);
+        }
+        Ok(rows)
+    }
+
+    /// A fork is a new conversation, only subagent work belongs to the parent.
+    pub(crate) fn session_cost(&self, id: &str) -> Result<healix_core::cost::Cost> {
+        let mut cost = healix_core::cost::Cost::default();
+        for row in self.rt.db.rows(
+            "WITH RECURSIVE family(id) AS (
+             VALUES(?1) UNION SELECT s.id FROM sessions s JOIN family f ON f.id=s.parent_id WHERE s.kind='subagent')
+             SELECT model,sum(requests) requests,sum(metered) metered,sum(fresh) fresh,sum(cache_read) cache_read,
+             sum(cache_write) cache_write,sum(generated) generated FROM usage_daily
+             WHERE session_id IN (SELECT id FROM family) GROUP BY model",
+            [id],
+        )? {
+            cost.add(&self.rt.config.prices, &row);
+        }
+        Ok(cost)
     }
 
     async fn call(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value> {
@@ -1080,7 +1103,7 @@ impl Server {
                     (healix_agent::context::usage(&rt, &info, open.as_deref(), kind).ok(), files.ok())
                 });
                 let (usage, files) = look.await.unwrap_or_default();
-                json!({"instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
+                json!({"cost": self.session_cost(&i.id)?, "instructions": files, "messages": active.len(), "compacted": !i.summary.is_empty(), "estimated_tokens": estimate,
                     "last_request_tokens": a.context_tokens, "last_request_cached": a.context_cached, "context_window": a.context_window, "usage": usage,
                     "input_tokens": i.input_tokens, "output_tokens": i.output_tokens, "cached_tokens": i.cached_tokens})
             }

@@ -3,6 +3,12 @@
 [Configuration](configuration.md) · [Dashboard](dashboard.md) · [한국어](ko.md) ·
 [Skills](skills.md)
 
+## Instructions and usage
+
+Use [file rules](configuration.md#rules-for-files) to scope instructions to
+matching files. See [cost estimates](configuration.md#cost-estimates) to
+set your own rates for `healix usage`, `/context` and dashboard host details.
+
 ## Sessions
 
 `healix` starts a session in the current directory. Type a request; Enter

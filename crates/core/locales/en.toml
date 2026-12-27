@@ -2400,3 +2400,10 @@
 "help.Forget an HTTP server's authorization in this local daemon" = "Forget an HTTP server's authorization in this local daemon"
 "help.Registered public OAuth client ID. Otherwise request dynamic registration" = "Registered public OAuth client ID. Otherwise request dynamic registration"
 "help.Session name or ID. If omitted, prompt for it" = "Session name or ID. If omitted, prompt for it"
+
+"cost.invalid" = "Use three uppercase letters for currency and finite nonnegative rates in healix.prices."
+"cost.unpriced" = "No price for {n} requests"
+"cost.unknown" = "Excluded {n} requests without complete usage"
+"cost.empty" = "No requests"
+"cost.unavailable" = "Cost unavailable"
+"dash.col.cost" = "Estimated cost"
