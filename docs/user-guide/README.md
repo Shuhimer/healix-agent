@@ -11,7 +11,20 @@ set your own rates for `healix usage`, `/context` and dashboard host details.
 
 ## Sessions
 
-`healix` starts a session in the current directory. Type a request; Enter
+Run `healix` in the directory where you want to work. The opening message
+says whether you are connected to the local daemon or running standalone.
+If the daemon has work running or waiting for an answer in this directory,
+use the arrow keys and Enter to join a session. Enter alone starts a new one.
+Tab shows active sessions in other directories. Esc leaves without joining
+or starting anything. When another client has control you can watch. Use
+`/control` to ask for control. Once you have it, Enter obeys `execution.while_busy`.
+
+Set `healix.execution.on_start` to `"new"` to always start fresh. The default
+`"ask"` honors `auto_resume_session` before offering the list. A configured
+startup dashboard takes precedence over both. Explicit startup options,
+a remote host and piped input skip the list.
+
+Type a request. Enter
 sends, Alt+Enter or a trailing `\` starts a new line. `/` lists commands and `@`
 files while you type: arrows choose, Tab or Enter takes one, Esc closes.
 Esc also interrupts the work and keeps what you have typed; Ctrl+C does too, and
@@ -367,7 +380,7 @@ the Windows service manager.
 From now on sessions belong to the daemon. Closing the terminal, or Ctrl+B d,
 only detaches. `healix attach NAME` shows what happened meanwhile and goes on
 live. `default_mode` and `auto_start_daemon` in `healix.execution` change when the daemon
-is used; a session is never joined unless you name it or use `--continue`.
+is used. The startup list opens only for work on the local daemon.
 
 ```sh
 healix session create api --cwd ~/src/api
@@ -699,3 +712,36 @@ Use `allowed_hosts` for exact external authorities including nonstandard
 ports, and `trusted_proxies` for peer IP addresses. Require the proxy to
 overwrite X-Forwarded-Host and X-Forwarded-Proto and serve HTTPS. A bind
 outside loopback requires TLS. Remove the web setting before downgrading.
+
+## TypeScript SDK
+
+Use Node 22 or later and the native HEALIX executable. Once your release
+includes the SDK, install it with `npm install @shuhimer/healix-sdk`.
+On Windows set `executable` to the actual `healix.exe` path. A path with
+spaces is one argument. No shell is involved.
+
+```js
+import { createHealix } from "@shuhimer/healix-sdk";
+const client = await createHealix({mode:"daemon"});
+try {
+  const session = await client.sessions.create({cwd:process.cwd(),permission:"read_only"});
+  for await (const event of session.run("Review this project.")) {
+    if (event.type === "text") process.stdout.write(event.text);
+    if (event.type === "approval") await event.deny();
+    if (event.type === "question") await event.answer("");
+    if (event.type === "plan") await event.answer("no");
+  }
+} finally { await client.close(); }
+```
+
+Daemon mode needs a running daemon. Omitting `mode` starts a standalone
+child server which stops when you close the client. Call
+`client.sessions.list()` to see existing sessions and
+`client.sessions.resume(id)` to join one. Check `session.readOnly` before
+sending input. Another controller keeps control. `session.interrupt()`
+requests a stop. Read retained events after a saved number with
+`session.events(seq)`. A lost reply can mean that the task already started.
+Check `session.tasks()` before sending anything else.
+
+For images, model selection, single approvals and an MCP tool, see the
+[SDK guide and examples](../../sdk/README.md).
