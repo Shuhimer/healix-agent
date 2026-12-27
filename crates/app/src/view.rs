@@ -307,7 +307,7 @@ pub fn tasks(v: &Value) -> String {
     let r = rows(v, |t| {
         vec![
             short(&t["id"]),
-            state(t["state"].as_str().unwrap_or("-")),
+            state(if t["limit_kind"].is_string() { "limited" } else { t["state"].as_str().unwrap_or("-") }),
             cell(&t["session_name"]),
             cell(&t["title"]),
             cell(&t["priority"]),
@@ -345,7 +345,12 @@ pub fn task(t: &Value) -> String {
     );
     for (k, l) in [("prompt", "Prompt"), ("result", "Result"), ("error", "Error")] {
         if let Some(x) = t[k].as_str().filter(|x| !x.is_empty()) {
-            s.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", l)), clean(x)));
+            let shown = if k == "error" {
+                screen().task_limit(t["limit_kind"].as_str().unwrap_or("")).unwrap_or_else(|| clean(x))
+            } else {
+                clean(x)
+            };
+            s.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", l)), shown));
         }
     }
     if let Some(c) = t["children"].as_array().filter(|c| !c.is_empty()) {

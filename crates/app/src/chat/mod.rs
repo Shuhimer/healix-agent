@@ -47,6 +47,7 @@ pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick,
 const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
+    Rule(String),
     Print(String),
     End(Outcome),
     /// Candidates for the word being completed.
@@ -138,6 +139,7 @@ struct Chat<'a> {
     offer: Option<grants::Offer>,
     /// The line that was sent last, as far as it was typed.
     by_hand: String,
+    proposed_rule: Option<String>,
     /// Where keys without a pause began, and how many they are.
     burst: Option<(usize, usize)>,
     last_key: Option<Instant>,
@@ -253,6 +255,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         longer: None,
         offer: None,
         by_hand: String::new(),
+        proposed_rule: None,
         burst: None,
         last_key: None,
         last_text: None,
@@ -446,6 +449,11 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     c.give(given);
                     c.by_hand.clear();
                     c.send(&p, app.config.execution.while_busy == WhileBusy::Join);
+                }
+                Some(Msg::Rule(rule)) => {
+                    let message = c.app.lang.tf("chat.rule_offer", &[("rule", &rule)]);
+                    c.print(yellow(&message));
+                    c.proposed_rule = Some(rule);
                 }
                 Some(Msg::Unsent) => {
                     if let Some(l) = &mut c.choice { l.sent = false }
@@ -1317,16 +1325,28 @@ impl Chat<'_> {
                 self.decided = a["id"].as_str().map(String::from);
                 let decision = if r == Reply::Deny { "deny" } else { "approve" };
                 let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision,
-                    "remember": r == Reply::Always});
+                    "remember": r == Reply::Always,
+                    "suggest_rule": r==Reply::Approve && self.mode=="interactive" && !matches!(self.kind,Kind::Remote(_))});
                 ("approval.resolve", p)
             }
             _ => return true,
         };
         let (link, tx) = (self.link.clone(), self.tx.clone());
         tokio::spawn(async move {
-            if let Err(e) = link.act(method, p).await {
-                let _ = tx.send(Msg::Print(red(&view::clean(&e.text(view::screen())))));
-                let _ = tx.send(Msg::Unsent);
+            let direct = p["suggest_rule"] == true;
+            match link.act(method, p).await {
+                Ok(answer) if direct => {
+                    if let Some(rule) = answer["suggestion"].as_str()
+                        && healix_agent::policy::known_suggestion(rule)
+                    {
+                        let _ = tx.send(Msg::Rule(rule.to_owned()));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = tx.send(Msg::Print(red(&view::clean(&e.text(view::screen())))));
+                    let _ = tx.send(Msg::Unsent);
+                }
             }
         });
         true
@@ -1430,6 +1450,39 @@ impl Chat<'_> {
         let sent = std::mem::take(&mut self.editor.sent);
         (self.by_hand, self.burst) = (sent.by_hand(), None);
         let with = sent.with;
+        let pending = self.proposed_rule.take();
+        if s.split_whitespace().next() == Some("/allow-rule") {
+            let saved = pending.as_deref().is_some_and(|rule| {
+                if matches!(self.kind, Kind::Remote(_))
+                    || self.mode != "interactive"
+                    || !with.is_empty()
+                    || self.by_hand.trim() != s
+                    || s != format!("/allow-rule {rule}")
+                {
+                    return false;
+                }
+                self.app
+                    .edit_config(|doc| {
+                        if doc["permissions"].is_null() {
+                            doc["permissions"] = json!({});
+                        }
+                        let Some(permissions) = doc["permissions"].as_object_mut() else {
+                            anyhow::bail!("permissions")
+                        };
+                        let Some(allow) = permissions.entry("allow").or_insert_with(|| json!([])).as_array_mut() else {
+                            anyhow::bail!("permissions.allow")
+                        };
+                        if !allow.iter().any(|a| a == rule) {
+                            allow.push(json!(rule));
+                        }
+                        Ok(())
+                    })
+                    .is_ok()
+            });
+            let message = self.t(if saved { "chat.rule_saved" } else { "chat.rule_skipped" });
+            self.print(yellow(&message));
+            return None;
+        }
         if self.asking_switch.is_some() {
             self.no_switch();
             return self.leave(Outcome::Switch(s));

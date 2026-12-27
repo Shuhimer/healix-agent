@@ -1964,3 +1964,71 @@ async fn a_repeat_investigation_keeps_the_makers_limits() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_relay_cannot_see_half_a_batch_of_destinations() {
+    let d = dir();
+    let cfg = channels(d.path(), &dead().await, &dead().await, "P4");
+    let r = Rig::new(d.path(), &cfg);
+    // Stop the batch at its second destination, regardless of iteration order.
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         WHEN EXISTS (SELECT 1 FROM notifications WHERE dedup_key=NEW.dedup_key)
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.notify(alarm("P0", "partial"));
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 0);
+    r.ops.rt.db.exec("DROP TRIGGER stop_batch", []).unwrap();
+    r.ops.notify(alarm("P0", "partial"));
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 2);
+}
+
+#[tokio::test]
+async fn a_failed_event_acknowledgement_rolls_back_the_incident() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    *r.host.answer.lock().unwrap() = json!({"state": "completed", "result": "PROBLEM: slow"});
+    r.monitor(json!({"name": "ai", "check": {"type": "agent", "prompt": "Is it slow?"}, "failures": 1, "on_event": "incident"})).await;
+    r.ops.rt.db.exec(
+        "INSERT INTO events(id,monitor,kind,severity,message,fingerprint,created_at,updated_at) VALUES('evt_before','ai','line','P2','from before','before',?1,?1)", [now()]).unwrap();
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.id='evt_before'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.run().unwrap();
+    // Recovery processes pending events before the first fresh check.
+    r.health("ai", "firing").await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE id='evt_before' AND handled='pending'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM incidents WHERE fingerprint='before'"), 0);
+}
+
+#[tokio::test]
+async fn a_limit_does_not_spend_a_schedule_retry() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    *r.host.answer.lock().unwrap() = json!({"state":"failed", "limit_kind":"tokens", "error":"token limit"});
+    r.call(
+        "schedule.create",
+        json!({"spec":{"name":"budget","when":{"every_secs":600},"retries":2,
+         "action":{"type":"prompt","prompt":"change"}}}),
+    )
+    .await;
+    r.call("schedule.run", json!({"name":"budget"})).await;
+    until("budget ended", async || {
+        let v = r.call("schedule.runs", json!({"name":"budget"})).await;
+        assert_eq!(v[0]["attempt"], 1);
+        (v[0]["status"] == "failed").then_some(())
+    })
+    .await;
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 1);
+}

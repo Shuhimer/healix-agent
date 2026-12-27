@@ -384,3 +384,51 @@ fn an_answer_is_always_written_down() {
     let row = e.rt.db.row("SELECT count(*) AS n FROM audit WHERE action='instruction.decide'", []).unwrap().unwrap();
     assert_eq!(row["n"], 1);
 }
+
+#[tokio::test]
+async fn claude_rules_follow_files_once_across_compaction() -> anyhow::Result<()> {
+    use healix_providers::Message;
+    use serde_json::json;
+    let e = Env::new(&[
+        ("repo/.claude/rules/common.md", "ALWAYS HERE"),
+        ("repo/.claude/rules/lang/rust.md", "---\npaths:\n  - 'src/**/*.{rs,toml}'\n---\nON RUST"),
+        ("repo/.claude/rules/docs.md", "---\npaths: '*.md'\n---\nON DOCS"),
+        ("repo/src/a.rs", ""),
+    ]);
+    let mut config = e.rt.config.clone();
+    let script = e.dir.path().join("summary.json");
+    std::fs::write(&script, r#"[{"text":"summary"}]"#)?;
+    config.providers.get_mut("mock").unwrap().script = Some(script);
+    let rt = &Runtime::new(config, e.rt.paths.clone(), e.rt.db.clone())?;
+    let s = rt.create_session("chat", &e.ws())?;
+    let mut active = vec![];
+    let initial = prompt::prepare(rt, &s, &mut active, true).await?.system;
+    assert!(initial.contains("ALWAYS HERE") && !initial.contains("ON RUST") && !initial.contains("ON DOCS"));
+    for n in 0..2 {
+        for row in [
+            json!({"role":"user","text":"read it"}),
+            json!({"role":"assistant","text":"","tool_calls":[{"id":n.to_string(),"name":"read","arguments":{"path":"src/a.rs"}}]}),
+            json!({"role":"tool","name":"read","call_id":n.to_string(),"content":"ok"}),
+        ] {
+            let m: Message = serde_json::from_value(row)?;
+            active.push((rt.sessions.append(&s.id, &m)?, m));
+        }
+        assert_eq!(prompt::prepare(rt, &s, &mut active, false).await?.system, initial);
+    }
+    let messages = serde_json::to_string(&active)?;
+    assert_eq!(messages.matches("ON RUST").count(), 1, "{messages}");
+    assert!(!messages.contains("ON DOCS"));
+    assert!(
+        instructions::overview(rt, &s.id, &e.ws())?.iter().any(|f| f.path.ends_with("rust.md") && f.state == "read")
+    );
+    for n in 0..12 {
+        for row in [json!({"role":"user","text":format!("go {n}")}), json!({"role":"assistant","text":"ok"})] {
+            rt.sessions.append(&s.id, &serde_json::from_value(row)?)?;
+        }
+    }
+    context::compact(rt, &s, "default", Some(""), &tokio_util::sync::CancellationToken::new()).await?.unwrap();
+    let mut active = rt.sessions.active(&s.id)?;
+    let next = prompt::prepare(rt, &s, &mut active, true).await?.system;
+    assert_eq!((next + &serde_json::to_string(&active)?).matches("ON RUST").count(), 1);
+    Ok(())
+}

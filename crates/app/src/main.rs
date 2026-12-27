@@ -246,7 +246,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Cmd::Model { cmd }) => local::model(&app, cmd),
         Some(Cmd::Skill { cmd }) => local::skill(&app, cmd).await,
         Some(Cmd::A2a { cmd }) => local::a2a(&app, cmd).await,
-        Some(Cmd::Op(Op::Mcp { cmd: cmd @ (cli::McpCmd::Add { .. } | cli::McpCmd::Remove { .. }) })) => {
+        Some(Cmd::Op(Op::Mcp {
+            cmd:
+                cmd @ (cli::McpCmd::Add { .. }
+                | cli::McpCmd::Remove { .. }
+                | cli::McpCmd::Login { .. }
+                | cli::McpCmd::Logout { .. }),
+        })) => {
             let (v, t) = local::mcp(&app, cmd).await?;
             app.say(&v, &t);
             Ok(0)
@@ -276,6 +282,7 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
     let local = !matches!(conn.kind, connect::Kind::Remote(_));
     let place = if local { serde_json::json!({"workspace": std::env::current_dir()?}) } else { serde_json::json!({}) };
     let out = ops::Out {
+        standalone_command: conn.kind == connect::Kind::Standalone,
         json: app.global.json,
         confirm: App::interactive().then_some(&ask),
         write: &write,
