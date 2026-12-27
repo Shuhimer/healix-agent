@@ -1,3 +1,4 @@
+use crate::reason;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -367,7 +368,7 @@ impl ProviderError {
         }
     }
     pub fn speaks_of_images(&self) -> bool {
-        self.to_string().to_lowercase().contains("image")
+        reason::before(&self.to_string()).to_lowercase().contains("image")
     }
 
     pub(crate) fn from_reqwest(e: reqwest::Error) -> Self {
@@ -384,7 +385,7 @@ impl ProviderError {
     /// The size of the window, if a service that refused a request names it.
     pub fn window(&self) -> Option<usize> {
         let Self::ContextTooLong(m) = self else { return None };
-        let m = m.to_lowercase();
+        let m = reason::before(m).to_lowercase();
         let after = |what: &str| {
             let rest = m[m.find(what)? + what.len()..].trim_start_matches([' ', '(', ':']);
             let end = rest.find(|c: char| !c.is_ascii_digit() && c != ',').unwrap_or(rest.len());
@@ -409,15 +410,12 @@ impl ProviderError {
         let status = r.status().as_u16();
         let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(wait_asked);
         let body = r.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                let e = v.get("error").cloned().unwrap_or(v);
-                e.get("message").or(Some(&e)).map(|m| m.as_str().map_or_else(|| m.to_string(), String::from))
-            })
-            .unwrap_or(body);
+        let error = serde_json::from_str::<Value>(&body).ok().map(|v| v.get("error").cloned().unwrap_or(v));
+        let said = error.as_ref().map(|e| e.get("message").unwrap_or(e));
+        let detail = said.map(|m| m.as_str().map_or_else(|| m.to_string(), String::from)).unwrap_or(body);
         let detail = healix_core::redact::redact(&healix_core::text::truncate_middle(&detail, 600).0);
-        let message = format!("HTTP {status}: {detail}");
+        let message = format!("HTTP {status}: {}", reason::told(&detail, error.as_ref().unwrap_or(&Value::Null)));
+        // The reason behind it is only for people: it decides nothing.
         let lower = detail.to_lowercase();
         match status {
             401 | 403 => Self::Auth(message),
