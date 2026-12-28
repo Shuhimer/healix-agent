@@ -180,6 +180,9 @@ async fn what_the_session_did_not_make_still_asks() {
         "ln -f mine.txt a; rm a",
         // Both run at the same time.
         "rm -f a | sh -c 'cat >/dev/null'",
+        "\nrm -f a | sh -c 'cat >/dev/null'",
+        "# clean up\nrm -f a | sh -c 'cat >/dev/null'",
+        "echo hi;\n\nsh -c 'mv mine.txt a' |\n rm -f a",
     ];
     for l in lines {
         assert_eq!(w.shell(&[l]).await.len(), 1, "{l}: {:?}", w.said().last());
@@ -369,6 +372,10 @@ async fn what_a_command_puts_back_or_moves_in_is_not_its_own() {
     assert!(w.shell(&["sh -c 'cp -p mine.txt got && rm mine.txt'"]).await.is_empty());
     assert_eq!(w.shell(&["rm got"]).await.len(), 1);
     assert!(w.has("got"));
+    // It may get the number that a file of the session had.
+    assert!(w.shell(&["sh -c 'echo x > a'"]).await.is_empty());
+    assert!(w.shell(&["sh -c 'rm a; cp -p got a; rm got'"]).await.is_empty());
+    assert_eq!(w.shell(&["rm a"]).await.len(), 1);
 }
 
 /// What a line does to its own files leaves other changes as they can be taken back.
@@ -390,12 +397,20 @@ async fn other_changes_can_still_be_taken_back() {
 
 #[tokio::test]
 async fn a_file_that_is_named_twice_is_kept_once() {
-    for line in ["rm b && cp mine.txt b", "rm b ./b", "rm -f b; rm -f b", "cp mine.txt b && cp c b"] {
+    let lines: [&[&str]; 5] = [
+        &["rm b && cp mine.txt b"],
+        &["rm b ./b"],
+        &["rm -f b; rm -f b"],
+        &["cp mine.txt b && cp c b"],
+        &["rm b", "cp mine.txt b", "cp mine.txt other"],
+    ];
+    for line in lines {
         let mut w = work(|_| {});
         assert!(w.shell(&["sh -c 'echo one > b; echo two > c'"]).await.is_empty());
-        assert!(w.shell(&[line]).await.is_empty(), "{line}");
-        w.take_back(undo::What::Undo).await.unwrap_or_else(|e| panic!("{line}: {e:#}"));
-        assert_eq!(std::fs::read_to_string(w.ws().join("b")).unwrap(), "one\n", "{line}");
+        assert!(w.shell(line).await.is_empty(), "{line:?}");
+        w.take_back(undo::What::Undo).await.unwrap_or_else(|e| panic!("{line:?}: {e:#}"));
+        assert_eq!(std::fs::read_to_string(w.ws().join("b")).unwrap(), "one\n", "{line:?}");
+        assert!(!w.has("other"));
     }
 }
 

@@ -111,7 +111,7 @@ pub fn read(script: &str, braces: bool) -> Result<Script, String> {
     };
     r.all()?;
     let mut out = r.out;
-    // The numbers of the inputs count only commands that are left.
+    // The numbers of inputs and pipes count only commands that are left.
     let kept: Vec<usize> = out
         .commands
         .iter()
@@ -122,6 +122,7 @@ pub fn read(script: &str, braces: bool) -> Result<Script, String> {
         })
         .collect();
     out.inputs.iter_mut().for_each(|i| i.0 = kept[i.0]);
+    out.piped.iter_mut().for_each(|i| *i = kept[*i]);
     out.commands.retain(|c| !c.is_empty());
     Ok(out)
 }

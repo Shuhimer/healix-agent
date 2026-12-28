@@ -10,7 +10,7 @@ use healix_platform::sandbox::Support;
 use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use healix_storage::Db;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -57,8 +57,9 @@ pub struct Assessment {
     pub reads: Vec<PathBuf>,
     pub writes: Vec<PathBuf>,
     /// Of these, the files that a command may remove or replace because the
-    /// session made them. What is there is kept before it runs.
-    pub alters: Vec<PathBuf>,
+    /// session made them, and whether it writes there. What is there is kept
+    /// before it runs.
+    pub alters: BTreeMap<PathBuf, bool>,
     /// A command changes more than `writes` says.
     pub elsewhere: bool,
     /// One line for prompts and logs.
@@ -94,7 +95,7 @@ impl Assessment {
             mutates: risk >= Risk::R2,
             reads: vec![],
             writes: vec![],
-            alters: vec![],
+            alters: BTreeMap::new(),
             elsewhere: false,
             summary: summary.into(),
             reason: String::new(),

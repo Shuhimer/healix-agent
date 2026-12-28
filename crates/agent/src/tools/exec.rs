@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use healix_platform::shell::ShellKind;
 use healix_platform::{ExecOutput, ExecSpec, Shell, file};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -82,7 +83,7 @@ fn classifier(c: &ToolCtx) -> Classifier<'_> {
 #[derive(Default)]
 struct Own {
     commands: Vec<usize>,
-    files: Vec<PathBuf>,
+    files: BTreeMap<PathBuf, bool>,
 }
 
 fn own(name: &str) -> (Risk, String) {
@@ -118,20 +119,20 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
             let from =
                 |f: &PathBuf| f.metadata().map_or(true, |m| m.is_file() && m.len() <= crate::undo::MAX_FILE as u64);
             let from = a.2.as_ref().is_none_or(from);
-            (fits && from).then_some(place)
+            (fits && from).then_some((place, a.2.is_some()))
         };
-        let places: Option<Vec<PathBuf>> = files.iter().map(made).collect();
+        let places: Option<Vec<(PathBuf, bool)>> = files.iter().map(made).collect();
         match places {
             Some(p) if !p.is_empty() && !read.piped.contains(&i) && (known("rm") || known("cp")) => {
                 out.commands.push(i);
-                out.files.extend(p);
+                for (p, writes) in p {
+                    *out.files.entry(p).or_default() |= writes;
+                }
             }
             // What comes after this may find other files under the names.
             _ => break,
         }
     }
-    out.files.sort();
-    out.files.dedup();
     if out.files.len() > MAX_OWN { Own::default() } else { out }
 }
 
@@ -163,7 +164,7 @@ fn assess(
     if risk == Risk::R2 || risk == Risk::R3 && analyzed {
         let own = classifier(c);
         a.writes = n.makes.into_iter().filter(|m| !own.has_rule(&read.commands[m.0])).map(|m| m.1).collect();
-        a.writes.extend(mine.files.iter().cloned());
+        a.writes.extend(mine.files.keys().cloned());
         a.alters = mine.files;
         let kind = read.kind.unwrap_or(ShellKind::Posix);
         a.elsewhere = read.commands.iter().any(|c| {

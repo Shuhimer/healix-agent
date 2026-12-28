@@ -22,7 +22,7 @@ use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopRea
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -153,7 +153,14 @@ struct Prepared {
     outcome: Prep,
 }
 enum Prep {
-    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String, granted: bool, alters: Vec<PathBuf> },
+    Run {
+        tool: Arc<Tool>,
+        exec_id: String,
+        mutates: bool,
+        summary: String,
+        granted: bool,
+        alters: BTreeMap<PathBuf, bool>,
+    },
     Answer(ToolOutput),
 }
 
@@ -1446,15 +1453,15 @@ impl Runtime {
 
 /// Keep what a command may remove or replace, if it is still as it was when
 /// that was allowed.
-async fn keep_files(c: &ToolCtx, files: Vec<PathBuf>) -> Result<Vec<(i64, PathBuf)>> {
+async fn keep_files(c: &ToolCtx, files: BTreeMap<PathBuf, bool>) -> Result<Vec<(i64, PathBuf)>> {
     let c2 = c.clone();
     let made = c.session.live().made.clone();
     with_deadline(FS_LIMIT, &c.cancel, move || {
         let mut out = vec![];
-        for p in files {
+        for (p, writes) in files {
             let kept = match made.now(&p) {
-                Now::Absent => continue,
-                Now::Ours => crate::undo::keep_going(&c2, &p),
+                Now::Absent if !writes => continue,
+                Now::Absent | Now::Ours => crate::undo::keep_going(&c2, &p),
                 Now::Other => Err(anyhow::anyhow!("{} was changed meanwhile", p.display())),
             };
             match kept {

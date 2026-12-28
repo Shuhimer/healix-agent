@@ -16,8 +16,10 @@ pub struct Mark {
 #[cfg(unix)]
 pub fn mark(m: &Metadata) -> Option<Mark> {
     use std::os::unix::fs::MetadataExt;
+    // The number of a file that is gone is given to another one.
+    let born = m.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let state = format!("{} {}.{} {}.{}", m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    Some(Mark { file: format!("{} {}", m.dev(), m.ino()), state })
+    Some(Mark { file: format!("{} {} {born}", m.dev(), m.ino()), state })
 }
 #[cfg(not(unix))]
 pub fn mark(_: &Metadata) -> Option<Mark> {

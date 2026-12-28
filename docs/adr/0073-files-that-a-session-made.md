@@ -40,7 +40,7 @@ Nothing reports what a program does with files. So the names in the workspace ar
 that may change something, with the time a file came into being, its number in the file system, its size and the times of its last
 change. A file that was moved there keeps an earlier time and does not count: on the same disk that of the file, from another
 disk that of its content. If the state of a git repository in or around the workspace changed (index, `HEAD`, stash), nothing
-new counts, because `git stash pop` and `git checkout` put files of a person back. The list of up to 200 files is part of the checkpoint.
+new counts, also after a mere `git status` that refreshes the index, because `git stash pop` and `git checkout` put files of a person back. The list of up to 200 files is part of the checkpoint.
 
 It asks in doubt: with more than 10,000 names in the workspace, in `.git`, `node_modules`, `target` and `.venv`, on file systems
 that do not say when a file came into being, for files of background processes, after going back in the conversation, and
@@ -54,6 +54,7 @@ always on Windows.
 - A program that reads a file, deletes it and writes it under another name makes a new file as far as anybody can see.
 - `/undo` puts such a file back with default permissions. If a program wrote to it again later, `/undo` first asks, as
   for every file that was changed outside the file tools.
+- If a directory or a pipe stands where such a file was, `/undo` of that prompt is refused with its name until it is moved away.
 - Two listings are added to each command that may change something.
 - Levels other than `autonomous` still ask, also with `acceptEdits`.
 

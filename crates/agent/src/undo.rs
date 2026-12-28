@@ -44,13 +44,18 @@ pub(crate) fn keep_going(c: &ToolCtx, p: &Path) -> Result<i64> {
 
 /// Record what the command has really left there.
 pub(crate) fn settle(c: &ToolCtx, id: i64, p: &Path) -> Result<()> {
+    let no_file = is_no_file(p);
     // What came instead may be large or no file. That equals nothing that was kept.
     let now = match p.metadata() {
-        Ok(m) if !m.is_file() || m.len() > MAX_FILE as u64 => Some("something else".into()),
+        Ok(m) if no_file || m.len() > MAX_FILE as u64 => Some("something else".into()),
         _ => read(p)?.map(|b| sha256_hex(&b)),
     };
     c.rt.db.tx(|t| {
         t.execute("DELETE FROM file_changes WHERE id=?1 AND before_hash IS ?2", params![id, now])?;
+        if no_file {
+            // Nothing was there that somebody could want back.
+            t.execute("DELETE FROM file_changes WHERE id=?1 AND existed=0", [id])?;
+        }
         t.execute("UPDATE file_changes SET hash=?2 WHERE id=?1", params![id, now.as_deref().unwrap_or(GONE)])?;
         Ok(())
     })
