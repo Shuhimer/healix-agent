@@ -2552,6 +2552,8 @@
 "browser.accept" = "Accept plan"
 "browser.reject" = "Reject plan"
 "browser.empty" = "No file changes"
+"browser.cut" = "{n} more lines are not shown."
+"browser.terminal" = "This request cannot be approved here because not all of it is shown. Decide in the terminal."
 "browser.older" = "Show earlier messages"
 "browser.recent" = "Only recent events are shown."
 "browser.unknown" = "Check the session before trying again."
