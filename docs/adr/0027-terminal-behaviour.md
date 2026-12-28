@@ -1,6 +1,6 @@
 # 0027. Few assumptions about terminals
 
-Status: accepted
+Status: accepted. Updated by [ADR 75](0075-drawing-again-at-a-new-width.md) for changes of the width.
 
 ## Situation
 

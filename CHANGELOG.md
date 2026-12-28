@@ -27,9 +27,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The agent can start a subagent that only reads (`read_only` of `agent_spawn`). It and those below it cannot change files or
   systems, also after a restart, and nobody can raise their permission later. Subagents of older sessions that were created
   read-only count as such.
+- `healix.ui.on_resize` with `keep` leaves the scrollback of the terminal alone when its width changes.
 
 ### Changed
 
+- A conversation is drawn again as a whole when the width of the terminal changes: tables and paragraphs fit the new width.
+  This clears the scrollback, also of what the shell showed before `healix` started. Ctrl+L does the same.
 - A table in an answer stays a table in a narrow terminal: text is wrapped inside
   the cells, and where a row has several lines, the next one is set apart. Only where
   the columns cannot be narrow enough is it shown as a list. The columns are
@@ -62,6 +65,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Changing the width of the terminal no longer leaves lines of the input frame, empty rows and broken tables behind.
+- Nothing can be approved before the request has been drawn. Esc still denies it at once.
+- On Unix a key pressed at the moment when the size of the terminal changes no longer waits for the next key.
 - `healix` ends when its terminal is closed. The conversation, its lists and the dashboard went on without a terminal, used a
   whole processor and did not react to `SIGTERM` (seen on Linux). Work in a daemon goes on as before.
 - The web server reads a small request to its end before it refuses it. Otherwise the answer could be lost on the way, as seen on macOS.

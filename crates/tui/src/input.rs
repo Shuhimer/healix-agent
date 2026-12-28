@@ -23,6 +23,9 @@ const END: &str = "[201~";
 /// How long the thread looks for a key before it asks whether it is still
 /// wanted, so the longest time that dropping `Keys` takes.
 const LOOK: Duration = Duration::from_millis(50);
+/// Does not wait. With no time at all crossterm would not even look at the keys
+/// that it has read already.
+const AT_ONCE: Duration = Duration::from_micros(50);
 /// How often somebody who waits for a key asks whether the terminal is still
 /// there. The thread cannot tell: if it goes while crossterm looks, crossterm
 /// reads the end of it again and again and never returns.
@@ -79,8 +82,9 @@ impl Shared {
             None if self.terminal.is_gone() => return Some(Err(gone())),
             None => return None,
         };
-        // Several may have come at once.
-        s.there = e.is_ok() && !self.terminal.is_gone() && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
+        // Several may have come at once. Whoever tells typing from pasting relies
+        // on this and not on when the thread gets to look.
+        s.there = e.is_ok() && !self.terminal.is_gone() && crossterm::event::poll(AT_ONCE).unwrap_or(false);
         self.taken.notify_one();
         Some(e)
     }

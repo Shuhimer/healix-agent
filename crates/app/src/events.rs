@@ -1,6 +1,7 @@
 //! Turns session events into terminal text.
+use crate::chat::transcript::Source;
 use crate::markdown::{markdown, whole, wrap};
-use crate::show::{self, Block, Call};
+use crate::show::{self, Call, Full};
 use crate::view::{bold, clean, cyan, dim, green, red, yellow};
 use healix_client::Event;
 use healix_core::text;
@@ -24,8 +25,9 @@ pub struct Printer {
     lang: healix_core::i18n::Lang,
     /// Calls that run.
     pub calls: Vec<Call>,
-    /// The latest results that were shortened, as a whole.
-    pub full: Vec<String>,
+    /// The latest results as a whole. At another width another one may be
+    /// shortened.
+    pub full: Vec<Full>,
     /// Whether the latest result was only a line.
     pub small: bool,
     /// What the person refused: tool and summary.
@@ -59,6 +61,21 @@ impl Printer {
         Self { live: true, width, ..Default::default() }
     }
     pub fn event(&mut self, e: &Event) -> Option<String> {
+        let width = self.width;
+        self.source(e).map(|s| s.at(width))
+    }
+    /// The latest result that is shown shortened, then the one before.
+    pub fn expand(&mut self) -> Option<String> {
+        while let Some(f) = self.full.pop() {
+            if f.shortened(self.width) {
+                return Some(f.text);
+            }
+        }
+        None
+    }
+    /// The same as [`Self::event`] for any width. An event counts once, so what
+    /// it looks like later comes from here and never from the event.
+    pub fn source(&mut self, e: &Event) -> Option<Source> {
         let p = &e.payload;
         self.steps |= e.kind == "steps.changed";
         if e.kind.starts_with("task.") {
@@ -71,7 +88,7 @@ impl Printer {
             }
         }
         let s = |k: &str| clean(p[k].as_str().unwrap_or(""));
-        Some(match e.kind.as_str() {
+        let text: String = match e.kind.as_str() {
             "message.user" => {
                 let from = match p["origin"].as_str() {
                     Some("operator" | "standalone") | None => String::new(),
@@ -83,7 +100,9 @@ impl Printer {
                 for l in lines {
                     out.push_str(&format!("\n  {}", bold(l)));
                 }
-                out.lines().map(|l| wrap(l, self.width, 2)).collect::<Vec<_>>().join("\n")
+                return Some(Source::laid(out.len(), move |w| {
+                    out.lines().map(|l| wrap(l, w, 2)).collect::<Vec<_>>().join("\n")
+                }));
             }
             "message.assistant" => markdown(&s("text"), self.width),
             "message.reset" => dim(&self.lang.t("chat.note.restarted")),
@@ -128,17 +147,17 @@ impl Printer {
                     return None;
                 }
                 let asked = self.refused.take().filter(|_| call.is_none());
-                let Block { text: block, full, small } =
-                    show::finished(call.as_ref(), asked, p, ok, self.width, self.lang);
-                self.small = small;
-                if let Some(f) = full {
-                    self.full.push(f);
+                let block = show::finished(call.as_ref(), asked, p, ok, self.lang);
+                self.small = block.small;
+                if block.full.shortened(1) {
+                    self.full.push(block.full.clone());
                     if self.full.len() > FULL {
-                        self.full.remove(0);
+                        let whole = self.full.iter().position(|f| !f.shortened(self.width));
+                        self.full.remove(whole.unwrap_or(0));
                     }
                 }
                 if self.live || p["diff"] == true {
-                    return Some(block);
+                    return Some(block.source());
                 }
                 let ms = p["duration_ms"].as_u64().unwrap_or(0);
                 let took = if ms >= 100 { format!(" {:.1}s", ms as f64 / 1000.0) } else { String::new() };
@@ -186,18 +205,25 @@ impl Printer {
             "input.requested" if p["plan"].is_object() => {
                 let title = format!("{} {}", yellow("?"), bold(&self.lang.t("chat.plan.title")));
                 let plan = clean(p["plan"]["text"].as_str().unwrap_or(""));
-                let plan = whole(&plan, self.width);
-                // Whoever sees only its end knows how far up it begins.
-                let rows = self.lang.tf("chat.plan.lines", &[("lines", &plan.lines().count().to_string())]);
-                let mut t = format!("{title}\n\n{plan}\n\n{}", dim(&rows));
-                if !crate::chat::plan::can_be_seen(p) {
-                    t.push_str(&format!("\n\n{}", wrap(&red(&self.lang.t("chat.plan.unseen")), self.width, 0)));
-                } else if let Some(k) = p["plan"]["limited_by"].as_str() {
-                    let value = if k == "healix.policy.plan" { "true" } else { "\"interactive\"" };
-                    let m = self.lang.tf("chat.plan.limited", &[("setting", &clean(k)), ("value", value)]);
-                    t.push_str(&format!("\n\n{}", wrap(&yellow(&m), self.width, 0)));
-                }
-                t
+                let warning = if !crate::chat::plan::can_be_seen(p) {
+                    Some(red(&self.lang.t("chat.plan.unseen")))
+                } else {
+                    p["plan"]["limited_by"].as_str().map(|k| {
+                        let value = if k == "healix.policy.plan" { "true" } else { "\"interactive\"" };
+                        yellow(&self.lang.tf("chat.plan.limited", &[("setting", &clean(k)), ("value", value)]))
+                    })
+                };
+                let lang = self.lang;
+                return Some(Source::laid(plan.len(), move |w| {
+                    let plan = whole(&plan, w);
+                    // Whoever sees only its end knows how far up it begins.
+                    let rows = lang.tf("chat.plan.lines", &[("lines", &plan.lines().count().to_string())]);
+                    let mut t = format!("{title}\n\n{plan}\n\n{}", dim(&rows));
+                    if let Some(m) = &warning {
+                        t.push_str(&format!("\n\n{}", wrap(m, w, 0)));
+                    }
+                    t
+                }));
             }
             "input.resolved" if matches!(p["plan"].as_str(), Some("yes" | "accept_edits" | "no" | "left")) => {
                 let word = self.lang.t(&format!("chat.plan.was.{}", s("plan")));
@@ -322,7 +348,8 @@ impl Printer {
                 format!("{} {kind} {state} {}", dim(&e.at), what.unwrap_or_default())
             }
             _ => return None,
-        })
+        };
+        Some(text.into())
     }
 }
 

@@ -1,6 +1,7 @@
 //! Visits of sessions: how one is entered, why it was left, and what of it is
 //! left for the next one.
 use super::screen::RawMode;
+use super::transcript::{Transcript, say, warn};
 use super::{Chat, Proposed, copy, history, models, place, rewind, run, statusline};
 use crate::cli::NewSession;
 use crate::connect::{App, Conn, Kind};
@@ -87,8 +88,29 @@ pub enum Edit {
     Prompt,
 }
 
-/// Unsent text per session, kept while switching.
-pub type Drafts = HashMap<String, Draft>;
+/// What a terminal keeps while its person goes from one place to another:
+/// unsent text per session, and all that it shows.
+#[derive(Default)]
+pub struct Drafts {
+    of: HashMap<String, Draft>,
+    pub(super) shown: Transcript,
+}
+impl Drafts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+impl std::ops::Deref for Drafts {
+    type Target = HashMap<String, Draft>;
+    fn deref(&self) -> &Self::Target {
+        &self.of
+    }
+}
+impl std::ops::DerefMut for Drafts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.of
+    }
+}
 
 #[derive(Default)]
 pub struct Draft {
@@ -251,7 +273,7 @@ async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &m
             match crate::pick::wait(|| ops::edit(&text.text)) {
                 Ok(Some(t)) => (text.text, text.typed) = (t.trim_end().into(), Default::default()),
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                Err(e) => warn(red(&view::clean(&view::error(&e)))),
             }
         }
         Outcome::Edit(what) => edit(app, conn, session, what).await,
@@ -260,7 +282,7 @@ async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &m
             match past(app, id) {
                 Ok(Some(t)) => *d.current() = t,
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                Err(e) => warn(red(&view::clean(&view::error(&e)))),
             }
         }
         Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
@@ -285,7 +307,7 @@ fn past(app: &App, session: &str) -> Result<Option<Text>> {
         }
     }
     if texts.is_empty() {
-        println!("{}", dim(&app.lang.t("chat.past_none")));
+        say(dim(&app.lang.t("chat.past_none")));
         return Ok(None);
     }
     let mut items: Vec<crate::pick::Item> =
@@ -326,9 +348,12 @@ async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
 }
 
 /// The same after `/clear`, which shows nothing of what was before.
-pub async fn clear(app: &App, conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
+pub async fn clear(app: &App, conn: &Conn, session: &str, new: &NewSession, drafts: &mut Drafts) -> Result<String> {
     let id = again(conn, session, new).await?;
-    println!("\x1b[2J\x1b[H{}", dim(&app.lang.t("chat.new_after_clear")));
+    // Also not after the width has changed.
+    drafts.shown.clear();
+    print!("\x1b[2J\x1b[H");
+    say(dim(&app.lang.t("chat.new_after_clear")));
     Ok(id)
 }
 
@@ -340,8 +365,8 @@ pub async fn edit(app: &App, conn: &Conn, session: &str, what: &Edit) {
         Edit::Prompt => return,
     };
     match r {
-        Ok(v) => println!("{}", dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
-        Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+        Ok(v) => say(dim(&app.lang.t(if v.is_null() { "chat.unchanged" } else { "chat.saved" }))),
+        Err(e) => warn(red(&view::clean(&view::error(&e)))),
     }
 }
 
@@ -378,27 +403,27 @@ pub async fn session_loop(
                     healix_core::brand::BIN_NAME,
                     if v["named"] == true { view::cell(&v["name"]) } else { view::short(&v["id"]) }
                 );
-                println!("{}", dim(&app.lang.tf(key, &[("session", &name(&v)), ("command", &cmd)])));
+                say(dim(&app.lang.tf(key, &[("session", &name(&v)), ("command", &cmd)])));
                 return Ok(conn);
             }
             Outcome::Ended(m) => {
-                eprintln!("{}", yellow(&view::clean(&m)));
+                warn(yellow(&view::clean(&m)));
                 return Ok(conn);
             }
             Outcome::Update => {
                 match crate::update::from_chat(app, &conn.kind, &session, watched(&drafts, &session)).await {
                     Ok(true) => return Ok(conn),
                     Ok(false) => {}
-                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                    Err(e) => warn(red(&view::clean(&view::error(&e)))),
                 }
             }
             Outcome::New(name) => match create(&conn, &new, name).await {
                 Ok(id) => session = id,
-                Err(e) => eprintln!("{}", red(&view::error(&e))),
+                Err(e) => warn(red(&view::error(&e))),
             },
-            Outcome::Clear => match clear(app, &conn, &session, &new).await {
+            Outcome::Clear => match clear(app, &conn, &session, &new, &mut drafts).await {
                 Ok(id) => session = id,
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                Err(e) => warn(red(&view::clean(&view::error(&e)))),
             },
             // Done beside the visit.
             Outcome::Edit(_)
@@ -412,7 +437,7 @@ pub async fn session_loop(
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,
                 Ok(None) => {}
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                Err(e) => warn(red(&view::clean(&view::error(&e)))),
             },
             Outcome::Next | Outcome::Previous => {
                 let v = conn.link.get("session.list", json!({})).await?;
@@ -434,13 +459,13 @@ pub async fn session_loop(
                     None => Ok(None),
                 };
                 match there {
-                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                    Err(e) => warn(red(&view::clean(&view::error(&e)))),
                     Ok(there) => {
                         let at = there.as_ref().unwrap_or(&conn);
                         let found = at.link.get("session.get", json!({"session": name})).await;
                         match &found {
                             Ok(v) => session = v["id"].as_str().unwrap_or("").into(),
-                            Err(e) => eprintln!("{}", red(&view::clean(&e.text(view::screen())))),
+                            Err(e) => warn(red(&view::clean(&e.text(view::screen())))),
                         }
                         // Without the session this one is not left either.
                         if let Some(c) = there {
@@ -457,16 +482,16 @@ pub async fn session_loop(
                         std::mem::replace(&mut conn, c).close().await;
                     }
                     Err(e) => {
-                        eprintln!("{}", red(&view::clean(&view::error(&e))));
+                        warn(red(&view::clean(&view::error(&e))));
                         c.close().await;
                     }
                 },
-                Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                Err(e) => warn(red(&view::clean(&view::error(&e)))),
             },
             Outcome::Dashboard | Outcome::Switcher => {
                 match crate::dash::look(app, &Default::default(), entry.watching, &mut drafts).await {
                     Ok(visited) => covered = visited,
-                    Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+                    Err(e) => warn(red(&view::clean(&view::error(&e)))),
                 }
             }
         }

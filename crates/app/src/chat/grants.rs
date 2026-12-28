@@ -1,6 +1,7 @@
 //! Approval in advance: choosing what need not be asked about, and for how
 //! long.
 use super::choice::Arm;
+use super::transcript::Source;
 use super::{Chat, Msg};
 use crate::view::{self, bold, clean, cyan, dim, red, yellow};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -53,7 +54,7 @@ pub struct Offer {
     least: usize,
     /// Reach and time as the person set them, whatever the choice needs.
     set: (usize, usize),
-    arm: Arm,
+    pub(super) arm: Arm,
     pub sent: bool,
 }
 
@@ -384,7 +385,8 @@ impl Chat<'_> {
         self.close_offer();
         self.offer = Some(Offer::list(&open, typing));
         self.gap();
-        self.print(whole(&open, self.app.lang, self.seen.width));
+        let lang = self.app.lang;
+        self.print(Source::laid(open.to_string().len(), move |w| whole(&open, lang, w)));
         self.stash();
     }
 

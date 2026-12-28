@@ -1,4 +1,5 @@
 //! Executes [`Op`] commands through a link.
+use crate::chat::transcript::Source;
 use crate::cli::*;
 use crate::connect::{Exit, exit};
 use crate::events::Printer;
@@ -17,6 +18,8 @@ pub struct Out<'a> {
     /// Ask for confirmation; `None` when nobody can answer.
     pub confirm: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub write: &'a (dyn Fn(&str) + Sync),
+    /// For what is laid out for the width, where that can change.
+    pub show: Option<&'a (dyn Fn(Source) + Sync)>,
     /// The directory or session that is meant if none is named.
     pub place: Value,
     pub lang: Lang,
@@ -27,6 +30,16 @@ impl Out<'_> {
             (self.write)(&serde_json::to_string_pretty(v).unwrap_or_default());
         } else {
             (self.write)(&text(v));
+        }
+    }
+    /// The same for a table and anything else that depends on the width.
+    fn wide(&self, v: &Value, text: impl Fn(&Value) -> String + Send + Sync + 'static) {
+        match self.show {
+            Some(show) if !self.json => {
+                let v = v.clone();
+                show(Source::laid(v.to_string().len(), move |_| text(&v)));
+            }
+            _ => self.put(v, text),
         }
     }
     fn done(&self, v: &Value, text: &str) {
@@ -236,7 +249,7 @@ async fn mcp(link: &Link, cmd: McpCmd, out: &Out<'_>) -> Result<i32> {
         all.find(|s| s["server"] == name).with_context(|| view::tf("err.no_mcp", &[("name", &format!("{name:?}"))]))
     };
     match cmd {
-        McpCmd::List => out.put(&list().await?, mcp_list),
+        McpCmd::List => out.wide(&list().await?, mcp_list),
         McpCmd::Show { name } => {
             let v = find(&name).await?;
             out.put(&v, |v| view::clean(&serde_json::to_string_pretty(v).unwrap_or_default()));
@@ -356,7 +369,7 @@ async fn hooks(link: &Link, cmd: HooksCmd, out: &Out<'_>) -> Result<i32> {
     let v = link.get("hooks.list", out.place.clone()).await?;
     let (allow, yes) = match cmd {
         HooksCmd::List => {
-            out.put(&v, |v| hooks_list(l, v));
+            out.wide(&v, move |v| hooks_list(l, v));
             return Ok(0);
         }
         HooksCmd::Allow { yes } => (true, yes),
@@ -606,7 +619,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
     match cmd {
         GrantCmd::List { session, all } => {
             let v = link.get("grant.list", json!({"session": here(session), "all": all})).await?;
-            out.put(&v, view::grants);
+            out.wide(&v, view::grants);
         }
         GrantCmd::Show { id } => {
             let v = link.get("grant.list", json!({"all": true})).await?;
@@ -615,7 +628,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let (Some(g), None) = (found.next(), found.next()) else {
                 bail!(out.lang.tf("err.no_single_grant", &[("id", &format!("{id:?}"))]))
             };
-            out.put(g, |g| if g["items"].is_array() { view::proposed(g) } else { view::grant(g) });
+            out.wide(g, |g| if g["items"].is_array() { view::proposed(g) } else { view::grant(g) });
         }
         GrantCmd::Add { session, workspace, terms: t, similar, yes, command } => {
             let covers = if similar { "similar" } else { "exact" };
@@ -649,7 +662,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             }
             p["fingerprint"] = shown["fingerprint"].clone();
             let g = link.act("grant.add", p).await?;
-            out.put(&g, view::grant);
+            out.wide(&g, view::grant);
         }
         GrantCmd::Choose { list, items, similar, refuse, terms: t, yes } => {
             let v = link.get("grant.list", json!({})).await?;
@@ -667,7 +680,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
             let mut p = json!({"id": l["id"], "fingerprint": l["fingerprint"], "chosen": chosen, "refused": refuse});
             terms(&mut p, t);
             let v = link.act("grant.answer", p).await?;
-            out.put(&v, view::grants);
+            out.wide(&v, view::grants);
         }
         GrantCmd::Withdraw { id, all, session } => {
             let v = link.act("grant.withdraw", json!({"id": id, "all": all, "session": here(session)})).await?;
@@ -676,7 +689,7 @@ async fn grant(link: &Link, cmd: GrantCmd, local: bool, out: &Out<'_>) -> Result
         }
         GrantCmd::Report { session, since } => {
             let v = link.get("grant.report", json!({"session": here(session), "since": since})).await?;
-            out.put(&v, view::grant_report);
+            out.wide(&v, view::grant_report);
         }
     }
     Ok(0)
@@ -729,11 +742,12 @@ async fn follow(link: &Arc<Link>, filter: Filter, after: i64, out: &Out<'_>, unt
 }
 
 pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Result<i32> {
+    let lang = out.lang;
     // Most commands are one request and one way to show the answer.
     macro_rules! get {
         ($m:expr, $p:expr, $f:expr) => {{
             let v = link.get($m, $p).await?;
-            out.put(&v, $f);
+            out.wide(&v, $f);
         }};
     }
     macro_rules! act {
@@ -743,7 +757,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         }};
     }
     match op {
-        Op::Status => get!("daemon.info", json!({}), |v| view::daemon(v, !local)),
+        Op::Status => get!("daemon.info", json!({}), move |v| view::daemon(v, !local)),
         Op::Session { cmd } => return session(link, cmd, local, out).await,
         Op::Tasks(l) | Op::Task { cmd: TaskCmd::List(l) } => {
             get!(
@@ -769,7 +783,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         Op::Approval { cmd } => match cmd {
             ApprovalCmd::List { all } => get!("approval.list", json!({"all": all}), view::approvals),
             ApprovalCmd::Show { id } => {
-                get!("approval.get", json!({"id": id}), |a| view::approval(a, out.lang))
+                get!("approval.get", json!({"id": id}), move |a| view::approval(a, lang))
             }
             ApprovalCmd::Approve { id, remember, yes } => {
                 let v = decide(link, &id, true, remember, yes, out).await?;
@@ -834,7 +848,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                     ],
                 )
             }),
-            AgentCmd::Definitions => get!("agent.definitions", out.place.clone(), |v| definitions(out.lang, v)),
+            AgentCmd::Definitions => get!("agent.definitions", out.place.clone(), move |v| definitions(lang, v)),
             AgentCmd::Show { id } => get!("agent.get", json!({"id": id}), |v| {
                 let mut s = view::fields(
                     v,
@@ -1004,10 +1018,10 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         Op::Learning { cmd } => {
             let decide = |name: String, to: &str| json!({"name": name, "decision": to});
             match cmd {
-                LearningCmd::List => get!("learning.list", json!({}), |v| {
+                LearningCmd::List => get!("learning.list", json!({}), move |v| {
                     format!(
                         "{}\n{}\n\n{}\n{}\n\n{}\n{}",
-                        view::bold(&out.lang.word("label", "Skill versions")),
+                        view::bold(&lang.word("label", "Skill versions")),
                         view::list(
                             &v["skills"],
                             &[
@@ -1020,12 +1034,12 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                                 ("failures", "FAILED")
                             ]
                         ),
-                        view::bold(&out.lang.word("label", "Proposals")),
+                        view::bold(&lang.word("label", "Proposals")),
                         view::list(
                             &v["proposals"],
                             &[("id", "ID"), ("kind", "KIND"), ("status", "STATUS"), ("title", "TITLE")]
                         ),
-                        view::bold(&out.lang.word("label", "Experiences")),
+                        view::bold(&lang.word("label", "Experiences")),
                         view::list(
                             &v["experiences"],
                             &[
@@ -1082,7 +1096,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
             }
         },
         Op::Memory { cmd } => match cmd {
-            MemoryCmd::Files => get!("instruction.list", out.place.clone(), |v| files(out.lang, v)),
+            MemoryCmd::Files => get!("instruction.list", out.place.clone(), move |v| files(lang, v)),
             MemoryCmd::Allow { path, yes } => decide_file(link, &path, true, yes, out).await?,
             MemoryCmd::Deny { path } => decide_file(link, &path, false, true, out).await?,
             MemoryCmd::Search { query } => get!("memory.search", json!({"query": query.join(" ")}), |v| {
@@ -1118,10 +1132,10 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         )),
         Op::Usage => {
             let v = link.get("daemon.snapshot", json!({"tasks": 0})).await?;
-            out.put(&json!({"usage": v["usage"], "providers": v["providers"]}), |v| {
+            out.wide(&json!({"usage": v["usage"], "providers": v["providers"]}), move |v| {
                 let mut daily = v["usage"].clone();
                 for row in daily.as_array_mut().into_iter().flatten() {
-                    row["estimate"] = json!(healix_core::cost::display(&row["cost"], out.lang));
+                    row["estimate"] = json!(healix_core::cost::display(&row["cost"], lang));
                 }
                 let models: Vec<Value> = v["providers"]
                     .as_array()
@@ -1152,7 +1166,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                             ("input", "TOKENS IN"),
                             ("cached", "FROM CACHE"),
                             ("output", "TOKENS OUT"),
-                            ("estimate", &out.lang.t("dash.col.cost"))
+                            ("estimate", &lang.t("dash.col.cost"))
                         ]
                     ),
                     view::list(
@@ -1297,7 +1311,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
     match cmd {
         SessionCmd::List { all } => {
             let v = link.get("session.list", json!({"all": all})).await?;
-            out.put(&v, view::sessions);
+            out.wide(&v, view::sessions);
         }
         SessionCmd::Create { name, new, description, label, instructions, priority, tool, token_budget } => {
             let p = obj(&[
@@ -1314,7 +1328,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         }
         SessionCmd::Show { session } => {
             let v = link.get("session.get", json!({"session": session})).await?;
-            out.put(&v, view::session);
+            out.wide(&v, view::session);
         }
         SessionCmd::Rename { session, name } => {
             let v = link.act("session.update", rename(&session, &name.join(" "))).await?;
@@ -1531,7 +1545,7 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Show { id } => {
             let v = link.get("task.get", json!({"id": id})).await?;
-            out.put(&v, view::task);
+            out.wide(&v, view::task);
         }
         TaskCmd::Logs { id, follow: f, since } => {
             let v = link.get("task.logs", json!({"id": id, "since": since})).await?;
@@ -1571,7 +1585,7 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
             let v = link.act("task.resume", p).await?;
             if here {
                 let end = wait_task(link, &id, None).await?;
-                out.put(&end, view::task);
+                out.wide(&end, view::task);
                 return Ok(task_exit(&end));
             }
             out.done(&v, "resumed");
@@ -1616,7 +1630,7 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
 async fn report(link: &Arc<Link>, r: Report, out: &Out<'_>) -> Result<i32> {
     if r.kind == "list" {
         let v = link.get("report.list", json!({})).await?;
-        out.put(&v, |v| {
+        out.wide(&v, |v| {
             view::list(
                 v,
                 &[

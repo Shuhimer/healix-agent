@@ -2050,6 +2050,89 @@
     ]
   },
   {
+    "id": "A-34",
+    "title": "A conversation fits the terminal after its width has changed",
+    "description": "PR 1 of 3: what was shown is kept as its source and drawn again at the new width. Tables that wrap their cells and lists on the alternate screen are separate changes.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "After a change of the width, screen and scrollback are those of the same conversation started at that width",
+      "This holds for fast changes, during an answer, a tool and an open approval, with a menu and long Korean text in the input, and after the dashboard or another session",
+      "Nothing is drawn until the size has stayed the same for 100 ms, while keys and events count",
+      "A change of the height alone does not clear the scrollback",
+      "What is kept is bounded, and a line says when the start is left out",
+      "healix.ui.on_resize keep never clears the scrollback",
+      "A request that was not drawn cannot be approved"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/resize.rs::narrower_and_wider_is_as_if_started_so",
+        "crates/app/tests/resize.rs::from_a_narrow_start_to_a_wide_end",
+        "crates/app/tests/resize.rs::a_fast_drag_leaves_nothing_behind",
+        "crates/app/tests/resize.rs::a_low_terminal_and_wide_characters_at_the_end_of_a_row",
+        "crates/app/tests/resize.rs::an_answer_that_is_being_written",
+        "crates/app/tests/resize.rs::an_answer_goes_on_after_the_change",
+        "crates/app/tests/resize.rs::a_tool_that_runs",
+        "crates/app/tests/resize.rs::an_open_approval",
+        "crates/app/tests/resize.rs::nobody_approves_what_was_not_drawn",
+        "crates/app/tests/resize.rs::an_open_menu_and_a_long_text_that_is_typed",
+        "crates/app/tests/resize.rs::keys_count_while_the_size_changes",
+        "crates/app/tests/resize.rs::a_width_that_changed_during_a_look_at_the_dashboard",
+        "crates/app/tests/resize.rs::another_session_does_not_take_away_what_was_shown",
+        "crates/app/tests/resize.rs::after_clear_nothing_from_before_comes_back",
+        "crates/app/tests/resize.rs::only_a_new_width_draws_all_again",
+        "crates/app/tests/resize.rs::what_is_to_be_kept_stays",
+        "crates/app/tests/resize.rs::an_unknown_word_for_it_is_an_error",
+        "crates/app/tests/resize.rs::a_very_long_conversation_says_that_its_start_is_left_out",
+      "crates/app/src/chat/transcript.rs::an_answer_is_laid_out_as_a_whole_around_other_output",
+        "crates/app/src/chat/transcript.rs::an_answer_that_was_given_up_does_not_go_on",
+        "crates/app/src/chat/transcript.rs::empty_rows_stay_and_nothing_adds_none",
+        "crates/app/src/chat/transcript.rs::the_oldest_goes_first_and_it_is_said",
+        "crates/app/src/chat/transcript.rs::of_a_long_answer_the_end_stays_when_others_follow",
+        "crates/app/src/chat/transcript.rs::one_answer_without_end_keeps_its_last_part_and_its_marks",
+        "crates/app/src/chat/transcript.rs::nothing_is_kept_where_nothing_is_drawn_again",
+        "crates/app/src/chat/transcript.rs::the_greatest_transcript_is_laid_out",
+      "crates/app/src/chat/settle.rs::it_waits_for_the_last_change",
+      "crates/app/src/chat/choice.rs::nobody_decides_about_what_was_not_drawn",
+      "crates/app/src/show.rs::a_result_is_cut_where_the_terminal_ends_now"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cargo test -p healix"
+    ],
+    "files": [
+      "crates/app/src/chat/transcript.rs",
+      "crates/app/src/chat/settle.rs",
+      "crates/app/src/chat/screen.rs",
+      "crates/app/src/chat/mod.rs",
+      "crates/app/src/events.rs",
+      "crates/app/src/show.rs",
+      "crates/core/src/config.rs",
+      "crates/tui/src/input.rs",
+      "docs/adr/0075-drawing-again-at-a-new-width.md"
+    ],
+    "limitations": [
+      "The terminals are models: alacritty_terminal in the tests, xterm.js and tmux by hand. Nobody has looked at Windows Terminal, iTerm2 or macOS Terminal",
+      "The tests of the width run on Unix only. ConPTY was not tried",
+      "With keep, rows of the old input can remain, as seen in xterm.js",
+      "In a terminal that does not clear its scrollback on request, redraw adds the conversation once more with each new width",
+      "What an editor, a sign-in or another program prints between two visits is not drawn again"
+    ],
+    "evidence": [
+      "Linux before the change: 17 of the 18 tests in resize.rs failed against the program built from da2ec48, two of them because it does not know healix.ui. The other one, about keys during a change, failed in 2 of 15 runs",
+      "Linux after the change: cargo test -p healix, -p healix-tui and -p healix-core passed; the test about keys passed 60 times in a row",
+      "Linux, together with A-35 and A-37: all 1,059 tests of cargo xtask verify passed",
+      "CI on macOS: a request was approved during a drag, after it had been drawn for a moment by all appearances. A new change of the size starts the wait again since then",
+      "xterm.js with node-pty on Linux: after a fast drag from 100 to 40 columns and back 15 lines of frames were there before the change, and the 2 of the input after it",
+      "The greatest transcript of 5,000 rows (0.5 MB of source) was laid out in 12 to 15 ms by the release build on 4 cores, 280 to 290 ms by the debug build",
+      "cargo xtask lint for Linux and for x86_64-pc-windows-gnu passed. The latter compiles only"
+    ]
+  },
+  {
     "id": "A-35",
     "title": "Tables stay tables in a narrow terminal",
     "description": "A table of an answer that does not fit was turned into a list at once. Its cells are wrapped instead, and tables of commands wrap in a terminal where they cut.",

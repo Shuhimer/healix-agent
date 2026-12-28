@@ -825,6 +825,12 @@ In a narrow terminal the less important items are left out. The mode is shown in
 any case while the agent asks less than usual. `context` is yellow from 70% and
 red from 90%.
 
+### `ui`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `on_resize` | `"redraw"` | When the width of the terminal changes: `redraw` clears it with its scrollback and draws the conversation at the new width, `keep` never clears the scrollback and leaves older output to the terminal. Version 0.1.5 does not know this key and refuses a file that has it. |
+
 ### `updates`
 
 See [installation](../installation/README.md#updates).

@@ -198,7 +198,14 @@ conversation, `/model` switches between models.
 
 A long text that you paste stands in the input as one word and is sent whole.
 `/clear` starts an empty conversation in the same place; the one before stays in
-`/resume`. Ctrl+L only draws the screen again.
+`/resume`.
+
+When the width of the terminal changes, the conversation is drawn again for the new
+width. This clears the scrollback of the terminal, also what your shell showed before
+`healix` was started. Of a very long conversation the last 5,000 rows are drawn. Ctrl+L
+does the same when the screen was disturbed. To keep the scrollback, run
+`healix config set ui.on_resize keep`. Older output then stays as the terminal breaks
+it, and in some terminals rows of the old input remain.
 
 Shift+Enter is a new line only if the terminal tells it from Enter. Most do not
 unless they are set up: let the key send Escape and Enter, in kitty for example

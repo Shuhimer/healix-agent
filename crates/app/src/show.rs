@@ -1,4 +1,5 @@
 //! Tool calls, changes of files and requests for approval, for people.
+use crate::chat::transcript::Source;
 use crate::markdown::wrap;
 use crate::view::{bold, cell, clean, cyan, dim, green, red, yellow};
 use healix_core::{Lang, text};
@@ -81,24 +82,63 @@ impl Call {
     }
 }
 
-/// How a finished call looks, and everything about it if that was shortened.
+/// How a finished call looks at any width, and everything about it.
 pub struct Block {
-    pub text: String,
-    pub full: Option<String>,
+    top: String,
+    /// The lines of its result that are shown, and whether one is cut where
+    /// the terminal ends.
+    lines: Vec<(String, bool)>,
+    pub full: Full,
     /// One line of result at most.
     pub small: bool,
 }
+impl Block {
+    pub fn source(self) -> Source {
+        // Nothing is wider than that, and a line may be of any length.
+        let lines = self.lines.into_iter().map(|(l, cut)| if cut { (narrow(&l, WIDEST), cut) } else { (l, cut) });
+        let (top, lines): (String, Vec<_>) = (self.top, lines.collect());
+        Source::laid(top.len() + lines.iter().map(|l| l.0.len()).sum::<usize>(), move |w| join(&top, &lines, w))
+    }
+}
+/// All of a result, for a person who asks for it.
+#[derive(Clone)]
+pub struct Full {
+    pub text: String,
+    /// Lines are left out at any width.
+    cut: bool,
+    /// Columns of the widest line that is shown.
+    widest: usize,
+}
+impl Full {
+    /// Whether the person sees less than this in a text of that width.
+    pub fn shortened(&self, width: usize) -> bool {
+        self.cut || width > 0 && self.widest > width.saturating_sub(4)
+    }
+}
+/// Columns of a terminal that nobody has.
+const WIDEST: usize = 1000;
+
+/// A line of a result. With `width` 0 it is left as it is.
+fn narrow(l: &str, width: usize) -> String {
+    let plain = text::strip_ansi(l);
+    if width == 0 || text::width(&plain) <= width.saturating_sub(4) {
+        return l.into();
+    }
+    dim(&text::fit(&plain, width.saturating_sub(4)))
+}
+/// The head as it is, and under it the lines.
+fn join(top: &str, lines: &[(String, bool)], width: usize) -> String {
+    let mut out = top.to_string();
+    for (n, (l, cut)) in lines.iter().enumerate() {
+        let l = narrow(l, if *cut { width } else { 0 });
+        out.push_str(&format!("\n  {} {l}", if n == 0 { dim("⎿") } else { " ".into() }));
+    }
+    out
+}
 
 /// A finished call. `call` is missing if it was refused before it began, then
-/// `asked` may know what it was. `width` 0 leaves lines as they are.
-pub fn finished(
-    call: Option<&Call>,
-    asked: Option<(String, String)>,
-    p: &Value,
-    ok: bool,
-    width: usize,
-    lang: Lang,
-) -> Block {
+/// `asked` may know what it was.
+pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value, ok: bool, lang: Lang) -> Block {
     let tool = clean(p["tool"].as_str().unwrap_or(""));
     let (tool, summary) = match (call, asked) {
         (Some(c), _) => (c.tool.clone(), c.summary.clone()),
@@ -141,46 +181,32 @@ pub fn finished(
         _ => (6, 0),
     };
     let mut cut = false;
-    let mut fit = |l: &String| {
-        let plain = text::strip_ansi(l);
-        if width == 0 || text::width(&plain) <= width.saturating_sub(4) {
-            return l.clone();
-        }
-        cut = true;
-        dim(&text::fit(&plain, width.saturating_sub(4)))
-    };
-    let mut body: Vec<String> = vec![];
+    let mut lines = vec![];
+    let fit = |l: &String| (l.clone(), true);
     if from == 0 {
-        body.push(dim(&brief));
+        lines.push((dim(&brief), false));
         cut |= total > 0;
     } else if all.len() <= from + to + 1 && total <= all.len() {
-        body.extend(all.iter().map(&mut fit));
+        lines.extend(all.iter().map(fit));
     } else {
-        body.extend(all.iter().take(from).map(&mut fit));
-        body.push(dim(&lang.tf("chat.more_lines", &[("n", &total.saturating_sub(from + to).to_string())])));
-        body.extend(all[all.len().saturating_sub(to)..].iter().map(&mut fit));
+        lines.extend(all.iter().take(from).map(fit));
+        lines.push((dim(&lang.tf("chat.more_lines", &[("n", &total.saturating_sub(from + to).to_string())])), false));
+        lines.extend(all[all.len().saturating_sub(to)..].iter().map(fit));
         cut = true;
     }
-    let small = body.len() <= 1;
-    let block = |body: &[String]| {
-        let mut out = top.clone();
-        for (n, l) in body.iter().enumerate() {
-            out.push_str(&format!("\n  {} {l}", if n == 0 { dim("⎿") } else { " ".into() }));
-        }
-        out
-    };
-    let full = cut.then(|| {
-        let mut all = all.clone();
-        if total > all.len() {
-            all.push(dim(&lang.tf("chat.more_for_model", &[("n", &(total - all.len()).to_string())])));
-        }
-        // A command is shown whole as well.
-        if summary.lines().count() > 1 || text::width(&summary) > 200 {
-            all.insert(0, format!("{summary}\n"));
-        }
-        block(&all)
-    });
-    Block { text: block(&body), full, small }
+    let small = lines.len() <= 1;
+    let widest = lines.iter().filter(|l| l.1).map(|l| text::width(&text::strip_ansi(&l.0))).max().unwrap_or(0);
+    let missing = total.saturating_sub(all.len());
+    let mut whole: Vec<(String, bool)> = all.into_iter().map(|l| (l, false)).collect();
+    if missing > 0 {
+        whole.push((dim(&lang.tf("chat.more_for_model", &[("n", &missing.to_string())])), false));
+    }
+    // A command is shown whole as well.
+    if summary.lines().count() > 1 || text::width(&summary) > 200 {
+        whole.insert(0, (format!("{summary}\n"), false));
+    }
+    let full = Full { text: join(&top, &whole, 0), cut, widest };
+    Block { top, lines, full, small }
 }
 
 /// Lines of a unified diff with their numbers.
@@ -287,6 +313,29 @@ mod tests {
 
     fn call(tool: &str, summary: &str) -> Call {
         Call::new(&json!({"call_id": "c", "tool": tool, "summary": summary}))
+    }
+
+    /// As it looks at one width, with everything if that was shortened.
+    struct Seen {
+        text: String,
+        full: Option<String>,
+        small: bool,
+    }
+    fn finished(c: Option<&Call>, asked: Option<(String, String)>, p: &Value, ok: bool, w: usize, l: Lang) -> Seen {
+        let b = super::finished(c, asked, p, ok, l);
+        let full = b.full.shortened(w).then(|| b.full.text.clone());
+        Seen { small: b.small, full, text: b.source().at(w) }
+    }
+
+    #[test]
+    fn a_result_is_cut_where_the_terminal_ends_now() {
+        let line = "가".repeat(30);
+        let p = json!({"tool": "x", "preview": line});
+        let b = super::finished(None, None, &p, true, Lang::En);
+        assert!(!b.full.shortened(80) && b.full.shortened(40) && !b.full.shortened(0) && b.full.text.contains(&line));
+        let s = b.source();
+        assert!(s.at(80).contains(&line) && s.at(0).contains(&line));
+        assert!(s.at(40).contains('…') && s.at(40).lines().all(|l| text::width(l) <= 40), "{}", s.at(40));
     }
 
     #[test]

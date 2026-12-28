@@ -126,7 +126,7 @@ impl Chat<'_> {
     }
     pub(super) fn print_steps(&self) {
         let lang = self.app.lang;
-        self.query("session.get", json!({"session": self.id}), move |v| all(&v, lang));
+        self.query("session.get", json!({"session": self.id}), move |v, _| all(v, lang));
     }
     /// For the program of the status line.
     pub(super) fn step_facts(&self) -> Option<Value> {

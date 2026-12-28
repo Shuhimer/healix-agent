@@ -42,6 +42,17 @@ impl Drop for RawMode {
     }
 }
 
+/// What becomes of the rows that the terminal shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Over {
+    /// Only the live area is replaced.
+    Live,
+    /// Everything that can be seen goes, the scrollback stays.
+    Screen,
+    /// The scrollback goes as well.
+    All,
+}
+
 #[derive(Default)]
 pub struct Screen {
     /// Columns of the rows from the top of the live area to the cursor, whose
@@ -176,9 +187,11 @@ fn text_row(s: &str, width: usize) -> String {
 }
 
 impl Screen {
-    fn erase(&mut self, out: &mut impl Write) -> Result<()> {
+    fn erase(&mut self, out: &mut impl Write, cols: u16) -> Result<()> {
         // A terminal that became narrower has broken long rows into several.
-        let now = terminal::size().map_or(80, |s| usize::from(s.0)).max(1);
+        // How is a guess. Only lists beside the conversation, and one that
+        // `healix.ui.on_resize` keeps, still have to rely on it.
+        let now = usize::from(cols).max(1);
         let narrow = now < self.width;
         let last = self.above.len().saturating_sub(1);
         let rows = |(n, w): (usize, &usize)| {
@@ -196,14 +209,29 @@ impl Screen {
 
     /// Put finished text into the scrollback and draw the live area below it.
     pub fn draw(&mut self, finished: &str, live: Option<&Live>) -> Result<()> {
+        let size = terminal::size().unwrap_or((80, 24));
+        self.paint((!finished.is_empty()).then_some(finished), live, size, Over::Live)
+    }
+    /// The same for a terminal of that size, over what it shows. Even an empty
+    /// text is a row.
+    pub fn paint(&mut self, finished: Option<&str>, live: Option<&Live>, (w, h): (u16, u16), over: Over) -> Result<()> {
         let mut out = std::io::BufWriter::new(stdout().lock());
         queue!(out, BeginSynchronizedUpdate, cursor::Hide)?;
-        self.erase(&mut out)?;
-        if !finished.is_empty() {
-            write!(out, "{}\r\n", finished.replace('\n', "\r\n"))?;
+        if over == Over::Live {
+            self.erase(&mut out, w)?;
+        } else {
+            queue!(out, Clear(ClearType::All))?;
+            if over == Over::All {
+                // Afterwards, as some terminals move what they clear there.
+                queue!(out, Clear(ClearType::Purge))?;
+            }
+            queue!(out, cursor::MoveTo(0, 0))?;
+            self.above.clear();
+        }
+        if let Some(t) = finished {
+            write!(out, "{}\r\n", t.replace('\n', "\r\n"))?;
         }
         if let Some(l) = live {
-            let (w, h) = terminal::size().unwrap_or((80, 24));
             let (rows, cur, col) = layout(l, usize::from(w.max(10)) - 1, usize::from(h.max(3)));
             write!(out, "{}", rows.join("\r\n"))?;
             let below = rows.len() as u16 - 1 - cur;
@@ -217,10 +245,6 @@ impl Screen {
         }
         queue!(out, cursor::Show, EndSynchronizedUpdate)?;
         out.flush()
-    }
-    pub fn clear(&mut self) -> Result<()> {
-        self.above.clear();
-        queue!(stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0))
     }
 }
 

@@ -11,10 +11,12 @@ pub mod models;
 pub mod plan;
 mod rewind;
 pub(crate) mod screen;
+mod settle;
 mod slash;
 pub mod startup;
 pub mod statusline;
 mod steps;
+pub(crate) mod transcript;
 mod visit;
 
 use crate::cli::Slash;
@@ -29,18 +31,20 @@ use clap::Parser;
 use complete::dropped;
 use crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use healix_client::{Feed, Filter, Link, LinkState};
-use healix_core::config::{RemoteConfig, WhileBusy};
+use healix_core::config::{OnResize, RemoteConfig, WhileBusy};
 use healix_core::text;
 use healix_platform::clipboard::{Content, Problem, Put};
 use healix_tui::editor::{Action, Attached, Editor, Text};
 use menu::{Item, Menu};
-use screen::{Live, RawMode, Screen};
+use screen::{Live, Over, RawMode, Screen};
 use serde_json::{Value, json};
+use settle::Settle;
 use statusline::StatusLine;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use transcript::{Source, Transcript};
 use visit::{Back, Watched};
 pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick, session_loop, visit, watched};
 
@@ -50,6 +54,8 @@ const PASTE: (usize, usize) = (8, 1000);
 enum Msg {
     Rule(String),
     Print(String),
+    /// Something that is laid out for the width, such as a table.
+    Show(Source),
     End(Outcome),
     /// Candidates for the word being completed.
     /// For the word: what Tab found, and what fits while typing.
@@ -126,7 +132,12 @@ struct Chat<'a> {
     decided: Option<String>,
     link_state: LinkState,
     tx: mpsc::UnboundedSender<Msg>,
+    /// Laid out and not on the terminal yet.
     finished: Vec<String>,
+    /// All that the terminal shows.
+    shown: Transcript,
+    /// Draw all of it again, as the person asks for it.
+    again: bool,
     /// Name, description and what to write after it.
     commands: Vec<(String, String, String)>,
     menu: Option<Menu>,
@@ -248,6 +259,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         link_state: conn.link.state(),
         tx,
         finished: vec![],
+        shown: std::mem::take(&mut drafts.shown),
+        again: false,
         commands: vec![],
         menu: None,
         choice: None,
@@ -270,6 +283,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     c.steps.set(&snap["steps"]);
     // The events of the snapshot do not tell of steps.
     c.seen.steps = snap["steps"].is_object();
+    c.shown.off = app.config.ui.on_resize == OnResize::Keep;
+    c.shown.hear();
     let mut shown = -1;
     let mut draft = drafts.remove(&id).unwrap_or_default();
     if let Some(b) = draft.back.take() {
@@ -277,6 +292,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
         c.steps.hidden = b.steps_hidden;
         c.editor = Editor::with_history(b.history);
+    } else {
+        c.shown.close();
     }
     c.pick_up(draft);
     c.pictures.begin(&snap["pictures"], &history);
@@ -304,6 +321,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let _raw = RawMode::enter()?;
     let mut keys = healix_tui::input::Input::default();
     let mut screen = Screen::default();
+    let mut settle = Settle::new(size());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut version = crate::update::found();
@@ -312,54 +330,63 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         c.offer_choice();
         c.offer_grants();
         c.notice();
-        let status = c.status();
+        let size = size();
+        let (w, h) = size;
         let label = c.label();
         c.editor.indent = text::width(&text::strip_ansi(&label));
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let width = usize::from(w.max(20)) - 1;
-        if c.seen.width != width {
-            c.seen.width = width;
-            c.md.width = width;
-        }
+        c.set_width(width);
         c.editor.width = width;
-        let partial = c.above(width, h.into());
-        let placeholder = c.t("chat.placeholder");
-        let free =
-            c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && c.asking_switch.is_none();
-        let below = match (&c.choice, &c.menu) {
-            (_, None) if c.choosing() && c.offer.is_some() => {
-                c.offer.as_ref().map(|o| o.text(app.lang, width, h.into()))
+        if settle.is_quiet(size, Instant::now()) {
+            let (text, over) = c.output(w, std::mem::take(&mut settle.other));
+            let status = c.status();
+            let partial = c.above(width, h.into());
+            let placeholder = c.t("chat.placeholder");
+            let free =
+                c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && c.asking_switch.is_none();
+            let below = match (&c.choice, &c.menu) {
+                (_, None) if c.choosing() && c.offer.is_some() => {
+                    c.offer.as_ref().map(|o| o.text(app.lang, width, h.into()))
+                }
+                (Some(l), None) if c.choosing() => {
+                    let keys = match l {
+                        l if l.is_plan() => "chat.plan.keys",
+                        l if l.is_approval() => "chat.choice.keys",
+                        _ => "chat.choice.answer_keys",
+                    };
+                    Some(l.text(&c.t(keys), width))
+                }
+                (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
+                _ if c.keys_shown => Some(keys_text(app.lang, width)),
+                _ => Some(c.footer(width)),
+            };
+            let below = below.unwrap_or_default();
+            let steps = |room| c.steps.rows(room, app.lang);
+            let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
+            screen.paint(
+                text.as_deref(),
+                Some(&Live {
+                    partial: &partial,
+                    steps: c.steps_shown().then_some(&steps),
+                    status: &status,
+                    label: &label,
+                    input: &c.editor.buf,
+                    pos: c.editor.pos,
+                    below: &below,
+                    keep_last: bar,
+                    placeholder: if free { &placeholder } else { "" },
+                    framed: !(c.choosing() && c.menu.is_none()),
+                }),
+                size,
+                over,
+            )?;
+            let seen = c.choosing() && c.menu.is_none();
+            if let Some(a) = c.arm().filter(|_| seen) {
+                a.drawn();
             }
-            (Some(l), None) if c.choosing() => {
-                let keys = match l {
-                    l if l.is_plan() => "chat.plan.keys",
-                    l if l.is_approval() => "chat.choice.keys",
-                    _ => "chat.choice.answer_keys",
-                };
-                Some(l.text(&c.t(keys), width))
-            }
-            (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
-            _ if c.keys_shown => Some(c.keys_text(width)),
-            _ => Some(c.footer(width)),
-        };
-        let below = below.unwrap_or_default();
-        let steps = |room| c.steps.rows(room, app.lang);
-        let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
-        screen.draw(
-            &std::mem::take(&mut c.finished).join("\n"),
-            Some(&Live {
-                partial: &partial,
-                steps: c.steps_shown().then_some(&steps),
-                status: &status,
-                label: &label,
-                input: &c.editor.buf,
-                pos: c.editor.pos,
-                below: &below,
-                keep_last: bar,
-                placeholder: if free { &placeholder } else { "" },
-                framed: !(c.choosing() && c.menu.is_none()),
-            }),
-        )?;
+        } else if let Some(a) = c.arm() {
+            a.hidden();
+        }
         let asked = Instant::now();
         tokio::select! {
             k = keys.next() => match k {
@@ -370,7 +397,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         && !c.keys_shown;
                     if c.keys_shown {
                     } else if k.code == KeyCode::Char('l') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                        screen.clear()?;
+                        c.again = true;
                     } else if let Some(o) = c.key(k) {
                         break o;
                     }
@@ -388,6 +415,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     }
                     c.menu = None;
                 }
+                Some(Ok(Term::Resize(..))) => settle.changed(Instant::now()),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Outcome::Ended(e.to_string()),
                 None => break Outcome::Detached,
@@ -428,6 +456,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         c.gap();
                     }
                     c.print(t);
+                }
+                Some(Msg::Show(s)) => {
+                    if s.at(c.seen.width).contains('\n') {
+                        c.gap();
+                    }
+                    c.print(s);
                 }
                 Some(Msg::End(o)) => break o,
                 Some(Msg::Complete(word, v)) => c.offer(word, v),
@@ -484,12 +518,16 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             () = tokio::time::sleep_until(c.bar.due().unwrap_or_else(Instant::now).into()), if c.bar.due().is_some() => {
                 c.run_program();
             }
+            () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()), if settle.due().is_some() => {}
             _ = tick.tick(), if c.running.is_some() || !c.link_state.is_live() => {}
             // The terminal was closed or the program was asked to end.
             _ = &mut quit => break Outcome::Exit,
         }
     };
-    screen.draw(&std::mem::take(&mut c.finished).join("\n"), None)?;
+    let size = size();
+    let (text, over) = c.output(size.0, settle.other);
+    screen.paint(text.as_deref(), None, size, over)?;
+    drafts.shown = std::mem::take(&mut c.shown);
     c.bar.stop().await;
     c.stop_reading();
     let mut draft = c.put_down();
@@ -522,6 +560,26 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
 /// Columns for text of this terminal.
 fn columns() -> usize {
     view::width() - 1
+}
+fn size() -> (u16, u16) {
+    crossterm::terminal::size().unwrap_or((80, 24))
+}
+
+fn keys_text(lang: healix_core::Lang, width: usize) -> String {
+    const KEYS: [&str; 15] = [
+        "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "picture", "shell",
+        "cancel", "leave", "chord", "redraw",
+    ];
+    let rows: Vec<String> = KEYS.iter().map(|k| lang.t(&format!("chat.key.{k}"))).collect();
+    let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
+    let wide = rows.iter().map(|r| text::width(r.0)).max().unwrap_or(0);
+    let line = |r: &(&str, &str)| {
+        if width < wide + 20 {
+            return dim(&text::fit(&format!("  {}: {}", r.0, r.1), width));
+        }
+        format!("  {}  {}", cyan(&text::pad(r.0, wide)), dim(&text::fit(r.1, width - wide - 4)))
+    };
+    rows.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 impl Chat<'_> {
@@ -566,22 +624,6 @@ impl Chat<'_> {
         }
         out.join("\n")
     }
-    fn keys_text(&self, width: usize) -> String {
-        const KEYS: [&str; 15] = [
-            "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "picture", "shell",
-            "cancel", "leave", "chord", "redraw",
-        ];
-        let rows: Vec<String> = KEYS.iter().map(|k| self.t(&format!("chat.key.{k}"))).collect();
-        let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
-        let wide = rows.iter().map(|r| text::width(r.0)).max().unwrap_or(0);
-        let line = |r: &(&str, &str)| {
-            if width < wide + 20 {
-                return dim(&text::fit(&format!("  {}: {}", r.0, r.1), width));
-            }
-            format!("  {}  {}", cyan(&text::pad(r.0, wide)), dim(&text::fit(r.1, width - wide - 4)))
-        };
-        rows.iter().map(line).collect::<Vec<_>>().join("\n")
-    }
     /// Put text at the cursor; a long one stands there as a word.
     fn paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
@@ -610,10 +652,47 @@ impl Chat<'_> {
     fn t(&self, key: &str) -> String {
         self.app.lang.t(key)
     }
-    fn print(&mut self, s: String) {
-        self.blank = s.is_empty() || s.ends_with('\n');
+    fn print(&mut self, s: impl Into<Source>) {
+        let s = s.into();
+        let t = s.at(self.seen.width);
+        self.shown.push(s, &t);
+        self.put(t);
+    }
+    /// What stands in the transcript already.
+    fn put(&mut self, t: String) {
+        self.blank = t.is_empty() || t.ends_with('\n');
         self.small = false;
-        self.finished.push(s);
+        self.finished.push(t);
+    }
+    /// A whole line of the answer that is being written.
+    fn answer_line(&mut self, l: &str) {
+        self.shown.line(&self.md, l);
+        if let Some(t) = self.md.line(l) {
+            self.put(t);
+        }
+    }
+    fn answer_ends(&mut self) {
+        self.shown.end(&self.md);
+        if let Some(t) = self.md.finish() {
+            self.put(t);
+        }
+        self.md = Markdown::new(self.seen.width);
+    }
+    fn set_width(&mut self, width: usize) {
+        (self.seen.width, self.md.width) = (width, width);
+    }
+    /// What goes above the live area of a terminal with so many columns, and
+    /// over what of it. `moved`: it had another number meanwhile.
+    fn output(&mut self, cols: u16, moved: bool) -> (Option<String>, Over) {
+        let new = std::mem::take(&mut self.finished);
+        let before = self.shown.cols.replace(cols);
+        let again = std::mem::take(&mut self.again);
+        if !self.shown.off && (again || moved || before.is_some_and(|b| b != cols)) {
+            let width = usize::from(cols.max(20)) - 1;
+            self.set_width(width);
+            return (self.shown.at(width, cols.into(), self.app.lang), Over::All);
+        }
+        ((!new.is_empty()).then(|| new.join("\n")), if again { Over::Screen } else { Over::Live })
     }
 
     fn banner(&mut self, snap: &Value) {
@@ -816,7 +895,7 @@ impl Chat<'_> {
     /// Print what an event tells, apart from what came before.
     fn show(&mut self, e: &healix_client::Event) {
         let was_small = self.small;
-        let Some(t) = self.seen.event(e) else { return };
+        let Some(t) = self.seen.source(e) else { return };
         let result = matches!(e.kind.as_str(), "tool.completed" | "tool.failed");
         let block = result || matches!(e.kind.as_str(), "message.user" | "message.assistant" | "input.requested");
         // Short results in a row stay together.
@@ -879,9 +958,7 @@ impl Chat<'_> {
                 self.partial.push_str(&t);
                 while let Some(i) = self.partial.find('\n') {
                     let l: String = self.partial.drain(..=i).collect();
-                    if let Some(l) = self.md.line(l.trim_end_matches('\n')) {
-                        self.print(l);
-                    }
+                    self.answer_line(l.trim_end_matches('\n'));
                 }
                 return;
             }
@@ -898,20 +975,16 @@ impl Chat<'_> {
                 }
                 self.partial.clear();
                 for l in rest.lines() {
-                    if let Some(l) = self.md.line(l) {
-                        self.print(l);
-                    }
+                    self.answer_line(l);
                 }
-                if let Some(l) = self.md.finish() {
-                    self.print(l);
-                }
-                self.md = Markdown::new(self.seen.width);
+                self.answer_ends();
                 self.streamed.clear();
                 return;
             }
             "message.reset" => {
                 self.partial.clear();
                 self.streamed.clear();
+                self.shown.close();
                 self.md = Markdown::new(self.seen.width);
             }
             "context.rewound" => {
@@ -1013,12 +1086,9 @@ impl Chat<'_> {
                         self.question = None;
                         if !self.partial.is_empty() {
                             let l = std::mem::take(&mut self.partial);
-                            let l = self.md.line(&l);
-                            l.into_iter().for_each(|l| self.print(l));
+                            self.answer_line(&l);
                         }
-                        let l = self.md.finish();
-                        l.into_iter().for_each(|l| self.print(l));
-                        self.md = Markdown::new(self.seen.width);
+                        self.answer_ends();
                         for t in self.seen.abandon() {
                             self.gap();
                             self.print(t);
@@ -1042,7 +1112,7 @@ impl Chat<'_> {
             Some(a) => {
                 Some(format!("{}\n{}", yellow(&self.t("chat.approval_required")), view::approval(a, self.app.lang)))
             }
-            None => self.seen.full.pop(),
+            None => self.seen.expand(),
         };
         let t = t.unwrap_or_else(|| dim(&self.t("chat.expand_none")));
         self.gap();
@@ -1277,6 +1347,14 @@ impl Chat<'_> {
     fn keep(&mut self, s: &str) {
         self.stash.get_or_insert_default().push(s);
     }
+    /// Of the list that asks for a decision, if there is one.
+    fn arm(&mut self) -> Option<&mut choice::Arm> {
+        match (&mut self.offer, &mut self.choice) {
+            (Some(o), _) => Some(&mut o.arm),
+            (None, Some(c)) => Some(c.arm()),
+            _ => None,
+        }
+    }
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
         if self.offer.is_some() {
@@ -1440,14 +1518,27 @@ impl Chat<'_> {
             }
         });
     }
-    fn query(&self, method: &'static str, p: Value, show: impl Fn(Value) -> String + Send + 'static) {
+    /// `show` is asked again when the width changes, so it only shows.
+    fn query(&self, method: &'static str, p: Value, show: impl Fn(&Value, usize) -> String + Send + Sync + 'static) {
+        self.query_and(method, p, |_| {}, show);
+    }
+    /// The same, where the answer is also taken note of, once.
+    fn query_and(
+        &self,
+        method: &'static str,
+        p: Value,
+        note: impl FnOnce(&Value) + Send + 'static,
+        show: impl Fn(&Value, usize) -> String + Send + Sync + 'static,
+    ) {
         let (link, tx) = (self.link.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let m = match link.get(method, p).await {
-                Ok(v) => show(v),
-                Err(e) => red(&view::clean(&e.text(view::screen()))),
-            };
-            let _ = tx.send(Msg::Print(m));
+            let _ = tx.send(match link.get(method, p).await {
+                Ok(v) => {
+                    note(&v);
+                    Msg::Show(Source::laid(v.to_string().len(), move |w| show(&v, w)))
+                }
+                Err(e) => Msg::Print(red(&view::clean(&e.text(view::screen())))),
+            });
         });
     }
 

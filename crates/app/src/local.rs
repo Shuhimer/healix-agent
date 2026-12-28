@@ -412,7 +412,7 @@ pub async fn skill(app: &App, cmd: SkillCmd) -> Result<i32> {
 
 // ---- remotes ----
 
-fn remote_rows(app: &App) -> Value {
+pub fn remote_rows(app: &App) -> Value {
     let known = app.known();
     json!(
         app.config
@@ -428,9 +428,9 @@ fn remote_rows(app: &App) -> Value {
             .collect::<Vec<_>>()
     )
 }
-pub fn remotes(app: &App) -> String {
+pub fn remote_table(rows: &Value) -> String {
     view::list(
-        &remote_rows(app),
+        rows,
         &[
             ("name", "NAME"),
             ("transport", "TRANSPORT"),
@@ -549,7 +549,10 @@ pub fn remove_remote(app: &App, name: &str) -> Result<()> {
 
 pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
     match cmd {
-        RemoteCmd::List => app.say(&remote_rows(app), &remotes(app)),
+        RemoteCmd::List => {
+            let rows = remote_rows(app);
+            app.say(&rows, &remote_table(&rows))
+        }
         RemoteCmd::Show { name } => {
             let r = app.remote(&name)?;
             let argv = Remote::new(&name, r.clone(), false).ssh_argv();
@@ -860,11 +863,14 @@ pub fn a2a_list(app: &App) -> (Value, String) {
         .map(|(n, a)| json!({"name": n, "url": a.url, "risk": a.risk, "enabled": a.enabled, "description": a.description}))
         .collect();
     let v = json!(v);
-    let t = view::list(
-        &v,
-        &[("name", "AGENT"), ("url", "ADDRESS"), ("risk", "RISK"), ("enabled", "ON"), ("description", "DESCRIPTION")],
-    );
+    let t = a2a_table(&v);
     (v, t)
+}
+pub fn a2a_table(v: &Value) -> String {
+    view::list(
+        v,
+        &[("name", "AGENT"), ("url", "ADDRESS"), ("risk", "RISK"), ("enabled", "ON"), ("description", "DESCRIPTION")],
+    )
 }
 
 pub async fn a2a(app: &App, cmd: A2aCmd) -> Result<i32> {

@@ -286,6 +286,7 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
         json: app.global.json,
         confirm: App::interactive().then_some(&ask),
         write: &write,
+        show: None,
         place,
         lang: app.lang,
     };
