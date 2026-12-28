@@ -810,10 +810,62 @@ pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
     table(&cols.iter().map(|(_, l)| *l).collect::<Vec<_>>(), &r, width())
 }
 
+/// Usage per day and model. An amount that is cut looks like a smaller one, or
+/// hides that it is an estimate, so without room for it as a column it goes
+/// below the table as a whole.
+pub fn usage(v: &Value, lang: Lang) -> String {
+    let mut v = v.clone();
+    for row in v.as_array_mut().into_iter().flatten() {
+        row["amount"] = healix_core::cost::display(&row["cost"], lang).into();
+    }
+    let title = lang.t("dash.col.cost");
+    let cols = [
+        ("day", "DAY"),
+        ("model", "MODEL"),
+        ("requests", "REQUESTS"),
+        ("input", "TOKENS IN"),
+        ("cached", "FROM CACHE"),
+        ("output", "TOKENS OUT"),
+        ("amount", &title),
+    ];
+    let whole = at_width(usize::MAX, || list(&v, &cols));
+    if whole.lines().all(|l| text::width(&text::strip_ansi(l)) <= width()) {
+        return whole;
+    }
+    let mut out = format!("{}\n\n{}", list(&v, &cols[..6]), dim(&title));
+    for row in v.as_array().into_iter().flatten() {
+        let line = ["day", "model", "amount"].map(|k| cell(&row[k])).join("  ");
+        for l in cell_lines(&line, width()) {
+            out.push_str(&format!("\n{l}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_amount_is_never_cut() {
+        let cost =
+            json!({"amounts": {"USD": 1.5}, "unknown": 1, "unpriced": 2, "reported": 1, "estimated": {"USD": 1.0}});
+        let row = json!({"day": "2026-12-28", "model": "openrouter/deepseek/deepseek-v4.1-flash-1214", "requests": 5,
+            "input": 1_000_000, "cached": 0, "output": 9, "cost": cost});
+        for lang in [Lang::En, Lang::Ko] {
+            let amount = healix_core::cost::display(&row["cost"], lang);
+            for cols in [40, 60, 80, 100, 250] {
+                let s = at_width(cols, || usage(&json!([row]), lang));
+                let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(words(&s).contains(&words(&amount)) && s.contains(&lang.t("dash.col.cost")), "{cols}: {s}");
+                assert!(s.lines().all(|l| text::width(&text::strip_ansi(l)) <= cols.max(80)), "{cols}: {s}");
+                assert_eq!(s.lines().count() == 2, cols == 250, "{cols}: {s}");
+            }
+        }
+        // Without usage there is nothing below.
+        assert!(!usage(&json!([]), Lang::En).contains("Cost"));
+    }
 
     #[test]
     fn the_version_is_that_of_the_program_and_names_another() {

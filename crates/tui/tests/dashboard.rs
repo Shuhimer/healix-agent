@@ -949,3 +949,30 @@ fn a_request_names_the_words_of_the_agent() {
         assert!(ours.contains(&*lang.t("dash.col.reason")), "{s}");
     }
 }
+
+#[test]
+fn a_host_tells_a_bill_from_an_estimate() {
+    let row = |day: &str, cost: Value| json!({"day": day, "model": "p/m", "input": 1, "output": 1, "cost": cost});
+    let usage = json!([
+        row(
+            "2026-12-28",
+            json!({"amounts": {"USD": 6.72e-6}, "unknown": 0, "unpriced": 0, "reported": 2, "estimated": {}})
+        ),
+        // From a daemon before 0.1.7.
+        row("2026-12-27", json!({"amounts": {"USD": 2.0}, "unknown": 0, "unpriced": 0})),
+    ]);
+    for (lang, guess) in [(Lang::En, "USD 2.000000 (estimate)"), (Lang::Ko, "USD 2.000000 (예상)")] {
+        let mut ui = ui(&["local"]);
+        ui.lang = lang;
+        ui.prefs.details_width = 90;
+        live(&mut ui, "local", "srv", json!({"usage": usage}));
+        press(&mut ui, "2");
+        let s = shot(&mut ui, 200, 70);
+        let said = s.lines().find(|l| l.contains("USD 0.00000672")).unwrap_or_else(|| panic!("{s}"));
+        assert!(
+            said.contains(&*lang.t("dash.col.cost")) && !said.contains("estimate") && !said.contains("예상"),
+            "{s}"
+        );
+        assert!(s.contains(guess), "{s}");
+    }
+}

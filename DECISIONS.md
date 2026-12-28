@@ -83,3 +83,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0073 | [Files that a session made](docs/adr/0073-files-that-a-session-made.md) |
 | 0074 | [A check before the end of work that nobody follows](docs/adr/0074-a-check-before-the-end.md) |
 | 0075 | [Drawing again at a new width](docs/adr/0075-drawing-again-at-a-new-width.md) |
+| 0077 | [What a service says that a request cost](docs/adr/0077-what-a-service-says-a-request-cost.md) |

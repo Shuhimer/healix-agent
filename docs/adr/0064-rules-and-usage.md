@@ -1,6 +1,6 @@
 # 0064. Scoped instructions and estimates from measured usage
 
-Status: accepted
+Status: accepted. Updated by [ADR 77](0077-what-a-service-says-a-request-cost.md) for services that name the cost.
 
 ## Situation
 

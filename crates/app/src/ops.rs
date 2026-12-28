@@ -1133,10 +1133,6 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         Op::Usage => {
             let v = link.get("daemon.snapshot", json!({"tasks": 0})).await?;
             out.wide(&json!({"usage": v["usage"], "providers": v["providers"]}), move |v| {
-                let mut daily = v["usage"].clone();
-                for row in daily.as_array_mut().into_iter().flatten() {
-                    row["estimate"] = json!(healix_core::cost::display(&row["cost"], lang));
-                }
                 let models: Vec<Value> = v["providers"]
                     .as_array()
                     .into_iter()
@@ -1157,18 +1153,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                     .collect();
                 format!(
                     "{}\n\n{}",
-                    view::list(
-                        &daily,
-                        &[
-                            ("day", "DAY"),
-                            ("model", "MODEL"),
-                            ("requests", "REQUESTS"),
-                            ("input", "TOKENS IN"),
-                            ("cached", "FROM CACHE"),
-                            ("output", "TOKENS OUT"),
-                            ("estimate", &lang.t("dash.col.cost"))
-                        ]
-                    ),
+                    view::usage(&v["usage"], lang),
                     view::list(
                         &json!(models),
                         &[

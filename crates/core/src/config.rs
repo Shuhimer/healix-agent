@@ -447,6 +447,8 @@ pub struct ProviderConfig {
     /// Whether the models take images. Unless set: yes for `openai` and
     /// `anthropic`, no for `openai_compatible`, where nobody can know.
     pub supports_images: Option<bool>,
+    /// Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`.
+    pub reports_cost_usd: Option<bool>,
     /// Name of the output limit field for `openai_compatible`; some servers
     /// want `max_completion_tokens`.
     pub max_tokens_field: String,
@@ -477,6 +479,7 @@ defaults!(ProviderConfig {
     supports_tools: true,
     supports_streaming: true,
     supports_images: None,
+    reports_cost_usd: None,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),
     request_timeout_secs: 600,
@@ -488,6 +491,16 @@ defaults!(ProviderConfig {
 impl ProviderConfig {
     pub fn images(&self) -> bool {
         self.supports_images.unwrap_or(self.kind != ProviderKind::OpenaiCompatible)
+    }
+    /// Whether a cost that the service names is in US dollars. Nothing in an
+    /// answer says so, and it is never guessed.
+    pub fn costs_in_usd(&self) -> bool {
+        self.reports_cost_usd.unwrap_or_else(|| {
+            url::Url::parse(self.address()).is_ok_and(|u| {
+                let ours = |h: &str| h == "openrouter.ai" || h.ends_with(".openrouter.ai");
+                u.scheme() == "https" && u.host_str().is_some_and(ours)
+            })
+        })
     }
     pub fn address(&self) -> &str {
         match self.kind {
@@ -1163,6 +1176,9 @@ impl Config {
             {
                 bad(format!("providers.{name}.api_key: {e}"));
             }
+            if p.kind == ProviderKind::Anthropic && p.reports_cost_usd == Some(true) {
+                bad(format!("providers.{name}.reports_cost_usd: not for the kind anthropic"));
+            }
         }
         if self.prices.values().any(|price| !price.valid()) {
             bad(crate::i18n::screen().t("cost.invalid"));
@@ -1362,6 +1378,39 @@ mod tests {
 
     fn parse(s: &str) -> Result<Config, ConfigError> {
         Config::parse_toml(s, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn the_currency_of_a_cost_is_known_or_told() {
+        let of = |kind, url: &str, told| ProviderConfig {
+            kind,
+            base_url: url.into(),
+            reports_cost_usd: told,
+            ..Default::default()
+        };
+        let chat = ProviderKind::OpenaiCompatible;
+        for url in ["https://openrouter.ai/api/v1", "https://OpenRouter.ai/api/v1/", "https://eu.openrouter.ai/api/v1"]
+        {
+            assert!(of(chat, url, None).costs_in_usd(), "{url}");
+            assert!(of(ProviderKind::Openai, url, None).costs_in_usd(), "{url}");
+            assert!(!of(chat, url, Some(false)).costs_in_usd(), "{url}");
+        }
+        for url in [
+            "http://openrouter.ai/api/v1",
+            "https://notopenrouter.ai/v1",
+            "https://openrouter.ai.example.com/v1",
+            "https://openrouter.ai@example.com/v1",
+            "https://example.com/openrouter.ai",
+            "http://localhost:8000/v1",
+            "",
+        ] {
+            assert!(!of(chat, url, None).costs_in_usd(), "{url}");
+            assert!(of(chat, url, Some(true)).costs_in_usd(), "{url}");
+        }
+        assert!(!of(ProviderKind::Openai, "", None).costs_in_usd());
+        let mut c = Config::default();
+        c.providers.insert("a".into(), of(ProviderKind::Anthropic, "", Some(true)));
+        assert!(c.validate().iter().any(|p| p.contains("reports_cost_usd")), "{:?}", c.validate());
     }
 
     #[test]

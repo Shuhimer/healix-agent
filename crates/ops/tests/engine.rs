@@ -2075,3 +2075,19 @@ async fn a_monitor_elsewhere_needs_more_than_a_rule_for_its_command() {
     assert_eq!(decide(json!(healix_agent::policy::normalize(&e.s.workspace))), Decision::Allow);
     assert!(matches!(decide(json!(elsewhere.path())), Decision::Ask { .. }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_a_model_writes_counts_as_usage() {
+    let d = dir();
+    let script = d.path().join("script.json");
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    std::fs::write(&script, json!([{"text": "calm", "usage": usage}]).to_string()).unwrap();
+    let cfg = format!(
+        "[reports]\nnarrative = true\n[model]\nprovider = 'mock'\nname = 'm'\n[providers.mock]\nkind = 'mock'\nscript = '{}'",
+        script.display()
+    );
+    let r = Rig::new(d.path(), &cfg);
+    let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
+    assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
+    assert_eq!(r.count("SELECT reported_picousd FROM usage_daily WHERE session_id='reports' AND requests=1"), 7);
+}

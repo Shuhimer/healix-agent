@@ -201,6 +201,10 @@ pub struct Usage {
     pub cache_write: u64,
     #[serde(default)]
     pub incomplete: bool,
+    /// What the service itself said that the request cost, in millionths of a
+    /// millionth of a US dollar. Zero is an amount. Never an estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_picousd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -249,6 +253,13 @@ pub enum StreamEvent {
     Fallback {
         from: String,
         to: String,
+    },
+    /// An attempt that brought no answer was charged for all the same, as the
+    /// service said. The usage of an answer comes with the answer instead.
+    Billed {
+        /// `provider/model`
+        model: String,
+        usage: Usage,
     },
 }
 

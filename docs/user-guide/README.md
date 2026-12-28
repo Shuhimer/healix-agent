@@ -6,8 +6,9 @@
 ## Instructions and usage
 
 Use [file rules](configuration.md#rules-for-files) to scope instructions to
-matching files. See [cost estimates](configuration.md#cost-estimates) to
-set your own rates for `healix usage`, `/context` and dashboard host details.
+matching files. `healix usage`, `/context` and dashboard host details show what
+OpenRouter says a request cost. For other services see
+[cost estimates](configuration.md#cost-estimates) to set your own rates.
 
 ## Sessions
 

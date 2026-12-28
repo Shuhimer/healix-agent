@@ -737,7 +737,7 @@ enum Answer {
 }
 
 async fn ask(rt: &Runtime, s: &Session, task: &str, req: ChatRequest, cancel: &CancellationToken) -> Result<Answer> {
-    match rt.router.chat(task, req, &|_| {}, cancel).await {
+    match rt.ask_model(&s.id, task, req, &|_| {}, cancel).await? {
         Ok(r) => {
             rt.sessions.add_usage(&s.id, &r.model, &r.usage)?;
             Ok(match r.stop {

@@ -2463,7 +2463,9 @@
 "cost.unknown" = "Excluded {n} requests without complete usage"
 "cost.empty" = "No requests"
 "cost.unavailable" = "Cost unavailable"
-"dash.col.cost" = "Estimated cost"
+"cost.estimate" = "{amount} (estimate)"
+"cost.mixed" = "{amount} (includes {part} estimated)"
+"dash.col.cost" = "Cost"
 
 "task.limit.steps" = "The turn reached its step limit."
 "task.limit.tokens" = "The token budget was reached. A session budget still applies."

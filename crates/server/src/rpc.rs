@@ -1011,7 +1011,8 @@ impl Server {
     fn usage(&self) -> Result<Vec<Value>> {
         let mut rows=self.rt.db.rows(
             "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached,
-             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated
+             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated,
+             sum(reported) reported, CAST(total(reported_picousd) AS INTEGER) reported_picousd
              FROM usage_daily GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
             [],
         )?;
@@ -1030,7 +1031,8 @@ impl Server {
             "WITH RECURSIVE family(id) AS (
              VALUES(?1) UNION SELECT s.id FROM sessions s JOIN family f ON f.id=s.parent_id WHERE s.kind='subagent')
              SELECT model,sum(requests) requests,sum(metered) metered,sum(fresh) fresh,sum(cache_read) cache_read,
-             sum(cache_write) cache_write,sum(generated) generated FROM usage_daily
+             sum(cache_write) cache_write,sum(generated) generated,sum(reported) reported,
+             CAST(total(reported_picousd) AS INTEGER) reported_picousd FROM usage_daily
              WHERE session_id IN (SELECT id FROM family) GROUP BY model",
             [id],
         )? {
