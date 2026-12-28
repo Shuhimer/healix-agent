@@ -414,7 +414,7 @@ jq -r '"\(.model.display_name) in \(.workspace.current_dir) \(.context_window.us
 | `model` | `id`, `display_name` |
 | `workspace` | `current_dir`, `project_dir`, `added_dirs` |
 | `context_window` | `used_percentage` and `remaining_percentage` (`null` before the first answer), `context_window_size`, `total_input_tokens`, `total_output_tokens` |
-| `cost` | `total_duration_ms` and [`total_cost_usd`](#cost-estimates) when known |
+| `cost` | `total_duration_ms` and [`total_cost_usd`](#cost-estimates) when known; `healix.estimated_cost_usd` is the part of it from entered prices |
 | `remote` | `name`, if the session is on another computer |
 | `healix` | `permission`, `state`, `host`, `branch`, `queued`, `processes`, `clients`, `cached_tokens`, `context_tokens`; `steps` with `done`, `total` and `current`, if there are any |
 
@@ -530,6 +530,7 @@ the top wins.
 | `supports_tools` | `true` |  |
 | `supports_streaming` | `true` |  |
 | `supports_images` |  | Whether the models take images. Unless set: yes for `openai` and `anthropic`, no for `openai_compatible`, where nobody can know. |
+| `reports_cost_usd` |  | Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`. |
 | `max_tokens_field` | `"max_tokens"` | Name of the output limit field for `openai_compatible`; some servers want `max_completion_tokens`. |
 | `extra_body` |  | Extra top-level request fields, merged verbatim. |
 | `request_timeout_secs` | `600` | How long to wait for the beginning of an answer, for one that comes in one piece, and for a stream that sends only signs of life. A stream that delivers has no limit. |
@@ -877,8 +878,16 @@ Check `/memory` or `/context` for active files.
 
 ## Cost estimates
 
-Set rates only for models you want to price. This example uses invented
-numbers per million tokens. Use the exact provider and model from `healix usage`.
+OpenRouter says with each answer what it charged. HEALIX shows that amount in USD
+without any setting ([ADR 77](../adr/0077-what-a-service-says-a-request-cost.md)).
+For another service, such as a proxy in front of OpenRouter, set
+`reports_cost_usd` of the [provider](#providersname) to `true` only if its `cost`
+is what you pay and in US dollars. If you use a key of your own at the model's
+maker through OpenRouter, its amount is only a fee and does not count.
+
+For everything else enter prices, only for models you want to price. This example
+uses invented numbers per million tokens. Use the exact provider and model from
+`healix usage`.
 
 ```json
 {
@@ -897,13 +906,18 @@ numbers per million tokens. Use the exact provider and model from `healix usage`
 ```
 
 Restart the daemon after editing settings. Current rates also reprice historical
-measurements. Estimates count fresh input, cache reads, cache writes and output
-separately. A service that omits cache details has its input counted as fresh.
+measurements, but never a request whose cost the service reported. Estimates
+count fresh input, cache reads, cache writes and output separately. A service that
+omits cache details has its input counted as fresh.
 Pre-upgrade rows and answers without complete usage are marked unknown and
 excluded. A missing price is shown explicitly. No prices are built in or fetched.
 
 `healix usage` and `healix usage --json` show daily model rows. Host details in
 the dashboard show recent rows. `/context` includes the session, its subagents,
-summaries and titles. Currency totals stay separate. Only complete estimates
-in USD set `cost.total_cost_usd`. Estimates cover recorded answers, so a service
-bill can differ, for example after a failed connection.
+summaries and titles. Currency totals stay separate. Amounts made from your
+prices are marked `(estimate)`, and a sum with both kinds names its estimated
+part. In `--json`, `cost.amounts` is the sum, `cost.reported` the number of
+requests with an amount from the service and `cost.estimated` the part from your
+prices. Only if every request has an amount in USD, `cost.total_cost_usd` is set.
+Recorded requests count, so a service bill can differ, for example after a
+request that was stopped or a failed connection.

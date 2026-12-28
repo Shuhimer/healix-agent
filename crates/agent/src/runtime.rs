@@ -19,7 +19,9 @@ use anyhow::{Context, Result};
 use healix_core::i18n::Said;
 use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
 use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo, sys::with_deadline};
-use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
+use healix_providers::{
+    ChatRequest, ChatResponse, Message, ModelRouter, ProviderError, Sink, StopReason, StreamEvent, ToolCall,
+};
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -227,6 +229,32 @@ impl Runtime {
         };
         tools::register(&rt.registry, &rt.config);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
+    }
+
+    /// Ask a model on behalf of a session, or of `owner` where there is none.
+    /// Attempts that brought no answer are counted here if the service said
+    /// what they cost. The answer itself is counted by who asked.
+    pub async fn ask_model(
+        &self,
+        owner: &str,
+        task: &str,
+        req: ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Result<ChatResponse, ProviderError>> {
+        let billed = Mutex::new(vec![]);
+        // A sink must not block, so they are written afterwards.
+        let own = |e: StreamEvent| match e {
+            StreamEvent::Billed { model, usage } => {
+                billed.lock().unwrap_or_else(|e| e.into_inner()).push((model, usage));
+            }
+            e => sink(e),
+        };
+        let r = self.router.chat(task, req, &own, cancel).await;
+        for (model, usage) in billed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            self.sessions.record_answer_usage(owner, &model, &usage, cancel).await?;
+        }
+        Ok(r)
     }
 
     /// Apply the operator's execution limits to a command.
@@ -534,7 +562,7 @@ impl Runtime {
                     written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
                     sink_ui.event(AgentEvent::Text { delta });
                 }
-                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } => {}
+                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } | StreamEvent::Billed { .. } => {}
                 StreamEvent::Retry { reason, delay, attempt, max } => {
                     void();
                     sink_ui.event(AgentEvent::TextReset);
@@ -548,7 +576,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let mut resp = match self.router.chat(task, req, &sink, cancel).await {
+            let mut resp = match self.ask_model(&s.id, task, req, &sink, cancel).await? {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => {
                     // The person has seen it and may speak of it.

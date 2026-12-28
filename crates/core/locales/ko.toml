@@ -2463,7 +2463,9 @@
 "cost.unknown" = "사용량을 알 수 없는 요청 {n}건 제외"
 "cost.empty" = "요청 없음"
 "cost.unavailable" = "비용 확인 불가"
-"dash.col.cost" = "예상 비용"
+"cost.estimate" = "{amount} (예상)"
+"cost.mixed" = "{amount} (예상 {part} 포함)"
+"dash.col.cost" = "비용"
 
 "task.limit.steps" = "이번 턴의 단계 수 한도에 도달했습니다."
 "task.limit.tokens" = "토큰 한도에 도달했습니다. 세션 한도는 계속 적용됩니다."

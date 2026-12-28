@@ -480,11 +480,12 @@ impl Sessions {
             let mut entered = false;
             let result = self.db.tx(|c| {
                 entered = true;
-                if cancel.is_cancelled() {
-                    return Ok(false);
+                let goes_on = !cancel.is_cancelled();
+                // What was paid is paid, whatever becomes of the answer.
+                if goes_on || u.cost_picousd.is_some() {
+                    Self::count_usage(c, id, model, u, &at[..10])?;
                 }
-                Self::count_usage(c, id, model, u, &at[..10])?;
-                Ok(true)
+                Ok(goes_on)
             });
             let Err(e) = result else { return result };
             if entered || e.downcast_ref::<Error>().and_then(Error::sqlite_error_code) != Some(ErrorCode::DatabaseBusy)
@@ -516,19 +517,23 @@ impl Sessions {
         let (input, output, cached) = (i64::try_from(u.input)?, i64::try_from(u.output)?, i64::try_from(u.cached)?);
         let writes = i64::try_from(u.cache_write)?;
         let fresh = input - cached;
-        let known = !u.incomplete && (input > 0 || output > 0) && fresh >= writes;
+        // What the service said wins, so nothing is left to be estimated.
+        let known = u.cost_picousd.is_none() && !u.incomplete && (input > 0 || output > 0) && fresh >= writes;
+        let picousd = u.cost_picousd.map(i64::try_from).transpose()?;
         c.execute(
             "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3,
                  cached_tokens=cached_tokens+?4 WHERE id=?1",
             params![id, input, output, cached],
         )?;
         c.execute(
-            "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached,metered,fresh,cache_read,cache_write,generated)
-             VALUES(?1,?2,?3,1,?4,?5,?6,?7,?7*(?4-?6-?8),?7*?6,?7*?8,?7*?5)
+            "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached,metered,fresh,cache_read,cache_write,generated,
+             reported,reported_picousd)
+             VALUES(?1,?2,?3,1,?4,?5,?6,?7,?7*(?4-?6-?8),?7*?6,?7*?8,?7*?5,?9,?10)
              ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6,
              metered=metered+excluded.metered, fresh=fresh+excluded.fresh, cache_read=cache_read+excluded.cache_read,
-             cache_write=cache_write+excluded.cache_write, generated=generated+excluded.generated",
-            params![day, model, id, input, output, cached, known, writes],
+             cache_write=cache_write+excluded.cache_write, generated=generated+excluded.generated,
+             reported=reported+excluded.reported, reported_picousd=reported_picousd+excluded.reported_picousd",
+            params![day, model, id, input, output, cached, known, writes, picousd.is_some(), picousd.unwrap_or(0)],
         )?;
         Ok(())
     }
@@ -890,6 +895,21 @@ mod tests {
 
     fn sessions() -> Sessions {
         Sessions { db: Db::memory().unwrap() }
+    }
+
+    #[tokio::test]
+    async fn a_stop_does_not_undo_what_an_answer_cost() {
+        let s = sessions();
+        let id = s.create("chat", Path::new("/"), Profile::Supervised, None).unwrap().id;
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        let count = || s.db.count("SELECT sum(requests*1000+reported_picousd) FROM usage_daily", []).unwrap();
+        let mut u = Usage { input: 10, output: 5, ..Default::default() };
+        assert!(!s.record_answer_usage(&id, "p/m", &u, &stop).await.unwrap());
+        assert_eq!(count(), 0, "without an amount it is as before");
+        u.cost_picousd = Some(9);
+        assert!(!s.record_answer_usage(&id, "p/m", &u, &stop).await.unwrap(), "the turn ends all the same");
+        assert_eq!(count(), 1009);
     }
 
     /// Exercise the real append and read paths, including JSON conversion.

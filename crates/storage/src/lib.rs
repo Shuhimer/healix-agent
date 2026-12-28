@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/013_transcripts.sql"),
     include_str!("migrations/014_unattended.sql"),
     include_str!("migrations/015_metered_usage.sql"),
+    include_str!("migrations/016_reported_cost.sql"),
 ];
 
 /// Clones share a writer and a small pool of WAL readers.
@@ -922,6 +923,37 @@ mod tests {
         db.exec("PRAGMA user_version=999", []).unwrap();
         drop(db);
         assert!(Db::open(&p).is_err(), "must refuse a newer schema");
+    }
+
+    #[test]
+    fn upgrade_leaves_what_was_not_known_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            MIGRATIONS[..15].iter().for_each(|m| c.execute_batch(m).unwrap());
+            c.pragma_update(None, "user_version", 15).unwrap();
+            c.execute_batch(
+                "INSERT INTO usage_daily(day,model,session_id,requests,input,output,metered,fresh) VALUES
+                 ('2026-12-27','p/m','s',5,900,20,3,800)",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        let row = db.row("SELECT * FROM usage_daily", []).unwrap().unwrap();
+        assert_eq!((&row["requests"], &row["metered"], &row["fresh"]), (&json!(5), &json!(3), &json!(800)));
+        assert_eq!((&row["reported"], &row["reported_picousd"]), (&json!(0), &json!(0)));
+        // The way back: the copy from before, which the older version can read.
+        let bak = p.with_extension(format!("pre-v{}.bak", latest_version()));
+        let old = Connection::open(&bak).unwrap();
+        assert_eq!(old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 15);
+        assert_eq!(old.query_row("SELECT metered FROM usage_daily", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        // A backup of the new form keeps the amounts.
+        db.exec("UPDATE usage_daily SET reported=1, reported_picousd=6720000", []).unwrap();
+        let copy = dir.path().join("copy.db");
+        db.backup(&copy).unwrap();
+        let sum = Db::open(&copy).unwrap().count("SELECT sum(reported_picousd) FROM usage_daily", []).unwrap();
+        assert_eq!(sum, 6_720_000);
     }
 
     #[test]

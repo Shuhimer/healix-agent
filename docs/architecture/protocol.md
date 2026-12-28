@@ -285,14 +285,22 @@ New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
 
-### Cost estimates
+### Costs
 
 `session.context`, `session.get`, the session on attach and each row of
 `daemon.snapshot.usage` may include `cost`. Its `amounts` maps currency codes
-to numeric estimates. `unknown` counts responses missing complete metering
+to numbers: what services reported and what was estimated from entered prices
+together. `reported` counts the requests whose service named the amount, always in
+USD. `estimated` maps currency codes to the estimated part of `amounts`. If
+`estimated` is absent, the daemon is older than 0.1.7 and all of it is an
+estimate. `unknown` counts responses missing complete metering
 and `unpriced` counts metered responses missing a rate. Session totals include
-subagents. Daily model rows count each answer once. An absent field means
-that the daemon cannot provide this estimate. Active Markdown rules appear
+subagents. Daily model rows count each answer once, and an attempt that
+failed if the service named its price. They also have `reported` and `reported_picousd`,
+a whole number of 10⁻¹² dollars; `metered` counts only requests without such
+an amount. `step` in the event `usage` has `cost_picousd` if the service named
+one. An absent `cost` means
+that the daemon cannot provide costs. Active Markdown rules appear
 in the existing instruction list.
 
 ### Individual advance approvals

@@ -615,3 +615,32 @@ fn who_forgets_run_is_told_so() {
     }
     assert!(e.ok(&["--json", "--help"]).contains("Usage"));
 }
+
+#[test]
+fn usage_shows_what_a_service_said_a_request_cost() {
+    for (lang, title, mixed) in
+        [("en", "Cost", "includes USD 1.000000 estimated"), ("ko", "비용", "예상 USD 1.000000 포함")]
+    {
+        let e = Env::with(&format!(
+            "[agent]\nauto_title = false\n[language]\ninterface = '{lang}'\n\
+             [prices.'mock/mock']\ncurrency = 'USD'\ninput = 1\ncache_read = 0\ncache_write = 0\noutput = 0"
+        ));
+        let usage = |more: &str| format!(r#"{{"input": 1000000, "output": 0, "cached": 0{more}}}"#);
+        let script = format!(
+            r#"[{{"when": "billed", "text": "a", "usage": {}}}, {{"text": "b", "usage": {}}}]"#,
+            usage(r#", "cost_picousd": 6720000"#),
+            usage("")
+        );
+        std::fs::write(e.dir.path().join("script.json"), script).unwrap();
+        e.daemon();
+        e.ok(&["run", "billed"]);
+        let s = e.ok(&["usage"]);
+        assert!(s.contains("USD 0.00000672") && s.contains(title) && !s.contains("USD 1"), "{s}");
+        let v = e.json(&["usage"]);
+        assert_eq!(v["usage"][0]["reported_picousd"], 6_720_000, "{v}");
+        assert_eq!((&v["usage"][0]["cost"]["reported"], &v["usage"][0]["cost"]["estimated"]), (&json!(1), &json!({})));
+        e.ok(&["run", "other"]);
+        let s = e.ok(&["usage"]);
+        assert!(s.contains("USD 1.000007") && s.contains(mixed), "{s}");
+    }
+}

@@ -2455,5 +2455,63 @@
     "evidence": [
       "Linux x86_64: the test fails with the message of macOS before the change and passes after it. 25 daemons killed and started again at once did not show it on Linux"
     ]
+  },
+  {
+    "id": "A-43",
+    "title": "What a service says that a request cost",
+    "description": "healix usage said only that there is no price unless prices were entered by hand. OpenRouter names in the usage of each answer what it charged; that amount is shown, apart from estimates.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-29"
+    ],
+    "acceptance": [
+      "The amount that a trusted service reports for a request is stored and shown, streamed or not, and zero is an amount",
+      "The currency is never guessed: only openrouter.ai counts as US dollars by itself, other services if the settings say so",
+      "An amount that is negative, not finite, not a number or absurd does not fail the request and is not counted; neither is the fee for a key of one's own",
+      "A request counts either as reported or as estimated, and a sum of both names its estimated part in data and display",
+      "Attempts that failed or were stopped after the service named a price are counted once, also with a fallback, in subagents, summaries, titles and reports",
+      "Rows from before stay unknown, and older and newer programs and daemons understand each other"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/providers/src/billed.rs::only_a_plausible_amount_is_taken",
+      "crates/providers/src/billed.rs::an_amount_that_is_no_json_costs_only_the_amount",
+      "crates/providers/tests/wire.rs::a_service_says_what_an_answer_cost",
+      "crates/providers/tests/wire.rs::a_failure_that_was_charged_for_is_told",
+      "crates/core/src/config.rs::the_currency_of_a_cost_is_known_or_told",
+      "crates/core/src/cost.rs::a_bill_and_an_estimate_look_different",
+      "crates/core/src/cost.rs::older_and_newer_programs_understand_each_other",
+      "crates/storage/src/lib.rs::upgrade_leaves_what_was_not_known_unknown",
+      "crates/agent/src/session.rs::a_stop_does_not_undo_what_an_answer_cost",
+      "crates/agent/tests/loop.rs::every_attempt_that_a_service_charges_for_counts_once",
+      "crates/agent/tests/loop.rs::a_stopped_turn_has_cost_what_its_attempts_cost",
+      "crates/agent/tests/loop.rs::titles_and_summaries_count_what_they_cost",
+      "crates/ops/tests/engine.rs::a_report_that_a_model_writes_counts_as_usage",
+      "crates/server/tests/cost.rs::what_a_service_said_wins_over_an_estimate",
+      "crates/tui/tests/dashboard.rs::a_host_tells_a_bill_from_an_estimate",
+      "crates/app/src/view.rs::an_amount_is_never_cut",
+      "crates/app/tests/screens.rs::usage_shows_what_a_service_said_a_request_cost"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/providers/src/billed.rs",
+      "crates/core/src/cost.rs",
+      "crates/storage/src/migrations/016_reported_cost.sql",
+      "crates/agent/src/session.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/view.rs"
+    ],
+    "limitations": [
+      "The tests replay the usage object of OpenRouter from a local server; the change was not run against OpenRouter itself",
+      "Requests that were stopped before the amount came are not counted, and the trial request of the setup is not either",
+      "The Messages API of OpenRouter (kind anthropic) does not document an amount, so none is read there"
+    ],
+    "evidence": [
+      "Linux x86_64: the tests of core, storage, providers, server, tui, ops, agent and app pass with the change"
+    ]
   }
 ]

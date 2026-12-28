@@ -1,5 +1,6 @@
 //! Provider-independent language model interface.
 mod anthropic;
+mod billed;
 mod gate;
 mod mock;
 mod openai;
