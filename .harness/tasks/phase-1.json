@@ -2423,5 +2423,37 @@
       "Seen in a run of a free model on 2026-12-28: rm -f of one file in eleven different lines, and 1,571 tokens per second in healix usage",
       "Linux x86_64 after the change, one run of deepseek-v4.1-flash-1214 over OpenRouter: touch ran without a request, the refused rm was not tried again, 294 tokens per second with 8,388 tokens in 19 requests. That no fourth request is made was seen only with the test model"
     ]
+  },
+  {
+    "id": "A-41",
+    "title": "A daemon starts right after one that was killed",
+    "description": "The test on macOS of main at 705ba72 failed: a daemon was killed, no longer answered, and the next one ended with another daemon already uses. A lock that stays for a moment was taken for a running daemon.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-40"
+    ],
+    "acceptance": [
+      "A lock that is released within five seconds does not keep a daemon from starting",
+      "A daemon that answers is refused at once",
+      "A lock that stays is never taken over"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/operations.rs::a_daemon_waits_for_the_lock_of_one_that_is_gone"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/daemon.rs"
+    ],
+    "limitations": [
+      "What held the lock on macOS was not seen: the process that ended or a program it was starting"
+    ],
+    "evidence": [
+      "Linux x86_64: the test fails with the message of macOS before the change and passes after it. 25 daemons killed and started again at once did not show it on Linux"
+    ]
   }
 ]

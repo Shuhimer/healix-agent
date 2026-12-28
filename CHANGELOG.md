@@ -70,6 +70,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A daemon that starts right after another one was killed waits up to five seconds for its lock, instead of ending with
+  `another daemon already uses …`. One that answers is still refused at once.
 - Tokens per second in `healix usage` count the time in which a model thinks or writes a call, and not only the time after
   its first word. Before, models that think seemed many times faster than they are. Where a service does not say when it
   thinks, or sends an answer all at once, nothing is measured.

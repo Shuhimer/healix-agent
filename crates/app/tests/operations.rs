@@ -3,6 +3,7 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn list(e: &Env, args: &[&str]) -> Vec<Value> {
     e.json(args).as_array().cloned().unwrap_or_default()
@@ -31,6 +32,33 @@ fn a_probe_asks_only_whether_the_daemon_lives() {
     assert!(v["healthy"].is_null() && v["resources"].is_null(), "nothing else was looked at: {v}");
     kill(&e);
     assert!(!e.run(&["daemon", "status", "--alive"]).status.success());
+}
+
+/// What a killed daemon leaves for a moment is no other daemon.
+#[test]
+fn a_daemon_waits_for_the_lock_of_one_that_is_gone() {
+    let e = Env::new();
+    let lock = e.home().join("data/daemon.lock");
+    let take = || healix_platform::sys::FileLock::acquire(&lock).unwrap().expect("nobody has it");
+    let left = take();
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(left);
+    });
+    e.daemon();
+    ends.join().unwrap();
+    // One that answers is refused at once.
+    let start = Instant::now();
+    let o = e.run(&["daemon", "run"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("another daemon already uses"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    e.ok(&["daemon", "stop"]);
+    // Whoever keeps it is not pushed aside.
+    let _kept = take();
+    let o = e.run(&["daemon", "start"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("another daemon already uses"), "{err}");
 }
 
 #[test]
