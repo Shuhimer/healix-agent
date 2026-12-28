@@ -7,6 +7,7 @@ use crate::model::*;
 use crate::prefs::{Prefs, Store};
 use crate::rows::{self, Filter, Line, Query, View};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+pub(crate) use grants::QUOTE;
 use healix_core::{Lang, text};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -111,6 +112,32 @@ pub enum FormKind {
     Monitor,
 }
 
+/// How much of a text was on the screen, from its beginning.
+#[derive(Default)]
+pub struct Read {
+    width: usize,
+    rows: usize,
+    all: bool,
+}
+impl Read {
+    /// These rows of `count` are shown now. Another width breaks the lines
+    /// anew, so what was read of them has no number any more: false.
+    pub fn shown(&mut self, width: usize, from: usize, height: usize, count: usize) -> bool {
+        let same = self.width == width || self.rows == 0 || self.all;
+        self.width = width;
+        if !same {
+            self.rows = 0;
+        } else if from <= self.rows {
+            self.rows = self.rows.max(from + height);
+            self.all |= height > 0 && self.rows >= count;
+        }
+        same
+    }
+    pub fn all(&self) -> bool {
+        self.all
+    }
+}
+
 pub enum Modal {
     Help {
         scroll: u16,
@@ -139,6 +166,8 @@ pub enum Modal {
         input: Editor,
         yes: bool,
         scroll: u16,
+        /// A yes counts only after all of it was on the screen.
+        read: Option<Read>,
     },
     Review {
         target: Ref,
@@ -148,6 +177,8 @@ pub enum Modal {
         input: Editor,
         closed: Option<String>,
         scroll: u16,
+        /// It is approved only after all of it was on the screen.
+        read: Read,
     },
     /// The session is controlled by someone else.
     Controlled {
@@ -573,6 +604,7 @@ impl Ui {
                     choice: 0,
                     input: Editor::default(),
                     scroll: 0,
+                    read: Read::default(),
                 });
             }
             (Purpose::Text(title), Ok(v)) => {
@@ -1471,6 +1503,7 @@ impl Ui {
             input: Editor::default(),
             yes: false,
             scroll: 0,
+            read: None,
         });
         None
     }
@@ -1741,9 +1774,14 @@ impl Ui {
                 }
                 _ => {}
             },
-            Modal::Confirm { call, word, input, yes, scroll, .. } => match code {
+            Modal::Confirm { call, word, input, yes, scroll, read, .. } => match code {
                 KeyCode::PageUp | KeyCode::PageDown => scrolled(scroll),
                 KeyCode::Enter => {
+                    // Nothing is decided by it, and the dialog says why.
+                    let unread = read.as_ref().is_some_and(|r| !r.all());
+                    if unread && (*yes || word.is_some() && !input.buf.is_empty()) {
+                        return vec![];
+                    }
                     let ok = match word {
                         Some(w) => input.buf.trim() == w,
                         None => *yes,
@@ -1775,7 +1813,7 @@ impl Ui {
                 KeyCode::Char('n') => *yes = false,
                 _ => {}
             },
-            Modal::Review { target, detail, choice, word, input, closed, scroll } => {
+            Modal::Review { target, detail, choice, word, input, closed, scroll, read } => {
                 let longer = for_this_work(detail);
                 let n = if longer.is_some() { 4 } else { 3 };
                 let typing = word.is_some() && approves(*choice);
@@ -1787,6 +1825,8 @@ impl Ui {
                     KeyCode::Enter => {
                         let decision = match *choice {
                             1 | 3 if self.readonly || closed.is_some() => None,
+                            // The dialog says why.
+                            1 | 3 if !read.all() => return vec![],
                             1 | 3 if word.as_ref().is_some_and(|w| input.buf.trim() != w) => {
                                 let m = self.t("dash.not_confirmed");
                                 self.toast(m, true);
@@ -1808,6 +1848,7 @@ impl Ui {
                         self.modal = None;
                         return e.into_iter().collect();
                     }
+                    KeyCode::PageUp | KeyCode::PageDown => scrolled(scroll),
                     _ if typing => drop(input.key(k)),
                     _ => scrolled(scroll),
                 }

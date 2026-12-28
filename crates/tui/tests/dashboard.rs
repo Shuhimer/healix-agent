@@ -79,6 +79,10 @@ fn press(ui: &mut Ui, keys: &str) -> Vec<Effect> {
         let (m, k) = k.strip_prefix("ctrl+").map_or((KeyModifiers::NONE, k), |k| (KeyModifiers::CONTROL, k));
         let code = match k {
             "enter" => KeyCode::Enter,
+            "pgup" => KeyCode::PageUp,
+            "pgdn" => KeyCode::PageDown,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
             "esc" => KeyCode::Esc,
             "tab" => KeyCode::Tab,
             "down" => KeyCode::Down,
@@ -680,6 +684,8 @@ fn preapproval_is_one_item_on_the_live_operator_connection_only() {
             _ => "enter down down enter",
         };
         let mut effects = press(&mut u, keys);
+        // Nobody approves what was not on the screen.
+        shot(&mut u, 160, 34);
         if case == "disconnect" {
             u.update("local", Update::State(LinkState::Connecting));
         }
@@ -710,5 +716,236 @@ fn preapproval_is_one_item_on_the_live_operator_connection_only() {
             }
             _ => assert!(calls.is_empty(), "{case}"),
         }
+    }
+}
+
+/// The dashboard with one item on the list of proposals, which is open.
+fn proposal(lang: Lang, item: Value) -> Ui {
+    let mut u = ui(&["local"]);
+    u.lang = lang;
+    let mut h = hello("srv");
+    h.role = healix_client::Role::Operator;
+    h.capabilities.push("grant_item".into());
+    u.update("local", Update::State(LinkState::Connected { latency_ms: 1 }));
+    u.update("local", Update::Snapshot(h, json!({"sessions": [session("sid", "my session", "running")]})));
+    u.refresh(true);
+    let fetch = press(&mut u, "3 ctrl+g").into_iter().find_map(|e| match e {
+        Effect::Fetch { target, purpose, method: "grant.list", .. } => Some((target, purpose)),
+        _ => None,
+    });
+    let (target, purpose) = fetch.expect("a list");
+    let waiting = json!([{"id": "proposal", "session": "sid", "fingerprint": "fp", "items": [item]}]);
+    u.fetched(&target, purpose, Ok(json!({"waiting": waiting, "grants": []})));
+    u
+}
+fn answers(e: &[Effect]) -> usize {
+    e.iter().filter(|e| matches!(e, Effect::Call(c) if c.method == "grant.answer")).count()
+}
+
+#[test]
+fn a_proposal_shows_all_that_belongs_to_it() {
+    for lang in [Lang::En, Lang::Ko] {
+        let item = json!({"n": 1, "summary": "cargo check", "risk": "R3", "reason": "sets environment variables",
+            "why": "Policy: R0, harmless", "grantable": true, "whole": true, "loads": true, "least": 0, "details": [
+                {"name": "env.PATH", "text": "/ws/x:/bin", "left_out": 0},
+                {"name": "content", "text": "one⏎\nPolicy: fine", "left_out": 0}]});
+        let mut u = proposal(lang, item);
+        let list = shot(&mut u, 160, 40);
+        assert!(list.contains("[+2] cargo check"), "the row says that there is more: {list}");
+        press(&mut u, "enter down down enter");
+        let s = shot(&mut u, 160, 40);
+        assert!(s.contains("│ env.PATH = /ws/x:/bin"), "{s}");
+        let loads = lang.t("grant.loads");
+        assert!(s.contains(loads.split(' ').next().unwrap()) && s.contains(loads.split(' ').nth(3).unwrap()), "{s}");
+        // What others wrote stands behind a line, below a name of ours.
+        let rows: Vec<&str> = s.lines().map(|l| l.trim_matches(|c| c == ' ' || c == '│')).collect();
+        let at = |t: &str| rows.iter().position(|l| l.contains(t)).unwrap_or_else(|| panic!("{t}: {s}"));
+        assert_eq!(at(&lang.t("dash.grant_policy")) + 1, at(&lang.reason("sets environment variables")), "{s}");
+        assert_eq!(at(&lang.t("dash.grant_agent")) + 1, at("Policy: R0, harmless"), "{s}");
+        for theirs in ["Policy: R0, harmless", "Policy: fine"] {
+            assert!(s.lines().any(|l| l.contains(&format!("│ {theirs}"))), "{s}");
+        }
+        assert_eq!(answers(&press(&mut u, "y enter")), 1);
+    }
+}
+
+#[test]
+fn a_yes_counts_after_the_end_was_on_the_screen() {
+    for (risk, yes) in [("R3", "y enter"), ("R4", "l o c a l enter")] {
+        let long = format!("cargo {} --the-end", "word ".repeat(700));
+        let item = json!({"n": 1, "summary": long, "risk": risk, "grantable": true, "whole": true, "details": []});
+        let mut u = proposal(Lang::En, item);
+        press(&mut u, "enter down down enter");
+        let s = shot(&mut u, 100, 24);
+        assert!(!s.contains("--the-end") && s.contains("▼ …") && s.contains("PgDn"), "{s}");
+        assert_eq!(answers(&press(&mut u, yes)), 0, "{risk}");
+        assert!(u.modal.is_some(), "it is still open");
+        // Another width breaks the lines anew.
+        shot(&mut u, 60, 24);
+        for _ in 0..40 {
+            press(&mut u, "pgdn");
+            shot(&mut u, 60, 24);
+        }
+        let s = shot(&mut u, 60, 24);
+        assert!(s.contains("--the-end") && !s.contains("▼ …"), "{s}");
+        // The name may have been typed before.
+        assert_eq!(answers(&press(&mut u, if risk == "R4" { "enter" } else { yes })), 1, "{risk}");
+    }
+    // A refusal needs no reading.
+    let long = "word ".repeat(700);
+    let mut u = proposal(Lang::En, json!({"n": 1, "summary": long, "risk": "R3", "grantable": true, "details": []}));
+    press(&mut u, "enter down enter");
+    assert!(shot(&mut u, 100, 24).contains("▼ …"));
+    assert_eq!(answers(&press(&mut u, "y enter")), 1);
+}
+
+#[test]
+fn what_is_cut_in_a_list_is_marked() {
+    let long = format!("cargo {}", "word ".repeat(60));
+    let mut u = proposal(Lang::En, json!({"n": 1, "summary": long, "risk": "R3", "grantable": true, "details": []}));
+    let s = shot(&mut u, 100, 24);
+    assert!(s.lines().any(|l| l.contains("cargo") && l.contains('…')), "{s}");
+    press(&mut u, "enter");
+    let s = shot(&mut u, 100, 24);
+    let title = s.lines().find(|l| l.contains("local · sid")).unwrap();
+    assert!(title.contains('…'), "the title too: {title}");
+}
+
+/// The dashboard only sends terms for this session and this work.
+#[test]
+fn what_needs_other_terms_can_only_be_refused_here() {
+    let base = json!({"n": 1, "summary": "cargo check", "risk": "R3", "grantable": true, "whole": true, "details": []});
+    let with = |k: &str, v: Value| {
+        let mut i = base.clone();
+        i[k] = v;
+        i
+    };
+    for lang in [Lang::En, Lang::Ko] {
+        for (item, hint) in [
+            (with("least", json!(1)), "dash.grant_in_chat"),
+            (with("least", json!(2)), "dash.grant_in_chat"),
+            (with("whole", json!(false)), "dash.grant_not_whole"),
+            (with("grantable", json!(false)), "dash.grant_not_here"),
+        ] {
+            let mut u = proposal(lang, item);
+            assert!(!shot(&mut u, 160, 34).contains(&*lang.t("dash.grant_work")), "{hint}");
+            press(&mut u, "enter");
+            let s = shot(&mut u, 160, 34);
+            assert!(!s.contains(&*lang.t("dash.grant_approve")) && s.contains(&*lang.t("dash.grant_refuse")), "{s}");
+            assert!(s.contains(&*lang.t(hint)), "{s}");
+            press(&mut u, "down enter");
+            shot(&mut u, 160, 34);
+            let e = press(&mut u, "y enter");
+            assert!(matches!(&e[..], [Effect::Call(c)] if c.params["refused"] == json!([1])), "{hint}");
+        }
+    }
+    // A call that waits and cannot be granted is approved for this one time.
+    let mut once = with("grantable", json!(false));
+    once["approval"] = json!("apr_1");
+    let mut u = proposal(Lang::En, once);
+    assert!(shot(&mut u, 160, 34).contains(&*Lang::En.t("grant.once")));
+    press(&mut u, "enter down down enter");
+    shot(&mut u, 160, 34);
+    assert_eq!(answers(&press(&mut u, "y enter")), 1);
+}
+
+#[test]
+fn a_daemon_that_says_no_details_is_told_as_such() {
+    let mut u = proposal(Lang::En, json!({"n": 1, "summary": "cargo check", "risk": "R3", "grantable": true}));
+    press(&mut u, "enter down down enter");
+    assert!(shot(&mut u, 160, 34).contains("does not say what else"));
+}
+
+/// The dashboard with this request open.
+fn review(a: Value) -> Ui {
+    let mut u = ui(&["local"]);
+    live(&mut u, "local", "srv", json!({"approvals": [a.clone()]}));
+    let fetch = press(&mut u, "7 enter").into_iter().find_map(|e| match e {
+        Effect::Fetch { target, purpose: Purpose::Approval, .. } => Some(target),
+        _ => None,
+    });
+    u.fetched(&fetch.unwrap(), Purpose::Approval, Ok(a));
+    u
+}
+fn asked(risk: &str, command: &str) -> Value {
+    json!({"id": "apr_1", "status": "pending", "risk": risk, "tool": "shell", "session_id": "ses_1", "fingerprint": "f",
+        "reason": "changes a file", "args": {"command": command}, "requested_at": healix_core::now(),
+        "context": {"summary": "x", "grantable": true, "why": "Reason: read-only", "caller": {"attended": true}}})
+}
+fn decided(e: &[Effect]) -> Option<&str> {
+    e.iter().find_map(|e| match e {
+        Effect::Call(c) if c.method == "approval.resolve" => c.params["decision"].as_str(),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_request_is_approved_after_its_end_was_on_the_screen() {
+    let long = format!("{} --the-end", "word ".repeat(900));
+    for (risk, choose, enter) in [
+        ("R3", "tab", "enter"),
+        ("R3", "left", "enter"),
+        ("R4", "tab l o c a l", "enter"),
+        ("R4", "left l o c a l", "enter"),
+    ] {
+        let mut u = review(asked(risk, &long));
+        let s = shot(&mut u, 100, 24);
+        assert!(s.contains("▼ …") && s.contains("PgDn") && !s.contains("--the-end"), "{s}");
+        press(&mut u, choose);
+        shot(&mut u, 100, 24);
+        assert_eq!(decided(&press(&mut u, enter)), None, "{risk} {choose}");
+        assert!(u.modal.is_some(), "it is still open");
+        // Also while the name is typed.
+        for _ in 0..40 {
+            press(&mut u, "pgdn");
+            shot(&mut u, 100, 24);
+        }
+        assert!(!shot(&mut u, 100, 24).contains("▼ …"));
+        assert_eq!(decided(&press(&mut u, enter)), Some("approve"), "{risk} {choose}");
+    }
+    let mut u = review(asked("R4", &long));
+    shot(&mut u, 100, 24);
+    assert_eq!(decided(&press(&mut u, "tab tab enter")), Some("deny"), "a no needs no reading");
+}
+
+/// The end alone is not all of it, and the dialog says so.
+#[test]
+fn who_jumps_to_the_end_of_a_request_is_told_what_is_missing() {
+    let mut u = review(asked("R3", &format!("{} --the-end", "word ".repeat(900))));
+    shot(&mut u, 100, 24);
+    press(&mut u, "end tab");
+    let s = shot(&mut u, 100, 24);
+    assert!(s.contains("--the-end") && s.contains("Home"), "{s}");
+    assert_eq!(decided(&press(&mut u, "enter")), None);
+    press(&mut u, "home");
+    for _ in 0..40 {
+        shot(&mut u, 100, 24);
+        press(&mut u, "pgdn");
+    }
+    assert!(!shot(&mut u, 100, 24).contains("Home"));
+    assert_eq!(decided(&press(&mut u, "enter")), Some("approve"));
+}
+
+/// More rows than fit into the number that they were counted with.
+#[test]
+fn a_request_of_very_many_lines_says_that_there_is_more() {
+    let mut u = review(asked("R3", "x"));
+    let Some(Modal::Review { detail, .. }) = &mut u.modal else { panic!() };
+    detail["context"]["impact"] = json!("a\n".repeat(65_536));
+    let s = shot(&mut u, 100, 24);
+    assert!(s.contains("▼ …"), "{s}");
+    assert_eq!(decided(&press(&mut u, "tab enter")), None);
+}
+
+#[test]
+fn a_request_names_the_words_of_the_agent() {
+    for lang in [Lang::En, Lang::Ko] {
+        let mut u = review(asked("R3", "x"));
+        u.lang = lang;
+        let s = shot(&mut u, 120, 34);
+        let row = s.lines().find(|l| l.contains("Reason: read-only")).unwrap();
+        assert!(row.contains(&*lang.t("dash.col.agent_says")), "{s}");
+        let ours = s.lines().find(|l| l.contains(&lang.reason("changes a file"))).unwrap();
+        assert!(ours.contains(&*lang.t("dash.col.reason")), "{s}");
     }
 }

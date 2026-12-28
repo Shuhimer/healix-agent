@@ -10,6 +10,8 @@ use crate::typed::{self, Command, plain};
 use crate::ui::AgentEvent;
 use anyhow::{Result, bail};
 use healix_core::i18n::Said;
+use healix_core::redact::{redact, redact_json};
+use healix_core::text::{floor_boundary, unseen, visible};
 use healix_core::{fmt_time, new_id, now, parse_time, sha256_hex};
 use healix_platform::shell::ShellKind;
 use healix_providers::ToolCall;
@@ -32,6 +34,103 @@ pub const MAX_ITEMS: usize = 50;
 /// A grant that still holds. `?1` is the time.
 const HOLDS: &str = "withdrawn_at IS NULL AND (expires_at IS NULL OR expires_at>?1) AND NOT EXISTS
     (SELECT 1 FROM agent_tasks t WHERE t.id=g.task_id AND t.state IN ('completed','failed','cancelled'))";
+
+/// So much of what stands beside a summary goes on a list. More is not read
+/// there, and all of a list has to fit into one message.
+const MAX_DETAILS: usize = 16 << 10;
+
+/// The arguments that the summary of a tool says already. Whatever is not here
+/// is shown beside it, so a new tool or argument cannot be forgotten.
+const SAID: &[(&str, &[&str])] = &[
+    ("exec", &["program", "args"]),
+    ("process_start", &["program", "args"]),
+    ("terminal", &["program", "args"]),
+    ("shell", &["command"]),
+    ("write", &["path"]),
+    ("edit", &["path"]),
+    ("http_request", &["method", "url"]),
+];
+
+/// An argument that the summary does not say, as a person may see it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Detail {
+    pub name: String,
+    pub text: String,
+    /// How many characters are missing at the end.
+    #[serde(default)]
+    pub left_out: usize,
+}
+
+/// Whether nothing of this argument is hidden by the summary.
+fn said(tool: &str, key: &str, v: &Value) -> bool {
+    let v = v.as_str().unwrap_or("");
+    SAID.iter().any(|(t, keys)| *t == tool && keys.contains(&key))
+        && match key {
+            // A blank in it looks like the end of it.
+            "program" => crate::tools::quote(v) == v,
+            // The summary is one line, in which a remark would have no end.
+            "command" => !v.contains(['\n', '\r']),
+            _ => true,
+        }
+}
+
+/// What the agent says about a call, on one line. It is never our reason.
+pub fn in_words(s: &str) -> String {
+    let s = visible(&healix_core::text::strip_ansi(&redact(s)).replace(char::is_control, " "));
+    healix_core::text::fit(s.trim(), 300)
+}
+
+/// The arguments beside the summary, without secrets and with what nobody
+/// would see made visible. `cwd` is the directory of a command.
+fn details(tool: &str, args: &Value, summary: &str, cwd: Option<&Path>, ws: &Path) -> Vec<Detail> {
+    let clean = |s: &str| visible(&redact(s));
+    let unclear = unseen(summary).is_some();
+    let mut all = vec![];
+    // Another tool can have the same summary for the same program.
+    if cwd.is_some() && !matches!(tool, "exec" | "shell") {
+        all.push(("tool".to_string(), tool.to_string()));
+    }
+    let mut add = |name: String, v: &Value| {
+        let text = match v {
+            Value::String(s) if s.is_empty() => "\"\"".into(),
+            // The name can say that the value is a secret.
+            Value::String(s) => {
+                let both = redact(&format!("{name}={s}"));
+                both.strip_prefix(&format!("{name}=")).map_or_else(|| redact(s), String::from)
+            }
+            v => redact(&v.to_string()),
+        };
+        all.push((clean(&name), visible(&text)));
+    };
+    let shown = redact_json(args);
+    for (k, v) in shown.as_object().into_iter().flatten() {
+        match v {
+            Value::Null => {}
+            _ if k == "cwd" && cwd.is_some() => {
+                let dir = cwd.unwrap_or(ws);
+                if dir != normalize(ws) {
+                    add(k.clone(), &json!(dir.to_string_lossy()));
+                }
+            }
+            // With the arguments as they are: a secret is no reason to say it twice.
+            _ if !unclear && said(tool, k, &args[k]) => {}
+            Value::Object(o) => o.iter().for_each(|(name, v)| add(format!("{k}.{name}"), v)),
+            Value::Array(a) if a.is_empty() => {}
+            v => add(k.clone(), v),
+        }
+    }
+    let mut room = MAX_DETAILS;
+    let cut = |(name, text): (String, String)| {
+        let mut part = |s: &str| {
+            let at = floor_boundary(s, room);
+            room -= at;
+            (s[..at].to_string(), s[at..].chars().count())
+        };
+        let ((name, a), (text, b)) = (part(&name), part(&text));
+        Detail { name, text, left_out: a + b }
+    };
+    all.into_iter().map(cut).collect()
+}
 
 /// What a grant is compared with. Commands are only here as hashes, because
 /// they can contain secrets.
@@ -56,6 +155,10 @@ pub struct Op {
     pub risk: Risk,
     pub summary: String,
     pub reason: String,
+    /// What the summary does not say. Nothing if an older version stored it,
+    /// so that nobody knows what else there is.
+    #[serde(default)]
+    details: Option<Vec<Detail>>,
 }
 
 /// Programs whose files are only data for them.
@@ -271,9 +374,16 @@ impl Op {
         {
             similar = Some(first).filter(|c| inside(c));
         }
-        let prefix = similar.and_then(|c| prefix(c).map(|n| (n, format!("{} …", c[..n].join(" ")))));
+        // The same words do something else in another directory, so it is a part.
+        let below = cwd.strip_prefix(normalize(ws)).unwrap_or(&cwd).to_string_lossy();
+        let place = if below.is_empty() { String::new() } else { format!(" (cwd: {})", visible(&below)) };
+        let prefix = similar
+            .and_then(|c| prefix(c).map(|n| (n, format!("{} …{place}", c[..n].join(" ")))))
+            .filter(|p| redact(&p.1) == p.1);
         let whole = a.scope.as_deref() == Some(FILE_EDITS) && risk > Risk::R2;
+        let summary = redact(&a.summary);
         Self {
+            details: Some(details(&tool.name, args, &summary, runs.then_some(cwd.as_path()), ws)),
             tool: if runs && matches!(tool.name.as_str(), "exec" | "shell") { "run".into() } else { tool.name.clone() },
             fingerprint: fingerprint(&tool.name, args, ws),
             line,
@@ -284,8 +394,8 @@ impl Op {
             files,
             loads: runs && risk >= Risk::R4 && a.commands.iter().any(|(r, c)| *r > Risk::R1 && !plain_one(c)),
             risk,
-            summary: healix_core::redact::redact(&a.summary),
-            reason: healix_core::redact::redact(reason),
+            summary,
+            reason: redact(reason),
         }
     }
 
@@ -293,12 +403,21 @@ impl Op {
     pub fn files(&self) -> Option<&str> {
         self.files.as_deref()
     }
+    /// Whether a person can see all of it on a list. Nobody approves the rest
+    /// without knowing it.
+    pub fn whole(&self) -> bool {
+        self.details.as_ref().is_some_and(|d| d.iter().all(|d| d.left_out == 0))
+    }
     /// Whether exactly this can be approved for more than one call.
     pub fn grantable(&self) -> bool {
-        self.files.is_some() && (self.risk <= Risk::R3 || self.risk == Risk::R4 && self.certain)
+        self.whole() && self.files.is_some() && (self.risk <= Risk::R3 || self.risk == Risk::R4 && self.certain)
     }
     /// What a grant for similar operations covers, if there can be one.
     pub fn similar(&self) -> Option<&str> {
+        self.pattern().filter(|_| self.whole())
+    }
+    /// What one that was given covers.
+    fn pattern(&self) -> Option<&str> {
         self.prefix.as_ref().map(|p| p.1.as_str()).or(self.scope.as_deref())
     }
     fn covered_by(&self, g: &Op, covers: &str) -> bool {
@@ -307,13 +426,17 @@ impl Op {
         }
         match covers {
             "exact" => {
-                self.grantable()
+                // Whoever gave it to an older version did not see the rest.
+                let known = g.details.is_some() || self.details.as_ref().is_some_and(Vec::is_empty);
+                known
+                    && self.grantable()
                     && self.files == g.files
                     && (self.fingerprint == g.fingerprint || self.line.is_some() && self.line == g.line)
             }
             "similar" => match (&self.prefix, &g.prefix) {
                 (None, None) => self.scope.is_some() && self.scope == g.scope,
-                (own, theirs) => own == theirs,
+                // An older version did not name the directory in it.
+                (own, theirs) => g.details.is_some() && own == theirs,
             },
             _ => false,
         }
@@ -321,7 +444,8 @@ impl Op {
     /// For people and programs. The rest is only for the comparison.
     pub fn json(&self) -> Value {
         json!({"tool": self.tool, "summary": self.summary, "risk": self.risk, "reason": self.reason,
-            "similar": self.similar(), "grantable": self.grantable(), "loads": self.loads})
+            "similar": self.similar(), "grantable": self.grantable(), "loads": self.loads,
+            "details": self.details, "whole": self.whole()})
     }
 }
 
@@ -438,7 +562,7 @@ pub fn add_in(c: &rusqlite::Connection, host: &str, op: &Op, n: New) -> Result<S
 
 fn public(mut g: Value) -> Value {
     let op: Option<Op> = serde_json::from_value(g["operation"].clone()).ok();
-    g["similar"] = json!(op.as_ref().and_then(Op::similar).filter(|_| g["covers"] == "similar"));
+    g["similar"] = json!(op.as_ref().and_then(Op::pattern).filter(|_| g["covers"] == "similar"));
     g["until"] = match (&g["task_id"], &g["expires_at"]) {
         (Value::String(_), _) => json!("work"),
         (_, Value::Null) => json!("withdrawn"),
@@ -875,18 +999,19 @@ impl Runtime {
                 continue;
             }
             let op = Op::of(ctx, &tool, args, &a, risk, &reason).await;
-            if !op.grantable() {
+            if !op.whole() {
+                said.push(format!(
+                    "- {about}: can only be approved when it is called: it is too long to be shown on a list"
+                ));
+            } else if !op.grantable() {
                 said.push(format!("- {about}: can only be approved when it is called: {reason}"));
             } else if healix_core::text::unseen(&op.summary).is_some() {
                 said.push(format!("- {about}: has characters that the operator would not see"));
             } else if self.granted(ctx, &op, args)?.is_some() {
                 said.push(format!("- {about}: is approved already"));
             } else {
-                let why = healix_core::redact::redact(call["reason"].as_str().unwrap_or(""));
-                let why = healix_core::text::strip_ansi(&why).replace(char::is_control, " ");
-                items.push(
-                    json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false, "least": c.least()}),
-                );
+                let why = in_words(call["reason"].as_str().unwrap_or(""));
+                items.push(json!({"op": op, "why": why, "approval": null, "once": false, "least": c.least()}));
             }
         }
         if items.is_empty() {
@@ -1096,6 +1221,73 @@ mod tests {
             }
             assert!(of(&link).is_none() && of(&up).is_none() && of(Path::new("/dev/null")).is_some());
         }
+    }
+
+    /// What is left out of the details is really in the summary.
+    #[tokio::test]
+    async fn an_argument_is_shown_in_the_summary_or_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let db = Db::open(&paths.database()).unwrap();
+        let rt = Runtime::new(Config::default(), paths, db).unwrap();
+        let s = rt.create_session("chat", dir.path()).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolCtx { rt: rt.clone(), session: s.clone(), ui: Arc::new(QuietUi), cancel, call_id: "c".into() };
+        for (name, keys) in SAID {
+            let tool = rt.registry.get(name, &s.workspace).unwrap();
+            for k in *keys {
+                let of = |v: &str| {
+                    let mut a = json!({"program": "p", "args": [], "command": "p", "path": "p", "url": "http://h/p"});
+                    a[*k] = if *k == "args" { json!([v]) } else { json!(v) };
+                    tool.assessment(&a, &ctx).summary
+                };
+                assert!(of("odd-value").contains("odd-value"), "{name} does not say {k}");
+            }
+        }
+        // Every argument of every tool that is not said has a line of its own.
+        for tool in rt.registry.every() {
+            for k in tool.schema["properties"].as_object().unwrap().keys() {
+                let args = json!({k.as_str(): "sub dir/x"});
+                let runs = ["exec", "shell", "process_start", "terminal"].contains(&tool.name.as_str());
+                let cwd = dir.path().join("sub");
+                let d = details(&tool.name, &args, "", runs.then_some(cwd.as_path()), dir.path());
+                assert_eq!(d.iter().any(|d| d.name == *k), !said(&tool.name, k, &args[k]), "{} {k}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn details_are_whole_or_say_what_is_missing() {
+        let ws = Path::new("/ws");
+        let of = |tool: &str, args: Value| details(tool, &args, "x", None, ws);
+        let one = |tool: &str, args: Value| {
+            let d = of(tool, args);
+            assert_eq!(d.len(), 1, "{d:?}");
+            (d[0].name.clone(), d[0].text.clone())
+        };
+        assert_eq!(one("exec", json!({"program": "a b"})).1, "a b", "it looks like two words");
+        assert_eq!(one("write", json!({"content": ""})).1, "\"\"", "it empties the file");
+        assert_eq!(
+            one("mcp__x__y", json!({"a": {"b\u{200b}": [1, true]}})),
+            ("a.b\\u{200b}".into(), "[1,true]".into())
+        );
+        assert_eq!(one("new_tool", json!({"api_key": "zzzzyyyy"})).1, healix_core::redact::MASK);
+        assert_eq!(of("exec", json!({"program": "a", "env": {}, "stdin": null})), vec![]);
+        // Where characters are hidden in the summary, it does not count.
+        let d = details("exec", &json!({"program": "a\u{202e}b"}), "a\u{202e}b", None, ws);
+        assert_eq!(d[0].text, "a\\u{202e}b");
+        let d = of("write", json!({"a": "가".repeat(MAX_DETAILS), "b": "x"}));
+        let kept = d[0].text.chars().count();
+        assert!(d[0].left_out + kept == MAX_DETAILS && kept > 5000 && d[1].left_out > 0, "{kept}");
+        let old = json!({"tool": "run", "fingerprint": "f", "line": null, "prefix": [1, "touch …"], "scope": null,
+            "certain": true, "files": "", "loads": false, "risk": "R3", "summary": "x", "reason": ""});
+        let old: Op = serde_json::from_value(old).unwrap();
+        assert!(!old.whole() && !old.grantable() && old.similar().is_none() && old.pattern().is_some());
+        let new = Op { details: Some(vec![]), ..old.clone() };
+        assert!(new.covered_by(&old, "exact") && !new.covered_by(&old, "similar") && new.covered_by(&new, "similar"));
+        let more = Op { details: Some(of("exec", json!({"env": {"X": "1"}}))), ..old.clone() };
+        assert!(!more.covered_by(&old, "exact") && more.covered_by(&more, "exact"));
     }
 
     /// Between the look at a grant and the start of the call.

@@ -555,7 +555,7 @@ fn is_no_path(t: &str) -> bool {
 }
 
 /// A path without `..`, as if there were no links.
-fn lexical(p: &Path) -> PathBuf {
+pub(crate) fn lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

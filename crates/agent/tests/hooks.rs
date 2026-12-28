@@ -12,7 +12,7 @@ use healix_core::{Config, Paths};
 use healix_storage::Db;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -324,15 +324,19 @@ async fn hooks_know_a_described_subagent_by_its_name() {
 async fn a_project_that_does_not_answer_makes_allowed_guards_ask() {
     let e = env(writes(), |c| c.policy.auto_accept_edits = true);
     let s = e.session();
+    // Until two of these hang. One from before that ends late would make room.
     let hang = async |dir: PathBuf, open: Arc<AtomicBool>| {
-        for _ in 0..2 {
-            let open = open.clone();
+        let begun = Arc::new(AtomicUsize::new(0));
+        while begun.load(SeqCst) < 2 {
+            let (open, begun) = (open.clone(), begun.clone());
             let wait = move || {
+                begun.fetch_add(1, SeqCst);
                 while !open.load(SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             };
             assert!(aside::aside(Duration::from_millis(1), "hooks", &dir, wait).await.is_none());
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
     let open = Arc::new(AtomicBool::new(false));

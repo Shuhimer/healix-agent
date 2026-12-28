@@ -72,6 +72,8 @@ pub struct Assessment {
     pub script: Option<String>,
     /// Whether `commands` is certainly all that the call does.
     pub analyzed: bool,
+    /// Where a command begins to run. `None` is the workspace.
+    pub cwd: Option<PathBuf>,
     /// Files that a command may refer to.
     pub mentions: Vec<PathBuf>,
     /// Leaves something for people or for later work, such as an incident,
@@ -79,6 +81,9 @@ pub struct Assessment {
     pub lasting: bool,
     /// The host, agent or skill that the call is about.
     pub target: Option<String>,
+    /// Other names under which a rule or `deny_tools` may restrict the call.
+    /// Nothing is allowed by them.
+    pub also: Vec<String>,
     /// What the call has done later, as the call of another tool. All that
     /// holds for that one holds for this one too.
     pub inner: Option<Box<(String, Assessment)>>,
@@ -103,9 +108,11 @@ impl Assessment {
             commands: vec![],
             script: None,
             analyzed: false,
+            cwd: None,
             mentions: vec![],
             lasting: false,
             target: None,
+            also: vec![],
             inner: None,
         }
     }
@@ -309,6 +316,26 @@ impl PolicyEngine {
         more.chain([workspace]).collect()
     }
 
+    /// What "for this session" would allow with this call, if that can be
+    /// chosen. A command means something else in another directory, so an answer
+    /// neither comes from outside the workspace nor counts there.
+    /// The same goes for changes of files.
+    pub fn for_session(&self, a: &Assessment, workspace: &Path) -> Option<String> {
+        // Nobody has agreed yet, and looking for it would already contact another computer.
+        if a.writes.iter().chain(&a.cwd).any(|p| is_far(p, workspace)) {
+            return None;
+        }
+        let ws = normalize(workspace);
+        let places = self.work_places(ws.clone());
+        if a.writes.iter().map(|p| normalize(p)).any(|p| !places.iter().any(|d| is_under(&p, d))) {
+            return None;
+        }
+        // Where the commands of such a script run is not known from its words.
+        let unread = a.commands.is_empty() || a.script.is_some() && !a.analyzed;
+        let unknown = unread && a.cwd.as_ref().is_some_and(|d| normalize(d) != ws);
+        a.scope.clone().filter(|_| !unknown && !strays(a, workspace, &places, None))
+    }
+
     /// Whether a rule forbids to contact this host.
     pub fn host_denied(&self, tool: &str, host: &str, workspace: &Path) -> bool {
         let a = Assessment::new(Risk::R1, "").target(host);
@@ -339,9 +366,8 @@ impl PolicyEngine {
     }
 
     pub fn tool_available(&self, tool: &str) -> bool {
-        let hit = |list: &[String]| list.iter().any(|p| Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
         let p = &self.config.policy;
-        (p.allow_tools.is_empty() || hit(&p.allow_tools)) && !hit(&p.deny_tools)
+        (p.allow_tools.is_empty() || listed(&p.allow_tools, tool)) && !listed(&p.deny_tools, tool)
     }
 
     pub fn paused(&self) -> bool {
@@ -408,7 +434,7 @@ impl PolicyEngine {
 
     fn decide_one(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
         let deny = |reason: String| Decision::Deny { reason };
-        if !self.tool_available(tool) {
+        if !self.tool_available(tool) || a.also.iter().any(|n| listed(&self.config.policy.deny_tools, n)) {
             return deny(format!("tool {tool} is disabled by the operator"));
         }
         if self.paused() && (a.mutates || a.risk > Risk::R1) {
@@ -420,8 +446,7 @@ impl PolicyEngine {
         let command = !a.commands.is_empty() || a.script.is_some();
         // Before anything looks for the file: that alone sends the name of the
         // user to the other computer.
-        let remote =
-            |p: &&PathBuf| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace);
+        let remote = |p: &&PathBuf| is_far(p, workspace);
         if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
             let closed = self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.closes(p));
             if closed || self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
@@ -467,7 +492,8 @@ impl PolicyEngine {
             Ok(r) => r,
             Err(e) => return deny(format!("the permission rules cannot be read: {e}")),
         };
-        if let Some(r) = rules.denies(tool, a) {
+        let names = || std::iter::once(tool).chain(a.also.iter().map(String::as_str));
+        if let Some(r) = names().find_map(|n| rules.denies(n, a)) {
             return deny(format!("the rule {r} forbids it"));
         }
         // Before anybody is asked about a command that would not run. Where a
@@ -504,11 +530,20 @@ impl PolicyEngine {
             let reason = "changes what a hook runs".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
-        if let Some(r) = rules.asks(tool, a) {
+        if let Some(r) = names().find_map(|n| rules.asks(n, a)) {
             return Decision::Ask { risk, reason: format!("the rule {r} asks for approval"), always: true };
         }
-        if low || (risk <= Risk::R3 && rules.allows(tool, a)) {
+        if low {
             return Decision::Allow;
+        }
+        // A rule was made for the words of a command. In another directory the
+        // same words can start what somebody else put there.
+        let strays = strays(a, workspace, &allowed, Some(Risk::R1));
+        if risk <= Risk::R3 && rules.allows(tool, a) {
+            if !strays {
+                return Decision::Allow;
+            }
+            reason = "runs outside the workspace, where rules that allow commands do not count".into();
         }
         let ask = || Decision::Ask { risk, reason: reason.clone(), always: false };
         match profile {
@@ -521,10 +556,80 @@ impl PolicyEngine {
             Profile::Interactive | Profile::Supervised => ask(),
             Profile::Autonomous if risk <= Risk::R2 => Decision::Allow,
             // Each part of it would run by itself.
-            Profile::Autonomous if risk == Risk::R3 && !outside && rules.allows_rest(tool, a) => Decision::Allow,
+            Profile::Autonomous if risk == Risk::R3 && !outside && !strays && rules.allows_rest(tool, a) => {
+                Decision::Allow
+            }
             Profile::Autonomous => ask(),
         }
     }
+}
+
+/// Whether one of these patterns means a tool.
+pub(crate) fn listed(patterns: &[String], tool: &str) -> bool {
+    patterns.iter().any(|p| Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)))
+}
+
+/// Where `cd` and its like lead, if this is one of them: the word for the
+/// directory, or `None` if it is not certain.
+fn leads_to(words: &[String]) -> Option<Option<&str>> {
+    const GO: &[&str] = &["cd", "pushd", "chdir", "set-location", "sl", "push-location"];
+    let mut c = words;
+    for _ in 0..=crate::command::MAX_DEPTH {
+        let name = crate::command::base_name(c.first()?).to_lowercase();
+        if GO.contains(&name.as_str()) {
+            // An option, or a value that is joined to one.
+            let option = |w: &&String| w.eq_ignore_ascii_case("/d") || w.starts_with('-') && !w.contains(':');
+            let mut to = c[1..].iter().filter(|w| *w == "-" || !option(w));
+            let first = to.next().map_or("~/", |w| match w.strip_prefix('-') {
+                Some(o) => o.split_once(':').map_or("-", |o| o.1),
+                None => w,
+            });
+            let first = if first == "~" { "~/" } else { first };
+            let sure = to.next().is_none() && first != "-" && !first.contains(['$', '*', '?', '[', '`', '%']);
+            return Some(Some(first).filter(|t| sure && (!t.starts_with('~') || t.starts_with("~/"))));
+        }
+        c = if name == "builtin" { &c[1..] } else { rules::unwrap(c)? };
+    }
+    None
+}
+
+/// Whether a path leads to another computer, unless the work is there anyway.
+fn is_far(p: &Path, workspace: &Path) -> bool {
+    p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace)
+}
+
+/// Whether a command may run outside these directories, not counting those up to
+/// a class. A `cd` can fail, so where the line was before counts as well.
+fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option<Risk>) -> bool {
+    // More directories than anybody can overlook.
+    const MAX: usize = 24;
+    let inside = |d: &PathBuf| {
+        // To look for one on another computer would already tell it something.
+        !is_far(d, workspace) && places.iter().any(|p| is_under(&normalize(d), p))
+    };
+    let mut at = vec![a.cwd.clone().unwrap_or_else(|| workspace.into())];
+    let mut lost = !a.commands.is_empty() && !inside(&at[0]);
+    for (risk, words) in &a.commands {
+        match leads_to(words) {
+            Some(Some(to)) if !lost => {
+                for d in at.clone() {
+                    let d = crate::tool::resolve(&d, to);
+                    if !at.contains(&d) {
+                        // Shells take `..` after a link away by its name, programs follow the link.
+                        lost |= !inside(&d) || !inside(&crate::tools::named::lexical(&d));
+                        at.push(d);
+                    }
+                }
+                lost |= at.len() > MAX;
+            }
+            Some(_) => lost = true,
+            None => {}
+        }
+        if lost && harmless.is_none_or(|h| *risk > h) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The environment or the memory of a program, also of a thread of it. That
@@ -823,6 +928,37 @@ mod tests {
         set("{}");
         assert!(denies(&write("ws/a")) && write("ws/c") == Decision::Allow);
         assert!(e.engine.decide("write", &e.write("other"), Profile::Autonomous, &ws) != Decision::Allow);
+    }
+
+    #[test]
+    fn a_name_of_a_server_restricts_and_never_allows() {
+        let read = |r| Assessment {
+            also: vec!["mcp__issues".into(), "mcp__issues__".into()],
+            ..Assessment::new(Risk::new(r), "x").target("issues")
+        };
+        let at = |e: &Env, r| {
+            let ws = e.dir.path().join("ws");
+            e.engine.decide("mcp_read_resource", &read(r), Profile::Interactive, &ws)
+        };
+        for rule in ["mcp__issues", "mcp__issues__*", "mcp__*", "mcp_read_resource(issues)", "mcp_read_resource"] {
+            assert!(denies(&at(&env(|c| c.shared.deny = vec![rule.into()]), 1)), "{rule}");
+            let asked = at(&env(|c| c.shared.ask = vec![rule.into()]), 1);
+            assert!(matches!(asked, Decision::Ask { always: true, .. }), "{rule}");
+            let allowed = at(&env(|c| c.shared.allow = vec![rule.into()]), 3) == Decision::Allow;
+            assert_eq!(allowed, rule.starts_with("mcp_read"), "{rule}");
+        }
+        for tools in ["mcp__issues", "mcp__issues__*", "mcp__*", "mcp_read_*"] {
+            assert!(denies(&at(&env(|c| c.policy.deny_tools = vec![tools.into()]), 1)), "{tools}");
+        }
+        for rule in ["mcp__issue", "mcp__issues__look", "mcp__issues2", "mcp_read_resource(other)"] {
+            let e = env(|c| {
+                c.shared.deny = vec![rule.into()];
+                c.policy.deny_tools = vec!["mcp__other__*".into()];
+            });
+            assert_eq!(at(&e, 1), Decision::Allow, "{rule}");
+        }
+        // What names the tools that there are need not name the server.
+        assert_eq!(at(&env(|c| c.policy.allow_tools = vec!["mcp_read_resource".into()]), 1), Decision::Allow);
     }
 
     #[test]

@@ -4,7 +4,7 @@ mod auth;
 use crate::policy::{Assessment, Risk};
 use crate::runtime::Runtime;
 use crate::session::Session;
-use crate::tool::{Tool, ToolOutput, s, summarize};
+use crate::tool::{Tool, ToolCtx, ToolOutput, s, summarize};
 use anyhow::{Context, Result, anyhow, bail};
 use healix_core::config::{McpServerConfig, parse_risk};
 use healix_core::i18n::Said;
@@ -12,8 +12,10 @@ use healix_core::mcp_json;
 use healix_core::redact::{MASK, redact};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
-use rmcp::service::{RoleClient, RunningService, ServiceExt};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError, ServiceExt};
+use rmcp::transport::streamable_http_client::{
+    AuthRequiredError, StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -37,6 +39,20 @@ struct Server {
     grant: Option<auth::Grant>,
     failures: u32,
     retry_at: Option<Instant>,
+}
+
+impl Server {
+    fn disconnect(&mut self) {
+        if let Some(c) = self.client.take() {
+            c.cancellation_token().cancel();
+        }
+    }
+    /// Forget a login, and with it the tools that only it could show.
+    fn log_out(&mut self, rt: &Runtime, name: &str) {
+        self.disconnect();
+        *self = Server { login_required: true, ..Default::default() };
+        rt.registry.remove_prefix(&format!("mcp__{name}__"), None);
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -74,6 +90,92 @@ pub struct Mcp {
     slots: RwLock<BTreeMap<Key, Arc<Slot>>>,
 }
 
+/// What a server or the connection to it said, so nothing that this program words.
+#[derive(Debug)]
+struct Outside(String);
+impl std::fmt::Display for Outside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Outside {}
+
+/// The words of an error of a server or of the library, for the model or a person.
+fn from_outside(cfg: &McpServerConfig, e: impl std::error::Error + Send + Sync + 'static) -> Outside {
+    Outside(without_keys(cfg, &format!("{:#}", anyhow::Error::new(e))))
+}
+
+/// A text without what the address of its server may hold, such as a key.
+fn without_keys(cfg: &McpServerConfig, text: &str) -> String {
+    let (mut text, url) = (text.to_string(), cfg.url.as_str());
+    let shown = shown_url(url);
+    // The library writes it in its own form, and without the user.
+    let read = reqwest::Url::parse(url).ok();
+    let bare = read.clone().map(|mut u| {
+        let _ = (u.set_username(""), u.set_password(None));
+        u.set_fragment(None);
+        u
+    });
+    let forms = [Some(url.to_string()), read.map(String::from), bare.clone().map(String::from)];
+    for f in forms.into_iter().flatten().filter(|f| !f.is_empty() && !shown.contains(f.as_str())) {
+        text = text.replace(&f, &shown);
+    }
+    // A server may repeat only the path, as in "/mcp?key=... not found".
+    if let Some(q) = bare.as_ref().and_then(|u| u.query()).filter(|q| !q.is_empty()) {
+        text = text.replace(&format!("?{q}"), "?…");
+    }
+    let long = |p: &&str| p.len() > LONG;
+    for part in bare.iter().flat_map(|u| u.path().split('/')).filter(long) {
+        text = text.replace(part, "…");
+    }
+    redact(&text)
+}
+
+/// Whether an error has words of a server in it.
+pub(crate) fn outside(e: &anyhow::Error) -> bool {
+    e.is::<Outside>() || e.downcast_ref::<Said>().is_some_and(|s| s.key == "e.mcp_server")
+}
+
+/// An error as the result of a call, marked if the words are not our own.
+pub(crate) fn failed_call(e: anyhow::Error) -> Result<ToolOutput> {
+    if outside(&e) { Ok(ToolOutput::external(format!("Error: {e:#}")).error(true)) } else { Err(e) }
+}
+
+/// Whether a server answered that it wants other credentials (401). Its text
+/// and address do not count: anything can stand there.
+fn unauthorized(e: &anyhow::Error) -> bool {
+    fn transport(e: &(dyn std::error::Error + 'static)) -> bool {
+        let mut next = Some(e);
+        while let Some(e) = next {
+            // Without a challenge the library has no type for it, but it writes
+            // the status itself, before what the server said.
+            let bare = e.downcast_ref::<StreamableHttpError<reqwest::Error>>().is_some_and(
+                |e| matches!(e, StreamableHttpError::UnexpectedServerResponse(t) if t.starts_with("HTTP 401 ")),
+            );
+            if bare || e.is::<AuthRequiredError>() {
+                return true;
+            }
+            next = e.source();
+        }
+        false
+    }
+    fn start(e: &ClientInitializeError) -> bool {
+        match e {
+            ClientInitializeError::TransportError { error, .. } => transport(error.error.as_ref()),
+            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => start(fallback),
+            _ => false,
+        }
+    }
+    e.downcast_ref::<ClientInitializeError>().is_some_and(start)
+        || matches!(e.downcast_ref::<ServiceError>(), Some(ServiceError::TransportSend(d)) if transport(d.error.as_ref()))
+}
+
+/// Whether a person can log in to a server: one of their own settings that has
+/// no credentials there.
+fn takes_login(project: Option<&Path>, c: &McpServerConfig) -> bool {
+    project.is_none() && !c.url.is_empty() && c.auth_token.is_none() && c.headers.is_empty()
+}
+
 /// What is started or contacted, for everybody who may look. The settings may
 /// hold a key in an argument or in an address.
 fn target(c: &McpServerConfig) -> String {
@@ -102,12 +204,15 @@ fn target(c: &McpServerConfig) -> String {
     redact(&if c.command.is_empty() { shown_url(&c.url) } else { out.join(" ") })
 }
 
+/// A part of a path with more letters than this can be a key.
+const LONG: usize = 15;
+
 /// An address without the parts that may be a secret.
 fn shown_url(s: &str) -> String {
     // It may stand behind the name of an option.
     let at = s.find("://").map_or(0, |i| s[..i].rfind('=').map_or(0, |e| e + 1));
     let Ok(u) = reqwest::Url::parse(&s[at..]) else { return MASK.into() };
-    let path: Vec<&str> = u.path().split('/').map(|p| if p.len() > 15 { "…" } else { p }).collect();
+    let path: Vec<&str> = u.path().split('/').map(|p| if p.len() > LONG { "…" } else { p }).collect();
     let port = u.port().map_or(String::new(), |p| format!(":{p}"));
     let user = if u.username().is_empty() { "" } else { "…@" };
     let query = if u.query().is_some() { "?…" } else { "" };
@@ -131,7 +236,15 @@ pub fn answer(rt: &Runtime, workspace: &Path, name: &str, fingerprint: &str, yes
     if e.fingerprint() != fingerprint {
         bail!(Said::new("e.has_changed_in_the_meantime_look_at").with("file", mcp_json::FILE));
     }
-    rt.db.set(&answer_key(workspace, fingerprint), if yes { "yes" } else { "no" })
+    rt.db.set(&answer_key(workspace, fingerprint), if yes { "yes" } else { "no" })?;
+    if !yes {
+        // One that runs already ends now, however the directory was written.
+        let same = |p: &PathBuf| crate::policy::normalize(p) == crate::policy::normalize(workspace);
+        let places: std::collections::BTreeSet<PathBuf> =
+            rt.mcp.slots().into_keys().filter_map(|k| k.0).filter(same).collect();
+        places.iter().for_each(|p| rt.mcp.sync(rt, p));
+    }
+    Ok(())
 }
 
 impl Mcp {
@@ -197,10 +310,12 @@ impl Mcp {
             if !keep {
                 s.stop.cancel();
                 rt.registry.remove_prefix(&format!("mcp__{}__", k.1), k.0.as_deref());
-                if let Ok(mut s) = s.server.try_lock()
-                    && let Some(c) = s.client.take()
-                {
-                    c.cancellation_token().cancel();
+                if let Ok(mut s) = s.server.try_lock() {
+                    s.disconnect();
+                } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    // Somebody looks at it, or is about to give up.
+                    let s = s.clone();
+                    h.spawn(async move { s.server.lock().await.disconnect() });
                 }
             }
             keep
@@ -320,22 +435,24 @@ impl Mcp {
         let login = || Said::new("e.mcp_login_required").with("name", name);
         let mut bearer = None;
         if let Some(grant) = &mut s.grant {
+            // Others notice as well that nobody can use it any more.
+            if grant.over() {
+                s.log_out(rt, name);
+                bail!(login());
+            }
             // Check ownership even on the fast path for a live connection.
             if session != Some(grant.session.as_str()) || rt.external.current().mcp.get(name) != Some(cfg) {
                 bail!(login());
             }
             let Ok((token, changed)) = tokio::time::timeout_at(deadline, grant.token()).await.map_err(late)? else {
-                if let Some(c) = s.client.take() {
-                    c.cancellation_token().cancel();
-                }
-                *s = Server { login_required: true, ..Default::default() };
+                s.log_out(rt, name);
                 bail!(login());
             };
-            if changed && let Some(c) = s.client.take() {
-                c.cancellation_token().cancel();
+            if changed {
+                s.disconnect();
             }
             bearer = Some(token);
-        } else if s.login_required {
+        } else if s.login_required && session.is_some() {
             bail!(login());
         }
 
@@ -346,11 +463,13 @@ impl Mcp {
             s.client = None;
         }
         if let Some(t) = s.retry_at.filter(|t| *t > Instant::now() && session.is_some()) {
-            bail!(
-                "{} (next attempt in {}s)",
-                s.error.as_deref().unwrap_or("unavailable"),
-                (t - Instant::now()).as_secs() + 1
-            );
+            let wait = (t - Instant::now()).as_secs() + 1;
+            let text = format!("{} (next attempt in {wait}s)", s.error.as_deref().unwrap_or("unavailable"));
+            // Without words of our own it is what the server said.
+            if s.said.is_none() {
+                bail!(Outside(text));
+            }
+            bail!(text);
         }
         let opened = tokio::time::timeout_at(deadline, async {
             let c = self.open(rt, cfg, scope.as_deref(), bearer).await?;
@@ -388,16 +507,19 @@ impl Mcp {
                 s.failures += 1;
                 s.retry_at = Some(Instant::now() + Duration::from_secs(2u64.pow(s.failures.min(8))));
                 let error = format!("{e:#}");
-                if !cfg.url.is_empty() && (error.contains("401") || error.contains("Auth required")) {
-                    s.grant = None;
-                    s.login_required = true;
-                    let said = Said::new("e.mcp_login_required").with("name", name);
+                if unauthorized(&e) {
+                    let said = if takes_login(scope.as_deref(), cfg) {
+                        s.log_out(rt, name);
+                        login()
+                    } else {
+                        // Nobody can log in there, so it is tried again later.
+                        Said::new("e.mcp_refused").with("name", name)
+                    };
                     s.error = Some(said.to_string());
                     s.said = Some(said.clone());
                     bail!(said);
                 }
-                let error = if cfg.url.is_empty() { error } else { error.replace(&cfg.url, &shown_url(&cfg.url)) };
-                let error = redact(&error);
+                let error = without_keys(cfg, &error);
                 s.error = Some(error.clone());
                 s.said = e.downcast_ref::<Said>().filter(|_| error == format!("{e:#}")).cloned();
                 // The two faults that a person can correct have their own words.
@@ -452,8 +574,17 @@ impl Mcp {
     /// Start or contact one server now, for a person who wants to see it work.
     pub async fn test(&self, rt: &Runtime, workspace: &Path, name: &str) -> Result<Vec<String>> {
         self.sync(rt, workspace);
-        let c = self.connect(rt, workspace, name, None).await?;
-        Ok(c.list_all_tools().await?.into_iter().map(|t| t.name.to_string()).collect())
+        let (_, slot) = self.find(workspace, name)?;
+        let c = tokio::select! {
+            biased;
+            _ = slot.stop.cancelled() => bail!(Said::new("e.no_mcp_server_is_in_use_here").with("name", name)),
+            c = self.connect(rt, workspace, name, None) => c?,
+        };
+        let tools = c
+            .list_all_tools()
+            .await
+            .map_err(|e| Said::new("e.mcp_server").with("name", name).with("error", from_outside(&slot.cfg, e)))?;
+        Ok(tools.into_iter().map(|t| t.name.to_string()).collect())
     }
 
     pub async fn call(
@@ -465,6 +596,7 @@ impl Mcp {
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
         let mut p = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(o) = args {
@@ -473,7 +605,7 @@ impl Mcp {
         // Not retried: the server may have acted before the connection broke.
         // Ended early, the request tells the server that nobody waits for it.
         let r = tokio::select! {
-            r = c.call_tool(p) => r?,
+            r = c.call_tool(p) => r.map_err(|e| from_outside(&slot.cfg, e))?,
             _ = cancel.cancelled() => bail!(
                 "cancelled while waiting for MCP server {server}; it may have carried out {tool} already"
             ),
@@ -507,8 +639,9 @@ impl Mcp {
         server: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
-        Ok(serde_json::to_value(until(cancel, c.list_all_resources()).await??)?)
+        Ok(serde_json::to_value(until(cancel, c.list_all_resources()).await?.map_err(|e| from_outside(&slot.cfg, e))?)?)
     }
 
     pub async fn read_resource(
@@ -519,8 +652,11 @@ impl Mcp {
         uri: &str,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
-        let r = until(cancel, c.read_resource(ReadResourceRequestParams::new(uri))).await??;
+        let r = until(cancel, c.read_resource(ReadResourceRequestParams::new(uri)))
+            .await?
+            .map_err(|e| from_outside(&slot.cfg, e))?;
         let v = serde_json::to_value(r)?;
         let parts = v["contents"].as_array().into_iter().flatten();
         Ok(parts.map(|c| c["text"].as_str().unwrap_or("[binary content]").to_string()).collect::<Vec<_>>().join("\n"))
@@ -641,36 +777,47 @@ fn adapt(server: &str, prefix: &str, cfg: &McpServerConfig, t: &rmcp::model::Too
         })
         .run(move |a, c| {
             let (srv, remote) = (srv.clone(), remote.clone());
-            async move { c.rt.mcp.call(&c.rt, &c.session, &srv, &remote, a, &c.cancel).await }
+            async move { c.rt.mcp.call(&c.rt, &c.session, &srv, &remote, a, &c.cancel).await.or_else(failed_call) }
         }))
+}
+
+/// Reading what a server offers. It happens with the credentials for the
+/// server, and the model chooses what is read, so this counts as much as the
+/// tools there. What restricts the server restricts this too.
+fn assess_resource(tool: &'static str, a: &Value, c: &ToolCtx) -> Assessment {
+    let server = s(a, "server");
+    let cfg = c.rt.mcp.find(&c.session.workspace, server).ok().map(|(_, slot)| slot.cfg.clone());
+    let risk = cfg.and_then(|c| parse_risk(&c.risk)).map_or(Risk::R3, Risk::new);
+    let why = format!("tool of an external MCP server, classified {risk} by configuration");
+    let also = vec![format!("mcp__{server}"), format!("mcp__{server}__")];
+    let x = Assessment::new(risk, summarize(tool, a)).because(why).scope(format!("{tool}({server})")).target(server);
+    Assessment { also, ..x }
 }
 
 /// Tools for resources, registered only when a server is configured.
 pub fn resource_tools() -> Vec<Tool> {
+    const LIST: &str = "mcp_list_resources";
+    const READ: &str = "mcp_read_resource";
     vec![
+        Tool::new("mcp", LIST, "List resources offered by an MCP server.", json!({"server": {"type": "string"}}))
+            .risk(Risk::R1)
+            .assess(|a, c| assess_resource(LIST, a, c))
+            .output("JSON array of resources")
+            .run(|a, c| async move {
+                let r = c.rt.mcp.resources(&c.rt, &c.session, s(&a, "server"), &c.cancel).await;
+                r.map(|v| ToolOutput::external(v.to_string())).or_else(failed_call)
+            }),
         Tool::new(
             "mcp",
-            "mcp_list_resources",
-            "List resources offered by an MCP server.",
-            json!({"server": {"type": "string"}}),
-        )
-        .output("JSON array of resources")
-        .run(|a, c| async move {
-            Ok(ToolOutput::external(
-                c.rt.mcp.resources(&c.rt, &c.session, s(&a, "server"), &c.cancel).await?.to_string(),
-            ))
-        }),
-        Tool::new(
-            "mcp",
-            "mcp_read_resource",
+            READ,
             "Read one resource from an MCP server.",
             json!({"server": {"type": "string"}, "uri": {"type": "string"}}),
         )
         .risk(Risk::R1)
+        .assess(|a, c| assess_resource(READ, a, c))
         .run(|a, c| async move {
-            Ok(ToolOutput::external(
-                c.rt.mcp.read_resource(&c.rt, &c.session, s(&a, "server"), s(&a, "uri"), &c.cancel).await?,
-            ))
+            let r = c.rt.mcp.read_resource(&c.rt, &c.session, s(&a, "server"), s(&a, "uri"), &c.cancel).await;
+            r.map(ToolOutput::external).or_else(failed_call)
         }),
     ]
 }

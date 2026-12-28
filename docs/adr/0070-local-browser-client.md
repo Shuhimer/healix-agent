@@ -21,11 +21,27 @@ session, leave control with it until an explicit takeover. The server decides
 permissions. No client grants itself a higher role. A dangerous or unknown
 risk also requires typing the host name.
 
+Approving, accepting a plan and choosing an offered answer become possible
+500 ms after the request was drawn, as in the terminal. A click before
+that was meant for what stood there before. Drawing the same request
+again does not start the time again; a tab that was in the background does.
+Refusing is possible at once. Arguments, reasons, diffs, plans and
+questions show characters that nobody sees, or that change the direction of
+text, as `\u{…}`. The set is that of the terminal, and a test compares the two.
+More than 100 columns of blanks or five empty lines are replaced by their number. A diff is
+cut after 5,000 parts and says how many lines are missing. Such a request
+can be refused but not approved in the browser. What somebody types for a request stays
+while others arrive and never moves to another request.
+
 Keep the latest 12,000 presentation records in memory. Mount the most recent
 140 rows by default, let a reader expand older rows and coalesce updates at
 animation frames. A reconnect uses the server's bounded recent history.
-Cookies are the only persistent authentication mechanism. No conversation
-or application state is written to browser storage.
+The login is a cookie and a key in sessionStorage; see
+[the transport](0069-browser-transport.md#authentication) for the reason. The key survives a
+reload and is removed when a person signs out or the server refuses it. A new tab has the
+cookie but not the key and asks for a code. As there is one cookie for all tabs, signing in there ends
+the login of the tab before at its next reload or reconnection. Nothing
+else is written to browser storage, neither conversations nor application state.
 
 ## Verification
 
@@ -33,7 +49,9 @@ Use Node 24 with Playwright and Chromium for the developer-only check.
 Run `node scripts/web-browser.cjs PATH_TO_HEALIX CAPTURE_DIRECTORY`.
 The test creates a temporary home and a mock provider, uses the executable
 over both terminal and browser connections and measures a 10,000-event burst.
-Set CHROMIUM for a nonstandard Chromium path. To update the generated wire
+Set CHROMIUM for a Chromium other than that of Playwright. It also takes the
+cookie on another port, as a development server could, and clicks twice.
+CI does not run it. A Rust test looks for ways to make markup or code of text in the scripts. To update the generated wire
 declarations, build the SDK and copy sdk/dist/proto.d.ts to web/proto.d.ts.
 Check the transport with `tsc --allowJs --checkJs --target es2022 --module es2022 --noEmit web/wire.js`.
 

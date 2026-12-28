@@ -18,7 +18,7 @@ fn assess_check(check: &Value, c: &ToolCtx) -> (&'static str, Assessment) {
         if !cwd.is_empty() {
             a["cwd"] = json!(cwd);
         }
-        ("exec", assess_exec(&a, c))
+        ("exec", from_there(assess_exec(&a, c), cwd, c))
     };
     let network = |address: &str, host: Option<String>, sends: bool| {
         let a = Assessment::new(if sends { Risk::R3 } else { Risk::R1 }, address);
@@ -36,7 +36,7 @@ fn assess_check(check: &Value, c: &ToolCtx) -> (&'static str, Assessment) {
             if !cwd.is_empty() {
                 a["cwd"] = json!(cwd);
             }
-            ("shell", assess_shell(&a, c))
+            ("shell", from_there(assess_shell(&a, c), &cwd, c))
         }
         Ok(Check::Stream { command, cwd, .. }) => argv(&command, &cwd),
         Ok(Check::File { path } | Check::Log { path }) => {
@@ -54,6 +54,11 @@ fn assess_check(check: &Value, c: &ToolCtx) -> (&'static str, Assessment) {
         // Refused when it runs; nothing to judge.
         Err(_) => ("monitor_create", Assessment::new(Risk::R1, "invalid check")),
     }
+}
+
+/// A rule that allows a command counts only where it was made for.
+fn from_there(a: Assessment, cwd: &str, c: &ToolCtx) -> Assessment {
+    Assessment { cwd: Some(cwd).filter(|d| !d.is_empty()).map(|d| c.path(d)), ..a }
 }
 
 /// Another directory has other rules, or none.

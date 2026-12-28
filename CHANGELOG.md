@@ -19,7 +19,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   Set `healix.execution.on_start` to `new` to skip the list.
 - A TypeScript SDK for standalone sessions and existing daemons, with event replay, individual decisions and examples.
 - Optional authenticated WebSocket transport for the session protocol.
-  It stays off by default.
+  It stays off by default. Each browser tab signs in with a code of its own.
 - An embedded browser client for the local server with live messages, tool
   details, changes, approvals and manual control transfer.
 - The end of a task names unfinished steps and requests that still wait for approval: in `healix run`, `task show`,
@@ -67,6 +67,25 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Security: approval in advance shows everything that belongs to an operation: environment variables, input, another
+  directory, contents of files, bodies and headers of requests. What is too long to show cannot be approved from a list, nor
+  can items on lists from before the update. Some older approvals are asked about once more.
+- Security: "similar" approvals hold only in the directory they were given for. Rules that allow commands count only in the
+  workspace and in `write_paths`; with another `cwd`, or after `cd` out of there, the command asks.
+- Security: "for this session" holds only in the workspace and in `write_paths`, for commands and for changes of files. Before,
+  an answer for file edits also covered files elsewhere.
+- Security: errors of MCP servers and the log no longer show the query, user or long path parts of a server's address, which
+  can hold a key.
+- Security: `deny` and `ask` rules for `mcp__SERVER` cover the resources of that server. Reading them has the risk class of the
+  server, so it asks by default; the rule `mcp_read_resource(SERVER)` permits it.
+- Security: a remote MCP server cannot send a login to private addresses or to this machine. Its errors and descriptions are
+  marked as untrusted for the model. Logins and logouts are in the audit and end with their session.
+- Security: in the dashboard a yes counts only after you have paged to the end. The judgement of the policy and the words of
+  the agent are labelled, and requests of subagents and schedules can only be refused there. When the agent itself asks for
+  an approval, its words are no longer shown as the reason.
+- Security: the sandbox also closes the private key in `web.tls_key`.
+- An MCP server that refused a token is tried again and says so, instead of staying off until its settings change.
+- `/mcp deny` stops a server of a project that already runs.
 - Changing the width of the terminal no longer leaves lines of the input frame, empty rows and broken tables behind.
 - Nothing can be approved before the request has been drawn. Esc still denies it at once.
 - On Unix a key pressed at the moment when the size of the terminal changes no longer waits for the next key.

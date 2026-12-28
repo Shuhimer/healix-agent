@@ -85,6 +85,18 @@ through other commands (`timeout 5 …`) only with options that are known. One t
 command in every form that it may have. Where a line is worse than each of its commands, such as when one gives
 another the names of files, no such rule is enough.
 
+A rule that allows counts only where the command runs in the workspace or in a directory of `write_paths`. The
+words `cargo check` say nothing about whose project it is, and in a directory that was downloaded they start the code of somebody else.
+`cwd` of the call and each `cd` before the command count alike; as a `cd` can fail, the directory before it counts as well.
+This holds for every such rule, also for `Bash` without a pattern. Rules that forbid or ask count everywhere.
+Only `cwd` and `cd` in the line itself are seen. A program that changes the directory by an option or inside (`npm --prefix`,
+`env -C`, `sh -c 'cd …'`) is not, so a rule as broad as `Bash(npm *)` or `Bash` permits that too.
+
+"For this session" has the same limit, for every tool that runs a command. A call that runs elsewhere does not offer it,
+and an answer that was given in the workspace does not count for it. That is looked at with each call, so an earlier
+answer cannot reach further either. Here every command counts, also one that only reads: it was asked about for a reason.
+Where the directories of a script cannot be read from its words, the answer holds only when it is started in the workspace itself.
+
 ### Files that a command names
 
 Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`. `cd` with more than one

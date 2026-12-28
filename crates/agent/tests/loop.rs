@@ -454,6 +454,108 @@ async fn session_scope_approval_is_remembered() {
     assert!(e.ws().join("b").exists());
 }
 
+/// Says "for this session" each time, also where that is not offered.
+#[cfg(unix)]
+#[derive(Default)]
+struct Always(Mutex<Vec<(String, bool)>>);
+#[cfg(unix)]
+#[async_trait]
+impl Ui for Always {
+    fn event(&self, _: AgentEvent) {}
+    async fn approve(&self, r: &ApprovalRequest) -> Approval {
+        self.0.lock().unwrap().push((r.tool.clone(), r.can_remember));
+        Approval::Session
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
+/// Whose `./x` it is depends on the directory, which "exec:sh" does not say.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_answer_for_the_session_does_not_reach_outside_the_workspace() {
+    let (out, added) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (out, added) = (out.path().canonicalize().unwrap(), added.path().canonicalize().unwrap());
+    let sh =
+        |tool: &str, cwd: &std::path::Path| (tool.to_string(), json!({"program": "sh", "args": ["./x"], "cwd": cwd}));
+    let line = |s: &str, cwd: &str| ("shell".to_string(), json!({"command": s, "cwd": cwd}));
+    let ls = |cwd: &std::path::Path| ("exec".to_string(), json!({"program": "ls", "env": {"A": "b"}, "cwd": cwd}));
+    let (dot, go) = (std::path::Path::new("."), format!("cd '{}' && sh ./x", out.display()));
+    let around = "for i in 1; do cd ..; sh ./x; done";
+    // Each call, and whether it asks and offers the session then.
+    let calls = [
+        (sh("exec", dot), Some(true)),
+        (sh("exec", std::path::Path::new("sub")), None),
+        (sh("process_start", dot), None),
+        (sh("exec", &added), None),
+        (sh("exec", &out), Some(false)),
+        (sh("exec", &out), Some(false)),
+        (sh("exec", std::path::Path::new("link")), Some(false)),
+        (sh("process_start", &out), Some(false)),
+        (sh("terminal", &out), Some(false)),
+        (line(&go, "."), Some(false)),
+        (line(&go, "."), Some(false)),
+        (line("sh ./x", "."), Some(true)),
+        (line("sh ./x", "sub"), None),
+        (line("sh ./x", out.to_str().unwrap()), Some(false)),
+        (line("cd .. && sh ./x", "sub"), Some(true)),
+        (line("cd .. && sh ./x", "."), Some(false)),
+        // Where such a line goes is not read from its words.
+        (line(around, "."), Some(true)),
+        (line(around, "sub"), Some(false)),
+        // Only reads, but for its environment.
+        (ls(dot), Some(true)),
+        (ls(&out), Some(false)),
+    ];
+    let mut script: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, ((name, args), _))| json!({"step": i, "tool_calls": [call(name, args.clone())]}))
+        .collect();
+    script.push(json!({"step": calls.len(), "text": "ok"}));
+    let e = env_with(json!(script), Approval::Once, |c| c.policy.write_paths = vec![added.clone()]);
+    std::fs::create_dir(e.ws().join("sub")).unwrap();
+    std::os::unix::fs::symlink(&out, e.ws().join("link")).unwrap();
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    s.live().activated.insert("terminal".into());
+    let ui = Arc::new(Always::default());
+    e.rt.run_turn(&s, "go", ui.clone(), &CancellationToken::new()).await.unwrap();
+    let want: Vec<_> = calls.iter().filter_map(|((n, _), w)| w.map(|w| (n.clone(), w))).collect();
+    assert_eq!(*ui.0.lock().unwrap(), want);
+}
+
+/// "File edits" says nothing about where the file is either.
+#[cfg(unix)]
+#[tokio::test]
+async fn edits_allowed_for_the_session_stay_in_the_workspace() {
+    let (out, added) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (out, added) = (out.path().canonicalize().unwrap(), added.path().canonicalize().unwrap());
+    let ws = std::path::PathBuf::new();
+    // Each file, and whether it asks and offers the session then.
+    let files = [
+        (out.join("first"), Some(false)),
+        (ws.join("a"), Some(true)),
+        (ws.join("b"), None),
+        (added.join("c"), None),
+        (out.join("d"), Some(false)),
+        (ws.join("link/e"), Some(false)),
+    ];
+    let mut script: Vec<Value> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| json!({"step": i, "tool_calls": [call("write", json!({"path": p, "content": "x"}))]}))
+        .collect();
+    script.push(json!({"step": files.len(), "text": "ok"}));
+    let e = env_with(json!(script), Approval::Once, |c| c.policy.write_paths = vec![added.clone()]);
+    std::os::unix::fs::symlink(&out, e.ws().join("link")).unwrap();
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let ui = Arc::new(Always::default());
+    e.rt.run_turn(&s, "go", ui.clone(), &CancellationToken::new()).await.unwrap();
+    let want: Vec<_> = files.iter().filter_map(|(_, w)| w.map(|w| ("write".to_string(), w))).collect();
+    assert_eq!(*ui.0.lock().unwrap(), want);
+}
+
 #[test]
 fn every_tool_has_a_valid_contract() {
     let e = env(json!([]), Approval::Once);

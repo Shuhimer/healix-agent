@@ -40,7 +40,8 @@ healix -m local/qwen -C ~/src/api
 
 Before the agent changes something it shows the exact operation and a list: yes,
 yes also for similar operations in this session, no, or yes for longer. Arrows and Enter choose, Esc
-means no. Keys that arrive while you are still typing something else are kept as
+means no. "In this session" holds in the workspace and in `write_paths`; a command
+that runs elsewhere and a change of a file elsewhere ask each time. Keys that arrive while you are still typing something else are kept as
 your text and never taken for the answer. For dangerous operations the list
 starts at no.
 
@@ -83,6 +84,13 @@ out the risk of each operation itself and shows only those that would be asked a
 | `w` | where: this session, its subagents too, or all work in this directory with schedules and monitors |
 | Enter | approve what is chosen; the rest goes on waiting, or is asked about when it is called |
 | Esc | later; the work goes on, and `/grants` shows the list again |
+
+Below a command stands everything that belongs to it and that its line does not say, such as
+environment variables, input, another directory, or the text of a file. `cargo check` with
+another `PATH` is not the same `cargo check`. Secrets are shown as `[REDACTED]` with their name.
+What is too long for a list cannot be approved there; you are asked when it is called. Similar
+ones run in the same directory, without variables or input of their own. "policy" is the
+judgement of HEALIX, "the agent says" is only what the agent wrote.
 
 Operations of high impact (R4) are never chosen beforehand and only hold for exactly that
 command, without patterns such as `*`. If a file that a command names has changed, you are
@@ -636,7 +644,7 @@ variable. A server that a project brings along is not started before you have
 said yes to it: you are told in the conversation, `/mcp show NAME` shows the
 entry and `/mcp approve NAME` or `healix mcp approve NAME` allows it. When the
 entry changes, you are asked again. Approving means that its program runs with
-your rights, so look at what it starts.
+your rights, so look at what it starts. `/mcp deny NAME` also stops one that runs.
 
 Discovery runs in the background. Check `/mcp` or `healix mcp list` for
 connecting, connected, failed or login required. To use OAuth, register a
@@ -655,8 +663,15 @@ must allow dynamic registration. Open the displayed address in a trusted
 browser. Paste the complete resulting address into the terminal within five
 minutes, even if the browser reports that the local page is unavailable.
 The daemon keeps one login per server, for that session only, until replaced,
-logged out or restarted. Revoke it separately at the provider. Use HTTPS
-except on loopback. Proxies and redirects are disabled for OAuth traffic.
+logged out or restarted, or until the session is stopped, archived or deleted.
+Other sessions see the names of the tools meanwhile but cannot use them.
+Revoke it separately at the provider. Use HTTPS
+except on loopback. Proxies and redirects are disabled for OAuth traffic. A
+server on the internet cannot send the login to private addresses or to this
+machine.
+
+If a server with a token or headers refuses them, `healix mcp list` says so.
+It is tried again later, and at once with `healix mcp test NAME`.
 
 Agents elsewhere that speak the Agent2Agent protocol can be given work:
 
@@ -671,7 +686,8 @@ as the agent's `risk` is R3. A message leaves this machine: it goes to whoever
 runs that agent. HEALIX is not an A2A agent for others, and streaming and gRPC
 are not supported.
 
-Tools of MCP servers count as R3 until you classify them:
+Tools of MCP servers count as R3 until you classify them, and reading their
+[resources](configuration.md#mcpname) too:
 
 ```json
 {
@@ -719,7 +735,9 @@ The installers set it up. Otherwise:
 Select a row and press Ctrl+G to see proposals and current grants on that
 host. Select one item, review its command and scope, then confirm approval,
 refusal or withdrawal. The default does nothing. Reopen after a connection
-or list change. Older daemons may require chat for decisions.
+or list change. A yes counts only after you have paged to the end of the text (PgDn). What
+a subagent or a schedule asked for can only be refused here; approve it in the
+conversation with `/grants`. Older daemons may require chat for decisions.
 
 After you approve the exact same supported Cargo command three times in
 local chat, you may see a suggested rule. Ignore it to decline. Only typing
@@ -735,14 +753,21 @@ The browser shows sessions of this server. Choose **New session** or select
 a session. **Take control** needs confirmation when a terminal controls the
 session. Use Enter to send or Shift+Enter for a new line. A new prompt during
 work joins it when supported. Review the full command before approving once.
+**Approve once** and **Accept plan** can be clicked half a second after the
+request appeared. Characters that cannot be seen are shown as `\u{…}`.
+A request with a very long diff can only be approved in the terminal.
 For higher risks type the host name. Use **Changes** to inspect file diffs.
 If disconnected, check the latest result after reconnecting before submitting
 anything again. Unsent drafts are lost on reload. Sign out on shared machines.
+A login belongs to one tab and survives a reload. A new tab asks for a new
+code. Signing in there replaces the login of the first tab, which asks for a code
+when it is reloaded or reconnects.
 
 Use `healix web --no-open --port 0 --json` to start a temporary listener.
 Keep its output private. Without a daemon, closing this process stops its
 work. Use `--read-only` to request observer access. The default address is
 127.0.0.1:4371. Supply absolute paths with `--tls-cert` and `--tls-key` for TLS.
+With a daemon that already runs, name the key in its settings (`web.tls_key`): only then does its sandbox close the file.
 
 Set `{"healix":{"web":{"enabled":true,"host":"127.0.0.1","port":4371}}}`
 in personal settings to start with the daemon. Check `healix web status`,

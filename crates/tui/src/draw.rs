@@ -819,6 +819,7 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             add("session", cell("session").0, Tone::Plain);
             add("tool", raw("tool"), Tone::Plain);
             add("reason", ui.lang.reason(&raw("reason")), Tone::Plain);
+            add("agent_says", clean(str(&v["context"], "why")), Tone::Plain);
             add("requested", time("requested_at"), Tone::Plain);
             add("expires", time("expires_at"), Tone::Plain);
         }
@@ -1014,6 +1015,8 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
     let open = |f: &mut Frame, title: String, w: u16, h: u16| {
         let r = centered(area, w, h);
         Clear.render(r, f.buffer_mut());
+        // Between the corners, with a blank on each side.
+        let title = text::fit(&title, usize::from(r.width.saturating_sub(4)));
         let b = look.block(title, true);
         let i = b.inner(r);
         b.render(r, f.buffer_mut());
@@ -1072,14 +1075,37 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 put(f.buffer_mut(), i.x + 2, i.y + 2 + n as u16, i.width - 2, &ui.t(k), on(n == *choice));
             }
         }
-        Modal::Confirm { title, lines, word, input, yes, scroll, .. } => {
+        Modal::Confirm { title, lines, word, input, yes, scroll, read, .. } => {
             let width = usize::from(area.width.min(74).saturating_sub(6)).max(1);
-            let rows: Vec<Text> = lines.iter().flat_map(|l| wrap(&clean(l), width)).map(Text::from).collect();
+            // What others wrote keeps its line on every row, so that it never looks like words of ours.
+            let quoted = |l: &str| {
+                let bar = look.pick("│ ", "| ");
+                let part = |l: &str| wrap(&clean(l), width.saturating_sub(2).max(1));
+                l.lines().flat_map(part).map(|l| Text::from(format!("{bar}{l}"))).collect::<Vec<_>>()
+            };
+            let rows: Vec<Text> = lines
+                .iter()
+                .flat_map(|l| match l.strip_prefix(crate::app::QUOTE) {
+                    Some(l) => quoted(l),
+                    None => wrap(&clean(l), width).into_iter().map(Text::from).collect(),
+                })
+                .collect();
+            let total = rows.len();
             let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
             let i = open(f, format!("{title}?"), 74, count.saturating_add(6));
             let height = i.height.saturating_sub(2);
             *scroll = (*scroll).min(count.saturating_sub(height));
+            if let Some(r) = read
+                && !r.shown(width, usize::from(*scroll), usize::from(height), total)
+            {
+                *scroll = 0;
+                r.shown(width, 0, usize::from(height), total);
+            }
             Paragraph::new(rows).scroll((*scroll, 0)).render(Rect { height, ..i }, f.buffer_mut());
+            let more = total > usize::from(height) + usize::from(*scroll);
+            if let Some(s) = rest(ui, look, more, read.as_ref().is_none_or(Read::all)) {
+                put(f.buffer_mut(), i.x, i.y + height, i.width, &s, color(Tone::Warn));
+            }
             let y = i.y + height + 1;
             match word {
                 Some(w) => typed(f, ui, look, i, y, w, input),
@@ -1091,7 +1117,7 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 }
             }
         }
-        Modal::Review { target, detail, choice, word, input, closed, scroll } => {
+        Modal::Review { target, detail, choice, word, input, closed, scroll, read } => {
             let i = open(f, ui.t("dash.action.review"), 100, area.height.saturating_sub(2));
             let mut rows: Vec<Text> = vec![];
             for (k, v, t) in review(ui, target, detail) {
@@ -1106,12 +1132,17 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
             let approves = crate::app::approves(*choice);
             let need = if word.is_some() && approves { 4 } else { 2 };
             let body = Rect { height: i.height.saturating_sub(need), ..i };
-            *scroll = (*scroll).min((rows.len() as u16).saturating_sub(body.height));
-            let more = rows.len() as u16 > body.height + *scroll;
+            let (total, height) = (rows.len(), usize::from(body.height));
+            *scroll = (*scroll).min(u16::try_from(total.saturating_sub(height)).unwrap_or(u16::MAX));
+            if !read.shown(i.width.into(), usize::from(*scroll), height, total) {
+                *scroll = 0;
+                read.shown(i.width.into(), 0, height, total);
+            }
+            let more = total > height + usize::from(*scroll);
             Paragraph::new(rows).scroll((*scroll, 0)).render(body, f.buffer_mut());
             let mut y = body.bottom();
-            if more {
-                put(f.buffer_mut(), i.x, y, i.width, look.pick("▼ …", "v ..."), color(Tone::Warn));
+            if let Some(s) = rest(ui, look, more, read.all()) {
+                put(f.buffer_mut(), i.x, y, i.width, &s, color(Tone::Warn));
             }
             y += 1;
             if let Some(why) = closed {
@@ -1242,6 +1273,7 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
         let text = if v[k].is_null() { s(c, k) } else { s(v, k) };
         add(k, if k == "reason" { ui.lang.reason(&text) } else { text }, Tone::Plain);
     }
+    add("agent_says", s(c, "why"), Tone::Plain);
     // It can be approved for the whole work here too.
     if c["loads"] == true && crate::app::for_this_work(v).is_some() {
         add("files", ui.t("grant.loads"), Tone::Warn);
@@ -1258,4 +1290,16 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
     }
     add("id", r.id.clone(), Tone::Dim);
     out
+}
+
+/// What a person still has to look at in a dialog.
+fn rest(ui: &Ui, look: &Look, more: bool, all: bool) -> Option<String> {
+    match (more, all) {
+        (true, _) => {
+            let hint = ui.t(if all { "dash.more_below" } else { "dash.read_on" });
+            Some(format!("{} {hint}", look.pick("▼ …", "v ...")))
+        }
+        (false, false) => Some(ui.t("dash.read_all").to_string()),
+        (false, true) => None,
+    }
 }

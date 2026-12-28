@@ -966,3 +966,107 @@ async fn a_subagent_taken_for_a_process_is_named_as_one() {
         }
     }
 }
+
+/// The words `cargo check` say nothing about whose project it is.
+#[test]
+fn a_rule_that_allows_a_command_counts_only_in_the_workspace() {
+    let more = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (added, out) = (more.path().to_path_buf(), elsewhere.path().to_path_buf());
+    let e = env(|c| {
+        c.shared.allow = ["exec(cargo check)", "Bash(npm run *)", "process_start(npm run *)"].map(String::from).into();
+        c.policy.write_paths = vec![added.clone()];
+    });
+    std::fs::create_dir_all(e.s.workspace.join("sub")).unwrap();
+    let ws = e.s.workspace.to_string_lossy().into_owned();
+    let (added, out) = (added.to_string_lossy().into_owned(), out.to_string_lossy().into_owned());
+    let check = |cwd: Option<&str>| {
+        let mut a = json!({"program": "cargo", "args": ["check"]});
+        if let Some(d) = cwd {
+            a["cwd"] = json!(d);
+        }
+        e.decide("exec", a)
+    };
+    assert_eq!(check(None), Runs);
+    for d in [".", "sub", &ws, &format!("{ws}/sub/.."), &added] {
+        assert_eq!(check(Some(d)), Runs, "{d}");
+    }
+    for d in [&*out, "..", "sub/../..", "~/", &format!("{ws}/../..")] {
+        assert_eq!(check(Some(d)), Asks, "{d}");
+    }
+    let run = |tool: &str, cwd: &str| {
+        let a = match tool {
+            "shell" => json!({"command": "npm run x", "cwd": cwd}),
+            _ => json!({"program": "npm", "args": ["run", "x"], "cwd": cwd}),
+        };
+        e.decide(tool, a)
+    };
+    for tool in ["shell", "process_start", "terminal"] {
+        assert_eq!((run(tool, "sub"), run(tool, &out)), (Runs, Asks), "{tool}");
+    }
+}
+
+/// `cd` in a line does the same as another directory for the call.
+#[cfg(unix)]
+#[test]
+fn a_rule_that_allows_a_command_does_not_follow_it_out_of_the_workspace() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = elsewhere.path().to_string_lossy().into_owned();
+    let e = env(|c| c.shared.allow = vec!["Bash(npm run *)".into()]);
+    std::fs::create_dir_all(e.s.workspace.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&out, e.s.workspace.join("link")).unwrap();
+    std::fs::create_dir_all(e.s.workspace.join("a/b")).unwrap();
+    std::fs::create_dir_all(e.s.workspace.join("a/link")).unwrap();
+    std::os::unix::fs::symlink("a/b", e.s.workspace.join("deep")).unwrap();
+    for s in [
+        "cd deep && npm run x",
+        "cd sub && npm run x",
+        "npm run x && cd sub && npm run y",
+        &format!("npm run x && cd {out} && ls"),
+    ] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+    for s in [
+        &*format!("cd {out} && npm run x"),
+        &format!("cd -P -- {out}; npm run x"),
+        &format!("command cd {out} && npm run x"),
+        &format!("pushd {out} && npm run x"),
+        &format!("npm run x; cd sub; cd {out}; npm run y"),
+        &format!("cd sub || cd {out}; npm run x"),
+        "cd .. && npm run x",
+        "cd link && npm run x",
+        // `a/link` for a program, `link` for the shell.
+        "cd deep/../link && npm run x",
+        "cd deep && cd ../link && npm run x",
+        "cd && npm run x",
+        "cd ~ && npm run x",
+        "cd \"$HOME\" && npm run x",
+    ] {
+        assert_eq!(e.shell(s), Asks, "{s}");
+    }
+    // What forbids or asks finds the command wherever it runs.
+    let e = env(|c| {
+        c.shared.deny = vec!["Bash(npm run *)".into()];
+        c.shared.ask = vec!["exec(ls *)".into()];
+    });
+    assert_eq!(e.shell(&format!("cd {out} && npm run x")), Refused);
+    assert_eq!(e.decide("shell", json!({"command": "npm run x", "cwd": out})), Refused);
+    assert_eq!(e.decide("exec", json!({"program": "ls", "args": ["-l"], "cwd": out})), Asks);
+}
+
+/// With the level that allows more by itself, a rule reaches no further.
+#[cfg(unix)]
+#[test]
+fn unattended_work_has_the_same_limit_for_rules() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let e = env(|c| c.shared.allow = vec!["Bash(npm run *)".into()]);
+    let ws = &e.s.workspace;
+    let decide = |cwd: &std::path::Path| {
+        let line = format!("mkdir '{}/made' && npm run x", ws.display());
+        let args = json!({"command": line, "cwd": cwd});
+        let a = e.rt.registry.get("shell", ws).unwrap().assessment(&args, &e.ctx(&e.s));
+        e.rt.policy.decide("shell", &a, Profile::Autonomous, ws)
+    };
+    assert_eq!(decide(ws), Decision::Allow);
+    assert!(matches!(decide(elsewhere.path()), Decision::Ask { .. }));
+}

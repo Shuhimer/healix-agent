@@ -85,10 +85,14 @@ pub fn cell(v: &Value) -> String {
 /// All of a text on lines of its own that are not wider than the terminal, so
 /// that nothing is cut and nothing in it looks like words of ours.
 pub fn block(s: &str, max: usize) -> String {
+    barred(&text::visible(s), max)
+}
+/// The same for a text that the daemon has made visible already.
+fn barred(s: &str, max: usize) -> String {
     let room = max.saturating_sub(5).max(10);
     let (mut out, mut line, mut used) = (String::new(), String::new(), 0);
     let mut end = |line: &mut String| out.push_str(&format!("\n  │ {}", std::mem::take(line)));
-    for c in text::visible(s).chars() {
+    for c in s.chars() {
         let mut b = [0; 4];
         let w = text::width(c.encode_utf8(&mut b));
         if c == '\n' || used + w > room {
@@ -528,6 +532,36 @@ pub fn grants(v: &Value) -> String {
     out.join("\n\n")
 }
 
+/// What an operation does beside its summary, one argument after the other.
+/// Nothing if the daemon does not say it.
+pub fn details(i: &Value) -> Option<Vec<String>> {
+    let one = |d: &Value| format!("{} = {}", cell(&d["name"]), clean(d["text"].as_str().unwrap_or("")));
+    Some(i["details"].as_array()?.iter().map(one).collect())
+}
+/// All of it for people, below the summary, and why it may not be enough.
+pub fn beside(i: &Value, lang: Lang, width: usize) -> String {
+    let mut out = String::new();
+    match details(i) {
+        Some(all) => out.extend(all.iter().map(|d| barred(d, width))),
+        None => out.push_str(&format!("\n     {}", yellow(&lang.t("grant.details_missing")))),
+    }
+    let cut: u64 = i["details"].as_array().into_iter().flatten().filter_map(|d| d["left_out"].as_u64()).sum();
+    if cut > 0 {
+        out.push_str(&format!("\n     {}", yellow(&lang.tf("grant.left_out", &[("n", &cut.to_string())]))));
+    }
+    if i["whole"] == false {
+        out.push_str(&format!("\n     {}", yellow(&lang.t("grant.not_whole"))));
+        if let Some(id) = i["approval"].as_str() {
+            let command = format!("{} approval show {}", healix_core::brand::BIN_NAME, clean(id));
+            out.push_str(&format!("\n     {}", yellow(&lang.tf("grant.show_whole", &[("command", &command)]))));
+        }
+    }
+    if i["loads"] == true {
+        out.push_str(&format!("\n     {}", yellow(&lang.t("grant.loads"))));
+    }
+    out
+}
+
 pub fn proposed(l: &Value) -> String {
     let r = rows(&l["items"], |i| {
         vec![
@@ -539,9 +573,17 @@ pub fn proposed(l: &Value) -> String {
             screen().reason(&cell(&i["why"])),
         ]
     });
-    let mut t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "WHY"], &r, width());
+    let mut t = table(&["#", "RISK", "ACTION", "SIMILAR", "NOW", "AGENT SAYS"], &r, width());
     if l["items"].as_array().into_iter().flatten().any(|i| i["loads"] == true) {
         t.push_str(&format!("\n{}", yellow(&screen().t("grant.loads_note"))));
+    }
+    // The table may cut what is long, and has no room for the arguments.
+    for i in l["items"].as_array().into_iter().flatten() {
+        let more = beside(i, screen(), width());
+        let summary = clean(i["summary"].as_str().unwrap_or(""));
+        if !more.is_empty() || text::width(&summary) > width() / 3 {
+            t.push_str(&format!("\n{}. {summary}{more}", i["n"]));
+        }
     }
     format!("{}\n{t}", bold(&tf("grant.list_title", &[("id", &short(&l["id"]))])))
 }
@@ -582,6 +624,7 @@ pub fn operation(o: &Value, similar: bool) -> String {
     }
     let o = &o;
     let mut s = fields(o, &[("summary", "Action"), ("risk", "Risk"), ("reason", "Reason"), ("workspace", "Directory")]);
+    s.push_str(&beside(o, screen(), width()));
     if similar {
         s.push_str(&format!("\n{}", yellow(&tf("grant.covers_all", &[("similar", &cell(&o["similar"]))]))));
     }
@@ -621,7 +664,7 @@ pub fn grant_report(v: &Value) -> String {
 pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     let c = &a["context"];
     let mut flat = a.clone();
-    for k in ["summary", "workspace", "user", "reason_detail", "kubernetes_context", "impact"] {
+    for k in ["summary", "workspace", "user", "why", "reason_detail", "kubernetes_context", "impact"] {
         if !c[k].is_null() {
             flat[k] = c[k].clone();
         }
@@ -645,6 +688,7 @@ pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
         "summary",
         "risk",
         "reason",
+        "why",
         "impact",
         "requested_at",
         "expires_at",

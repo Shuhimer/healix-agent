@@ -80,6 +80,28 @@ fn private(ip: IpAddr) -> bool {
     }
 }
 
+/// How near an address is to this machine, the nearest last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Near {
+    Public,
+    Private,
+    Loopback,
+}
+
+pub(crate) fn near(ip: IpAddr) -> Near {
+    let inner = match ip {
+        IpAddr::V6(v) if !v.is_loopback() => embedded(v),
+        _ => vec![],
+    };
+    if ip.is_loopback() || inner.iter().any(Ipv4Addr::is_loopback) {
+        Near::Loopback
+    } else if private(ip) || forbidden(ip) {
+        Near::Private
+    } else {
+        Near::Public
+    }
+}
+
 /// The addresses of a host if the policy allows each of them. `None`: only a
 /// proxy may know the name.
 pub async fn checked_addrs(

@@ -95,7 +95,8 @@ With `acceptEdits` the profile `interactive` edits without asking, so it permits
 | `Read(./.env)`, `Edit(docs/**)` | files; `Edit` covers all tools that write. Patterns work as in `.gitignore`: `//etc/x` is absolute, `~/x` in the home directory, `/x` next to the settings file, `x` in the workspace. |
 | `WebFetch(domain:example.com)` | web pages, after redirects too |
 | `WebSearch` | searching the web. `WebSearch(domain:…)` means the host of the search service. What forbids `WebFetch` for that host forbids the search, too. |
-| `mcp__server`, `mcp__server__tool` | tools of MCP servers |
+| `mcp__server`, `mcp__server__tool` | tools of MCP servers. In `deny` and `ask`, `mcp__server` and `mcp__server__*` also cover reading its resources. |
+| `mcp_read_resource(server)`, `mcp_list_resources(server)` | reading resources of an MCP server, and listing them |
 | `Agent(role)`, `Skill(name)` | subagents and skills |
 | `http_request` | any other tool by its own name |
 
@@ -108,6 +109,9 @@ Differences that make it stricter:
   no rule if it stands before the other commands. A script that
   cannot be taken apart, for example one with `$(...)` or a redirection into a
   file, asks.
+- A rule that allows commands counts only in the workspace and in `write_paths`
+  (`additionalDirectories`). Elsewhere, by `cwd` or after `cd`, the command asks. `deny` and `ask` count everywhere.
+  A broad rule such as `Bash(npm *)` still permits options like `--prefix` that lead elsewhere.
 - An `ask` rule asks every time.
 - A command that reads a file whose name is not known beforehand (`cat $FILE`), or everything below a directory
   with closed files, asks in spite of a rule. For `xargs`, the rule has to end with `*`, because more words follow.
@@ -725,6 +729,10 @@ A server with `command` or `url`.
 | `risk` | `"R3"` | Risk class of this server's tools unless overridden. |
 | `tool_risk` | `{}` |  |
 | `timeout_secs` | `60` |  |
+
+`risk` also holds for reading and listing the resources of the server, which count at least as R1.
+With the default the agent asks before it reads one; set `risk` to `R1` or allow
+`mcp_read_resource(NAME)` if that is not wanted. `tool_risk` changes only the tools that it names.
 
 `healix mcp add` writes these. Changes to `mcp` and `a2a` take effect with the
 next prompt; everything else needs a restart of the daemon.

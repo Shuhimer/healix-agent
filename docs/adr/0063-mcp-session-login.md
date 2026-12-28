@@ -37,7 +37,52 @@ A grant belongs to one enabled user entry, exact endpoint and session. Another
 session, including a subagent or fork, cannot use the authenticated transport.
 On expiry the SDK can refresh it before a call. If that fails a person must
 log in again. Logout cancels the connection and discards the grant. Provider
-revocation remains a separate action.
+revocation remains a separate action. Stopping, archiving or deleting the
+session ends its grant as well.
+
+A login is asked for only where one is possible: a server of the person's own
+settings without a token or headers that answers 401. The typed error of the
+SDK decides, or for a 401 without a challenge the status that it writes, never
+other text. Elsewhere a 401 is a failure like others, with waiting between the
+attempts. `mcp test` always tries again, except while a session is logged in.
+
+What a server names for a login (issuer, registration, token and authorization
+endpoints) may not be nearer to this machine than the server itself. A public
+server cannot name private or loopback addresses, a private one cannot name
+loopback, whatever `allow_private_hosts` says. A server on loopback may name
+all that the policy allows, because it is on this machine already. The addresses
+that the name of the server leads to are looked at with each request, and the
+farthest one counts from then on.
+
+The tools that a login shows are in the registry of the daemon. While the
+login lives, other sessions see their names and descriptions and cannot call
+them. That tells which services a person uses to other sessions of the same
+person, and a registry for each session was not worth it. The tools go when the
+grant goes: after logout, a new login, a refusal, a failed refresh, the end of
+the session, or when a token without renewal is over and any session begins a turn.
+
+Login, its completion and logout are in the audit with the user, the server,
+the session and the outcome. The address, the callback and what a provider
+said are not.
+
+### Reading resources
+
+`mcp_list_resources` and `mcp_read_resource` use the same connection as the
+tools of the server, and the model chooses what is read. They have the `risk`
+of the server, R3 unless the operator set another, and at least R1 like a web
+page. A web page is fetched without credentials, so R1 for every server would
+be too low. A `deny` or `ask` rule and `deny_tools` for `mcp__SERVER` or
+`mcp__SERVER__*` restrict them too. An `allow` rule for the tools of a server
+does not allow them; `mcp_read_resource(SERVER)` does.
+
+What a server says in an error is marked as untrusted, like a result. So are
+its descriptions in the result of tool search.
+
+The address of a server can hold a key. An error shows it as the list of
+servers does, without its query, user and long parts of the path, whether it
+goes to the model, the status or a person. The SDK also logs the address of a
+failed request by itself, so its own log lines are off; what it returns is
+reported by HEALIX.
 
 ## Storage alternatives
 
