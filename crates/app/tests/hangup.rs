@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 /// Type `keys`, wait until `seen` is written, and close the terminal as a
 /// window does. `None` if the program still runs a good while later.
 fn close_at(e: &Env, args: &[&str], ready: &str, keys: &str, seen: &str) -> Option<Duration> {
+    end_at(e, args, ready, keys, seen, false)
+}
+/// The same, or with `told` only the signal of it while the terminal is there.
+/// Not every system lets a program see that its terminal is closed.
+fn end_at(e: &Env, args: &[&str], ready: &str, keys: &str, seen: &str, told: bool) -> Option<Duration> {
     let pair = native_pty_system().openpty(PtySize { rows: 30, cols: 100, ..Default::default() }).unwrap();
     let mut c = CommandBuilder::new(BIN);
     c.args(args);
@@ -39,13 +44,26 @@ fn close_at(e: &Env, args: &[&str], ready: &str, keys: &str, seen: &str) -> Opti
             writer.write_all(b"\r").unwrap();
         }
         until(&seen);
+        if told {
+            tx.send(()).unwrap();
+            // It is not to wait for somebody who reads.
+            while reader.read(&mut [0; 8192]).is_ok_and(|n| n > 0) {}
+            return;
+        }
         drop((reader, writer));
         tx.send(()).unwrap();
     });
     rx.recv_timeout(WAIT).expect("the text was never shown");
     // It waits for a key by now.
     std::thread::sleep(Duration::from_millis(300));
-    drop(pair.master);
+    let _master = if told {
+        let id = child.0.process_id().unwrap().to_string();
+        assert!(std::process::Command::new("kill").args(["-s", "HUP", &id]).status().unwrap().success());
+        Some(pair.master)
+    } else {
+        drop(pair.master);
+        None
+    };
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         if child.0.try_wait().unwrap().is_some() {
@@ -79,6 +97,14 @@ fn work_in_the_daemon_goes_on_without_the_terminal() {
     wait("the work to be completed", || {
         e.json(&["task", "list"]).as_array().unwrap().iter().find(|t| t["state"] == "completed").cloned()
     });
+}
+
+#[test]
+fn being_told_of_the_end_is_enough() {
+    let e = Env::new();
+    assert!(end_at(&e, &[], "/help", "", "/help", true).is_some(), "the chat still runs");
+    let model = end_at(&e, &[], "/help", "/model", "Tab asks the services", true);
+    assert!(model.is_some(), "the list of models still runs");
 }
 
 #[test]

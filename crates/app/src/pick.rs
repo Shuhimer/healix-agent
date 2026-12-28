@@ -56,6 +56,7 @@ fn said(title: &str, items: &mut [Item], f: impl FnOnce(&mut [Item]) -> Result<P
 fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool, moves: bool) -> Result<Picked> {
     let mut editor = Editor::default();
     let mut screen = Screen::default();
+    let _end = healix_platform::sys::HoldEnd::new();
     let _raw = RawMode::enter()?;
     let typed = Keys::default();
     let r = loop {
@@ -159,6 +160,7 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
     let mut editor = Editor::default();
     editor.set(initial);
     let mut screen = Screen::default();
+    let _end = healix_platform::sys::HoldEnd::new();
     let _raw = RawMode::enter()?;
     let typed = Keys::default();
     let r = loop {
