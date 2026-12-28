@@ -30,6 +30,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A table in an answer stays a table in a narrow terminal: text is wrapped inside
+  the cells, and where a row has several lines, the next one is set apart. Only where
+  the columns cannot be narrow enough is it shown as a list. The columns are
+  aligned as the table says (`:--`, `:-:`, `--:`).
+- Tables of commands wrap their column of text in a terminal where they cut it before. Names are not broken.
+  Output into pipes and files is as it was.
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
 - In `autonomous` the agent removes small files that it made itself in this session, and copies a file to a new name in the
