@@ -21,6 +21,7 @@ everything else is.
 | `cargo xtask test-sessions`, `-daemon`, `-attach`, `-background`, `-recovery`, `-remote`, `-platform`, `-operations`, `-dashboard...` | by subject |
 | `cargo xtask lint --target x86_64-pc-windows-gnu` | Windows code, from Linux |
 | `cargo xtask verify` | what must pass before a push |
+| `cargo xtask test-models` | small work with a real model; needs a key and costs money, so only if the person wants it |
 | `cargo xtask package`, `test-install`, `test-npm` | release files, and installing them |
 
 ## Rules

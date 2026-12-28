@@ -44,6 +44,23 @@ target/debug/healix dashboard
 실제 모델을 쓸 때도 `HEALIX_HOME`을 따로 두세요. 새 버전이 데이터베이스를 바꾸면
 옛 버전은 그 데이터베이스를 열지 않습니다.
 
+## 실제 모델로 확인
+
+CI는 정해진 답변만 사용합니다. `cargo xtask test-models`는 실제 모델에 작은 작업 네 가지(찾아보기, 패키지 작성,
+오류 수정, 거절된 뒤 계속하기)를 임시 폴더에서 시키고, 모델의 말이 아니라 남은 파일로 판정합니다.
+
+```sh
+cargo xtask test-models --settings my-settings.json --runs 3 \
+  --compare .harness/evidence/models/0.1.6-deepseek-v4.1-flash-1214.json --out now.json
+```
+
+- 설정에서는 `model`과 `healix.providers`만 사용합니다. 키는 `env:NAME`으로 적으세요. 설정은 임시 폴더에 복사했다가
+  끝나면 지우지만, 명령을 강제로 종료하면 남습니다.
+- 비용이 들고, 모델이 작성한 코드가 이 컴퓨터에서 내 권한으로 실행됩니다. `verify`와 CI에는 들어 있지 않습니다.
+- `--program`으로 이전 릴리스 같은 다른 실행 파일을 지정할 수 있습니다. `python3`이 필요합니다.
+- 모델의 답은 매번 다릅니다. 같은 모델로 여러 번 돌려 비교하고, 실패하면 프로그램 문제로 단정하기 전에
+  이유를 확인하세요. 릴리스별 결과는 `.harness/evidence/models`에 있습니다.
+
 ## 오류 찾기
 
 - `-v`를 붙이면 터미널에 더 자세히, `-vv`는 전부 나옵니다. 데몬은 `$HEALIX_HOME/logs`에

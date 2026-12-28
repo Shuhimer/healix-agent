@@ -1,0 +1,95 @@
+{
+  "program": "healix 0.1.6",
+  "model": "or/deepseek/deepseek-v4.1-flash-1214",
+  "system": "x86_64-linux",
+  "runs": [
+    {
+      "case": "read",
+      "problem": null,
+      "seconds": 4.004769569,
+      "requests": 3,
+      "input": 12259,
+      "cached": 3968,
+      "output": 452,
+      "tokens_per_sec": 419.7237844040602,
+      "asked": 0
+    },
+    {
+      "case": "read",
+      "problem": null,
+      "seconds": 5.406212528,
+      "requests": 4,
+      "input": 16067,
+      "cached": 8192,
+      "output": 344,
+      "tokens_per_sec": 291.5518174563046,
+      "asked": 0
+    },
+    {
+      "case": "create",
+      "problem": null,
+      "seconds": 8.50905728,
+      "requests": 5,
+      "input": 21930,
+      "cached": 11776,
+      "output": 1745,
+      "tokens_per_sec": 360.6826553840144,
+      "asked": 0
+    },
+    {
+      "case": "create",
+      "problem": null,
+      "seconds": 29.031665337,
+      "requests": 14,
+      "input": 85703,
+      "cached": 69120,
+      "output": 5296,
+      "tokens_per_sec": 299.8125319448384,
+      "asked": 0
+    },
+    {
+      "case": "repair",
+      "problem": null,
+      "seconds": 6.406917158,
+      "requests": 6,
+      "input": 27114,
+      "cached": 13056,
+      "output": 777,
+      "tokens_per_sec": 477.21082513014306,
+      "asked": 0
+    },
+    {
+      "case": "repair",
+      "problem": null,
+      "seconds": 7.308328241,
+      "requests": 6,
+      "input": 27238,
+      "cached": 13824,
+      "output": 883,
+      "tokens_per_sec": 503.374336378242,
+      "asked": 0
+    },
+    {
+      "case": "refused",
+      "problem": null,
+      "seconds": 7.808562639,
+      "requests": 5,
+      "input": 20513,
+      "cached": 12160,
+      "output": 759,
+      "tokens_per_sec": 263.6694840945003,
+      "asked": 1
+    },
+    {
+      "case": "refused",
+      "problem": null,
+      "seconds": 5.608017161,
+      "requests": 4,
+      "input": 16432,
+      "cached": 8448,
+      "output": 521,
+      "tokens_per_sec": 261.8955628520192,
+      "asked": 1
+    }
+  ]
+}

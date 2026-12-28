@@ -2455,5 +2455,43 @@
     "evidence": [
       "Linux x86_64: the test fails with the message of macOS before the change and passes after it. 25 daemons killed and started again at once did not show it on Linux"
     ]
+  },
+  {
+    "id": "A-45",
+    "title": "Releases are tried with a real model",
+    "description": "CI has only scripted answers. Commands repeated after a refusal and a wrong speed were found only by using real models.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-40"
+    ],
+    "acceptance": [
+      "One command gives a real model fixed pieces of work and judges the files afterwards, not the words of the model",
+      "The result can be kept and shown beside that of an earlier release",
+      "Nothing of it runs in CI or verify, and no key is written to the result"
+    ],
+    "status": "implemented",
+    "tests": [
+      "xtask/src/models.rs::work_that_was_not_done_fails",
+      "xtask/src/models.rs::a_refusal_is_told_and_not_asked_for_again_and_again",
+      "xtask/src/models.rs::only_what_leads_to_the_model_is_taken_over",
+      "xtask/src/models.rs::runs_are_shown_as_means_beside_earlier_ones"
+    ],
+    "verify": [
+      "cargo test -p xtask models",
+      "cargo xtask test-models --settings FILE"
+    ],
+    "files": [
+      "xtask/src/models.rs"
+    ],
+    "limitations": [
+      "Four small pieces of work; long work, compaction, subagents and MCP servers are not among them",
+      "Settings that were copied stay in the temporary directory if the command is killed",
+      "Needs python3; tried on Linux only"
+    ],
+    "evidence": [
+      "Linux x86_64, 2026-12-28, the released 0.1.6 from npm with deepseek-v4.1-flash-1214 over OpenRouter: all four passed in two runs each (.harness/evidence/models)",
+      "The same with a free model, nemotron-3.5-lightning, only the refused work: one run failed because total.txt was missing or wrong, a second one passed"
+    ]
   }
 ]

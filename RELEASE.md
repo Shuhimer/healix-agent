@@ -10,7 +10,8 @@ For [maintainers](docs/development/maintainers.md).
    `SHA256SUMS`, bills of materials and signed build provenance. Pushing a tag `vX.Y.Z` does the same.
    If there was no macOS machine, run the failed jobs again until there is: CI may go without
    macOS, a release may not, because it needs all files.
-3. Look at the draft: the commit, the files, the checksums, an installation.
+3. Look at the draft: the commit, the files, the checksums, an installation. Try its executable
+   with a real model and compare with the last release ([how](docs/development/README.md#with-a-real-model)).
 4. Publish it. GitHub makes the tag, and the workflow "npm" publishes the
    seven CLI packages of that release, and the SDK when enabled, unchanged. **npm never accepts the same version
    twice, so this cannot be undone.**
