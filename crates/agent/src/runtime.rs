@@ -1,5 +1,6 @@
 //! The agent loop.
 use crate::context::{self, Why};
+use crate::ending::Ending;
 use crate::external::External;
 use crate::grants::Op;
 use crate::made::{Before, Now};
@@ -416,7 +417,8 @@ impl Runtime {
         let mut repeats = Repeats::new(cfg.max_identical_calls);
         // Input that the service had in its cache is no new work.
         let mut fresh = 0;
-        let (mut overflow, mut continued, mut held) = (0, 0, 0);
+        let (mut overflow, mut continued) = (0, 0);
+        let mut end = Ending::default();
         context::begin(s);
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
@@ -427,6 +429,14 @@ impl Runtime {
             (live.plan, live.waited) = (None, Duration::ZERO);
         }
         loop {
+            if std::mem::take(&mut end.over) {
+                let more = !cancel.is_cancelled()
+                    && !s.pause.load(Relaxed)
+                    && self.reached(s, out.steps, fresh, started).is_ok_and(|l| l.is_none());
+                if self.may_end(task, s, &ui, cancel, (&mut repeats, &mut end, &mut out), more).await? {
+                    return Ok(out);
+                }
+            }
             if cancel.is_cancelled() {
                 self.place_images(s)?;
                 out.stop = StopKind::Cancelled;
@@ -438,27 +448,27 @@ impl Runtime {
                 self.checkpoint(s, "paused", out.steps)?;
                 return Ok(out);
             }
-            let limit = if out.steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
-                Some(StopKind::StepBudget)
-            } else if fresh >= cfg.max_turn_tokens || self.over_budget(s)? {
-                Some(StopKind::TokenBudget)
-            } else if started.elapsed().saturating_sub(s.live().waited)
-                >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs))
-            {
-                Some(StopKind::TimeBudget)
-            } else if out.stop == StopKind::Loop {
-                Some(StopKind::Loop)
-            } else {
-                None
-            };
+            let mut limit = self.reached(s, out.steps, fresh, started)?;
+            if out.stop == StopKind::Loop {
+                limit = limit.or(Some(StopKind::Loop));
+            }
+            if limit.is_some() && self.stands(s, &repeats, &mut end, &mut out) {
+                continue;
+            }
             self.checkpoint(s, "model", out.steps)?;
             if limit.is_none() && self.join(task, s, &ui, cancel).await {
                 repeats.news();
+                end.goes_on();
+                end.forget();
             }
             match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
+                Err(e) if self.stands(s, &repeats, &mut end, &mut out) => {
+                    tracing::warn!("no check before the end: {e:#}");
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
             let found = self.subagents.news(s, self.config.agent.max_result_bytes);
@@ -563,7 +573,13 @@ impl Runtime {
                         // With what is known now it may fit as it is.
                         let new = context::refused(self, s, task, &e, fell.load(Relaxed))?;
                         let force = (!new).then_some("");
-                        let done = context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await?;
+                        let done = match context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await {
+                            Err(e) if !cancel.is_cancelled() && self.stands(s, &repeats, &mut end, &mut out) => {
+                                tracing::warn!("no check before the end: {e:#}");
+                                continue;
+                            }
+                            r => r?,
+                        };
                         if done.is_none() && new {
                             continue;
                         }
@@ -580,6 +596,11 @@ impl Runtime {
                     // images: it may be a passing one.
                     let (next, blamed) = if fresh.is_empty() { (older, e.speaks_of_images()) } else { (fresh, true) };
                     if next.is_empty() {
+                        if self.stands(s, &repeats, &mut end, &mut out) {
+                            tracing::warn!("no check before the end: {e}");
+                            ui.event(AgentEvent::TextReset);
+                            continue;
+                        }
                         return Err(e.into());
                     }
                     tracing::warn!("trying again without images: {e}");
@@ -674,39 +695,23 @@ impl Runtime {
             }
             if resp.stop == StopReason::Length && continued < 3 {
                 continued += 1;
+                end.cut(&resp.text);
                 self.sessions.append(&s.id, &Message::notice(CUT))?;
                 continue;
             }
             if calls.is_empty() && resp.stop != StopReason::End {
+                if self.stands(s, &repeats, &mut end, &mut out) {
+                    continue;
+                }
                 // Keep the partial answer, but never release dependent work.
                 out.stop = if resp.stop == StopReason::Refusal { StopKind::Refused } else { StopKind::Incomplete };
                 return Ok(out);
             }
             if calls.is_empty() {
-                // Somebody added something while the last answer was written.
-                if self.join(task, s, &ui, cancel).await {
-                    repeats.news();
-                    continue;
-                }
-                // Or a subagent has finished meanwhile.
-                if self.subagents.has_news(s) {
-                    continue;
-                }
-                if held < 3 {
-                    let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
-                    let role =
-                        self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
-                    let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
-                    let o = self.hooks(s, event, &role, None, input, &ui, cancel).await;
-                    if let Some(why) = o.block {
-                        held += 1;
-                        let m = format!("a hook does not let this turn end yet:\n{why}");
-                        self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
-                        continue;
-                    }
-                }
-                return Ok(out);
+                end.answered(&mut out.text);
+                continue;
             }
+            end.works();
             self.checkpoint(s, "tools", out.steps)?;
             let looping = match self.execute(s, calls, &ui, cancel, &mut repeats).await {
                 Ok(l) => l,
@@ -732,6 +737,76 @@ impl Runtime {
                 out.stop = StopKind::Loop;
             }
         }
+    }
+
+    /// The limit that this turn has reached, except that of going in a circle.
+    fn reached(&self, s: &Session, steps: u32, fresh: u64, started: Instant) -> Result<Option<StopKind>> {
+        let cfg = &self.config.agent;
+        let time = Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs));
+        Ok(if steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
+            Some(StopKind::StepBudget)
+        } else if fresh >= cfg.max_turn_tokens || self.over_budget(s)? {
+            Some(StopKind::TokenBudget)
+        } else if started.elapsed().saturating_sub(s.live().waited) >= time {
+            Some(StopKind::TimeBudget)
+        } else {
+            None
+        })
+    }
+
+    /// Whether a turn that has its answer ends with it. `more`: the model may
+    /// still be asked something.
+    async fn may_end(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+        (repeats, end, out): (&mut Repeats, &mut Ending, &mut TurnOutcome),
+        more: bool,
+    ) -> Result<bool> {
+        let now = self.changed(s, repeats, end);
+        end.accept(&mut out.text, now);
+        // Somebody added something while the last answer was written.
+        if self.join(task, s, ui, cancel).await {
+            repeats.news();
+            end.goes_on();
+            end.forget();
+            return Ok(false);
+        }
+        // Or a subagent has finished meanwhile.
+        if self.subagents.has_news(s) && (!end.stands() || more && end.hears_news(now)) {
+            return Ok(false);
+        }
+        // Before the hooks, which look at the final answer.
+        let check = if more && !end.stands() { self.before_the_end(s, &**ui, now, end) } else { Ok(None) };
+        match check {
+            Ok(Some(m)) => {
+                self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
+                end.ask(&out.text, now);
+                // It is asked to look at the same files again.
+                repeats.news();
+                let message = Said::new("turn.checked").text(self.config.language.interface());
+                ui.event(AgentEvent::Notice { message });
+                return Ok(false);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("no check before the end: {e:#}"),
+        }
+        if end.held < 3 {
+            let input = json!({"stop_hook_active": end.held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
+            let role = self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+            let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
+            let o = self.hooks(s, event, &role, None, input, ui, cancel).await;
+            if let Some(why) = o.block {
+                end.held += 1;
+                end.goes_on();
+                let m = format!("a hook does not let this turn end yet:\n{why}");
+                self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// What a person reads who can simply go on after this limit. Work that

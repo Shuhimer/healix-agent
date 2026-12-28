@@ -2369,6 +2369,7 @@
 "cell.similar" = "similar"
 "cell.acknowledged" = "acknowledged"
 "dash.state.unapproved" = "unapproved"
+"turn.checked" = "Before this work ends, the agent compares it with the request once more."
 "limit.steps" = "This prompt has reached the limit of {n} steps (agent.max_steps). Write \"continue\" to go on from here."
 "limit.tokens" = "This prompt has reached the limit of {n} new tokens (agent.max_turn_tokens). Write \"continue\" to go on from here."
 "limit.seconds" = "This prompt has reached the limit of {n} seconds (agent.max_turn_secs). Write \"continue\" to go on from here."
