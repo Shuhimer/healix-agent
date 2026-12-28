@@ -76,5 +76,45 @@
     "evidence": [
       "The Linux browser check uses Chromium and a temporary mock provider."
     ]
+  },
+  {
+    "id": "D-03",
+    "title": "Recover client activity after a connection loss",
+    "description": "A subscription stopped on the first failed reconnect. The dashboard skipped events and the browser cleared a draft before the server replied.",
+    "phase": 5,
+    "priority": "P1",
+    "dependencies": [
+      "D-02"
+    ],
+    "acceptance": [
+      "Retry only the subscription on the same daemon up to three times between events",
+      "Restore recent dashboard history without applying state changes twice",
+      "Keep the browser draft after rejection or disconnect without resending it"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/tui/tests/dashboard.rs::reconnect_fills_history_without_replaying_changes_over_the_snapshot"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cd sdk && npm test",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "crates/tui/src/sync.rs",
+      "crates/tui/src/model.rs",
+      "web/app.js",
+      "sdk/src/bridge.ts",
+      "sdk/test/compat.mjs",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "Dashboard history is bounded to 2000 rows. Drafts live only in the current session view."
+    ],
+    "evidence": [
+      "Linux: before the fix the dashboard stopped at sequence 4 of 6, the SDK failed on the first unavailable bridge and Chromium lost the draft after rejection.",
+      "Linux: the dashboard preserved sequences 1 through 6 without changing the snapshot. All 13 Node 24 SDK tests passed. Chromium 156 retained the draft after both rejection and disconnection without resubmission."
+    ]
   }
 ]

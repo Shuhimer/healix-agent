@@ -3,6 +3,9 @@
 `healix dashboard` shows the local daemon and all configured remotes. It needs
 40x10 characters or more and no mouse.
 
+After reconnecting, the dashboard fills gaps in recent event history. Each
+host keeps up to 2,000 rows. The new snapshot supplies the current state.
+
 The dashboard loads up to 5,000 tasks per host in pages of summaries. Open a
 task to see its details. Older daemons without paging return up to 500 tasks.
 

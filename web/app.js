@@ -86,6 +86,7 @@ let last = 0,
   failures = 0,
   refresh,
   epoch = 0,
+  delivery = {},
   composing = false;
 const feed = $("feed"),
   scroll = $("scroll"),
@@ -106,7 +107,8 @@ function sync() {
   $("changes").disabled = !online || !sid;
   $("bottom").hidden = !sid;
   draft.disabled = view;
-  $("send").disabled = view || !draft.value.trim() || !!question || waiting.length > 0;
+  draft.readOnly = !!delivery.pending;
+  $("send").disabled = view || !!delivery.pending || !draft.value.trim() || !!question || waiting.length > 0;
   $("stop").hidden = !active || view;
   draft.placeholder = t(active ? "join" : "message");
   $("activity").textContent = t(
@@ -569,7 +571,10 @@ async function attach(id) {
   sid = "";
   question = null;
   waiting = [];
-  if (id !== old) draft.value = "";
+  if (id !== old) {
+    draft.value = "";
+    delivery = {};
+  }
   $("files").close();
   notice();
   drawChoice();
@@ -586,6 +591,7 @@ async function attach(id) {
   });
   if (key !== epoch) return;
   sid = id;
+  if (delivery.uncertain) notice(t("unknown"));
   current = a.session;
   control = a.mode === "interactive";
   active = a.tasks?.length > 0;
@@ -670,11 +676,22 @@ $("compose").onsubmit = guarded(async (e) => {
   e.preventDefault();
   if (!canAct() || composing || $("send").disabled) return;
   const prompt = draft.value.trim();
-  draft.value = "";
+  // Changing sessions discards this object. A late reply cannot clear
+  // the next draft, even after switching back to the same session.
+  const attempt = (delivery = { pending: true });
   notice();
   sync();
   draft.focus();
-  await link.submit({ session: sid, prompt, join: active && hello.capabilities.includes("tasks.join") });
+  try {
+    await link.submit({ session: sid, prompt, join: active && hello.capabilities.includes("tasks.join") });
+    if (attempt === delivery) draft.value = "";
+  } catch (err) {
+    attempt.uncertain = !online;
+    throw err;
+  } finally {
+    attempt.pending = false;
+    if (attempt === delivery) sync();
+  }
 });
 $("stop").onclick = guarded(async () => {
   if (canAct()) await link.call("session.interrupt", { session: sid }, true);

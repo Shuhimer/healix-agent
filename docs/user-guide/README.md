@@ -758,7 +758,9 @@ request appeared. Characters that cannot be seen are shown as `\u{…}`.
 A request with a very long diff can only be approved in the terminal.
 For higher risks type the host name. Use **Changes** to inspect file diffs.
 If disconnected, check the latest result after reconnecting before submitting
-anything again. Unsent drafts are lost on reload. Sign out on shared machines.
+anything again. The browser keeps the draft until the server acknowledges
+it. Switching sessions or reloading discards it. Drafts are never resent
+automatically. Sign out on shared machines.
 A login belongs to one tab and survives a reload. A new tab asks for a new
 code. Signing in there replaces the login of the first tab, which asks for a code
 when it is reloaded or reconnects.
@@ -805,7 +807,8 @@ child server which stops when you close the client. Call
 `client.sessions.resume(id)` to join one. Check `session.readOnly` before
 sending input. Another controller keeps control. `session.interrupt()`
 requests a stop. Read retained events after a saved number with
-`session.events(seq)`. A lost reply can mean that the task already started.
+`session.events(seq)`. A live subscription retries the same daemon up to three
+times between delivered events. It never repeats prompts or decisions. A lost reply can mean that the task already started.
 Check `session.tasks()` before sending anything else.
 
 For images, model selection, single approvals and an MCP tool, see the

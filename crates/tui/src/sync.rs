@@ -76,7 +76,7 @@ pub async fn run(
     let work = async {
         let mut state = link.watch_state();
         let send = |u: Update| tx.send((host.clone(), u));
-        let mut fresh = true;
+        let mut cursor: Option<(String, i64)> = None;
         loop {
             loop {
                 let s = state.borrow_and_update().clone();
@@ -90,6 +90,7 @@ pub async fn run(
             for n in link.take_notices() {
                 send(Update::Notice(n)).await.ok()?;
             }
+            let hello = link.hello();
             let snap = match snapshot(&link).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -99,22 +100,56 @@ pub async fn run(
                 }
             };
             let seq = snap["seq"].as_i64().unwrap_or(0);
-            send(Update::Snapshot(Box::new(link.hello()), snap)).await.ok()?;
+            if link.hello().instance_id != hello.instance_id {
+                continue;
+            }
+            let link_instance = hello.instance_id.clone();
+            let server = hello.server_id.clone();
+            let after = cursor.as_ref().filter(|(id, _)| *id == server).map(|(_, n)| *n);
+            send(Update::Snapshot(Box::new(hello), snap)).await.ok()?;
             // Text of conversations and command output stay where they are.
             let f = Filter { exclude: vec!["message.delta".into(), "tool.output".into()], ..Default::default() };
-            if std::mem::take(&mut fresh)
-                && let Ok(v) = link.get("event.query", json!({"filter": f, "before": seq + 1, "limit": 200})).await
-            {
-                send(Update::History(serde_json::from_value(v).unwrap_or_default())).await.ok()?;
+            let mut start = seq;
+            if after != Some(seq) {
+                let history = Filter {
+                    exclude: vec!["message.delta".into(), "tool.output".into(), "usage".into()],
+                    ..Default::default()
+                };
+                let limit = after.map_or(200, |n| (seq - n).clamp(1, crate::model::EVENTS as i64));
+                let query = json!({"filter": history, "before": seq.saturating_add(1), "limit": limit});
+                match link.get("event.query", query).await {
+                    Ok(v) => {
+                        if link.hello().instance_id != link_instance {
+                            continue;
+                        }
+                        send(Update::History(serde_json::from_value(v).unwrap_or_default())).await.ok()?;
+                    }
+                    Err(e) => {
+                        // A large history reply may not fit in a frame. The
+                        // feed can still deliver those events one at a time.
+                        start = after.unwrap_or(seq).min(seq);
+                        send(Update::Problem(e.message)).await.ok()?;
+                    }
+                }
             }
-            let mut feed = link.feed(f, seq);
+            cursor = Some((server, start));
+            let mut feed = link.feed(f, start);
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + refresh, refresh);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut n = 0;
             loop {
                 tokio::select! {
                     f = feed.recv() => match f {
-                        Some(Feed::Event(e)) => send(Update::Event(e)).await.ok()?,
+                        Some(Feed::Event(e)) => {
+                            if let Some((_, n)) = &mut cursor {
+                                *n = (*n).max(e.seq);
+                            }
+                            if e.seq > 0 && e.seq <= seq {
+                                send(Update::History(vec![e])).await.ok()?;
+                            } else {
+                                send(Update::Event(e)).await.ok()?;
+                            }
+                        }
                         Some(Feed::Interrupted(_)) => {}
                         Some(Feed::Resumed | Feed::Ended(_)) | None => break,
                     },

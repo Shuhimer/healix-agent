@@ -189,7 +189,16 @@ impl Host {
             }
             Update::Snapshot(h, v) => self.snapshot(*h, v),
             Update::Event(e) => self.event(e),
-            Update::History(v) => self.older(v),
+            Update::History(v) => {
+                // The snapshot already includes the effects of these events.
+                let mut last = self.events.iter().rev().find(|r| r.seq > 0).map_or(0, |r| r.seq);
+                for e in v {
+                    if e.seq > last && e.kind != "usage" {
+                        last = e.seq;
+                        self.keep(row(&e));
+                    }
+                }
+            }
             Update::Resources(v) => self.sample(v),
             Update::Notice(m) => {
                 let e = Row {

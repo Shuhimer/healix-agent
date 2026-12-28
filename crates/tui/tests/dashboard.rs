@@ -949,3 +949,32 @@ fn a_request_names_the_words_of_the_agent() {
         assert!(ours.contains(&*lang.t("dash.col.reason")), "{s}");
     }
 }
+
+#[test]
+fn reconnect_fills_history_without_replaying_changes_over_the_snapshot() {
+    let mut ui = ui(&["local"]);
+    let history = |ids: &[i64]| {
+        Update::History(
+            ids.iter()
+                .map(|&seq| {
+                    let Update::Event(e) = event(seq, "session.deleted", "s", json!({"id":"s"})) else {
+                        unreachable!()
+                    };
+                    e
+                })
+                .collect(),
+        )
+    };
+    live(&mut ui, "local", "srv", json!({"seq":3}));
+    ui.update("local", history(&[1, 2, 3]));
+    ui.update("local", event(4, "task.completed", "s", json!({})));
+    live(&mut ui, "local", "srv", json!({"seq":6, "sessions":[session("s","latest","idle")]}));
+    ui.update("local", history(&[4, 5, 6]));
+    ui.update("local", history(&[5, 6]));
+    let h = &ui.hosts[0];
+    assert_eq!(h.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(h.count(Kind::Session, |_| true), 1);
+    live(&mut ui, "local", "other", json!({"seq":1}));
+    ui.update("local", history(&[1]));
+    assert_eq!(ui.hosts[0].events.len(), 1);
+}
