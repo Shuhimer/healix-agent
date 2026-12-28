@@ -131,7 +131,8 @@ impl Acc {
     fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
             let msg = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
-            return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg).into()));
+            let msg = healix_core::redact::redact(&msg);
+            return Err(ProviderError::Unavailable(crate::reason::told(&msg, e).into()));
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);

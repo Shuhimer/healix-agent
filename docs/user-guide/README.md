@@ -578,6 +578,14 @@ here as it is written. [All fields](configuration.md#subagents)
 The agent hears the result of a subagent when it has finished, or with your next
 prompt. It is treated as data, not as instructions.
 
+For work that must not change anything, such as a review, the agent can start a subagent
+that only reads. It and those that it starts then cannot change files or systems, whatever the task
+says, also after a restart. Nobody can raise its permission later. As with any `read_only` session it
+can still leave notes: a memory, a message to you, an incident, or a monitor that only looks.
+
+`healix agent list` shows the subagents. `healix agent show ID` and `healix agent cancel ID` take the
+whole ID or the end of it, at least four characters. If several end so, none is chosen.
+
 ## How files are changed
 
 A file keeps its encoding (UTF-8, UTF-16, CP949 …), byte order mark, line ends and

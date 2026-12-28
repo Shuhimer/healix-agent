@@ -1857,5 +1857,61 @@
       "The stored call of 8,563 bytes that had asked was judged again with the new code and the same rule: allowed",
       "A review found that mkdir -p a/../b made a outside the workspace unasked; the three tests that were added for its findings failed before the correction and pass now"
     ]
+  },
+  {
+    "id": "A-31",
+    "title": "Subagents that only read, and reports that say what happened",
+    "description": "Findings 7 to 12 of a trial of 0.1.5 with a real model: ids of subagents, reading only, reasons of provider errors, repetitions in the summary and rounded figures.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "What healix agent list shows works with show and cancel, and an end that several share is refused",
+      "A process tool that gets the id of a subagent of this session names agent_status and tells nothing of others",
+      "A subagent started with read_only stays at the read_only profile after messages, planning, raised levels, forks and restarts, nor do those below it",
+      "The reason behind a passed on provider error is shown short and without keys and known forms of account ids, and does not change how an error that has a message is treated",
+      "The record in a summary says equal operations once with their number and keeps interrupted ones apart",
+      "healix usage rounds its table and not its JSON"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/plan.rs::a_subagent_is_found_by_the_end_of_its_id",
+      "crates/server/tests/plan.rs::nobody_widens_a_subagent_that_only_reads",
+      "crates/server/tests/plan.rs::a_subagent_that_only_reads_does_so_after_a_restart_of_the_daemon",
+      "crates/agent/tests/plan.rs::a_child_that_only_reads_changes_nothing_whatever_happens_above_it",
+      "crates/agent/tests/plan.rs::read_only_takes_away_and_never_gives",
+      "crates/agent/tests/named.rs::a_subagent_taken_for_a_process_is_named_as_one",
+      "crates/agent/tests/loop.rs::the_record_of_the_state_says_the_same_once",
+      "crates/providers/tests/wire.rs::the_reason_behind_a_service_is_told",
+      "crates/providers/tests/wire.rs::a_reason_shows_neither_keys_nor_accounts_and_stays_short",
+      "crates/providers/tests/wire.rs::a_reason_does_not_change_what_kind_of_error_it_is"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo test -p healix-providers",
+      "cargo test -p healix-agent",
+      "cargo test -p healix-server",
+      "cargo test -p healix-tui",
+      "cargo test -p healix"
+    ],
+    "files": [
+      "crates/agent/src/subagent.rs",
+      "crates/agent/src/session.rs",
+      "crates/agent/src/context.rs",
+      "crates/providers/src/reason.rs",
+      "crates/app/src/view.rs",
+      "docs/adr/0072-subagents-that-only-read.md"
+    ],
+    "limitations": [
+      "Scripted model and a loopback HTTP server only. No live provider was asked",
+      "The model has to choose read_only itself",
+      "Reasons are taken from HTTP errors and Chat Completions streams, not from streams of the Responses and Messages APIs"
+    ],
+    "evidence": [
+      "Linux before the change: the new tests failed, those for read_only because agent_spawn did not know it",
+      "Linux after the change: the tests of healix-providers, healix-agent, healix-server, healix-tui, healix-core and healix passed"
+    ]
   }
 ]

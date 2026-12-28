@@ -268,6 +268,10 @@ pub fn severity(s: &str) -> String {
 }
 pub fn short(id: &Value) -> String {
     let s = id.as_str().unwrap_or("-");
+    // One such as `agent_1552fb` is short as it is.
+    if s.len() <= 12 {
+        return s.into();
+    }
     // The last characters of a time-ordered id are the random ones.
     s.char_indices().rev().nth(7).map_or(s, |(i, _)| &s[i..]).into()
 }
@@ -688,6 +692,11 @@ fn when(s: &str) -> String {
     }
 }
 
+/// A measured number, with so many digits after the point.
+fn rounded(v: &Value, digits: usize) -> String {
+    v.as_f64().map_or_else(|| cell(v), |n| format!("{n:.digits$}"))
+}
+
 /// A table of the listed keys, for simple lists.
 pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
     let r = rows(v, |x| {
@@ -699,6 +708,8 @@ pub fn list(v: &Value, cols: &[(&str, &str)]) -> String {
                 "when" => when(&cell(&x[*k])),
                 "severity" => severity(x[*k].as_str().unwrap_or("-")),
                 k if k.ends_with("_at") || k == "at" || k == "next_run" || k == "last_run" => ago(&x[k]),
+                "latency_ms" => rounded(&x[*k], 0),
+                "tokens_per_sec" => rounded(&x[*k], 1),
                 "interval_secs" => x[*k].as_u64().map_or("-".into(), |n| format!("{n}s")),
                 k => cell(k.split('.').fold(x, |v, k| &v[k])),
             })
@@ -734,5 +745,20 @@ mod tests {
         assert_eq!(col(l[1]), col(l[2]));
         assert!(!t.contains('\u{1b}') && !t.contains('\u{8}') && t.contains("ab"));
         assert!(table(&["A", "B"], &[vec!["x".repeat(100), "y".into()]], 40).lines().all(|l| text::width(l) <= 40));
+    }
+
+    #[test]
+    fn a_short_id_is_shown_whole() {
+        let v = json!([{"id": "agent_1552fb"}, {"id": "proc_12"}, {"id": "task_19a2b3c4d5e6f7"}]);
+        let t = list(&v, &[("id", "ID")]);
+        assert_eq!(t.lines().skip(1).map(str::trim).collect::<Vec<_>>(), ["agent_1552fb", "proc_12", "c4d5e6f7"]);
+    }
+
+    #[test]
+    fn measured_numbers_are_rounded() {
+        let v = json!([{"latency_ms": 2687.6761370093, "tokens_per_sec": 41.25839}, {"latency_ms": 12, "tokens_per_sec": 0.5}, {}]);
+        let t = list(&v, &[("latency_ms", "LATENCY MS"), ("tokens_per_sec", "TOKENS/S")]);
+        let rows: Vec<Vec<&str>> = t.lines().skip(1).map(|l| l.split_whitespace().collect()).collect();
+        assert_eq!(rows, [["2688", "41.3"], ["12", "0.5"], ["-", "-"]]);
     }
 }

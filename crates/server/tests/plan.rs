@@ -771,3 +771,90 @@ async fn planning_and_a_restart_leave_the_tools_as_they_were() {
     done(&c, &c.sid, "hello").await;
     assert_eq!(tools().await, loaded);
 }
+
+/// A finished subagent that was started to only read, for prompts of its own.
+async fn with_reader() -> (Case, String) {
+    let c = Case::with(
+        json!([
+            {"when": "CHILD", "text": "ok"},
+            {"when": "write", "step": 0, "tool_calls": [call("write", json!({"path": "g.txt", "content": "x"}))]},
+            {"when": "parent", "step": 0, "tool_calls": [call("agent_spawn", json!({"task": "CHILD", "wait": true, "read_only": true}))]},
+            {"text": "said: {{last}}"}
+        ]),
+        |c| (c.policy.profile, c.policy.daemon_profile) = (Profile::Autonomous, Profile::Autonomous),
+    )
+    .await;
+    let t = c.submit("parent").await;
+    until(&c.l, &t, &["completed"]).await;
+    let a = get(&c.l, "agent.list", json!({})).await[0].clone();
+    (c, a["session"].as_str().unwrap().into())
+}
+
+#[tokio::test]
+async fn nobody_widens_a_subagent_that_only_reads() {
+    let (c, child) = with_reader().await;
+    let widen = [
+        json!({"permission": "autonomous"}),
+        json!({"permission": "interactive", "accept_edits": true}),
+        json!({"accept_edits": true}),
+    ];
+    for restarted in [false, true] {
+        for mut p in widen.clone() {
+            (p["session"], p["title"]) = (json!(child), json!("changed"));
+            let e = c.l.act("session.update", p).await.unwrap_err();
+            assert!(e.message.contains("only to read"), "{}", e.message);
+        }
+        let v = get(&c.l, "session.get", json!({"session": child})).await;
+        assert!(v["permission"] == "read_only" && v["title"] != "changed", "refused as a whole: {v}");
+        // What does not widen it still works.
+        act(&c.l, "session.update", json!({"session": child, "permission": "read_only"})).await;
+        c.set(json!({"planning": true})).await;
+        c.set(json!({"permission": "autonomous"})).await;
+        act(&c.l, "session.update", json!({"session": child, "planning": false})).await;
+        done(&c, &child, "write").await;
+        let copy = id(&act(&c.l, "session.fork", json!({"session": child})).await);
+        done(&c, &copy, "write").await;
+        assert!(!c.wrote(), "{restarted}");
+        if !restarted {
+            act(&c.l, "session.restart", json!({"session": child})).await;
+            done(&c, &child, "write").await;
+            assert!(!c.wrote());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_that_only_reads_does_so_after_a_restart_of_the_daemon() {
+    let (c, child) = with_reader().await;
+    c.s.shutdown().await;
+    drop(c.l);
+    let s = c.h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let c = Case { h: c.h, s, l, sid: c.sid };
+    done(&c, &child, "write").await;
+    let e = c.l.act("session.update", json!({"session": child, "permission": "autonomous"})).await.unwrap_err();
+    assert!(e.message.contains("only to read"), "{}", e.message);
+    done(&c, &child, "write").await;
+    assert!(!c.wrote());
+    done(&c, &c.sid.clone(), "write").await;
+    assert!(c.wrote(), "its session may");
+}
+
+#[tokio::test]
+async fn a_subagent_is_found_by_the_end_of_its_id() {
+    let (c, child) = with_subagent().await;
+    let all = get(&c.l, "agent.list", json!({})).await;
+    let agent = all.as_array().unwrap().iter().find(|a| a["session"] == child.as_str()).unwrap()["id"].clone();
+    let agent = agent.as_str().unwrap();
+    // As `healix agent list` of earlier versions shows it, and shorter.
+    for part in [&agent[agent.len() - 8..], &agent[agent.len() - 6..], agent] {
+        let v = get(&c.l, "agent.get", json!({"id": part})).await;
+        assert_eq!((&v["id"], &v["session"]), (&json!(agent), &json!(child)));
+        act(&c.l, "agent.cancel", json!({"id": part})).await;
+    }
+    for part in ["", &agent[agent.len() - 3..], "nothing"] {
+        for r in [c.l.get("agent.get", json!({"id": part})).await, c.l.act("agent.cancel", json!({"id": part})).await] {
+            assert!(r.unwrap_err().message.contains("no such subagent"), "{part:?}");
+        }
+    }
+}

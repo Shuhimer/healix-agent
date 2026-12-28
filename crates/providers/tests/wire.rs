@@ -553,3 +553,103 @@ async fn the_names_of_calls_that_were_cut_off_are_kept() {
         assert_eq!(r.dropped, ["write"], "{kind:?}");
     }
 }
+
+/// An error as OpenRouter passes it on: the reason is in `raw`.
+fn passed_on(message: &str, raw: Value) -> Value {
+    json!({"error": {"message": message, "code": 503, "metadata": {"raw": raw, "provider_name": "Nvidia", "is_byok": false}},
+           "user_id": "user_2zQxAbCdEfGhIjKlMn"})
+}
+
+async fn failed(status: u16, ctype: &'static str, body: String) -> ProviderError {
+    let (url, _) = serve(vec![(status, ctype, body)]).await;
+    let p = create("x", &cfg(ProviderKind::OpenaiCompatible, &url)).unwrap();
+    p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn the_reason_behind_a_service_is_told() {
+    const WHY: &str = "content safety screening is temporarily unavailable";
+    let inner = json!({"error": {"message": WHY}});
+    for raw in [json!(inner.to_string()), inner, json!(WHY), json!(format!("{{\"detail\": \"{WHY}\"}}"))] {
+        let v = passed_on("Provider returned error", raw.clone());
+        let http = failed(503, "application/json", v.to_string()).await;
+        // The same with an answer that has begun.
+        let begun = json!({"choices": [{"delta": {"content": "par"}}]});
+        let stream = failed(200, "text/event-stream", format!("data: {begun}\n\ndata: {v}\n\n")).await;
+        for e in [http, stream] {
+            assert!(matches!(e, ProviderError::Unavailable(_)), "{e:?}");
+            let t = e.to_string();
+            assert!(t.contains("Provider returned error") && t.contains(WHY), "{raw}: {t}");
+            assert!(!t.contains("user_2z") && !t.contains("Nvidia") && !t.contains("is_byok"), "{t}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reason_shows_neither_keys_nor_accounts_and_stays_short() {
+    let key = "sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789";
+    let raw = format!(
+        "bad\u{1b}[31m key {key}\r\n\u{7}\u{202e}for user_2zQxAbCdEfGhIjKlMn of org-a1B2c3D4e5F6, account_id: 99887766, \
+         user_message_too_long {}",
+        "가".repeat(5000)
+    );
+    let e = failed(502, "application/json", passed_on("Provider returned error", json!(raw)).to_string()).await;
+    let t = e.to_string();
+    for hidden in ["abcdefghijkl", "user_2z", "a1B2c3", "99887766", "\u{1b}", "\n", "\r", "\u{7}", "\u{202e}"] {
+        assert!(!t.contains(hidden), "{hidden:?}: {t}");
+    }
+    assert!(t.contains("bad key") && t.contains("user_message_too_long"), "{t}");
+    assert!(t.chars().count() < 500, "{}", t.chars().count());
+
+    // Nothing is told of a body that nobody understands but that it is there.
+    for raw in
+        [json!({"user_id": "u-77"}), json!("{\"user_id\": \"u-77\", \"mess"), json!("<html>u-77"), json!(7), json!("")]
+    {
+        let e = failed(502, "application/json", passed_on("Provider returned error", raw).to_string()).await;
+        assert_eq!(e.to_string(), "provider unavailable: HTTP 502: Provider returned error");
+    }
+    // The text of the service itself, and a body or an event without one.
+    let own = json!({"error": {"message": "Rate limit reached in organization org-a1B2c3D4e5F6 on tokens"}});
+    let whole = json!({"code": 1, "user_id": "u-77"});
+    let event = json!({"error": {"code": 502, "metadata": {"raw": "no route", "user_id": "u-77"}}});
+    for (status, ctype, body) in [
+        (429, "application/json", own.to_string()),
+        (500, "application/json", whole.to_string()),
+        (200, "text/event-stream", format!("data: {event}\n\n")),
+    ] {
+        let t = failed(status, ctype, body).await.to_string();
+        assert!(!t.contains("a1B2c3") && !t.contains("u-77"), "{t}");
+    }
+}
+
+#[tokio::test]
+async fn a_reason_does_not_change_what_kind_of_error_it_is() {
+    // Words that decide something where they are the text of the service itself.
+    let raws = [
+        "This model's maximum context length is 8192 tokens, prompt is too long",
+        "image input is not supported by this model",
+        "rate limit exceeded, invalid key",
+    ];
+    for status in [400, 401, 402, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504] {
+        for message in ["Provider returned error", "maximum context length is 4096 tokens", "image is not supported"] {
+            let before = json!({"error": {"message": message}}).to_string();
+            let before = failed(status, "application/json", before).await;
+            for raw in raws {
+                let after = passed_on(message, json!({"error": {"message": raw}})).to_string();
+                let after = failed(status, "application/json", after).await;
+                assert!(after.to_string().contains(raw), "{after}");
+                assert_eq!(std::mem::discriminant(&before), std::mem::discriminant(&after), "{status} {message} {raw}");
+                let of = |e: &ProviderError| {
+                    let images = (e.may_be_images(), e.speaks_of_images());
+                    (e.retryable(), e.try_fallback(), e.retry_after(), e.window(), images)
+                };
+                assert_eq!(of(&before), of(&after), "{status} {message} {raw}");
+            }
+        }
+    }
+    for raw in raws {
+        let v = passed_on("Provider returned error", json!(raw));
+        let e = failed(200, "text/event-stream", format!("data: {v}\n\n")).await;
+        assert!(matches!(e, ProviderError::Unavailable(_)) && !e.speaks_of_images(), "{e:?}");
+    }
+}

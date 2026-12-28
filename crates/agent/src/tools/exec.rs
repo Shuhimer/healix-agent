@@ -334,7 +334,10 @@ pub fn tools() -> Vec<Tool> {
             .assess(|a, c| of_process(a, c, "status of", Risk::R0))
             .run(|a, c| async move {
                 Ok(match opt(&a, "id") {
-                    Some(id) => ToolOutput::json(&c.rt.procs.status(id)?),
+                    Some(id) => {
+                        super::agent::no_process(&c, id)?;
+                        ToolOutput::json(&c.rt.procs.status(id)?)
+                    }
                     None => {
                         let all = c.rt.procs.list();
                         ToolOutput::json(&all.into_iter().filter(|p| is_own(&c, &p.owner)).collect::<Vec<_>>())
@@ -351,6 +354,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| of_process(a, c, "output of", Risk::R0))
         .run(|a, c| async move {
             let (id, since) = (s(&a, "id"), a["since"].as_u64().unwrap_or(0));
+            super::agent::no_process(&c, id)?;
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
             loop {
                 let (t, next) = c.rt.procs.output(id, since)?;
@@ -368,7 +372,10 @@ pub fn tools() -> Vec<Tool> {
             .core()
             .output("JSON")
             .assess(|a, c| of_process(a, c, "stop", Risk::R1).mutating(true))
-            .run(|a, c| async move { Ok(ToolOutput::json(&c.rt.procs.stop(s(&a, "id")).await?)) }),
+            .run(|a, c| async move {
+                super::agent::no_process(&c, s(&a, "id"))?;
+                Ok(ToolOutput::json(&c.rt.procs.stop(s(&a, "id")).await?))
+            }),
         Tool::new(
             "execution", "terminal", "Run a program that needs a terminal, sending it the given input. Returns the screen text.",
             json!({"program": {"type": "string", "minLength": 1}, "args?": args, "input?": {"type": "string"}, "cwd?": cwd, "timeout_secs?": timeout}),

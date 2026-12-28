@@ -3,6 +3,7 @@ mod anthropic;
 mod gate;
 mod mock;
 mod openai;
+mod reason;
 mod replay;
 mod responses;
 mod router;

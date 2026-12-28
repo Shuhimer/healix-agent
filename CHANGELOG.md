@@ -24,6 +24,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   details, changes, approvals and manual control transfer.
 - The end of a task names unfinished steps and requests that still wait for approval: in `healix run`, `task show`,
   `task wait`, notifications, hooks and `--json` (`unfinished_steps`, `open_approvals`).
+- The agent can start a subagent that only reads (`read_only` of `agent_spawn`). It and those below it cannot change files or
+  systems, also after a restart, and nobody can raise their permission later. Subagents of older sessions that were created
+  read-only count as such.
 
 ### Changed
 
@@ -50,6 +53,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `cd` to a relative directory asks if `CDPATH` is set.
 - Brief contention when recording model usage no longer discards a completed
   answer on the first SQLite busy timeout.
+- `healix agent show` and `healix agent cancel` accept what `healix agent list` shows: the whole ID or a unique end of it.
+- A model that asks the process tools about one of its subagents is told to use `agent_status`.
+- Errors that a service such as OpenRouter only passes on show the reason behind them, shortened and without keys and
+  known forms of account IDs.
+- The record in the summary of a shortened conversation names equal changes and failures once, with their number.
+  Interrupted ones stay apart.
+- `healix usage` rounds latency and tokens per second in its table.
 
 ## [0.1.5] - 2026-12-26
 

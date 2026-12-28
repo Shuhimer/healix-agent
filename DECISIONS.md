@@ -79,3 +79,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0069 | [An optional authenticated transport for the session protocol](docs/adr/0069-browser-transport.md) |
 | 0070 | [One session server per browser](docs/adr/0070-local-browser-client.md) |
 | 0071 | [Work that nobody watches](docs/adr/0071-work-that-nobody-watches.md) |
+| 0072 | [Subagents that only read](docs/adr/0072-subagents-that-only-read.md) |

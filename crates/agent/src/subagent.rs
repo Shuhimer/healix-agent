@@ -5,6 +5,7 @@ use crate::session::Session;
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use healix_core::i18n::Said;
 use healix_core::now;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,6 +23,9 @@ pub struct AgentStatus {
     pub parent: String,
     pub depth: u8,
     pub role: String,
+    /// It was started to only read, and never does more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     pub task: String,
     /// `running`, `completed`, `failed` or `cancelled`.
     pub state: String,
@@ -34,6 +38,33 @@ pub struct AgentStatus {
     pub tokens: u64,
     pub started_at: String,
     pub updated_at: String,
+}
+
+/// What is to be started.
+pub struct Who<'a> {
+    /// Name of a definition.
+    pub agent: Option<&'a str>,
+    /// What it is called without one.
+    pub role: &'a str,
+    /// It never changes anything, whatever happens to its parent.
+    pub read_only: bool,
+}
+impl<'a> From<(Option<&'a str>, &'a str)> for Who<'a> {
+    fn from((agent, role): (Option<&'a str>, &'a str)) -> Self {
+        Self { agent, role, read_only: false }
+    }
+}
+
+/// The one of these ids that is meant, by all of it or by its end.
+fn pick<'a>(ids: impl Iterator<Item = &'a String> + Clone, id: &str) -> Result<String> {
+    let mut found = ids.clone().filter(|i| *i == id);
+    let mut ends = ids.filter(|i| id.len() >= 4 && i.ends_with(id));
+    match (found.next().or_else(|| ends.next()), ends.next()) {
+        (Some(i), _) if i == id => Ok(i.clone()),
+        (Some(i), None) => Ok(i.clone()),
+        (None, _) => bail!(Said::new("e.no_such_subagent")),
+        _ => bail!(Said::new("e.matches_several_subagents").with("id", format!("{id:?}"))),
+    }
 }
 
 /// Finished subagents remembered for display.
@@ -137,10 +168,11 @@ impl Subagents {
         rt: &Arc<Runtime>,
         parent: &Session,
         ui: Arc<dyn Ui>,
-        (agent, role): (Option<&str>, &str),
+        who: impl Into<Who<'_>>,
         task: &str,
         parent_cancel: &CancellationToken,
     ) -> Result<(AgentStatus, Vec<String>)> {
+        let Who { agent, role, read_only } = who.into();
         // What follows has to see the others that begin at the same time.
         let described = match agent {
             Some(name) => Some(crate::agents::named(rt, &parent.workspace, name).await?),
@@ -153,7 +185,7 @@ impl Subagents {
         let _begin = self.begin.lock().unwrap_or_else(|e| e.into_inner());
         self.room(rt, &root)?;
         // Of a parent that plans, the child stays read-only for good.
-        let given = Given::new(rt, parent, described.as_ref())?;
+        let given = Given::new(rt, parent, described.as_ref(), read_only)?;
         let info = rt.sessions.create_with(crate::session::NewSession {
             kind: "subagent".into(),
             workspace: parent.workspace.clone(),
@@ -175,6 +207,7 @@ impl Subagents {
             parent: parent.id.clone(),
             depth: session.depth,
             role: agent.unwrap_or(role).into(),
+            read_only: info.only_reads(),
             task: task.into(),
             state: "running".into(),
             started_at: now(),
@@ -388,7 +421,7 @@ impl Subagents {
             return Ok(c.status.clone());
         }
         if c.status.limit_kind.is_some() {
-            bail!(healix_core::i18n::Said::new("e.child_limit"));
+            bail!(Said::new("e.child_limit"));
         }
         if c.cancel.is_cancelled() {
             bail!("subagent {id} was cancelled");
@@ -415,6 +448,11 @@ impl Subagents {
         self.map().values().map(|c| c.status.clone()).collect()
     }
 
+    /// The whole id of the one that a person means, who may give the end of it.
+    pub fn find(&self, id: &str) -> Result<String> {
+        pick(self.map().keys(), id)
+    }
+
     pub fn cancel(&self, id: &str) -> Result<()> {
         match self.map().get(id) {
             Some(c) => c.cancel.cancel(),
@@ -433,5 +471,26 @@ impl Subagents {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_of_an_id_is_enough_if_only_one_has_it() {
+        let ids = ["agent_1552fb", "agent_9952fb", "agent_aaaaaa"].map(String::from);
+        let find = |id: &str| pick(ids.iter(), id).map_err(|e| e.to_string());
+        for id in ["agent_1552fb", "t_1552fb", "1552fb", "552fb"] {
+            assert_eq!(find(id).unwrap(), "agent_1552fb", "{id}");
+        }
+        assert!(find("52fb").unwrap_err().contains("several"));
+        for id in ["", "aaa", "agent", "1552f"] {
+            assert_eq!(find(id).unwrap_err(), "no such subagent", "{id}");
+        }
+        // All of one is no doubt, whatever else ends so.
+        let ids = ["x_agent_1", "agent_1"].map(String::from);
+        assert_eq!(pick(ids.iter(), "agent_1").unwrap(), "agent_1");
     }
 }

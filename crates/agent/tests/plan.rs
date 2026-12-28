@@ -506,3 +506,86 @@ async fn a_child_cannot_be_restarted_by_its_parent_after_a_limit() {
     assert_eq!(result.state, "failed");
     assert!(e.rt.subagents.message(&e.rt, &e.s, e.ui.clone(), &child.id, "repeat").is_err());
 }
+
+#[tokio::test]
+async fn a_child_that_only_reads_changes_nothing_whatever_happens_above_it() {
+    let spawn =
+        |task: &str, read_only: bool| call("agent_spawn", json!({"task": task, "wait": true, "read_only": read_only}));
+    let run = call("shell", json!({"command": "echo x > c"}));
+    let e = env(
+        json!([
+            {"when": "grandchild", "step": 0, "tool_calls": [write("a")]},
+            {"when": "grandchild", "text": "ok"},
+            // Its task and it itself may say what they want.
+            {"when": "child", "step": 0, "tool_calls": [call("read", json!({"path": "there"})), spawn("grandchild", false), write("b"), run]},
+            {"when": "child", "text": "ok"},
+            {"when": "parent", "step": 0, "tool_calls": [spawn("child", true)]},
+            {"text": "ok"}
+        ]),
+        |c| c.policy.profile = Profile::Autonomous,
+    );
+    std::fs::write(e.dir.path().join("작업 공간/there"), "seen").unwrap();
+    let nothing = |when: &str| {
+        assert!(!e.there("a") && !e.there("b") && !e.there("c"), "{when}");
+        assert!(e.ui.asked.lock().unwrap().is_empty(), "{when}: nobody is asked for what cannot be");
+    };
+    e.turn("parent").await;
+    nothing("at first");
+    let list = e.rt.subagents.list();
+    let of = |depth: u8| list.iter().find(|a| a.depth == depth).unwrap().clone();
+    let (child, grandchild) = (of(1), of(2));
+    let t = e.told(&child.session);
+    assert!(t.contains("seen") && t.contains("the read-only profile allows no changes"), "{t}");
+    assert_eq!(json!(child)["read_only"], true);
+
+    let both = async |when: &str| {
+        e.message(&child.id, "child").await;
+        e.message(&grandchild.id, "grandchild").await;
+        nothing(when);
+    };
+    both("told to go on").await;
+    e.plan();
+    both("its session plans").await;
+    e.s.live().planning.store(false, SeqCst);
+    e.s.live().accept_edits = true;
+    both("a plan was agreed to, with edits").await;
+    // As somebody who changes the level of the child itself while it works.
+    let open = e.rt.subagents.session(&child.session).unwrap();
+    open.live().permission = Some(Profile::Autonomous);
+    open.live().accept_edits = true;
+    both("its own level was raised").await;
+    assert_eq!((open.permission(), open.permission_after()), (Profile::ReadOnly, Profile::ReadOnly));
+
+    // What is stored says it too, for the time after a restart.
+    let mut info = e.rt.sessions.get(&child.session).unwrap();
+    info.profile = Profile::Autonomous;
+    assert_eq!(e.rt.open(&info).unwrap().permission(), Profile::ReadOnly);
+    let copy = e.rt.sessions.branch(&child.session, None, true, false).unwrap();
+    assert_eq!(e.rt.open(&copy).unwrap().permission(), Profile::ReadOnly);
+}
+
+#[tokio::test]
+async fn read_only_takes_away_and_never_gives() {
+    let spawn =
+        |task: &str, read_only: Value| call("agent_spawn", json!({"task": task, "wait": true, "read_only": read_only}));
+    let e = env(
+        json!([
+            {"when": "child", "step": 0, "tool_calls": [write("a")]},
+            {"when": "child", "text": "ok"},
+            {"when": "free", "step": 0, "tool_calls": [spawn("child", json!(false))]},
+            {"when": "words", "step": 0, "tool_calls": [spawn("child", json!("yes"))]},
+            {"text": "{{last}}"}
+        ]),
+        |c| c.policy.profile = Profile::ReadOnly,
+    );
+    e.turn("free").await;
+    assert!(!e.there("a"), "its parent only reads");
+    assert_eq!(e.rt.subagents.list().len(), 1);
+    // Something else than yes or no does not start one that may do more.
+    let o = e.turn("words").await;
+    assert!(o.text.contains("Invalid arguments") && e.rt.subagents.list().len() == 1, "{}", o.text);
+    // It was not asked to only read, so it follows its parent as before.
+    e.s.live().permission = Some(Profile::Autonomous);
+    e.turn("free").await;
+    assert!(e.there("a"));
+}

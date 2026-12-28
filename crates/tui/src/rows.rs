@@ -478,8 +478,11 @@ pub fn session_name(h: &Host, id: &str) -> String {
     h.get(Kind::Session, id)
         .map_or_else(|| if id.is_empty() { "-".into() } else { short(id) }, |s| title(Kind::Session, s))
 }
-/// The distinguishing end of an identifier.
+/// The distinguishing end of an identifier, unless it is short as it is.
 pub fn short(id: &str) -> String {
+    if id.len() <= 12 {
+        return id.into();
+    }
     let from = id.len().saturating_sub(8);
     if id.is_char_boundary(from) { id[from..].into() } else { id.into() }
 }

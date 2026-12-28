@@ -249,6 +249,7 @@ impl Runtime {
             activated: self.sessions.loaded(&info.id)?,
             seen: self.sessions.seen(&info.id)?,
             auto_edits: self.config.policy.auto_accept_edits,
+            only_reads: info.only_reads(),
             ..Default::default()
         };
         live.planning.store(info.planning, Relaxed);

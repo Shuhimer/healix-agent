@@ -346,24 +346,27 @@ fn record(rt: &Runtime, s: &Session, info: &SessionInfo, rows: usize) -> Result<
         rt.db.rows("SELECT id,tool,risk,args FROM approvals WHERE session_id=?1 AND status='pending'", [&s.id])?,
         &|r| format!("{} {} {} {}", t(r, "id"), t(r, "risk"), t(r, "tool"), r["args"]),
     );
-    section(
-        "Changes made (most recent last)",
-        rt.db.rows(
-            "SELECT * FROM (SELECT tool,status,summary,started_at FROM tool_executions WHERE session_id=?1 AND mutates=1
-             AND rewound IS NULL AND status IN ('ok','interrupted') ORDER BY started_at DESC LIMIT ?2) ORDER BY started_at",
-            params![s.id, rows as i64],
-        )?,
-        &|r| format!("{}{}", summary(r), if r["status"] == "interrupted" { " (INTERRUPTED, effect unknown)" } else { "" }),
-    );
-    section(
-        "Operations that failed or were denied",
-        rt.db.rows(
-            "SELECT * FROM (SELECT status,summary,started_at FROM tool_executions WHERE session_id=?1 AND status IN ('error','denied') AND rewound IS NULL
-             ORDER BY started_at DESC LIMIT ?2) ORDER BY started_at",
-            params![s.id, (rows * 3 / 8) as i64],
-        )?,
-        &|r| format!("{} ({})", summary(r), t(r, "status")),
-    );
+    // The same is said once, where it happened last. What had another end, as
+    // one that was interrupted, is not the same.
+    let merged = |which: &str, most: usize| {
+        let sql = format!(
+            "SELECT status,summary,n FROM (SELECT status,summary,count(*) n,max(started_at) at,max(rowid) r FROM tool_executions
+             WHERE session_id=?1 AND rewound IS NULL AND {which} GROUP BY status,summary ORDER BY at DESC,r DESC LIMIT ?2) ORDER BY at,r"
+        );
+        rt.db.rows(&sql, params![s.id, most as i64])
+    };
+    let end = |r: &Value, what: &str, sep: &str| {
+        let times = r["n"].as_u64().filter(|n| *n > 1).map(|n| format!("{n} times"));
+        let all: Vec<&str> = [what, times.as_deref().unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect();
+        if all.is_empty() { String::new() } else { format!(" ({})", all.join(sep)) }
+    };
+    section("Changes made (most recent last)", merged("mutates=1 AND status IN ('ok','interrupted')", rows)?, &|r| {
+        let what = if r["status"] == "interrupted" { "INTERRUPTED, effect unknown" } else { "" };
+        format!("{}{}", summary(r), end(r, what, "; "))
+    });
+    section("Operations that failed or were denied", merged("status IN ('error','denied')", rows * 3 / 8)?, &|r| {
+        format!("{}{}", summary(r), end(r, &t(r, "status"), ", "))
+    });
     section(
         "Unresolved incidents",
         rt.db.rows(
