@@ -107,6 +107,9 @@ impl Markdown {
     }
 }
 
+/// A longer word than this is broken before others have less room.
+const LONG_WORD: usize = 24;
+
 /// Rows as columns. Text is wrapped inside the cells where the columns do not
 /// fit, and if they cannot be narrow enough, there is one line for each cell.
 /// Nothing is cut.
@@ -153,9 +156,18 @@ fn table(rows: &[String], width: usize, whole: bool) -> String {
             };
             return body.iter().map(one).collect::<Vec<_>>().join(&format!("\n{}\n", dim("─")));
         }
-        while wide.iter().sum::<usize>() + gaps > width {
-            let Some(i) = (0..n).filter(|i| wide[*i] > least[*i]).max_by_key(|i| wide[*i]) else { break };
-            wide[i] -= 1;
+        // Names and paths are broken only if nothing else gives way any more.
+        let word = |r: &[String], i: usize| {
+            text::strip_ansi(&get(r, i)).split_whitespace().map(text::width).max().unwrap_or(0).min(LONG_WORD)
+        };
+        let words: Vec<usize> = (0..n)
+            .map(|i| body.iter().chain([&head]).map(|r| word(r, i)).max().unwrap_or(0).max(least[i]).min(wide[i]))
+            .collect();
+        for least in [words, least] {
+            while wide.iter().sum::<usize>() + gaps > width {
+                let Some(i) = (0..n).filter(|i| wide[*i] > least[*i]).max_by_key(|i| wide[*i]) else { break };
+                wide[i] -= 1;
+            }
         }
     }
     // One row, which has as many lines as its longest cell.
@@ -436,6 +448,17 @@ mod tests {
         // An escaped mark stays, also at the end of a row.
         let t = "| a | b |\n|-|-|\n| x \\| y | z \\|";
         assert_eq!(markdown(t, 40), "a     │ b\n──────┼────\nx | y │ z |");
+    }
+
+    #[test]
+    fn a_name_is_not_broken_while_text_can_give_way() {
+        let t = "| tool | effect |\n|---|---|\n| agent_cancel_all | stops all agents of this session at once |";
+        for width in [30, 36, 50] {
+            let s = markdown(t, width);
+            assert!(s.contains("agent_cancel_all │ ") && s.lines().all(|l| text::width(l) <= width), "{s}");
+        }
+        // Nothing else is left.
+        assert!(markdown(t, 24).contains('┼') && !markdown(t, 24).contains("agent_cancel_all"));
     }
 
     #[test]
