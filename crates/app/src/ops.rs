@@ -1586,6 +1586,11 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Wait { id, timeout } => {
             let v = wait_task(link, &id, timeout).await?;
+            if !out.json
+                && let Some(left) = out.lang.left_over(&v)
+            {
+                eprintln!("{left}");
+            }
             out.put(&v, |v| {
                 let r = view::clean(v["result"].as_str().unwrap_or(""));
                 if let Some(why) = out.lang.task_limit(v["limit_kind"].as_str().unwrap_or("")) {

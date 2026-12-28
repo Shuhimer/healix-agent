@@ -744,6 +744,12 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             } else {
                 add("error", raw("error"), Tone::Bad);
             }
+            // Rows of the list do not have this, only a task that was opened.
+            for (field, key) in [("unfinished_steps", "task.left.steps"), ("open_approvals", "task.left.approvals")] {
+                if let Some(n) = v[field].as_i64().filter(|n| *n > 0) {
+                    add("left", ui.lang.tf(key, &[("n", &n.to_string())]), Tone::Warn);
+                }
+            }
             add("prompt", raw("prompt"), Tone::Plain);
             add("result", raw("result"), Tone::Plain);
             for t in v["tools"].as_array().into_iter().flatten() {

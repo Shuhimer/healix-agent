@@ -22,11 +22,18 @@ versions follow [Semantic Versioning](https://semver.org/).
   It stays off by default.
 - An embedded browser client for the local server with live messages, tool
   details, changes, approvals and manual control transfer.
+- The end of a task names unfinished steps and requests that still wait for approval: in `healix run`, `task show`,
+  `task wait`, notifications, hooks and `--json` (`unfinished_steps`, `open_approvals`).
 - The agent can start a subagent that only reads (`read_only` of `agent_spawn`). It and those below it cannot change files or
   systems, also after a restart, and nobody can raise their permission later. Subagents of older sessions that were created
   read-only count as such.
 
 ### Changed
+
+- `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
+  lead outside, `.git`, variables and other options still ask.
+- Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
+- `healix run` without a terminal tells the model that nobody can approve, instead of a refusal by the operator.
 
 - Review individual advance approvals from the dashboard. Local chat can suggest an exact permission after repeated approvals. Simple checksum and fold commands ask less often.
 
@@ -40,6 +47,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A whole command line in `program` is refused with an explanation before anybody is asked about it.
+- A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
+  asks for a second reason, it is shown.
+- `cd` to a relative directory asks if `CDPATH` is set.
+- Brief contention when recording model usage no longer discards a completed
+  answer on the first SQLite busy timeout.
 - `healix agent show` and `healix agent cancel` accept what `healix agent list` shows: the whole ID or a unique end of it.
 - A model that asks the process tools about one of its subagents is told to use `agent_status`.
 - Errors that a service such as OpenRouter only passes on show the reason behind them, shortened and without keys and

@@ -115,3 +115,20 @@ queue delay and transaction duration in microseconds since opening the database.
 A transaction includes the time to acquire SQLite's write lock. Counters contain
 no prompts or paths. Run `cargo test -p healix-storage --test contention` to
 exercise read visibility, refusal under load and recovery after contention.
+
+## Contention while recording a model answer
+
+Run `python3 scripts/continuous-operation.py target/release/healix` with a
+release build. The script uses a temporary home and a mock model. A separate
+writer takes the lock just before the model answers. For locks up to 30 seconds,
+the check requires one attempt, no recovery, one usage increment and one
+assistant event. Longer locks may trigger task recovery. Compare `attempt`
+and `recoveries` even when the final state is `completed`. The script also
+checks a follow-up turn and a 500 ms p95 for both probes including CLI startup.
+
+Only a busy SQLite BEGIN IMMEDIATE before the usage update can be retried.
+The agent keeps the response in memory and starts retries for up to 40 seconds.
+An in-flight SQLite call can finish later. The retry never sends another model
+request, executes a tool or repeats a commit. Cancellation, deadlines and
+session ownership checks still apply. A process crash can lose the in-memory
+response. This check does not cover lock acquisition at other write sites.

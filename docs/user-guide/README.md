@@ -367,6 +367,15 @@ existing session with `run --session`. With `--json`, wrong use is JSON too:
 Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 4 cannot reach the daemon or host, 130 interrupted.
 
+Without a terminal nobody can approve, so what needs approval is refused, and the model
+is told that no person decided it. Allow what the work needs before: with a rule in
+`permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
+
+A model may say that everything is done when it is not. `healix run`, `task show`,
+`task wait` and the notification at the end therefore name steps that are not finished and
+requests that still wait for you. With `--json` these are `unfinished_steps` and
+`open_approvals`. The state of the task stays `completed`.
+
 ## With a daemon
 
 ```sh
@@ -415,6 +424,11 @@ A failed dependent task must be started separately.
 
 One client controls a session at a time. Others watch; `/control` asks for
 control and `/release` gives it up.
+
+If another writer delays usage recording, HEALIX holds the answer in memory
+and briefly retries opening the transaction. Wait for the task status before
+sending the prompt again. A long stall can still interrupt the task if the
+daemon cannot confirm control of the session.
 
 If the daemon stops during a change or before its result reaches the conversation,
 the task stays `interrupted` with `requires_verification`. A tool can already have

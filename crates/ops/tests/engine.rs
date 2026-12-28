@@ -545,6 +545,28 @@ async fn notifications_repeat_only_as_configured_and_hide_their_address() {
     assert!(e.contains("rror"), "{e}");
 }
 
+/// The answer of the model alone would sound as if everything were done.
+#[tokio::test]
+async fn the_end_of_a_task_tells_what_is_left() {
+    let d = dir();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}/hook", l.local_addr().unwrap());
+    drop(l);
+    let r = Rig::started(d.path(), &format!("[notifications]\nmax_retries = 0\n{}", channel(d.path(), &dead)));
+    let task = |id: &str, steps: i64, approvals: i64| {
+        json!({"id": id, "title": id, "state": "completed", "result": "x".repeat(4000),
+            "unfinished_steps": steps, "open_approvals": approvals})
+    };
+    r.ops.task_ended(&task("left", 3, 5));
+    r.ops.task_ended(&task("done", 0, 0));
+    let body = |id: &str| {
+        let sql = "SELECT body FROM notifications WHERE title LIKE '%'||?1||'%'";
+        r.ops.rt.db.row(sql, [id]).unwrap().unwrap()["body"].as_str().unwrap().to_string()
+    };
+    assert!(body("left").starts_with("Still open: unfinished steps: 3, requests that wait for approval: 5\n"));
+    assert!(!body("done").contains("Still open"));
+}
+
 #[tokio::test]
 async fn schedules_do_not_retry_interrupted_or_cancelled_tasks() {
     let d = dir();

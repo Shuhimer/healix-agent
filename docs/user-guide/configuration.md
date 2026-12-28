@@ -342,6 +342,7 @@ asked goes to you, also with an approval in advance.
 A `Notification` about a request has its `approval_id`, `tool_name`, `risk` and `reason`; one about a
 list to approve in advance has its `list_id` and the new `operations`. `Stop` and the end of a
 work have `waiting_approvals`: how many calls wait for you while the work went on without them.
+The end of a work also has `unfinished_steps`.
 
 #### Over HTTP
 

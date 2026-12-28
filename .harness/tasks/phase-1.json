@@ -1799,6 +1799,66 @@
     ]
   },
   {
+    "id": "A-30",
+    "title": "Work that nobody watches",
+    "description": "Six things that stopped or misled a real model in a long task without a person.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-13"
+    ],
+    "acceptance": [
+      "mkdir with certain words inside the workspace is R2 like a written file; links outside, .git, variables and other options ask",
+      "A whole command line in program is refused before an approval is asked for; real programs with blanks in their names run",
+      "The model can tell a client without a person from a person who refuses; both refuse",
+      "The end of a task tells unfinished steps and open approvals whatever the model says; states stay",
+      "Files read before a restart can be changed after it, unless their content changed",
+      "A long argument that cannot be a path does not undo a rule, and the reason to ask is the true one"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/named.rs::making_a_directory_is_judged_like_writing_a_file",
+      "crates/agent/tests/named.rs::rules_hold_for_a_directory_that_is_made",
+      "crates/agent/tests/named.rs::a_long_argument_that_is_no_path_does_not_undo_a_rule",
+      "crates/agent/tests/named.rs::where_cd_searches_is_not_known",
+      "crates/agent/tests/loop.rs::a_whole_line_as_a_program_is_refused_before_anybody_is_asked",
+      "crates/agent/tests/loop.rs::a_program_with_a_space_in_its_name_runs",
+      "crates/agent/tests/loop.rs::files_that_were_read_are_known_after_a_restart",
+      "crates/agent/tests/loop.rs::going_back_forgets_what_was_read_for_good",
+      "crates/server/tests/alone.rs::nobody_there_is_not_a_person_who_refuses",
+      "crates/server/tests/alone.rs::nobody_there_approves_nothing",
+      "crates/server/tests/alone.rs::the_end_of_work_says_what_is_left_whatever_the_model_says",
+      "crates/ops/tests/engine.rs::the_end_of_a_task_tells_what_is_left",
+      "crates/app/tests/limits.rs::what_is_left_is_said_beside_the_answer"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/command.rs",
+      "crates/agent/src/tools/named.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/server/src/tasks.rs",
+      "crates/server/src/rpc.rs",
+      "docs/adr/0071-work-that-nobody-watches.md"
+    ],
+    "limitations": [
+      "Whether a real model follows the new texts was not tried; the tests use the scripted model",
+      "undo does not remove directories that a command made",
+      "What was read after the last checkpoint is lost in a crash",
+      "mkdir in PowerShell and cmd still asks"
+    ],
+    "evidence": [
+      "Found with 0.1.5 and free models of OpenRouter on Linux, 2026-12-26",
+      "Linux 6.18 x86_64 container, 2026-12-27: before the change on 243c146 three tests of named.rs, two of loop.rs and the three of alone.rs failed; after it they pass",
+      "The stored call of 8,563 bytes that had asked was judged again with the new code and the same rule: allowed",
+      "A review found that mkdir -p a/../b made a outside the workspace unasked; the three tests that were added for its findings failed before the correction and pass now"
+    ]
+  },
+  {
     "id": "A-31",
     "title": "Subagents that only read, and reports that say what happened",
     "description": "Findings 7 to 12 of a trial of 0.1.5 with a real model: ids of subagents, reading only, reasons of provider errors, repetitions in the summary and rounded figures.",

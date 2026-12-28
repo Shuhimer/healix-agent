@@ -55,8 +55,8 @@ impl Extend<String> for Loaded {
     }
 }
 
-/// State that matters only while the session is open, except `activated`,
-/// which is part of the checkpoint, and `frame`, which is stored.
+/// State that matters only while the session is open, except `activated` and
+/// `seen`, which are part of the checkpoint, and `frame`, which is stored.
 #[derive(Default)]
 pub struct Live {
     /// On-demand tools the model has loaded.
@@ -455,26 +455,77 @@ impl Sessions {
     }
     /// Count one answer of a model for the session and the day.
     pub fn add_usage(&self, id: &str, model: &str, u: &Usage) -> Result<()> {
+        self.db.tx(|c| Self::count_usage(c, id, model, u, &now()[..10]))
+    }
+
+    /// Keep the answer in memory while SQLite is busy. Retry only a refused
+    /// BEGIN IMMEDIATE, never the model request, the statements or COMMIT.
+    pub(crate) async fn record_answer_usage(
+        &self,
+        id: &str,
+        model: &str,
+        u: &Usage,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool> {
+        use healix_storage::rusqlite::{Error, ErrorCode};
+        let at = now();
+        let until = tokio::time::Instant::now() + Duration::from_secs(40);
+        let mut delay = Duration::from_millis(50);
+        loop {
+            let mut entered = false;
+            let result = self.db.tx(|c| {
+                entered = true;
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                Self::count_usage(c, id, model, u, &at[..10])?;
+                Ok(true)
+            });
+            let Err(e) = result else { return result };
+            if entered || e.downcast_ref::<Error>().and_then(Error::sqlite_error_code) != Some(ErrorCode::DatabaseBusy)
+            {
+                return Err(e);
+            }
+            if tokio::time::Instant::now() + delay >= until {
+                return Err(e);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(false),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err(e);
+            }
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    fn count_usage(
+        c: &healix_storage::rusqlite::Connection,
+        id: &str,
+        model: &str,
+        u: &Usage,
+        day: &str,
+    ) -> Result<()> {
         let (input, output, cached) = (i64::try_from(u.input)?, i64::try_from(u.output)?, i64::try_from(u.cached)?);
         let writes = i64::try_from(u.cache_write)?;
         let fresh = input - cached;
         let known = !u.incomplete && (input > 0 || output > 0) && fresh >= writes;
-        self.db.tx(|c| {
-            c.execute(
-                "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3,
+        c.execute(
+            "UPDATE sessions SET input_tokens=input_tokens+?2, output_tokens=output_tokens+?3,
                  cached_tokens=cached_tokens+?4 WHERE id=?1",
-                params![id, input, output, cached],
-            )?;
-            c.execute(
-                "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached,metered,fresh,cache_read,cache_write,generated)
-                 VALUES(?1,?2,?3,1,?4,?5,?6,?7,?7*(?4-?6-?8),?7*?6,?7*?8,?7*?5)
-                 ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6,
-                 metered=metered+excluded.metered, fresh=fresh+excluded.fresh, cache_read=cache_read+excluded.cache_read,
-                 cache_write=cache_write+excluded.cache_write, generated=generated+excluded.generated",
-                params![&now()[..10], model, id, input, output, cached,known,writes],
-            )?;
-            Ok(())
-        })
+            params![id, input, output, cached],
+        )?;
+        c.execute(
+            "INSERT INTO usage_daily(day,model,session_id,requests,input,output,cached,metered,fresh,cache_read,cache_write,generated)
+             VALUES(?1,?2,?3,1,?4,?5,?6,?7,?7*(?4-?6-?8),?7*?6,?7*?8,?7*?5)
+             ON CONFLICT DO UPDATE SET requests=requests+1, input=input+?4, output=output+?5, cached=cached+?6,
+             metered=metered+excluded.metered, fresh=fresh+excluded.fresh, cache_read=cache_read+excluded.cache_read,
+             cache_write=cache_write+excluded.cache_write, generated=generated+excluded.generated",
+            params![day, model, id, input, output, cached, known, writes],
+        )?;
+        Ok(())
     }
 
     /// The instructions the conversation began with, if it has begun.
@@ -731,6 +782,12 @@ impl Sessions {
             out.extend(names.filter_map(|v| v.as_str().map(String::from)));
         }
         Ok(out)
+    }
+    /// Files as the model had seen them at the last checkpoint.
+    pub fn seen(&self, id: &str) -> Result<HashMap<PathBuf, crate::tools::body::Seen>> {
+        let state = self.load_checkpoint(id)?.map(|mut c| c["state"]["seen"].take());
+        // What cannot be read is read again by the model.
+        Ok(state.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
     }
     /// Sessions whose turn never finished.
     pub fn interrupted(&self) -> Result<Vec<SessionInfo>> {

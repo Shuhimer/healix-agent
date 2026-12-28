@@ -23,10 +23,14 @@ const BUDGET: usize = 30_000;
 const PATH: usize = 12;
 /// No system that shells run on opens a longer path at once, but Windows.
 const MAX_PATH: usize = 4096;
+/// Four times as long as names of files can be elsewhere.
+const MAX_NAME: usize = 1024;
 
 pub struct Named {
     pub reads: BTreeSet<PathBuf>,
     pub mentions: BTreeSet<PathBuf>,
+    /// Directories that a command makes, with its number.
+    pub makes: Vec<(usize, PathBuf)>,
     /// Why the command cannot count as harmless.
     pub ask: Option<String>,
     /// Words that cannot become an option, though they begin with a pattern:
@@ -50,6 +54,7 @@ impl Default for Named {
         Self {
             reads: BTreeSet::new(),
             mentions: BTreeSet::new(),
+            makes: vec![],
             ask: None,
             settled: vec![],
             literal: vec![],
@@ -85,6 +90,12 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
     let here_is_clean = clean(&start) && clean(&normalize(&start));
     let mut moved = false;
     let mut bases = vec![start];
+    let mut looked = BTreeSet::new();
+    let searched = script.kind.is_none()
+        && (std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) || c.rt.config.shared.env.contains_key("CDPATH"));
+    fn first(t: &str) -> &str {
+        t.split('/').next().unwrap_or(t)
+    }
     let raw: Vec<Vec<Word>> = raw.iter().map(|c| c.iter().map(Word::plain).collect()).collect();
     let exact = script.commands.len();
     let cmdlets = script.kind == Some(ShellKind::PowerShell);
@@ -125,6 +136,19 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         };
         let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
+        if certain
+            && base_name(&program.text) == "mkdir"
+            && let Some(Ok(g)) = options("mkdir").map(|o| o.read(args, false))
+        {
+            for w in g.operands.iter().map(|i| &args[*i]) {
+                // It makes the first parts of a path of any length.
+                if w.text.len() > MAX_PATH {
+                    out.ask("a path that is too long to look at");
+                }
+                let made = out.places(w, &bases, false);
+                out.makes.extend(made.into_iter().map(|p| (n, p)));
+            }
+        }
         let own_name = |t: &str| if cmdlets { cmdlets::cmdlet(&base_name(t), cfg!(windows)) } else { base_name(t) };
         let name = own_name(&program.text);
         if matches!(name.as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location") {
@@ -160,6 +184,14 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
             let to = to.cloned().unwrap_or_else(|| Word::plain("~"));
             if args.iter().any(|a| a.text == "-") && bases.len() == 1 {
                 out.ask("cd: the directory before is not known");
+            }
+            // The shell looks in other places first, and may find it there.
+            if certain
+                && searched
+                && !to.text.starts_with(['/', '~', '$'])
+                && !["", ".", ".."].contains(&first(&to.text))
+            {
+                out.ask("cd: CDPATH may lead somewhere else");
             }
             let found = out.places(&to, &bases, false);
             if certain && found.iter().any(|d| of_another_program(d)) {
@@ -205,6 +237,11 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         let inputs: Vec<&Word> = script.inputs.iter().filter(|i| i.0 == n && certain).map(|i| &i.1).collect();
         let quiet = names_only(&name) || cmdlets && cmdlets::names_only(&name);
         for w in args.iter().chain(inputs.iter().copied()) {
+            // Code that is given as an argument says the same words over and
+            // over. From the same directories they lead to the same files.
+            if !certain && name != "git" && !looked.insert((w.text.clone(), bases.len(), quiet)) {
+                continue;
+            }
             out.word(w, &here, quiet, certain && (!quiet || inputs.iter().any(|i| std::ptr::eq(*i, w))));
         }
         if !certain {
@@ -377,7 +414,10 @@ impl Named {
     fn places(&mut self, w: &Word, bases: &[PathBuf], quiet: bool) -> Vec<PathBuf> {
         let mut out = vec![];
         if w.text.len() > MAX_PATH {
-            if !quiet {
+            // A program that was given as an argument, for example.
+            // To look for its parts takes time as well.
+            let known = !w.glob && self.spend(w.text.len() / 1024 + 1) && is_no_path(&w.text);
+            if !quiet && !known {
                 self.ask("a path that is too long to look at");
             }
             return out;
@@ -465,6 +505,12 @@ impl Named {
         }
         self.mentions.insert(p);
     }
+}
+
+/// Whether no file can have this path, whatever a program leaves out of it: one
+/// of its parts is too long for a name, and no `..` takes that away again.
+fn is_no_path(t: &str) -> bool {
+    !cfg!(windows) && t.split('/').any(|p| p.len() > MAX_NAME) && !t.split('/').any(|p| p == "..")
 }
 
 /// A path without `..`, as if there were no links.

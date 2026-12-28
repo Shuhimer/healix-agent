@@ -138,6 +138,8 @@ pub fn wrapper(name: &str) -> Option<Options> {
 /// Programs that write or run something with some of their options.
 pub fn options(name: &str) -> Option<Options> {
     Some(match name {
+        // Not the mode or the context of SELinux, which are more than a place.
+        "mkdir" => o("pv", "", "parents verbose"),
         "sort" => o(
             "bdfghiMnRrVcCmsuz",
             "kSt",

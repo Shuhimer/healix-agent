@@ -347,6 +347,9 @@ pub fn task(t: &Value) -> String {
             ("output_tokens", "Tokens out"),
         ],
     );
+    if let Some(left) = screen().left_over(t) {
+        s.push_str(&format!("\n\n{}", yellow(&left)));
+    }
     for (k, l) in [("prompt", "Prompt"), ("result", "Result"), ("error", "Error")] {
         if let Some(x) = t[k].as_str().filter(|x| !x.is_empty()) {
             let shown = if k == "error" {

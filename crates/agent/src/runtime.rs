@@ -9,8 +9,8 @@ use crate::session::{Live, Loaded, Session, SessionInfo, Sessions};
 use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
-use crate::tools::FILE_EDITS;
 use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
+use crate::tools::{FILE_EDITS, body};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
@@ -158,6 +158,11 @@ enum Prep {
 
 const CANCELLED: &str = "NOT EXECUTED: cancelled by the operator.";
 const REFUSED: &str = "DENIED by policy";
+/// For the refusal of a client that has no person, such as `healix run` in a
+/// script. Models took the answer of a person for a reason to try another way.
+const NOBODY: &str = "NOT APPROVED: nobody can approve anything while this work runs, so the request was refused \
+    automatically. No person has decided about it. Do not try to reach the same with another command or tool: that is refused \
+    as well. Continue with work that needs no approval, and say at the end what was left out because of this.";
 pub const HOOKS_DECIDED: &str = "somebody decided about the hooks";
 
 /// What the model hears of a call that the policy denied.
@@ -242,6 +247,7 @@ impl Runtime {
         self.sessions.repair(&info.id)?;
         let live = Live {
             activated: self.sessions.loaded(&info.id)?,
+            seen: self.sessions.seen(&info.id)?,
             auto_edits: self.config.policy.auto_accept_edits,
             only_reads: info.only_reads(),
             ..Default::default()
@@ -369,8 +375,11 @@ impl Runtime {
     }
 
     fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
-        let activated = s.live().activated.clone();
-        self.sessions.checkpoint(&s.id, phase, step, &json!({"activated": activated.names(), "incident": s.incident}))
+        let state = {
+            let live = s.live();
+            json!({"activated": live.activated.names(), "incident": s.incident, "seen": body::stored(&live.seen)})
+        };
+        self.sessions.checkpoint(&s.id, phase, step, &state)
     }
 
     async fn run_loop(
@@ -605,7 +614,10 @@ impl Runtime {
             out.model = resp.model.clone();
             out.cached_tokens += resp.usage.cached;
             fresh += resp.usage.input.saturating_sub(resp.usage.cached) + resp.usage.output;
-            self.sessions.add_usage(&s.id, &resp.model, &resp.usage)?;
+            if !self.sessions.record_answer_usage(&s.id, &resp.model, &resp.usage, cancel).await? {
+                out.stop = StopKind::Cancelled;
+                return Ok(out);
+            }
             ui.event(AgentEvent::Usage {
                 model: resp.model.clone(),
                 input: out.input_tokens,
@@ -921,6 +933,13 @@ impl Runtime {
         };
         // Asked anew each time, because the answer may change meanwhile.
         let judge = || self.judge(s, &tool, &a);
+        // What is denied must not tell whether a file is there.
+        if self.tool_allowed(s, &tool.name)
+            && !matches!(judge(), Decision::Deny { .. })
+            && let Some(m) = crate::tools::exec::no_such_program(&tool.name, &call.arguments, &ctx)
+        {
+            return fail(call, m);
+        }
         let (mut by_hook, mut granted);
         let mut waits = None;
         let denied = loop {
@@ -1165,7 +1184,11 @@ impl Runtime {
                     return Ok(Answer::Yes);
                 }
                 "settled" => return Ok(Answer::Granted),
-                "denied" => return Ok(Answer::No("DENIED by the operator.".into())),
+                "denied" => {
+                    let nobody = "SELECT count(*) FROM approvals WHERE id=?1 AND json_extract(context,'$.nobody')=1";
+                    let nobody = self.db.count(nobody, [&id])? > 0;
+                    return Ok(Answer::No(if nobody { NOBODY } else { "DENIED by the operator." }.into()));
+                }
                 // The same call elsewhere has used the answer up.
                 "used" => return Ok(Answer::Again),
                 _ => {
