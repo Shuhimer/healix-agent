@@ -1915,6 +1915,65 @@
     ]
   },
   {
+    "id": "A-32",
+    "title": "Files that a session made",
+    "description": "Finding 1 of a second trial with a real model: 12 of 17 open requests were about removing files that the session itself had made.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-30"
+    ],
+    "acceptance": [
+      "A small file that a command or a file tool of the session made is removed in autonomous without a question, also in a line with an allowed program and after a restart",
+      "What was there before, was changed or replaced by somebody, lies outside the workspace or is a directory, link or pattern asks as before",
+      "A file is copied to a free name in the workspace without a question, and never over a file that is not the session's",
+      "What was removed or replaced this way comes back with undo",
+      "Other levels and rules that ask or deny hold"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/made.rs::a_file_that_a_command_made_is_removed_without_a_question",
+      "crates/agent/tests/made.rs::so_is_one_that_a_file_tool_made",
+      "crates/agent/tests/made.rs::what_the_session_did_not_make_still_asks",
+      "crates/agent/tests/made.rs::a_file_that_somebody_changed_or_replaced_since_asks",
+      "crates/agent/tests/made.rs::what_is_removed_can_be_taken_back",
+      "crates/agent/tests/made.rs::a_large_file_asks",
+      "crates/agent/tests/made.rs::a_copy_within_the_workspace_is_judged_like_writing_a_file",
+      "crates/agent/tests/made.rs::a_line_is_allowed_if_each_part_is",
+      "crates/agent/tests/made.rs::levels_and_rules_hold",
+      "crates/agent/tests/made.rs::after_going_back_it_asks_again",
+      "crates/agent/tests/made.rs::a_program_in_the_background_asks",
+      "crates/agent/tests/made.rs::what_a_command_puts_back_or_moves_in_is_not_its_own",
+      "crates/agent/tests/made.rs::other_changes_can_still_be_taken_back",
+      "crates/agent/tests/made.rs::a_file_that_is_named_twice_is_kept_once",
+      "crates/agent/tests/made.rs::something_that_is_no_file_may_come_instead"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo test -p healix-agent"
+    ],
+    "files": [
+      "crates/agent/src/made.rs",
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/rules.rs",
+      "crates/agent/src/undo.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/agent/src/tools/named.rs",
+      "crates/platform/src/file.rs",
+      "docs/adr/0073-files-that-a-session-made.md"
+    ],
+    "limitations": [
+      "Scripted model only so far",
+      "A file that somebody else creates in the workspace while a command runs, or that a program rewrites under another name, is taken for one of the command; its content is kept",
+      "Always asks on Windows"
+    ],
+    "evidence": [
+      "Linux before the change: 7 of the first 10 new tests failed, the other 3 say what has to go on asking. The other 5 are for errors that a review found",
+      "Linux after the change: the tests of healix-agent passed"
+    ]
+  },
+  {
     "id": "A-33",
     "title": "Work that ends early, and a list as a program",
     "description": "A free model noted two of twelve parts, finished them and ended the work as complete. And the hint for a program that is a JSON list as text named a wrong split.",

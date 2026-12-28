@@ -140,6 +140,9 @@ pub fn options(name: &str) -> Option<Options> {
     Some(match name {
         // Not the mode or the context of SELinux, which are more than a place.
         "mkdir" => o("pv", "", "parents verbose"),
+        // Neither whole directories nor, for `cp`, what makes room for itself.
+        "rm" => o("fv", "", "force verbose"),
+        "cp" => o("v", "", "verbose"),
         "sort" => o(
             "bdfghiMnRrVcCmsuz",
             "kSt",

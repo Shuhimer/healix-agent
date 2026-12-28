@@ -15,6 +15,7 @@ mod hook_files;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
+pub mod made;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
