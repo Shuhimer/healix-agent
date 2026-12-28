@@ -40,7 +40,8 @@ healix -m local/qwen -C ~/src/api
 
 Before the agent changes something it shows the exact operation and a list: yes,
 yes also for similar operations in this session, no, or yes for longer. Arrows and Enter choose, Esc
-means no. Keys that arrive while you are still typing something else are kept as
+means no. For commands, "in this session" holds in the workspace and in `write_paths`; one
+that runs elsewhere asks each time. Keys that arrive while you are still typing something else are kept as
 your text and never taken for the answer. For dangerous operations the list
 starts at no.
 

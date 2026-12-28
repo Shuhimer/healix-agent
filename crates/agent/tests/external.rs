@@ -47,6 +47,10 @@ async fn serve(f: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static)
                     let (code, v) =
                         if head.starts_with("GET") && path == "/mcp" { (405, Value::Null) } else { f(&path, &body) };
                     log.lock().unwrap().push((path, low, body));
+                    // Hangs up without an answer.
+                    if code == 0 {
+                        return;
+                    }
                     let text = if v.is_null() { String::new() } else { v.to_string() };
                     let location = if code == 302 {
                         format!("Location: {}\r\n", v["location"].as_str().unwrap())
@@ -605,6 +609,51 @@ fn library(p: &str, b: &Value) -> (u16, Value) {
         "resources/list" => ok(json!({"resources": [{"uri": "x://a", "name": "a"}]})),
         "resources/read" => ok(json!({"contents": [{"uri": "x://a", "text": "the content"}]})),
         _ => mcp(p, b),
+    }
+}
+
+/// An address can hold a key, and the library writes it into its errors.
+#[tokio::test]
+async fn an_error_of_a_server_does_not_show_the_key_in_its_address() {
+    for code in [0, 418] {
+        for (tool, args, method) in [
+            ("mcp__issues__look", json!({"q": "x"}), "tools/call"),
+            ("mcp_read_resource", json!({"server": "issues", "uri": "x://a"}), "resources/read"),
+            ("mcp_list_resources", json!({"server": "issues"}), "resources/list"),
+            ("", json!({}), "tools/list"),
+            ("", json!({}), "initialize"),
+        ] {
+            let broken = Arc::new(std::sync::atomic::AtomicBool::new(tool.is_empty() && method == "initialize"));
+            let b = broken.clone();
+            let (base, seen) = serve(move |p, body| {
+                if body["method"] == method && b.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (code, json!({"no": p}));
+                }
+                library(p, body)
+            })
+            .await;
+            let e = env(use_tool(tool, args));
+            // The library writes the address in another form than the settings.
+            let url = format!("{}/a/../mcp?key=hush 1234&b=1", base.replace("http://", "HTTP://"));
+            let c = McpServerConfig { url, risk: "R1".into(), ..Default::default() };
+            e.register(|v| v["mcp"]["issues"] = json!(c));
+            let ws = e.ws("a");
+            let mut told = vec![];
+            if method != "initialize" {
+                e.rt.mcp.test(&e.rt, &ws, "issues").await.unwrap();
+            }
+            broken.store(true, std::sync::atomic::Ordering::SeqCst);
+            if tool.is_empty() {
+                let err = e.rt.mcp.test(&e.rt, &ws, "issues").await.unwrap_err();
+                told.push(format!("{err:#} {err:?}"));
+            } else {
+                told.push(e.go("a", "go").await);
+            }
+            assert!(told[0].contains("issues") || told[0].contains("Error"), "{method}: {told:?}");
+            told.push(serde_json::to_string(&e.rt.mcp.status(&e.rt, &ws).await).unwrap());
+            assert!(seen.lock().unwrap().iter().any(|(p, _, b)| p.contains("hush") && b["method"] == method));
+            assert!(!told.concat().contains("hush"), "{code} {method}: {told:?}");
+        }
     }
 }
 

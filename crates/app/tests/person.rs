@@ -3,6 +3,7 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::path::Path;
 
@@ -156,6 +157,56 @@ fn own_commands_shell_and_undo_in_a_conversation() {
     t.line("/export talk.md");
     t.wait_until("a refusal", |s| s.contains("talk.md: "));
     assert_eq!(std::fs::read_to_string(e.work().join("talk.md")).unwrap(), "mine");
+}
+
+/// The library for MCP writes the whole address of a server into its warnings.
+#[test]
+fn a_key_in_the_address_of_a_server_gets_into_no_log() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp?key=hush1234", l.local_addr().unwrap());
+    let (tx, hung_up) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = BufReader::new(s.unwrap());
+            let (mut head, mut len) = (String::new(), 0);
+            while !head.ends_with("\r\n\r\n") && s.read_line(&mut head).unwrap_or(0) > 0 {}
+            for l in head.to_lowercase().lines() {
+                len = l.strip_prefix("content-length: ").map_or(len, |n| n.trim().parse().unwrap());
+            }
+            // The stream for messages of the server itself, of which nobody else reports a failure.
+            if !head.starts_with("POST") {
+                let _ = tx.send(());
+                continue;
+            }
+            let mut body = vec![0; len];
+            s.read_exact(&mut body).unwrap();
+            let b: Value = serde_json::from_slice(&body).unwrap();
+            let r = match b["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "t", "version": "1"}}),
+                _ => json!({"tools": []}),
+            };
+            let (code, r) = match b["id"].is_null() {
+                true => (202, String::new()),
+                false => (200, json!({"jsonrpc": "2.0", "id": b["id"], "result": r}).to_string()),
+            };
+            let kind = "Content-Type: application/json\r\nMcp-Session-Id: s1\r\nConnection: close";
+            let r = format!("HTTP/1.1 {code} X\r\n{kind}\r\nContent-Length: {}\r\n\r\n{r}", r.len());
+            let _ = s.get_mut().write_all(r.as_bytes());
+        }
+    });
+    let e = Env::new();
+    e.daemon();
+    e.ok(&["mcp", "add", "far", &url]);
+    let o = e.run(&["mcp", "test", "far"]);
+    let mut said = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned();
+    assert!(o.status.success(), "{said}");
+    hung_up.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    e.ok(&["daemon", "stop"]);
+    for f in std::fs::read_dir(e.home().join("logs")).unwrap() {
+        said += &std::fs::read_to_string(f.unwrap().path()).unwrap();
+    }
+    assert!(!said.contains("hush1234"), "{said}");
 }
 
 #[test]

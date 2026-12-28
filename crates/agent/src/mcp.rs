@@ -100,8 +100,31 @@ impl std::fmt::Display for Outside {
 }
 impl std::error::Error for Outside {}
 
-fn from_outside(e: impl std::error::Error + Send + Sync + 'static) -> Outside {
-    Outside(format!("{:#}", anyhow::Error::new(e)))
+/// The words of an error of a server or of the library, for the model or a person.
+fn from_outside(cfg: &McpServerConfig, e: impl std::error::Error + Send + Sync + 'static) -> Outside {
+    Outside(without_keys(cfg, &format!("{:#}", anyhow::Error::new(e))))
+}
+
+/// A text without what the address of its server may hold, such as a key.
+fn without_keys(cfg: &McpServerConfig, text: &str) -> String {
+    let (mut text, url) = (text.to_string(), cfg.url.as_str());
+    let shown = shown_url(url);
+    // The library writes it in its own form, and without the user.
+    let read = reqwest::Url::parse(url).ok();
+    let bare = read.clone().map(|mut u| {
+        let _ = (u.set_username(""), u.set_password(None));
+        u.set_fragment(None);
+        u
+    });
+    let forms = [Some(url.to_string()), read.map(String::from), bare.clone().map(String::from)];
+    for f in forms.into_iter().flatten().filter(|f| !f.is_empty() && !shown.contains(f.as_str())) {
+        text = text.replace(&f, &shown);
+    }
+    // A server may repeat only the path, as in "/mcp?key=... not found".
+    if let Some(q) = bare.as_ref().and_then(|u| u.query()).filter(|q| !q.is_empty()) {
+        text = text.replace(&format!("?{q}"), "?…");
+    }
+    redact(&text)
 }
 
 /// Whether an error has words of a server in it.
@@ -489,8 +512,7 @@ impl Mcp {
                     s.said = Some(said.clone());
                     bail!(said);
                 }
-                let error = if cfg.url.is_empty() { error } else { error.replace(&cfg.url, &shown_url(&cfg.url)) };
-                let error = redact(&error);
+                let error = without_keys(cfg, &error);
                 s.error = Some(error.clone());
                 s.said = e.downcast_ref::<Said>().filter(|_| error == format!("{e:#}")).cloned();
                 // The two faults that a person can correct have their own words.
@@ -551,7 +573,11 @@ impl Mcp {
             _ = slot.stop.cancelled() => bail!(Said::new("e.no_mcp_server_is_in_use_here").with("name", name)),
             c = self.connect(rt, workspace, name, None) => c?,
         };
-        Ok(c.list_all_tools().await?.into_iter().map(|t| t.name.to_string()).collect())
+        let tools = c
+            .list_all_tools()
+            .await
+            .map_err(|e| Said::new("e.mcp_server").with("name", name).with("error", from_outside(&slot.cfg, e)))?;
+        Ok(tools.into_iter().map(|t| t.name.to_string()).collect())
     }
 
     pub async fn call(
@@ -563,6 +589,7 @@ impl Mcp {
         args: Value,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
         let mut p = CallToolRequestParams::new(tool.to_string());
         if let Value::Object(o) = args {
@@ -571,7 +598,7 @@ impl Mcp {
         // Not retried: the server may have acted before the connection broke.
         // Ended early, the request tells the server that nobody waits for it.
         let r = tokio::select! {
-            r = c.call_tool(p) => r.map_err(from_outside)?,
+            r = c.call_tool(p) => r.map_err(|e| from_outside(&slot.cfg, e))?,
             _ = cancel.cancelled() => bail!(
                 "cancelled while waiting for MCP server {server}; it may have carried out {tool} already"
             ),
@@ -605,8 +632,9 @@ impl Mcp {
         server: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
-        Ok(serde_json::to_value(until(cancel, c.list_all_resources()).await?.map_err(from_outside)?)?)
+        Ok(serde_json::to_value(until(cancel, c.list_all_resources()).await?.map_err(|e| from_outside(&slot.cfg, e))?)?)
     }
 
     pub async fn read_resource(
@@ -617,8 +645,11 @@ impl Mcp {
         uri: &str,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        let slot = self.find(&session.workspace, server)?.1;
         let c = self.client(rt, session, server, cancel).await?;
-        let r = until(cancel, c.read_resource(ReadResourceRequestParams::new(uri))).await?.map_err(from_outside)?;
+        let r = until(cancel, c.read_resource(ReadResourceRequestParams::new(uri)))
+            .await?
+            .map_err(|e| from_outside(&slot.cfg, e))?;
         let v = serde_json::to_value(r)?;
         let parts = v["contents"].as_array().into_iter().flatten();
         Ok(parts.map(|c| c["text"].as_str().unwrap_or("[binary content]").to_string()).collect::<Vec<_>>().join("\n"))

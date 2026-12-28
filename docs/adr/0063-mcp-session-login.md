@@ -78,6 +78,12 @@ does not allow them; `mcp_read_resource(SERVER)` does.
 What a server says in an error is marked as untrusted, like a result. So are
 its descriptions in the result of tool search.
 
+The address of a server can hold a key. An error shows it as the list of
+servers does, without its query, user and long parts of the path, whether it
+goes to the model, the status or a person. The SDK also logs the address of a
+failed request by itself, so its own log lines are off; what it returns is
+reported by HEALIX.
+
 ## Storage alternatives
 
 - A file in a private directory still needs read barriers for tools, backup
