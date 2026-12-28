@@ -133,6 +133,9 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
     laid_out(head, rows, max, terminal)
 }
 
+/// The least room for text that goes on in further lines.
+const READABLE: usize = 14;
+
 fn laid_out(head: &[&str], rows: &[Vec<String>], max: usize, terminal: bool) -> String {
     if rows.is_empty() {
         return dim(&t("said.no_rows"));
@@ -144,13 +147,15 @@ fn laid_out(head: &[&str], rows: &[Vec<String>], max: usize, terminal: bool) -> 
             w[i] = w[i].max(text::width(&text::strip_ansi(c)));
         }
     }
-    let wanted: usize = w.iter().sum();
+    let natural = w.clone();
     while w.iter().sum::<usize>() + 2 * (w.len() - 1) > max {
         let Some(i) = (0..w.len()).max_by_key(|i| w[*i]).filter(|i| w[*i] > 8) else { break };
         w[i] -= 1;
     }
-    // Where even narrow columns are too many, more lines would not help.
-    let wraps = terminal && w.iter().sum::<usize>() < wanted && w.iter().sum::<usize>() + 2 * (w.len() - 1) <= max;
+    // One column of text may go on below. Names would be broken in the middle,
+    // and columns of a few letters make a list that nobody can read.
+    let narrower: Vec<usize> = (0..w.len()).filter(|i| w[*i] < natural[*i]).collect();
+    let wraps = terminal && matches!(narrower[..], [i] if w[i] >= READABLE);
     let line = |cells: &[String]| {
         let mut s = String::new();
         for (i, c) in cells.iter().enumerate() {
@@ -806,7 +811,11 @@ mod tests {
         // What is not a terminal gets what it got before.
         assert_eq!(laid_out(&["ID", "TITLE"], &rows, 20, false), "ID  TITLE\na1  하나 둘 셋 넷 …\nb2  x");
         assert_eq!(laid_out(&["ID", "TITLE"], &rows, 60, true), laid_out(&["ID", "TITLE"], &rows, 60, false));
-        // Too many columns for any width: cut as before, not broken into lines.
+        // Names are not broken into lines, but cut as before.
+        let tools = [vec!["agent_cancel_all".to_string(), "Stops all agents of the session".into()]];
+        assert_eq!(laid_out(&["A", "B"], &tools, 30, true), laid_out(&["A", "B"], &tools, 30, false));
+        assert!(laid_out(&["A", "B"], &tools, 40, true).contains("agent_cancel_all  Stops"));
+        // Too many columns for any width.
         let many = [vec!["abcdefghij".to_string(); 4]];
         let head = ["A", "B", "C", "D"];
         assert_eq!(laid_out(&head, &many, 20, true), laid_out(&head, &many, 20, false));
