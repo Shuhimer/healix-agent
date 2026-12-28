@@ -2366,6 +2366,7 @@
 "cell.similar" = "비슷한 것"
 "cell.acknowledged" = "확인함"
 "dash.state.unapproved" = "승인 전"
+"turn.checked" = "작업을 끝내기 전에 요청과 결과를 한 번 더 비교합니다."
 "limit.steps" = "이 요청이 단계 한도 {n}회에 도달했습니다(agent.max_steps). 여기서 이어 하려면 \"계속\"이라고 입력하세요."
 "limit.tokens" = "이 요청이 새 토큰 한도 {n}개에 도달했습니다(agent.max_turn_tokens). 여기서 이어 하려면 \"계속\"이라고 입력하세요."
 "limit.seconds" = "이 요청이 시간 한도 {n}초에 도달했습니다(agent.max_turn_secs). 여기서 이어 하려면 \"계속\"이라고 입력하세요."

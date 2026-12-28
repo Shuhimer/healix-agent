@@ -63,6 +63,8 @@ async fn the_end_of_work_says_what_is_left_whatever_the_model_says() {
         {"when": "go", "step": 0, "tool_calls": [step("one"), step("two"), step("three")]},
         {"when": "go", "step": 1, "tool_calls": [touch("x")]},
         {"when": "go", "step": 2, "text": "Everything is done."},
+        // Also after it was asked to compare.
+        {"when": "go", "step": 3, "text": "Everything is done."},
         {"when": "plain", "text": "Yes."}
     ]);
     let h = Host::new(script, |c| {
@@ -82,4 +84,99 @@ async fn the_end_of_work_says_what_is_left_whatever_the_model_says() {
     let p = until(&l, &id(&p), &["completed"]).await;
     assert_eq!((&p["unfinished_steps"], &p["open_approvals"]), (&json!(0), &json!(0)), "{p}");
     assert_eq!(get(&l, "task.get", json!({"id": id(&t)})).await["attempt"], t["attempt"]);
+}
+
+/// Two steps of twelve, and then an answer that announces the rest.
+fn ends_early() -> Value {
+    json!([
+        {"step": 0, "tool_calls": [call("task_create", json!({"title": "one"}))]},
+        {"step": 1, "text": "The rest follows."},
+        {"step": 2, "text": "Checked.", "until": "go"},
+        {"text": "asked too often"}
+    ])
+}
+
+#[tokio::test]
+async fn work_is_checked_before_it_ends_if_nobody_can_type_into_its_session() {
+    let h = Host::new(ends_early(), |_| {});
+    std::fs::write(h.dir.path().join("go"), "").unwrap();
+    for (mode, standalone, said) in [
+        (None, false, "Checked."),
+        (None, true, "Checked."),
+        (Some("read_only"), false, "Checked."),
+        (Some("follow"), false, "Checked."),
+        (Some("interactive"), false, "The rest follows."),
+        (Some("interactive"), true, "The rest follows."),
+    ] {
+        let s = h.start(if standalone { Mode::Standalone } else { Mode::Daemon }).await;
+        let (l, watcher) = (link(&s, "a", Role::Operator).await, link(&s, "b", Role::Operator).await);
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        if let Some(mode) = mode {
+            get(&watcher, "session.attach", json!({"session": sid, "mode": mode})).await;
+        }
+        // Whoever controls a session is the only one to give it work.
+        let by = if mode == Some("interactive") { &watcher } else { &l };
+        let t = act(by, "task.submit", json!({"session": sid, "prompt": "build it"})).await;
+        let t = until(&l, &id(&t), &["completed"]).await;
+        assert_eq!(t["result"], said, "{mode:?} {standalone}");
+        // It is for people to see, and changes no step.
+        assert_eq!(t["unfinished_steps"], 1);
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_person_who_leaves_is_gone_but_one_whose_connection_is_lost_is_not_yet() {
+    for (leaves, said) in [(true, "Checked."), (false, "The rest follows.")] {
+        let mut script = ends_early();
+        script[1]["until"] = json!("left");
+        let h = Host::new(script, |_| {});
+        std::fs::write(h.dir.path().join("go"), "").unwrap();
+        let s = h.start(Mode::Daemon).await;
+        let (l, person) = (link(&s, "a", Role::Operator).await, link(&s, "b", Role::Operator).await);
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        get(&person, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+        let t = act(&person, "task.submit", json!({"session": sid, "prompt": "build it"})).await;
+        if leaves {
+            get(&person, "session.detach", json!({"session": sid})).await;
+        }
+        person.close();
+        let gone = json!({"filter": {"session": sid, "kinds": ["client.detached"]}});
+        for i in 0.. {
+            if !get(&l, "event.query", gone.clone()).await.as_array().unwrap().is_empty() {
+                break;
+            }
+            assert!(i < 500, "still connected");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::write(h.dir.path().join("left"), "").unwrap();
+        assert_eq!(until(&l, &id(&t), &["completed", "failed"]).await["result"], said, "{leaves}");
+    }
+}
+
+#[tokio::test]
+async fn a_restart_during_the_check_does_not_make_it_endless() {
+    let h = Host::new(ends_early(), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let t = id(&act(&l, "task.submit", json!({"session": sid, "prompt": "build it", "background": true})).await);
+    let checks = |s: &healix_server::Server| {
+        let all = s.rt.sessions.history(&sid).unwrap();
+        all.iter().filter(|(_, m)| m.is_notice() && m.text().contains("what was asked for")).count()
+    };
+    for _ in 0..500 {
+        if checks(&s) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(checks(&s), 1);
+    crash(&h, s).await;
+    std::fs::write(h.dir.path().join("go"), "").unwrap();
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let t = until(&l, &t, &["completed", "failed", "interrupted"]).await;
+    assert_eq!(t["state"], "completed", "{t}");
+    assert!((1..=2).contains(&checks(&s)), "{}", checks(&s));
 }

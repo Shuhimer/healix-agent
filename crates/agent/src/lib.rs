@@ -7,6 +7,7 @@ pub mod attach;
 pub mod command;
 pub mod context;
 pub mod custom;
+mod ending;
 pub mod external;
 pub mod find;
 pub mod grants;

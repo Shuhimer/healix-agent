@@ -33,6 +33,7 @@ struct Call {
 pub struct Repeats {
     calls: HashMap<String, Call>,
     max: u32,
+    changes: u64,
 }
 
 /// What is to become of a call.
@@ -49,7 +50,7 @@ fn key(tool: &str, args: &serde_json::Value) -> String {
 
 impl Repeats {
     pub fn new(max: u32) -> Self {
-        Self { calls: HashMap::new(), max }
+        Self { calls: HashMap::new(), max, changes: 0 }
     }
 
     /// A call is about to be made.
@@ -76,6 +77,7 @@ impl Repeats {
         let first = !std::mem::replace(&mut c.ran, true);
         if mutates {
             if ok && first {
+                self.changes += 1;
                 self.calls.iter_mut().filter(|(k, _)| **k != key).for_each(|(_, c)| c.times = 0);
             }
             return;
@@ -85,6 +87,11 @@ impl Repeats {
             c.times = 1;
         }
         c.shape = Some(shape);
+    }
+
+    /// How many changes there were in this turn.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Somebody said something, or something ended elsewhere.
@@ -147,5 +154,6 @@ mod tests {
         assert!(!look(&mut r), "the same change is no new one");
         r.news();
         assert!(look(&mut r));
+        assert_eq!(r.changes(), 1);
     }
 }
