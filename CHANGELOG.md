@@ -62,6 +62,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `healix` ends when its terminal is closed. The conversation, its lists and the dashboard went on without a terminal, used a
+  whole processor and did not react to `SIGTERM` (seen on Linux). Work in a daemon goes on as before.
 - The web server reads a small request to its end before it refuses it. Otherwise the answer could be lost on the way, as seen on macOS.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
   A JSON list there gets the right program and arguments as a hint, or none if it is no valid list.

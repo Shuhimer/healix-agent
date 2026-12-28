@@ -399,17 +399,109 @@ pub fn utf8_console() {
     }
 }
 
+/// The terminal that keys are read from: standard input, or else the one that
+/// controls the process.
+#[derive(Clone, Copy)]
+pub struct KeyTerminal {
+    #[cfg(unix)]
+    input: bool,
+}
+
+impl KeyTerminal {
+    pub fn now() -> Self {
+        Self {
+            #[cfg(unix)]
+            input: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        }
+    }
+
+    /// Whether it was closed. Reading from it gives nothing without end then.
+    /// Windows ends the process by itself.
+    pub fn is_gone(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // macOS may still take a closed one for a terminal.
+            if HUNG_UP.load(std::sync::atomic::Ordering::SeqCst) {
+                true
+            } else if self.input {
+                !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            } else {
+                std::fs::File::open("/dev/tty").is_err()
+            }
+        }
+        #[cfg(windows)]
+        false
+    }
+}
+
+/// `SIGHUP` came: the terminal was closed.
+#[cfg(unix)]
+static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For those who wait for keys and let nobody else listen to signals. While
+/// there is such a value, `SIGHUP` does not end the process but makes
+/// `KeyTerminal::is_gone` true. After it the process ends as without this, or
+/// `shutdown_signal` tells of it if that was in use. For one at a time.
+#[derive(Default)]
+pub struct HoldEnd {
+    #[cfg(unix)]
+    before: Vec<(nix::sys::signal::Signal, nix::sys::signal::SigAction)>,
+}
+impl HoldEnd {
+    pub fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+            extern "C" fn note(_: i32) {
+                HUNG_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let ours = SigAction::new(SigHandler::Handler(note), SaFlags::SA_RESTART, SigSet::empty());
+            let hold = |s| {
+                // SAFETY: the handler only stores into an atomic.
+                let before = unsafe { sigaction(s, &ours) }.ok()?;
+                if matches!(before.handler(), SigHandler::SigIgn) {
+                    // As `nohup` wants it.
+                    // SAFETY: what was there before comes back.
+                    let _ = unsafe { sigaction(s, &before) };
+                    return None;
+                }
+                Some((s, before))
+            };
+            Self { before: [Signal::SIGHUP].into_iter().filter_map(hold).collect() }
+        }
+        #[cfg(windows)]
+        Self::default()
+    }
+}
+#[cfg(unix)]
+impl Drop for HoldEnd {
+    fn drop(&mut self) {
+        use nix::sys::signal::{SigHandler, raise, sigaction};
+        for (s, before) in self.before.drain(..) {
+            // SAFETY: what was there before comes back.
+            let _ = unsafe { sigaction(s, &before) };
+            let came = HUNG_UP.load(std::sync::atomic::Ordering::SeqCst);
+            if came && matches!(before.handler(), SigHandler::SigDfl) {
+                let _ = raise(s);
+            }
+        }
+    }
+}
+
 /// Completes when the OS asks the process to end.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
+        if HUNG_UP.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
             (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))
         else {
             return std::future::pending().await;
         };
-        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {} }
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => HUNG_UP.store(true, std::sync::atomic::Ordering::SeqCst) }
     }
     #[cfg(windows)]
     {

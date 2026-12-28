@@ -2,9 +2,10 @@
 use crate::chat::screen::{Live, RawMode, Screen};
 use crate::view::{bold, cyan, dim};
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use healix_core::text;
 use healix_tui::editor::Editor;
+use healix_tui::input::Keys;
 
 pub struct Item {
     pub label: String,
@@ -54,7 +55,9 @@ fn said(title: &str, items: &mut [Item], f: impl FnOnce(&mut [Item]) -> Result<P
 fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool, moves: bool) -> Result<Picked> {
     let mut editor = Editor::default();
     let mut screen = Screen::default();
+    let _end = healix_platform::sys::HoldEnd::new();
     let _raw = RawMode::enter()?;
+    let typed = Keys::default();
     let r = loop {
         let filter = editor.buf.to_lowercase();
         let shown: Vec<usize> = (0..items.len())
@@ -95,7 +98,7 @@ fn ask(title: &str, keys: &str, items: &mut [Item], mut at: usize, many: bool, m
             ..Default::default()
         };
         screen.draw("", Some(&live))?;
-        let k = match read()? {
+        let k = match typed.read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => k,
             Event::Paste(s) if !many => {
                 editor.insert(&s.replace(['\r', '\n'], " "));
@@ -156,7 +159,9 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
     let mut editor = Editor::default();
     editor.set(initial);
     let mut screen = Screen::default();
+    let _end = healix_platform::sys::HoldEnd::new();
     let _raw = RawMode::enter()?;
+    let typed = Keys::default();
     let r = loop {
         let width = usize::from(crossterm::terminal::size().map_or(80, |s| s.0).max(20)) - 1;
         let head = format!("{}\n{}", bold(&text::fit(title, width)), dim(&text::fit(keys, width)));
@@ -167,7 +172,7 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
             (editor.buf.clone(), editor.pos)
         };
         screen.draw("", Some(&Live { partial: &head, label: "› ", input: &shown, pos, ..Default::default() }))?;
-        match read()? {
+        match typed.read()? {
             Event::Paste(s) => editor.insert(s.trim()),
             Event::Key(k) if k.kind != KeyEventKind::Release => match (k.code, k.modifiers) {
                 (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break None,
