@@ -81,6 +81,8 @@ fn press(ui: &mut Ui, keys: &str) -> Vec<Effect> {
             "enter" => KeyCode::Enter,
             "pgup" => KeyCode::PageUp,
             "pgdn" => KeyCode::PageDown,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
             "esc" => KeyCode::Esc,
             "tab" => KeyCode::Tab,
             "down" => KeyCode::Down,
@@ -904,6 +906,24 @@ fn a_request_is_approved_after_its_end_was_on_the_screen() {
     let mut u = review(asked("R4", &long));
     shot(&mut u, 100, 24);
     assert_eq!(decided(&press(&mut u, "tab tab enter")), Some("deny"), "a no needs no reading");
+}
+
+/// The end alone is not all of it, and the dialog says so.
+#[test]
+fn who_jumps_to_the_end_of_a_request_is_told_what_is_missing() {
+    let mut u = review(asked("R3", &format!("{} --the-end", "word ".repeat(900))));
+    shot(&mut u, 100, 24);
+    press(&mut u, "end tab");
+    let s = shot(&mut u, 100, 24);
+    assert!(s.contains("--the-end") && s.contains("Home"), "{s}");
+    assert_eq!(decided(&press(&mut u, "enter")), None);
+    press(&mut u, "home");
+    for _ in 0..40 {
+        shot(&mut u, 100, 24);
+        press(&mut u, "pgdn");
+    }
+    assert!(!shot(&mut u, 100, 24).contains("Home"));
+    assert_eq!(decided(&press(&mut u, "enter")), Some("approve"));
 }
 
 /// More rows than fit into the number that they were counted with.

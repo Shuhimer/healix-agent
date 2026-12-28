@@ -321,6 +321,10 @@ impl PolicyEngine {
     /// neither comes from outside the workspace nor counts there.
     /// The same goes for changes of files.
     pub fn for_session(&self, a: &Assessment, workspace: &Path) -> Option<String> {
+        // Nobody has agreed yet, and looking for it would already contact another computer.
+        if a.writes.iter().chain(&a.cwd).any(|p| is_far(p, workspace)) {
+            return None;
+        }
         let ws = normalize(workspace);
         let places = self.work_places(ws.clone());
         if a.writes.iter().map(|p| normalize(p)).any(|p| !places.iter().any(|d| is_under(&p, d))) {
@@ -442,8 +446,7 @@ impl PolicyEngine {
         let command = !a.commands.is_empty() || a.script.is_some();
         // Before anything looks for the file: that alone sends the name of the
         // user to the other computer.
-        let remote =
-            |p: &&PathBuf| p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace);
+        let remote = |p: &&PathBuf| is_far(p, workspace);
         if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
             let closed = self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.closes(p));
             if closed || self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
@@ -590,6 +593,11 @@ fn leads_to(words: &[String]) -> Option<Option<&str>> {
     None
 }
 
+/// Whether a path leads to another computer, unless the work is there anyway.
+fn is_far(p: &Path, workspace: &Path) -> bool {
+    p.to_str().is_some_and(healix_platform::paths::is_remote) && !p.starts_with(workspace)
+}
+
 /// Whether a command may run outside these directories, not counting those up to
 /// a class. A `cd` can fail, so where the line was before counts as well.
 fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option<Risk>) -> bool {
@@ -597,8 +605,7 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option
     const MAX: usize = 24;
     let inside = |d: &PathBuf| {
         // To look for one on another computer would already tell it something.
-        let remote = d.to_str().is_some_and(healix_platform::paths::is_remote) && !d.starts_with(workspace);
-        !remote && places.iter().any(|p| is_under(&normalize(d), p))
+        !is_far(d, workspace) && places.iter().any(|p| is_under(&normalize(d), p))
     };
     let mut at = vec![a.cwd.clone().unwrap_or_else(|| workspace.into())];
     let mut lost = !a.commands.is_empty() && !inside(&at[0]);

@@ -2306,7 +2306,8 @@
       "crates/tui/tests/dashboard.rs::what_needs_other_terms_can_only_be_refused_here",
       "crates/server/tests/grants.rs::a_request_of_the_agent_has_its_words_apart",
       "crates/tui/tests/dashboard.rs::a_request_is_approved_after_its_end_was_on_the_screen",
-      "crates/tui/tests/dashboard.rs::a_request_names_the_words_of_the_agent"
+      "crates/tui/tests/dashboard.rs::a_request_names_the_words_of_the_agent",
+      "crates/tui/tests/dashboard.rs::who_jumps_to_the_end_of_a_request_is_told_what_is_missing"
     ],
     "verify": [
       "cargo xtask lint",

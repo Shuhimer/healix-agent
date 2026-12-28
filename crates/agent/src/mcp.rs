@@ -124,6 +124,10 @@ fn without_keys(cfg: &McpServerConfig, text: &str) -> String {
     if let Some(q) = bare.as_ref().and_then(|u| u.query()).filter(|q| !q.is_empty()) {
         text = text.replace(&format!("?{q}"), "?…");
     }
+    let long = |p: &&str| p.len() > LONG;
+    for part in bare.iter().flat_map(|u| u.path().split('/')).filter(long) {
+        text = text.replace(part, "…");
+    }
     redact(&text)
 }
 
@@ -200,12 +204,15 @@ fn target(c: &McpServerConfig) -> String {
     redact(&if c.command.is_empty() { shown_url(&c.url) } else { out.join(" ") })
 }
 
+/// A part of a path with more letters than this can be a key.
+const LONG: usize = 15;
+
 /// An address without the parts that may be a secret.
 fn shown_url(s: &str) -> String {
     // It may stand behind the name of an option.
     let at = s.find("://").map_or(0, |i| s[..i].rfind('=').map_or(0, |e| e + 1));
     let Ok(u) = reqwest::Url::parse(&s[at..]) else { return MASK.into() };
-    let path: Vec<&str> = u.path().split('/').map(|p| if p.len() > 15 { "…" } else { p }).collect();
+    let path: Vec<&str> = u.path().split('/').map(|p| if p.len() > LONG { "…" } else { p }).collect();
     let port = u.port().map_or(String::new(), |p| format!(":{p}"));
     let user = if u.username().is_empty() { "" } else { "…@" };
     let query = if u.query().is_some() { "?…" } else { "" };

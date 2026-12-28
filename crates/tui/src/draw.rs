@@ -1102,9 +1102,8 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 r.shown(width, 0, usize::from(height), total);
             }
             Paragraph::new(rows).scroll((*scroll, 0)).render(Rect { height, ..i }, f.buffer_mut());
-            if total > usize::from(height) + usize::from(*scroll) {
-                let hint = if read.as_ref().is_some_and(|r| !r.all()) { "dash.read_on" } else { "dash.more_below" };
-                let s = format!("{} {}", look.pick("▼ …", "v ..."), ui.t(hint));
+            let more = total > usize::from(height) + usize::from(*scroll);
+            if let Some(s) = rest(ui, look, more, read.as_ref().is_none_or(Read::all)) {
                 put(f.buffer_mut(), i.x, i.y + height, i.width, &s, color(Tone::Warn));
             }
             let y = i.y + height + 1;
@@ -1142,9 +1141,7 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
             let more = total > height + usize::from(*scroll);
             Paragraph::new(rows).scroll((*scroll, 0)).render(body, f.buffer_mut());
             let mut y = body.bottom();
-            if more {
-                let hint = ui.t(if read.all() { "dash.more_below" } else { "dash.read_on" });
-                let s = format!("{} {hint}", look.pick("▼ …", "v ..."));
+            if let Some(s) = rest(ui, look, more, read.all()) {
                 put(f.buffer_mut(), i.x, y, i.width, &s, color(Tone::Warn));
             }
             y += 1;
@@ -1293,4 +1290,16 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
     }
     add("id", r.id.clone(), Tone::Dim);
     out
+}
+
+/// What a person still has to look at in a dialog.
+fn rest(ui: &Ui, look: &Look, more: bool, all: bool) -> Option<String> {
+    match (more, all) {
+        (true, _) => {
+            let hint = ui.t(if all { "dash.more_below" } else { "dash.read_on" });
+            Some(format!("{} {hint}", look.pick("▼ …", "v ...")))
+        }
+        (false, false) => Some(ui.t("dash.read_all").to_string()),
+        (false, true) => None,
+    }
 }

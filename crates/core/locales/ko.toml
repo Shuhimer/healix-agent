@@ -23,6 +23,7 @@
 "dash.grant_not_here" = "실행할 때만 승인할 수 있습니다"
 "dash.more_below" = "아래에 더 있음: PgDn"
 "dash.read_on" = "아래에 더 있음: PgDn. 끝까지 본 뒤에만 승인할 수 있습니다."
+"dash.read_all" = "건너뛴 부분이 있습니다. Home으로 돌아가 PgDn으로 끝까지 봐야 승인할 수 있습니다."
 "e.task_lost_ownership" = "작업이 더 이상 세션을 소유하지 않습니다."
 "notify.task_completed" = "작업 완료: {title} ({session})"
 "notify.task_failed" = "작업 실패: {title} ({session})"

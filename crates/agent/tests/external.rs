@@ -634,7 +634,7 @@ async fn an_error_of_a_server_does_not_show_the_key_in_its_address() {
             .await;
             let e = env(use_tool(tool, args));
             // The library writes the address in another form than the settings.
-            let url = format!("{}/a/../mcp?key=hush 1234&b=1", base.replace("http://", "HTTP://"));
+            let url = format!("{}/a/../hush-in-the-path/mcp?key=hush 1234&b=1", base.replace("http://", "HTTP://"));
             let c = McpServerConfig { url, risk: "R1".into(), ..Default::default() };
             e.register(|v| v["mcp"]["issues"] = json!(c));
             let ws = e.ws("a");

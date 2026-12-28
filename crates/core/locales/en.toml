@@ -23,6 +23,7 @@
 "dash.grant_not_here" = "It can only be approved when it is called"
 "dash.more_below" = "more below: PgDn"
 "dash.read_on" = "more below: PgDn. A yes counts after you have seen the end."
+"dash.read_all" = "Not all of it was on the screen. Go back (Home), then PgDn to the end: only then a yes counts."
 "e.task_lost_ownership" = "The task no longer owns the session."
 "notify.task_completed" = "Task finished: {title} ({session})"
 "notify.task_failed" = "Task failed: {title} ({session})"
