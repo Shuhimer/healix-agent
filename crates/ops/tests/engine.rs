@@ -2071,6 +2071,7 @@ async fn a_monitor_elsewhere_needs_more_than_a_rule_for_its_command() {
         let check = json!({"type": "command", "command": ["cargo", "check"], "cwd": cwd});
         e.decide("monitor_create", &json!({"name": "m", "check": check}), Profile::Interactive)
     };
-    assert_eq!(decide(json!(e.s.workspace)), Decision::Allow);
+    // As people write it: `\\?\C:\…`, which this setup has on Windows, asks for itself.
+    assert_eq!(decide(json!(healix_agent::policy::normalize(&e.s.workspace))), Decision::Allow);
     assert!(matches!(decide(json!(elsewhere.path())), Decision::Ask { .. }));
 }
