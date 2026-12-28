@@ -2156,16 +2156,20 @@
       "The selected entry can be seen and no row is wider than the terminal, also with 30 columns and 7 rows and with wide characters",
       "What a person has to know before choosing stands in the list and can be paged through",
       "With healix.ui.on_resize keep the scrollback is not cleared either",
+      "SIGTERM during a list ends the program and leaves the terminal as it was",
       "Approvals stay in the conversation"
     ],
     "status": "implemented",
     "tests": [
+      "crates/app/tests/resize.rs::a_request_to_end_gives_the_terminal_back",
       "crates/app/tests/resize.rs::a_list_beside_the_conversation_leaves_nothing_behind",
       "crates/app/tests/resize.rs::what_was_chosen_stays_at_any_width",
       "crates/app/tests/resize.rs::a_list_never_touches_a_scrollback_that_is_to_be_kept",
       "crates/app/tests/resize.rs::the_shell_is_as_before_after_a_list",
       "crates/app/tests/resize.rs::keys_count_while_a_list_changes_its_size",
-      "crates/app/src/chat/list.rs",
+      "crates/app/src/chat/list.rs::the_current_entry_is_seen_at_any_size",
+      "crates/app/src/chat/list.rs::a_text_without_room_is_paged_to_its_end",
+      "crates/app/src/chat/list.rs::a_long_line_shows_the_part_with_the_cursor",
       "crates/app/tests/person.rs::the_first_setup_offers_what_other_agents_have"
     ],
     "verify": [
@@ -2185,14 +2189,14 @@
     ],
     "limitations": [
       "Tried with alacritty_terminal and vt100 as models of a terminal only. Nobody has looked at a real terminal, and Windows code was only cross-checked from Linux",
-      "SIGTERM ends the setup while a list is open and leaves the terminal on the alternate screen. The lists of the start, of --resume and of a conversation do not listen for it either",
+      "SIGTERM while the setup asks for a line of text or a key leaves the terminal in raw mode, as before",
       "Leaving a list after a panic has no test",
       "A line of text or a key that the setup asks for is still on the normal screen and relies on arithmetic when the width changes"
     ],
     "evidence": [
       "Linux, the former implementation: all five tests of resize.rs failed, as they require the alternate screen. Without that requirement two still showed the fault: with keep a second heading of the list stayed in the scrollback, and at 30 columns and 7 rows the heading of the list of sessions was cut off. The one about keys failed because it was drawn at every step, the one about the chosen line passed",
       "Linux after the change: lint, lint for x86_64-pc-windows-gnu and the tests of the packages healix and healix-tui passed; the five tests passed five more times in a row",
-      "SIGTERM was sent to the first list of the setup by hand on Linux: the program ended and did not leave the alternate screen"
+      "SIGTERM during a list left the terminal on the alternate screen at first, and in a conversation it had no effect; a test covers both now"
     ]
   }
 ]

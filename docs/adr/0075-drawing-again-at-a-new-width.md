@@ -71,5 +71,5 @@ Ages in tables, such as "3m ago", are those of the moment when they are drawn.
 
 A line of text or a key that the setup asks for is still drawn on the normal screen with the arithmetic (`Screen::draw`).
 
-No list listens for `SIGTERM`. Before a conversation, for example in the setup, it ends the program and leaves the terminal on
-the alternate screen and in raw mode; `reset` helps. In a list of a conversation it has no effect, as before.
+`SIGTERM` during a list waits until the terminal is given back, at most a quarter of a second, and then ends the program
+(`HoldEnd` in `crates/platform`). At a line of text or a key that the setup asks for it still leaves the terminal in raw mode.

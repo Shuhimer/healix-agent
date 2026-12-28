@@ -431,10 +431,61 @@ impl KeyTerminal {
     }
 }
 
+/// `SIGTERM` came during a `HoldEnd`, and nobody has acted on it yet.
+#[cfg(unix)]
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While there is such a value, `SIGTERM` does not end the process but waits,
+/// so that the terminal can be given back first. Then it ends as without this,
+/// or `shutdown_signal` tells of it if that was in use. For one at a time.
+#[derive(Default)]
+pub struct HoldEnd {
+    #[cfg(unix)]
+    before: Option<nix::sys::signal::SigAction>,
+}
+impl HoldEnd {
+    pub fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+            extern "C" fn note(_: i32) {
+                ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let ours = SigAction::new(SigHandler::Handler(note), SaFlags::SA_RESTART, SigSet::empty());
+            // SAFETY: the handler only stores into an atomic.
+            Self { before: unsafe { sigaction(Signal::SIGTERM, &ours) }.ok() }
+        }
+        #[cfg(windows)]
+        Self::default()
+    }
+    /// The process is to end.
+    pub fn asked(&self) -> bool {
+        #[cfg(unix)]
+        return ASKED.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(windows)]
+        false
+    }
+}
+#[cfg(unix)]
+impl Drop for HoldEnd {
+    fn drop(&mut self) {
+        use nix::sys::signal::{SigHandler, Signal, raise, sigaction};
+        let Some(before) = self.before.take() else { return };
+        // SAFETY: what was there before comes back.
+        let _ = unsafe { sigaction(Signal::SIGTERM, &before) };
+        if self.asked() && matches!(before.handler(), SigHandler::SigDfl) {
+            let _ = raise(Signal::SIGTERM);
+        }
+    }
+}
+
 /// Completes when the OS asks the process to end.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
+        if ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut int), Ok(mut hup)) =
             (signal(SignalKind::terminate()), signal(SignalKind::interrupt()), signal(SignalKind::hangup()))

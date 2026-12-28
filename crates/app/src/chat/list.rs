@@ -7,6 +7,7 @@ use crate::view::{bold, dim};
 use anyhow::Result;
 use crossterm::event::Event;
 use healix_core::text;
+use healix_platform::sys::HoldEnd;
 use healix_tui::input::{Input, Keys};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -40,7 +41,12 @@ pub struct List {
     about: usize,
     part: Option<usize>,
     _alt: AltScreen,
+    // After the terminal is as before.
+    end: HoldEnd,
 }
+
+/// Nobody waits longer without a look whether the program is to end.
+const LOOK: Duration = Duration::from_millis(250);
 
 fn size() -> (u16, u16) {
     crossterm::terminal::size().unwrap_or((80, 24))
@@ -48,7 +54,9 @@ fn size() -> (u16, u16) {
 
 impl List {
     pub fn open() -> Result<Self> {
+        let end = HoldEnd::new();
         Ok(Self {
+            end,
             screen: Screen::default(),
             settle: Settle::new(size()),
             drawn: false,
@@ -177,8 +185,13 @@ impl List {
         true
     }
 
-    fn wait(&self) -> Option<Duration> {
-        self.settle.due().map(|t| t.saturating_duration_since(Instant::now()))
+    /// How long to wait for a key, or `None` if it is time to draw.
+    fn wait(&self) -> Result<Option<Duration>> {
+        if self.end.asked() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let left = self.settle.due().map_or(LOOK, |t| t.saturating_duration_since(Instant::now()));
+        Ok(Some(left.min(LOOK)).filter(|t| !t.is_zero()))
     }
     fn seen(&mut self, e: Option<Event>) -> Option<Event> {
         if matches!(e, Some(Event::Resize(..))) {
@@ -188,19 +201,21 @@ impl List {
     }
     /// The next event, or nothing if it is time to draw.
     pub fn read(&mut self, keys: &Keys) -> Result<Option<Event>> {
-        let e = keys.read_for(self.wait())?;
-        Ok(self.seen(e))
+        while let Some(t) = self.wait()? {
+            if let Some(e) = keys.read_for(Some(t))? {
+                return Ok(self.seen(Some(e)));
+            }
+        }
+        Ok(None)
     }
     /// The same for those who let other tasks go on.
     pub async fn next(&mut self, keys: &mut Input) -> Result<Option<Event>> {
-        let e = match self.wait() {
-            None => keys.next().await,
-            Some(t) => match tokio::time::timeout(t, keys.next()).await {
-                Ok(e) => e,
-                Err(_) => return Ok(None),
-            },
-        };
-        Ok(self.seen(e.transpose()?))
+        while let Some(t) = self.wait()? {
+            if let Ok(e) = tokio::time::timeout(t, keys.next()).await {
+                return Ok(self.seen(e.transpose()?));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -250,6 +265,7 @@ mod tests {
             about: 0,
             part: None,
             _alt: AltScreen::none(),
+            end: HoldEnd::default(),
         }
     }
     fn plain(s: &str) -> String {

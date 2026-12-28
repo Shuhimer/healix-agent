@@ -768,3 +768,37 @@ fn keys_count_while_a_list_changes_its_size() {
     a.wait_until("what was typed", |s| s.contains("/ third") && s.contains("› mock/third") && !s.contains("둘째"));
     assert!(a.wrote("\x1b[?2026h") - drawn < 5, "it is not drawn at every step");
 }
+
+#[test]
+fn a_request_to_end_gives_the_terminal_back() {
+    let e = two_models("");
+    e.ok(&["run", "--session", "talk-a", "compare"]);
+    let own = e.home().to_string_lossy().into_owned();
+    let none = e.dir.path().join("none").to_string_lossy().into_owned();
+    let pid = e.dir.path().join("pid");
+    // Before a conversation, and in one: a list that lets others go on, and one that does not.
+    for (args, home, list) in [
+        ("init --no-import", &none, ("", "Which service answers?")),
+        ("--resume", &own, ("", "This directory")),
+        ("attach talk-a", &own, ("/resume", "This directory")),
+        ("attach talk-a", &own, ("/model", "Model for this conversation")),
+    ] {
+        let one = format!("echo $$ > \"{}\"; exec \"{BIN}\" {args}", pid.display());
+        let shell = format!(
+            "export HEALIX_HOME='{home}'; sh -c '{one}'; stty -a | grep -oE -- '-?(icanon|echo) ' | tr -d '\\n'; echo; \
+             echo THE END; read -r x"
+        );
+        let mut t = Flow::run(&e, "/bin/sh", &["-c", &shell], 100, 30);
+        if list.0.is_empty() {
+            t.wait_until(list.1, |s| t.alternate() && s.contains(list.1));
+        } else {
+            t.wait("end of report");
+            std::thread::sleep(Duration::from_millis(300));
+            open(&mut t, list);
+        }
+        let id = std::fs::read_to_string(&pid).unwrap();
+        assert!(std::process::Command::new("kill").arg(id.trim()).status().unwrap().success());
+        let s = t.wait_until("the shell", |s| s.contains("THE END"));
+        assert!(!t.alternate() && s.contains("icanon echo") && !s.contains("-icanon"), "{args} {list:?}: {s}");
+    }
+}
