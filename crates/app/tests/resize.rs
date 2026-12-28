@@ -779,6 +779,8 @@ fn a_request_to_end_gives_the_terminal_back() {
     // Before a conversation, and in one: a list that lets others go on, and one that does not.
     for (args, home, list) in [
         ("init --no-import", &none, ("", "Which service answers?")),
+        // And a line that is typed.
+        ("init --no-import", &none, ("Ollama", "Address")),
         ("--resume", &own, ("", "This directory")),
         ("attach talk-a", &own, ("/resume", "This directory")),
         ("attach talk-a", &own, ("/model", "Model for this conversation")),
@@ -791,6 +793,13 @@ fn a_request_to_end_gives_the_terminal_back() {
         let mut t = Flow::run(&e, "/bin/sh", &["-c", &shell], 100, 30);
         if list.0.is_empty() {
             t.wait_until(list.1, |s| t.alternate() && s.contains(list.1));
+        } else if list.0 == "Ollama" {
+            t.wait_until("the list", |s| t.alternate() && s.contains(list.0));
+            t.line(list.0);
+            t.wait_until("where it is", |s| t.alternate() && s.contains("Where is it?"));
+            // The last one is any other address.
+            t.send("\x1b[A").send(&"\x1b[B".repeat(12)).send("\r");
+            t.wait_until(list.1, |s| !t.alternate() && s.contains(list.1));
         } else {
             t.wait("end of report");
             std::thread::sleep(Duration::from_millis(300));

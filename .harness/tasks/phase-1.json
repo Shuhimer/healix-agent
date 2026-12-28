@@ -2103,46 +2103,6 @@
     ]
   },
   {
-    "id": "A-37",
-    "title": "The program ends with its terminal",
-    "description": "Closing the terminal left the conversation or the dashboard running without end, with a whole processor in use and deaf to SIGTERM.",
-    "phase": 1,
-    "priority": "P1",
-    "dependencies": [
-      "A-01"
-    ],
-    "acceptance": [
-      "The conversation, a list in it, the list of sessions and the dashboard end within seconds after their terminal was closed",
-      "Work in a daemon goes on when the terminal of its conversation is closed"
-    ],
-    "status": "implemented",
-    "tests": [
-      "crates/app/tests/hangup.rs::a_chat_ends_with_its_terminal",
-      "crates/app/tests/hangup.rs::work_in_the_daemon_goes_on_without_the_terminal",
-      "crates/app/tests/hangup.rs::a_list_in_the_chat_ends_with_the_terminal",
-      "crates/app/tests/hangup.rs::the_list_of_sessions_ends_with_the_terminal",
-      "crates/app/tests/hangup.rs::the_dashboard_ends_with_its_terminal"
-    ],
-    "verify": [
-      "cargo xtask lint",
-      "cargo test -p healix --test hangup"
-    ],
-    "files": [
-      "crates/tui/src/input.rs",
-      "crates/platform/src/sys.rs",
-      "crates/app/src/pick.rs"
-    ],
-    "limitations": [
-      "Not tried on Windows, where the system ends a program with its console",
-      "If the terminal goes in the very moment in which a key is taken, crossterm can still wait without end"
-    ],
-    "evidence": [
-      "Found on Linux with programs that ran on for 40 minutes after their terminal was closed",
-      "Linux before the change: four of the five tests failed; the list of sessions did end before",
-      "Linux after the change: the five tests passed"
-    ]
-  },
-  {
     "id": "A-36",
     "title": "Lists to choose from leave nothing behind",
     "description": "PR 3 of 3 after A-34: the lists beside a conversation, at the start and in the setup are shown on the alternate screen and drawn as a whole after a change of the size.",
@@ -2157,7 +2117,7 @@
       "The selected entry can be seen and no row is wider than the terminal, also with 30 columns and 7 rows and with wide characters",
       "What a person has to know before choosing stands in the list and can be paged through; in a terminal too low for that nothing can be chosen",
       "With healix.ui.on_resize keep the scrollback is not cleared either",
-      "SIGTERM during a list ends the program and leaves the terminal as it was",
+      "SIGTERM during a list or while a line is asked for ends the program and leaves the terminal as it was",
       "Approvals stay in the conversation"
     ],
     "status": "implemented",
@@ -2191,7 +2151,6 @@
     ],
     "limitations": [
       "Tried with alacritty_terminal and vt100 as models of a terminal only. Nobody has looked at a real terminal, and Windows code was only cross-checked from Linux",
-      "SIGTERM while the setup asks for a line of text or a key leaves the terminal in raw mode, as before",
       "Leaving a list after a panic has no test",
       "A line of text or a key that the setup asks for is still on the normal screen and relies on arithmetic when the width changes"
     ],
@@ -2199,6 +2158,48 @@
       "Linux, the former implementation: all five tests of resize.rs failed, as they require the alternate screen. Without that requirement two still showed the fault: with keep a second heading of the list stayed in the scrollback, and at 30 columns and 7 rows the heading of the list of sessions was cut off. The one about keys failed because it was drawn at every step, the one about the chosen line passed",
       "Linux after the change: lint, lint for x86_64-pc-windows-gnu and the tests of the packages healix and healix-tui passed; the five tests passed five more times in a row",
       "SIGTERM during a list left the terminal on the alternate screen at first, and in a conversation it had no effect; a test covers both now"
+    ]
+  },
+  {
+    "id": "A-37",
+    "title": "The program ends with its terminal",
+    "description": "Closing the terminal left the conversation or the dashboard running without end, with a whole processor in use and deaf to SIGTERM.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "The conversation, a list in it, the list of sessions and the dashboard end within seconds after their terminal was closed",
+      "Work in a daemon goes on when the terminal of its conversation is closed"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/hangup.rs::a_chat_ends_with_its_terminal",
+      "crates/app/tests/hangup.rs::work_in_the_daemon_goes_on_without_the_terminal",
+      "crates/app/tests/hangup.rs::a_list_in_the_chat_ends_with_the_terminal",
+      "crates/app/tests/hangup.rs::being_told_of_the_end_is_enough",
+      "crates/app/tests/hangup.rs::the_list_of_sessions_ends_with_the_terminal",
+      "crates/app/tests/hangup.rs::the_dashboard_ends_with_its_terminal"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo test -p healix --test hangup"
+    ],
+    "files": [
+      "crates/tui/src/input.rs",
+      "crates/platform/src/sys.rs",
+      "crates/app/src/pick.rs"
+    ],
+    "limitations": [
+      "Not tried on Windows, where the system ends a program with its console",
+      "If the terminal goes in the very moment in which a key is taken, crossterm can still wait without end"
+    ],
+    "evidence": [
+      "Found on Linux with programs that ran on for 40 minutes after their terminal was closed",
+      "Linux before the change: four of the five tests failed; the list of sessions did end before",
+      "CI on macOS: the list in a conversation still ran at first, as the closed terminal could not be told from an open one there, by all appearances. The signal of it counts as well since then",
+      "Linux after the change: all tests of hangup.rs passed"
     ]
   }
 ]

@@ -415,12 +415,15 @@ impl KeyTerminal {
         }
     }
 
-    /// Whether it was closed. Reading from it gives nothing without end then.
+    /// Whether it was closed, or the process is to end while somebody waits. Reading from it gives nothing without end then.
     /// Windows ends the process by itself.
     pub fn is_gone(&self) -> bool {
         #[cfg(unix)]
         {
-            if self.input {
+            // macOS may still take a closed one for a terminal.
+            if TOLD.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                true
+            } else if self.input {
                 !std::io::IsTerminal::is_terminal(&std::io::stdin())
             } else {
                 std::fs::File::open("/dev/tty").is_err()
@@ -431,50 +434,58 @@ impl KeyTerminal {
     }
 }
 
-/// `SIGTERM` came during a `HoldEnd`, and nobody has acted on it yet.
+/// The signal that came: `SIGHUP`, as the terminal was closed, or `SIGTERM`
+/// during a `HoldEnd`.
 #[cfg(unix)]
-static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TOLD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// While there is such a value, `SIGTERM` does not end the process but waits,
-/// so that the terminal can be given back first. Then it ends as without this,
-/// or `shutdown_signal` tells of it if that was in use. For one at a time.
+/// For those who wait for keys and let nobody else listen to signals. While
+/// there is such a value, `SIGHUP` and `SIGTERM` do not end the process but make
+/// `KeyTerminal::is_gone` true, so that the terminal can be given back first.
+/// After it the process ends as without this, or `shutdown_signal` tells of it
+/// if that was in use. For one at a time.
 #[derive(Default)]
 pub struct HoldEnd {
     #[cfg(unix)]
-    before: Option<nix::sys::signal::SigAction>,
+    before: Vec<(nix::sys::signal::Signal, nix::sys::signal::SigAction)>,
 }
 impl HoldEnd {
     pub fn new() -> Self {
         #[cfg(unix)]
         {
             use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-            extern "C" fn note(_: i32) {
-                ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            extern "C" fn note(s: i32) {
+                TOLD.store(s, std::sync::atomic::Ordering::SeqCst);
             }
             let ours = SigAction::new(SigHandler::Handler(note), SaFlags::SA_RESTART, SigSet::empty());
-            // SAFETY: the handler only stores into an atomic.
-            Self { before: unsafe { sigaction(Signal::SIGTERM, &ours) }.ok() }
+            let hold = |s| {
+                // SAFETY: the handler only stores into an atomic.
+                let before = unsafe { sigaction(s, &ours) }.ok()?;
+                if matches!(before.handler(), SigHandler::SigIgn) {
+                    // As `nohup` wants it.
+                    // SAFETY: what was there before comes back.
+                    let _ = unsafe { sigaction(s, &before) };
+                    return None;
+                }
+                Some((s, before))
+            };
+            Self { before: [Signal::SIGHUP, Signal::SIGTERM].into_iter().filter_map(hold).collect() }
         }
         #[cfg(windows)]
         Self::default()
-    }
-    /// The process is to end.
-    pub fn asked(&self) -> bool {
-        #[cfg(unix)]
-        return ASKED.load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(windows)]
-        false
     }
 }
 #[cfg(unix)]
 impl Drop for HoldEnd {
     fn drop(&mut self) {
-        use nix::sys::signal::{SigHandler, Signal, raise, sigaction};
-        let Some(before) = self.before.take() else { return };
-        // SAFETY: what was there before comes back.
-        let _ = unsafe { sigaction(Signal::SIGTERM, &before) };
-        if self.asked() && matches!(before.handler(), SigHandler::SigDfl) {
-            let _ = raise(Signal::SIGTERM);
+        use nix::sys::signal::{SigHandler, raise, sigaction};
+        for (s, before) in self.before.drain(..) {
+            // SAFETY: what was there before comes back.
+            let _ = unsafe { sigaction(s, &before) };
+            let came = TOLD.load(std::sync::atomic::Ordering::SeqCst) == s as i32;
+            if came && matches!(before.handler(), SigHandler::SigDfl) {
+                let _ = raise(s);
+            }
         }
     }
 }
@@ -483,7 +494,7 @@ impl Drop for HoldEnd {
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        if ASKED.load(std::sync::atomic::Ordering::SeqCst) {
+        if TOLD.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             return;
         }
         use tokio::signal::unix::{SignalKind, signal};
@@ -492,7 +503,7 @@ pub async fn shutdown_signal() {
         else {
             return std::future::pending().await;
         };
-        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => {} }
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {}, _ = hup.recv() => TOLD.store(SignalKind::hangup().as_raw_value(), std::sync::atomic::Ordering::SeqCst) }
     }
     #[cfg(windows)]
     {
