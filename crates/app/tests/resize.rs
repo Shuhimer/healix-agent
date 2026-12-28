@@ -153,8 +153,19 @@ fn flat(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// `compare  1m 3s ago` without the time.
+fn ageless(r: &str) -> String {
+    let Some(i) = r.find(" ago") else { return r.into() };
+    let time = |w: &str| w.starts_with(|c: char| c.is_ascii_digit()) && w.ends_with(['s', 'm', 'h', 'd']);
+    let mut head = &r[..i];
+    while let Some((before, _)) = head.rsplit_once(' ').filter(|(_, w)| time(w)) {
+        head = before;
+    }
+    format!("{head} 0s{}", &r[i..])
+}
+
 /// What differs between two runs although nothing is wrong: the name of the
-/// session, and how long something has taken.
+/// session, how long something has taken and how long ago it was.
 fn same(rows: &[String]) -> Vec<String> {
     let one = |r: &String| {
         let r = r.replace(['◓', '◑', '◒'], "◐").replace("talk-b", "talk-a").replace("other-b", "other-a");
@@ -169,7 +180,7 @@ fn same(rows: &[String]) -> Vec<String> {
                 rest = &rest[n..];
             }
         }
-        out + rest
+        ageless(&(out + rest))
     };
     rows.iter().map(one).collect()
 }
