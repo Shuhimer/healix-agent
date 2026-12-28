@@ -1,9 +1,11 @@
 //! Text output: tables, details, relative times. Everything that came from a
 //! server is stripped of terminal control sequences first.
+use crate::markdown::cell_lines;
 use healix_core::i18n::Said;
 pub use healix_core::i18n::screen;
 use healix_core::{Lang, brand, parse_time, text};
 use serde_json::Value;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static COLOR: AtomicBool = AtomicBool::new(false);
@@ -124,8 +126,14 @@ pub fn width() -> usize {
 }
 
 /// Columns padded by display width; the widest text column gives way when the
-/// terminal is too narrow.
+/// terminal is too narrow. In a terminal its text goes on in further lines,
+/// elsewhere it is cut.
 pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
+    let terminal = std::io::stdout().is_terminal() && crossterm::terminal::size().is_ok_and(|(columns, _)| columns > 0);
+    laid_out(head, rows, max, terminal)
+}
+
+fn laid_out(head: &[&str], rows: &[Vec<String>], max: usize, terminal: bool) -> String {
     if rows.is_empty() {
         return dim(&t("said.no_rows"));
     }
@@ -136,10 +144,13 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
             w[i] = w[i].max(text::width(&text::strip_ansi(c)));
         }
     }
+    let wanted: usize = w.iter().sum();
     while w.iter().sum::<usize>() + 2 * (w.len() - 1) > max {
         let Some(i) = (0..w.len()).max_by_key(|i| w[*i]).filter(|i| w[*i] > 8) else { break };
         w[i] -= 1;
     }
+    // Where even narrow columns are too many, more lines would not help.
+    let wraps = terminal && w.iter().sum::<usize>() < wanted && w.iter().sum::<usize>() + 2 * (w.len() - 1) <= max;
     let line = |cells: &[String]| {
         let mut s = String::new();
         for (i, c) in cells.iter().enumerate() {
@@ -153,12 +164,27 @@ pub fn table(head: &[&str], rows: &[Vec<String>], max: usize) -> String {
         }
         s
     };
-    let mut out = dim(&line(&head));
-    for r in rows {
-        out.push('\n');
-        out.push_str(&line(r));
-    }
-    out
+    // The lines of one row. Only a table that wraps has more than one.
+    let lines = |cells: &[String]| -> Vec<String> {
+        if !wraps {
+            return vec![line(cells)];
+        }
+        let c: Vec<Vec<String>> = cells.iter().enumerate().map(|(i, c)| cell_lines(c, w[i])).collect();
+        (0..c.iter().map(Vec::len).max().unwrap_or(1))
+            .map(|k| {
+                let part: Vec<String> = c.iter().map(|c| c.get(k).cloned().unwrap_or_default()).collect();
+                line(&part).trim_end().to_string()
+            })
+            .collect()
+    };
+    let head: Vec<String> = lines(&head).iter().map(|l| dim(l)).collect();
+    let body: Vec<Vec<String>> = rows.iter().map(|r| lines(r)).collect();
+    // There are no lines around the cells, so an empty one is what shows where
+    // a row of several ends.
+    let tall = head.len() > 1 || body.iter().any(|r| r.len() > 1);
+    let between = if tall { "\n\n" } else { "\n" };
+    let body: Vec<String> = body.iter().map(|r| r.join("\n")).collect();
+    format!("{}{between}{}", head.join("\n"), body.join(between))
 }
 
 /// A prompt command, with the words of the ones that are built in translated.
@@ -762,6 +788,28 @@ mod tests {
         assert_eq!(col(l[1]), col(l[2]));
         assert!(!t.contains('\u{1b}') && !t.contains('\u{8}') && t.contains("ab"));
         assert!(table(&["A", "B"], &[vec!["x".repeat(100), "y".into()]], 40).lines().all(|l| text::width(l) <= 40));
+    }
+
+    #[test]
+    fn a_terminal_wraps_cells_and_a_pipe_does_not() {
+        let rows = [vec!["a1".into(), "하나 둘 셋 넷 다섯 여섯 일곱 여덟".into()], vec!["b2".into(), "x".into()]];
+        for width in [20, 30, 40, 60, 80, 100] {
+            let t = laid_out(&["ID", "TITLE"], &rows, width, true);
+            assert!(t.lines().all(|l| text::width(l) <= width), "{width}: {t}");
+            assert!(!t.contains('…') && t.contains("여덟"), "{width}: {t}");
+        }
+        // Head, a row of three lines and one of a single line, an empty one between.
+        assert_eq!(
+            laid_out(&["ID", "TITLE"], &rows, 20, true),
+            "ID  TITLE\n\na1  하나 둘 셋 넷\n    다섯 여섯 일곱\n    여덟\n\nb2  x"
+        );
+        // What is not a terminal gets what it got before.
+        assert_eq!(laid_out(&["ID", "TITLE"], &rows, 20, false), "ID  TITLE\na1  하나 둘 셋 넷 …\nb2  x");
+        assert_eq!(laid_out(&["ID", "TITLE"], &rows, 60, true), laid_out(&["ID", "TITLE"], &rows, 60, false));
+        // Too many columns for any width: cut as before, not broken into lines.
+        let many = [vec!["abcdefghij".to_string(); 4]];
+        let head = ["A", "B", "C", "D"];
+        assert_eq!(laid_out(&head, &many, 20, true), laid_out(&head, &many, 20, false));
     }
 
     #[test]
