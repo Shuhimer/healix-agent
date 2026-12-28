@@ -5,6 +5,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- On Windows, `autonomous` no longer asks before making a directory or an empty file in the workspace, or before removing
+  a small file that the session itself made, for the forms of PowerShell, `cmd` and Git for Windows listed in
+  [ADR 78](docs/adr/0078-making-and-removing-files-on-windows.md). `/undo` brings removed files back.
+- On Windows, `mkdir` and `touch` run directly or in `bash` now ask when it is not certain which place a path means
+  (`C:x`, `a:b`, `con`, a way over a junction), or when a directly run program is not the one of Git.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added
