@@ -181,11 +181,18 @@ fn cookie(value: String) -> Reply {
     reply
 }
 
+/// Closing before all of the request has come can take the answer away from
+/// the other side, so a small body is read first.
+async fn refuse(req: Request<Incoming>, status: StatusCode) -> Reply {
+    let _ = Limited::new(req.into_body(), 256).collect().await;
+    empty(status)
+}
+
 async fn dispatch(mut req: Request<Incoming>, client: Client) -> Reply {
     let state = &client.state;
     let path = req.uri().path();
     if req.uri().authority().is_some() || req.uri().query().is_some() {
-        return empty(StatusCode::BAD_REQUEST);
+        return refuse(req, StatusCode::BAD_REQUEST).await;
     }
     let Some(secure) = check(
         req.headers(),
@@ -196,7 +203,7 @@ async fn dispatch(mut req: Request<Incoming>, client: Client) -> Reply {
         state.proxies(),
         req.method() != Method::GET || path == "/ws",
     ) else {
-        return empty(StatusCode::FORBIDDEN);
+        return refuse(req, StatusCode::FORBIDDEN).await;
     };
     match (req.method(), path) {
         (&Method::POST, "/login") => {

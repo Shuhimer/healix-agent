@@ -59,6 +59,29 @@ fn only_a_local_operator_can_issue_a_single_use_login() {
 }
 
 #[test]
+fn a_refusal_arrives_when_the_body_comes_late() {
+    let e = Env::with("[web]\nenabled=true\nport=0");
+    e.daemon();
+    let v = e.json(&["web", "status"]);
+    let a = v["url"].as_str().unwrap().strip_prefix("http://").unwrap();
+    for (path, status) in [("/login", "403"), ("/login?a", "400")] {
+        let mut s = TcpStream::connect(a).unwrap();
+        let head =
+            format!("POST {path} HTTP/1.1\r\nHost: {a}\r\nOrigin: https://other.example\r\nContent-Length: 4\r\n\r\n");
+        s.write_all(head.as_bytes()).unwrap();
+        // Closing now would reset the connection when the body comes, and some
+        // systems throw away an answer that was not read by then.
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        assert!(s.read(&mut [0; 1]).is_err(), "it answered before all had come");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"code").unwrap();
+        let mut r = String::new();
+        s.read_to_string(&mut r).unwrap();
+        assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+    }
+}
+
+#[test]
 fn plaintext_external_binds_are_rejected() {
     let e = Env::new();
     let r = e.run(&["web", "--host", "0.0.0.0", "--port", "0", "--no-open"]);

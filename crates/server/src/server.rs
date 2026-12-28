@@ -864,6 +864,17 @@ impl Server {
 
     // ---- control ----
 
+    /// Whether a client is there from which somebody can type into a session.
+    /// `run` only looks at one. A client that has just vanished may come back.
+    pub(crate) fn can_be_typed_in(&self, session: &str) -> bool {
+        let there = |c: &ConnInfo| c.attached.get(session) == Some(&AttachMode::Interactive);
+        let attached = lock(&self.conns).values().any(there);
+        attached
+            || lock(&self.leases)
+                .get(session)
+                .is_some_and(|l| l.gone_since.is_none_or(|t| t.elapsed() <= CONTROL_GRACE))
+    }
+
     pub(crate) fn expire_control(&self) {
         let gone: Vec<String> = {
             let mut l = lock(&self.leases);

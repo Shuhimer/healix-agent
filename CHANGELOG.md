@@ -30,6 +30,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A table in an answer stays a table in a narrow terminal: text is wrapped inside
+  the cells, and where a row has several lines, the next one is set apart. Only where
+  the columns cannot be narrow enough is it shown as a list. The columns are
+  aligned as the table says (`:--`, `:-:`, `--:`).
+- Tables of commands wrap their column of text in a terminal where they cut it before. Names are not broken.
+  Output into pipes and files is as it was.
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
 - In `autonomous` the agent removes small files that it made itself in this session, and copies a file to a new name in the
@@ -37,6 +43,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   directories and patterns. `/undo` brings such a file back. Not on Windows.
 - In `autonomous` a rule such as `Bash(python3:*)` is enough for a line that first does what this level permits anyway, such
   as `mkdir out && python3 build.py`.
+- Work with noted steps that nobody follows (`healix run`, schedules, background tasks) is compared with its request before it
+  ends, and goes on if something is left. This takes at least one more request to the model. A session that is open in a
+  conversation is not affected ([ADR 74](docs/adr/0074-a-check-before-the-end.md)).
+- `healix run` prints the answer before that check to standard error and only the last one to standard output.
 - Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
 - `healix run` without a terminal tells the model that nobody can approve, instead of a refusal by the operator.
 
@@ -54,7 +64,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - `healix` ends when its terminal is closed. The conversation, its lists and the dashboard went on without a terminal, used a
   whole processor and did not react to `SIGTERM` (seen on Linux). Work in a daemon goes on as before.
+- The web server reads a small request to its end before it refuses it. Otherwise the answer could be lost on the way, as seen on macOS.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
+  A JSON list there gets the right program and arguments as a hint, or none if it is no valid list.
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
   asks for a second reason, it is shown.
 - `cd` to a relative directory asks if `CDPATH` is set.

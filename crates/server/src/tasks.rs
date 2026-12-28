@@ -1520,6 +1520,9 @@ impl HubUi {
 
 #[async_trait]
 impl Ui for HubUi {
+    fn somebody(&self) -> bool {
+        self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
+    }
     fn additions(&self) -> Vec<(String, String)> {
         let Some(s) = self.server.upgrade() else { return vec![] };
         let rows = s.rt.db.rows(

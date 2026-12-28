@@ -107,11 +107,18 @@ impl Markdown {
     }
 }
 
-/// Rows as columns if they fit, else one line for each cell. Nothing is cut.
+/// A longer word than this is broken before others have less room.
+const LONG_WORD: usize = 24;
+
+/// Rows as columns. Text is wrapped inside the cells where the columns do not
+/// fit, and if they cannot be narrow enough, there is one line for each cell.
+/// Nothing is cut.
 fn table(rows: &[String], width: usize, whole: bool) -> String {
     let cells = |r: &str| -> Vec<String> {
-        let r = r.strip_prefix('|').unwrap_or(r);
-        let r = r.strip_suffix('|').unwrap_or(r).replace("\\|", "\u{1}");
+        // Before the last mark is taken off: it may be an escaped one.
+        let r = r.replace("\\|", "\u{1}");
+        let r = r.strip_prefix('|').unwrap_or(&r);
+        let r = r.strip_suffix('|').unwrap_or(r);
         r.split('|').map(|c| c.trim().replace('\u{1}', "|")).collect()
     };
     let rule = |r: &str| r.contains('-') && r.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
@@ -120,31 +127,155 @@ fn table(rows: &[String], width: usize, whole: bool) -> String {
         return rows.iter().map(|r| wrap(&inline(r, whole), width, 0)).collect::<Vec<_>>().join("\n");
     }
     let head = cells(&rows[0]);
+    // What share of the free room stands left of a cell, in halves.
+    let align: Vec<usize> = cells(&rows[1])
+        .iter()
+        .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) => 1,
+            (false, true) => 2,
+            _ => 0,
+        })
+        .collect();
     let body: Vec<Vec<String>> = rows[2..].iter().map(|r| cells(r)).collect();
     let n = body.iter().map(Vec::len).max().unwrap_or(0).max(head.len());
     let get = |r: &[String], i: usize| r.get(i).map_or(String::new(), |c| inline(c, whole));
     let size = |s: &str| text::width(&text::strip_ansi(s));
-    let wide: Vec<usize> =
+    let mut wide: Vec<usize> =
         (0..n).map(|i| body.iter().chain([&head]).map(|r| size(&get(r, i))).max().unwrap_or(0)).collect();
-    if width > 0 && wide.iter().sum::<usize>() + 3 * n.saturating_sub(1) > width {
-        let one = |r: &Vec<String>| {
-            (0..n)
-                .filter(|i| !get(r, *i).is_empty() || !get(&head, *i).is_empty())
-                .map(|i| wrap(&format!("{}: {}", bold(&text::strip_ansi(&get(&head, i))), get(r, i)), width, 2))
-                .collect::<Vec<_>>()
-                .join("\n")
+    let gaps = 3 * n.saturating_sub(1);
+    if width > 0 && wide.iter().sum::<usize>() + gaps > width {
+        // A column is not made narrower than a short word, or than it is.
+        let least: Vec<usize> = wide.iter().map(|w| (*w).min(8)).collect();
+        if least.iter().sum::<usize>() + gaps > width {
+            let one = |r: &Vec<String>| {
+                (0..n)
+                    .filter(|i| !get(r, *i).is_empty() || !get(&head, *i).is_empty())
+                    .map(|i| wrap(&format!("{}: {}", bold(&text::strip_ansi(&get(&head, i))), get(r, i)), width, 2))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return body.iter().map(one).collect::<Vec<_>>().join(&format!("\n{}\n", dim("─")));
+        }
+        // Names and paths are broken only if nothing else gives way any more.
+        let word = |r: &[String], i: usize| {
+            text::strip_ansi(&get(r, i)).split_whitespace().map(text::width).max().unwrap_or(0).min(LONG_WORD)
         };
-        return body.iter().map(one).collect::<Vec<_>>().join(&format!("\n{}\n", dim("─")));
+        let words: Vec<usize> = (0..n)
+            .map(|i| body.iter().chain([&head]).map(|r| word(r, i)).max().unwrap_or(0).max(least[i]).min(wide[i]))
+            .collect();
+        for least in [words, least] {
+            while wide.iter().sum::<usize>() + gaps > width {
+                let Some(i) = (0..n).filter(|i| wide[*i] > least[*i]).max_by_key(|i| wide[*i]) else { break };
+                wide[i] -= 1;
+            }
+        }
     }
-    let line = |r: &[String], f: &dyn Fn(String) -> String| {
-        let c: Vec<String> =
-            (0..n).map(|i| format!("{}{}", f(get(r, i)), " ".repeat(wide[i] - size(&get(r, i))))).collect();
-        c.join(&dim(" │ ")).trim_end().to_string()
+    // One row, which has as many lines as its longest cell.
+    let row = |c: &[Vec<String>]| {
+        let height = c.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let line = |k: usize| {
+            let one = |i: usize| {
+                let s = c[i].get(k).map_or("", String::as_str);
+                let free = wide[i].saturating_sub(size(s));
+                let left = free * align.get(i).copied().unwrap_or(0) / 2;
+                format!("{}{s}{}", " ".repeat(left), " ".repeat(free - left))
+            };
+            (0..n).map(one).collect::<Vec<_>>().join(&dim(" │ ")).trim_end().to_string()
+        };
+        (0..height).map(line).collect::<Vec<_>>().join("\n")
     };
-    let mut out = vec![line(&head, &|c| bold(&text::strip_ansi(&c)))];
+    let split = |r: &[String], f: &dyn Fn(String) -> String| -> Vec<Vec<String>> {
+        (0..n).map(|i| cell_lines(&f(get(r, i)), wide[i])).collect()
+    };
+    let body: Vec<Vec<Vec<String>>> = body.iter().map(|r| split(r, &|c| c)).collect();
+    // Where rows have several lines, a line with nothing but the separators
+    // shows where one row ends. It adds no strokes that could be taken for the
+    // rule below the head, and no line of a row is as empty.
+    let tall = body.iter().any(|r| r.iter().any(|c| c.len() > 1));
+    let between = if tall { format!("\n{}\n", row(&vec![vec![]; n])) } else { "\n".into() };
+    let mut out = vec![row(&split(&head, &|c| bold(&text::strip_ansi(&c))))];
     out.push(dim(&wide.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─")));
-    out.extend(body.iter().map(|r| line(r, &|c| c)));
+    out.push(body.iter().map(|r| row(r)).collect::<Vec<_>>().join(&between));
     out.join("\n")
+}
+
+/// The lines of a cell of a table that is `width` columns wide. Broken between
+/// words, and inside one only if it is wider than the cell by itself. Each line
+/// closes the colours that it opens, so that they end where the cell does.
+pub(crate) fn cell_lines(s: &str, width: usize) -> Vec<String> {
+    if text::width(&text::strip_ansi(s)) <= width && !s.contains('\n') {
+        return vec![s.into()];
+    }
+    // Every character as it is seen, with the codes that are in force for it.
+    let mut chars: Vec<(&str, String)> = vec![];
+    let (mut rest, mut style) = (s, String::new());
+    while !rest.is_empty() {
+        let at = rest.find("\u{1b}[").unwrap_or(rest.len());
+        chars.extend(rest[..at].graphemes(true).map(|g| (g, style.clone())));
+        rest = &rest[at..];
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest[2..].find(|c: char| c.is_ascii_alphabetic()).map_or(rest.len(), |i| i + 3);
+        match &rest[..end] {
+            "\u{1b}[0m" | "\u{1b}[m" => style.clear(),
+            code => style.push_str(code),
+        }
+        rest = &rest[end..];
+    }
+    let space = |g: &str| matches!(g, " " | "\t" | "\n" | "\r" | "\r\n");
+    let size = |c: &[(&str, String)]| c.iter().map(|(g, _)| text::width(g)).sum::<usize>();
+    let mut rows: Vec<Vec<(&str, String)>> = vec![vec![]];
+    let mut used = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        // The spaces in front of a word, and the word.
+        let from = at + chars[at..].iter().take_while(|c| space(c.0)).count();
+        let to = from + chars[from..].iter().take_while(|c| !space(c.0)).count();
+        let (gap, word) = (&chars[at..from], &chars[from..to]);
+        at = to;
+        if word.is_empty() {
+            break;
+        }
+        if used > 0 && used + size(gap) + size(word) <= width {
+            used += size(gap) + size(word);
+            let row = rows.last_mut().unwrap();
+            row.extend(gap.iter().map(|(_, style)| (" ", style.clone())));
+            row.extend_from_slice(word);
+            continue;
+        }
+        if used > 0 {
+            rows.push(vec![]);
+            used = 0;
+        }
+        for c in word {
+            let w = text::width(c.0);
+            if used > 0 && used + w > width {
+                rows.push(vec![]);
+                used = 0;
+            }
+            rows.last_mut().unwrap().push(c.clone());
+            used += w;
+        }
+    }
+    let painted = |row: Vec<(&str, String)>| {
+        let (mut out, mut open) = (String::new(), String::new());
+        for (g, style) in row {
+            if style != open {
+                if !open.is_empty() {
+                    out.push_str("\u{1b}[0m");
+                }
+                out.push_str(&style);
+                open = style;
+            }
+            out.push_str(g);
+        }
+        if !open.is_empty() {
+            out.push_str("\u{1b}[0m");
+        }
+        out
+    };
+    rows.into_iter().map(painted).collect()
 }
 
 fn inline(s: &str, whole: bool) -> String {
@@ -255,6 +386,114 @@ mod tests {
         assert_eq!(markdown("|a|b|\n|-|-|\n|1|2|3|\n|4|", 40), "a │ b │\n──┼───┼──\n1 │ 2 │ 3\n4 │   │");
     }
 
+    /// Tables of the kinds that answers have.
+    fn tables() -> Vec<String> {
+        [
+            "| Name | What it does |\n|---|---|\n| scout | looks things up and tells what it found in the files |\n| builder | writes the difficult logic with tests that fail first |",
+            "| 이름 | 하는 일 |\n|---|---|\n| 정찰 | 파일을 찾아 읽고 알게 된 것을 짧게 알려 줍니다 |\n| 검사 | 다시돌려보고결과를그대로옮겨적습니다띄어쓰기없이 |",
+            "| mood | note |\n|---|---|\n| 🎉🎉 done 👨‍👩‍👧‍👦 | cafe\u{301} naïve ❤️ and more words after them |",
+            "| path | why |\n|---|---|\n| /home/user/project/crates/app/src/chat/a_rather_long_file_name.rs | changed |",
+            "| call | effect |\n|---|---|\n| `cargo xtask verify --all-targets` | **runs everything** that must pass before a push |",
+            "| a | b | c |\n|---|---|---|\n| | only the middle cell has words in this row | |\n| short |\n| 1 | 2 | 3 | and a fourth cell with several words |",
+            "| only one column with a long head that goes on and on |\n|---|\n| and a long cell below it which goes on and on as well, 그리고 한국어 |",
+            "| a | b | c | d | e | f | g | h | i | j | k |\n|-|-|-|-|-|-|-|-|-|-|-|\n| one | two | three | four | five | six | seven | eight | nine | ten | eleven |",
+            "| left | center | right |\n|:---|:---:|---:|\n| some words that are long enough to wrap | mid | 12345 and more words to the right |",
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    #[test]
+    fn no_line_of_a_table_is_wider_than_the_width() {
+        // Without colours: they are a setting of the whole program.
+        for t in tables() {
+            for width in [20, 30, 40, 60, 80, 100] {
+                for shown in [markdown(&t, width), whole(&t, width)] {
+                    assert!(shown.lines().all(|l| text::width(l) <= width), "{width}:\n{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_fits_is_shown_as_before() {
+        let t = "| 이름 | n |\n|---|---|\n| `a` | 1 |\n| bb |";
+        for width in [0, 8, 20, 100] {
+            assert_eq!(markdown(t, width), "이름 │ n\n─────┼──\na    │ 1\nbb   │", "{width}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_table_wraps_inside_its_cells() {
+        let t = "| 이름 | 하는 일 |\n|---|---|\n| 정찰 | 파일을 찾아 읽고 알려 줍니다 |\n| 검사 | 다시 돌려 봅니다 |";
+        assert_eq!(
+            markdown(t, 24),
+            [
+                "이름 │ 하는 일",
+                "─────┼──────────────────",
+                "정찰 │ 파일을 찾아 읽고",
+                "     │ 알려 줍니다",
+                "     │",
+                "검사 │ 다시 돌려 봅니다",
+            ]
+            .join("\n")
+        );
+        // Words stay whole where the line has room for them; one that is wider
+        // than its column is broken between characters.
+        assert_eq!(cell_lines("ab 가나다라마 cd", 6), ["ab", "가나다", "라마", "cd"]);
+        assert_eq!(cell_lines("see /a/very/long/path now", 8), ["see", "/a/very/", "long/pat", "h now"]);
+        // A mark and its letter, and the parts of an emoji, stay together.
+        assert_eq!(cell_lines("e\u{301}e\u{301}e\u{301}", 2), ["e\u{301}e\u{301}", "e\u{301}"]);
+        assert_eq!(cell_lines("👨‍👩‍👧‍👦👨‍👩‍👧‍👦", 3), ["👨‍👩‍👧‍👦", "👨‍👩‍👧‍👦"]);
+        // An escaped mark stays, also at the end of a row.
+        let t = "| a | b |\n|-|-|\n| x \\| y | z \\|";
+        assert_eq!(markdown(t, 40), "a     │ b\n──────┼────\nx | y │ z |");
+    }
+
+    #[test]
+    fn a_name_is_not_broken_while_text_can_give_way() {
+        let t = "| tool | effect |\n|---|---|\n| agent_cancel_all | stops all agents of this session at once |";
+        for width in [30, 36, 50] {
+            let s = markdown(t, width);
+            assert!(s.contains("agent_cancel_all │ ") && s.lines().all(|l| text::width(l) <= width), "{s}");
+        }
+        // Nothing else is left.
+        assert!(markdown(t, 24).contains('┼') && !markdown(t, 24).contains("agent_cancel_all"));
+    }
+
+    #[test]
+    fn colours_end_where_their_line_of_the_cell_does() {
+        let lines = cell_lines("\u{1b}[1mone two\u{1b}[0m and \u{1b}[36mthree four\u{1b}[0m", 5);
+        let (b, c, end) = ("\u{1b}[1m", "\u{1b}[36m", "\u{1b}[0m");
+        assert_eq!(
+            lines,
+            [
+                format!("{b}one{end}"),
+                format!("{b}two{end}"),
+                "and".into(),
+                format!("{c}three{end}"),
+                format!("{c}four{end}")
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_are_aligned_as_the_table_says() {
+        let t = "| l | c | r |\n|:--|:-:|--:|\n| aaaa | bbbbb | ccccc |\n| a | b | c |";
+        assert_eq!(
+            markdown(t, 40),
+            "l    │   c   │     r\n─────┼───────┼──────\naaaa │ bbbbb │ ccccc\na    │   b   │     c"
+        );
+    }
+
+    #[test]
+    fn narrow_columns_end_in_the_list() {
+        // Three columns of 8 need 30 cells with their separators.
+        let t = "| head one | head two | head three |\n|-|-|-|\n| word word | word | word |";
+        assert!(markdown(t, 30).starts_with("head one │ head two │ head"));
+        assert!(markdown(t, 29).starts_with("head one: word word"));
+    }
+
     #[test]
     fn a_plan_hides_nothing() {
         let shown = |t: &str| text::strip_ansi(&whole(t, 40));
@@ -278,9 +517,13 @@ mod tests {
         }
         // Too wide for columns: every head and every cell is still there.
         let t = format!("| first | {} |\n|--|--|\n| cell | |\n| a | b | c |", "long ".repeat(12));
-        let s = shown(&t);
-        assert!(s.contains("first: cell") && s.contains("long long") && s.contains("c"), "{s}");
-        assert!(s.lines().all(|l| text::width(l) <= 40));
+        for width in [19, 40] {
+            let s = text::strip_ansi(&whole(&t, width));
+            // The list where the columns cannot be narrow enough, else the columns.
+            assert_eq!(s.contains("first: cell"), width == 19, "{s}");
+            assert!(s.contains("cell") && s.matches("long").count() >= 12 && s.contains('c'), "{s}");
+            assert!(s.lines().all(|l| text::width(l) <= width), "{s}");
+        }
     }
 
     #[test]
