@@ -1991,6 +1991,7 @@
       "crates/app/tests/hangup.rs::a_chat_ends_with_its_terminal",
       "crates/app/tests/hangup.rs::work_in_the_daemon_goes_on_without_the_terminal",
       "crates/app/tests/hangup.rs::a_list_in_the_chat_ends_with_the_terminal",
+      "crates/app/tests/hangup.rs::being_told_of_the_end_is_enough",
       "crates/app/tests/hangup.rs::the_list_of_sessions_ends_with_the_terminal",
       "crates/app/tests/hangup.rs::the_dashboard_ends_with_its_terminal"
     ],
@@ -2010,7 +2011,8 @@
     "evidence": [
       "Found on Linux with programs that ran on for 40 minutes after their terminal was closed",
       "Linux before the change: four of the five tests failed; the list of sessions did end before",
-      "Linux after the change: the five tests passed"
+      "CI on macOS: the list in a conversation still ran at first, as the closed terminal could not be told from an open one there, by all appearances. The signal of it counts as well since then",
+      "Linux after the change: all tests of hangup.rs passed"
     ]
   }
 ]
