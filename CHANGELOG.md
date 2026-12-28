@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-28
+
 ### Added
 
 - Use `mcp login NAME` and `mcp logout NAME` for a single session on a local daemon.
