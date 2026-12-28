@@ -66,6 +66,9 @@ fn keep_as(c: &ToolCtx, p: &Path, hash: &str) -> Result<i64> {
     let turn = turn.unwrap_or_else(|| crate::session::Turn::new(&c.session.id, &c.session.id, ""));
     // A link stays; the file behind it changes.
     let real = real(p);
+    if is_no_file(&real) {
+        bail!(Said::new("e.it_is_no_regular_file").with("path", p.display()));
+    }
     let before = read(&real)?;
     let (existed, kept) = (before.is_some(), before.as_ref().is_none_or(|b| b.len() <= MAX_FILE));
     let was = before.as_ref().map(sha256_hex);
@@ -113,15 +116,13 @@ pub(crate) fn forget(c: &ToolCtx, id: i64) {
 }
 
 /// Whether something stands there that cannot be read as a file. A pipe would
-/// not even answer.
+/// not even answer. Going on with an undo that was cut short does not ask: it
+/// waits for the disk instead.
 fn is_no_file(p: &Path) -> bool {
     p.metadata().is_ok_and(|m| !m.is_file())
 }
 
 fn read(p: &Path) -> Result<Option<Vec<u8>>> {
-    if is_no_file(p) {
-        bail!(Said::new("e.it_is_no_regular_file").with("path", p.display()));
-    }
     match std::fs::read(p) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
