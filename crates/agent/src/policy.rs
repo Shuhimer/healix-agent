@@ -56,6 +56,9 @@ pub struct Assessment {
     pub mutates: bool,
     pub reads: Vec<PathBuf>,
     pub writes: Vec<PathBuf>,
+    /// Of these, the files that a command may remove or replace because the
+    /// session made them. What is there is kept before it runs.
+    pub alters: Vec<PathBuf>,
     /// A command changes more than `writes` says.
     pub elsewhere: bool,
     /// One line for prompts and logs.
@@ -91,6 +94,7 @@ impl Assessment {
             mutates: risk >= Risk::R2,
             reads: vec![],
             writes: vec![],
+            alters: vec![],
             elsewhere: false,
             summary: summary.into(),
             reason: String::new(),
@@ -439,11 +443,13 @@ impl PolicyEngine {
             reason = "reads a device".into();
         }
         let allowed = self.work_places(ws);
+        let mut outside = false;
         for p in a.writes.iter().map(|p| normalize(p)) {
             if self.is_protected(&p) {
                 return deny(format!("{} belongs to {} itself", p.display(), brand::DISPLAY_NAME));
             }
             if !allowed.iter().any(|d| is_under(&p, d)) {
+                outside = true;
                 risk = risk.max(Risk::R3);
                 reason = format!("{} is outside the workspace", p.display());
             }
@@ -513,6 +519,8 @@ impl PolicyEngine {
             }
             Profile::Interactive | Profile::Supervised => ask(),
             Profile::Autonomous if risk <= Risk::R2 => Decision::Allow,
+            // Each part of it would run by itself.
+            Profile::Autonomous if risk == Risk::R3 && !outside && rules.allows_rest(tool, a) => Decision::Allow,
             Profile::Autonomous => ask(),
         }
     }

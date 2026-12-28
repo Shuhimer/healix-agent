@@ -894,6 +894,7 @@
 "reason.reads_secrets" = "비밀 값을 읽습니다"
 "reason.terminates_processes" = "프로세스를 종료합니다"
 "reason.not_known_to_be_read_only" = "읽기만 하는지 알 수 없습니다"
+"reason.removes_or_writes_only_files_of_this_session" = "이 세션이 만든 파일만 지우거나 씁니다"
 "reason.wrapper_without_a_recognizable_command" = "감싼 명령을 알아볼 수 없습니다"
 "reason.shell_control_flow_assignment_or_expansion" = "셸 제어문, 대입 또는 확장이 있습니다"
 "reason.unterminated_quote" = "따옴표가 닫히지 않았습니다"

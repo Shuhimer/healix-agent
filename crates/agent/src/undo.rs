@@ -24,13 +24,39 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Larger files are changed but not kept.
-const MAX_FILE: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 2 * 1024 * 1024;
 /// Changes kept per session. Older prompts go as a whole: half of one could
 /// only be undone to a state that never was.
 const MAX_CHANGES: i64 = 300;
 
+/// Stands for the hash of a file that the agent removed.
+const GONE: &str = "";
+
 /// Keep a file as it is before `new` replaces it.
 pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &[u8]) -> Result<i64> {
+    keep_as(c, p, &sha256_hex(new))
+}
+
+/// Keep a file that a command is about to remove or replace.
+pub(crate) fn keep_going(c: &ToolCtx, p: &Path) -> Result<i64> {
+    keep_as(c, p, GONE)
+}
+
+/// Record what the command has really left there.
+pub(crate) fn settle(c: &ToolCtx, id: i64, p: &Path) -> Result<()> {
+    // A large one that came instead equals nothing that was kept.
+    let now = match p.metadata().is_ok_and(|m| m.len() > MAX_FILE as u64) {
+        true => Some("too large".into()),
+        false => read(p)?.map(|b| sha256_hex(&b)),
+    };
+    c.rt.db.tx(|t| {
+        t.execute("DELETE FROM file_changes WHERE id=?1 AND before_hash IS ?2", params![id, now])?;
+        t.execute("UPDATE file_changes SET hash=?2 WHERE id=?1", params![id, now.as_deref().unwrap_or(GONE)])?;
+        Ok(())
+    })
+}
+
+fn keep_as(c: &ToolCtx, p: &Path, hash: &str) -> Result<i64> {
     let turn = c.session.live().turn.clone();
     let turn = turn.unwrap_or_else(|| crate::session::Turn::new(&c.session.id, &c.session.id, ""));
     // A link stays; the file behind it changes.
@@ -44,7 +70,7 @@ pub(crate) fn keep(c: &ToolCtx, p: &Path, new: &[u8]) -> Result<i64> {
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,coalesce(max(seq),0) FROM messages WHERE session_id=?1",
             params![
                 turn.session, turn.id, turn.prompt, real.to_string_lossy(), before.filter(|_| kept), existed, kept,
-                sha256_hex(new), now(), was
+                hash, now(), was
             ],
         )?;
         let id = t.last_insert_rowid();
@@ -137,7 +163,8 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
         match out.get_mut(&f.path) {
             Some(o) => {
                 let was = was.or_else(|| f.before.as_ref().map(sha256_hex));
-                if was.as_ref() != Some(&o.hash) {
+                // Whoever removed it said so, and then it was not there.
+                if was.as_ref() != Some(&o.hash) && !(o.hash == GONE && was.is_none()) {
                     // Not known is no reason to believe that it was the agent.
                     o.mixed = true;
                 }
@@ -173,7 +200,7 @@ pub fn changes(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
             (a, b) if a == b => continue,
             _ => "changed",
         };
-        let ours = now.as_ref().is_some_and(|b| sha256_hex(b) == f.hash);
+        let ours = now.as_ref().map_or(f.hash == GONE, |b| sha256_hex(b) == f.hash);
         out.push(
             json!({"path": f.path, "state": state, "changed_since": !ours, "diff": healix_core::redact::redact(&diff)}),
         );
@@ -472,7 +499,8 @@ fn check(
             Some(b) => (b, true),
             None => (read(Path::new(&f.path))?, false),
         };
-        let expected = if again { f.before.as_ref().map(sha256_hex) } else { Some(f.hash.clone()) };
+        let expected =
+            if again { f.before.as_ref().map(sha256_hex) } else { Some(f.hash.clone()).filter(|h| h != GONE) };
         let differs = current.as_ref().map(sha256_hex) != expected;
         if !f.kept {
             wrong.push(format!("{}: it was too large to keep", f.path));

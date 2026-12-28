@@ -4,6 +4,28 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 
+/// Which file stands under a name, and its state. Whoever writes to it, changes
+/// its attributes or puts another in its place changes this too.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Mark {
+    pub file: String,
+    pub state: String,
+}
+
+/// `None` where the system does not tell enough, as on Windows.
+#[cfg(unix)]
+pub fn mark(m: &Metadata) -> Option<Mark> {
+    use std::os::unix::fs::MetadataExt;
+    let state = format!("{} {}.{} {}.{}", m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+    Some(Mark { file: format!("{} {}", m.dev(), m.ino()), state })
+}
+#[cfg(not(unix))]
+pub fn mark(_: &Metadata) -> Option<Mark> {
+    None
+}
+/// Whether [`mark`] tells anything here.
+pub const MARKS: bool = cfg!(unix);
+
 /// Write a whole file, through a temporary one so that nobody sees half of it.
 ///
 /// Its owner and permissions stay. Where that is not possible in this way, or

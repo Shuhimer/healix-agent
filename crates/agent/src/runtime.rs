@@ -2,6 +2,7 @@
 use crate::context::{self, Why};
 use crate::external::External;
 use crate::grants::Op;
+use crate::made::{Before, Now};
 use crate::mcp::Mcp;
 use crate::policy::{Assessment, Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::repeats::Repeats;
@@ -10,19 +11,19 @@ use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
-use crate::tools::{FILE_EDITS, body};
+use crate::tools::{FILE_EDITS, body, files::FS_LIMIT};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
 use healix_core::i18n::Said;
 use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
-use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo};
+use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo, sys::with_deadline};
 use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -152,10 +153,12 @@ struct Prepared {
     outcome: Prep,
 }
 enum Prep {
-    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String, granted: bool },
+    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String, granted: bool, alters: Vec<PathBuf> },
     Answer(ToolOutput),
 }
 
+/// For looking through the workspace beside a command.
+const LOOK: Duration = Duration::from_secs(5);
 const CANCELLED: &str = "NOT EXECUTED: cancelled by the operator.";
 const REFUSED: &str = "DENIED by policy";
 /// For the refusal of a client that has no person, such as `healix run` in a
@@ -248,6 +251,7 @@ impl Runtime {
         let live = Live {
             activated: self.sessions.loaded(&info.id)?,
             seen: self.sessions.seen(&info.id)?,
+            made: self.sessions.made(&info.id)?,
             auto_edits: self.config.policy.auto_accept_edits,
             only_reads: info.only_reads(),
             ..Default::default()
@@ -377,7 +381,7 @@ impl Runtime {
     fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
         let state = {
             let live = s.live();
-            json!({"activated": live.activated.names(), "incident": s.incident, "seen": body::stored(&live.seen)})
+            json!({"activated": live.activated.names(), "incident": s.incident, "seen": body::stored(&live.seen), "made": live.made.stored()})
         };
         self.sessions.checkpoint(&s.id, phase, step, &state)
     }
@@ -1028,7 +1032,10 @@ impl Runtime {
             summary: summary.clone(),
             risk: a.risk.to_string(),
         });
-        Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted } })
+        Ok(Prepared {
+            call,
+            outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted, alters: a.alters },
+        })
     }
 
     /// What the policy says about a call at this moment.
@@ -1216,12 +1223,20 @@ impl Runtime {
             };
             let out = match p.outcome {
                 Prep::Answer(o) => o,
-                Prep::Run { tool, exec_id, summary, granted, .. } => {
-                    if granted
-                        && let Some(why) = self
-                            .start_granted(&self.ctx(s, ui, cancel, &p.call), &tool, &p.call.arguments, &exec_id)
-                            .await?
-                    {
+                Prep::Run { tool, exec_id, summary, granted, mutates, alters } => {
+                    let ctx = self.ctx(s, ui, cancel, &p.call);
+                    let mut refused = match granted {
+                        true => self.start_granted(&ctx, &tool, &p.call.arguments, &exec_id).await?,
+                        false => None,
+                    };
+                    let mut kept = vec![];
+                    if refused.is_none() && !alters.is_empty() {
+                        match keep_files(&ctx, alters).await {
+                            Ok(k) => kept = k,
+                            Err(e) => refused = Some(format!("NOT EXECUTED: {e:#}")),
+                        }
+                    }
+                    if let Some(why) = refused {
                         let sql = "UPDATE tool_executions SET status='denied', finished_at=?2 WHERE id=?1";
                         self.db.exec(sql, params![exec_id, now()])?;
                         ui.event(AgentEvent::ToolFinished {
@@ -1236,7 +1251,13 @@ impl Runtime {
                         });
                         return Ok((p.call, ToolOutput::text(why).error(true), None));
                     }
-                    self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await?
+                    let before = match mutates && matches!(&*tool.name, "exec" | "shell" | "terminal") {
+                        true => look_before(&ctx).await,
+                        false => None,
+                    };
+                    let out = self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await;
+                    look_after(&ctx, before, kept).await;
+                    out?
                 }
             };
             Ok::<_, anyhow::Error>((p.call, out, ran))
@@ -1420,6 +1441,58 @@ impl Runtime {
         self.beside.shutdown().await;
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
+    }
+}
+
+/// Keep what a command may remove or replace, if it is still as it was when
+/// that was allowed.
+async fn keep_files(c: &ToolCtx, files: Vec<PathBuf>) -> Result<Vec<(i64, PathBuf)>> {
+    let c2 = c.clone();
+    with_deadline(FS_LIMIT, &c.cancel, move || {
+        let mut out = vec![];
+        for p in files {
+            let kept = match c2.session.live().made.now(&p) {
+                Now::Other => Err(anyhow::anyhow!("{} was changed meanwhile", p.display())),
+                _ => Ok(()),
+            };
+            match kept.and_then(|()| crate::undo::keep_going(&c2, &p)) {
+                Ok(id) => out.push((id, p)),
+                Err(e) => {
+                    out.iter().for_each(|(id, _)| crate::undo::forget(&c2, *id));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+async fn look_before(c: &ToolCtx) -> Option<Before> {
+    if !healix_platform::file::MARKS {
+        return None;
+    }
+    let (ws, made) = (c.session.workspace.clone(), c.session.live().made.clone());
+    with_deadline(LOOK, &c.cancel, move || Before::new(&ws, &made)).await.ok()
+}
+
+/// Whatever became of the command. If the disk does not answer, nothing counts
+/// as made by the session.
+async fn look_after(c: &ToolCtx, before: Option<Before>, kept: Vec<(i64, PathBuf)>) {
+    let on = CancellationToken::new();
+    if !kept.is_empty() {
+        let c2 = c.clone();
+        let work = move || kept.iter().try_for_each(|(id, p)| crate::undo::settle(&c2, *id, p));
+        if let Ok(Err(e)) | Err(e) = with_deadline(FS_LIMIT, &on, work).await {
+            tracing::warn!("what a command left is not recorded: {e:#}");
+        }
+    }
+    if healix_platform::file::MARKS {
+        let made = match before {
+            Some(b) => with_deadline(LOOK, &on, move || b.after()).await.unwrap_or_default(),
+            None => return,
+        };
+        c.session.live().made = made;
     }
 }
 

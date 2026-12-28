@@ -493,7 +493,8 @@ with anything but 0 forbids the call; in Claude Code only 2 does. See
 | `!git status` | runs a command yourself. The agent sees its output. |
 | `/export talk.md` | writes the conversation to a new file |
 
-`/undo` knows what the agent did with its file tools. What programs did to files
+`/undo` knows what the agent did with its file tools, and files of its own that it removed with `rm` or replaced
+with `cp` without asking. What other programs did to files
 that it started is not covered; use git for that. If one of the files was also
 changed in another way, by a command such as a formatter or by a person, nothing
 is undone at first: you see which files, and can say that these changes go too.

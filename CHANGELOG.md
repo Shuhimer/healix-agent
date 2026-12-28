@@ -32,6 +32,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
+- In `autonomous` the agent removes small files that it made itself in this session, and copies a file to a new name in the
+  workspace, without waiting for approval. Files that were there before or that somebody changed since still ask, as do
+  directories and patterns. `/undo` brings such a file back. Not on Windows.
+- In `autonomous` a rule such as `Bash(python3:*)` is enough for a line that first does what this level permits anyway, such
+  as `mkdir out && python3 build.py`.
 - Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
 - `healix run` without a terminal tells the model that nobody can approve, instead of a refusal by the operator.
 

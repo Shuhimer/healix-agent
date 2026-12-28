@@ -74,6 +74,7 @@ async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, 
     let p = c.path(s(a, "path"));
     let _files = c.rt.files.lock().await;
     let (c2, q, a2) = (c.clone(), p.clone(), a.clone());
+    let ours = crate::made::place(&p).is_some_and(|p| c.session.live().made.now(&p) != crate::made::Now::Other);
     let late = Arc::new(AtomicBool::new(false));
     let stop = late.clone();
     let r = with_deadline(FS_LIMIT, &c.cancel, move || -> Result<_> {
@@ -97,6 +98,9 @@ async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, 
         let hash = sha256_hex(&new);
         let seen = if partly { Seen::partly(hash, new.lines().count()) } else { Seen::whole(hash) };
         live.seen.insert(p.clone(), seen);
+        if ours {
+            live.made.wrote(&p);
+        }
     }
     c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
     Ok((p, old, new))

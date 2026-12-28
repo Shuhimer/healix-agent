@@ -1,12 +1,14 @@
 use super::named::{Named, named};
 use crate::command::{Classifier, Script, Word, base_name};
-use crate::policy::{Assessment, Risk};
+use crate::made::{self, Now};
+use crate::policy::{Assessment, Risk, normalize};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
 use anyhow::{Context, Result};
 use healix_platform::shell::ShellKind;
-use healix_platform::{ExecOutput, ExecSpec, Shell};
+use healix_platform::{ExecOutput, ExecSpec, Shell, file};
 use serde_json::{Value, json};
 use std::fmt::Write;
+use std::path::PathBuf;
 
 /// Many models know a tool that takes a whole command line, and call `exec`
 /// like it. A line belongs to `shell`, a list is a program with arguments.
@@ -75,6 +77,58 @@ fn classifier(c: &ToolCtx) -> Classifier<'_> {
     Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() || !p.allow_private_hosts }
 }
 
+/// Commands of a line that only remove or replace files which the session made,
+/// or copy to where nothing is.
+#[derive(Default)]
+struct Own {
+    commands: Vec<usize>,
+    files: Vec<PathBuf>,
+}
+
+fn own(name: &str) -> (Risk, String) {
+    (Risk::R2, format!("{name}: removes or writes only files of this session"))
+}
+
+fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
+    let mut out = Own::default();
+    if !file::MARKS || n.ask.is_some() || read.kind.is_some() {
+        return out;
+    }
+    let (rules, ws) = (classifier(c), normalize(&c.session.workspace));
+    for (i, words) in read.commands.iter().enumerate() {
+        let known = |name: &str| rules.is_plain(words, name);
+        let risk = rules.judge_for(ShellKind::Posix, words).0;
+        if !rules.has_rule(words) && risk <= Risk::R1 || known("mkdir") && risk == Risk::R2 {
+            continue;
+        }
+        let files: Vec<_> = n.alters.iter().filter(|a| a.0 == i).collect();
+        let made = |a: &&(usize, PathBuf, Option<PathBuf>)| {
+            let place = made::place(&a.1).filter(|p| p.starts_with(&ws))?;
+            let small = || place.symlink_metadata().is_ok_and(|m| m.len() <= crate::undo::MAX_FILE as u64);
+            let fits = match c.session.live().made.now(&place) {
+                Now::Absent => true,
+                Now::Ours => small(),
+                Now::Other => false,
+            };
+            // Nor a copy that is too large to be taken back.
+            let from =
+                |f: &PathBuf| f.metadata().map_or(true, |m| m.is_file() && m.len() <= crate::undo::MAX_FILE as u64);
+            let from = a.2.as_ref().is_none_or(from);
+            (fits && from).then_some(place)
+        };
+        let places: Option<Vec<PathBuf>> = files.iter().map(made).collect();
+        match places {
+            Some(p) if !p.is_empty() && (known("rm") || known("cp")) => {
+                out.commands.push(i);
+                out.files.extend(p);
+            }
+            // What comes after this may find other files under the names.
+            _ => break,
+        }
+    }
+    out
+}
+
 /// Turn a classification into an assessment, and check the files that the
 /// words name. `known`: the commands are certainly all that it does.
 fn assess(
@@ -82,7 +136,7 @@ fn assess(
     read: &Script,
     (risk, why): (Risk, String),
     shown: String,
-    n: Named,
+    (n, mine): (Named, Own),
     scope: String,
     known: bool,
 ) -> Assessment {
@@ -100,9 +154,11 @@ fn assess(
     a.reads = n.reads.into_iter().filter(|p| *p != c.session.workspace).collect();
     // With this the policy judges the place, as for a file that is written.
     // Above this class it asks anyway, and a class of the operator is the last word.
-    if risk == Risk::R2 {
+    if risk == Risk::R2 || risk == Risk::R3 && analyzed {
         let own = classifier(c);
         a.writes = n.makes.into_iter().filter(|m| !own.has_rule(&read.commands[m.0])).map(|m| m.1).collect();
+        a.writes.extend(mine.files.iter().cloned());
+        a.alters = mine.files;
         let kind = read.kind.unwrap_or(ShellKind::Posix);
         a.elsewhere = read.commands.iter().any(|c| {
             let makes = c.first().is_some_and(|p| base_name(&p.text) == "mkdir") && !own.has_rule(c);
@@ -119,9 +175,11 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let read = Script { commands: vec![words], ..Default::default() };
     let v = with_input(a, &read, classifier(c).argv(prog, &args));
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
-    let commands = vec![(v.0, command)];
     let n = named(c, opt(a, "cwd"), &read, &[]);
-    let x = assess(c, &read, with_env(a, v), shown, n, format!("exec:{prog}"), !has_env(a));
+    let mine = if has_env(a) { Own::default() } else { own_files(c, &read, &n) };
+    let v = if mine.commands.is_empty() { v } else { own(prog) };
+    let commands = vec![(v.0, command)];
+    let x = assess(c, &read, with_env(a, v), shown, (n, mine), format!("exec:{prog}"), !has_env(a));
     Assessment { commands, ..x }
 }
 
@@ -185,15 +243,31 @@ pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     for (command, word) in &n.whole {
         read.commands[*command][*word].place = false;
     }
-    let (v, (commands, analyzed)) = match &kind {
+    let (mut v, (mut commands, analyzed)) = match &kind {
         Ok(k) => (classifier(c).script_read(*k, script, &read), classifier(c).parts(*k, script, &read)),
         Err(e) => ((Risk::R3, e.to_string()), Default::default()),
     };
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
     let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
+    let mine = if analyzed && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
+    if !mine.commands.is_empty() {
+        // All that the line does is in its commands, so the worst of them counts.
+        let rules = classifier(c);
+        v = (Risk::R0, "read-only".into());
+        for (i, words) in read.commands.iter().enumerate() {
+            let one = match mine.commands.contains(&i) {
+                true => own(&words[0].text),
+                false => rules.judge_for(ShellKind::Posix, words),
+            };
+            commands[i].0 = one.0;
+            if one.0 > v.0 {
+                v = one;
+            }
+        }
+    }
     let v = with_env(a, with_input(a, &read, v));
-    let x = assess(c, &read, v, script.replace('\n', "; "), n, scope, analyzed && !has_env(a));
+    let x = assess(c, &read, v, script.replace('\n', "; "), (n, mine), scope, analyzed && !has_env(a));
     Assessment { commands, script: Some(script.into()), ..x }
 }
 
