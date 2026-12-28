@@ -132,13 +132,14 @@ impl Lang {
                     None => format!("{n}: {r}"),
                 })
             })
-            .or_else(|| self.varying(reason))
-            .or_else(|| reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.varying(r)?))))
             // Several reasons of the program itself, or also the words of a hook, which stay.
             .or_else(|| {
                 let (a, b) = reason.split_once("; ").filter(|(a, _)| !a.starts_with("read-only"))?;
                 Some(format!("{}; {}", self.known_reason(a)?, self.parts(b)))
             })
+            // After that: what varies could be all that stands before.
+            .or_else(|| self.varying(reason))
+            .or_else(|| reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.varying(r)?))))
     }
 
     /// Each reason of several, those that are not known as they are.
