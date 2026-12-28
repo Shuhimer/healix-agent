@@ -56,6 +56,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The web server reads a small request to its end before it refuses it. Otherwise the answer could be lost on the way, as seen on macOS.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
   A JSON list there gets the right program and arguments as a hint, or none if it is no valid list.
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
