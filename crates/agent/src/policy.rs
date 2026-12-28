@@ -316,6 +316,17 @@ impl PolicyEngine {
         more.chain([workspace]).collect()
     }
 
+    /// What "for this session" would allow with this call, if that can be
+    /// chosen. A command means something else in another directory, so an answer
+    /// neither comes from outside the workspace nor counts there.
+    pub fn for_session(&self, a: &Assessment, workspace: &Path) -> Option<String> {
+        let ws = normalize(workspace);
+        // Where the commands of such a script run is not known from its words.
+        let unread = a.commands.is_empty() || a.script.is_some() && !a.analyzed;
+        let unknown = unread && a.cwd.as_ref().is_some_and(|d| normalize(d) != ws);
+        a.scope.clone().filter(|_| !unknown && !strays(a, workspace, &self.work_places(ws), None))
+    }
+
     /// Whether a rule forbids to contact this host.
     pub fn host_denied(&self, tool: &str, host: &str, workspace: &Path) -> bool {
         let a = Assessment::new(Risk::R1, "").target(host);
@@ -519,7 +530,7 @@ impl PolicyEngine {
         }
         // A rule was made for the words of a command. In another directory the
         // same words can start what somebody else put there.
-        let strays = strays(a, workspace, &allowed);
+        let strays = strays(a, workspace, &allowed, Some(Risk::R1));
         if risk <= Risk::R3 && rules.allows(tool, a) {
             if !strays {
                 return Decision::Allow;
@@ -574,9 +585,9 @@ fn leads_to(words: &[String]) -> Option<Option<&str>> {
     None
 }
 
-/// Whether a command that needs a rule may run outside these directories. A
-/// `cd` can fail, so where the line was before counts as well.
-fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf]) -> bool {
+/// Whether a command may run outside these directories, not counting those up to
+/// a class. A `cd` can fail, so where the line was before counts as well.
+fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option<Risk>) -> bool {
     // More directories than anybody can overlook.
     const MAX: usize = 24;
     let inside = |d: &PathBuf| {
@@ -601,7 +612,7 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf]) -> bool {
             Some(_) => lost = true,
             None => {}
         }
-        if lost && *risk > Risk::R1 {
+        if lost && harmless.is_none_or(|h| *risk > h) {
             return true;
         }
     }

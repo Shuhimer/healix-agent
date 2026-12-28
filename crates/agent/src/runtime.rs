@@ -1053,7 +1053,7 @@ impl Runtime {
                 Decision::Allow => None,
                 Decision::Deny { reason } => Some(refusal(&reason, s)),
                 Decision::Ask { risk, reason, always } => {
-                    let scope = a.scope.clone().filter(|_| risk < Risk::R4 && !always);
+                    let scope = self.policy.for_session(&a, &s.workspace).filter(|_| risk < Risk::R4 && !always);
                     let edits = scope.as_deref() == Some(FILE_EDITS) && risk <= Risk::R2 && s.live().accept_edits;
                     if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                         break None;

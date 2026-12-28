@@ -149,9 +149,10 @@ pub fn logging(app: &App, stderr: bool, file: bool) -> Result<()> {
         1 => "debug",
         _ => "trace",
     };
+    // The libraries write addresses, which can hold a key. We report what they return.
     let filter = || {
         EnvFilter::new(format!(
-            "warn,healix_agent={level},healix_server={level},healix_ops={level},healix_platform={level},healix_providers={level},healix_client={level},healix={level},hyper=off,tungstenite=off,tokio_tungstenite=off,rustls=off"
+            "warn,healix_agent={level},healix_server={level},healix_ops={level},healix_platform={level},healix_providers={level},healix_client={level},healix={level},hyper=off,rmcp=off,tungstenite=off,tokio_tungstenite=off,rustls=off"
         ))
     };
     let to_file = if file {

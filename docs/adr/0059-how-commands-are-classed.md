@@ -90,6 +90,11 @@ words `cargo check` say nothing about whose project it is, and in a directory th
 `cwd` of the call and each `cd` before the command count alike; as a `cd` can fail, the directory before it counts as well.
 This holds for every such rule, also for `Bash` without a pattern. Rules that forbid or ask count everywhere.
 
+"For this session" has the same limit, for every tool that runs a command. A call that runs elsewhere does not offer it,
+and an answer that was given in the workspace does not count for it. That is looked at with each call, so an earlier
+answer cannot reach further either. Here every command counts, also one that only reads: it was asked about for a reason.
+Where the directories of a script cannot be read from its words, the answer holds only when it is started in the workspace itself.
+
 ### Files that a command names
 
 Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`. `cd` with more than one
