@@ -2341,7 +2341,8 @@
       "A login is asked for only where the server refused access and a login is possible; otherwise the connection is tried again",
       "Rules and lists against a server cover its resources; permissions for its tools do not",
       "A remote server cannot send a login to private addresses or this machine",
-      "Rules that allow commands do not follow them out of the workspace"
+      "Rules that allow commands do not follow them out of the workspace",
+      "An answer for the session covers neither commands nor files outside the workspace and write_paths"
     ],
     "status": "implemented",
     "tests": [
@@ -2354,7 +2355,9 @@
       "crates/server/tests/person.rs::refusing_a_server_of_a_project_stops_it",
       "crates/agent/tests/named.rs::a_rule_that_allows_a_command_counts_only_in_the_workspace",
       "crates/agent/tests/named.rs::a_rule_that_allows_a_command_does_not_follow_it_out_of_the_workspace",
-      "crates/ops/tests/engine.rs::a_monitor_elsewhere_needs_more_than_a_rule_for_its_command"
+      "crates/ops/tests/engine.rs::a_monitor_elsewhere_needs_more_than_a_rule_for_its_command",
+      "crates/agent/tests/loop.rs::an_answer_for_the_session_does_not_reach_outside_the_workspace",
+      "crates/agent/tests/loop.rs::edits_allowed_for_the_session_stay_in_the_workspace"
     ],
     "verify": [
       "cargo xtask lint",
@@ -2369,7 +2372,8 @@
     ],
     "limitations": [
       "No real OAuth provider or public MCP server was used",
-      "A 401 in the middle of a tool call is noticed only at the next connection"
+      "A 401 in the middle of a tool call is noticed only at the next connection",
+      "An answer for a program covers all its arguments, so options such as make -C still lead elsewhere"
     ],
     "evidence": [
       "Found by reading in a review; the tests failed on Linux before the change",

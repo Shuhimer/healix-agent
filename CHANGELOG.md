@@ -72,6 +72,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   can items on lists from before the update. Some older approvals are asked about once more.
 - Security: "similar" approvals hold only in the directory they were given for. Rules that allow commands count only in the
   workspace and in `write_paths`; with another `cwd`, or after `cd` out of there, the command asks.
+- Security: "for this session" holds only in the workspace and in `write_paths`, for commands and for changes of files. Before,
+  an answer for file edits also covered files elsewhere.
+- Security: errors of MCP servers and the log no longer show the query, user or long path parts of a server's address, which
+  can hold a key.
 - Security: `deny` and `ask` rules for `mcp__SERVER` cover the resources of that server. Reading them has the risk class of the
   server, so it asks by default; the rule `mcp_read_resource(SERVER)` permits it.
 - Security: a remote MCP server cannot send a login to private addresses or to this machine. Its errors and descriptions are

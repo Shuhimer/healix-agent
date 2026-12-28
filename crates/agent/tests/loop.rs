@@ -525,6 +525,37 @@ async fn an_answer_for_the_session_does_not_reach_outside_the_workspace() {
     assert_eq!(*ui.0.lock().unwrap(), want);
 }
 
+/// "File edits" says nothing about where the file is either.
+#[cfg(unix)]
+#[tokio::test]
+async fn edits_allowed_for_the_session_stay_in_the_workspace() {
+    let (out, added) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (out, added) = (out.path().canonicalize().unwrap(), added.path().canonicalize().unwrap());
+    let ws = std::path::PathBuf::new();
+    // Each file, and whether it asks and offers the session then.
+    let files = [
+        (out.join("first"), Some(false)),
+        (ws.join("a"), Some(true)),
+        (ws.join("b"), None),
+        (added.join("c"), None),
+        (out.join("d"), Some(false)),
+        (ws.join("link/e"), Some(false)),
+    ];
+    let mut script: Vec<Value> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| json!({"step": i, "tool_calls": [call("write", json!({"path": p, "content": "x"}))]}))
+        .collect();
+    script.push(json!({"step": files.len(), "text": "ok"}));
+    let e = env_with(json!(script), Approval::Once, |c| c.policy.write_paths = vec![added.clone()]);
+    std::os::unix::fs::symlink(&out, e.ws().join("link")).unwrap();
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let ui = Arc::new(Always::default());
+    e.rt.run_turn(&s, "go", ui.clone(), &CancellationToken::new()).await.unwrap();
+    let want: Vec<_> = files.iter().filter_map(|(_, w)| w.map(|w| ("write".to_string(), w))).collect();
+    assert_eq!(*ui.0.lock().unwrap(), want);
+}
+
 #[test]
 fn every_tool_has_a_valid_contract() {
     let e = env(json!([]), Approval::Once);

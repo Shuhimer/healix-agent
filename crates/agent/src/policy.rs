@@ -319,12 +319,17 @@ impl PolicyEngine {
     /// What "for this session" would allow with this call, if that can be
     /// chosen. A command means something else in another directory, so an answer
     /// neither comes from outside the workspace nor counts there.
+    /// The same goes for changes of files.
     pub fn for_session(&self, a: &Assessment, workspace: &Path) -> Option<String> {
         let ws = normalize(workspace);
+        let places = self.work_places(ws.clone());
+        if a.writes.iter().map(|p| normalize(p)).any(|p| !places.iter().any(|d| is_under(&p, d))) {
+            return None;
+        }
         // Where the commands of such a script run is not known from its words.
         let unread = a.commands.is_empty() || a.script.is_some() && !a.analyzed;
         let unknown = unread && a.cwd.as_ref().is_some_and(|d| normalize(d) != ws);
-        a.scope.clone().filter(|_| !unknown && !strays(a, workspace, &self.work_places(ws), None))
+        a.scope.clone().filter(|_| !unknown && !strays(a, workspace, &places, None))
     }
 
     /// Whether a rule forbids to contact this host.
