@@ -137,7 +137,21 @@ impl Acc {
             "response.output_item.done" => {
                 self.items.push((v["output_index"].as_u64().unwrap_or(self.items.len() as u64), v["item"].clone()));
             }
-            "response.completed" | "response.incomplete" => self.end = Some(v["response"].clone()),
+            "response.completed" | "response.incomplete" => {
+                let end = &v["response"];
+                // Without a reason an incomplete item could be mistaken for
+                // a request to execute a tool.
+                let valid = if v["type"] == "response.completed" {
+                    end["status"] == "completed"
+                } else {
+                    end["incomplete_details"]["reason"].is_string()
+                        && (end.get("status").is_none() || end["status"] == "incomplete")
+                };
+                if !valid {
+                    return Err(ProviderError::Malformed("the stream ended before the answer was complete".into()));
+                }
+                self.end = Some(end.clone());
+            }
             "response.failed" => return Err(failure(&v["response"]["error"])),
             "error" => return Err(failure(v.get("error").filter(|e| e.is_object()).unwrap_or(v))),
             _ => {}
@@ -249,11 +263,11 @@ impl Provider for Responses {
         if self.0.cfg.supports_streaming {
             sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(true);
+                    return Ok(sse::Step::Done);
                 }
                 let v = serde_json::from_str(data).map_err(bad)?;
                 acc.apply(&v, sink)?;
-                Ok(sse::delivers(&v))
+                Ok(if acc.end.is_some() { sse::Step::Done } else { sse::step(&v) })
             })
             .await?;
         } else {
