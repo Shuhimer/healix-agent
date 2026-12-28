@@ -84,7 +84,7 @@ fn soak() {
             let kill = if cfg!(windows) { vec!["taskkill", "/F", "/PID", &p] } else { vec!["kill", "-9", &p] };
             assert!(Command::new(kill[0]).args(&kill[1..]).output().unwrap().status.success());
             kills += 1;
-            wait("gone", || (!e.run(&["daemon", "status"]).status.success()).then_some(()));
+            wait("daemon exit and database lock release", || e.daemon_gone().then_some(()));
             // Three crashes within ten minutes would rightly lead to safe mode.
             if kills.is_multiple_of(2) {
                 e.ok(&["daemon", "start"]);

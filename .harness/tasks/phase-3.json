@@ -21,6 +21,7 @@
       "crates/storage/tests/maintenance.rs::interrupted_prune_commits_only_complete_batches_and_resumes",
       "crates/ops/tests/engine.rs::a_due_time_is_claimed_with_its_run_or_not_at_all",
       "crates/ops/tests/engine.rs::lines_read_together_are_recorded_together_or_read_again",
+      "crates/app/tests/operations.rs::a_closed_endpoint_does_not_mean_the_daemon_lock_is_free",
       "crates/app/tests/operations.rs::monitoring_survives_a_killed_daemon_and_ends_in_a_report",
       "crates/app/tests/operations.rs::scheduled_prompts_and_investigations_are_ordinary_sessions",
       "crates/server/tests/sessions.rs::scheduled_prompts_follow_the_schedule_and_workspace_unless_a_session_is_explicit",
@@ -36,6 +37,7 @@
       "Slack, Teams, Telegram and mail were tested against local servers, not the services"
     ],
     "evidence": [
+      "Linux x86_64: a closed endpoint with the database still locked reproduced premature restart detection. The regression and all six operations E2E tests passed after checking exclusive access.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
       "Local Linux x86_64: scheduled_prompts_follow failed on 8d5523d with identical session IDs and passed after isolation. upgrade_preserves_only passed with bundled SQLite.",
       "Linux x86_64, Rust 1.97.0: healix-ops engine tests for atomic claims, missed runs and prompt restart passed with local SQLite and a fake host"

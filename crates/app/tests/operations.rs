@@ -8,6 +8,19 @@ fn list(e: &Env, args: &[&str]) -> Vec<Value> {
     e.json(args).as_array().cloned().unwrap_or_default()
 }
 
+#[test]
+fn a_closed_endpoint_does_not_mean_the_daemon_lock_is_free() {
+    let e = Env::new();
+    let db = healix_core::Paths::under(&e.home()).database();
+    let lock = healix_storage::LockedDatabase::acquire(&db).unwrap().unwrap();
+    assert_eq!(e.run(&["daemon", "status"]).status.code(), Some(4));
+    assert!(!e.daemon_gone(), "the previous daemon still owns the database");
+    drop(lock);
+    assert!(e.daemon_gone());
+    e.daemon();
+    assert_eq!(e.json(&["daemon", "status"])["running"], true);
+}
+
 /// End the daemon the hard way.
 fn kill(e: &Env) {
     let pid = e.json(&["daemon", "status"])["pid"].as_u64().expect("pid").to_string();
@@ -17,7 +30,7 @@ fn kill(e: &Env) {
         Command::new("kill").args(["-9", &pid]).output()
     };
     assert!(ok.unwrap().status.success());
-    wait("the daemon is gone", || (!e.run(&["daemon", "status"]).status.success()).then_some(()));
+    wait("daemon exit and database lock release", || e.daemon_gone().then_some(()));
 }
 
 #[test]
@@ -131,10 +144,7 @@ fn repeated_crashes_lead_to_safe_mode() {
     let e = Env::with("[daemon]\nsafe_mode_after = 2\n");
     for _ in 0..2 {
         e.daemon();
-        let pid = e.json(&["daemon", "status"])["pid"].to_string();
-        let k = if cfg!(windows) { vec!["taskkill", "/F", "/PID", &pid] } else { vec!["kill", "-9", &pid] };
-        assert!(std::process::Command::new(k[0]).args(&k[1..]).output().unwrap().status.success());
-        wait("gone", || (e.run(&["daemon", "status"]).status.code() == Some(4)).then_some(()));
+        kill(&e);
     }
     e.daemon();
     // It answers, says what is wrong and starts nothing.

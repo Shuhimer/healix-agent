@@ -87,6 +87,13 @@ impl Env {
         let s = self.ok(&a);
         serde_json::from_str(&s).unwrap_or_else(|e| panic!("{args:?}: {e}: {s}"))
     }
+    /// After a hard kill the endpoint can disappear before the database lock
+    /// is released. Probe the same exclusive lock the next daemon will need.
+    pub fn daemon_gone(&self) -> bool {
+        let db = healix_core::Paths::under(&self.home()).database();
+        self.run(&["daemon", "status"]).status.code() == Some(4)
+            && healix_storage::LockedDatabase::acquire(&db).expect("probe daemon lock").is_some()
+    }
     pub fn daemon(&self) -> &Self {
         self.ok(&["daemon", "start"]);
         self

@@ -67,6 +67,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Daemon crash tests wait for the previous daemon to release the database lock before starting its replacement.
 - Security: approval in advance shows everything that belongs to an operation: environment variables, input, another
   directory, contents of files, bodies and headers of requests. What is too long to show cannot be approved from a list, nor
   can items on lists from before the update. Some older approvals are asked about once more.
