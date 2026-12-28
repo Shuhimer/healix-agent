@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Nobody types this fast, and no held key repeats this fast.
@@ -148,12 +148,25 @@ impl Keys {
 
     /// For those who wait for nothing else, instead of `crossterm::event::read`.
     pub fn read(&self) -> io::Result<Event> {
+        loop {
+            if let Some(e) = self.read_for(None)? {
+                return Ok(e);
+            }
+        }
+    }
+    /// The same, but nothing if none comes within `limit`.
+    pub fn read_for(&self, limit: Option<Duration>) -> io::Result<Option<Event>> {
+        let end = limit.map(|l| Instant::now() + l);
         let mut s = self.shared.state();
         loop {
             if let Some(e) = self.shared.take(&mut s) {
-                return e;
+                return e.map(Some);
             }
-            s = self.shared.came.wait_timeout(s, GONE).unwrap_or_else(PoisonError::into_inner).0;
+            let left = end.map_or(GONE, |e| e.saturating_duration_since(Instant::now()).min(GONE));
+            if left.is_zero() {
+                return Ok(None);
+            }
+            s = self.shared.came.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }

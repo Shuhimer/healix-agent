@@ -38,8 +38,9 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
             Item::new(view::cell(&p["prompt"]), about.join(" · "))
         })
         .collect();
+    let mut about = String::new();
     loop {
-        let Picked::These(i) = wait(|| choose(&t("rewind.title"), &t("chat.past_keys"), &mut items))? else {
+        let Picked::These(i) = wait(|| choose(&about, &t("rewind.title"), &t("chat.past_keys"), &mut items))? else {
             return Ok(None);
         };
         let p = &points[i[0]];
@@ -56,10 +57,13 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
             ways.push((false, true, Item::new(t("rewind.files"), count("rewind.put_back", &p["files"]))));
         }
         if ways.is_empty() {
-            say(yellow(&t("rewind.not_kept")));
+            about = yellow(&t("rewind.not_kept"));
+            say(&about);
             continue;
         }
-        say(dim(&t("rewind.not_undone")));
+        about.clear();
+        let limits = dim(&t("rewind.not_undone"));
+        say(&limits);
         let title = app.lang.tf("rewind.what", &[("prompt", &view::cell(&p["prompt"]))]);
         let mut what: Vec<Item> = vec![];
         let mut flags = vec![];
@@ -67,7 +71,7 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
             flags.push((talk, files));
             what.push(item);
         }
-        let Picked::These(i) = wait(|| choose(&title, &t("init.keys"), &mut what))? else { continue };
+        let Picked::These(i) = wait(|| choose(&limits, &title, &t("init.keys"), &mut what))? else { continue };
         let (talk, files) = flags[i[0]];
         let p2 =
             json!({"session": session, "point": p["point"], "last": v["last"], "conversation": talk, "files": files});
@@ -103,18 +107,19 @@ async fn sure(
             },
         };
         let outside = e.data["reason"] == "outside";
-        let (title, yes) = if outside {
-            say(yellow(&t("undo.outside")));
+        let (about, title, yes) = if outside {
+            let mut about = yellow(&t("undo.outside"));
             for f in e.data["files"].as_array().into_iter().flatten() {
-                say(format!("  {}", view::cell(f)));
+                about.push_str(&format!("\n  {}", view::cell(f)));
             }
-            ("undo.discard", "undo.discard_yes")
+            (about, "undo.discard", "undo.discard_yes")
         } else {
-            say(yellow(&app.lang.tf("undo.unsettled", &[("why", &view::cell(&e.data["why"]))])));
-            ("undo.leave", "undo.leave_yes")
+            let about = yellow(&app.lang.tf("undo.unsettled", &[("why", &view::cell(&e.data["why"]))]));
+            (about, "undo.leave", "undo.leave_yes")
         };
+        say(&about);
         let mut items = vec![Item::new(t("undo.no"), ""), Item::new(t(yes), "")];
-        if wait(|| choose(&t(title), &t("init.keys"), &mut items))? != Picked::These(vec![1]) {
+        if wait(|| choose(&about, &t(title), &t("init.keys"), &mut items))? != Picked::These(vec![1]) {
             say(dim(&t("undo.kept")));
             return Ok(None);
         }

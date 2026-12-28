@@ -6,6 +6,7 @@ mod context;
 pub(crate) mod copy;
 mod grants;
 pub mod history;
+pub(crate) mod list;
 mod menu;
 pub mod models;
 pub mod plan;

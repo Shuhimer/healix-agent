@@ -26,9 +26,10 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
             online = true;
             continue;
         }
-        for p in v["problems"].as_array().into_iter().flatten() {
-            warn(yellow(&view::cell(p)));
-        }
+        let problems: Vec<String> =
+            v["problems"].as_array().into_iter().flatten().map(|p| yellow(&view::cell(p))).collect();
+        problems.iter().for_each(warn);
+        let problems = problems.join("\n");
         // The names come from the services.
         let all: Vec<String> = v["models"]
             .as_array()
@@ -51,7 +52,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
         let at = all.iter().position(|m| *m == now).unwrap_or(0);
         let title = app.lang.tf("model.choose", &[("model", &now)]);
         let keys = app.lang.t("model.keys");
-        let r = tokio::task::spawn_blocking(move || pick(&title, &keys, &mut items, at, false)).await??;
+        let r = tokio::task::spawn_blocking(move || pick(&problems, &title, &keys, &mut items, at, false)).await??;
         match r {
             Picked::More => online = true,
             Picked::Nothing => return Ok(()),

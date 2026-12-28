@@ -1,12 +1,14 @@
 //! Scrollback output above a live area with status and input. The rest of
 //! the terminal is left alone, so its own scrolling and copying keep working.
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::{cursor, queue, terminal};
 use healix_core::text;
 use healix_tui::editor::columns;
 use std::io::{Result, Write, stdout};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Raw mode while there is such a value, restored even after a panic.
@@ -30,6 +32,7 @@ impl RawMode {
     }
 }
 fn restore() {
+    leave_alternate();
     let _ = terminal::disable_raw_mode();
     let _ = queue!(stdout(), DisableBracketedPaste, cursor::Show);
     let _ = stdout().flush();
@@ -39,6 +42,38 @@ impl Drop for RawMode {
         if HELD.fetch_sub(1, SeqCst) == 1 {
             restore();
         }
+    }
+}
+
+/// The alternate screen in raw mode while there is such a value, left even
+/// after a panic.
+pub struct AltScreen {
+    _raw: Option<RawMode>,
+}
+static ALTERNATE: AtomicBool = AtomicBool::new(false);
+impl AltScreen {
+    pub fn enter() -> Result<Self> {
+        let me = Self { _raw: Some(RawMode::enter()?) };
+        ALTERNATE.store(true, SeqCst);
+        queue!(stdout(), EnterAlternateScreen)?;
+        stdout().flush()?;
+        Ok(me)
+    }
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self { _raw: None }
+    }
+}
+impl Drop for AltScreen {
+    fn drop(&mut self) {
+        leave_alternate();
+    }
+}
+/// Only if it is there: leaving it moves the cursor.
+fn leave_alternate() {
+    if ALTERNATE.swap(false, SeqCst) {
+        let _ = queue!(stdout(), LeaveAlternateScreen);
+        let _ = stdout().flush();
     }
 }
 
@@ -189,8 +224,9 @@ fn text_row(s: &str, width: usize) -> String {
 impl Screen {
     fn erase(&mut self, out: &mut impl Write, cols: u16) -> Result<()> {
         // A terminal that became narrower has broken long rows into several.
-        // How is a guess. Only lists beside the conversation, and one that
-        // `healix.ui.on_resize` keeps, still have to rely on it.
+        // How is a guess. Only a line that is asked for beside the
+        // conversation, and one that `healix.ui.on_resize` keeps, still have to
+        // rely on it.
         let now = usize::from(cols).max(1);
         let narrow = now < self.width;
         let last = self.above.len().saturating_sub(1);

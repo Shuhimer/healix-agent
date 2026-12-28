@@ -399,6 +399,8 @@
 "chat.help.a2a" = "일을 맡길 수 있는 외부 에이전트"
 "chat.help.export" = "이 대화를 Markdown 파일로 저장"
 "chat.help.update" = "최신 버전을 설치하고 이 대화로 돌아오기"
+"list.low" = "창이 너무 낮습니다. 내용을 읽을 수 있게 높여 주세요 · Esc로 나가기"
+"list.part" = "전체 {n}줄 중 {from}–{to} · PgUp PgDn"
 "history.keys" = "Enter 열기 · ^R 이름 변경 · ^D 삭제 · ^B 브랜치 · ^X 보관 · ^A 보관된 세션 표시 · Esc 나가기 · 입력하면 검색"
 "history.none" = "맞는 세션이 없습니다"
 "history.rename" = "새 제목: "
