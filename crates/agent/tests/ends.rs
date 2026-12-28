@@ -184,6 +184,87 @@ async fn a_check_that_gives_nothing_leaves_the_answer_as_it_was() {
     }
 }
 
+/// The notice asks to look at the files again, so that is no new work.
+#[tokio::test]
+async fn looking_again_without_a_change_leaves_the_answer_as_it_was() {
+    let look = || calls(json!([call("glob", json!({"pattern": "*"}))]));
+    let cut = || json!({"text": "The rep", "cut": true});
+    let failure = || json!({"error": "auth"});
+    let refused = || calls(json!([call("write", json!({"path": "../home/config/settings.json", "content": "x"}))]));
+    // What follows the check, and the most steps.
+    let cases: Vec<(&str, Vec<Value>, u32)> = vec![
+        ("failure", vec![look(), failure()], 50),
+        ("failure after a refused change", vec![refused(), failure()], 50),
+        ("refusal", vec![look(), json!({"text": "I cannot", "refuse": true})], 50),
+        ("cut", vec![look(), cut(), cut(), cut(), cut()], 50),
+        ("cut and failure", vec![cut(), failure()], 50),
+        ("steps", vec![look(), text("late")], 3),
+        ("cut and steps", vec![cut(), text("late")], 3),
+        ("circle", std::iter::repeat_with(look).take(40).collect(), 50),
+        (
+            "a remark and failure",
+            vec![json!({"text": "Let me look.", "tool_calls": look()["tool_calls"]}), failure()],
+            50,
+        ),
+    ];
+    for (what, after, most) in cases {
+        let mut all = vec![calls(json!([step("one")])), text("The report.")];
+        all.extend(after);
+        let e = env_with(script(all), |c| c.agent.max_steps = most);
+        let s = e.session();
+        let o = e.rt.run_turn(&s, "go", Arc::new(QuietUi), &CancellationToken::new()).await;
+        let o = o.unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!((o.stop, o.text.as_str()), (StopKind::Completed, "The report."), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_from_before_the_work_is_not_that_of_the_work() {
+    let e = env(script(vec![
+        calls(json!([step("one")])),
+        text("The rest follows."),
+        calls(json!([write("rest")])),
+        text(""),
+        text(""),
+    ]));
+    let s = e.session();
+    let o = e.alone(&s, "go").await;
+    assert!(e.ws().join("rest").exists());
+    assert_eq!((o.stop, o.text.as_str(), e.checks(&s).len()), (StopKind::Completed, "", 2));
+}
+
+#[tokio::test]
+async fn a_subagent_that_ends_during_a_failed_check_does_not_make_the_work_fail() {
+    let spawn = call("agent_spawn", json!({"task": "child work"}));
+    let gate = |mut v: Value, name: &str| {
+        v["until"] = json!(name);
+        v
+    };
+    // The check fails, or its look around takes the last step.
+    let look = calls(json!([call("glob", json!({"pattern": "*"}))]));
+    for (check, most) in [(json!({"error": "auth"}), 50), (look, 3)] {
+        let parent = script(vec![calls(json!([step("one"), spawn])), text("The report."), gate(check, "ended")]);
+        let mut all = vec![gate(json!({"when": "child work", "text": "found"}), "checking")];
+        all.extend(parent.as_array().unwrap().iter().cloned());
+        let e = env_with(json!(all), |c| c.agent.max_steps = most);
+        let s = e.session();
+        let (stop, ui) = (CancellationToken::new(), Arc::new(QuietUi));
+        let order = async {
+            while e.checks(&s).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::fs::write(e.dir.path().join("checking"), "").unwrap();
+            while e.rt.subagents.list().iter().any(|a| a.state == "running") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::fs::write(e.dir.path().join("ended"), "").unwrap();
+        };
+        let both = async { tokio::join!(e.rt.run_turn(&s, "go", ui, &stop), order).0 };
+        let o = tokio::time::timeout(Duration::from_secs(20), both).await.expect("it ends").unwrap();
+        assert_eq!((o.stop, o.text.as_str()), (StopKind::Completed, "The report."), "{most}");
+    }
+}
+
 #[tokio::test]
 async fn what_fails_after_the_check_has_found_work_is_no_success() {
     let e = env(script(vec![
@@ -265,16 +346,22 @@ async fn the_request_is_known_after_compacting_and_a_restart() {
     assert!(told.len() == 1 && told[0].contains("build all of SPEC.md"), "{told:?}");
 }
 
+/// A hook that does not let the turn end at first, and then this answer.
 #[cfg(unix)]
-#[tokio::test]
-async fn hooks_for_the_end_see_the_answer_after_the_check() {
-    let all = script(vec![calls(json!([step("one")])), text("Early."), text("Final."), text("After the hook.")]);
-    let e = env_with(all, |c| {
+fn held(last: Value) -> Env {
+    let all = script(vec![calls(json!([step("one")])), text("Early."), text("Final."), last]);
+    env_with(all, |c| {
         let log = r#"cat >> "$CLAUDE_PROJECT_DIR/log.txt"; echo >> "$CLAUDE_PROJECT_DIR/log.txt"
             test -e "$CLAUDE_PROJECT_DIR/once" && exit 0; touch "$CLAUDE_PROJECT_DIR/once"; echo more >&2; exit 2"#;
         let g = serde_json::from_value(json!({"hooks": [{"type": "command", "command": log}]})).unwrap();
         c.shared.hooks.entry("Stop".into()).or_default().push(g);
-    });
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hooks_for_the_end_see_the_answer_after_the_check() {
+    let e = held(text("After the hook."));
     let s = e.session();
     assert_eq!(e.alone(&s, "go").await.text, "After the hook.");
     let log = std::fs::read_to_string(e.ws().join("log.txt")).unwrap();
@@ -282,4 +369,8 @@ async fn hooks_for_the_end_see_the_answer_after_the_check() {
     let said: Vec<&str> = said.iter().map(|v| v["last_assistant_message"].as_str().unwrap()).collect();
     assert_eq!(said, ["Final.", "After the hook."]);
     assert_eq!(e.checks(&s).len(), 1);
+    // It has nothing to add to what the hook says.
+    let e = held(text(" "));
+    let s = e.session();
+    assert_eq!(e.alone(&s, "go").await.text, "Final.");
 }

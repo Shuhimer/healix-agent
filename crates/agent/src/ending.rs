@@ -5,7 +5,7 @@
 //! request with what was done. What it answers decides nothing: no step and no
 //! state of a task changes by this.
 use crate::repeats::Repeats;
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, StopKind, TurnOutcome};
 use crate::session::{Session, Turn};
 use crate::steps;
 use crate::ui::Ui;
@@ -18,6 +18,12 @@ const MOST: u32 = 5;
 /// Bytes of the request that are quoted.
 const QUOTED: usize = 8000;
 
+/// How often a check that failed is followed by the news of subagents.
+const NEWS: u32 = 3;
+
+/// How much was changed: by the session in this turn, and by its subagents.
+type Changed = (u64, i64);
+
 /// The end of a turn, as far as it has come.
 #[derive(Default)]
 pub(crate) struct Ending {
@@ -27,64 +33,96 @@ pub(crate) struct Ending {
     pub held: u32,
     checks: u32,
     /// What had been changed when it was checked last.
-    changed: Option<(u64, i64)>,
-    /// The check was asked for, and nothing has come of it yet.
+    checked: Option<Changed>,
+    /// The check was asked for and not answered yet. Until something is
+    /// changed, the work is as finished as it was before.
     waits: bool,
-    /// The answer before the check.
+    /// The latest answer since the first check, or the one before it, and what
+    /// had been changed by then.
     answer: String,
+    then: Changed,
+    news: u32,
 }
 
 impl Ending {
     /// The check is wanted. `answer` stays if nothing better comes.
-    pub fn ask(&mut self, answer: &str) {
+    pub fn ask(&mut self, answer: &str, now: Changed) {
         self.checks += 1;
         self.waits = true;
-        if !answer.trim().is_empty() {
-            self.answer = answer.into();
-        }
+        self.checked = Some(now);
+        (self.answer, self.then) = (answer.into(), now);
     }
-    /// The model has answered it, or works again.
+    /// The model has given an answer.
     pub fn answered(&mut self) {
         self.waits = false;
+        self.over = true;
     }
-    /// The check itself came to nothing. The work was over before it, so its
-    /// answer stands.
-    pub fn stands(&mut self) -> bool {
-        let stands = std::mem::take(&mut self.waits);
-        self.over |= stands;
-        stands
-    }
-    /// Somebody added something. An old answer is none to that.
-    pub fn news(&mut self) {
-        self.answer.clear();
+    /// Somebody added something, or a hook wants more. What comes now is no
+    /// part of the check.
+    pub fn goes_on(&mut self) {
         self.waits = false;
     }
-    pub fn keep(&self, text: &mut String) {
-        if text.trim().is_empty() && !self.answer.is_empty() {
+    /// The turn has this answer. If it is empty, the one before counts, unless
+    /// there was work after it that it cannot know of.
+    pub fn accept(&mut self, text: &mut String, now: Changed) {
+        if self.checks == 0 {
+            return;
+        }
+        if text.trim().is_empty() && self.then == now {
             text.clone_from(&self.answer);
         }
+        (self.answer, self.then) = (text.clone(), now);
+    }
+    pub fn forget(&mut self) {
+        self.answer.clear();
+    }
+    /// Whether the turn ends with the answer from before a check that failed.
+    pub fn stands(&self) -> bool {
+        self.waits
+    }
+    /// A subagent has ended after the check has failed. The model may hear of
+    /// it, but the work is over whatever becomes of that.
+    pub fn hears_news(&mut self, now: Changed) -> bool {
+        self.news += 1;
+        self.then = now;
+        self.news <= NEWS
     }
 }
 
 impl Runtime {
-    /// What the model is told before its turn ends, if that is called for.
-    /// Limits and cancelling are for the caller to look at.
-    pub(crate) fn before_the_end(
-        &self,
-        s: &Session,
-        ui: &dyn Ui,
-        repeats: &Repeats,
-        e: &mut Ending,
-    ) -> Result<Option<String>> {
-        if s.depth > 0 || s.planning() || e.checks >= MOST || ui.somebody() {
-            return Ok(None);
-        }
+    pub(crate) fn changed(&self, s: &Session, repeats: &Repeats, e: &Ending) -> Changed {
         // Subagents do their changes in sessions of their own.
         let below = "WITH RECURSIVE below(id) AS (SELECT id FROM sessions WHERE parent_id=?1 AND kind='subagent'
              UNION SELECT s.id FROM sessions s JOIN below b ON s.parent_id=b.id WHERE s.kind='subagent')
              SELECT count(*) FROM tool_executions WHERE mutates=1 AND status='ok' AND session_id IN below";
-        let changed = Some((repeats.changes(), self.db.count(below, [&s.id])?));
-        if e.changed == changed {
+        let n = self.db.count(below, [&s.id]).unwrap_or_else(|x| {
+            tracing::warn!("changes of subagents: {x:#}");
+            e.then.1
+        });
+        (repeats.changes(), n)
+    }
+
+    /// The turn cannot go on. If that is a check that has changed nothing, the
+    /// work was over before it, and the answer from then stands.
+    pub(crate) fn stands(&self, s: &Session, repeats: &Repeats, e: &mut Ending, out: &mut TurnOutcome) -> bool {
+        if !e.waits {
+            return false;
+        }
+        if self.changed(s, repeats, e) != e.then {
+            e.waits = false;
+            return false;
+        }
+        e.over = true;
+        out.text.clone_from(&e.answer);
+        out.stop = StopKind::Completed;
+        true
+    }
+
+    /// What the model is told before its turn ends, if that is called for.
+    /// Limits and cancelling are for the caller to look at.
+    pub(crate) fn before_the_end(&self, s: &Session, ui: &dyn Ui, now: Changed, e: &Ending) -> Result<Option<String>> {
+        let done = e.checks >= MOST || e.checked == Some(now);
+        if s.depth > 0 || s.planning() || done || ui.somebody() {
             return Ok(None);
         }
         let (turn, by_person) = {
@@ -102,7 +140,6 @@ impl Runtime {
         if !steps::noted_since(&self.db, &s.id, &since)? {
             return Ok(None);
         }
-        e.changed = changed;
         // With what was added to it meanwhile.
         let all: Vec<&str> = said[at..].iter().map(|(_, m)| m.text()).collect();
         Ok(Some(notice(&all.join("\n\n"), by_person)))

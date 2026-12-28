@@ -35,8 +35,13 @@ subagents, and never more than five in a turn. The same change again counts as n
 after a refused or incomplete answer, or when the work is being cancelled or paused. Limits and the detection of loops go on during it. After a
 restart in the middle the count begins anew; how often work is recovered is limited already.
 
-**It cannot make a finished work fail.** If the check itself is refused, cut off, empty or fails at the service, the answer before it stands.
-What fails after the model has gone on with the work fails as always.
+**It cannot make a finished work fail.** Until something is successfully changed after it, the work is as finished as it was before.
+So if the model only reads files again and is then refused, cut off, goes round in a circle, meets a limit or an error of the service, the
+answer from before the check stands, whole, and the task is `completed`. The same holds if a subagent ends meanwhile and the request that
+tells of it fails. After a change such an end counts as always.
+
+**An empty answer replaces nothing, but an old one is not passed off as new.** The latest answer counts if nothing was changed since it.
+If something was, an empty answer stays empty, because "the rest follows" would be wrong by then.
 
 **It decides nothing.** The state of the task and of the steps, `unfinished_steps` and `open_approvals` stay as they were. The answer
 after the check is the result. Hooks for `Stop` run after it and see that answer.
@@ -49,6 +54,9 @@ after the check is the result. Hooks for `Stop` run after it and see that answer
   standard output. Clients that read events see both, with a notice in between.
 - A model that did not note any step is not asked. A model may still say that all is done when it is not.
 - A deadline or a timeout of the task counts for the check too.
+- What counts as a change is a call that may change something and succeeded. A command that failed half-way is none. If the
+  model only noted what is missing and then met a limit, the task is `completed`, and `unfinished_steps` tells of it.
+- The answer before the check is not kept over a pause or a restart. If the check fails after that, the task does.
 
 ## Not chosen
 

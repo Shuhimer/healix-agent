@@ -441,20 +441,20 @@ impl Runtime {
             if out.stop == StopKind::Loop {
                 limit = limit.or(Some(StopKind::Loop));
             }
-            // The time ran out just before the check. The work was over.
-            if limit.is_some() && end.stands() {
+            if limit.is_some() && self.stands(s, &repeats, &mut end, &mut out) {
                 continue;
             }
             self.checkpoint(s, "model", out.steps)?;
             if limit.is_none() && self.join(task, s, &ui, cancel).await {
                 repeats.news();
-                end.news();
+                end.goes_on();
+                end.forget();
             }
             match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
-                Err(e) if end.stands() => {
+                Err(e) if self.stands(s, &repeats, &mut end, &mut out) => {
                     tracing::warn!("no check before the end: {e:#}");
                     continue;
                 }
@@ -563,7 +563,7 @@ impl Runtime {
                         let new = context::refused(self, s, task, &e, fell.load(Relaxed))?;
                         let force = (!new).then_some("");
                         let done = match context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await {
-                            Err(e) if !cancel.is_cancelled() && end.stands() => {
+                            Err(e) if !cancel.is_cancelled() && self.stands(s, &repeats, &mut end, &mut out) => {
                                 tracing::warn!("no check before the end: {e:#}");
                                 continue;
                             }
@@ -585,7 +585,7 @@ impl Runtime {
                     // images: it may be a passing one.
                     let (next, blamed) = if fresh.is_empty() { (older, e.speaks_of_images()) } else { (fresh, true) };
                     if next.is_empty() {
-                        if end.stands() {
+                        if self.stands(s, &repeats, &mut end, &mut out) {
                             tracing::warn!("no check before the end: {e}");
                             ui.event(AgentEvent::TextReset);
                             continue;
@@ -688,17 +688,15 @@ impl Runtime {
                 continue;
             }
             if calls.is_empty() && resp.stop != StopReason::End {
-                if end.stands() {
-                    out.text.clear();
+                if self.stands(s, &repeats, &mut end, &mut out) {
                     continue;
                 }
                 // Keep the partial answer, but never release dependent work.
                 out.stop = if resp.stop == StopReason::Refusal { StopKind::Refused } else { StopKind::Incomplete };
                 return Ok(out);
             }
-            end.answered();
             if calls.is_empty() {
-                end.over = true;
+                end.answered();
                 continue;
             }
             self.checkpoint(s, "tools", out.steps)?;
@@ -754,23 +752,25 @@ impl Runtime {
         (repeats, end, out): (&mut Repeats, &mut Ending, &mut TurnOutcome),
         more: bool,
     ) -> Result<bool> {
-        end.keep(&mut out.text);
+        let now = self.changed(s, repeats, end);
+        end.accept(&mut out.text, now);
         // Somebody added something while the last answer was written.
         if self.join(task, s, ui, cancel).await {
             repeats.news();
-            end.news();
+            end.goes_on();
+            end.forget();
             return Ok(false);
         }
         // Or a subagent has finished meanwhile.
-        if self.subagents.has_news(s) {
+        if self.subagents.has_news(s) && (!end.stands() || more && end.hears_news(now)) {
             return Ok(false);
         }
         // Before the hooks, which look at the final answer.
-        let check = if more { self.before_the_end(s, &**ui, repeats, end) } else { Ok(None) };
+        let check = if more && !end.stands() { self.before_the_end(s, &**ui, now, end) } else { Ok(None) };
         match check {
             Ok(Some(m)) => {
                 self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
-                end.ask(&out.text);
+                end.ask(&out.text, now);
                 // It is asked to look at the same files again.
                 repeats.news();
                 let message = Said::new("turn.checked").text(self.config.language.interface());
@@ -787,6 +787,7 @@ impl Runtime {
             let o = self.hooks(s, event, &role, None, input, ui, cancel).await;
             if let Some(why) = o.block {
                 end.held += 1;
+                end.goes_on();
                 let m = format!("a hook does not let this turn end yet:\n{why}");
                 self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
                 return Ok(false);
