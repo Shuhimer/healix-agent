@@ -32,6 +32,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
+- Work with noted steps that nobody follows (`healix run`, schedules, background tasks) is compared with its request before it
+  ends, and goes on if something is left. This takes at least one more request to the model. A session that is open in a
+  conversation is not affected ([ADR 74](docs/adr/0074-a-check-before-the-end.md)).
+- `healix run` prints the answer before that check to standard error and only the last one to standard output.
 - Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
 - `healix run` without a terminal tells the model that nobody can approve, instead of a refusal by the operator.
 
@@ -48,6 +52,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
+  A JSON list there gets the right program and arguments as a hint, or none if it is no valid list.
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
   asks for a second reason, it is shown.
 - `cd` to a relative directory asks if `CDPATH` is set.
