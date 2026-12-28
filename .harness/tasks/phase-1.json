@@ -1974,6 +1974,82 @@
     ]
   },
   {
+    "id": "A-33",
+    "title": "Work that ends early, and a list as a program",
+    "description": "A free model noted two of twelve parts, finished them and ended the work as complete. And the hint for a program that is a JSON list as text named a wrong split.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-30"
+    ],
+    "acceptance": [
+      "Work with noted steps in a session that no client controls is compared with its request before it ends, and goes on if the model finds something left",
+      "Somebody in a conversation gets no second answer; run gets the check with and without a daemon",
+      "At most one check without a change since the last, five in a turn, none at a limit, and none that is endless after a restart",
+      "A check that is empty, refused, cut off, goes in a circle, fails or meets a limit before anything was changed leaves the whole answer and the state from before, also after files were read again; no check changes a step or the state of a task",
+      "An empty answer is replaced by the latest one only if nothing was changed since that",
+      "The request is quoted whole up to 8,000 bytes also after compacting, approves nothing, and data in it stays marked",
+      "Stop hooks see the answer after the check",
+      "A JSON list of words as program is refused with its true split, without a split if it is no valid list, and a denied call tells nothing"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/ends.rs::work_that_is_said_to_be_complete_goes_on_if_something_is_left",
+      "crates/agent/tests/ends.rs::an_answer_to_somebody_or_to_a_small_task_ends_the_turn",
+      "crates/agent/tests/ends.rs::steps_of_earlier_work_do_not_count",
+      "crates/agent/tests/ends.rs::a_check_that_gives_nothing_leaves_the_answer_as_it_was",
+      "crates/agent/tests/ends.rs::looking_again_without_a_change_leaves_the_answer_as_it_was",
+      "crates/agent/tests/ends.rs::an_answer_from_before_the_work_is_not_that_of_the_work",
+      "crates/agent/tests/ends.rs::a_subagent_that_ends_during_a_failed_check_does_not_make_the_work_fail",
+      "crates/agent/tests/ends.rs::what_fails_after_the_check_has_found_work_is_no_success",
+      "crates/agent/tests/ends.rs::checking_ends_also_if_the_model_changes_something_each_time",
+      "crates/agent/tests/ends.rs::the_same_change_again_and_a_refused_one_are_no_progress",
+      "crates/agent/tests/ends.rs::limits_and_a_cancelled_turn_come_first",
+      "crates/agent/tests/ends.rs::the_request_is_known_after_compacting_and_a_restart",
+      "crates/agent/tests/ends.rs::hooks_for_the_end_see_the_answer_after_the_check",
+      "crates/agent/src/ending.rs::a_long_request_is_cut_without_making_an_order_of_data",
+      "crates/server/tests/alone.rs::work_is_checked_before_it_ends_if_nobody_can_type_into_its_session",
+      "crates/server/tests/alone.rs::a_person_who_leaves_is_gone_but_one_whose_connection_is_lost_is_not_yet",
+      "crates/server/tests/alone.rs::a_restart_during_the_check_does_not_make_it_endless",
+      "crates/app/tests/limits.rs::what_is_left_is_said_beside_the_answer",
+      "crates/agent/tests/loop.rs::a_list_written_as_text_is_split_as_a_list",
+      "crates/agent/tests/loop.rs::a_test_in_brackets_is_a_line_and_no_list",
+      "crates/agent/tests/loop.rs::a_program_that_is_named_like_a_list_runs"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cargo test -p healix-agent",
+      "cargo test -p healix-server",
+      "cargo test -p healix"
+    ],
+    "files": [
+      "crates/agent/src/ending.rs",
+      "crates/agent/src/runtime.rs",
+      "crates/agent/src/ui.rs",
+      "crates/agent/src/steps.rs",
+      "crates/agent/src/repeats.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/server/src/server.rs",
+      "crates/server/src/tasks.rs",
+      "docs/adr/0074-a-check-before-the-end.md"
+    ],
+    "limitations": [
+      "Scripted model only. Whether a real model finds what is left was not tried with this change",
+      "Work without a noted step is not checked",
+      "A deadline or timeout of the task can pass during the check",
+      "The answer before the check is not kept over a pause or a restart; if the check fails after that, the task does",
+      "A command that failed half-way does not count as a change",
+      "The three server tests were written after the change and not run against the code before it"
+    ],
+    "evidence": [
+      "Found with a free model of OpenRouter (32k context) on main",
+      "Linux before the change on da2ec48: nine of the ten tests of ends.rs and the one for a list in loop.rs failed; the tenth checks that nothing is asked",
+      "A review found that reading after the check, a cut answer, an empty answer after work, a subagent that ended meanwhile and tests in brackets were handled wrongly; three new tests and one that was extended in ends.rs, and one in loop.rs, failed on 29c4207 and pass now",
+      "Linux after the change: the tests of healix-agent, healix-server, healix-core and healix passed"
+    ]
+  },
+  {
     "id": "A-34",
     "title": "A conversation fits the terminal after its width has changed",
     "description": "PR 1 of 3: what was shown is kept as its source and drawn again at the new width. Tables that wrap their cells and lists on the alternate screen are separate changes.",

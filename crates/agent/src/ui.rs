@@ -156,6 +156,11 @@ pub trait Ui: Send + Sync {
     async fn propose(&self, _plan: &str) -> PlanAnswer {
         PlanAnswer::Unavailable
     }
+    /// Whether anybody could type "go on" after an answer. If not, work of
+    /// several steps is checked once more before it ends.
+    fn somebody(&self) -> bool {
+        true
+    }
     /// What people added to this work since it began: identifier and text.
     fn additions(&self) -> Vec<(String, String)> {
         vec![]
@@ -182,5 +187,8 @@ impl Ui for QuietUi {
     }
     async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
         None
+    }
+    fn somebody(&self) -> bool {
+        false
     }
 }

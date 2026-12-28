@@ -40,8 +40,10 @@ pub fn as_meant(name: &mut String, args: &mut Value, has: impl Fn(&str) -> bool)
 /// blanks in its name, so what is there runs.
 pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<String> {
     let program = s(a, "program");
+    // Or the list of words as text.
+    let list = serde_json::from_str::<Vec<String>>(program).ok();
     if !matches!(tool, "exec" | "process_start" | "terminal")
-        || !program.contains(char::is_whitespace)
+        || list.is_none() && !program.contains(char::is_whitespace)
         // To look there is for the policy to decide.
         || healix_platform::paths::is_remote(program)
         || opt(a, "cwd").is_some_and(healix_platform::paths::is_remote)
@@ -57,7 +59,14 @@ pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<Stri
     if healix_platform::which(program).is_some() || program.contains(['/', '\\']) && there(&cwd.join(program)) {
         return None;
     }
+    // What only looks like a list is not split: no hint is better than a wrong one.
+    // A test in brackets is a command line: they are words of their own, and no commas follow words.
+    let mut words = program.split_whitespace();
+    let test = words.next() == Some("[") && words.clone().any(|w| w == "]") && !words.any(|w| w.ends_with(','));
+    let like_list =
+        serde_json::from_str::<Vec<Value>>(program).is_ok() || program.trim_start().starts_with('[') && !test;
     let split = match crate::command::split_posix(program) {
+        _ if like_list => list.filter(|w| w.first().is_some_and(|p| !p.trim().is_empty())),
         Ok((mut l, None)) if l.len() == 1 => l.pop().filter(|w| w.len() > 1),
         _ => None,
     };
@@ -65,7 +74,7 @@ pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<Stri
         w.extend(strings(a, "args"));
         format!(", here program={:?} and args={}", w[0], json!(w[1..]))
     });
-    let shell = c.rt.shell.is_some() && c.rt.tool_allowed(&c.session, "shell");
+    let shell = !like_list && c.rt.shell.is_some() && c.rt.tool_allowed(&c.session, "shell");
     let shell = if shell { ", or give the whole line to `shell`" } else { "" };
     Some(format!(
         "NOT EXECUTED: There is no program named {program:?}. `program` takes only the name or path of the program. Put \

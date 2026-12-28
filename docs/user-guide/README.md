@@ -387,6 +387,12 @@ A model may say that everything is done when it is not. `healix run`, `task show
 requests that still wait for you. With `--json` these are `unfinished_steps` and
 `open_approvals`. The state of the task stays `completed`.
 
+If the model noted steps and no conversation is open with the session, it is told
+before the end to compare the request with what is done, and to go on if something is
+left ([ADR 74](../adr/0074-a-check-before-the-end.md)). It is told again only after
+further changes, at most five times. This takes at least one more request to the model.
+`run` prints the last answer to standard output and the earlier ones to standard error.
+
 ## With a daemon
 
 ```sh
