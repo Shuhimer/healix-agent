@@ -1,16 +1,16 @@
 # Progress
 
-As of 2026-12-26, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
+As of 2026-12-28, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
  Details: `cargo xtask status`, `.harness/tasks`.
 
-All parts of version 0.1 are written. 0.1.5 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-26-npm-0.1.5.md)); what is new in it
+All parts of version 0.1 are written. 0.1.6 is released on
+GitHub and npm ([evidence](.harness/evidence/2026-12-28-npm-0.1.6.md)); what is new in it
 is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-CI run 51943884671 tested the 0.1.5 release commit 43fc9c3. See the
-[evidence](.harness/evidence/2026-12-26-npm-0.1.5.md).
+CI run 52338522264 tested the 0.1.6 release commit 3d402d0. See the
+[evidence](.harness/evidence/2026-12-28-npm-0.1.6.md).
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
