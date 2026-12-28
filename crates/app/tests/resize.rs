@@ -599,3 +599,172 @@ fn a_very_long_conversation_says_that_its_start_is_left_out() {
     println!("{} rows were there after {:?}, of which 100 ms are the wait", s.lines().count(), at.elapsed());
     assert!(!s.contains("FIRST") && s.contains("LAST") && s.lines().count() < 5020, "{}", s.lines().count());
 }
+
+/// Each list of a conversation: what opens it, and what is seen in it.
+const LISTS: [(&str, &str); 6] = [
+    ("/model", "Model for this conversation"),
+    ("/rewind", "Go back to just before which prompt?"),
+    ("/copy", "The whole answer"),
+    ("/statusline", "What stands under the input"),
+    ("/resume", "This directory"),
+    ("\x12", "Earlier prompts"),
+];
+fn open(t: &mut Flow, (keys, seen): (&str, &str)) {
+    if keys.starts_with('/') {
+        t.line(keys)
+    } else {
+        t.send(keys)
+    };
+    t.wait_until(seen, |s| t.alternate() && flat(s).contains(&flat(seen)));
+}
+/// `key` leaves the list.
+fn close(t: &mut Flow, key: &str) {
+    t.send(key);
+    t.wait_until("the conversation", |s| !t.alternate() && s.lines().filter(|l| is_frame(l)).count() == 2);
+}
+fn two_models(extra: &str) -> Env {
+    let e = env(extra);
+    e.ok(&["config", "set", "providers.mock.models", r#"["mock", "둘째-모델", "third"]"#]);
+    e.ok(&["daemon", "stop"]);
+    e.daemon();
+    e
+}
+
+#[test]
+fn a_list_beside_the_conversation_leaves_nothing_behind() {
+    let e = two_models("");
+    let begin = |cols, rows, name: &str| {
+        let mut t = enter(&e, name, cols, rows);
+        t.line("compare").wait("end of report");
+        quiet(&t, &e, name);
+        t
+    };
+    let mut a = begin(100, 30, "talk-a");
+    let mut b = begin(45, 30, "talk-b");
+    for (n, list) in LISTS.into_iter().enumerate() {
+        open(&mut a, list);
+        a.drag((40..=100).rev().step_by(4).chain([60, 45]), 30, 10).drag([45].into_iter(), 12, 0);
+        a.resize(45, 30);
+        open(&mut b, list);
+        let s = a.wait_until("one list", |s| s.matches('›').count() == 1 && s.lines().all(|l| l.chars().count() < 45));
+        assert_eq!(s.matches(&list.1[..10]).count(), 1, "{s}");
+        // The names and ages in this one differ.
+        if list.0 != "/resume" {
+            equal(&a, &b, list.1);
+        }
+        let key = if n % 2 == 0 { "\x1b" } else { "\x03" };
+        close(&mut a, key);
+        close(&mut b, key);
+        equal(&a, &b, &format!("after {}", list.1));
+        assert!(!a.text().contains(&list.1[..10]), "{}", a.text());
+        // Escape and what follows at once would be something else.
+        std::thread::sleep(Duration::from_millis(100));
+        a.resize(100, 30);
+        a.wait_until("the old width", |s| s.lines().filter(|l| *l == "─".repeat(99)).count() == 2);
+    }
+}
+
+#[test]
+fn what_was_chosen_stays_at_any_width() {
+    let e = two_models("");
+    let choose = |t: &mut Flow| {
+        open(t, LISTS[0]);
+        t.send("둘째");
+        t.wait_until("one model", |s| s.contains("› mock/둘째-모델") && !s.contains("third"));
+    };
+    let mut a = enter(&e, "talk-a", 100, 30);
+    choose(&mut a);
+    a.drag((44..=100).rev().step_by(7), 30, 10);
+    close(&mut a, "\r");
+    let mut b = enter(&e, "talk-b", 44, 30);
+    choose(&mut b);
+    close(&mut b, "\r");
+    equal(&a, &b, "after a choice");
+    assert_eq!(a.text().matches("Model for this conversation").count(), 1);
+    a.wait("This conversation now uses mock/둘째-모델");
+}
+
+#[test]
+fn a_list_never_touches_a_scrollback_that_is_to_be_kept() {
+    let e = two_models("[ui]\non_resize = 'keep'");
+    let mut a = in_a_shell(&e, 100);
+    a.line("compare").wait("end of report");
+    quiet(&a, &e, "talk-a");
+    for list in LISTS {
+        open(&mut a, list);
+        a.drag((40..=100).rev().step_by(6).chain([60, 100]), 30, 10);
+        close(&mut a, "\x1b");
+        std::thread::sleep(Duration::from_millis(100));
+        let s = a.text();
+        assert!(s.contains("EARLIER OUTPUT") && !s.contains(&list.1[..10]), "{s}");
+        assert_eq!(s.matches("비교 결과").count(), 1, "{s}");
+    }
+    assert_eq!(a.wrote(PURGE), 0);
+}
+
+/// A list without a conversation, in a shell that goes on afterwards.
+fn beside_a_shell(e: &Env, args: &str, home: &str, cols: u16, rows: u16) -> Flow {
+    let shell = format!(
+        "i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"$i EARLIER OUTPUT {}\"; done; HEALIX_HOME='{home}' '{BIN}' {args}; \
+         stty -a | grep -oE -- '-?(icanon|echo) ' | tr -d '\\n'; echo; echo THE END; read -r x",
+        "길게 ".repeat(12)
+    );
+    Flow::run(e, "/bin/sh", &["-c", &shell], cols, rows)
+}
+
+#[test]
+fn the_shell_is_as_before_after_a_list() {
+    let e = env("");
+    e.ok(&["run", "--background", "--session", "talk-a", "slowly"]);
+    wait("a running session", || (e.json(&["session", "show", "talk-a"])["state"] == "running").then_some(()));
+    let own = e.home().to_string_lossy().into_owned();
+    let none = e.dir.path().join("none").to_string_lossy().into_owned();
+    let lists = [
+        ("--resume", &own, "This directory"),
+        ("", &own, "Start a new session"),
+        ("init --no-import", &none, "Which service answers?"),
+    ];
+    for (args, home, seen) in lists {
+        for key in ["\x1b", "\x03"] {
+            let run = |from: (u16, u16)| {
+                let t = beside_a_shell(&e, args, home, from.0, from.1);
+                t.wait_until(seen, |s| t.alternate() && flat(s).contains(&flat(seen)));
+                t
+            };
+            let (mut a, mut b) = (run((100, 24)), run((30, 7)));
+            a.drag((30..=100).rev().step_by(6).chain([80, 31]), 24, 10).resize(30, 7);
+            let s = a.wait_until("the low list", |s| s.contains('›') && s.lines().count() < 7);
+            assert_eq!(s.matches('›').count(), 1, "{s}");
+            // The last entry is seen as well.
+            a.send(&"\x1b[B".repeat(12));
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(a.text().matches('›').count(), 1, "{}", a.text());
+            a.send(key).wait("THE END");
+            b.send(key).wait("THE END");
+            equal(&a, &b, &format!("{args:?} after {key:?}"));
+            let s = a.text();
+            assert!(
+                !a.alternate() && s.contains("icanon echo") && !s.contains("-icanon") && !s.contains("-echo"),
+                "{s}"
+            );
+            assert!(s.contains("\n40 EARLIER") && s.starts_with("1 EARLIER") && !s.contains(seen), "{s}");
+            assert!(a.wrote("\x1b[?2004l") > 0 && a.wrote("\x1b[?1049h") == a.wrote("\x1b[?1049l"));
+            assert_eq!(a.wrote(PURGE), 0);
+        }
+    }
+}
+
+#[test]
+fn keys_count_while_a_list_changes_its_size() {
+    let e = two_models("");
+    let mut a = enter(&e, "talk-a", 100, 30);
+    open(&mut a, LISTS[0]);
+    let drawn = a.wrote("\x1b[?2026h");
+    for (c, w) in "third".chars().zip((60..100).rev().step_by(8)) {
+        a.resize(w, 30);
+        a.send(&c.to_string());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    a.wait_until("what was typed", |s| s.contains("/ third") && s.contains("› mock/third") && !s.contains("둘째"));
+    assert!(a.wrote("\x1b[?2026h") - drawn < 5, "it is not drawn at every step");
+}

@@ -75,7 +75,7 @@ async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
     loop {
         let mut items: Vec<Item> = PRESETS[..2].iter().map(|p| Item::new(lang.word("said", p.title), p.url)).collect();
         items.push(Item::new(t("init.compatible"), t("init.compatible_detail")));
-        let Picked::These(i) = wait(|| pick(&t("init.provider"), &t("init.keys"), &mut items, 0, false))? else {
+        let Picked::These(i) = wait(|| pick("", &t("init.provider"), &t("init.keys"), &mut items, 0, false))? else {
             return Ok(None);
         };
         let mut preset = &PRESETS[i[0]];
@@ -84,7 +84,7 @@ async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
             // Those with an address first, the other one last.
             let all: Vec<&Preset> = PRESETS[3..].iter().chain([&PRESETS[2]]).collect();
             let mut items: Vec<Item> = all.iter().map(|p| Item::new(lang.word("said", p.title), p.url)).collect();
-            let Picked::These(i) = wait(|| pick(&t("init.where"), &t("init.keys"), &mut items, 0, false))? else {
+            let Picked::These(i) = wait(|| pick("", &t("init.where"), &t("init.keys"), &mut items, 0, false))? else {
                 continue;
             };
             preset = all[i[0]];
@@ -126,6 +126,8 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
     if known.as_deref().is_some_and(|k| secret::resolve_key(k).is_err()) {
         known = None;
     }
+    // What the next list tells, as it covers what was printed.
+    let mut problem = String::new();
     loop {
         if known.is_none() {
             let mut items = vec![];
@@ -140,7 +142,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             if items.len() > 1 {
                 let (ids, mut items): (Vec<_>, Vec<_>) = items.into_iter().unzip();
                 let title = lang.tf("init.key", &[("service", title)]);
-                match wait(|| pick(&title, &t("init.keys"), &mut items, 0, false))? {
+                match wait(|| pick(&problem, &title, &t("init.keys"), &mut items, 0, false))? {
                     Picked::These(i) => how = ids[i[0]],
                     _ => return Ok(None),
                 }
@@ -154,7 +156,8 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
                         Some(k) => match secret::validate_key(&k) {
                             Ok(()) => Some(k),
                             Err(e) => {
-                                warn(yellow(&e.to_string()));
+                                problem = yellow(&e.to_string());
+                                warn(&problem);
                                 continue;
                             }
                         },
@@ -163,6 +166,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
                 }
             };
         }
+        problem.clear();
         if let Some(fields) = p.as_object_mut() {
             fields.shift_remove("api_key");
         }
@@ -190,7 +194,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
                 let (other, mut v): (Vec<_>, Vec<_>) = v.into_iter().partition(|m| other_use(m));
                 v.extend(other);
                 let mut items: Vec<Item> = v.iter().map(|m| Item::new(crate::view::clean(m), "")).collect();
-                match wait(|| pick(&t("init.model"), &t("init.model_keys"), &mut items, 0, false))? {
+                match wait(|| pick("", &t("init.model"), &t("init.model_keys"), &mut items, 0, false))? {
                     Picked::These(i) => Some(v[i[0]].clone()),
                     Picked::More => wait(|| input(&t("init.model_name"), &t("init.back"), "", false))?,
                     Picked::Nothing => return Ok(None),
@@ -198,9 +202,10 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             }
             Err(e) => {
                 let e = clean(&redact(&format!("{e:#}")));
-                warn(yellow(&lang.tf("init.no_models", &[("service", title), ("problem", &e)])));
+                problem = yellow(&lang.tf("init.no_models", &[("service", title), ("problem", &e)]));
+                warn(&problem);
                 let mut items = vec![Item::new(t("init.again"), ""), Item::new(t("init.model_name"), "")];
-                match wait(|| pick(&t("init.what_now"), &t("init.keys"), &mut items, 0, false))? {
+                match wait(|| pick(&problem, &t("init.what_now"), &t("init.keys"), &mut items, 0, false))? {
                     Picked::These(i) if i[0] == 1 => wait(|| input(&t("init.model_name"), &t("init.back"), "", false))?,
                     Picked::These(_) => None,
                     _ => return Ok(None),
@@ -381,13 +386,15 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     let mut left: Vec<Left> = found.iter().flat_map(|f| f.left.clone()).collect();
     if !found.is_empty() {
         let more = import::loose(&found);
+        let preview = import::preview(&lang, &found) + &dim(&import::left_text(&lang, &left));
         if !app.global.json {
-            print!("{}{}", import::preview(&lang, &found), dim(&import::left_text(&lang, &left)));
+            print!("{preview}");
         }
         let mut allow = false;
         if interactive && !more.is_empty() {
-            println!("{}\n  {}", lang.t("import.loose"), clean(&redact(&more.join("\n  "))));
-            allow = wait(|| import::yes(&lang, "import.ask_loose", false))?;
+            let about = import::loose_text(&lang, &more);
+            println!("{about}");
+            allow = wait(|| import::yes(&lang, &about, "import.ask_loose", false))?;
         }
         let refs: Vec<&Found> = found.iter().collect();
         left.extend(foreign::apply(&mut doc, &refs, allow));
@@ -395,7 +402,7 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
             wait(|| import::choose_model(&lang, &mut doc))?;
             usable(&lang, &mut doc, &o).await?;
         }
-        if interactive && !wait(|| import::yes(&lang, "import.ask", true))? {
+        if interactive && !wait(|| import::yes(&lang, &preview, "import.ask", true))? {
             bail!(Exit(exit::INTERRUPTED, lang.t("import.nothing")));
         }
     }

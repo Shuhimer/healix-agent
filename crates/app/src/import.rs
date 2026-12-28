@@ -58,7 +58,7 @@ pub fn choose(lang: &Lang, found: Vec<Found>) -> Result<Option<Vec<Found>>> {
             Item::new(f.name, t.join(", "))
         })
         .collect();
-    Ok(match pick(&lang.t("import.found"), &lang.t("import.keys"), &mut items, 0, true)? {
+    Ok(match pick("", &lang.t("import.found"), &lang.t("import.keys"), &mut items, 0, true)? {
         Picked::These(on) if !on.is_empty() => {
             Some(found.into_iter().enumerate().filter(|(i, _)| on.contains(i)).map(|(_, f)| f).collect())
         }
@@ -150,6 +150,10 @@ pub fn loose(found: &[Found]) -> Vec<String> {
         out.push(format!("sandbox.filesystem.allowWrite {}", p["filesystem"]["allowWrite"]));
     }
     out
+}
+
+pub fn loose_text(lang: &Lang, more: &[String]) -> String {
+    format!("{}\n  {}", lang.t("import.loose"), clean(&redact(&more.join("\n  "))))
 }
 
 pub fn left_text(lang: &Lang, left: &[Left]) -> String {
@@ -257,7 +261,7 @@ pub fn choose_model(lang: &Lang, doc: &mut Value) -> Result<()> {
     }
     let at = all.iter().position(|m| doc["model"] == *m).unwrap_or(0);
     let mut items: Vec<Item> = all.iter().map(|m| Item::new(m, "")).collect();
-    if let Picked::These(i) = pick(&lang.t("import.model"), &lang.t("import.model_keys"), &mut items, at, false)? {
+    if let Picked::These(i) = pick("", &lang.t("import.model"), &lang.t("import.model_keys"), &mut items, at, false)? {
         doc["model"] = json!(all[i[0]]);
     }
     Ok(())
@@ -271,9 +275,10 @@ pub fn missing(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-pub fn yes(lang: &Lang, key: &str, default: bool) -> Result<bool> {
+/// `about`: what they agree to.
+pub fn yes(lang: &Lang, about: &str, key: &str, default: bool) -> Result<bool> {
     let mut items = vec![Item::new(lang.t("import.yes"), ""), Item::new(lang.t("import.no"), "")];
-    let r = pick(&lang.t(key), &lang.t("init.keys"), &mut items, usize::from(!default), false)?;
+    let r = pick(about, &lang.t(key), &lang.t("init.keys"), &mut items, usize::from(!default), false)?;
     Ok(r == Picked::These(vec![0]))
 }
 
@@ -297,17 +302,19 @@ pub fn command(app: &App, o: &Import) -> Result<i32> {
     let mut left: Vec<Left> = found.iter().flat_map(|f| f.left.clone()).collect();
     let more = loose(&found);
     let mut allow = o.allow_rules;
+    let shown = preview(lang, &found) + &dim(&left_text(lang, &left));
+    let asks = loose_text(lang, &more);
     if !app.global.json {
-        print!("{}{}", preview(lang, &found), dim(&left_text(lang, &left)));
+        print!("{shown}");
         if !more.is_empty() {
-            println!("{}\n  {}", lang.t("import.loose"), clean(&redact(&more.join("\n  "))));
+            println!("{asks}");
         }
     }
     if interactive && !o.dry_run {
         if !more.is_empty() && !allow {
-            allow = yes(lang, "import.ask_loose", false)?;
+            allow = yes(lang, &asks, "import.ask_loose", false)?;
         }
-        if !yes(lang, "import.ask", true)? {
+        if !yes(lang, &shown, "import.ask", true)? {
             println!("{}", lang.t("import.nothing"));
             return Ok(exit::INTERRUPTED);
         }

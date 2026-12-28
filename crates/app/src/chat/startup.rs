@@ -1,8 +1,8 @@
 //! A read-only view of active sessions before a terminal chooses where to work.
 use super::history::is_here;
-use super::screen::{Live, RawMode, Screen};
+use super::list::{List, Shown};
 use crate::connect::{App, Conn};
-use crate::view::{self, bold, cyan, dim};
+use crate::view::{self, cyan, dim};
 use anyhow::Result;
 use crossterm::event::{Event as Term, KeyCode, KeyEventKind, KeyModifiers};
 use healix_core::{Lang, redact::redact, text};
@@ -81,48 +81,50 @@ pub async fn pick(app: &App, conn: &Conn) -> Result<Choice> {
         .collect::<HashMap<_, _>>();
     let lang = app.lang;
     let t = |key: &str| lang.t(key);
-    let mut screen = Screen::default();
-    let _raw = RawMode::enter()?;
+    let mut screen = List::open()?;
     let mut keys = healix_tui::input::Input::default();
     let (mut elsewhere, mut at) = (false, 0usize);
     let choice = loop {
         let shown = if elsewhere { &other } else { &here };
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let width = usize::from(w.saturating_sub(1));
-        let count = (usize::from(h).saturating_sub(6) / 3).clamp(1, 10);
-        let mut lines = vec![bold(&text::fit(&t("chat.local_daemon"), width))];
-        let option = |i, label: String| {
-            let label = text::fit(&label, width.saturating_sub(2));
-            if at == i { cyan(&format!("› {label}")) } else { format!("  {label}") }
-        };
-        lines.push(option(0, t("startup.new")));
-        if shown.is_empty() {
-            lines.push(dim(&text::fit(&t("startup.none"), width)));
-        }
-        let start = at.min(shown.len()).saturating_sub(count);
-        for (i, s) in shown.iter().enumerate().skip(start).take(count) {
+        let entry = |i: usize, width: usize| {
+            let option = |label: String| {
+                let label = text::fit(&label, width.saturating_sub(2));
+                if at == i { cyan(&format!("› {label}")) } else { format!("  {label}") }
+            };
+            if i == 0 {
+                let mut rows = vec![option(t("startup.new"))];
+                rows.extend(shown.is_empty().then(|| dim(&text::fit(&t("startup.none"), width))));
+                return rows;
+            }
+            let Some(s) = shown.get(i - 1) else {
+                return vec![option(t(if elsewhere { "startup.here" } else { "startup.other" }))];
+            };
             let state = t(&format!("dash.state.{}", s["state"].as_str().unwrap_or("")));
             let name = text::fit(&field(&s["name"]), width / 3);
             let age = view::ago(&s["updated_at"]);
-            lines.push(option(i + 1, format!("{name}  ·  {state}  ·  {age}")));
             let task = work(lang, s, &tasks);
-            lines.push(text::fit(&format!("    {task}"), width));
             let owner = t("dash.col.controller");
             let client = field(&s["controller"]);
             let dir = if elsewhere { format!("  ·  {}", field(&s["workspace"])) } else { String::new() };
-            lines.push(dim(&text::fit(&format!("    {owner}  {client}{dir}"), width)));
-        }
-        lines.push(option(shown.len() + 1, t(if elsewhere { "startup.here" } else { "startup.other" })));
-        let live = Live {
-            partial: &lines.join("\n"),
-            label: &dim(&text::fit(&t("startup.keys"), width)),
-            ..Default::default()
+            vec![
+                option(format!("{name}  ·  {state}  ·  {age}")),
+                text::fit(&format!("    {task}"), width),
+                dim(&text::fit(&format!("    {owner}  {client}{dir}"), width)),
+            ]
         };
-        screen.draw("", Some(&live))?;
-        let k = match keys.next().await.transpose()? {
+        screen.draw(&Shown {
+            about: "",
+            title: &t("chat.local_daemon"),
+            count: shown.len() + 2,
+            at,
+            entry: &entry,
+            none: "",
+            keys: (&t("startup.keys"), dim),
+            input: None,
+        })?;
+        let k = match screen.next(&mut keys).await? {
             Some(Term::Key(k)) if k.kind != KeyEventKind::Release => k,
-            Some(_) => continue,
-            None => break Choice::Cancel,
+            _ => continue,
         };
         match k.code {
             KeyCode::Esc => break Choice::Cancel,
@@ -138,7 +140,6 @@ pub async fn pick(app: &App, conn: &Conn) -> Result<Choice> {
             _ => {}
         }
     };
-    screen.draw("", None)?;
     Ok(choice)
 }
 

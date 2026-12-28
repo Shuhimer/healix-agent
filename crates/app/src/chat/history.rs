@@ -1,7 +1,7 @@
 //! Choosing an earlier session, and keeping the list of them in order.
-use super::screen::{Live, RawMode, Screen};
+use super::list::{List, Paint, Shown};
 use crate::connect::{App, Conn, Kind};
-use crate::view::{self, bold, cyan, dim, red, yellow};
+use crate::view::{self, cyan, dim, red, yellow};
 use anyhow::Result;
 use crossterm::event::{Event as Term, KeyCode, KeyEventKind, KeyModifiers};
 use healix_core::text;
@@ -73,9 +73,9 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
     let mut only_here = list.iter().any(|s| ours(conn, s));
     let mut asking = Asking::Filter;
     let mut editor = Editor::default();
-    let (mut at, mut note) = (0usize, String::new());
-    let mut screen = Screen::default();
-    let _raw = RawMode::enter()?;
+    let mut at = 0usize;
+    let mut note: (String, Paint) = (String::new(), dim);
+    let mut screen = List::open()?;
     let mut keys = healix_tui::input::Input::default();
     let mut filter = String::new();
     loop {
@@ -91,62 +91,49 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             })
             .collect();
         at = at.min(shown.len().saturating_sub(1));
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
-        let (width, rows) = (usize::from(w.max(20)) - 1, usize::from(h).saturating_sub(6).clamp(3, 15));
-        let from = (at + 1).saturating_sub(rows);
-        let mut lines: Vec<String> = shown
-            .iter()
-            .enumerate()
-            .skip(from)
-            .take(rows)
-            .map(|(i, s)| {
-                let state = s["state"]
-                    .as_str()
-                    .filter(|s| *s != "idle")
-                    .map(|s| format!(" [{}]", app.lang.word("dash.state", s)))
-                    .unwrap_or_default();
-                let tail = format!("{state}  {}  {}", view::ago(&s["updated_at"]), view::cell(&s["workspace"]));
-                let head = text::fit(&title(s), (width / 2).max(16));
-                let l = text::fit(&format!("{} {head}{tail}", if i == at { "›" } else { " " }), width);
-                if i == at { cyan(&l) } else { l }
-            })
-            .collect();
-        if shown.is_empty() {
-            lines.push(dim(&t("history.none")));
-        }
+        let entry = |i: usize, width: usize| {
+            let s = shown[i];
+            let state = s["state"]
+                .as_str()
+                .filter(|s| *s != "idle")
+                .map(|s| format!(" [{}]", app.lang.word("dash.state", s)))
+                .unwrap_or_default();
+            let tail = format!("{state}  {}  {}", view::ago(&s["updated_at"]), view::cell(&s["workspace"]));
+            let head = text::fit(&title(s), (width / 2).max(16));
+            let l = text::fit(&format!("{} {head}{tail}", if i == at { "›" } else { " " }), width);
+            vec![if i == at { cyan(&l) } else { l }]
+        };
         let mine = list.iter().filter(|s| ours(conn, s)).count().to_string();
         let (key, total) = (if only_here { "history.here" } else { "history.everywhere" }, list.len().to_string());
-        lines.insert(0, bold(&text::fit(&app.lang.tf(key, &[("here", &mine), ("all", &total)]), width)));
-        lines.push(if note.is_empty() { dim(&t("history.keys")) } else { note.clone() });
-        let label = match asking {
-            Asking::Filter => dim("/ "),
-            Asking::Rename => yellow(&t("history.rename")),
-            Asking::Delete => red(&t("history.delete")),
+        let (label, paint): (_, Paint) = match asking {
+            Asking::Filter => ("/".into(), dim),
+            Asking::Rename => (t("history.rename"), yellow),
+            Asking::Delete => (t("history.delete"), red),
         };
+        let keys_text = t("history.keys");
+        screen.draw(&Shown {
+            about: "",
+            title: &app.lang.tf(key, &[("here", &mine), ("all", &total)]),
+            count: shown.len(),
+            at,
+            entry: &entry,
+            none: &t("history.none"),
+            keys: if note.0.is_empty() { (&keys_text, dim) } else { (&note.0, note.1) },
+            input: Some((&label, paint, &editor.buf, editor.pos)),
+        })?;
         let here = shown.get(at).map(|s| (*s).clone());
-        let live = Live {
-            partial: &lines.join("\n"),
-            label: &label,
-            input: &editor.buf,
-            pos: editor.pos,
-            ..Default::default()
-        };
-        screen.draw("", Some(&live))?;
-        let k = match keys.next().await {
-            Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => k,
-            Some(Ok(Term::Paste(s))) => {
+        let k = match screen.next(&mut keys).await? {
+            Some(Term::Key(k)) if k.kind != KeyEventKind::Release => k,
+            Some(Term::Paste(s)) => {
                 editor.insert(&s.replace(['\r', '\n'], " "));
                 continue;
             }
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => return Err(e.into()),
-            None => return Ok(None),
+            _ => continue,
         };
-        note.clear();
+        note.0.clear();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Esc || ctrl && matches!(k.code, KeyCode::Char('c')) {
             if matches!(asking, Asking::Filter) {
-                screen.draw("", None)?;
                 return Ok(None);
             }
             asking = Asking::Filter;
@@ -164,11 +151,11 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
                     continue;
                 }
                 (KeyCode::PageUp, _) => {
-                    at = at.saturating_sub(rows);
+                    at = at.saturating_sub(screen.page);
                     continue;
                 }
                 (KeyCode::PageDown, _) => {
-                    at += rows;
+                    at += screen.page;
                     continue;
                 }
                 (KeyCode::Tab, _) => {
@@ -194,10 +181,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             let one = json!({"session": s["id"]});
             let r = match act {
                 'o' => match revive(conn, &s).await {
-                    Ok(()) => {
-                        screen.draw("", None)?;
-                        return Ok(s["id"].as_str().map(String::from));
-                    }
+                    Ok(()) => return Ok(s["id"].as_str().map(String::from)),
                     Err(e) => Err(e),
                 },
                 'r' => {
@@ -242,10 +226,9 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
     }
 }
 
-fn outcome(r: Result<String>) -> String {
+fn outcome(r: Result<String>) -> (String, Paint) {
     match r {
-        Ok(m) if m.is_empty() => m,
-        Ok(m) => dim(&m),
-        Err(e) => red(&view::clean(&view::error(&e)).replace('\n', " ")),
+        Ok(m) => (m, dim),
+        Err(e) => (view::clean(&view::error(&e)), red),
     }
 }

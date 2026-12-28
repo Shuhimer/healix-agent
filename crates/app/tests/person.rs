@@ -499,7 +499,8 @@ fn the_first_setup_offers_what_other_agents_have() {
     let s = t.wait("Space switches");
     assert!(s.contains("[x] Claude Code") && s.contains("[x] OpenCode") && s.contains("1 MCP servers"), "{s}");
     t.send("\r");
-    t.wait("Take these over too?");
+    let s = t.wait("Take these over too?");
+    assert!(t.alternate() && s.contains("allow Bash(npm run *)"), "what it is about is there: {s}");
     t.line("n");
     t.wait("Which model to start with?");
     t.send("one");
@@ -507,7 +508,7 @@ fn the_first_setup_offers_what_other_agents_have() {
     t.send("\r");
     // Claude Code's key is there, so nothing else is asked.
     let s = t.wait("Take this over?");
-    assert!(!s.contains("SECRETVALUE"), "{s}");
+    assert!(!s.contains("SECRETVALUE") && s.contains("PreToolUse · ~/bin/check"), "{s}");
     t.line("y");
     assert_eq!(t.exit_code(), 0);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(at.join("settings.json")).unwrap()).unwrap();
@@ -534,7 +535,8 @@ fn a_model_is_chosen_from_a_list() {
     t.wait("(now mock/second)");
     // All that the service offers, then leaving without a change.
     t.send("\t");
-    t.wait("Asking the services");
+    // Printed below the conversation, which the next list covers at once.
+    wait("the question to the services", || t.has_written("Asking the services").then_some(()));
     t.wait_until("the list again", |s| s.matches("Tab asks the services").count() >= 1);
     t.send("\x1b");
     // Together with what follows, Escape would mean Alt.

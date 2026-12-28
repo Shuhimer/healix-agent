@@ -313,7 +313,7 @@ fn past(app: &App, session: &str) -> Result<Option<Text>> {
     let mut items: Vec<crate::pick::Item> =
         texts.iter().map(|t| crate::pick::Item::new(view::clean(&t.text).replace(['\n', '\t'], " "), "")).collect();
     let (title, keys) = (app.lang.t("chat.past"), app.lang.t("chat.past_keys"));
-    Ok(match crate::pick::wait(|| crate::pick::choose(&title, &keys, &mut items))? {
+    Ok(match crate::pick::wait(|| crate::pick::choose("", &title, &keys, &mut items))? {
         crate::pick::Picked::These(i) => i.first().map(|i| texts[*i].clone()),
         _ => None,
     })
