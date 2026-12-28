@@ -43,6 +43,11 @@ fn look(p: &Path) -> Option<(Mark, std::fs::Metadata)> {
     Some((mark(&m)?, m))
 }
 
+/// A file as somebody has just left it.
+pub fn left(place: &Path) -> Option<Mark> {
+    look(place).map(|l| l.0)
+}
+
 impl Made {
     pub fn now(&self, place: &Path) -> Now {
         match place.symlink_metadata() {
@@ -52,12 +57,9 @@ impl Made {
         }
     }
     /// The session has just written this file, which was its own or not there.
-    pub fn wrote(&mut self, p: &Path) {
-        if let Some(p) = place(p)
-            && let Some((mark, _)) = look(&p)
-            && (self.0.len() < MAX_MADE || self.0.contains_key(&p))
-        {
-            self.0.insert(p, mark);
+    pub fn wrote(&mut self, place: PathBuf, mark: Mark) {
+        if self.0.len() < MAX_MADE || self.0.contains_key(&place) {
+            self.0.insert(place, mark);
         }
     }
     pub fn clear(&mut self) {
@@ -79,6 +81,7 @@ pub struct Before {
     ours: BTreeMap<PathBuf, Mark>,
     /// All names, unless there are too many.
     names: Option<HashSet<PathBuf>>,
+    git: BTreeMap<PathBuf, Mark>,
     at: SystemTime,
 }
 
@@ -101,18 +104,45 @@ fn names(workspace: &Path) -> Option<HashSet<PathBuf>> {
     Some(out)
 }
 
+/// The state of the repositories in and around a workspace. When `git` puts
+/// files of a person back, from a stash or a commit, this changes too.
+fn git(workspace: &Path, names: Option<&HashSet<PathBuf>>) -> BTreeMap<PathBuf, Mark> {
+    let above = workspace.ancestors().map(|a| a.join(".git")).find(|g| g.exists());
+    let below = names.into_iter().flatten().filter(|n| n.file_name().is_some_and(|n| n == ".git")).cloned();
+    let mut out = BTreeMap::new();
+    for g in above.into_iter().chain(below) {
+        let mut dirs = g.parent().map(crate::rules::git_dirs).unwrap_or_default();
+        dirs.push(g);
+        for d in dirs {
+            let files = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path());
+            for f in files.chain([d.join("refs/stash"), d.join("logs/refs/stash")]) {
+                if let Some((mark, _)) = look(&f) {
+                    out.insert(f, mark);
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Before {
     pub fn new(workspace: &Path, made: &Made) -> Self {
         let workspace = normalize(workspace);
         let ours = made.0.iter().filter(|(p, _)| made.now(p) == Now::Ours).map(|(p, m)| (p.clone(), m.clone()));
-        Self { ours: ours.collect(), names: names(&workspace), workspace, at: SystemTime::now() }
+        let names = names(&workspace);
+        let git = git(&workspace, names.as_ref());
+        Self { ours: ours.collect(), names, git, workspace, at: SystemTime::now() }
     }
 
     /// What is the session's after the command.
     pub fn after(self) -> Made {
         let since = self.at - TICK;
-        // A file that was moved here is older than its name.
-        let new = |m: &std::fs::Metadata| m.created().is_ok_and(|t| t >= since);
+        let all = self.names.as_ref().and_then(|_| names(&self.workspace));
+        let same_git = git(&self.workspace, all.as_ref()) == self.git;
+        // A file that was moved here is older than its name. One from another
+        // disk is new, but keeps the time of its content.
+        let late = |t: std::io::Result<SystemTime>| t.is_ok_and(|t| t >= since);
+        let new = |m: &std::fs::Metadata| same_git && late(m.created()) && late(m.modified());
         let mut out = BTreeMap::new();
         for (p, was) in &self.ours {
             if let Some((now, m)) = look(p)
@@ -122,7 +152,7 @@ impl Before {
             }
         }
         if let Some(before) = self.names
-            && let Some(all) = names(&self.workspace)
+            && let Some(all) = all
         {
             let fresh = all.into_iter().filter(|p| !before.contains(p));
             let fresh = fresh.filter_map(|p| look(&p).filter(|l| new(&l.1)).map(|l| (p, l.0)));

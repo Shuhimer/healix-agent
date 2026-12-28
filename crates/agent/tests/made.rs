@@ -178,6 +178,8 @@ async fn what_the_session_did_not_make_still_asks() {
         "sh -c 'cp mine.txt a' && rm a",
         "mv mine.txt a && rm a",
         "ln -f mine.txt a; rm a",
+        // Both run at the same time.
+        "rm -f a | sh -c 'cat >/dev/null'",
     ];
     for l in lines {
         assert_eq!(w.shell(&[l]).await.len(), 1, "{l}: {:?}", w.said().last());
@@ -341,4 +343,74 @@ async fn after_going_back_it_asks_again() {
     let first = w.rt.sessions.history(&w.s.id).unwrap()[0].0;
     rewind::conversation(&w.rt, &w.s, first).unwrap();
     assert_eq!(w.shell(&["rm a"]).await.len(), 1);
+}
+
+/// Nobody waits for it, so nobody would know what to take back.
+#[tokio::test]
+async fn a_program_in_the_background_asks() {
+    let mut w = work(|_| {});
+    assert!(w.shell(&["sh -c 'echo x > a'"]).await.is_empty());
+    let start = json!({"program": "rm", "args": ["-f", "a"]});
+    assert_eq!(w.calls(&[("process_start", start)], Approval::Deny).await.len(), 1);
+}
+
+/// It is new under its name, but it is the work of a person.
+#[tokio::test]
+async fn what_a_command_puts_back_or_moves_in_is_not_its_own() {
+    let mut w = work(|_| {});
+    let git = "git -c user.name=t -c user.email=t@example.com";
+    let line = format!("sh -c 'git init -q . && {git} commit -q --allow-empty -m x'");
+    assert!(w.shell(&[&line]).await.is_empty());
+    assert!(w.shell(&[&format!("sh -c '{git} stash -q -u'")]).await.is_empty());
+    assert!(!w.has("mine.txt"), "{:?}", w.said());
+    assert!(w.shell(&["sh -c 'git stash pop -q'"]).await.is_empty());
+    assert_eq!(w.shell(&["rm mine.txt"]).await.len(), 1);
+    // As `mv` does it from another disk.
+    assert!(w.shell(&["sh -c 'cp -p mine.txt got && rm mine.txt'"]).await.is_empty());
+    assert_eq!(w.shell(&["rm got"]).await.len(), 1);
+    assert!(w.has("got"));
+}
+
+/// What a line does to its own files leaves other changes as they can be taken back.
+#[tokio::test]
+async fn other_changes_can_still_be_taken_back() {
+    let mut w = work(|_| {});
+    let write = ("write", json!({"path": "doc.md", "content": "text"}));
+    assert!(w.calls(&[write], Approval::Deny).await.is_empty());
+    let many: Vec<String> = (0..310).map(|n| format!("n{n}")).collect();
+    assert_eq!(w.shell(&[&format!("rm -f {}", many.join(" "))]).await.len(), 1);
+    assert!(w.shell(&[&format!("rm -f {}", many[..20].join(" "))]).await.is_empty());
+    assert!(w.shell(&["mkdir new && cp mine.txt new", "mkdir -p more && cp mine.txt more/"]).await.is_empty());
+    assert!(w.has("new/mine.txt") && w.has("more/mine.txt"));
+    let now = undo::changes(&w.rt, &w.s.id).unwrap();
+    assert!(now.len() == 1 && now[0]["path"].as_str().unwrap().ends_with("doc.md"), "{now:?}");
+    w.take_back(undo::What::Undo).await.unwrap();
+    assert!(!w.has("doc.md"));
+}
+
+#[tokio::test]
+async fn a_file_that_is_named_twice_is_kept_once() {
+    for line in ["rm b && cp mine.txt b", "rm b ./b", "rm -f b; rm -f b", "cp mine.txt b && cp c b"] {
+        let mut w = work(|_| {});
+        assert!(w.shell(&["sh -c 'echo one > b; echo two > c'"]).await.is_empty());
+        assert!(w.shell(&[line]).await.is_empty(), "{line}");
+        w.take_back(undo::What::Undo).await.unwrap_or_else(|e| panic!("{line}: {e:#}"));
+        assert_eq!(std::fs::read_to_string(w.ws().join("b")).unwrap(), "one\n", "{line}");
+    }
+}
+
+/// Neither may stop the session or hide other changes.
+#[tokio::test]
+async fn something_that_is_no_file_may_come_instead() {
+    for (line, no_file) in [("rm b && sh -c 'mkfifo b'", "b"), ("rm b && sh -c 'mkdir b'", "b")] {
+        let mut w = work(|_| {});
+        assert!(w.shell(&["sh -c 'echo one > b'"]).await.is_empty());
+        let limit = std::time::Duration::from_secs(20);
+        assert!(tokio::time::timeout(limit, w.shell(&[line])).await.expect(line).is_empty());
+        let now = undo::changes(&w.rt, &w.s.id).unwrap();
+        assert!(now.len() == 1 && now[0]["changed_since"] == true, "{now:?}");
+        let e = w.take_back(undo::What::Undo).await.unwrap_err();
+        assert!(format!("{e:#}").contains("something else is there now"), "{e:#}");
+        assert!(w.has(no_file));
+    }
 }

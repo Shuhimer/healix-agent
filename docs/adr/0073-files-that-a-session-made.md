@@ -20,13 +20,14 @@ or if nothing is there under the name. Every word has to be certain, and the onl
 patterns and links ask as before.
 
 **`cp` of one file is R2** if nothing is under the new name or what is there is the session's, also with a directory as the
-target. The only option is `-v`.
+target. The only option is `-v`. One line may name up to 20 such files.
 
 **Order counts.** Before such a command the line may only read, make directories or do the same with other files. After anything else
-another file may stand under the name.
+another file may stand under the name. In a pipe, where commands run at the same time, it asks.
 
 **What goes is kept.** The content is stored before the command starts, as for `write`, so `/undo` brings it back. If the
-file changed between the decision and the start, the command does not run.
+file changed between the decision and the start, the command does not run. A program that is started in the background
+(`process_start`) asks as before, because nobody waits to see what it left.
 
 **A line runs in `autonomous` if each of its parts would.** Up to now a rule that allows `python3` did not help
 `mkdir x && python3 y`, because the rule had to cover `mkdir` too. Parts up to R2 now count as allowed there, as long as they stand
@@ -37,7 +38,9 @@ deny count as for each part alone.
 
 Nothing reports what a program does with files. So the names in the workspace are listed before and after a command
 that may change something, with the time a file came into being, its number in the file system, its size and the times of its last
-change. A file that was moved there keeps its earlier time and does not count. The list of up to 200 files is part of the checkpoint.
+change. A file that was moved there keeps an earlier time and does not count: on the same disk that of the file, from another
+disk that of its content. If the state of a git repository in or around the workspace changed (index, `HEAD`, stash), nothing
+new counts, because `git stash pop` and `git checkout` put files of a person back. The list of up to 200 files is part of the checkpoint.
 
 It asks in doubt: with more than 10,000 names in the workspace, in `.git`, `node_modules`, `target` and `.venv`, on file systems
 that do not say when a file came into being, for files of background processes, after going back in the conversation, and
@@ -48,6 +51,7 @@ always on Windows.
 - A file that a person or another session creates in the same workspace *while* a command runs looks like one of the
   command, and so does a change they make to such a file in that time. The model could then remove it. This is why the content
   is kept.
+- A program that reads a file, deletes it and writes it under another name makes a new file as far as anybody can see.
 - `/undo` puts such a file back with default permissions. If a program wrote to it again later, `/undo` first asks, as
   for every file that was changed outside the file tools.
 - Two listings are added to each command that may change something.

@@ -1448,14 +1448,16 @@ impl Runtime {
 /// that was allowed.
 async fn keep_files(c: &ToolCtx, files: Vec<PathBuf>) -> Result<Vec<(i64, PathBuf)>> {
     let c2 = c.clone();
+    let made = c.session.live().made.clone();
     with_deadline(FS_LIMIT, &c.cancel, move || {
         let mut out = vec![];
         for p in files {
-            let kept = match c2.session.live().made.now(&p) {
+            let kept = match made.now(&p) {
+                Now::Absent => continue,
+                Now::Ours => crate::undo::keep_going(&c2, &p),
                 Now::Other => Err(anyhow::anyhow!("{} was changed meanwhile", p.display())),
-                _ => Ok(()),
             };
-            match kept.and_then(|()| crate::undo::keep_going(&c2, &p)) {
+            match kept {
                 Ok(id) => out.push((id, p)),
                 Err(e) => {
                     out.iter().for_each(|(id, _)| crate::undo::forget(&c2, *id));
@@ -1482,8 +1484,14 @@ async fn look_after(c: &ToolCtx, before: Option<Before>, kept: Vec<(i64, PathBuf
     let on = CancellationToken::new();
     if !kept.is_empty() {
         let c2 = c.clone();
-        let work = move || kept.iter().try_for_each(|(id, p)| crate::undo::settle(&c2, *id, p));
-        if let Ok(Err(e)) | Err(e) = with_deadline(FS_LIMIT, &on, work).await {
+        let work = move || {
+            for (id, p) in kept {
+                if let Err(e) = crate::undo::settle(&c2, id, &p) {
+                    tracing::warn!("what a command left is not recorded: {e:#}");
+                }
+            }
+        };
+        if let Err(e) = with_deadline(FS_LIMIT, &on, work).await {
             tracing::warn!("what a command left is not recorded: {e:#}");
         }
     }

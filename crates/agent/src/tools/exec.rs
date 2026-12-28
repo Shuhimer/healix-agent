@@ -89,12 +89,16 @@ fn own(name: &str) -> (Risk, String) {
     (Risk::R2, format!("{name}: removes or writes only files of this session"))
 }
 
+/// More at once is no cleaning up, and would fill what is kept for undoing.
+const MAX_OWN: usize = 20;
+
 fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
     let mut out = Own::default();
-    if !file::MARKS || n.ask.is_some() || read.kind.is_some() {
+    if !file::MARKS || n.alters.is_empty() || n.ask.is_some() || read.kind.is_some() {
         return out;
     }
     let (rules, ws) = (classifier(c), normalize(&c.session.workspace));
+    let ours = c.session.live().made.clone();
     for (i, words) in read.commands.iter().enumerate() {
         let known = |name: &str| rules.is_plain(words, name);
         let risk = rules.judge_for(ShellKind::Posix, words).0;
@@ -105,7 +109,7 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
         let made = |a: &&(usize, PathBuf, Option<PathBuf>)| {
             let place = made::place(&a.1).filter(|p| p.starts_with(&ws))?;
             let small = || place.symlink_metadata().is_ok_and(|m| m.len() <= crate::undo::MAX_FILE as u64);
-            let fits = match c.session.live().made.now(&place) {
+            let fits = match ours.now(&place) {
                 Now::Absent => true,
                 Now::Ours => small(),
                 Now::Other => false,
@@ -118,7 +122,7 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
         };
         let places: Option<Vec<PathBuf>> = files.iter().map(made).collect();
         match places {
-            Some(p) if !p.is_empty() && (known("rm") || known("cp")) => {
+            Some(p) if !p.is_empty() && !read.piped.contains(&i) && (known("rm") || known("cp")) => {
                 out.commands.push(i);
                 out.files.extend(p);
             }
@@ -126,7 +130,9 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
             _ => break,
         }
     }
-    out
+    out.files.sort();
+    out.files.dedup();
+    if out.files.len() > MAX_OWN { Own::default() } else { out }
 }
 
 /// Turn a classification into an assessment, and check the files that the
@@ -169,6 +175,12 @@ fn assess(
 }
 
 pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
+    exec_with(a, c, false)
+}
+
+/// `waits`: the tool returns when the program has ended, so that it is known
+/// what became of the files.
+fn exec_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
     let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
@@ -176,7 +188,7 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
     let v = with_input(a, &read, classifier(c).argv(prog, &args));
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
     let n = named(c, opt(a, "cwd"), &read, &[]);
-    let mine = if has_env(a) { Own::default() } else { own_files(c, &read, &n) };
+    let mine = if waits && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
     let v = if mine.commands.is_empty() { v } else { own(prog) };
     let commands = vec![(v.0, command)];
     let x = assess(c, &read, with_env(a, v), shown, (n, mine), format!("exec:{prog}"), !has_env(a));
@@ -224,6 +236,11 @@ pub fn shell_kind(a: &Value, c: &ToolCtx) -> Option<healix_platform::shell::Shel
 }
 
 pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
+    shell_with(a, c, false)
+}
+
+/// `waits`: as for a program.
+fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     let script = s(a, "command");
     let kind = pick_shell(c, a).map(|s| s.kind);
     let mut read = kind.as_ref().map(|k| crate::command::read(*k, script)).unwrap_or_default();
@@ -250,7 +267,7 @@ pub fn assess_shell(a: &Value, c: &ToolCtx) -> Assessment {
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
     let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
-    let mine = if analyzed && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
+    let mine = if waits && analyzed && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
     if !mine.commands.is_empty() {
         // All that the line does is in its commands, so the worst of them counts.
         let rules = classifier(c);
@@ -370,7 +387,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .core()
         .output("[exit status] then stdout and stderr")
-        .assess(assess_exec)
+        .assess(|a, c| exec_with(a, c, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
             run(&c, spec).await
@@ -382,7 +399,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .core()
         .output("[exit status] then stdout and stderr")
-        .assess(assess_shell)
+        .assess(|a, c| shell_with(a, c, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, pick_shell(&c, &a)?.command(s(&a, "command")))?;
             run(&c, spec).await
@@ -456,7 +473,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .output("[exit status] then terminal text")
         .assess(|a, c| {
-            let mut x = assess_exec(a, c);
+            let mut x = exec_with(a, c, true);
             // Input can drive the program to do anything.
             if opt(a, "input").is_some() && x.risk < Risk::R3 {
                 x.risk = Risk::R3;

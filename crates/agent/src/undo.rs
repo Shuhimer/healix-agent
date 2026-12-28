@@ -44,10 +44,10 @@ pub(crate) fn keep_going(c: &ToolCtx, p: &Path) -> Result<i64> {
 
 /// Record what the command has really left there.
 pub(crate) fn settle(c: &ToolCtx, id: i64, p: &Path) -> Result<()> {
-    // A large one that came instead equals nothing that was kept.
-    let now = match p.metadata().is_ok_and(|m| m.len() > MAX_FILE as u64) {
-        true => Some("too large".into()),
-        false => read(p)?.map(|b| sha256_hex(&b)),
+    // What came instead may be large or no file. That equals nothing that was kept.
+    let now = match p.metadata() {
+        Ok(m) if !m.is_file() || m.len() > MAX_FILE as u64 => Some("something else".into()),
+        _ => read(p)?.map(|b| sha256_hex(&b)),
     };
     c.rt.db.tx(|t| {
         t.execute("DELETE FROM file_changes WHERE id=?1 AND before_hash IS ?2", params![id, now])?;
@@ -107,7 +107,16 @@ pub(crate) fn forget(c: &ToolCtx, id: i64) {
     let _ = c.rt.db.exec("DELETE FROM file_changes WHERE id=?1", [id]);
 }
 
+/// Whether something stands there that cannot be read as a file. A pipe would
+/// not even answer.
+fn is_no_file(p: &Path) -> bool {
+    p.metadata().is_ok_and(|m| !m.is_file())
+}
+
 fn read(p: &Path) -> Result<Option<Vec<u8>>> {
+    if is_no_file(p) {
+        bail!("{}: it is no regular file", p.display());
+    }
     match std::fs::read(p) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -185,6 +194,10 @@ pub fn changes(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
     let mut out = vec![];
     for f in files(rt, "undone IS NULL", [session])? {
         let p = Path::new(&f.path);
+        if is_no_file(p) {
+            out.push(json!({"path": f.path, "state": "changed", "changed_since": true, "diff": "(no regular file any more)"}));
+            continue;
+        }
         let now = read(p)?;
         let text = |b: &Option<Vec<u8>>| b.as_deref().map_or(Ok(String::new()), |b| decode(b, p));
         let diff = match (f.kept, text(&f.before), text(&now)) {
@@ -495,6 +508,10 @@ fn check(
 ) -> Result<()> {
     let mut wrong = vec![];
     for f in all {
+        if is_no_file(Path::new(&f.path)) {
+            wrong.push(format!("{}: something else is there now, such as a directory", f.path));
+            continue;
+        }
         let (current, later) = match then.remove(&f.path) {
             Some(b) => (b, true),
             None => (read(Path::new(&f.path))?, false),

@@ -1941,7 +1941,12 @@
       "crates/agent/tests/made.rs::a_copy_within_the_workspace_is_judged_like_writing_a_file",
       "crates/agent/tests/made.rs::a_line_is_allowed_if_each_part_is",
       "crates/agent/tests/made.rs::levels_and_rules_hold",
-      "crates/agent/tests/made.rs::after_going_back_it_asks_again"
+      "crates/agent/tests/made.rs::after_going_back_it_asks_again",
+      "crates/agent/tests/made.rs::a_program_in_the_background_asks",
+      "crates/agent/tests/made.rs::what_a_command_puts_back_or_moves_in_is_not_its_own",
+      "crates/agent/tests/made.rs::other_changes_can_still_be_taken_back",
+      "crates/agent/tests/made.rs::a_file_that_is_named_twice_is_kept_once",
+      "crates/agent/tests/made.rs::something_that_is_no_file_may_come_instead"
     ],
     "verify": [
       "cargo xtask lint",
@@ -1960,11 +1965,11 @@
     ],
     "limitations": [
       "Scripted model only so far",
-      "A file that somebody else creates in the workspace while a command runs is taken for one of the command; its content is kept",
+      "A file that somebody else creates in the workspace while a command runs, or that a program rewrites under another name, is taken for one of the command; its content is kept",
       "Always asks on Windows"
     ],
     "evidence": [
-      "Linux before the change: 7 of the 10 new tests failed, the other 3 say what has to go on asking",
+      "Linux before the change: 7 of the first 10 new tests failed, the other 3 say what has to go on asking. The other 5 are for errors that a review found",
       "Linux after the change: the tests of healix-agent passed"
     ]
   }

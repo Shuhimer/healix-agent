@@ -46,6 +46,8 @@ pub struct Script {
     pub commands: Vec<Vec<Word>>,
     /// Files that are read with `<`, and the number of the command.
     pub inputs: Vec<(usize, Word)>,
+    /// Commands of a pipe. They run at the same time.
+    pub piped: Vec<usize>,
     /// A construct that prevents a low-risk classification.
     pub floor: Option<String>,
     /// Not a shell of POSIX.
@@ -177,6 +179,10 @@ impl Reader<'_> {
                 '&' | '|' | ';' | '\n' => {
                     if c == '&' && self.it.peek() != Some(&'&') {
                         self.floor("starts a background job");
+                    }
+                    if c == '|' && self.it.peek() != Some(&'|') {
+                        let n = self.out.commands.len();
+                        self.out.piped.extend([n - 1, n]);
                     }
                     if matches!(c, '&' | '|') && self.it.peek() == Some(&c) || c == '|' && self.it.peek() == Some(&'&')
                     {
