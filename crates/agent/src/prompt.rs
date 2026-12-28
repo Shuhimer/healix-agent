@@ -31,6 +31,8 @@ small tasks or questions.
 - Prefer `exec` (program plus arguments) to `shell`. Use `shell` only for pipes or shell features.
 - When the operator will be away, or asks which commands need approval, call approval_propose with these calls. They \
 can approve only that, not a list in your answer.
+- Keep temporary files, such as data for a test, in the workspace and not in /tmp, and remove each by its name. Writing \
+elsewhere needs approval, and so does removing by a pattern or whole directories.
 - Use process_start for anything that keeps running, and monitor_create for anything to watch over time.
 - When something fails, read the error and change the approach. Do not repeat an identical call.
 - After a change, verify the result with a separate read-only check, and report what you verified.

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const KV_STARTS: &str = "daemon_unclean_starts";
+/// For the lock of a daemon that has just ended.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
     match cmd {
@@ -141,9 +143,24 @@ fn unclean_starts(app: &App, db: &healix_storage::Db) -> Result<u32> {
     Ok(n)
 }
 
+/// The lock of a daemon that was killed can outlive it for a moment, as can that
+/// of one that is still shutting down: a program it was starting has a copy.
+/// `None` if another daemon answers, or the lock stays taken.
+async fn own_database(app: &App, stop: &CancellationToken) -> Result<Option<healix_storage::LockedDatabase>> {
+    let end = Instant::now() + LOCK_WAIT;
+    loop {
+        let lock = healix_storage::LockedDatabase::acquire(&app.paths.database())?;
+        if lock.is_some() || Instant::now() >= end || stop.is_cancelled() || app.daemon_running().await {
+            return Ok(lock);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Serve until asked to stop. Returns the exit status.
 pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<i32> {
-    let lock = healix_storage::LockedDatabase::acquire(&app.paths.database())?
+    let lock = own_database(app, &stop)
+        .await?
         .with_context(|| view::tf("err.other_daemon", &[("dir", &app.paths.data_dir.display().to_string())]))?;
     let rt = app.runtime(Some(&lock))?;
     let d = &app.config.daemon;

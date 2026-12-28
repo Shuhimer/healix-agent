@@ -886,6 +886,7 @@
 "reason.changes_a_file" = "changes a file"
 "reason.cdpath_may_lead_somewhere_else" = "CDPATH may lead somewhere else"
 "reason.makes_directories" = "makes directories"
+"reason.makes_empty_files" = "makes empty files"
 "reason.read_only" = "read-only"
 "reason.read_only_cmdlet" = "read-only cmdlet"
 "reason.read_only_request" = "read-only request"

@@ -348,12 +348,16 @@ impl Classifier<'_> {
             "test" | "[" => check(programs::test_reads(args), read("read-only")),
             // Where they are made is judged like the place of a file that is
             // written, so nothing about it may be open.
-            "mkdir" => match known() {
-                Ok(g) if g.operands.is_empty() => ask("options are not analyzed"),
+            "mkdir" | "touch" => match known() {
+                // `touch -` changes whatever the output goes to.
+                Ok(g) if g.operands.is_empty() || g.operands.iter().any(|i| args[*i].text == "-") => {
+                    ask("options are not analyzed")
+                }
                 Ok(_) => match args.iter().find(|a| !a.certain()) {
                     Some(a) => ask(&format!("{} is not known before it runs", a.text)),
                     // `-p` makes `a` on the way of `a/../b`, wherever that is.
                     None if args.iter().any(|a| goes_back(&a.text)) => ask("options are not analyzed"),
+                    None if name == "touch" => (Risk::R2, "touch: makes empty files".into()),
                     None => (Risk::R2, format!("{name}: makes directories")),
                 },
                 Err(why) => ask(&why),
@@ -593,8 +597,8 @@ impl Classifier<'_> {
             return (r.max(Risk::R3), format!("{name}: options are not analyzed; {why}"));
         };
         let (risk, why) = self.judge_in(&args[at..], depth + 1);
-        // Whoever looks at where a directory is made sees only plain calls.
-        if risk == Risk::R2 && base_name(&args[at].text) == "mkdir" {
+        // Whoever looks at where something is made sees only plain calls.
+        if risk == Risk::R2 && makes(&base_name(&args[at].text)) {
             return (Risk::R3, format!("{}: not known to be read-only", args[at].text));
         }
         // In a terminal, into `nohup.out`.
@@ -659,7 +663,7 @@ impl Classifier<'_> {
             ShellKind::Posix => self.judge(c),
             // There it is a command of the shell itself, with other options.
             ShellKind::Cmd => match self.judge(c) {
-                (r, _) if r == Risk::R2 && !self.has_rule(c) && base_name(&c[0].text) == "mkdir" => {
+                (r, _) if r == Risk::R2 && !self.has_rule(c) && makes(&base_name(&c[0].text)) => {
                     (Risk::R3, format!("{}: not known to be read-only", c[0].text))
                 }
                 v => v,
@@ -786,7 +790,7 @@ impl Classifier<'_> {
         }
         match self.judge(words) {
             // A function there, whose parameters are others.
-            (r, _) if r == Risk::R2 && !self.has_rule(words) && base_name(&name) == "mkdir" => {
+            (r, _) if r == Risk::R2 && !self.has_rule(words) && makes(&base_name(&name)) => {
                 (Risk::R3, format!("{name}: not known to be read-only"))
             }
             v => v,
@@ -805,6 +809,12 @@ impl Classifier<'_> {
 }
 
 /// Whether `sort` may write: in `cmd` its option `/o` names a file.
+/// Programs that only make something, so that its place decides, as for a file
+/// that is written.
+pub(crate) fn makes(program: &str) -> bool {
+    matches!(program, "mkdir" | "touch")
+}
+
 /// Whether a path goes up again behind a directory that it named.
 pub(crate) fn goes_back(path: &str) -> bool {
     path.split('/').filter(|p| !matches!(*p, "" | ".")).skip_while(|p| *p == "..").any(|p| p == "..")
@@ -1684,8 +1694,10 @@ mod tests {
     fn nothing_hidden_from_the_reader_is_low() {
         let low: Vec<_> = HIDDEN
             .iter()
-            .filter(|s| cl().script(ShellKind::Posix, s).0 < Risk::R3)
-            .map(|s| (s, cl().script(ShellKind::Posix, s)))
+            // What stands there for any program is judged by its place.
+            .map(|s| s.replace("touch ", "truncate "))
+            .map(|s| (cl().script(ShellKind::Posix, &s), s))
+            .filter(|v| v.0.0 < Risk::R3)
             .collect();
         assert!(low.is_empty(), "{low:#?}");
     }

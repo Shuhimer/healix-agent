@@ -206,9 +206,9 @@ async fn hooks_hear_once_of_what_was_put_off() {
     let (lists, calls): (Vec<_>, Vec<_>) = told().into_iter().partition(|v| v["list_id"].is_string());
     let mut what: Vec<_> = lists.iter().map(|v| v["operations"].clone()).collect();
     what.sort_by_key(|v| v.as_array().unwrap().len());
-    let op = |c: &str| json!({"summary": format!("touch {c}"), "risk": "R3", "reason": format!("for touch {c}")});
+    let op = |c: &str| json!({"summary": format!("touch {c}"), "risk": "R2", "reason": format!("for touch {c}")});
     assert_eq!(what, [json!([op("e")]), json!([op("a"), op("b")])], "each operation once");
-    assert_eq!((calls.len(), &calls[0]["tool_name"], &calls[0]["risk"]), (2, &json!("shell"), &json!("R3")));
+    assert_eq!((calls.len(), &calls[0]["tool_name"], &calls[0]["risk"]), (2, &json!("shell"), &json!("R2")));
     assert!(calls.iter().all(|v| v["reason"].is_string()));
     let ids = |v: &[Value]| {
         v.iter().map(|v| v["approval_id"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>()

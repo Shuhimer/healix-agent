@@ -155,8 +155,8 @@ Command | Before | After | Original reason
 | b2sum Cargo.lock | ask | allow | R3 b2sum: not known to be read-only |
 | fold README.md | ask | allow | R3 fold: not known to be read-only |
 | fold notes.txt | ask | allow | R3 fold: not known to be read-only |
-| touch out | ask | ask | R3 touch: not known to be read-only |
-| mkdir build | ask | ask | R3 mkdir: not known to be read-only |
+| touch out | ask | ask | R2 touch: makes empty files |
+| mkdir build | ask | ask | R2 mkdir: makes directories |
 | cp a b | ask | ask | R3 cp: not known to be read-only |
 | mv a b | ask | ask | R3 mv: not known to be read-only |
 | rm out | ask | ask | R4 rm: high impact |

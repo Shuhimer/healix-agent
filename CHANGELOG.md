@@ -43,6 +43,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   Output into pipes and files is as it was.
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
+- `touch` in the workspace, alone or with `-c`, is judged in the same way. With a time of its own (`-t`, `-d`, `-r`) it still asks.
+- When three requests of the same work contain the same command and nobody has decided on them, no further ones are made of it.
+  The model hears which command it is and that it should leave it out. It is also told to keep temporary files in the workspace.
 - In `autonomous` the agent removes small files that it made itself in this session, and copies a file to a new name in the
   workspace, without waiting for approval. Files that were there before or that somebody changed since still ask, as do
   directories and patterns. `/undo` brings such a file back. Not on Windows.
@@ -67,6 +70,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A daemon that starts right after another one was killed waits up to five seconds for its lock, instead of ending with
+  `another daemon already uses …`. One that answers is still refused at once.
+- Tokens per second in `healix usage` count the time in which a model thinks or writes a call, and not only the time after
+  its first word. Before, models that think seemed many times faster than they are. Where a service does not say when it
+  thinks, or sends an answer all at once, nothing is measured.
 - Security: approval in advance shows everything that belongs to an operation: environment variables, input, another
   directory, contents of files, bodies and headers of requests. What is too long to show cannot be approved from a list, nor
   can items on lists from before the update. Some older approvals are asked about once more.

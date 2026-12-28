@@ -886,6 +886,7 @@
 "reason.changes_a_file" = "파일을 변경합니다"
 "reason.cdpath_may_lead_somewhere_else" = "CDPATH 때문에 다른 디렉터리로 갈 수 있습니다"
 "reason.makes_directories" = "디렉터리 생성"
+"reason.makes_empty_files" = "빈 파일 생성"
 "reason.read_only" = "읽기만 합니다"
 "reason.read_only_cmdlet" = "읽기만 하는 cmdlet입니다"
 "reason.read_only_request" = "읽기 요청입니다"

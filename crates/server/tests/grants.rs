@@ -1026,7 +1026,7 @@ async fn one_request_is_one_grant() {
     assert_eq!(code_of(o.act("grant.add", p.clone()).await), -32001);
     let elsewhere = json!({"workspace": c.h.b(), "command": "touch a.txt"});
     assert!(o.get("grant.check", elsewhere.clone()).await.is_err(), "an observer names no directory");
-    assert_eq!(get(&c.l, "grant.check", elsewhere).await["risk"], "R3");
+    assert_eq!(get(&c.l, "grant.check", elsewhere).await["risk"], "R2");
     let raw = |p: &Value| c.l.get("grant.add", p.clone());
     let (a, b) = (raw(&p).await.unwrap(), raw(&p).await.unwrap());
     assert_eq!((id(&a), c.grants().await.len()), (id(&b), 1));
@@ -1139,7 +1139,7 @@ fn write(path: &str) -> Value {
 
 #[tokio::test]
 async fn a_decision_about_hooks_is_no_answer_to_a_call() {
-    let c = guarded(script(&[says("go", &[write("one"), sh("touch two")])]), 60).await;
+    let c = guarded(script(&[says("go", &[write("one"), sh("mv two three")])]), 60).await;
     guard(&c, "exit 0; true");
     let t = c.typed("go").await;
     until(&c.l, &t, &["waiting_for_approval"]).await;
@@ -1163,7 +1163,7 @@ async fn a_decision_about_hooks_is_no_answer_to_a_call() {
 
 #[tokio::test]
 async fn a_decision_about_hooks_takes_back_what_was_put_off() {
-    let work = script(&[says("go", &[write("one"), sh("touch two")]), says("again", &[write("one")])]);
+    let work = script(&[says("go", &[write("one"), sh("mv two three")]), says("again", &[write("one")])]);
     let c = guarded(work.clone(), 1).await;
     guard(&c, "exit 0; true");
     let l = c.unanswered("go").await;
@@ -1173,7 +1173,7 @@ async fn a_decision_about_hooks_takes_back_what_was_put_off() {
     // Only the question that is left is on the list, and nothing was refused.
     let l = c.list().await;
     let left: Vec<_> = l["items"].as_array().unwrap().iter().map(|i| i["summary"].as_str().unwrap()).collect();
-    assert_eq!((left, c.states("denied"), c.pending().await.len()), (vec!["touch two"], 0, 1));
+    assert_eq!((left, c.states("denied"), c.pending().await.len()), (vec!["mv two three"], 0, 1));
     let told = c.history().await;
     assert_eq!(told.matches("neither approved nor refused").count(), 1, "{told}");
     assert!(!told.contains("did not approve what waited"), "{told}");

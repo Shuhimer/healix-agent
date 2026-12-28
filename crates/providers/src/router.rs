@@ -3,7 +3,7 @@ use crate::gate::Gate;
 use crate::types::*;
 use healix_core::config::{Config, ModelConfig, ProviderConfig};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +15,8 @@ const BREAKER_OPEN: Duration = Duration::from_secs(60);
 const FOLLOWED_RETRIES: u32 = 2;
 const FOLLOWED_DELAY: Duration = Duration::from_secs(5);
 const MAX_DELAY: Duration = Duration::from_secs(60);
+/// Less writing than this does not tell how fast a model is.
+const SHORTEST: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelRef {
@@ -38,7 +40,11 @@ pub struct ModelStats {
     /// Averages over successful requests, weighted towards recent ones.
     pub latency_ms: Option<f64>,
     pub first_token_ms: Option<f64>,
+    /// Over the time in which the model wrote, thinking and calls included.
     pub tokens_per_sec: Option<f64>,
+    /// Tokens and seconds behind it, recent ones counting more.
+    #[serde(skip)]
+    written: (f64, f64),
     pub last_error: Option<String>,
     pub last_used: Option<String>,
 }
@@ -52,6 +58,40 @@ pub struct ProviderStats {
     /// `ok`, `paused` after repeated failures, or `unused`.
     pub state: String,
     pub models: Vec<ModelStats>,
+}
+
+/// When the parts of one answer began.
+#[derive(Default)]
+struct Clock {
+    /// Anything that counts as output.
+    output: OnceLock<Duration>,
+    text: OnceLock<Duration>,
+    /// It thought at a time that nobody knows.
+    unknown: OnceLock<()>,
+}
+
+impl Clock {
+    fn saw(&self, e: &StreamEvent, at: Duration) {
+        match e {
+            StreamEvent::Text(_) => {
+                self.text.get_or_init(|| at);
+            }
+            StreamEvent::ToolCall(_) | StreamEvent::Thinking { seen: true } => {}
+            StreamEvent::Thinking { seen: false } => {
+                self.unknown.get_or_init(|| ());
+                return;
+            }
+            StreamEvent::Retry { .. } | StreamEvent::Fallback { .. } => return,
+        }
+        self.output.get_or_init(|| at);
+    }
+
+    /// How long the model wrote, if that can be told. What a service holds back
+    /// and sends at once says nothing about it.
+    fn writing(&self, took: Duration) -> Option<Duration> {
+        let writing = took.saturating_sub(*self.output.get()?);
+        (self.unknown.get().is_none() && writing >= SHORTEST).then_some(writing)
+    }
 }
 
 #[derive(Default)]
@@ -314,16 +354,14 @@ impl ModelRouter {
                 None => None,
             };
             let slot = self.total.enter(req.priority, &req.owner, cancel).await?;
-            let (start, first) = (Instant::now(), std::sync::OnceLock::new());
+            let (start, clock) = (Instant::now(), Clock::default());
             let timed = |e: StreamEvent| {
-                if matches!(e, StreamEvent::Text(_)) {
-                    first.get_or_init(|| start.elapsed());
-                }
+                clock.saw(&e, start.elapsed());
                 sink(e);
             };
             let result = client.chat(req, &timed, cancel).await;
             drop((own, slot));
-            self.measure(m, &result, start.elapsed(), first.get().copied());
+            self.measure(m, &result, start.elapsed(), &clock);
             let err = match result {
                 Ok(r) => {
                     self.breakers.lock().unwrap_or_else(|e| e.into_inner()).remove(&m.provider);
@@ -353,7 +391,7 @@ impl ModelRouter {
         }
     }
 
-    fn measure(&self, m: &ModelRef, r: &Result<ChatResponse, ProviderError>, took: Duration, first: Option<Duration>) {
+    fn measure(&self, m: &ModelRef, r: &Result<ChatResponse, ProviderError>, took: Duration, clock: &Clock) {
         if matches!(r, Err(ProviderError::Cancelled)) {
             return;
         }
@@ -365,12 +403,13 @@ impl ModelRouter {
         match r {
             Ok(r) => {
                 mean(&mut s.latency_ms, took.as_secs_f64() * 1000.0);
-                if let Some(f) = first {
+                if let Some(f) = clock.text.get() {
                     mean(&mut s.first_token_ms, f.as_secs_f64() * 1000.0);
-                    let writing = took.saturating_sub(f).as_secs_f64();
-                    if writing > 0.05 && r.usage.output > 1 {
-                        mean(&mut s.tokens_per_sec, r.usage.output as f64 / writing);
-                    }
+                }
+                // The sums and not each speed: one short answer that came at once says little.
+                if let Some(writing) = clock.writing(took).filter(|_| r.usage.output > 1 && !r.usage.incomplete) {
+                    s.written = (s.written.0 * 0.8 + r.usage.output as f64, s.written.1 * 0.8 + writing.as_secs_f64());
+                    s.tokens_per_sec = Some(s.written.0 / s.written.1);
                 }
             }
             Err(e) => {
@@ -638,5 +677,39 @@ mod tests {
         assert!(p.len() == 1 && p[0].starts_with("b: "), "{p:?}");
         r.reload(&toml(one));
         assert!(r.client("b").is_err());
+    }
+
+    #[test]
+    fn the_speed_counts_the_time_of_everything_that_was_written() {
+        let (r, _d) = router("", "[]");
+        let m = ModelRef { provider: "a".into(), model: "m".into() };
+        let ms = Duration::from_millis;
+        let text = || StreamEvent::Text("x".into());
+        let thinks = |seen| StreamEvent::Thinking { seen };
+        let speed = |events: &[(StreamEvent, u64)], output, took| {
+            let clock = Clock::default();
+            events.iter().for_each(|(e, at)| clock.saw(e, ms(*at)));
+            let usage = Usage { output, ..Default::default() };
+            let a = ChatResponse {
+                text: "x".into(),
+                tool_calls: vec![],
+                stop: StopReason::End,
+                usage,
+                meta: serde_json::Value::Null,
+                dropped: vec![],
+                model: "m".into(),
+            };
+            r.measure(&m, &Ok(a), ms(took), &clock);
+            r.stats()[0].models[0].tokens_per_sec.map(f64::round)
+        };
+        // Nothing to go by.
+        assert_eq!(speed(&[(text(), 900)], 500, 1000), None, "all of it came at once");
+        assert_eq!(speed(&[(thinks(false), 5000), (text(), 1000)], 500, 5000), None, "nobody knows when it thought");
+        // 900 of these 1,000 tokens were thoughts before the first word.
+        assert_eq!(speed(&[(thinks(true), 1000), (text(), 10_000)], 1000, 11_000), Some(100.0));
+        assert_eq!(speed(&[(StreamEvent::ToolCall("exec".into()), 1000)], 1000, 11_000), Some(100.0), "only a call");
+        // A short answer in a burst hardly counts.
+        let after = speed(&[(text(), 1000)], 400, 1250).unwrap();
+        assert!((100.0..150.0).contains(&after), "{after}");
     }
 }

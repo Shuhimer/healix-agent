@@ -199,6 +199,9 @@ impl Acc {
                 if b["type"] == "tool_use" {
                     sink(StreamEvent::ToolCall(b["name"].as_str().unwrap_or("").into()));
                 }
+                if matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")) {
+                    sink(StreamEvent::Thinking { seen: true });
+                }
                 self.blocks.push((b, String::new()));
             }
             "content_block_delta" => {

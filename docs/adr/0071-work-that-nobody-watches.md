@@ -24,6 +24,15 @@ outside the workspace, also by a link, about `.git` and about protected files. B
 in PowerShell and in `cmd` it stays R3. The principle of [ADR 59](0059-how-commands-are-classed.md) stays. A class
 that an operator gave to `mkdir` counts instead of all this.
 
+**So is making an empty file** (added later). `touch` follows the same rules, with `-c` as its only option. With a time of
+its own (`-t`, `-d`, `-r`) it stays R3, because `make` and others go by the time of a file, and so does `touch -`.
+
+**The same command is not asked about again and again** (added later). A model put `rm -f` of one file into eleven different lines,
+and each was another request. When a command with the highest risk of a call was already in three requests of
+the same work that nobody has decided on, no further one is made. The model hears which command it is, and to leave it out.
+Nothing is allowed by this, and an answer of a person ends it. Commands with a variable (`$`) are not compared.
+The instructions also say to keep temporary files in the workspace.
+
 **What cannot start is refused before anybody is asked.** This is only for a `program` with a blank in it that is not
 there, neither as a path nor in `PATH`, and only if the policy does not deny the call anyway, so that a denial does not
 tell which files exist. If the call sets its own `PATH`, nothing is checked.
@@ -51,5 +60,5 @@ Where a command asks for two reasons, both are shown.
 - What was read since the last checkpoint is lost in a crash. The model has to read it again.
 - The model can still ignore what it is told. The policy refuses the next attempt too.
 
-Not chosen: a wider list of commands for `autonomous` (`touch`, `cp`, `mv` need the same care one by one), and a new state
+Not chosen: a wider list of commands for `autonomous` (`cp`, `mv` need the same care one by one, as `touch` did), and a new state
 for tasks with open steps (clients and schedules rely on the states that there are).

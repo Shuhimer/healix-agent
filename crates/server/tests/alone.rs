@@ -86,6 +86,49 @@ async fn the_end_of_work_says_what_is_left_whatever_the_model_says() {
     assert_eq!(get(&l, "task.get", json!({"id": id(&t)})).await["attempt"], t["attempt"]);
 }
 
+/// A model that puts what was not approved into ever new lines.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_waits_for_an_answer_makes_no_further_requests() {
+    let sh = |c: &str| json!([call("shell", json!({"command": c}))]);
+    let lines =
+        ["rm -f x.json", "cd . && rm -f x.json", "ls; rm -f ./x.json", "echo 1 && rm -f x.json", "rm -f y.json"];
+    let mut script: Vec<Value> =
+        lines.iter().enumerate().map(|(n, l)| json!({"when": "go", "step": n, "tool_calls": sh(l)})).collect();
+    script.push(json!({"when": "go", "step": lines.len(), "text": "said"}));
+    let h = Host::new(json!(script), |c| c.policy.approval_timeout_secs = 1);
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    std::fs::write(h.a().join("x.json"), "").unwrap();
+    let go = async || {
+        let t = act(&l, "task.submit", json!({"session": sid, "prompt": "go", "background": true})).await;
+        until(&l, &id(&t), &["completed"]).await
+    };
+    go().await;
+    let said = get(&l, "session.history", json!({"session": sid, "limit": 100})).await.to_string();
+    assert!(said.contains("`rm -f x.json` was already in 3 requests of this work"), "{said}");
+    assert!(h.a().join("x.json").exists());
+    let open = async || {
+        let all = get(&l, "approval.list", json!({"pending": true})).await;
+        all.as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["context"]["summary"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let now = open().await;
+    assert_eq!(now.len(), 4, "another file is another request: {now:?}");
+    assert!(!now.contains(&lines[3].to_string()), "{now:?}");
+    // A person who has answered may be asked again.
+    for a in get(&l, "approval.list", json!({"pending": true})).await.as_array().unwrap() {
+        act(&l, "approval.resolve", json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "deny"})).await;
+    }
+    assert!(open().await.is_empty());
+    go().await;
+    assert_eq!(open().await.len(), 4, "other work asks anew");
+}
+
 /// Two steps of twelve, and then an answer that announces the rest.
 fn ends_early() -> Value {
     json!([
