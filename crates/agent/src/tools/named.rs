@@ -3,7 +3,7 @@
 //! This holds the list of denied paths and the rules for files against what
 //! can be read in a command. It is no guarantee: a program may open any file
 //! that its user may open, and only a sandbox prevents that.
-use crate::command::{MAX_DEPTH, goes_back, options};
+use crate::command::{MAX_DEPTH, goes_back, makes, options};
 use crate::command::{Script, Word, base_name, cmdlets, git_command, names_only, reads_listed, unwrapped};
 use crate::policy::{is_device, normalize};
 use crate::tool::{ToolCtx, resolve};
@@ -141,8 +141,8 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
         if certain
-            && base_name(&program.text) == "mkdir"
-            && let Some(Ok(g)) = options("mkdir").map(|o| o.read(args, false))
+            && makes(&base_name(&program.text))
+            && let Some(Ok(g)) = options(&base_name(&program.text)).map(|o| o.read(args, false))
         {
             for w in g.operands.iter().map(|i| &args[*i]) {
                 // It makes the first parts of a path of any length.

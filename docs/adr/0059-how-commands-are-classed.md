@@ -76,7 +76,7 @@ A line of more than 64 KiB, or with more than 16 commands in each other, is not 
    (but for properties that are known to be harmless), `docker inspect`, `kubectl describe`, `kubectl cluster-info dump`, a revision of `kubectl rollout history` and
    `kubectl get -o yaml` or `json`.
 8. Classes that an operator wrote apply only to words that are certain.
-9. `mkdir` is R2, and the policy looks at where the directories are made
+9. `mkdir` and `touch` are R2, and the policy looks at where the directories and files are made
    ([ADR 71](0071-work-that-nobody-watches.md)). `rm` and `cp` of files that the session made are R2 as well
    ([ADR 73](0073-files-that-a-session-made.md)).
 

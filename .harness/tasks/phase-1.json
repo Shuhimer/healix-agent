@@ -2380,5 +2380,48 @@
       "Found by reading in a review; the tests failed on Linux before the change",
       "Linux after the change: tests of agent, core, server and ops passed"
     ]
+  },
+  {
+    "id": "A-40",
+    "title": "Unattended work asks less often for the same",
+    "description": "In long tasks with real models, touch in the workspace waited for approval, one command that nobody had approved came back in ever new lines, each as a further request, and the speed of models that think was shown many times too high.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-39"
+    ],
+    "acceptance": [
+      "touch of a file in the workspace is judged like writing it; outside, through links, in .git and with other options it asks",
+      "After three undecided requests with the same command of the same work no further one is made, and the model hears which command it is",
+      "This allows nothing, and an answer of a person ends it",
+      "Tokens per second include the time in which a model thinks; where that is unknown nothing is measured"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/named.rs::touching_a_file_is_judged_like_writing_it",
+      "crates/server/tests/alone.rs::a_command_that_waits_for_an_answer_makes_no_further_requests",
+      "crates/agent/src/grants.rs::a_command_is_the_same_in_another_line_but_not_in_another_place",
+      "crates/providers/src/router.rs::the_speed_counts_the_time_of_everything_that_was_written",
+      "crates/providers/tests/wire.rs::thinking_is_announced_without_its_words"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/command.rs",
+      "crates/agent/src/grants.rs",
+      "crates/agent/src/prompt.rs",
+      "crates/providers/src/router.rs"
+    ],
+    "limitations": [
+      "Only the same words are recognized, so a command with another option or file is another request",
+      "Commands with a variable are not compared",
+      "touch in PowerShell and cmd asks as before"
+    ],
+    "evidence": [
+      "Seen in a run of a free model on 2026-12-28: rm -f of one file in eleven different lines, and 1,571 tokens per second in healix usage",
+      "Linux x86_64 after the change, one run of deepseek-v4.1-flash-1214 over OpenRouter: touch ran without a request, the refused rm was not tried again, 294 tokens per second with 8,388 tokens in 19 requests. That no fourth request is made was seen only with the test model"
+    ]
   }
 ]

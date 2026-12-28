@@ -534,7 +534,7 @@ impl Runtime {
                     written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
                     sink_ui.event(AgentEvent::Text { delta });
                 }
-                StreamEvent::ToolCall(_) => {}
+                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } => {}
                 StreamEvent::Retry { reason, delay, attempt, max } => {
                     void();
                     sink_ui.event(AgentEvent::TextReset);
@@ -1165,6 +1165,9 @@ impl Runtime {
             Some(Decision::Deny { reason }) => return Ok(Answer::No(format!("DENIED by a hook: {reason}"))),
             _ => {}
         }
+        if let Some(why) = self.undecided(ctx, a)? {
+            return Ok(Answer::No(why));
+        }
         let ttl = Duration::from_secs(self.config.policy.approval_timeout_secs);
         // The same call again while its request is still open.
         let open = "SELECT reason, context FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending' AND expires_at>?3";
@@ -1182,6 +1185,7 @@ impl Runtime {
             // The call decides how long it waits. An answer counts until then.
             ttl + Duration::from_secs(30),
         )?;
+        self.requested(ctx, a, &id);
         let req = ApprovalRequest {
             id: id.clone(),
             tool: tool.name.clone(),

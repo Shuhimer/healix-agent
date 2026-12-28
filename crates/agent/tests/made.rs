@@ -295,7 +295,7 @@ async fn a_copy_within_the_workspace_is_judged_like_writing_a_file() {
 async fn a_line_is_allowed_if_each_part_is() {
     let mut w = work(|_| {});
     assert!(w.shell(&["mkdir -p new && sh -c 'echo x > new/a'"]).await.is_empty());
-    for l in ["sh -c true && mkdir other", "mkdir ../x && sh -c true", "mkdir .git && sh -c true", "mkdir z && touch y"]
+    for l in ["sh -c true && mkdir other", "mkdir ../x && sh -c true", "mkdir .git && sh -c true", "mkdir z && mv a b"]
     {
         assert_eq!(w.shell(&[l]).await.len(), 1, "{l}");
     }

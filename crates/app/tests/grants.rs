@@ -58,7 +58,7 @@ fn a_list_is_chosen_from_with_the_keys() {
     t.line("begin");
     let s = t.wait("Approve in advance?");
     assert!(s.contains("Approve in advance? 2 of 3 chosen"), "{s}");
-    assert!(s.contains("› [x] R3 touch a.txt") && s.contains("[ ] R4 rm -rf build"), "{s}");
+    assert!(s.contains("› [x] R2 touch a.txt") && s.contains("[ ] R4 rm -rf build"), "{s}");
     assert!(s.contains("For this work · in this session") && s.contains("needed: touch b.txt"), "{s}");
     // Keys that came with it are not meant for it.
     t.send("\r");
@@ -112,7 +112,7 @@ fn a_list_can_wait_in_korean() {
     t.wait("›");
     t.line("begin");
     let s = t.wait("미리 승인할까요?");
-    assert!(s.contains("3개 중 2개 선택") && s.contains("› [x] R3 touch a.txt"), "{s}");
+    assert!(s.contains("3개 중 2개 선택") && s.contains("› [x] R2 touch a.txt"), "{s}");
     assert!(s.contains("이 작업 동안 · 이 세션에서"), "{s}");
     t.send("\x1b");
     t.wait("나중으로 미뤘습니다");
@@ -126,7 +126,7 @@ fn a_list_can_wait_in_korean() {
     t.wait("The work has ended.");
     assert_eq!(e.json(&["grant", "list"])["waiting"][0]["items"].as_array().unwrap().len(), 3);
     t.line("/grants");
-    t.wait("› [x] R3 touch a.txt");
+    t.wait("› [x] R2 touch a.txt");
     pause();
     // With the Korean layout: similar ones, everywhere here, for a day.
     t.send("ㄴㅈㅈ");
@@ -188,7 +188,7 @@ fn grants_on_the_command_line() {
         assert!(!e.run(args).status.success(), "{args:?}");
     }
     let g = e.json(&["grant", "add", "--session", "one", "--yes", "--for", "8h", "touch", "a.txt"]);
-    assert_eq!((&g["session_id"], &g["covers"], &g["risk"]), (&json!(sid), &json!("exact"), &json!("R3")));
+    assert_eq!((&g["session_id"], &g["covers"], &g["risk"]), (&json!(sid), &json!("exact"), &json!("R2")));
     let w = e.json(&["grant", "add", "--yes", "--until-withdrawn", "--similar", "touch d.txt"]);
     assert_eq!(
         (&w["reach"], &w["until"], &w["similar"]),
@@ -272,8 +272,5 @@ fn what_a_command_is_given_beside_its_words_is_shown() {
     t.line("begin");
     let s = t.wait("Approve in advance?");
     assert_eq!(s.matches("│ env.PATH = /odd/place:/usr/bin:/bin").count(), 2, "with the list and with the row: {s}");
-    assert!(
-        s.contains("read-only; sets environment variables") && s.contains("the agent says: policy: harmless"),
-        "{s}"
-    );
+    assert!(s.contains("policy: sets environment variables") && s.contains("the agent says: policy: harmless"), "{s}");
 }

@@ -488,6 +488,41 @@ pub fn place(workspace: &Path) -> String {
     normalize(workspace).to_string_lossy().into_owned()
 }
 
+/// Requests with the same command after which no more are made of it.
+const MAX_UNDECIDED: i64 = 3;
+
+/// The commands of a call that are the reason to ask: those with the highest
+/// risk, with paths as they are in the workspace, and the directories where
+/// they may run, since the same name is another file there. What a shell makes of a
+/// variable can be something else each time, so these are left out.
+fn needing(a: &Assessment, workspace: &Path) -> Vec<String> {
+    let worst = a.commands.iter().map(|c| c.0).max().filter(|r| *r > Risk::R1);
+    let root = workspace.display().to_string();
+    let ws = format!("{root}{}", std::path::MAIN_SEPARATOR);
+    let short = |w: &str| match w {
+        w if w == root => ".".to_string(),
+        w => w.strip_prefix(&ws).or_else(|| w.strip_prefix("./")).unwrap_or(w).to_string(),
+    };
+    let own = a.cwd.as_ref().map(|d| d.display().to_string());
+    let moves = a.commands.iter().map(|c| &c.1).filter(|w| w.first().is_some_and(|p| p == "cd"));
+    let places = own.into_iter().chain(moves.map(|w| w[1..].join(" "))).map(|d| short(&d)).filter(|d| d != ".");
+    let place: String = places.map(|d| format!("cd {d} && ")).collect();
+    let mut out: Vec<String> = vec![];
+    if place.contains(['$', '`']) {
+        return out;
+    }
+    for (_, words) in a.commands.iter().filter(|c| Some(c.0) == worst) {
+        if words.is_empty() || words.iter().any(|w| w.contains(['$', '`'])) {
+            continue;
+        }
+        let part = place.clone() + &words.iter().map(|w| short(w)).collect::<Vec<_>>().join(" ");
+        if !out.contains(&part) {
+            out.push(part);
+        }
+    }
+    out
+}
+
 /// How far a grant reaches.
 pub const REACH: [&str; 3] = ["session", "subagents", "workspace"];
 
@@ -923,6 +958,46 @@ impl Runtime {
         Ok(())
     }
 
+    /// What of a call was already in several requests of this work that nobody
+    /// has decided on. Models put a command that was not approved into ever new
+    /// lines, and each would be another request for a person to read.
+    pub(crate) fn undecided(&self, ctx: &ToolCtx, a: &Assessment) -> Result<Option<String>> {
+        let Some(turn) = ctx.session.live().turn.clone() else { return Ok(None) };
+        let requested = turn.requested.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for part in needing(a, &ctx.session.workspace) {
+            let mut n = 0;
+            for (_, id) in requested.iter().filter(|r| r.0 == part) {
+                n += self.db.count(
+                    "SELECT count(*) FROM approvals WHERE id=?1 AND (status IN ('pending','expired')
+                     OR status='denied' AND json_extract(context,'$.nobody')=1)",
+                    [id],
+                )?;
+            }
+            if n >= MAX_UNDECIDED {
+                let part = healix_core::text::fit(&healix_core::redact::redact(&part), 200);
+                return Ok(Some(format!(
+                    "NOT APPROVED: `{part}` was already in {n} requests of this work and nobody has decided on them, so no \
+                     further one was made. Every call with this command is refused until then, whatever else is in it. \
+                     Leave it out, continue with work that does not need it, and say at the end that it was not done."
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Remember what a request is about.
+    pub(crate) fn requested(&self, ctx: &ToolCtx, a: &Assessment, id: &str) {
+        if let Some(turn) = &ctx.session.live().turn {
+            let mut all = turn.requested.lock().unwrap_or_else(|e| e.into_inner());
+            for part in needing(a, &ctx.session.workspace) {
+                // The same call again has the same request.
+                if !all.iter().any(|r| r.0 == part && r.1 == id) {
+                    all.push((part, id.into()));
+                }
+            }
+        }
+    }
+
     /// Nobody answered: the request stays open and goes on the list of the
     /// session, and the work goes on without it. `None` if it is answered.
     pub(crate) fn defer(&self, ctx: &ToolCtx, id: &str, op: &Op, once: bool, first: bool) -> Result<Option<Answer>> {
@@ -948,7 +1023,7 @@ impl Runtime {
         });
         let why = format!(
             "NOT APPROVED: nobody {} request {id}. It stays open and stands on the list of the operator, and you are told \
-             when they have decided. Continue with work that needs no approval and report what is waiting.",
+             when they have decided. Do not try the same with a changed command: that needs approval as well. Continue with work that needs no approval and report what is waiting.",
             if first { "has decided on" } else { "is there to decide on" }
         );
         Ok(Some(Answer::Later { id: id.into(), why }))
@@ -1110,6 +1185,28 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_command_is_the_same_in_another_line_but_not_in_another_place() {
+        let ws = Path::new("/w");
+        let of = |cwd: Option<&str>, commands: &[(Risk, &str)]| {
+            let mut a = Assessment::new(Risk::R4, "");
+            a.cwd = cwd.map(Into::into);
+            a.commands = commands.iter().map(|(r, c)| (*r, words(c))).collect();
+            needing(&a, ws)
+        };
+        let (rm, low) = ((Risk::R4, "rm -f x"), (Risk::R0, "ls"));
+        let same = ["rm -f x".to_string()];
+        assert_eq!(of(None, &[rm]), same);
+        assert_eq!(of(Some("/w"), &[low, rm, (Risk::R3, "python3 y")]), same);
+        #[cfg(unix)]
+        assert_eq!(of(None, &[(Risk::R0, "cd /w"), (Risk::R4, "rm -f /w/x")]), same);
+        assert_eq!(of(None, &[(Risk::R0, "cd ."), (Risk::R4, "rm -f ./x"), rm]), same);
+        assert_eq!(of(None, &[(Risk::R0, "cd a"), rm]), ["cd a && rm -f x"]);
+        assert_eq!(of(Some("/b"), &[rm]), ["cd /b && rm -f x"]);
+        assert!(of(None, &[(Risk::R4, "rm -f $X")]).is_empty() && of(None, &[(Risk::R0, "cd $X"), rm]).is_empty());
+        assert!(of(None, &[low]).is_empty());
     }
 
     #[test]

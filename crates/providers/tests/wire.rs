@@ -119,6 +119,61 @@ async fn openai_streams_text_and_parallel_tool_calls() {
     assert_eq!(sent["tools"][0]["function"]["name"], "exec");
 }
 
+/// That a model thinks is announced once and without its thoughts, so that the
+/// time counts.
+#[tokio::test]
+async fn thinking_is_announced_without_its_words() {
+    let chat = |deltas: &[Value], details: Value| {
+        let mut all: Vec<Value> = deltas.iter().map(|d| json!({"choices":[{"index":0,"delta":d}]})).collect();
+        all.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":9,"completion_tokens_details":details}}));
+        (ProviderKind::OpenaiCompatible, sse(&all) + "data: [DONE]\n\n")
+    };
+    let content = json!({"content": "a"});
+    let claude = sse(&[
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"secret"}}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"a"}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let openai = sse(&[
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}),
+        json!({"type":"response.output_text.delta","delta":"a"}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":9}}}),
+    ]);
+    let counted = json!({"reasoning_tokens": 5});
+    for ((kind, body), expected) in [
+        (
+            chat(
+                &[json!({"reasoning_content": "secret"}), json!({"reasoning_content": "secret"}), content.clone()],
+                counted.clone(),
+            ),
+            "think a",
+        ),
+        (chat(&[json!({"content": "", "reasoning": "secret"}), content.clone()], counted.clone()), "think a"),
+        (chat(&[json!({"content": "a", "reasoning": null})], json!({"reasoning_tokens": 0})), "a"),
+        (chat(std::slice::from_ref(&content), counted.clone()), "a unseen"),
+        ((ProviderKind::Anthropic, claude), "think a"),
+        ((ProviderKind::Openai, openai), "think a"),
+    ] {
+        let (url, _) = serve(vec![(200, "text/event-stream", body)]).await;
+        let p = create("x", &cfg(kind, &url)).unwrap();
+        let saw = Mutex::new(vec![]);
+        let sink = |e: StreamEvent| {
+            saw.lock().unwrap().push(match e {
+                StreamEvent::Thinking { seen: true } => "think".to_string(),
+                StreamEvent::Thinking { seen: false } => "unseen".into(),
+                StreamEvent::Text(t) => t,
+                e => format!("{e:?}"),
+            });
+        };
+        p.chat(&tool_history(), &sink, &CancellationToken::new()).await.unwrap();
+        assert_eq!(saw.lock().unwrap().join(" "), expected);
+    }
+}
+
 #[tokio::test]
 async fn openai_accepts_plain_json_and_nonstandard_tool_calls() {
     let body = json!({"choices":[{"message":{"content":null,"tool_calls":[

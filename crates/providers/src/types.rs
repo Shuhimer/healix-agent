@@ -233,6 +233,11 @@ pub enum StreamEvent {
     Text(String),
     /// The model started writing a call to this tool.
     ToolCall(String),
+    /// The model started to think, which counts as output. What it thinks is
+    /// not passed on. Not `seen`: it only turned out at the end that it did.
+    Thinking {
+        seen: bool,
+    },
     /// An attempt failed; text streamed so far is void. `attempt` of `max`
     /// follows after `delay`.
     Retry {

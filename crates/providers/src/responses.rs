@@ -131,6 +131,9 @@ impl Acc {
                 self.started.push(name.clone());
                 sink(StreamEvent::ToolCall(name));
             }
+            "response.output_item.added" if v["item"]["type"] == "reasoning" => {
+                sink(StreamEvent::Thinking { seen: true });
+            }
             "response.output_item.done" => {
                 self.items.push((v["output_index"].as_u64().unwrap_or(self.items.len() as u64), v["item"].clone()));
             }

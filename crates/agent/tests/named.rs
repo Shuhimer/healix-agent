@@ -843,7 +843,7 @@ fn making_a_directory_is_judged_like_writing_a_file() {
         "MKDIR a",
         "./mkdir a",
         "mkdir a > b",
-        "mkdir a && touch b",
+        "mkdir a && mv b c",
         "X=1 mkdir a",
         "nice mkdir a",
         "ls | xargs mkdir",
@@ -857,6 +857,79 @@ fn making_a_directory_is_judged_like_writing_a_file() {
     assert_eq!(decide("exec", env, Profile::Autonomous).0, Asks);
     let cwd = json!({"program": "mkdir", "args": ["a"], "cwd": "out"});
     assert_eq!(decide("exec", cwd, Profile::Autonomous).0, Asks);
+}
+
+/// An empty file is judged like one that is written.
+#[cfg(unix)]
+#[test]
+fn touching_a_file_is_judged_like_writing_it() {
+    let e = env(|c| c.policy.auto_accept_edits = true);
+    let ws = e.s.workspace.clone();
+    let outside = e.dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("there"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("there"), ws.join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing"), ws.join("dangling")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    let exec = |args: Value| e.decide("exec", json!({"program": "touch", "args": args}));
+    assert_eq!((exec(json!(["a", "b"])), exec(json!(["../a"]))), (Runs, Asks));
+    for s in [
+        "touch a",
+        "touch -c a",
+        "touch sub/__init__.py b.py",
+        "touch -- -c",
+        "/usr/bin/touch a",
+        "mkdir -p x/y && touch x/y/z",
+        "cd sub && touch a",
+        "touch src/{a,b}.py",
+    ] {
+        assert_eq!(e.shell(s), Runs, "{s}");
+    }
+    for s in [
+        "touch",
+        "touch -",
+        "touch -c",
+        "touch $X",
+        "touch a$X",
+        "touch *.py",
+        "touch -t 202001010000 a",
+        "touch -d yesterday a",
+        "touch -r b a",
+        "touch --date=now a",
+        "touch -m a",
+        "touch ../a",
+        "touch a/../../b",
+        "touch ~/a",
+        "touch /tmp/healix-never",
+        "touch out/a",
+        "touch link",
+        "touch dangling",
+        "cd out && touch a",
+        "cd $X && touch a",
+        "touch .git",
+        "touch .git/hooks/pre-commit",
+        "./touch a",
+        "touch a > b",
+        "X=1 touch a",
+        "nice touch a",
+        "ls | xargs touch",
+        "find . -exec touch {} +",
+        "sudo touch a",
+    ] {
+        assert_ne!(e.shell(s), Runs, "{s}");
+    }
+    assert_ne!(e.shell(&format!("touch '{}/x'", e.data())), Runs);
+    // Reading changes nothing, and rules still close a place.
+    let a = json!({"command": "touch a"});
+    let a = e.rt.registry.get("shell", &ws).unwrap().assessment(&a, &e.ctx(&e.s));
+    assert!(matches!(e.rt.policy.decide("shell", &a, Profile::ReadOnly, &ws), Decision::Deny { .. }));
+    assert!(matches!(e.rt.policy.decide("shell", &a, Profile::Autonomous, &ws), Decision::Allow));
+    let closed = env(|c| {
+        c.policy.auto_accept_edits = true;
+        c.shared.deny = vec!["Edit(secret/**)".into()];
+    });
+    assert_eq!(closed.shell("touch secret/a"), Refused);
 }
 
 /// The settings of a person still say more than the class.

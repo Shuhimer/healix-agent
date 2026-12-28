@@ -120,6 +120,8 @@ impl OpenAi {
 struct Acc {
     text: String,
     reasoning: String,
+    /// Thinking was announced.
+    thinks: bool,
     calls: Vec<(String, String, String)>,
     /// Stream index of each entry in `calls`.
     index: Vec<u64>,
@@ -143,12 +145,21 @@ impl Acc {
                 output: n("completion_tokens"),
                 cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(n("prompt_cache_hit_tokens")),
             };
+            let hidden = u["completion_tokens_details"]["reasoning_tokens"].as_u64().is_some_and(|n| n > 0);
+            if hidden && !std::mem::replace(&mut self.thinks, true) {
+                sink(StreamEvent::Thinking { seen: false });
+            }
         }
         let Some(choice) = v["choices"].get(0) else { return Ok(()) };
         if let Some(f) = choice["finish_reason"].as_str() {
             self.finish = Some(f.into());
         }
         let d = choice.get("delta").or(choice.get("message")).unwrap_or(&Value::Null);
+        // Services name it differently.
+        let thought = |k: &str| d[k].as_str().is_some_and(|t| !t.is_empty());
+        if ["reasoning_content", "reasoning"].iter().any(|k| thought(k)) && !std::mem::replace(&mut self.thinks, true) {
+            sink(StreamEvent::Thinking { seen: true });
+        }
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
             self.text.push_str(t);
             sink(StreamEvent::Text(t.into()));

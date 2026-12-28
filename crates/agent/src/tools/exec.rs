@@ -1,5 +1,5 @@
 use super::named::{Named, named};
-use crate::command::{Classifier, Script, Word, base_name};
+use crate::command::{Classifier, Script, Word, base_name, makes};
 use crate::made::{self, Now};
 use crate::policy::{Assessment, Risk, normalize};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
@@ -177,7 +177,7 @@ fn assess(
         a.alters = mine.files;
         let kind = read.kind.unwrap_or(ShellKind::Posix);
         a.elsewhere = read.commands.iter().any(|c| {
-            let makes = c.first().is_some_and(|p| base_name(&p.text) == "mkdir") && !own.has_rule(c);
+            let makes = c.first().is_some_and(|p| makes(&base_name(&p.text))) && !own.has_rule(c);
             !makes && own.judge_for(kind, c).0 > Risk::R1
         });
     }

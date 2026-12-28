@@ -143,6 +143,8 @@ pub struct Turn {
     /// Nobody answered a request for approval of this work, so further ones do
     /// not hold it up. Subagents share it.
     pub unanswered: Arc<AtomicBool>,
+    /// What of its commands needed approval, with the request for it.
+    pub(crate) requested: Arc<Mutex<Vec<(String, String)>>>,
 }
 impl Turn {
     pub fn new(id: &str, session: &str, prompt: &str) -> Self {
@@ -153,6 +155,7 @@ impl Turn {
             prompt: healix_core::text::fit(prompt.trim(), 80),
             attended: true,
             unanswered: Default::default(),
+            requested: Default::default(),
         }
     }
 }
