@@ -3,6 +3,7 @@
 //! This holds the list of denied paths and the rules for files against what
 //! can be read in a command. It is no guarantee: a program may open any file
 //! that its user may open, and only a sandbox prevents that.
+use crate::command::windows::{self, Caller, Does};
 use crate::command::{MAX_DEPTH, goes_back, makes, options};
 use crate::command::{Script, Word, base_name, cmdlets, git_command, names_only, reads_listed, unwrapped};
 use crate::policy::{is_device, normalize};
@@ -34,6 +35,8 @@ pub struct Named {
     /// Files that `rm` removes or `cp` writes, with the number of the command,
     /// and what is copied there. Only if every word is certain.
     pub alters: Vec<(usize, PathBuf, Option<PathBuf>)>,
+    /// Of `makes` and `alters`, what was read as Windows does, by command.
+    pub acts: BTreeMap<usize, Does>,
     /// Why the command cannot count as harmless.
     pub ask: Option<String>,
     /// Words that cannot become an option, though they begin with a pattern:
@@ -59,6 +62,7 @@ impl Default for Named {
             mentions: BTreeSet::new(),
             makes: vec![],
             alters: vec![],
+            acts: BTreeMap::new(),
             ask: None,
             settled: vec![],
             literal: vec![],
@@ -140,7 +144,10 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         };
         let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
+        // Otherwise it asks there, but what is refused at this place stays so.
+        let read = certain && cfg!(windows) && out.acts(n, script.kind, &script.commands[n], &bases);
         if certain
+            && !read
             && makes(&base_name(&program.text))
             && let Some(Ok(g)) = options(&base_name(&program.text)).map(|o| o.read(args, false))
         {
@@ -153,7 +160,7 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
                 out.makes.extend(made.into_iter().map(|p| (n, p)));
             }
         }
-        if certain && script.kind.is_none() {
+        if certain && script.kind.is_none() && !cfg!(windows) {
             out.altered(n, &base_name(&program.text), args, &bases);
         }
         let own_name = |t: &str| if cmdlets { cmdlets::cmdlet(&base_name(t), cfg!(windows)) } else { base_name(t) };
@@ -415,6 +422,22 @@ impl Named {
                 }
             }
         }
+    }
+
+    /// What a command makes or removes on Windows, and whether that is certain.
+    fn acts(&mut self, n: usize, kind: Option<ShellKind>, words: &[Word], bases: &[PathBuf]) -> bool {
+        let Some(act) = windows::act(kind.map_or(Caller::Program, Caller::Shell), words) else { return false };
+        self.acts.insert(n, act.does);
+        for path in &act.paths {
+            let found = self.places(&Word::plain(path), bases, false);
+            // Rules for files look here.
+            self.mentions.extend(found.iter().cloned());
+            match act.does {
+                Does::RemovesFiles => self.alters.extend(found.into_iter().map(|p| (n, p, None))),
+                _ => self.makes.extend(found.into_iter().map(|p| (n, p))),
+            }
+        }
+        true
     }
 
     fn altered(&mut self, n: usize, name: &str, args: &[Word], bases: &[PathBuf]) {

@@ -45,6 +45,89 @@ fn has_share(word: &str) -> bool {
     })
 }
 
+/// Whether a word names a file on Windows so that every program there means the
+/// same one, and nothing else than its text says where it is. A list of what is
+/// known to be plain: `C:x`, `\\?\`, `a:b`, `PROGRA~1`, `NUL.txt`, `a.` and
+/// patterns are not. `slash`: `/` parts directories, and `blank`: a name may
+/// have blanks. Nothing is looked up.
+pub fn is_plain_on_windows(word: &str, slash: bool, blank: bool) -> bool {
+    let sign = |c: char| c == '\\' || slash && c == '/';
+    let mut c = word.chars();
+    let drive = (c.next(), c.next(), c.next());
+    let rest = match drive {
+        (Some(d), Some(':'), Some(s)) if d.is_ascii_alphabetic() && sign(s) => &word[3..],
+        _ => word,
+    };
+    let known = |c: char| c.is_alphanumeric() || "._-+".contains(c) || blank && c == ' ';
+    let plain = |(i, part): (usize, &str)| {
+        // In front it is only the directory where the command runs.
+        i == 0 && part == "." && rest.len() == word.len() && rest.len() > 2
+            || !part.is_empty()
+                && part.chars().all(known)
+                && !part.starts_with(' ')
+                && !part.ends_with(['.', ' '])
+                && !reserved(part)
+                && !part.split('.').next().is_some_and(|s| s.trim_end().eq_ignore_ascii_case("nul"))
+    };
+    // Longer ones are cut, refused or allowed, depending on the settings.
+    word.encode_utf16().count() <= MAX_PLAIN && !word.starts_with('-') && rest.split(sign).enumerate().all(plain)
+}
+
+/// So that no program comes near the 260 characters of `MAX_PATH`.
+const MAX_PLAIN: usize = 240;
+
+/// Whether the way from one of these directories to a file goes only through
+/// directories themselves: no link, junction, mounted volume or place of a cloud
+/// service, also not at its end. `suffixes`: also as programs of Cygwin and
+/// MSYS see it, such as those of Git, which take `x.exe` and `x.lnk` for `x`
+/// and some small files for links.
+pub fn is_direct(p: &Path, from: &[&Path], suffixes: bool) -> bool {
+    let same = |a: &Path, b: &Path| {
+        let l = |p: &Path| p.to_string_lossy().to_lowercase();
+        if cfg!(windows) { l(a) == l(b) } else { a == b }
+    };
+    let on_drive = |p: &Path| {
+        let p = p.to_string_lossy();
+        !cfg!(windows) || p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && p.get(1..3) == Some(r":\")
+    };
+    if !on_drive(p) || p.as_os_str().to_string_lossy().encode_utf16().count() > MAX_PLAIN {
+        return false;
+    }
+    for at in p.ancestors() {
+        if from.iter().any(|f| same(at, f)) {
+            return true;
+        }
+        let fine = match at.symlink_metadata() {
+            Ok(m) => !leads_away(&m, suffixes) && (at == p || m.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let other = |s: &str| {
+                    let mut name = at.file_name().unwrap_or_default().to_owned();
+                    name.push(s);
+                    at.with_file_name(name).symlink_metadata().is_ok()
+                };
+                !(suffixes && [".exe", ".lnk", ".exe.lnk"].iter().any(|s| other(s)))
+            }
+            Err(_) => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn leads_away(m: &std::fs::Metadata, small_files: bool) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM};
+    let has = |a| m.file_attributes() & a != 0;
+    has(FILE_ATTRIBUTE_REPARSE_POINT) || small_files && m.is_file() && has(FILE_ATTRIBUTE_SYSTEM)
+}
+#[cfg(not(windows))]
+fn leads_away(m: &std::fs::Metadata, _: bool) -> bool {
+    m.is_symlink()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +153,150 @@ mod tests {
             assert!(!has_share(w), "{w}");
         }
         assert_eq!(is_remote("//host/share"), cfg!(windows));
+    }
+
+    #[test]
+    fn only_plain_names_are_plain_on_windows() {
+        let go = |w: &str| is_plain_on_windows(w, true, true);
+        for w in [
+            "a",
+            r"a\b.txt",
+            "a/b.txt",
+            r".\a",
+            "./a/b",
+            ".gitignore",
+            r"C:\x\y",
+            "d:/x",
+            "작업/새 파일.md",
+            "a-b_c+d",
+            "console",
+            "com",
+            "com10",
+            "null",
+            "x.con",
+            ".git",
+            "a..b",
+        ] {
+            assert!(go(w), "{w}");
+        }
+        for w in [
+            "",
+            ".",
+            "..",
+            r".\",
+            r"..\a",
+            r"a\..\b",
+            r"a\.\b",
+            r"a\",
+            "a//b",
+            r"\a",
+            "/a",
+            "C:",
+            "C:a",
+            r"C:.\a",
+            r"C:\",
+            r"C:\.\a",
+            r"\\host\s",
+            r"\\?\C:\a",
+            r"\\.\C:",
+            r"\??\C:\a",
+            "a:b",
+            "a::$DATA",
+            ".git::$INDEX_ALLOCATION",
+            "a.",
+            "a ",
+            "a. ",
+            " a",
+            r"a \b",
+            r".git.\x",
+            ".git ",
+            "PROGRA~1",
+            "GIT~1/x",
+            "~",
+            "~/x",
+            "a*",
+            "a?",
+            "a[b]",
+            "$x",
+            "%x%",
+            "!x!",
+            "^x",
+            "`x",
+            "a,b",
+            "a;b",
+            "a=b",
+            "@x",
+            "#x",
+            "'a'",
+            "\"a\"",
+            "(a)",
+            "{a}",
+            "a&b",
+            "a|b",
+            "a>b",
+            "a<b",
+            "NUL",
+            "nul.txt",
+            "x/nul",
+            "Con",
+            "con .txt",
+            "COM1",
+            "com\u{b9}",
+            "lpt9.log",
+            "aux.h",
+            "conin$",
+            "-a",
+            "a\tb",
+            "a\u{0}b",
+            "a\u{a0}b",
+            "a\u{ff0f}b",
+            "a\u{2215}b",
+            "a\u{202e}b",
+            "HKLM:\\x",
+            "Env:x",
+            "FileSystem::x",
+            "é:x",
+        ] {
+            assert!(!go(w), "{w:?}");
+        }
+        assert!(is_plain_on_windows(r"a\b", false, false));
+        assert!(!is_plain_on_windows("a/b", false, true) && !is_plain_on_windows("a b", true, false));
+        assert!(go(&"a".repeat(240)) && !go(&"a".repeat(241)) && !go(&"\u{10400}".repeat(121)));
+    }
+
+    #[test]
+    fn a_direct_way_has_no_links_and_no_other_names() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().canonicalize().unwrap();
+        // As HEALIX writes such a path.
+        let ws = ws.to_str().map(|s| s.strip_prefix(r"\\?\").unwrap_or(s)).map(std::path::PathBuf::from).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        for f in ["file", "tool.exe", "short.lnk"] {
+            std::fs::write(ws.join(f), "").unwrap();
+        }
+        let go = |p: &str, cygwin| is_direct(&ws.join(p), &[&ws], cygwin);
+        for p in ["new", "sub", "sub/new", "new/more/x", "file"] {
+            assert!(go(p, false) && go(p, true), "{p}");
+        }
+        for p in ["tool", "short", "short/x"] {
+            assert!(go(p, false) && !go(p, true), "{p}");
+        }
+        assert!(!go("file/x", false), "a file is no way");
+        assert!(!is_direct(ws.parent().unwrap(), &[&ws], false), "not from there");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(ws.join("sub"), ws.join("link")).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .args([ws.join("link"), ws.join("sub")])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!go("link", false) && !go("link/x", false) && !go("link/new/x", false));
+        std::fs::remove_dir(ws.join("sub")).unwrap();
+        assert!(!go("link", false) && !go("link/x", false), "also if it leads to nothing");
     }
 
     #[test]

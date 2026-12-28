@@ -11,6 +11,13 @@ or [fold](https://www.gnu.org/software/coreutils/manual/html_node/fold-invocatio
 Those invocations only read their inputs and print to standard output.
 Across 179 cases, prompts decrease from 93 to 87. Builds and tests still ask.
 
+The table is about words alone. In a session on Windows the place and the exact form of
+`mkdir`, `touch`, `rm` and their counterparts in PowerShell and `cmd` count as well. What
+runs there in `autonomous` and what asks is in
+[ADR 78](../adr/0078-making-and-removing-files-on-windows.md); the cases are the tests in
+`crates/agent/src/command/windows.rs` (words, on every system) and
+`crates/agent/tests/windows.rs` (with the real shells, on Windows only).
+
 Command | Before | After | Original reason
 --- | --- | --- | ---
 | git status | allow | allow | R1 git: read-only subcommand |

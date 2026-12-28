@@ -5,7 +5,7 @@
 //! not there before, came into being while the command ran, and nobody has
 //! changed it since. In doubt it is not. ADR 73 says what that cannot tell.
 use crate::policy::normalize;
-use healix_platform::file::{Mark, mark};
+use healix_platform::file::{Mark, before_it_goes, look, state};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,12 +35,11 @@ pub enum Now {
 
 /// Where a file itself is, also if it is a link.
 pub fn place(p: &Path) -> Option<PathBuf> {
+    // There a file has other names, in capitals or short ones.
+    if cfg!(windows) && look(p).is_some() {
+        return Some(normalize(p));
+    }
     Some(normalize(p.parent()?).join(p.file_name()?))
-}
-
-fn look(p: &Path) -> Option<(Mark, std::fs::Metadata)> {
-    let m = p.symlink_metadata().ok().filter(|m| m.is_file())?;
-    Some((mark(&m)?, m))
 }
 
 /// A file as somebody has just left it.
@@ -52,7 +51,7 @@ impl Made {
     pub fn now(&self, place: &Path) -> Now {
         match place.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Now::Absent,
-            Ok(_) if self.0.get(place).is_some_and(|was| look(place).is_some_and(|l| l.0 == *was)) => Now::Ours,
+            Ok(_) if self.0.get(place).is_some_and(|was| before_it_goes(place).is_some_and(|m| m == *was)) => Now::Ours,
             _ => Now::Other,
         }
     }
@@ -107,8 +106,9 @@ fn names(workspace: &Path) -> Option<HashSet<PathBuf>> {
 /// The state of the repositories in and around a workspace. When `git` puts
 /// files of a person back, from a stash or a commit, this changes too.
 fn git(workspace: &Path, names: Option<&HashSet<PathBuf>>) -> BTreeMap<PathBuf, Mark> {
+    let is_git = |n: &std::ffi::OsStr| n == ".git" || cfg!(windows) && n.eq_ignore_ascii_case(".git");
     let above = workspace.ancestors().map(|a| a.join(".git")).find(|g| g.exists());
-    let below = names.into_iter().flatten().filter(|n| n.file_name().is_some_and(|n| n == ".git")).cloned();
+    let below = names.into_iter().flatten().filter(|n| n.file_name().is_some_and(is_git)).cloned();
     let mut out = BTreeMap::new();
     for g in above.into_iter().chain(below) {
         let mut dirs = g.parent().map(crate::rules::git_dirs).unwrap_or_default();
@@ -116,7 +116,7 @@ fn git(workspace: &Path, names: Option<&HashSet<PathBuf>>) -> BTreeMap<PathBuf, 
         for d in dirs {
             let files = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path());
             for f in files.chain([d.join("refs/stash"), d.join("logs/refs/stash")]) {
-                if let Some((mark, _)) = look(&f) {
+                if let Some(mark) = state(&f) {
                     out.insert(f, mark);
                 }
             }

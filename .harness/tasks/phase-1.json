@@ -2455,5 +2455,69 @@
     "evidence": [
       "Linux x86_64: the test fails with the message of macOS before the change and passes after it. 25 daemons killed and started again at once did not show it on Linux"
     ]
+  },
+  {
+    "id": "A-44",
+    "title": "Autonomous work on Windows asks less about its own files",
+    "description": "On Windows autonomous work waited for approval of directories and empty files in the workspace, and of removing small files that the session itself had made. Linux and macOS do these without asking.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-41"
+    ],
+    "acceptance": [
+      "Listed forms in a direct call, PowerShell and cmd that make a directory or an empty file in the workspace do not ask in autonomous",
+      "Listed forms that remove an unchanged file of the session on NTFS do not ask, and undo brings the content back",
+      "Every other form, spelling of a path, link, junction, disk and place asks, and what was refused stays refused",
+      "What is judged low on Linux and macOS is unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/src/command/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/src/command/windows.rs::powershell_removes_named_files",
+      "crates/agent/src/command/windows.rs::cmd_makes_directories_and_deletes_files",
+      "crates/agent/src/command/windows.rs::programs_of_git_get_plain_names",
+      "crates/agent/src/command/windows.rs::other_directories_are_plain_too",
+      "crates/agent/tests/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/tests/windows.rs::cmd_makes_directories",
+      "crates/agent/tests/windows.rs::a_directory_counts_as_an_edit",
+      "crates/agent/tests/windows.rs::places_that_are_not_certain_ask",
+      "crates/agent/tests/windows.rs::a_file_that_the_session_made_is_removed_and_can_be_taken_back",
+      "crates/agent/tests/windows.rs::so_is_one_that_a_file_tool_made",
+      "crates/agent/tests/windows.rs::what_the_session_did_not_make_still_asks",
+      "crates/agent/tests/windows.rs::a_file_that_somebody_changed_or_replaced_since_asks",
+      "crates/agent/tests/windows.rs::a_file_in_use_stays",
+      "crates/agent/tests/windows.rs::a_name_that_is_used_again_at_once_never_counts_as_older_work",
+      "crates/agent/tests/windows.rs::programs_of_git_are_judged_like_elsewhere",
+      "crates/agent/tests/windows.rs::what_comes_before_counts",
+      "crates/agent/tests/windows.rs::rules_hold",
+      "crates/platform/src/paths.rs::only_plain_names_are_plain_on_windows",
+      "crates/platform/src/paths.rs::a_direct_way_has_no_links_and_no_other_names",
+      "crates/platform/src/file.rs::a_file_is_known_again_until_somebody_changes_it"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/command/windows.rs",
+      "crates/agent/src/command/words.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/agent/src/tools/named.rs",
+      "crates/agent/src/made.rs",
+      "crates/platform/src/file.rs",
+      "crates/platform/src/paths.rs",
+      "crates/platform/src/shell.rs",
+      "docs/adr/0078-making-and-removing-files-on-windows.md"
+    ],
+    "limitations": [
+      "Copying, moving and empty files in cmd still ask, as do all forms that ADR 78 does not list",
+      "A file that takes the name of one deleted a moment before asks, because Windows gives it the older time of creation"
+    ],
+    "evidence": [
+      "Nothing ran on Windows yet. crates/agent/tests/windows.rs needs the CI on windows-2025 and windows-11-arm",
+      "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
+      "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
+    ]
   }
 ]

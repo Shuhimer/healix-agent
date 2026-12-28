@@ -83,3 +83,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0073 | [Files that a session made](docs/adr/0073-files-that-a-session-made.md) |
 | 0074 | [A check before the end of work that nobody follows](docs/adr/0074-a-check-before-the-end.md) |
 | 0075 | [Drawing again at a new width](docs/adr/0075-drawing-again-at-a-new-width.md) |
+| 0078 | [Making and removing files on Windows](docs/adr/0078-making-and-removing-files-on-windows.md) |

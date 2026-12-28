@@ -6,6 +6,7 @@
 //! actual boundary. The rule for what is not understood is in ADR 59.
 pub mod cmdlets;
 mod programs;
+pub mod windows;
 mod words;
 
 use crate::policy::Risk;
@@ -827,19 +828,21 @@ fn sorts_into(commands: &[Vec<Word>]) -> bool {
 /// The commands of a line for `cmd`, and a character that is not followed.
 fn cmd_words(script: &str) -> (Vec<Vec<Word>>, Option<char>) {
     static NOWHERE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(^|\s)(?:2>&1|[12]?>\s?nul)(\s|[&|]|$)").expect("static"));
-    let mut s = script.to_lowercase();
+        LazyLock::new(|| Regex::new(r"(?i)(^|\s)(?:2>&1|[12]?>\s?nul)(\s|[&|]|$)").expect("static"));
+    let mut s = script.to_string();
     // Two of them share the space between them.
     for _ in 0..2 {
         s = NOWHERE.replace_all(&s, "$1$2").into_owned();
     }
-    let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect::<Vec<_>>());
+    // A directory can tell names apart that differ only in case.
+    let word = |w: &str| Word { typed: Some(w.into()), ..Word::plain(w.to_lowercase()) };
+    let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(word).collect::<Vec<_>>());
     // What separates words there is only a blank or these.
     let odd = |c: &char| {
         let blank = c.is_whitespace() && !c.is_ascii() || c.is_control() && !matches!(c, '\t' | '\n');
         blank || "^%()<>!\"".contains(*c)
     };
-    (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.replace("\r\n", "\n").chars().find(odd))
+    (commands.filter(|c| !c.is_empty()).collect(), s.replace("\r\n", "\n").chars().find(odd))
 }
 
 /// Whether a program shows nothing of what is in the files it is given.
@@ -958,7 +961,9 @@ pub fn read(kind: ShellKind, script: &str) -> Script {
         Ok(c) => (None, c),
         Err((why, c)) => (Some(why), c),
     };
-    Script { commands, floor, kind: Some(kind), ..Default::default() }
+    // Which ones is not told apart.
+    let piped = if script.contains('|') { (0..commands.len()).collect() } else { vec![] };
+    Script { commands, floor, piped, kind: Some(kind), ..Default::default() }
 }
 
 /// Where the command begins that `name` runs with these arguments. `None` if

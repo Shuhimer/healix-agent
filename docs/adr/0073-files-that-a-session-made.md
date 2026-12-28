@@ -1,6 +1,6 @@
 # 0073. Files that a session made
 
-Status: accepted
+Status: accepted. For Windows amended by [ADR 78](0078-making-and-removing-files-on-windows.md).
 
 ## Situation
 
@@ -44,7 +44,7 @@ new counts, also after a mere `git status` that refreshes the index, because `gi
 
 It asks in doubt: with more than 10,000 names in the workspace, in `.git`, `node_modules`, `target` and `.venv`, on file systems
 that do not say when a file came into being, for files of background processes, after going back in the conversation, and
-always on Windows.
+on Windows always until [ADR 78](0078-making-and-removing-files-on-windows.md), and since then for all but the forms and disks that it lists.
 
 ## Consequences
 
