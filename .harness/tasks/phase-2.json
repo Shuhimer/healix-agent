@@ -375,5 +375,46 @@
     "evidence": [
       "Linux x86_64. Six command and daemon tests, seven authentication and transport unit tests."
     ]
+  },
+  {
+    "id": "S-10",
+    "title": "The browser transport against programs on the same machine",
+    "description": "A review found that the cookie of the browser also reached programs on other ports, that strangers could keep a person out, and that a double click approved a request nobody had read.",
+    "phase": 2,
+    "priority": "P1",
+    "dependencies": [
+      "S-09"
+    ],
+    "acceptance": [
+      "The cookie alone, or with the key of another login, opens nothing",
+      "Silent connections and wrong codes do not keep a person with a right code out",
+      "Nothing can be approved in the browser within half a second after it appeared, nor when a part of it is not shown",
+      "Characters that cannot be seen are marked where a person decides"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/web.rs::a_cookie_alone_or_with_another_sessions_key_opens_nothing",
+      "crates/app/tests/web.rs::silent_connections_and_open_sessions_do_not_keep_a_person_out",
+      "crates/app/tests/web.rs::wrong_codes_do_not_spend_the_attempts_of_a_right_one",
+      "crates/core/src/config.rs::the_key_of_the_web_listener_is_a_secret_file"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo test -p healix --test web",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "crates/app/src/web",
+      "web"
+    ],
+    "limitations": [
+      "The guard against a double click is tested only by scripts/web-browser.cjs, which does not run in CI",
+      "A new tab needs a new code, and signing in there ends the login of the tab before at its next connection",
+      "Not tried behind a real proxy, over TLS with the new form, or in Firefox and Safari"
+    ],
+    "evidence": [
+      "Before: in Chromium on Linux a program on another port got the cookie and connected with the role of an operator",
+      "Linux after the change: tests of web.rs and the browser script passed"
+    ]
   }
 ]
