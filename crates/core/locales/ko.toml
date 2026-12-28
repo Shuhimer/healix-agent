@@ -2142,6 +2142,7 @@
 "e.nothing_was_changed_not_all_changes_of" = "아무것도 바꾸지 않았습니다. 이 요청 이후의 파일 변경이 모두 남아 있지는 않습니다"
 "e.the_agent_has_changed_no_files_since" = "이 요청 이후에 에이전트가 바꾼 파일 중 되돌릴 것이 없습니다"
 "e.nothing_was_changed_because_of" = "다음 때문에 아무것도 바꾸지 않았습니다:\n  {files}"
+"e.it_is_no_regular_file" = "{path}: 일반 파일이 아닙니다"
 "e.it_was_changed_since" = "{path}: 그 뒤에 바뀌었습니다"
 "e.nothing_was_changed_failed" = "아무것도 바꾸지 않았습니다: {error}"
 "e.this_could_not_be_recorded_changed_are" = "기록하지 못했습니다. 지금 바뀐 것:{list}"

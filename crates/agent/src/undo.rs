@@ -120,7 +120,7 @@ fn is_no_file(p: &Path) -> bool {
 
 fn read(p: &Path) -> Result<Option<Vec<u8>>> {
     if is_no_file(p) {
-        bail!("{}: it is no regular file", p.display());
+        bail!(Said::new("e.it_is_no_regular_file").with("path", p.display()));
     }
     match std::fs::read(p) {
         Ok(b) => Ok(Some(b)),

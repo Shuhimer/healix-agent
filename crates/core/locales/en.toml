@@ -2142,6 +2142,7 @@
 "e.nothing_was_changed_not_all_changes_of" = "nothing was changed: not all changes of files since this prompt are kept"
 "e.the_agent_has_changed_no_files_since" = "the agent has changed no files since this prompt that could be undone"
 "e.nothing_was_changed_because_of" = "nothing was changed, because of\n  {files}"
+"e.it_is_no_regular_file" = "{path}: it is no regular file"
 "e.it_was_changed_since" = "{path}: it was changed since"
 "e.nothing_was_changed_failed" = "nothing was changed: {error}"
 "e.this_could_not_be_recorded_changed_are" = "this could not be recorded; changed are now:{list}"
