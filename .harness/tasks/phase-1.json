@@ -1913,5 +1913,45 @@
       "Linux before the change: the new tests failed, those for read_only because agent_spawn did not know it",
       "Linux after the change: the tests of healix-providers, healix-agent, healix-server, healix-tui, healix-core and healix passed"
     ]
+  },
+  {
+    "id": "A-37",
+    "title": "The program ends with its terminal",
+    "description": "Closing the terminal left the conversation or the dashboard running without end, with a whole processor in use and deaf to SIGTERM.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "The conversation, a list in it, the list of sessions and the dashboard end within seconds after their terminal was closed",
+      "Work in a daemon goes on when the terminal of its conversation is closed"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/hangup.rs::a_chat_ends_with_its_terminal",
+      "crates/app/tests/hangup.rs::work_in_the_daemon_goes_on_without_the_terminal",
+      "crates/app/tests/hangup.rs::a_list_in_the_chat_ends_with_the_terminal",
+      "crates/app/tests/hangup.rs::the_list_of_sessions_ends_with_the_terminal",
+      "crates/app/tests/hangup.rs::the_dashboard_ends_with_its_terminal"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo test -p healix --test hangup"
+    ],
+    "files": [
+      "crates/tui/src/input.rs",
+      "crates/platform/src/sys.rs",
+      "crates/app/src/pick.rs"
+    ],
+    "limitations": [
+      "Not tried on Windows, where the system ends a program with its console",
+      "If the terminal goes in the very moment in which a key is taken, crossterm can still wait without end"
+    ],
+    "evidence": [
+      "Found on Linux with programs that ran on for 40 minutes after their terminal was closed",
+      "Linux before the change: four of the five tests failed; the list of sessions did end before",
+      "Linux after the change: the five tests passed"
+    ]
   }
 ]

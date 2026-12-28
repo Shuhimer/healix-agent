@@ -47,6 +47,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `healix` ends when its terminal is closed. The conversation, its lists and the dashboard went on without a terminal, used a
+  whole processor and did not react to `SIGTERM` (seen on Linux). Work in a daemon goes on as before.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
   asks for a second reason, it is shown.
