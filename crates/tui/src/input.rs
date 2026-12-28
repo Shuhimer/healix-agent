@@ -1,6 +1,7 @@
 //! Keys of the terminal. On Windows a pasted text arrives as single keys, with
 //! Enter for every line, which would send each of them.
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use healix_platform::sys::KeyTerminal;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,6 +23,13 @@ const END: &str = "[201~";
 /// How long the thread looks for a key before it asks whether it is still
 /// wanted, so the longest time that dropping `Keys` takes.
 const LOOK: Duration = Duration::from_millis(50);
+/// Does not wait. With no time at all crossterm would not even look at the keys
+/// that it has read already.
+const AT_ONCE: Duration = Duration::from_micros(50);
+/// How often somebody who waits for a key asks whether the terminal is still
+/// there. The thread cannot tell: if it goes while crossterm looks, crossterm
+/// reads the end of it again and again and never returns.
+const GONE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct State {
@@ -31,11 +39,13 @@ struct State {
     stop: bool,
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     taken: Condvar,
+    /// For those who wait with other things, and for those who only wait.
     ready: Notify,
+    came: Condvar,
+    terminal: KeyTerminal,
 }
 
 impl Shared {
@@ -45,7 +55,7 @@ impl Shared {
 
     fn look(&self) {
         loop {
-            let found = crossterm::event::poll(LOOK);
+            let found = if self.terminal.is_gone() { Err(gone()) } else { crossterm::event::poll(LOOK) };
             let mut s = self.state();
             match found {
                 Ok(there) => s.there = there,
@@ -53,6 +63,7 @@ impl Shared {
             }
             if s.there || s.failed.is_some() {
                 self.ready.notify_one();
+                self.came.notify_one();
             }
             while (s.there || s.failed.is_some()) && !s.stop {
                 s = self.taken.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -62,6 +73,25 @@ impl Shared {
             }
         }
     }
+
+    /// What has come, if it has.
+    fn take(&self, s: &mut State) -> Option<io::Result<Event>> {
+        let e = match s.failed.take() {
+            Some(e) => Err(e),
+            None if s.there => crossterm::event::read(),
+            None if self.terminal.is_gone() => return Some(Err(gone())),
+            None => return None,
+        };
+        // Several may have come at once. Whoever tells typing from pasting relies
+        // on this and not on when the thread gets to look.
+        s.there = e.is_ok() && !self.terminal.is_gone() && crossterm::event::poll(AT_ONCE).unwrap_or(false);
+        self.taken.notify_one();
+        Some(e)
+    }
+}
+
+fn gone() -> io::Error {
+    io::ErrorKind::NotConnected.into()
 }
 
 /// The keys for somebody who waits for other things as well.
@@ -71,14 +101,20 @@ impl Shared {
 /// or too early, and the thread kept the terminal until a key was pressed.
 /// Here nothing is woken: the thread only looks, and it has ended when this is
 /// gone. What was not taken stays for whoever reads next.
-struct Keys {
+pub struct Keys {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Default for Keys {
     fn default() -> Self {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            state: Default::default(),
+            taken: Condvar::new(),
+            ready: Notify::new(),
+            came: Condvar::new(),
+            terminal: KeyTerminal::now(),
+        });
         let s = shared.clone();
         Self { shared, thread: Some(std::thread::spawn(move || s.look())) }
     }
@@ -88,31 +124,36 @@ impl Drop for Keys {
     fn drop(&mut self) {
         self.shared.state().stop = true;
         self.shared.taken.notify_one();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(t) = self.thread.take() else { return };
+        while !t.is_finished() {
+            // It may never end. The process does, and takes it along.
+            if self.shared.terminal.is_gone() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        let _ = t.join();
     }
 }
 
 impl Keys {
     async fn next(&self) -> io::Result<Event> {
         loop {
-            {
-                let mut s = self.shared.state();
-                let e = match s.failed.take() {
-                    Some(e) => Some(Err(e)),
-                    None if s.there => Some(crossterm::event::read()),
-                    None => None,
-                };
-                if let Some(e) = e {
-                    // Several may have come at once. On Unix this only knows of
-                    // some of them; the thread finds the others at once.
-                    s.there = e.is_ok() && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
-                    self.shared.taken.notify_one();
-                    return e;
-                }
+            if let Some(e) = self.shared.take(&mut self.shared.state()) {
+                return e;
             }
-            self.shared.ready.notified().await;
+            let _ = tokio::time::timeout(GONE, self.shared.ready.notified()).await;
+        }
+    }
+
+    /// For those who wait for nothing else, instead of `crossterm::event::read`.
+    pub fn read(&self) -> io::Result<Event> {
+        let mut s = self.shared.state();
+        loop {
+            if let Some(e) = self.shared.take(&mut s) {
+                return e;
+            }
+            s = self.shared.came.wait_timeout(s, GONE).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }

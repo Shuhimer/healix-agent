@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 /// Rows that are drawn again at most, and lines that are kept.
 pub const ROWS: usize = 5000;
+/// Pieces of so many lines are left out as a whole.
+const PART: usize = 200;
 /// Bytes that are kept.
 const BYTES: usize = 2 * 1024 * 1024;
 
@@ -171,17 +173,22 @@ impl Transcript {
             let Some(mut i) = self.items.pop_front() else { return };
             self.bytes -= i.bytes();
             self.lines -= i.lines;
-            if !self.items.is_empty() {
+            // Of a long one the end stays, as far as there is room. The last one
+            // stays in any case.
+            if !self.items.is_empty() && i.lines <= PART && i.bytes() <= PART * 100 {
                 continue;
             }
-            // The last one stays, as far as there is room.
             let before = i.bytes();
             i.shorten();
             let same = i.bytes() == before;
             self.bytes += i.bytes();
             self.lines += i.lines;
             self.items.push_front(i);
-            if same {
+            if same && self.items.len() > 1 {
+                // It cannot be shortened.
+                let i = self.items.pop_front();
+                i.into_iter().for_each(|i| (self.bytes, self.lines) = (self.bytes - i.bytes(), self.lines - i.lines));
+            } else if same {
                 return;
             }
         }
@@ -322,6 +329,17 @@ mod tests {
         assert_eq!((t.items.len(), t.cut), (2, true));
         t.clear();
         assert!(t.at(80, 81, Lang::En).is_none() && t.bytes == 0 && t.lines == 0);
+    }
+
+    #[test]
+    fn of_a_long_answer_the_end_stays_when_others_follow() {
+        let (mut t, mut m) = (Transcript::default(), Markdown::new(80));
+        answer(&mut t, &mut m, &(0..ROWS - 100).map(|n| format!("- {n}\n")).collect::<String>());
+        t.end(&m);
+        (0..150).for_each(|n| say(&mut t, &format!("later {n}")));
+        let s = text(&t, 80);
+        assert!(s.contains(&format!("{}\nlater 0\n", ROWS - 101)) && s.ends_with("later 149"));
+        assert!(s.lines().count() > ROWS / 2 && t.lines <= ROWS && t.bytes <= BYTES);
     }
 
     #[test]

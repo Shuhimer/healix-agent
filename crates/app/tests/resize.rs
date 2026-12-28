@@ -199,6 +199,10 @@ fn equal(a: &Flow, b: &Flow, what: &str) {
 
 const REPORT: &str = "## 비교 결과\n\n아래 표는 세 가지 방식을 비교한 것입니다. 이 문단은 폭이 바뀔 때 단어 단위로 다시 접히는지 보려고 일부러 길게 썼고 화면 폭보다 깁니다.\n\n| 항목 | 설명 | 상태 |\n| --- | --- | --- |\n| 세션 복구 | 데몬이 다시 시작해도 이어짐 | 완료 |\n| 원격 연결 | SSH 터널로 다른 호스트에 연결 | 진행 중 |\n| Dashboard | one view over many daemons | done |\n\n- 첫 번째 항목은 목록이며 들여쓰기가 유지되어야 하므로 조금 길게 써 두었습니다 정말로\n\n```\nfn main() { println!(\"a line of code that is long enough to be wrapped by a narrow terminal\"); }\n```\nend of report";
 const RULE: &str = "────────";
+/// The head of a table begins with the same line, but has crossings.
+fn is_frame(l: &str) -> bool {
+    l.starts_with(RULE) && l.trim_end().chars().all(|c| c == '─')
+}
 
 fn env(extra: &str) -> Env {
     let e = Env::with(extra);
@@ -315,7 +319,7 @@ fn a_fast_drag_leaves_nothing_behind() {
     drag(&a);
     a.resize(47, 30);
     drop(b);
-    a.wait_until("no more than one input", |s| s.lines().filter(|l| l.starts_with(RULE)).count() == 2);
+    a.wait_until("no more than one input", |s| s.lines().filter(|l| is_frame(l)).count() == 2);
     assert_eq!(a.text().matches("비교 결과").count(), 1);
 }
 

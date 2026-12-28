@@ -399,6 +399,38 @@ pub fn utf8_console() {
     }
 }
 
+/// The terminal that keys are read from: standard input, or else the one that
+/// controls the process.
+#[derive(Clone, Copy)]
+pub struct KeyTerminal {
+    #[cfg(unix)]
+    input: bool,
+}
+
+impl KeyTerminal {
+    pub fn now() -> Self {
+        Self {
+            #[cfg(unix)]
+            input: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        }
+    }
+
+    /// Whether it was closed. Reading from it gives nothing without end then.
+    /// Windows ends the process by itself.
+    pub fn is_gone(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if self.input {
+                !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            } else {
+                std::fs::File::open("/dev/tty").is_err()
+            }
+        }
+        #[cfg(windows)]
+        false
+    }
+}
+
 /// Completes when the OS asks the process to end.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
