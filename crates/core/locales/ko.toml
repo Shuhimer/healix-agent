@@ -2500,6 +2500,7 @@
 "browser.code" = "일회용 코드"
 "browser.enter" = "로그인"
 "browser.invalid" = "코드가 만료되었거나 거부됐습니다. 새 코드를 발급하세요."
+"browser.ended" = "로그아웃되었습니다. 새 코드로 로그인하세요."
 "browser.new" = "새 세션"
 "browser.search" = "세션 찾기"
 "browser.sessions" = "세션"

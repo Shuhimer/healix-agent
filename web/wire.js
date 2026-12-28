@@ -4,12 +4,16 @@
 /** @typedef {import('./proto').Event} SessionEvent */
 /** @typedef {import('./proto').Hello} Hello */
 export class Wire {
-  /** @param {(event:SessionEvent, sub:string)=>void} receive
+  /** @param {string} key what the login returned; the cookie alone opens nothing
+   * @param {(event:SessionEvent, sub:string)=>void} receive
    * @param {()=>void} lost */
-  constructor(receive, lost) {
+  constructor(key, receive, lost) {
     this.seq = 0;
     this.socket = new WebSocket(
       (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws",
+      // A browser cannot set another header here. The server answers with the
+      // first one only.
+      ["healix", "healix.key." + key],
     );
     this.pending = new Map();
     this.ready = new Promise((resolve, reject) => {

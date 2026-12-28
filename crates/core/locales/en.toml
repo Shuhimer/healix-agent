@@ -2500,6 +2500,7 @@
 "browser.code" = "One-time code"
 "browser.enter" = "Sign in"
 "browser.invalid" = "The code expired or was refused. Request a new code."
+"browser.ended" = "You are signed out. Sign in with a new code."
 "browser.new" = "New session"
 "browser.search" = "Find a session"
 "browser.sessions" = "Sessions"
