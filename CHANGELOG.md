@@ -57,8 +57,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Changing the width of the terminal no longer leaves lines of the input frame, empty rows and broken tables behind.
-- An approval cannot be answered before it has been drawn.
-- On Linux and macOS a key pressed at the moment when the size of the terminal changes no longer waits for the next key.
+- Nothing can be approved before the request has been drawn. Esc still denies it at once.
+- On Unix a key pressed at the moment when the size of the terminal changes no longer waits for the next key.
 - `healix` ends when its terminal is closed. The conversation, its lists and the dashboard went on without a terminal, used a
   whole processor and did not react to `SIGTERM` (seen on Linux). Work in a daemon goes on as before.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.

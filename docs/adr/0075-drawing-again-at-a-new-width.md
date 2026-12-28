@@ -20,8 +20,8 @@ has seen, are made once and not when it is drawn again.
 It belongs to the terminal and not to one conversation. A visit to a list, the dashboard or another session keeps it,
 and a width that changed meanwhile counts on return. `/clear` empties it.
 
-It is bounded to 2 MiB and 5,000 lines, and at most 5,000 rows are drawn. The oldest go first, and a line says that
-the start is left out. It is in memory only and holds what the terminal was given: text that is redacted by the daemon
+It is bounded to 2 MiB and 5,000 lines, and at most 5,000 rows are drawn. The oldest go first, of a long answer its
+beginning, and a line says that the start is left out. It is in memory only and holds what the terminal was given: text that is redacted by the daemon
 and cleaned when it is laid out.
 
 **A new width draws everything again.** In one synchronized update the screen and the scrollback are cleared (`2J`, `3J`,
@@ -29,7 +29,7 @@ and cleaned when it is laid out.
 Ctrl+L does the same. If only the height changed, only the live area is drawn.
 
 **Nothing is drawn while the size changes**, until 100 ms have passed without another change. Keys and events are
-taken as always. A list that asks for a decision accepts none before it has been drawn for the usual moment, so nobody approves
+taken as always. A list that asks for a decision accepts no approval before it has been drawn for the usual moment, so nobody approves
 what could not be seen. crossterm reads the terminal with its feature `use-dev-tty`: its usual way loses sight of a key that comes
 together with the signal for a new size, until another key is pressed. The size is also compared before each draw, for terminals that do not tell of a change.
 
@@ -53,6 +53,9 @@ output of the shell for nothing.
 
 Output that was in the terminal before `healix` started is gone after the first change of the width or Ctrl+L. Somebody
 who has scrolled up is taken to the end.
+
+A terminal that knows no `3J` keeps its scrollback, so every new width adds the conversation to it once more. `keep` is
+meant for such terminals. Which ones they are was not tried.
 
 With `keep`, rows of the old input or empty rows can remain in terminals such as xterm.js.
 

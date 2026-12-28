@@ -1960,6 +1960,7 @@
       "The terminals are models: alacritty_terminal in the tests, xterm.js and tmux by hand. Nobody has looked at Windows Terminal, iTerm2 or macOS Terminal",
       "The tests of the width run on Unix only. ConPTY was not tried",
       "With keep, rows of the old input can remain, as seen in xterm.js",
+      "In a terminal that does not clear its scrollback on request, redraw adds the conversation once more with each new width",
       "What an editor, a sign-in or another program prints between two visits is not drawn again"
     ],
     "evidence": [
