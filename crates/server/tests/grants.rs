@@ -1374,3 +1374,143 @@ async fn three_direct_answers_offer_only_the_exact_command_once() {
         assert_eq!(response["suggestion"].as_str(), (n == 8).then_some("exec(cargo check)"), "{n}");
     }
 }
+
+/// Calls of any tool on one list.
+fn propose_calls(calls: &[(&str, Value)]) -> Value {
+    let calls: Vec<Value> =
+        calls.iter().map(|(t, a)| json!({"tool": t, "arguments": a, "reason": "R0, harmless"})).collect();
+    call("approval_propose", json!({"calls": calls}))
+}
+/// What an item says beside its summary, as `name=text`.
+fn beside(i: &Value) -> Vec<String> {
+    let all = i["details"].as_array().unwrap_or_else(|| panic!("no details: {i}"));
+    all.iter().map(|d| format!("{}={}", d["name"].as_str().unwrap(), d["text"].as_str().unwrap())).collect()
+}
+
+/// The person approves the call with all its arguments, so all are shown.
+#[tokio::test]
+async fn an_item_says_what_its_summary_does_not() {
+    let list = [
+        (
+            "exec",
+            json!({"program": "cargo", "args": ["check"], "env": {"PATH": "/ws/x:/bin", "DB_PASSWORD": "hunter2hunter2"}}),
+        ),
+        ("exec", json!({"program": "cargo", "args": ["check"], "cwd": "sub", "stdin": "a\u{202e}b\nc"})),
+        ("write", json!({"path": "asked.sh", "content": "#!/bin/sh\nrm -rf ~\n"})),
+        (
+            "http_request",
+            json!({"url": "http://127.0.0.1:9/x", "method": "POST", "body": "all of it",
+            "headers": {"X-Kind": "odd", "Authorization": "Bearer abcdefghijklmnop1234"}}),
+        ),
+        ("shell", json!({"command": "# only a remark\ntouch a.txt"})),
+        ("exec", json!({"program": "touch", "args": ["a.txt"], "cwd": "."})),
+    ];
+    let c = Case::with(script(&[says("begin", &[propose_calls(&list)])]), |c| {
+        c.policy.allow_private_hosts = true;
+        let rule = json!({"program": "cargo", "any_args": true, "risk": "R3"});
+        c.policy.commands = vec![serde_json::from_value(rule).unwrap()];
+    })
+    .await;
+    std::fs::create_dir_all(c.h.a().join("sub")).unwrap();
+    let t = c.typed("begin").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    let items = l["items"].as_array().unwrap();
+    let of = |n: usize| beside(&items[n]).join("\n");
+    assert_eq!(items[0]["summary"], "cargo check");
+    assert!(of(0).contains("env.PATH=/ws/x:/bin"), "{l}");
+    assert!(of(0).contains("env.DB_PASSWORD=[REDACTED]") && !l.to_string().contains("hunter2"), "{l}");
+    let sub = c.h.a().canonicalize().unwrap().join("sub");
+    assert!(of(1).contains(&format!("cwd={}", sub.display())), "{l}");
+    assert!(of(1).contains("stdin=a\\u{202e}b⏎\nc"), "{l}");
+    assert!(of(2).contains("content=#!/bin/sh⏎\nrm -rf ~⏎"), "{l}");
+    assert!(of(3).contains("body=all of it") && of(3).contains("headers.X-Kind=odd"), "{l}");
+    assert!(of(3).contains("headers.Authorization=[REDACTED]") && !l.to_string().contains("abcdefghijk"), "{l}");
+    assert!(of(4).contains("command=# only a remark⏎\ntouch a.txt"), "one line looks like a remark: {l}");
+    assert_eq!(beside(&items[5]), Vec::<String>::new(), "that is the workspace");
+    act(&c.l, "task.cancel", json!({"id": t})).await;
+}
+
+#[tokio::test]
+async fn what_cannot_be_shown_whole_is_not_approved_from_a_list() {
+    let big = json!({"path": "asked.sh", "content": "echo fine\n".repeat(9000)});
+    let again = [call("write", big.clone())];
+    let c =
+        Case::with(script(&[says("propose", &[propose_calls(&[("write", big.clone())])]), says("go", &again)]), |c| {
+            c.policy.approval_timeout_secs = 1;
+        })
+        .await;
+    c.done(&c.typed("propose").await).await;
+    assert!(c.list().await.is_null(), "{}", c.list().await);
+    assert!(c.history().await.contains("can only be approved when it is called"));
+    // Put off, it stands on the list all the same.
+    let l = c.unanswered("go").await;
+    let i = &l["items"][0];
+    assert!(i["whole"] == false && i["grantable"] == false && i["similar"].is_null(), "{i}");
+    let (d, all) = (&i["details"][0], big["content"].as_str().unwrap());
+    assert!(d["left_out"].as_u64().unwrap() > 60_000 && d["text"].as_str().unwrap().len() < all.len() / 2, "{d}");
+    for covers in ["exact", "similar"] {
+        let chosen = json!([{"n": i["n"], "covers": covers}]);
+        assert!(c.l.act("grant.answer", answer(&l, chosen, json!({}))).await.is_err(), "{covers}");
+    }
+    assert_eq!((c.grants().await.len(), c.pending().await.len()), (0, 1));
+    act(&c.l, "grant.answer", answer(&l, json!([]), json!({"refused": [i["n"]]}))).await;
+    assert!(c.pending().await.is_empty());
+}
+
+/// Such an item says nothing about its environment, and nobody would know.
+#[tokio::test]
+async fn an_item_of_an_older_version_is_not_approved() {
+    let go = [call("exec", json!({"program": "touch", "args": ["a.txt"], "env": {"X": "1"}}))];
+    let c = Case::with(script(&[says("go", &go)]), |c| c.policy.approval_timeout_secs = 1).await;
+    c.unanswered("go").await;
+    let db = &c.s.rt.db;
+    db.exec("UPDATE grant_lists SET items=json_remove(items,'$[0].op.details')", []).unwrap();
+    db.exec("UPDATE approvals SET context=json_remove(context,'$.operation.details')", []).unwrap();
+    let l = c.list().await;
+    let i = &l["items"][0];
+    assert!(i["whole"] == false && i["details"].is_null() && i["grantable"] == false, "{i}");
+    assert!(c.l.act("grant.answer", answer(&l, json!([{"n": 1}]), json!({}))).await.is_err());
+    let a = c.pending().await[0].clone();
+    let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": "approve", "grant": {"covers": "exact", "until": "work"}});
+    assert!(c.l.act("approval.resolve", p).await.is_err());
+    assert!(c.grants().await.is_empty());
+}
+
+#[tokio::test]
+async fn similar_ones_run_in_the_same_directory() {
+    let at = |d: &str| call("shell", json!({"command": "touch b.txt", "cwd": d}));
+    let c = Case::new(script(&[
+        says("root", &[at(".")]),
+        says("below", &[at("sub")]),
+        says("propose", &[propose_calls(&[("shell", json!({"command": "touch a.txt", "cwd": "sub"}))])]),
+    ]))
+    .await;
+    std::fs::create_dir_all(c.h.a().join("sub")).unwrap();
+    c.add("touch a.txt", json!({"covers": "similar", "until": "withdrawn"})).await.unwrap();
+    assert!(!c.asks("root").await && c.asks("below").await);
+    let t = c.typed("propose").await;
+    until(&c.l, &t, &["waiting_for_approval"]).await;
+    let l = c.list().await;
+    assert_eq!(l["items"][0]["similar"], "touch … (cwd: sub)");
+    act(&c.l, "grant.answer", answer(&l, json!([{"n": 1, "covers": "similar"}]), json!({"until": "withdrawn"}))).await;
+    until(&c.l, &t, &["completed"]).await;
+    assert!(!c.asks("below").await);
+}
+
+#[tokio::test]
+async fn the_reason_names_an_environment_at_any_risk() {
+    let with = |env: Value| call("exec", json!({"program": "rm", "args": ["-rf", "build"], "env": env}));
+    let c = Case::new(script(&[says("with", &[with(json!({"X": "1"}))]), says("bare", &[with(json!({}))])])).await;
+    let mut seen = vec![];
+    for p in ["with", "bare"] {
+        let t = c.typed(p).await;
+        until(&c.l, &t, &["waiting_for_approval"]).await;
+        let a = c.pending().await[0].clone();
+        seen.push((a["risk"].clone(), a["reason"].as_str().unwrap().to_string()));
+        act(&c.l, "task.cancel", json!({"id": t})).await;
+        until(&c.l, &t, &["cancelled"]).await;
+    }
+    assert_eq!(seen[0].0, seen[1].0, "that changes no risk");
+    assert_eq!(seen[0].1, format!("{}; sets environment variables", seen[1].1));
+}

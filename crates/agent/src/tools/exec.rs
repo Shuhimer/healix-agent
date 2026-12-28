@@ -205,12 +205,15 @@ fn exec_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     Assessment { commands, ..x }
 }
 
-/// Extra environment variables can change what a harmless program does.
+/// Extra environment variables can change what a harmless program does. What
+/// is asked about anyway says so too.
 fn with_env(a: &Value, v: (Risk, String)) -> (Risk, String) {
-    if has_env(a) && v.0 < Risk::R3 {
-        return (Risk::R3, "sets environment variables".into());
+    const WHY: &str = "sets environment variables";
+    match has_env(a) {
+        true if v.0 < Risk::R3 => (Risk::R3, WHY.into()),
+        true => (v.0, format!("{}; {WHY}", v.1)),
+        false => v,
     }
-    v
 }
 
 /// The input can name files as well.

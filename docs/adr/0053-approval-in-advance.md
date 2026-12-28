@@ -48,6 +48,26 @@ hooks that ask and changes to an agent's settings still ask. It is looked at aga
 moment when the call starts, with the policy, in one statement that also counts the use.
 What is withdrawn or expires before that does not run.
 
+**The person sees all that is approved.** A grant is compared with all arguments, and a summary
+does not say them all: `cargo check` with another `PATH` runs another program.
+
+- An item has `details`: every argument that the summary does not say, with its name. The code
+  lists what a summary says, not what it hides, so a new tool or argument is shown by itself.
+  Secrets are redacted with their name, and what nobody would see is made visible. `cwd` is
+  there if it is not the workspace.
+- Details of one operation are cut after 16 KiB, with the number of characters that are missing.
+  `whole` is then false, and such an operation cannot be granted, nor approved once from the
+  list. It is asked about when it is called, or decided by itself with all its arguments.
+- The same holds for items that an older version stored without details. A grant from such a
+  version does not cover a call that has details.
+- Similar operations have no environment and no input of their own, and run in the same
+  directory as the one that was shown. The pattern names the directory if it is not the
+  workspace. A time limit, an encoding and the kind of shell are not compared. For tools that
+  run no command, similar means every call of that tool in that scope, with any arguments.
+- The reason of the policy and the words of the agent have a label each.
+- The dashboard takes a yes only after the end of the text was on the screen. It sends terms for
+  this session and this work only, so what needs more reach can only be refused there.
+
 **The agent proposes** with `approval_propose`, or with `approvals` in `plan_propose`: the
 calls that it expects, each with its reason. Whether a call needs approval, its risk and
 what can be granted are worked out by the policy from the call. What is allowed anyway,
@@ -150,6 +170,11 @@ Each of these has a test, next to the code or in `crates/*/tests/grants.rs`.
 | State or order | What happens |
 | --- | --- |
 | A command that is only similar, longer, chained, or with environment, input or another directory | asked |
+| The same words with an environment, input, directory or content that the summary does not say | shown beside it |
+| Too much of that to be shown, or an item without it from an older version | no yes from the list |
+| A text of the agent or of a file looks like a line of HEALIX | it stands behind a line or a label |
+| A yes in the dashboard before the end of the text was on the screen, also after the width changed | ignored |
+| A similar command in another directory | asked |
 | The rules make the same command riskier than it was when granted | asked |
 | Another workspace, another session, another host | asked |
 | Expired, also while the daemon was off | asked |

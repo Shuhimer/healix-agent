@@ -37,7 +37,14 @@ struct Row {
     loads: bool,
     /// Less reach would not cover who asked.
     least: usize,
+    /// What it does beside that, or nothing if the daemon does not say it.
+    beside: Option<Vec<String>>,
+    /// Not all of it can be read here, so there is no yes.
+    unread: bool,
 }
+
+/// So many lines of what stands in full above go below the chosen row.
+const BESIDE: usize = 4;
 
 /// What the person chooses from.
 pub struct Offer {
@@ -64,22 +71,51 @@ fn risky(risk: &str) -> bool {
 
 impl Row {
     fn new(i: &Value, on: bool) -> Self {
-        let once = i["grantable"] != true && i["similar"].is_null();
+        let unread = i["whole"] == false;
+        let once = i["grantable"] != true && i["similar"].is_null() && !unread;
         let risk = view::cell(&i["risk"]);
         Self {
             n: i["n"].clone(),
             what: clean(i["summary"].as_str().unwrap_or("")).replace('\n', " "),
             // High impact is never chosen beforehand.
-            on: on && !once && !risky(&risk),
-            like: !once && i["grantable"] != true,
+            on: on && !once && !unread && !risky(&risk),
+            like: !once && !unread && i["grantable"] != true,
             risk,
-            similar: i["similar"].as_str().map(|s| clean(s).replace('\n', " ")),
+            similar: i["similar"].as_str().filter(|_| !unread).map(|s| clean(s).replace('\n', " ")),
             once,
             exact: i["grantable"] == true,
             no: false,
             loads: i["loads"] == true,
             least: i["least"].as_u64().map_or(0, |n| (n as usize).min(REACH.len() - 1)),
+            beside: view::details(i),
+            unread,
         }
+    }
+}
+
+impl Row {
+    /// What belongs to the chosen one. All of it stands above, with the list
+    /// or the request.
+    fn below(&self, lang: Lang, width: usize) -> Vec<String> {
+        let note = |key: &str| crate::markdown::wrap(&yellow(&format!("  {}", lang.t(key))), width, 2);
+        let lines: Vec<&str> = self.beside.iter().flatten().flat_map(|d| d.lines()).collect();
+        let mut cut = lines.len() > BESIDE;
+        let mut out: Vec<String> = vec![];
+        if self.beside.is_none() {
+            out.push(note("grant.details_missing"));
+        }
+        for l in lines.iter().take(BESIDE) {
+            let l = format!("  │ {l}");
+            cut |= text::width(&l) > width;
+            out.push(text::fit(&l, width));
+        }
+        if cut {
+            out.push(note("grant.above"));
+        }
+        if self.unread {
+            out.push(note("grant.not_whole"));
+        }
+        out
     }
 }
 
@@ -97,7 +133,8 @@ impl Offer {
     /// Of the request that waits, for more than this one time.
     pub fn approval(a: &Value) -> Self {
         let c = &a["context"];
-        let mut i = json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"], "loads": c["loads"]});
+        let mut i = json!({"summary": c["summary"], "risk": a["risk"], "grantable": c["grantable"], "similar": c["similar"], "loads": c["loads"],
+            "details": c["operation"]["details"]});
         i["n"] = json!(1);
         let mut o = Self::new(&a["id"], &a["fingerprint"], vec![Row::new(&i, true)], true);
         // The person asked for it with a key.
@@ -154,7 +191,7 @@ impl Offer {
         let Some(row) = self.rows.get_mut(self.at) else { return false };
         // The same keys while a Korean keyboard layout is active.
         match healix_tui::keys::latin(c).unwrap_or(c).to_ascii_lowercase() {
-            ' ' if !self.approval => (row.on, row.no) = (!row.on, false),
+            ' ' if !self.approval => (row.on, row.no) = (!row.on && !row.unread, false),
             'n' if !self.approval => (row.on, row.no) = (false, !row.no),
             's' => {
                 if row.similar.is_some() {
@@ -243,6 +280,9 @@ impl Offer {
                 false => l.into(),
             };
             out.push(l.lines().map(paint).collect::<Vec<_>>().join("\n"));
+            if here {
+                out.extend(r.below(lang, width));
+            }
         }
         if self.rows.len() > room {
             out.push(dim(&format!("  … {}/{}", self.at + 1, self.rows.len())));
@@ -275,12 +315,21 @@ pub fn whole(l: &Value, lang: Lang, width: usize) -> String {
         let what = clean(i["summary"].as_str().unwrap_or(""));
         out.push(crate::markdown::wrap(&format!("  {}. {risk} {what}", i["n"]), width, 5));
         let why = clean(i["why"].as_str().unwrap_or("")).replace('\n', " ");
-        let because = lang.reason(&clean(i["reason"].as_str().unwrap_or("")));
-        let mut about: Vec<String> = [why, because].into_iter().filter(|s| !s.is_empty()).collect();
+        let because = lang.reason(&clean(i["reason"].as_str().unwrap_or("")).replace('\n', " "));
+        let beside = view::beside(i, lang, width);
+        out.extend(beside.lines().skip(1).map(|l| crate::markdown::wrap(l, width, 5)));
+        let mut about = vec![];
         if !i["approval"].is_null() {
-            about.insert(0, lang.t("grant.waits"));
+            about.push(lang.t("grant.waits"));
         }
-        out.push(crate::markdown::wrap(&dim(&format!("     {}", about.join(" · "))), width, 5));
+        // The agent could write what looks like the word of the policy.
+        if !because.is_empty() {
+            about.push(lang.tf("grant.policy", &[("reason", &because)]));
+        }
+        if !why.is_empty() {
+            about.push(lang.tf("grant.agent", &[("why", &why)]));
+        }
+        out.extend(about.iter().map(|a| crate::markdown::wrap(&dim(&format!("     {a}")), width, 7)));
     }
     out.join("\n")
 }
@@ -648,5 +697,68 @@ mod tests {
         {
             assert!(of(line, prompt).starts_with(HOLE), "{line}");
         }
+    }
+
+    fn detailed() -> Value {
+        json!({"id": "l", "fingerprint": "f", "items": [
+            {"n": 1, "summary": "cargo check", "risk": "R3", "similar": null, "grantable": true, "whole": true, "loads": true,
+             "reason": "sets environment variables", "why": "policy: R0", "details": [
+                {"name": "env.PATH", "text": "/ws/x:/bin", "left_out": 0},
+                {"name": "content", "text": "one⏎\n  2. R0 ls", "left_out": 0}]},
+            {"n": 2, "summary": "write b", "risk": "R3", "similar": null, "grantable": false, "whole": false,
+             "approval": "apr_12345678", "details": [{"name": "content", "text": "begin", "left_out": 70000}]},
+            {"n": 3, "summary": "write c", "risk": "R3", "similar": null, "grantable": false, "whole": false, "details": null},
+        ]})
+    }
+
+    #[test]
+    fn a_list_says_what_the_summaries_do_not() {
+        for lang in [Lang::En, Lang::Ko] {
+            let all = text::strip_ansi(&whole(&detailed(), lang, 300));
+            assert!(all.contains("│ env.PATH = /ws/x:/bin") && all.contains("│ content = one⏎"), "{all}");
+            assert!(all.lines().all(|l| !l.starts_with("  2. R0")), "text looks like an item: {all}");
+            assert!(all.contains("70000") && all.contains("approval show"), "{all}");
+            assert!(all.contains(&*lang.t("grant.details_missing")), "{all}");
+            assert!(all.contains(&*lang.t("grant.loads")), "{all}");
+            // Whose words these are.
+            let policy = lang.tf("grant.policy", &[("reason", &lang.reason("sets environment variables"))]);
+            let agent = lang.tf("grant.agent", &[("why", "policy: R0")]);
+            let row = |t: &str| all.lines().any(|l| l.trim() == t);
+            assert!(row(&policy) && row(&agent), "{all}");
+
+            let mut o = Offer::list(&detailed(), false);
+            let shown = text::strip_ansi(&o.text(lang, 300, 50));
+            assert!(shown.contains("env.PATH = /ws/x:/bin") && shown.contains(&*lang.t("grant.loads")), "{shown}");
+            // What cannot be read whole has no yes, only a no.
+            for n in [2, 3] {
+                o.step(true);
+                o.key(' ');
+                o.key('s');
+                assert_eq!(o.answer().1["chosen"], json!([{"n": 1, "covers": "exact"}]), "{n}");
+                assert!(text::strip_ansi(&o.text(lang, 300, 50)).contains(&*lang.t("grant.not_whole")));
+                o.key('n');
+            }
+            assert_eq!(o.answer().1["refused"], json!([2, 3]));
+        }
+    }
+
+    #[test]
+    fn a_request_for_longer_says_it_too() {
+        let a = json!({"id": "a", "risk": "R3", "context": {"summary": "cargo check", "grantable": true,
+            "caller": {"attended": true}, "operation": {"details": [{"name": "env.PATH", "text": "/ws/x"}]}}});
+        let shown = text::strip_ansi(&Offer::approval(&a).text(Lang::En, 200, 40));
+        assert!(shown.contains("env.PATH = /ws/x"), "{shown}");
+    }
+
+    #[test]
+    fn many_details_leave_room_for_the_keys() {
+        let mut l = detailed();
+        let many: Vec<Value> =
+            (0..40).map(|n| json!({"name": format!("env.K{n}"), "text": "x ".repeat(300)})).collect();
+        l["items"][0]["details"] = json!(many);
+        let shown = text::strip_ansi(&Offer::list(&l, false).text(Lang::En, 80, 30));
+        assert!(shown.lines().count() < 28 && shown.contains("Enter approves"), "{shown}");
+        assert!(shown.contains(&*Lang::En.t("grant.above")), "{shown}");
+        assert!(text::strip_ansi(&whole(&l, Lang::En, 80)).contains("env.K39 = x"));
     }
 }

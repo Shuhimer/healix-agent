@@ -84,6 +84,13 @@ out the risk of each operation itself and shows only those that would be asked a
 | Enter | approve what is chosen; the rest goes on waiting, or is asked about when it is called |
 | Esc | later; the work goes on, and `/grants` shows the list again |
 
+Below a command stands everything that belongs to it and that its line does not say, such as
+environment variables, input, another directory, or the text of a file. `cargo check` with
+another `PATH` is not the same `cargo check`. Secrets are shown as `[REDACTED]` with their name.
+What is too long for a list cannot be approved there; you are asked when it is called. Similar
+ones run in the same directory, without variables or input of their own. "policy" is the
+judgement of HEALIX, "the agent says" is only what the agent wrote.
+
 Operations of high impact (R4) are never chosen beforehand and only hold for exactly that
 command, without patterns such as `*`. If a file that a command names has changed, you are
 asked again. Commands such as `terraform apply` read more files by themselves; a line warns
@@ -719,7 +726,9 @@ The installers set it up. Otherwise:
 Select a row and press Ctrl+G to see proposals and current grants on that
 host. Select one item, review its command and scope, then confirm approval,
 refusal or withdrawal. The default does nothing. Reopen after a connection
-or list change. Older daemons may require chat for decisions.
+or list change. A yes counts only after you have paged to the end of the text (PgDn). What
+a subagent or a schedule asked for can only be refused here; approve it in the
+conversation with `/grants`. Older daemons may require chat for decisions.
 
 After you approve the exact same supported Cargo command three times in
 local chat, you may see a suggested rule. Ignore it to decline. Only typing

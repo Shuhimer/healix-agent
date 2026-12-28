@@ -1014,6 +1014,8 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
     let open = |f: &mut Frame, title: String, w: u16, h: u16| {
         let r = centered(area, w, h);
         Clear.render(r, f.buffer_mut());
+        // Between the corners, with a blank on each side.
+        let title = text::fit(&title, usize::from(r.width.saturating_sub(4)));
         let b = look.block(title, true);
         let i = b.inner(r);
         b.render(r, f.buffer_mut());
@@ -1072,14 +1074,38 @@ fn modal(f: &mut Frame, ui: &mut Ui, look: &Look, area: Rect) {
                 put(f.buffer_mut(), i.x + 2, i.y + 2 + n as u16, i.width - 2, &ui.t(k), on(n == *choice));
             }
         }
-        Modal::Confirm { title, lines, word, input, yes, scroll, .. } => {
+        Modal::Confirm { title, lines, word, input, yes, scroll, read, .. } => {
             let width = usize::from(area.width.min(74).saturating_sub(6)).max(1);
-            let rows: Vec<Text> = lines.iter().flat_map(|l| wrap(&clean(l), width)).map(Text::from).collect();
+            // What others wrote keeps its line on every row, so that it never looks like words of ours.
+            let quoted = |l: &str| {
+                let bar = look.pick("│ ", "| ");
+                let part = |l: &str| wrap(&clean(l), width.saturating_sub(2).max(1));
+                l.lines().flat_map(part).map(|l| Text::from(format!("{bar}{l}"))).collect::<Vec<_>>()
+            };
+            let rows: Vec<Text> = lines
+                .iter()
+                .flat_map(|l| match l.strip_prefix(crate::app::QUOTE) {
+                    Some(l) => quoted(l),
+                    None => wrap(&clean(l), width).into_iter().map(Text::from).collect(),
+                })
+                .collect();
+            let total = rows.len();
             let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
             let i = open(f, format!("{title}?"), 74, count.saturating_add(6));
             let height = i.height.saturating_sub(2);
             *scroll = (*scroll).min(count.saturating_sub(height));
+            if let Some(r) = read
+                && !r.shown(width, usize::from(*scroll), usize::from(height), total)
+            {
+                *scroll = 0;
+                r.shown(width, 0, usize::from(height), total);
+            }
             Paragraph::new(rows).scroll((*scroll, 0)).render(Rect { height, ..i }, f.buffer_mut());
+            if total > usize::from(height) + usize::from(*scroll) {
+                let hint = if read.as_ref().is_some_and(|r| !r.all()) { "dash.read_on" } else { "dash.more_below" };
+                let s = format!("{} {}", look.pick("▼ …", "v ..."), ui.t(hint));
+                put(f.buffer_mut(), i.x, i.y + height, i.width, &s, color(Tone::Warn));
+            }
             let y = i.y + height + 1;
             match word {
                 Some(w) => typed(f, ui, look, i, y, w, input),

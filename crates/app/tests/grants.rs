@@ -253,3 +253,27 @@ fn what_is_left_waits_until_it_is_refused() {
     let r = e.json(&["grant", "report", "--session", "one"]);
     assert_eq!(r["not_done"][0]["status"], "denied");
 }
+
+/// `cargo check` with another PATH is not `cargo check`.
+#[test]
+fn what_a_command_is_given_beside_its_words_is_shown() {
+    let args = json!({"program": "touch", "args": ["a.txt"], "env": {"PATH": "/odd/place:/usr/bin:/bin"}});
+    let list = json!({"calls": [{"tool": "exec", "arguments": args, "reason": "policy: harmless"}]});
+    let steps = json!([
+        {"when": "begin", "step": 0, "tool_calls": [{"name": "approval_propose", "arguments": list}]},
+        {"text": "Done."}
+    ]);
+    let e = env(steps, "");
+    e.run(&["run", "begin"]);
+    let shown = e.ok(&["grant", "list"]);
+    assert!(shown.contains("│ env.PATH = /odd/place:/usr/bin:/bin"), "{shown}");
+    let t = open(&e);
+    t.wait("asks before changes");
+    t.line("begin");
+    let s = t.wait("Approve in advance?");
+    assert_eq!(s.matches("│ env.PATH = /odd/place:/usr/bin:/bin").count(), 2, "with the list and with the row: {s}");
+    assert!(
+        s.contains("read-only; sets environment variables") && s.contains("the agent says: policy: harmless"),
+        "{s}"
+    );
+}

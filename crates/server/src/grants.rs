@@ -336,8 +336,10 @@ impl Server {
             let covers = c["covers"].as_str().unwrap_or("exact");
             // Everything is looked at before anything is granted.
             let once = i["once"] == true || !op.grantable() && op.similar().is_none();
-            let ok = once && i["approval"].is_string()
-                || !once
+            // Not even once, if the person cannot have seen all of it.
+            let ok = op.whole() && once && i["approval"].is_string()
+                || op.whole()
+                    && !once
                     && match covers {
                         "exact" => op.grantable(),
                         "similar" => op.similar().is_some(),

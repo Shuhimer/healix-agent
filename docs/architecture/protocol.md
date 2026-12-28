@@ -156,7 +156,10 @@ A list of operations that need approval comes as the event `grants.proposed`, as
 `approval_list` in `session.attach`, and in `waiting` of `grant.list`: `id`, `fingerprint` and
 `items` with `n`, `summary`, `risk`, `reason`, `why` (what the agent says), `similar`,
 `grantable`, `least` (0 to 2: the least `reach` that covers who asked), and `approval` if a
-request waits for it. A session has one open list, which
+request waits for it. `details` has what the summary does not say: `name` and `text` of each such
+argument, and `left_out`, the characters that are missing at its end. It is null for an item of
+an older version. If `whole` is false, something is missing, and the item can only be refused.
+`grant.check` has both too. A client shows them; without `details` it says that they are missing. A session has one open list, which
 grows. `grant.answer` repeats `id` and `fingerprint` with `chosen` (each `n` and `covers`)
 and the terms, and with `refused` (each `n`) what is refused. Requests that are in neither stay
 open on the same list, which gets a new fingerprint and comes as `grants.proposed` with `rest`.
