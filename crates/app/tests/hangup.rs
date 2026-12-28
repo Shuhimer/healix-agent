@@ -4,8 +4,16 @@ mod common;
 use common::*;
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
+
+/// One test after the other. A new terminal is for a moment inherited by every
+/// program that starts, and it is not closed while a daemon of another test
+/// has it.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Type `keys`, wait until `seen` is written, and close the terminal as a
 /// window does. `None` if the program still runs a good while later.
@@ -71,6 +79,13 @@ fn end_at(e: &Env, args: &[&str], ready: &str, keys: &str, seen: &str, told: boo
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // What it does instead, for whoever reads the log.
+    let id = child.0.process_id().unwrap().to_string();
+    for (program, args) in [("ps", vec!["-o", "pid,stat,command", "-p", &id]), ("sample", vec![&id, "1"])] {
+        if let Ok(o) = std::process::Command::new(program).args(args).output() {
+            println!("{}", String::from_utf8_lossy(&o.stdout));
+        }
+    }
     None
 }
 
@@ -84,6 +99,7 @@ impl Drop for Killed {
 
 #[test]
 fn a_chat_ends_with_its_terminal() {
+    let _alone = alone();
     let e = Env::new();
     assert!(close_at(&e, &[], "/help", "", "/help").is_some(), "the chat still runs");
 }
@@ -91,6 +107,7 @@ fn a_chat_ends_with_its_terminal() {
 /// While the model answers, and the work is in the daemon and goes on.
 #[test]
 fn work_in_the_daemon_goes_on_without_the_terminal() {
+    let _alone = alone();
     let e = Env::new();
     e.daemon();
     assert!(close_at(&e, &[], "/help", "slow", "Working").is_some(), "the chat still runs");
@@ -101,6 +118,7 @@ fn work_in_the_daemon_goes_on_without_the_terminal() {
 
 #[test]
 fn being_told_of_the_end_is_enough() {
+    let _alone = alone();
     let e = Env::new();
     assert!(end_at(&e, &[], "/help", "", "/help", true).is_some(), "the chat still runs");
     let model = end_at(&e, &[], "/help", "/model", "Tab asks the services", true);
@@ -109,12 +127,14 @@ fn being_told_of_the_end_is_enough() {
 
 #[test]
 fn a_list_in_the_chat_ends_with_the_terminal() {
+    let _alone = alone();
     let e = Env::new();
     assert!(close_at(&e, &[], "/help", "/model", "Tab asks the services").is_some(), "the list of models still runs");
 }
 
 #[test]
 fn the_list_of_sessions_ends_with_the_terminal() {
+    let _alone = alone();
     let e = Env::new();
     e.daemon().ok(&["run", "hello"]);
     assert!(
@@ -125,6 +145,7 @@ fn the_list_of_sessions_ends_with_the_terminal() {
 
 #[test]
 fn the_dashboard_ends_with_its_terminal() {
+    let _alone = alone();
     let e = Env::new();
     e.daemon();
     assert!(close_at(&e, &["dashboard"], "HEALIX", "", "HEALIX").is_some(), "the dashboard still runs");
