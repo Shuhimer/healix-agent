@@ -1,4 +1,5 @@
 //! First-run setup.
+use crate::chat::transcript::warn;
 use crate::cli::Init;
 use crate::connect::{App, Exit, exit};
 use crate::import;
@@ -153,7 +154,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
                         Some(k) => match secret::validate_key(&k) {
                             Ok(()) => Some(k),
                             Err(e) => {
-                                eprintln!("{}", yellow(&e.to_string()));
+                                warn(yellow(&e.to_string()));
                                 continue;
                             }
                         },
@@ -172,7 +173,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             p["models"] = json!([m]);
             return Ok(Some((p, m.clone())));
         }
-        eprintln!("{}", dim(&lang.tf("init.asking", &[("service", title)])));
+        warn(dim(&lang.tf("init.asking", &[("service", title)])));
         let names = async {
             let cfg: ProviderConfig = serde_json::from_value(p.clone())?;
             let limit = std::time::Duration::from_secs(15);
@@ -197,7 +198,7 @@ async fn connect(lang: &Lang, title: &str, mut p: Value, var: &str, o: &Init) ->
             }
             Err(e) => {
                 let e = clean(&redact(&format!("{e:#}")));
-                eprintln!("{}", yellow(&lang.tf("init.no_models", &[("service", title), ("problem", &e)])));
+                warn(yellow(&lang.tf("init.no_models", &[("service", title), ("problem", &e)])));
                 let mut items = vec![Item::new(t("init.again"), ""), Item::new(t("init.model_name"), "")];
                 match wait(|| pick(&t("init.what_now"), &t("init.keys"), &mut items, 0, false))? {
                     Picked::These(i) if i[0] == 1 => wait(|| input(&t("init.model_name"), &t("init.back"), "", false))?,

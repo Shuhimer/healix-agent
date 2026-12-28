@@ -207,6 +207,7 @@
 "chat.help.memory_edit" = "change or remove a memory"
 "chat.was_queued" = "Queued behind the current task"
 "chat.standalone_leave" = "Work runs inside this program and stops when you leave. Leave again to confirm. A daemon would keep it running."
+"chat.start_left_out" = "… the start is left out here, the conversation still has it"
 "chat.background_needs_daemon" = "Without a daemon, background work stops when this program ends."
 "chat.permissions" = "levels: plan, read_only, interactive, accept_edits, supervised, autonomous · Shift+Tab switches"
 "chat.unknown_command" = "Unknown command /{command}. /help lists all commands."

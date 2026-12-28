@@ -1,5 +1,6 @@
 //! What stands under the input: chosen items, and above them the output of a
 //! program that the person configured (`statusLine`).
+use super::transcript::{say, warn};
 use super::{Chat, Msg, place};
 use crate::connect::{App, Kind};
 use crate::pick::{Item, Picked, arrange, wait};
@@ -464,13 +465,13 @@ impl Chat<'_> {
 /// `/statusline`: choose the items, or set the program.
 pub fn change(app: &App, what: &str) {
     if let Err(e) = wait(|| set(app, what)) {
-        eprintln!("{}", red(&view::clean(&view::error(&e))));
+        warn(red(&view::clean(&view::error(&e))));
     }
 }
 
 fn set(app: &App, what: &str) -> Result<()> {
     let t = |k: &str| app.lang.t(k);
-    let done = |k: &str| println!("{}", dim(&t(k)));
+    let done = |k: &str| say(dim(&t(k)));
     let program = |v: Value| app.edit_config(|doc| Ok(settings::set(doc, &["statusLine".into()], v)?));
     let items = |v: Value| app.edit_config(|doc| Ok(settings::set(doc, &settings::full_key("status_line.items"), v)?));
     match what {
@@ -488,13 +489,13 @@ fn set(app: &App, what: &str) -> Result<()> {
         }
         what => {
             let Some(command) = what.strip_prefix("command ").map(str::trim).filter(|c| !c.is_empty()) else {
-                println!("{}", yellow(&t("status.usage")));
+                say(yellow(&t("status.usage")));
                 return Ok(());
             };
             program(json!({"type": "command", "command": command}))?;
-            println!("{}", dim(&app.lang.tf("status.program", &[("command", &view::clean(command))])));
+            say(dim(&app.lang.tf("status.program", &[("command", &view::clean(command))])));
             if Config::load(&app.paths.config_file())?.shared.status_line.is_none() {
-                println!("{}", yellow(&t("status.no_hooks")));
+                say(yellow(&t("status.no_hooks")));
             }
             return Ok(());
         }
@@ -502,7 +503,7 @@ fn set(app: &App, what: &str) -> Result<()> {
     let now = StatusLine::new(app);
     if let Some(p) = &now.program {
         let command = view::clean(&p.setting.command);
-        println!("{}", dim(&app.lang.tf("status.program", &[("command", &command)])));
+        say(dim(&app.lang.tf("status.program", &[("command", &command)])));
     }
     // Chosen ones first, in their order.
     let mut names: Vec<&str> =

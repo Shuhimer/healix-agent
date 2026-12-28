@@ -1,6 +1,7 @@
 //! Commands that begin with a slash.
+use super::transcript::Source;
 use super::visit::{Edit, Outcome};
-use super::{Chat, FILE, HOOKS, Msg, context, copy, remember};
+use super::{Chat, FILE, HOOKS, Msg, context, copy, keys_text, remember};
 use crate::cli::{Op, Slash};
 use crate::connect::Kind;
 use crate::ops::{self, Out};
@@ -98,7 +99,18 @@ impl Chat<'_> {
             let write = |s: &str| {
                 let _ = tx.send(Msg::Print(s.into()));
             };
-            let out = Out { json: false, standalone_command: false, confirm: None, write: &write, place, lang };
+            let show = |s: Source| {
+                let _ = tx.send(Msg::Show(s));
+            };
+            let out = Out {
+                json: false,
+                standalone_command: false,
+                confirm: None,
+                write: &write,
+                show: Some(&show),
+                place,
+                lang,
+            };
             if let Err(e) = ops::exec(&link, op, local, &out).await {
                 write(&red(&view::clean(&view::error(&e))));
             }
@@ -117,8 +129,8 @@ impl Chat<'_> {
                     .iter()
                     .map(|(c, k)| format!("{}  {}", cyan(&text::pad(&c.replace(" or ", &or), w)), self.t(k)))
                     .collect();
-                let keys = self.keys_text(self.seen.width);
-                self.print(format!("{}\n\n{keys}", t.join("\n")));
+                let (t, lang) = (t.join("\n"), self.app.lang);
+                self.print(Source::laid(t.len(), move |w| format!("{t}\n\n{}", keys_text(lang, w))));
             }
             "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
             "detach" => return self.leave(Outcome::Detached),
@@ -129,7 +141,7 @@ impl Chat<'_> {
             "switch" | "attach" | "sessions" => return self.slash("session list"),
             "new" => return self.leave(Outcome::New(some(rest))),
             "clear" => return self.leave(Outcome::Clear),
-            "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v| view::session(&v)),
+            "session" if rest.is_empty() => self.query("session.get", json!({"session": me}), |v, _| view::session(v)),
             "rename" => self.call("session.update", ops::rename(&me, rest), |v| {
                 Some(dim(&format!("{} · {}", view::cell(&v["name"]), view::cell(&v["title"]))))
             }),
@@ -186,11 +198,11 @@ impl Chat<'_> {
             "foreground" | "fg" => {
                 let id = some(rest).or_else(|| self.running.as_ref().map(|r| r.0.clone()));
                 match id {
-                    Some(id) => self.query("task.get", json!({"id": id}), |v| view::task(&v)),
+                    Some(id) => self.query("task.get", json!({"id": id}), |v, _| view::task(v)),
                     None => self.print(dim(&self.t("chat.note.none"))),
                 }
             }
-            "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v| view::tasks(&v)),
+            "tasks" if rest.is_empty() => self.query("task.list", json!({"limit": 30}), |v, _| view::tasks(v)),
             "steps" if rest.is_empty() => self.print_steps(),
             "cancel" => match (rest, self.running.is_some()) {
                 ("", _) => self.call("session.interrupt", json!({"session": me}), {
@@ -264,8 +276,8 @@ impl Chat<'_> {
             }
             "permissions" | "permission" => self.update(json!({"session": me, "permission": rest.replace('-', "_")})),
             "context" => {
-                let (lang, cols) = (self.app.lang, crossterm::terminal::size().map_or(80, |s| usize::from(s.0)));
-                self.query("session.context", json!({"session": me}), move |v| context::show(lang, cols, &v))
+                let lang = self.app.lang;
+                self.query("session.context", json!({"session": me}), move |v, w| context::show(lang, w + 1, v))
             }
             "compact" if rest == "show" => return self.slash(&format!("session summary {me}")),
             "compact" if rest == "edit" => {
@@ -291,16 +303,14 @@ impl Chat<'_> {
             "agents" if rest.is_empty() => {
                 if self.need("instructions") {
                     let lang = self.app.lang;
-                    self.query("agent.definitions", json!({"session": me}), move |v| ops::definitions(lang, &v));
+                    self.query("agent.definitions", json!({"session": me}), move |v, _| ops::definitions(lang, v));
                 }
             }
             "memory" if matches!(rest, "" | "files") => {
                 if self.need("instructions") {
                     let (seen, lang) = (self.proposed.clone(), self.app.lang);
-                    self.query("instruction.list", json!({"session": me}), move |v| {
-                        remember(&seen, &v);
-                        ops::files(lang, &v)
-                    });
+                    let note = move |v: &Value| drop(remember(&seen, v));
+                    self.query_and("instruction.list", json!({"session": me}), note, move |v, _| ops::files(lang, v));
                 }
             }
             "memory" => match rest.split_once(char::is_whitespace).map(|(c, r)| (c, r.trim())) {
@@ -320,7 +330,7 @@ impl Chat<'_> {
                     match cmd {
                         "undo" => self.call("session.undo", me, show),
                         "redo" => self.call("session.redo", me, show),
-                        _ => self.query("session.changes", me, |v| ops::changes(&v, 400)),
+                        _ => self.query("session.changes", me, |v, _| ops::changes(v, 400)),
                     }
                 }
             }
@@ -338,12 +348,12 @@ impl Chat<'_> {
             "copy" => self.copy_answer(rest),
             "update" => return self.leave(Outcome::Update),
             "a2a" if rest.is_empty() => {
-                let t = crate::local::a2a_list(self.app).1;
-                self.print(t);
+                let v = crate::local::a2a_list(self.app).0;
+                self.print(Source::laid(v.to_string().len(), move |_| crate::local::a2a_table(&v)));
             }
             "mcp" => self.mcp(rest, line),
             "hooks" => self.hooks(rest, line),
-            "skills" => self.query("skill.list", json!({"session": me}), |v| {
+            "skills" => self.query("skill.list", json!({"session": me}), |v, _| {
                 view::list(
                     &v["skills"],
                     &[
@@ -357,8 +367,8 @@ impl Chat<'_> {
                 )
             }),
             "remotes" => {
-                let t = crate::local::remotes(self.app);
-                self.print(t);
+                let v = crate::local::remote_rows(self.app);
+                self.print(Source::laid(v.to_string().len(), move |_| crate::local::remote_table(&v)));
             }
             "config" => {
                 let t = serde_json::to_string_pretty(&self.app.effective()).unwrap_or_default();
@@ -399,13 +409,13 @@ impl Chat<'_> {
         match rest.split_once(char::is_whitespace).map_or((rest, ""), |(c, n)| (c, n.trim())) {
             ("", _) | ("list", "") => {
                 let seen = self.proposed.clone();
-                self.query("mcp.list", me, move |v| {
+                let note = move |v: &Value| {
                     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
                     for s in v.as_array().into_iter().flatten().filter(|s| !s["fingerprint"].is_null()) {
                         seen.insert(s["server"].as_str().unwrap_or("").into(), s["fingerprint"].clone());
                     }
-                    ops::mcp_list(&v)
-                });
+                };
+                self.query_and("mcp.list", me, note, |v, _| ops::mcp_list(v));
             }
             (c @ ("approve" | "deny"), name) if !name.is_empty() => {
                 let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
@@ -434,10 +444,10 @@ impl Chat<'_> {
         match rest {
             "" | "list" => {
                 let seen = self.proposed.clone();
-                self.query("hooks.list", json!({"session": self.id}), move |v| {
+                let note = move |v: &Value| {
                     seen.lock().unwrap_or_else(|e| e.into_inner()).insert(HOOKS.into(), v["project"].clone());
-                    ops::hooks_list(l, &v)
-                });
+                };
+                self.query_and("hooks.list", json!({"session": self.id}), note, move |v, _| ops::hooks_list(l, v));
             }
             "allow" | "forbid" => {
                 let seen = self.proposed.lock().unwrap_or_else(|e| e.into_inner()).get(HOOKS).cloned();

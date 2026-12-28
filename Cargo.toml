@@ -29,7 +29,9 @@ chrono-tz = "0.10"
 clap = { version = "4.6", features = ["derive", "env", "string"] }
 clap_complete = "4.6"
 croner = "3"
-crossterm = "0.29"
+# Without use-dev-tty a key that comes together with a change of the size is not
+# noticed before the next key.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 encoding_rs = "0.8"
 futures = "0.3"
 globset = "0.4"

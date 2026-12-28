@@ -105,7 +105,8 @@ impl Keys {
                     None => None,
                 };
                 if let Some(e) = e {
-                    // Several may have come at once.
+                    // Several may have come at once. On Unix this only knows of
+                    // some of them; the thread finds the others at once.
                     s.there = e.is_ok() && crossterm::event::poll(Duration::ZERO).unwrap_or(false);
                     self.shared.taken.notify_one();
                     return e;

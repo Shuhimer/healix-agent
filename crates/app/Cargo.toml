@@ -54,3 +54,5 @@ unicode-segmentation.workspace = true
 tempfile.workspace = true
 vt100 = "0.18.1"
 portable-pty = "0.9"
+# Breaks and joins rows when its width changes, which vt100 does not.
+alacritty_terminal = { version = "0.25.1", default-features = false }

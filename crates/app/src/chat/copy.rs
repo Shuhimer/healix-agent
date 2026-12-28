@@ -1,4 +1,5 @@
 //! `/copy`, and pictures from the clipboard in the input.
+use super::transcript::{say, warn};
 use super::{Chat, Msg, Outcome};
 use crate::connect::{App, Conn};
 use crate::pick::{Item, Picked, choose, wait};
@@ -498,7 +499,7 @@ fn blocks(s: &str) -> Vec<(String, String)> {
 /// Let the person choose the whole answer or one of its blocks, and copy it.
 pub async fn choose_part(app: &App, _: &Conn, answer: &str) {
     if let Err(e) = part(app, answer).await {
-        eprintln!("{}", red(&view::clean(&view::error(&e))));
+        warn(red(&view::clean(&view::error(&e))));
     }
 }
 
@@ -520,7 +521,7 @@ async fn part(app: &App, answer: &str) -> Result<()> {
     let r = clipboard::copy(what, &scrub(app)).await;
     clip::finish(&r);
     let m = clip::told(app.lang, &r, &label);
-    println!("{}", if r.is_ok() { dim(&m) } else { yellow(&m) });
+    say(if r.is_ok() { dim(&m) } else { yellow(&m) });
     Ok(())
 }
 

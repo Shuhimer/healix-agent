@@ -22,19 +22,20 @@ pub enum Reply {
 }
 
 /// Whether keys are meant for a list that has just appeared.
+#[derive(Default)]
 pub struct Arm {
-    shown: Instant,
+    /// When it was drawn first. Nothing is while the size of the terminal
+    /// changes, and nobody decides about what cannot be seen.
+    shown: Option<Instant>,
     armed: bool,
 }
-impl Default for Arm {
-    fn default() -> Self {
-        Self { shown: Instant::now(), armed: false }
-    }
-}
 impl Arm {
+    pub fn drawn(&mut self) {
+        self.shown.get_or_insert_with(Instant::now);
+    }
     /// `last` is when the key before came.
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
-        self.armed |= self.shown.elapsed() >= PAUSE && last.is_none_or(|t| t.elapsed() >= PAUSE);
+        self.armed |= self.shown.is_some_and(|t| t.elapsed() >= PAUSE) && last.is_none_or(|t| t.elapsed() >= PAUSE);
         self.armed
     }
 }
@@ -87,6 +88,9 @@ impl Choice {
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
         self.arm.meant(last)
     }
+    pub fn drawn(&mut self) {
+        self.arm.drawn();
+    }
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
         self.at = if down { (self.at + 1) % n } else { (self.at + n - 1) % n };
@@ -128,6 +132,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn nobody_decides_about_what_was_not_drawn() {
+        let mut a = Arm::default();
+        std::thread::sleep(PAUSE);
+        assert!(!a.meant(None));
+        a.drawn();
+        assert!(!a.meant(None), "it has just appeared");
+        std::thread::sleep(PAUSE);
+        a.drawn();
+        assert!(a.meant(None));
+    }
+
+    #[test]
     fn enter_alone_starts_nothing_dangerous() {
         let a = |risk: &str, remember: bool| {
             Choice::approval(&json!({"id": "x", "risk": risk, "context": {"rememberable": remember}}), |k| k.into())
@@ -160,7 +176,7 @@ mod tests {
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
         let mut c = Choice::question(&json!({"id": "q", "options": ["a", "b"]})).unwrap();
         assert!(!c.meant(ago(2000)), "it has only just appeared");
-        c.arm.shown = ago(2000).unwrap();
+        c.arm.shown = ago(2000);
         assert!(!c.meant(ago(100)), "keys keep coming");
         assert!(c.meant(ago(600)) && c.meant(ago(10)));
         assert!(Choice::question(&json!({"id": "q", "options": []})).is_none());

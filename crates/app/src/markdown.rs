@@ -54,6 +54,10 @@ impl Markdown {
         let rows = std::mem::take(&mut self.table);
         (!rows.is_empty()).then(|| table(&rows, self.width, self.whole))
     }
+    /// Whether something is held back.
+    pub fn waits(&self) -> bool {
+        !self.table.is_empty()
+    }
     /// How a line that is still being written looks so far.
     pub fn unfinished(&self, l: &str) -> String {
         if self.code.is_none() && l.trim_start().starts_with(['|', '`']) {

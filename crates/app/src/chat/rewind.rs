@@ -1,4 +1,5 @@
 //! Going back to an earlier prompt of a conversation.
+use super::transcript::{say, warn};
 use crate::connect::{App, Conn};
 use crate::pick::{Item, Picked, choose, wait};
 use crate::view::{self, dim, green, red, yellow};
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 /// Let the person choose a prompt and what goes back. Returns its text.
 pub async fn back(app: &App, conn: &Conn, session: &str) -> Option<String> {
     ask(app, conn, session).await.unwrap_or_else(|e| {
-        eprintln!("{}", red(&view::clean(&view::error(&e))));
+        warn(red(&view::clean(&view::error(&e))));
         None
     })
 }
@@ -20,7 +21,7 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
     let v = conn.link.get("session.points", json!({"session": session})).await?;
     let points = v["points"].as_array().cloned().unwrap_or_default();
     if points.is_empty() {
-        println!("{}", dim(&t("rewind.none")));
+        say(dim(&t("rewind.none")));
         return Ok(None);
     }
     let changed = |p: &Value| p["files"].as_u64().unwrap_or(0) > 0;
@@ -55,10 +56,10 @@ async fn ask(app: &App, conn: &Conn, session: &str) -> Result<Option<String>> {
             ways.push((false, true, Item::new(t("rewind.files"), count("rewind.put_back", &p["files"]))));
         }
         if ways.is_empty() {
-            println!("{}", yellow(&t("rewind.not_kept")));
+            say(yellow(&t("rewind.not_kept")));
             continue;
         }
-        println!("{}", dim(&t("rewind.not_undone")));
+        say(dim(&t("rewind.not_undone")));
         let title = app.lang.tf("rewind.what", &[("prompt", &view::cell(&p["prompt"]))]);
         let mut what: Vec<Item> = vec![];
         let mut flags = vec![];
@@ -103,23 +104,23 @@ async fn sure(
         };
         let outside = e.data["reason"] == "outside";
         let (title, yes) = if outside {
-            println!("{}", yellow(&t("undo.outside")));
+            say(yellow(&t("undo.outside")));
             for f in e.data["files"].as_array().into_iter().flatten() {
-                println!("  {}", view::cell(f));
+                say(format!("  {}", view::cell(f)));
             }
             ("undo.discard", "undo.discard_yes")
         } else {
-            println!("{}", yellow(&app.lang.tf("undo.unsettled", &[("why", &view::cell(&e.data["why"]))])));
+            say(yellow(&app.lang.tf("undo.unsettled", &[("why", &view::cell(&e.data["why"]))])));
             ("undo.leave", "undo.leave_yes")
         };
         let mut items = vec![Item::new(t("undo.no"), ""), Item::new(t(yes), "")];
         if wait(|| choose(&t(title), &t("init.keys"), &mut items))? != Picked::These(vec![1]) {
-            println!("{}", dim(&t("undo.kept")));
+            say(dim(&t("undo.kept")));
             return Ok(None);
         }
         if !outside {
             conn.link.act("session.leave_files", json!({"session": p["session"]})).await?;
-            println!("{}", yellow(&t("undo.left")));
+            say(yellow(&t("undo.left")));
             return Ok(None);
         }
         p["discard"] = e.data["files"].clone();
@@ -131,10 +132,10 @@ pub async fn again(app: &App, conn: &Conn, session: &str, method: &str, e: &RpcE
     match sure(app, conn, method, json!({"session": session}), Some(e.clone())).await {
         Ok(Some(v)) => {
             let head = app.lang.t(if method == "session.redo" { "chat.redone" } else { "chat.undone" });
-            println!("{}\n{}", green(&head), crate::ops::undone(&v));
+            say(format!("{}\n{}", green(&head), crate::ops::undone(&v)));
         }
         Ok(None) => {}
-        Err(e) => eprintln!("{}", red(&view::clean(&view::error(&e)))),
+        Err(e) => warn(red(&view::clean(&view::error(&e)))),
     }
 }
 

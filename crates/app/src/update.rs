@@ -4,6 +4,7 @@
 //! whether to install it. Its launcher does that after the program has ended,
 //! and then starts it again. What runs is never replaced under its feet, and
 //! the agent has no part in any of this.
+use crate::chat::transcript::warn;
 use crate::connect::{App, Exit, Kind, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
@@ -278,15 +279,15 @@ fn again() -> Vec<String> {
 async fn install(app: &App, v: &str, then: Vec<String>) -> Result<bool> {
     let args = [("version", v), ("program", brand::BIN_NAME)];
     let Some(npm) = Npm::here().filter(|n| n.global) else {
-        eprintln!("{}", view::yellow(&app.lang.tf("update.by_hand", &args)));
+        warn(view::yellow(&app.lang.tf("update.by_hand", &args)));
         return Ok(false);
     };
     if cfg!(windows) && app.daemon_running().await {
-        eprintln!("{}", view::yellow(&app.lang.tf("update.daemon_blocks", &args)));
+        warn(view::yellow(&app.lang.tf("update.daemon_blocks", &args)));
         return Ok(false);
     }
     npm.request(&json!({"version": v, "wait": true, "then": then}))?;
-    eprintln!("{}", app.lang.tf("update.installing", &args));
+    warn(app.lang.tf("update.installing", &args));
     Ok(true)
 }
 
@@ -299,7 +300,7 @@ pub async fn from_chat(app: &App, kind: &Kind, session: &str, readonly: bool) ->
     let npm = Npm::here().with_context(|| app.lang.tf("update.not_npm", &args))?;
     let latest = npm.latest().await?;
     let Some(v) = wanted(app, &latest) else {
-        eprintln!("{}", app.lang.tf("update.current", &args));
+        warn(app.lang.tf("update.current", &args));
         return Ok(false);
     };
     let mut then = home(app)?;

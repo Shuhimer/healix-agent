@@ -42,6 +42,7 @@ pub struct Config {
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub dashboard: DashboardConfig,
     pub status_line: StatusLineConfig,
+    pub ui: UiConfig,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub prices: BTreeMap<String, crate::cost::Price>,
     pub updates: UpdateConfig,
@@ -70,6 +71,7 @@ defaults!(Config {
     remotes: Default::default(),
     dashboard: Default::default(),
     status_line: Default::default(),
+    ui: Default::default(),
     prices: Default::default(),
     updates: Default::default(),
     shared: Default::default(),
@@ -115,6 +117,24 @@ pub struct StatusLineConfig {
 defaults!(StatusLineConfig {
     items: ["mode", "state", "model", "branch", "context", "work", "hints"].map(String::from).to_vec(),
 });
+
+/// How a conversation uses the terminal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// When the width of the terminal changes: `redraw` clears it with its
+    /// scrollback and shows the conversation at the new width, `keep` leaves
+    /// what was printed to the terminal.
+    pub on_resize: OnResize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnResize {
+    #[default]
+    Redraw,
+    Keep,
+}
+
 pub const STATUS_ITEMS: [&str; 13] = [
     "mode",
     "state",

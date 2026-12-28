@@ -201,7 +201,7 @@ impl Shell for Host<'_> {
                 Outcome::Switcher | Outcome::History => End::Switcher,
                 Outcome::Next => End::Next,
                 Outcome::Previous => End::Previous,
-                Outcome::Clear => match chat::clear(app, &conn, session, &Default::default()).await {
+                Outcome::Clear => match chat::clear(app, &conn, session, &Default::default(), &mut drafts).await {
                     Ok(id) => End::Switch(id),
                     Err(e) => End::Ended(format!("{e:#}")),
                 },

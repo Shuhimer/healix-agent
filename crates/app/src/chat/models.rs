@@ -1,4 +1,5 @@
 //! Choosing the model of a conversation.
+use super::transcript::{say, warn};
 use crate::connect::{App, Conn};
 use crate::pick::{Item, Picked, pick};
 use crate::view::{self, dim, red, yellow};
@@ -7,7 +8,7 @@ use serde_json::json;
 
 pub async fn choose(app: &App, conn: &Conn, session: &str) {
     if let Err(e) = list(app, conn, session).await {
-        eprintln!("{}", red(&view::clean(&view::error(&e))));
+        warn(red(&view::clean(&view::error(&e))));
     }
 }
 
@@ -17,7 +18,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
     let mut online = false;
     loop {
         if online {
-            eprintln!("{}", dim(&app.lang.t("model.asking")));
+            warn(dim(&app.lang.t("model.asking")));
         }
         let v = conn.link.get("model.list", json!({"online": online})).await?;
         // One model is no choice.
@@ -26,7 +27,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
             continue;
         }
         for p in v["problems"].as_array().into_iter().flatten() {
-            eprintln!("{}", yellow(&view::cell(p)));
+            warn(yellow(&view::cell(p)));
         }
         // The names come from the services.
         let all: Vec<String> = v["models"]
@@ -56,7 +57,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
             Picked::Nothing => return Ok(()),
             Picked::These(i) => {
                 let v = conn.link.act("session.update", json!({"session": session, "model": all[i[0]]})).await?;
-                println!("{}", dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
+                say(dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
                 return Ok(());
             }
         }
@@ -66,7 +67,7 @@ async fn list(app: &App, conn: &Conn, session: &str) -> Result<()> {
 /// Set up another service without leaving the conversation, and use it here.
 pub async fn login(app: &App, conn: &Conn, session: &str) {
     if let Err(e) = add(app, conn, session).await {
-        eprintln!("{}", red(&view::clean(&healix_core::redact::redact(&view::error(&e)))));
+        warn(red(&view::clean(&healix_core::redact::redact(&view::error(&e)))));
     }
 }
 
@@ -74,9 +75,9 @@ async fn add(app: &App, conn: &Conn, session: &str) -> Result<()> {
     let Some(model) = crate::init::add(app).await? else { return Ok(()) };
     let v = conn.link.act("provider.reload", json!({})).await?;
     for p in v["problems"].as_array().into_iter().flatten() {
-        eprintln!("{}", yellow(&view::cell(p)));
+        warn(yellow(&view::cell(p)));
     }
     let v = conn.link.act("session.update", json!({"session": session, "model": model})).await?;
-    println!("{}", dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
+    say(dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
     Ok(())
 }

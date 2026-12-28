@@ -1913,5 +1913,61 @@
       "Linux before the change: the new tests failed, those for read_only because agent_spawn did not know it",
       "Linux after the change: the tests of healix-providers, healix-agent, healix-server, healix-tui, healix-core and healix passed"
     ]
+  },
+  {
+    "id": "A-34",
+    "title": "A conversation fits the terminal after its width has changed",
+    "description": "PR 1 of 3: what was shown is kept as its source and drawn again at the new width. Tables that wrap their cells and lists on the alternate screen are separate changes.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "After a change of the width, screen and scrollback are those of the same conversation started at that width",
+      "This holds for fast changes, during an answer, a tool and an open approval, with a menu and long Korean text in the input, and after the dashboard or another session",
+      "Nothing is drawn until the size has stayed the same for 100 ms, while keys and events count",
+      "A change of the height alone does not clear the scrollback",
+      "What is kept is bounded, and a line says when the start is left out",
+      "healix.ui.on_resize keep never clears the scrollback",
+      "A request that was not drawn cannot be approved"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/resize.rs",
+      "crates/app/src/chat/transcript.rs",
+      "crates/app/src/chat/settle.rs",
+      "crates/app/src/chat/choice.rs::nobody_decides_about_what_was_not_drawn",
+      "crates/app/src/show.rs::a_result_is_cut_where_the_terminal_ends_now"
+    ],
+    "verify": [
+      "cargo xtask lint",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cargo test -p healix"
+    ],
+    "files": [
+      "crates/app/src/chat/transcript.rs",
+      "crates/app/src/chat/settle.rs",
+      "crates/app/src/chat/screen.rs",
+      "crates/app/src/chat/mod.rs",
+      "crates/app/src/events.rs",
+      "crates/app/src/show.rs",
+      "crates/core/src/config.rs",
+      "crates/tui/src/input.rs",
+      "docs/adr/0075-drawing-again-at-a-new-width.md"
+    ],
+    "limitations": [
+      "The terminals are models: alacritty_terminal in the tests, xterm.js and tmux by hand. Nobody has looked at Windows Terminal, iTerm2 or macOS Terminal",
+      "The tests of the width run on Unix only. ConPTY was not tried",
+      "With keep, rows of the old input can remain, as seen in xterm.js",
+      "What an editor, a sign-in or another program prints between two visits is not drawn again"
+    ],
+    "evidence": [
+      "Linux before the change: 17 of the 18 tests in resize.rs failed against the program built from da2ec48, two of them because it does not know healix.ui. The other one, about keys during a change, failed in 2 of 15 runs",
+      "Linux after the change: cargo test -p healix, -p healix-tui and -p healix-core passed; the test about keys passed 60 times in a row",
+      "xterm.js with node-pty on Linux: after a fast drag from 100 to 40 columns and back 15 lines of frames were there before the change, and the 2 of the input after it",
+      "The greatest transcript of 5,000 rows (0.5 MB of source) was laid out in 12 to 15 ms by the release build on 4 cores, 280 to 290 ms by the debug build",
+      "cargo xtask lint for Linux and for x86_64-pc-windows-gnu passed. The latter compiles only"
+    ]
   }
 ]

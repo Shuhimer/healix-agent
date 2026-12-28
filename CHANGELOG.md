@@ -27,9 +27,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The agent can start a subagent that only reads (`read_only` of `agent_spawn`). It and those below it cannot change files or
   systems, also after a restart, and nobody can raise their permission later. Subagents of older sessions that were created
   read-only count as such.
+- `healix.ui.on_resize` with `keep` leaves the scrollback of the terminal alone when its width changes.
 
 ### Changed
 
+- A conversation is drawn again as a whole when the width of the terminal changes: tables and paragraphs fit the new width.
+  This clears the scrollback, also of what the shell showed before `healix` started. Ctrl+L does the same.
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
 - Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
@@ -47,6 +50,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Changing the width of the terminal no longer leaves lines of the input frame, empty rows and broken tables behind.
+- An approval cannot be answered before it has been drawn.
+- On Linux and macOS a key pressed at the moment when the size of the terminal changes no longer waits for the next key.
 - A whole command line in `program` is refused with an explanation before anybody is asked about it.
 - A rule such as `Bash(python3:*)` also counts for a program of more than 4 KiB as an argument. Where a command still
   asks for a second reason, it is shown.

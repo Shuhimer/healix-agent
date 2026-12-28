@@ -102,7 +102,24 @@ pub fn block(s: &str, max: usize) -> String {
     out
 }
 
+thread_local! {
+    static WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+/// What `f` makes for a terminal of so many columns, whatever this one has.
+pub fn at_width<T>(cols: usize, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<usize>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WIDTH.set(self.0);
+        }
+    }
+    let _back = Back(WIDTH.replace(Some(cols)));
+    f()
+}
 pub fn width() -> usize {
+    if let Some(w) = WIDTH.get() {
+        return w;
+    }
     crossterm::terminal::size().map_or(100, |(w, _)| usize::from(w)).max(20)
 }
 

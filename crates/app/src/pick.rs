@@ -1,5 +1,6 @@
 //! Choosing from a list with the keyboard.
 use crate::chat::screen::{Live, RawMode, Screen};
+use crate::chat::transcript::{note, say};
 use crate::view::{bold, cyan, dim};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
@@ -46,7 +47,7 @@ fn said(title: &str, items: &mut [Item], f: impl FnOnce(&mut [Item]) -> Result<P
         && !i.is_empty()
     {
         let l: Vec<&str> = i.iter().map(|i| items[*i].label.as_str()).collect();
-        println!("{} {}", dim(title), l.join(", "));
+        say(format!("{} {}", dim(title), l.join(", ")));
     }
     Ok(r)
 }
@@ -186,6 +187,9 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
         None => String::new(),
     };
     screen.draw(&done, None)?;
+    if !done.is_empty() {
+        note(done);
+    }
     Ok(r)
 }
 
