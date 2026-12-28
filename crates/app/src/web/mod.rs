@@ -76,11 +76,11 @@ impl Gateway {
     fn read_only(&self) -> bool {
         self.cfg.read_only
     }
-    fn login(&self, code: &str, secure: bool) -> Option<String> {
+    fn login(&self, code: &str, secure: bool) -> Result<auth::Granted, auth::Refused> {
         self.auth.login(code, secure)
     }
-    fn session(&self, header: &str, secure: bool) -> Option<CancellationToken> {
-        self.auth.session(header, secure)
+    fn session(&self, header: &str, key: &str, secure: bool) -> Option<CancellationToken> {
+        self.auth.session(header, key, secure)
     }
     fn logout(&self, header: &str) -> String {
         self.auth.logout(header)
@@ -117,6 +117,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/app.css" => ("text/css", include_bytes!("../../../../web/app.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/app.js")),
         "/wire.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/wire.js")),
+        "/text.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/text.js")),
         "/mark.svg" => ("image/svg+xml", include_bytes!("../../../../web/mark.svg")),
         "/words.json" => ("application/json", &WORDS),
         _ => return None,
@@ -252,7 +253,10 @@ pub async fn command(app: &App, args: Args) -> Result<i32> {
     let target = if running {
         Target::Local(ipc::address(&app.paths))
     } else {
-        let s = Server::start(app.runtime(None)?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
+        // The sandbox closes the key given here as it closes one in the settings.
+        let mut own = app.clone();
+        Arc::make_mut(&mut own.config).web.tls_key = cfg.tls_key.clone();
+        let s = Server::start(own.runtime(None)?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
         standalone = Some(s.clone());
         Target::Here(s)
     };
@@ -297,7 +301,7 @@ mod browser_tests {
 
     #[test]
     fn the_browser_is_embedded_and_only_named_assets_are_public() {
-        for path in ["/", "/app.js", "/wire.js", "/app.css", "/mark.svg"] {
+        for path in ["/", "/app.js", "/wire.js", "/text.js", "/app.css", "/mark.svg"] {
             let (_, bytes) = asset(path).unwrap();
             assert!(!bytes.is_empty());
         }
@@ -308,6 +312,76 @@ mod browser_tests {
         assert_eq!(words["ko"]["send"], "프롬프트 전송");
         for path in ["/settings.json", "/../index.html", "/web-access/ticket", "/proc/self/environ"] {
             assert!(asset(path).is_none());
+        }
+    }
+
+    /// Text of a model or a file becomes text nodes. The policy for content
+    /// that is sent with the page would stop most of the rest, not all.
+    #[test]
+    fn no_script_of_the_browser_makes_markup_or_code_of_text() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let mut scripts = 0;
+        for f in std::fs::read_dir(dir).unwrap() {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            if !name.ends_with(".js") {
+                continue;
+            }
+            scripts += 1;
+            let (_, bytes) = asset(&format!("/{name}")).expect("every script is served and looked at");
+            let text = String::from_utf8_lossy(bytes).to_lowercase();
+            // This is how a comment names a type.
+            let text = text.replace("import('./proto')", "");
+            for bad in [
+                "innerhtml",
+                "outerhtml",
+                "insertadjacenthtml",
+                "sethtml",
+                "document.write",
+                "createcontextualfragment",
+                "domparser",
+                "srcdoc",
+                "eval(",
+                "new function",
+                "javascript:",
+                "import(",
+            ] {
+                assert!(!text.contains(bad), "{name} has {bad}");
+            }
+        }
+        assert!(scripts >= 3);
+        let page = String::from_utf8_lossy(asset("/").unwrap().1);
+        assert_eq!(page.matches("<script").count(), 1);
+        assert!(page.contains(r#"<script type="module" src="/app.js"></script>"#));
+    }
+
+    #[test]
+    fn the_browser_marks_the_same_characters_as_the_terminal() {
+        use healix_core::text::{unseen, visible};
+        let js = std::str::from_utf8(asset("/text.js").unwrap().1).unwrap();
+        let set = js.split_once("  /[").unwrap().1.split_once("]/gu").unwrap().0;
+        let one = |s: &str| {
+            let hex = s.strip_prefix(r"\u{").and_then(|s| s.strip_suffix('}')).expect(s);
+            u32::from_str_radix(hex, 16).unwrap()
+        };
+        // Each is `\u{a}` or `\u{a}-\u{b}`.
+        let mut ranges = vec![];
+        let mut rest = set;
+        while !rest.is_empty() {
+            let (a, after) = rest.split_at(rest.find('}').unwrap() + 1);
+            let (b, after) = match after.strip_prefix('-') {
+                Some(r) => r.split_at(r.find('}').unwrap() + 1),
+                None => (a, after),
+            };
+            ranges.push(one(a)..=one(b));
+            rest = after;
+        }
+        for c in '\0'..=char::MAX {
+            let marked = ranges.iter().any(|r| r.contains(&(c as u32)));
+            let s = c.to_string();
+            if unseen(&s).is_some() {
+                assert!(marked, "{c:?}");
+            }
+            assert_eq!(marked, visible(&s) == format!("\\u{{{:x}}}", c as u32), "{c:?}");
         }
     }
 }

@@ -1,6 +1,6 @@
 //! One authenticated browser socket maps to one session protocol connection.
 //! No requests are replayed when either side of the connection goes away.
-use super::Gateway;
+use super::{Gateway, auth::Refused};
 use futures::{SinkExt, StreamExt};
 use healix_client::proto;
 use healix_platform::ipc::Stream;
@@ -11,7 +11,14 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode, header, service::s
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::IpAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -25,7 +32,15 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Open sockets of people who signed in.
 const CLIENTS: usize = 32;
+/// Connections of which nobody knows yet whose they are. A page takes six at a time.
+const STRANGERS: usize = 32;
+const PER_PEER: usize = 16;
+/// What the browser offers for its socket, and what it is answered with. The
+/// key follows as a second one, because a page cannot set another header there.
+const PROTOCOL: &str = "healix";
+const KEY_HEADER: &str = "x-healix-key";
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_TEXT: usize = proto::MAX_FRAME - 1;
 type Reply = Response<Full<Bytes>>;
@@ -51,6 +66,7 @@ pub(super) async fn serve(
     stop: CancellationToken,
 ) {
     let clients = Arc::new(Semaphore::new(CLIENTS));
+    let strangers = Arc::new(Strangers::default());
     loop {
         let (socket, peer) = tokio::select! {
             _ = stop.cancelled() => break,
@@ -59,8 +75,16 @@ pub(super) async fn serve(
                 Err(_) => { tokio::time::sleep(Duration::from_millis(100)).await; continue; }
             }
         };
-        let Ok(permit) = clients.clone().try_acquire_owned() else { continue };
-        let client = Client { state: state.clone(), peer: peer.ip(), stop: stop.clone(), _permit: Arc::new(permit) };
+        let shared = state.proxies().contains(&peer.ip());
+        let place = strangers.admit(peer.ip(), if shared { STRANGERS } else { PER_PEER }).await;
+        let gone = place.gone.clone();
+        let client = Client {
+            state: state.clone(),
+            peer: peer.ip(),
+            stop: stop.clone(),
+            clients: clients.clone(),
+            _place: Arc::new(place),
+        };
         let tls = tls.clone();
         let shutdown = stop.clone();
         tokio::spawn(async move {
@@ -75,20 +99,69 @@ pub(super) async fn serve(
             };
             tokio::select! {
                 _ = shutdown.cancelled() => {}
+                _ = gone.cancelled() => {}
                 _ = timeout(DEADLINE, request) => {}
             }
         });
     }
 }
 
-// Keep the same slot across TLS, HTTP and the upgrade, including while
-// waiting for the daemon. The outer deadline bounds slow headers and bodies.
+/// Connections that have not shown a login. A new one takes the place of the
+/// oldest when there is none left, first among those of its own address: a
+/// request takes moments, so the oldest is one that says nothing. Refusing the
+/// new one instead would let a few silent connections keep everybody out, and
+/// on this machine all programs share one address.
+struct Strangers {
+    places: Arc<Semaphore>,
+    waiting: Mutex<VecDeque<(IpAddr, CancellationToken)>>,
+}
+impl Default for Strangers {
+    fn default() -> Self {
+        Self { places: Arc::new(Semaphore::new(STRANGERS)), waiting: Mutex::default() }
+    }
+}
+impl Strangers {
+    async fn admit(self: &Arc<Self>, ip: IpAddr, most: usize) -> Place {
+        let gone = CancellationToken::new();
+        {
+            let mut w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let own = w.iter().filter(|(a, _)| *a == ip).count() >= most;
+            if own || w.len() >= STRANGERS {
+                let oldest = w.iter().position(|(a, _)| !own || *a == ip);
+                if let Some((_, old)) = oldest.and_then(|i| w.remove(i)) {
+                    old.cancel();
+                }
+            }
+            w.push_back((ip, gone.clone()));
+        }
+        // The one that was told to go may still hold its socket for a moment.
+        let permit = self.places.clone().acquire_owned().await.ok();
+        Place { gone, all: self.clone(), _permit: permit }
+    }
+}
+struct Place {
+    gone: CancellationToken,
+    all: Arc<Strangers>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        // Nothing else cancels it once it has left the list.
+        self.gone.cancel();
+        self.all.waiting.lock().unwrap_or_else(PoisonError::into_inner).retain(|(_, t)| !t.is_cancelled());
+    }
+}
+
+// TLS, HTTP and the answer to an upgrade keep one place among the strangers.
+// The outer deadline bounds slow headers and bodies. A socket that showed a
+// login has a permit of `clients` instead, also while waiting for the daemon.
 #[derive(Clone)]
 struct Client {
     state: Arc<Gateway>,
     peer: IpAddr,
     stop: CancellationToken,
-    _permit: Arc<OwnedSemaphorePermit>,
+    clients: Arc<Semaphore>,
+    _place: Arc<Place>,
 }
 
 async fn http(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, client: Client) {
@@ -121,6 +194,14 @@ fn one<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = h.get_all(name).iter();
     let text = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(text)
+}
+
+/// The key in the protocols that a browser offers: ours and the key, once each.
+fn offered(h: &HeaderMap) -> Option<&str> {
+    let mut all = one(h, "sec-websocket-protocol")?.split(',').map(str::trim);
+    let (name, key) = (all.next()?, all.next()?);
+    (name == PROTOCOL && all.next().is_none()).then_some(())?;
+    key.strip_prefix(PROTOCOL)?.strip_prefix(".key.")
 }
 
 // Match the actual TCP target before considering any forwarded authority.
@@ -171,8 +252,8 @@ fn empty(status: StatusCode) -> Reply {
     reply
 }
 
-fn cookie(value: String) -> Reply {
-    let Ok(mut header) = header::HeaderValue::from_str(&value) else {
+fn cookie(value: &str) -> Reply {
+    let Ok(mut header) = header::HeaderValue::from_str(value) else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
     header.set_sensitive(true);
@@ -211,44 +292,63 @@ async fn dispatch(mut req: Request<Incoming>, client: Client) -> Reply {
                 return empty(StatusCode::PAYLOAD_TOO_LARGE);
             };
             let bytes = body.to_bytes();
-            let Some(session) = std::str::from_utf8(&bytes).ok().and_then(|code| state.login(code, secure)) else {
-                return empty(StatusCode::UNAUTHORIZED);
+            let login = match std::str::from_utf8(&bytes).map(|code| state.login(code, secure)) {
+                Ok(Ok(login)) => login,
+                Ok(Err(Refused::TooMany)) => return empty(StatusCode::TOO_MANY_REQUESTS),
+                _ => return empty(StatusCode::UNAUTHORIZED),
             };
-            cookie(session)
+            let mut reply = cookie(&login.cookie);
+            if reply.status() == StatusCode::NO_CONTENT {
+                *reply.status_mut() = StatusCode::OK;
+                reply.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain"));
+                *reply.body_mut() = Full::from(login.key);
+            }
+            reply
         }
-        (&Method::POST, "/logout") => {
-            let Some(value) = one(req.headers(), "cookie") else { return empty(StatusCode::UNAUTHORIZED) };
-            if state.session(value, secure).is_none() {
+        // Whether a login still works. A page is not told why its socket was refused.
+        (&Method::POST, "/session" | "/logout") => {
+            let h = req.headers();
+            let Some(value) = one(h, "cookie") else { return empty(StatusCode::UNAUTHORIZED) };
+            if one(h, KEY_HEADER).and_then(|key| state.session(value, key, secure)).is_none() {
                 return empty(StatusCode::UNAUTHORIZED);
             }
-            cookie(state.logout(value))
+            if path == "/session" { empty(StatusCode::NO_CONTENT) } else { cookie(&state.logout(value)) }
         }
         (&Method::GET, "/ws") => {
-            let Some(expiry) = one(req.headers(), "cookie").and_then(|v| state.session(v, secure)) else {
+            let h = req.headers();
+            let login = one(h, "cookie").zip(offered(h)).and_then(|(v, key)| state.session(v, key, secure));
+            let Some(expiry) = login else {
                 return empty(StatusCode::UNAUTHORIZED);
             };
-            let Ok(reply) = create_response_with_body(&req, Full::default) else {
+            let Ok(mut reply) = create_response_with_body(&req, Full::default) else {
                 return empty(StatusCode::BAD_REQUEST);
             };
+            let Ok(permit) = client.clients.clone().try_acquire_owned() else {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            // Never the key: an answer is easier to log than a request.
+            reply.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, header::HeaderValue::from_static(PROTOCOL));
             let upgrade = hyper::upgrade::on(&mut req);
+            // Without its place among the strangers, which is free after the answer.
+            let Client { state, stop, .. } = client;
             tokio::spawn(async move {
                 let connect = async {
                     let socket = upgrade.await.ok()?;
-                    let server = client.state.open().await.ok()?;
+                    let server = state.open().await.ok()?;
                     Some((TokioIo::new(socket), server))
                 };
                 let transfer = async {
                     if let Ok(Some((socket, server))) = timeout(DEADLINE, connect).await {
-                        bridge(socket, server, client.state.read_only(), DEADLINE).await;
+                        bridge(socket, server, state.read_only(), DEADLINE).await;
                     }
                 };
                 tokio::select! {
                     biased;
-                    _ = client.stop.cancelled() => {}
+                    _ = stop.cancelled() => {}
                     _ = expiry.cancelled() => {}
                     _ = transfer => {}
                 }
-                drop(client);
+                drop(permit);
             });
             reply
         }
@@ -399,6 +499,70 @@ mod tests {
         assert!(frame(&call, false, true).is_some());
         assert!(frame(&format!("{call}\r{hello}"), false, true).is_none());
         assert!(frame(&" ".repeat(16 << 20), false, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn strangers_are_bounded_and_the_oldest_makes_room() {
+        let all = Arc::new(Strangers::default());
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let mut other = VecDeque::from([all.admit(ip(1), PER_PEER).await]);
+        let mut own = VecDeque::new();
+        for _ in 0..PER_PEER {
+            own.push_back(all.admit(ip(2), PER_PEER).await);
+        }
+        assert!(own.iter().chain(&other).all(|p| !p.gone.is_cancelled()));
+        // One address reached its limit. That costs only itself.
+        own.push_back(all.admit(ip(2), PER_PEER).await);
+        assert!(own[0].gone.is_cancelled() && !own[1].gone.is_cancelled() && !other[0].gone.is_cancelled());
+        own.pop_front();
+        // Behind a proxy one address may have them all.
+        let proxied = STRANGERS - PER_PEER - 1;
+        for _ in 0..proxied {
+            other.push_back(all.admit(ip(3), STRANGERS).await);
+        }
+        assert!(own.iter().chain(&other).all(|p| !p.gone.is_cancelled()));
+        assert_eq!(all.waiting.lock().unwrap().len(), STRANGERS);
+        // None is left, so the oldest of all is told to go. The new one waits
+        // until it has, and there are never more sockets than places.
+        let next = tokio::spawn({
+            let all = all.clone();
+            async move { all.admit(ip(4), PER_PEER).await }
+        });
+        other[0].gone.cancelled().await;
+        tokio::task::yield_now().await;
+        assert!(!next.is_finished());
+        other.pop_front();
+        let next = timeout(Duration::from_secs(5), next).await.unwrap().unwrap();
+        assert!(!next.gone.is_cancelled());
+        drop((own, other, next));
+        assert_eq!(all.waiting.lock().unwrap().len(), 0);
+        assert_eq!(all.places.available_permits(), STRANGERS);
+    }
+
+    #[test]
+    fn a_browser_offers_the_name_and_one_key() {
+        let of = |all: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in all {
+                h.append("sec-websocket-protocol", v.parse().unwrap());
+            }
+            offered(&h).map(str::to_owned)
+        };
+        assert_eq!(of(&["healix, healix.key.a"]).as_deref(), Some("a"));
+        assert_eq!(of(&["healix,healix.key.a"]).as_deref(), Some("a"));
+        for bad in [
+            &[][..],
+            &["healix"],
+            &["healix.key.a"],
+            &["healix.key.a, healix"],
+            &["healix, a"],
+            &["healix, healix.key.a, healix.key.a"],
+            &["healix, healix.key.a, chat"],
+            &["healix, healix.key.a", "healix, healix.key.a"],
+            &["healix", "healix.key.a"],
+        ] {
+            assert_eq!(of(bad), None, "{bad:?}");
+        }
     }
 
     #[tokio::test]

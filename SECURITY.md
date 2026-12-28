@@ -180,8 +180,12 @@ only by the owner of the files. Use disk encryption if you need it.
   terminal and the JSON output of login commands. They contain a short-lived
   code. Never forward that output to logs. The issuing command refuses agent
   children. Sandboxed tools cannot write the private verifier. An unrestricted
-  process with the operator's account remains trusted. Use a dedicated host
-  name and HTTPS when other services run on the same machine. A trusted
+  process with the operator's account remains trusted. A browser sends a cookie
+  to every port of a host, so another program on the machine can read it. The
+  cookie alone opens nothing: the page holds a second secret for its own
+  address and tab. A program that can read the browser's storage or memory
+  has both. A dedicated host name with HTTPS keeps the cookie from the others
+  too. A trusted
   proxy must overwrite forwarded headers. See [ADR 69](docs/adr/0069-browser-transport.md).
 - **SSH:** the system's `ssh` with its configuration and host key check. HEALIX
   never turns that check off and forwards the agent only if you ask for it.

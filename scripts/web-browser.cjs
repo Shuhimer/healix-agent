@@ -5,6 +5,7 @@ const { execFileSync, spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const { randomUUID } = require("node:crypto");
 const { once } = require("node:events");
+const http = require("node:http");
 const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
@@ -28,6 +29,8 @@ const answer =
   "The cache was warm, but each refresh still downloaded the full manifest. I found two places to fix that.";
 const reply =
   "The second request should reuse the ETag. When the server returns 304, keep the local index and skip the download.";
+// Overrides the direction and hides a character.
+const masked = "a\u202eb\u200bc";
 const prompt = "Why is the package index still slow on a warm cache?";
 
 async function until(test, label) {
@@ -55,6 +58,16 @@ function setup() {
         step: 0,
         tool_calls: [{ name: "write", arguments: { path: fileName, content: "approved text" } }],
       },
+      {
+        when: "twice",
+        step: 0,
+        tool_calls: ["one.txt", "two.txt"].map((path) => ({ name: "write", arguments: { path, content: "x" } })),
+      },
+      {
+        when: "masked",
+        step: 0,
+        tool_calls: [{ name: "write", arguments: { path: "masked.txt", content: masked } }],
+      },
       { when: "ask", step: 0, tool_calls: [{ name: "ask_user", arguments: { question: "Which color?" } }] },
       { when: "plan", step: 0, tool_calls: [{ name: "plan_propose", arguments: { plan: "Read the manifest" } }] },
       { text: "Finished reviewing." },
@@ -68,6 +81,59 @@ function setup() {
     policy: { approval_timeout_secs: 90 },
   };
   fs.writeFileSync(join(home, "config", "settings.json"), JSON.stringify({ healix }));
+}
+
+// What a socket with these headers is answered, as any program could send it.
+function handshake(url, headers) {
+  return new Promise((done, failed) => {
+    const req = http.request(url + "/ws", {
+      headers: {
+        Origin: url,
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        ...headers,
+      },
+    });
+    req.on("upgrade", (res, socket) => {
+      socket.destroy();
+      done(res.statusCode);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      done(res.statusCode);
+    });
+    req.on("error", failed);
+    req.end();
+  });
+}
+
+// Another program of this machine, on a port of its own. The browser sends it
+// the cookie as soon as a page of it is opened.
+async function thief(context, url) {
+  let taken = "";
+  const server = http.createServer((req, res) => {
+    taken ||= req.headers.cookie || "";
+    res.setHeader("content-type", "text/html");
+    res.end("<title>dev server</title>");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const page = await context.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    assert.match(taken, /^healix=[0-9a-f]{64}$/, "The browser no longer sends the cookie to other ports");
+    assert.equal(await page.evaluate(() => sessionStorage.length), 0);
+    assert.equal(await handshake(url, { Cookie: taken }), 401);
+    assert.equal(await handshake(url, { Cookie: taken, "Sec-WebSocket-Protocol": "healix" }), 401);
+    const made = "healix, healix.key." + taken.split("=")[1];
+    assert.equal(await handshake(url, { Cookie: taken, "Sec-WebSocket-Protocol": made }), 401);
+    await page.close();
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 }
 
 // Seed only the test daemon's private event log. Its real subscription delivers
@@ -158,8 +224,9 @@ async function exercise() {
       "terminal task",
     );
     const { url, code } = run("web", "login");
-    browser = await chromium.launch({ executablePath: process.env.CHROMIUM || "/usr/bin/chromium" });
-    const page = await browser.newPage({ viewport: { width: 1340, height: 860 }, locale: "en-US" });
+    browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+    const context = await browser.newContext({ viewport: { width: 1340, height: 860 }, locale: "en-US" });
+    const page = await context.newPage();
     page.setDefaultTimeout(15000);
     const unexpected = [];
     await page.route("**/*", (route) => {
@@ -198,9 +265,27 @@ async function exercise() {
     });
     const response = await page.goto(url);
     assert.equal(response.status(), 200, "The gateway must include an offline browser client");
+    // The texts come with the handlers. Before that Enter would do nothing.
+    await page.waitForFunction(() => document.querySelector("#login h1").textContent);
     await page.locator("#code").fill(code);
     await page.locator("#code").press("Enter");
     await page.locator("#new").waitFor();
+    await thief(context, url);
+    const stored = () => page.evaluate(() => [localStorage.length, Object.keys(sessionStorage)]);
+    assert.deepEqual(await stored(), [0, ["healix.key"]]);
+    // A new tab has the cookie and not the key, and does not even try.
+    const tab = await context.newPage();
+    let sockets = 0;
+    tab.on("websocket", () => sockets++);
+    await tab.goto(url);
+    await tab.locator("#login").waitFor();
+    await sleep(300);
+    assert.ok(!(await tab.locator("#workspace").isVisible()));
+    assert.equal(sockets, 0);
+    await tab.close();
+    await page.reload();
+    await page.locator("#new").waitFor();
+    console.log("A cookie on another port, a new tab and a reload passed.");
     const promptBox = page.locator("#prompt");
     const session = (name) => page.locator(".session").filter({ hasText: name }).first();
     const show = (text) => page.locator("#feed").getByText(text, { exact: false }).first().waitFor();
@@ -360,6 +445,70 @@ async function exercise() {
     assert.equal(await page.locator("#feed script,#feed img,#feed a,#diff img,#decision img").count(), 0);
     assert.equal(await page.evaluate(() => window.injected), undefined);
     await page.keyboard.press("Escape");
+
+    // The fastest second click there can be: in the moment when the next
+    // request is drawn, with the host name typed where that is asked for.
+    // Refusing is possible at that moment.
+    await page.evaluate(() => {
+      window.typeHost = () => {
+        const input = document.querySelector("#decision input");
+        if (!input) return;
+        input.value = document.querySelector("#host").textContent;
+        input.dispatchEvent(new Event("input"));
+      };
+      window.quick = [];
+      window.watcher = new MutationObserver(() => {
+        const yes = document.querySelector("#approve");
+        if (!yes || !document.querySelector("#decision").textContent.includes("two.txt")) return;
+        window.typeHost();
+        window.quick.push([yes.disabled, document.querySelector("#deny").disabled]);
+        yes.click();
+      });
+      window.watcher.observe(document.querySelector("#decision"), { childList: true });
+    });
+    const decided = await page.evaluate(() => window.decisions);
+    await send("twice");
+    await decision.getByText("one.txt", { exact: false }).first().waitFor();
+    await page.evaluate(() => window.typeHost());
+    await approve.click();
+    await page.waitForFunction(() => window.quick.length > 0);
+    await sleep(300);
+    assert.equal(await page.evaluate(() => window.decisions), decided + 1, "A request that nobody read was approved");
+    assert.equal(fs.existsSync(join(cwd, "two.txt")), false);
+    const quick = await page.evaluate(() => (window.watcher.disconnect(), window.quick));
+    assert.deepEqual(quick[0], [true, false]);
+    await page.waitForFunction(() => !document.querySelector("#approve").disabled);
+    // Drawn again, and not made to wait again. The host name is typed again.
+    const again = await page.evaluate(() => {
+      document.querySelector("#language").click();
+      document.querySelector("#language").click();
+      const [input, yes] = ["#decision input", "#approve"].map((x) => document.querySelector(x));
+      const before = yes.disabled === !!input;
+      window.typeHost();
+      return [before, yes.disabled];
+    });
+    assert.deepEqual(again, [true, false]);
+    // Nobody reads what is behind another tab.
+    const behind = await page.evaluate(() =>
+      [true, false].map((hidden) => {
+        Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        return document.querySelector("#approve").disabled;
+      }),
+    );
+    assert.deepEqual(behind, [true, true]);
+    await approve.click();
+    await state(active.id, "twice");
+    assert.ok(fs.existsSync(join(cwd, "one.txt")) && fs.existsSync(join(cwd, "two.txt")));
+
+    await send("masked");
+    await deny.waitFor();
+    const clear = await decision.textContent();
+    assert.ok(clear.includes("a\\u{202e}b\\u{200b}c"), clear);
+    assert.ok(!/[\u202e\u200b]/.test(clear));
+    await deny.click();
+    await state(active.id, "masked");
+    console.log("A double click, drawing again and characters that nobody sees passed.");
     await send("ask");
     await page.locator("#answer").fill("Blue");
     await page.locator("#answer").press("Enter");
@@ -372,6 +521,8 @@ async function exercise() {
     await page.waitForFunction(() => document.querySelector("#title").textContent.includes("migration-plan"));
     await send("plan");
     await decision.getByText("Read the manifest", { exact: false }).first().waitFor();
+    assert.ok(await deny.isEnabled());
+    await page.waitForFunction(() => !document.querySelector("#approve").disabled);
     await deny.click();
     await state(run("session", "list").find((s) => s.name === "migration-plan").id, "plan");
     console.log(
@@ -384,9 +535,23 @@ async function exercise() {
     await ready();
     await measure(page, db, series.id);
     assert.deepEqual(unexpected, []);
-    assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+    assert.deepEqual(await stored(), [0, ["healix.key"]]);
+    // Ended from the terminal: the tab forgets the key and asks for a new code.
+    run("web", "revoke");
+    await page.locator("#login").waitFor();
+    assert.match(await page.locator("#error").textContent(), /signed out/);
+    assert.deepEqual(await stored(), [0, []]);
+    await page.locator("#code").fill(run("web", "login").code);
+    await page.locator("#code").press("Enter");
+    await page.locator("#new").waitFor();
+    const held = await page.evaluate(() => sessionStorage.getItem("healix.key"));
+    const cookie = (await context.cookies()).map((c) => c.name + "=" + c.value).join();
+    const both = { Cookie: cookie, "Sec-WebSocket-Protocol": "healix, healix.key." + held };
+    assert.equal(await handshake(url, both), 101);
     await page.locator("#logout").click();
     await page.locator("#login").waitFor();
+    await until(async () => (await stored())[1].length === 0, "the key to be forgotten");
+    assert.equal(await handshake(url, both), 401);
     assert.equal((await page.context().cookies()).length, 0);
     console.log("Logout and storage checks passed.");
   } finally {

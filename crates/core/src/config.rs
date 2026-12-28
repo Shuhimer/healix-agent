@@ -1273,10 +1273,10 @@ impl Config {
         self.secrets().into_iter().filter_map(secret::env_var).map(String::from).collect()
     }
 
-    /// Files that hold credentials for this program.
+    /// Files that hold credentials for this program, the key of the web listener among them.
     pub fn secret_files(&self) -> Vec<std::path::PathBuf> {
         let file = |r: &str| Some(r.strip_prefix("file:")?.split("#/").next()?.trim().into());
-        self.secrets().into_iter().filter_map(file).collect()
+        self.secrets().into_iter().filter_map(file).chain(self.web.tls_key.clone()).collect()
     }
 
     fn secrets(&self) -> Vec<&str> {
@@ -1412,6 +1412,14 @@ mod tests {
         }
         assert!(parse("[search]\nkind='other'").is_err());
         assert_eq!(of("kind='brave'\napi_key='env:BRAVE'").secret_env_names(), ["BRAVE"]);
+    }
+
+    /// The sandbox closes these for commands of the agent.
+    #[test]
+    fn the_key_of_the_web_listener_is_a_secret_file() {
+        let c = parse("[web]\ntls_cert='/etc/web/cert.pem'\ntls_key='/etc/web/key.pem'\n[search]\nkind='brave'\napi_key='file:/k'").unwrap();
+        assert_eq!(c.secret_files(), [Path::new("/k"), Path::new("/etc/web/key.pem")]);
+        assert!(parse("").unwrap().secret_files().is_empty());
     }
 
     #[test]

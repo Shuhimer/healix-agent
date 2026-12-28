@@ -15,6 +15,149 @@ fn request(addr: &str, host: &str, origin: &str, body: &str) -> String {
     s
 }
 
+/// A login as the browser keeps it.
+struct Login {
+    addr: String,
+    cookie: String,
+    key: String,
+}
+
+fn status(answer: &str) -> &str {
+    answer.split_whitespace().nth(1).unwrap_or_default()
+}
+
+fn sign_in(e: &Env) -> Login {
+    let info = e.json(&["web", "login"]);
+    let url = info["url"].as_str().unwrap();
+    let addr = url.strip_prefix("http://").unwrap().to_owned();
+    let answer = request(&addr, &addr, url, info["code"].as_str().unwrap());
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let cookie = head.lines().find_map(|l| l.strip_prefix("set-cookie: ")).expect(head);
+    Login { addr, cookie: cookie.split(';').next().unwrap().into(), key: body.into() }
+}
+
+/// What the server says to a socket with these headers. One that it accepts is returned open.
+fn socket(l: &Login, headers: &[(&str, &str)]) -> (String, TcpStream) {
+    let mut s = TcpStream::connect(&l.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut text = format!(
+        "GET /ws HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        l.addr
+    );
+    for (k, v) in headers {
+        text.push_str(&format!("{k}: {v}\r\n"));
+    }
+    s.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+    let mut head = vec![];
+    let mut b = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") && matches!(s.read(&mut b), Ok(1)) {
+        head.push(b[0]);
+    }
+    (String::from_utf8(head).unwrap(), s)
+}
+
+fn post(l: &Login, path: &str, headers: &str) -> String {
+    let mut s = TcpStream::connect(&l.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\nContent-Length: 0\r\n{headers}\r\n", l.addr)
+        .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    text
+}
+
+/// Every program on another port of 127.0.0.1 gets the cookie from the browser.
+#[test]
+fn a_cookie_alone_or_with_another_sessions_key_opens_nothing() {
+    let e = Env::with("[web]\nenabled=true\nport=0");
+    e.daemon();
+    let a = sign_in(&e);
+    let b = sign_in(&e);
+    let cookie = ("Cookie", a.cookie.as_str());
+    let own = format!("healix, healix.key.{}", a.key);
+    let other = format!("healix, healix.key.{}", b.key);
+    let secret = a.cookie.split_once('=').unwrap().1;
+    for (what, headers) in [
+        ("no key", vec![cookie]),
+        ("only the name", vec![cookie, ("Sec-WebSocket-Protocol", "healix")]),
+        ("an empty key", vec![cookie, ("Sec-WebSocket-Protocol", "healix, healix.key.")]),
+        ("the key of another session", vec![cookie, ("Sec-WebSocket-Protocol", &other)]),
+        ("the cookie as the key", vec![cookie, ("Sec-WebSocket-Protocol", &format!("healix, healix.key.{secret}"))]),
+        ("the key without the name", vec![cookie, ("Sec-WebSocket-Protocol", &own[8..])]),
+        ("two keys", vec![cookie, ("Sec-WebSocket-Protocol", &format!("{own}, healix.key.{}", b.key))]),
+        ("the key twice", vec![cookie, ("Sec-WebSocket-Protocol", &format!("{own}, healix.key.{}", a.key))]),
+        ("two headers", vec![cookie, ("Sec-WebSocket-Protocol", &own), ("Sec-WebSocket-Protocol", "healix")]),
+        ("no cookie", vec![("Sec-WebSocket-Protocol", &own)]),
+    ] {
+        let (head, _) = socket(&a, &headers);
+        assert_eq!(status(&head), "401", "{what}");
+        assert!(!head.contains(&a.key) && !head.contains(&b.key));
+    }
+    let (head, _open) = socket(&a, &[cookie, ("Sec-WebSocket-Protocol", &own)]);
+    assert_eq!(status(&head), "101");
+    let answers: Vec<_> = head.lines().filter(|l| l.to_lowercase().starts_with("sec-websocket-protocol")).collect();
+    assert_eq!(answers, ["sec-websocket-protocol: healix"], "the key is never sent back");
+    // Nor does the cookie alone end a session or ask about one.
+    let (c, k) = (format!("Cookie: {}\r\n", a.cookie), format!("X-Healix-Key: {}\r\n", a.key));
+    for path in ["/session", "/logout"] {
+        for headers in [c.clone(), k.clone(), format!("{c}X-Healix-Key: {}\r\n", b.key), format!("{c}{k}{k}")] {
+            assert_eq!(status(&post(&a, path, &headers)), "401", "{path}");
+        }
+        assert_eq!(status(&post(&a, path, &format!("{c}{k}"))), "204", "{path}");
+    }
+    assert_eq!(status(&post(&a, "/session", &format!("{c}{k}"))), "401", "signed out");
+    assert_eq!(status(&socket(&a, &[cookie, ("Sec-WebSocket-Protocol", &own)]).0), "401");
+}
+
+#[test]
+fn silent_connections_and_open_sessions_do_not_keep_a_person_out() {
+    let e = Env::with("[web]\nenabled=true\nport=0");
+    e.daemon();
+    let l = sign_in(&e);
+    let protocol = format!("healix, healix.key.{}", l.key);
+    let headers = [("Cookie", l.cookie.as_str()), ("Sec-WebSocket-Protocol", protocol.as_str())];
+    let open: Vec<_> = (0..32)
+        .map(|n| {
+            let (head, s) = socket(&l, &headers);
+            assert_eq!(status(&head), "101", "socket {n}");
+            s
+        })
+        .collect();
+    // As many as may be open. A further one is told so, and nobody else is affected.
+    assert_eq!(status(&socket(&l, &headers).0), "503");
+    let silent: Vec<_> = (0..80).map(|_| TcpStream::connect(&l.addr).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let begun = std::time::Instant::now();
+    let next = sign_in(&e);
+    assert!(begun.elapsed() < Duration::from_secs(8), "it waited for the silent ones to run out");
+    drop(open);
+    let ok = (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        let protocol = format!("healix, healix.key.{}", next.key);
+        status(&socket(&next, &[("Cookie", &next.cookie), ("Sec-WebSocket-Protocol", &protocol)]).0) == "101"
+    });
+    assert!(ok, "closed sockets give their places back");
+    drop(silent);
+}
+
+#[test]
+fn wrong_codes_do_not_spend_the_attempts_of_a_right_one() {
+    let e = Env::with("[web]\nenabled=true\nport=0");
+    e.daemon();
+    let info = e.json(&["web", "login"]);
+    let (url, code) = (info["url"].as_str().unwrap(), info["code"].as_str().unwrap());
+    let addr = url.strip_prefix("http://").unwrap();
+    let wrong: Vec<_> = (0..12).map(|_| request(addr, addr, url, &"0".repeat(64))).collect();
+    assert_eq!(status(&wrong[0]), "401");
+    assert_eq!(status(&wrong[11]), "429");
+    assert_eq!(status(&request(addr, addr, url, code)), "200");
+    assert_eq!(status(&request(addr, addr, url, code)), "429", "a used code is a wrong one");
+    for _ in 0..10 {
+        sign_in(&e);
+    }
+}
+
 #[test]
 fn off_by_default_and_project_files_cannot_enable_web() {
     let e = Env::new();
@@ -52,7 +195,7 @@ fn only_a_local_operator_can_issue_a_single_use_login() {
     assert!(!request(a, a, "https://other.example", code).starts_with("HTTP/1.1 2"));
     assert!(!request(a, "other.example", url, code).starts_with("HTTP/1.1 2"));
     let res = request(a, a, url, code).to_lowercase();
-    assert!(res.starts_with("http/1.1 204") && res.contains("httponly") && res.contains("samesite=strict"));
+    assert!(res.starts_with("http/1.1 200") && res.contains("httponly") && res.contains("samesite=strict"));
     assert!(!request(a, a, url, code).starts_with("HTTP/1.1 2"));
     assert!(!e.ok(&["daemon", "status"]).contains(code));
     e.ok(&["web", "revoke"]);
@@ -107,28 +250,19 @@ async fn a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon(
     };
     let e = Env::with("[web]\nenabled=true\nport=0\nread_only=true");
     e.daemon();
-    let info = e.json(&["web", "login"]);
-    let url = info["url"].as_str().unwrap();
-    let addr = url.strip_prefix("http://").unwrap();
+    let l = sign_in(&e);
+    let (addr, url) = (l.addr.as_str(), format!("http://{}", l.addr));
+    let url = url.as_str();
     let req = |cookie: &str| {
         let mut r = format!("ws://{addr}/ws").into_client_request().unwrap();
         r.headers_mut().insert("origin", url.parse().unwrap());
         r.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let protocol = format!("healix, healix.key.{}", l.key);
+        r.headers_mut().insert("sec-websocket-protocol", protocol.parse().unwrap());
         r
     };
     assert!(connect_async(req("healix=no")).await.is_err());
-    let res = request(addr, addr, url, info["code"].as_str().unwrap());
-    let cookie = res
-        .lines()
-        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
-        .unwrap()
-        .split_once(':')
-        .unwrap()
-        .1
-        .trim()
-        .split(';')
-        .next()
-        .unwrap();
+    let cookie = l.cookie.as_str();
     let (mut ws, _) = connect_async(req(cookie)).await.unwrap();
     for (id, method, params) in [
         (1, "hello", json!({"protocol":1,"protocol_min":1,"role":"operator"})),
@@ -150,5 +284,5 @@ async fn a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon(
     assert!(matches!(end, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
     assert!(connect_async(req(cookie)).await.is_err());
     let next = e.json(&["web", "login"]);
-    assert!(request(addr, addr, url, next["code"].as_str().unwrap()).starts_with("HTTP/1.1 204"));
+    assert!(request(addr, addr, url, next["code"].as_str().unwrap()).starts_with("HTTP/1.1 200"));
 }

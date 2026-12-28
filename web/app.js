@@ -1,4 +1,5 @@
 import { Wire } from "./wire.js";
+import { seen } from "./text.js";
 const $ = (id) => document.getElementById(id);
 const words = await fetch("/words.json", { cache: "no-store" }).then((r) => r.json());
 let lang = navigator.language.startsWith("ko") ? "ko" : "en";
@@ -52,6 +53,10 @@ function logo() {
   img.alt = "";
   img.src = "/mark.svg";
   return img;
+}
+// For what somebody decides about.
+function said(tag, text) {
+  return node(tag, "", seen(text));
 }
 function button(text, action, cls = "") {
   const b = node("button", cls, text);
@@ -200,7 +205,7 @@ function empty() {
 }
 function showDiff(parent, diff) {
   const pre = node("pre");
-  for (const part of String(diff)
+  for (const part of seen(diff)
     .split(/(?=^[-+])|(?<=\n)(?=[^-+])/m)
     .slice(0, 5000)) {
     pre.append(node("span", part.startsWith("+") ? "add" : part.startsWith("-") ? "remove" : "", part));
@@ -214,32 +219,64 @@ $("changes").onclick = guarded(async () => {
   const diff = $("diff");
   diff.replaceChildren();
   for (const f of files) {
-    diff.append(node("h3", "", f.path));
+    diff.append(said("h3", f.path));
     showDiff(diff, f.diff || f.state);
   }
   if (!files.length) diff.textContent = t("empty");
   $("files").showModal();
 });
+// A click so soon after a request appeared was meant for the one before it.
+// The terminal waits as long: PAUSE in crates/app/src/chat/choice.rs.
+const PAUSE = 500;
+let shown = "",
+  since = 0,
+  sending = false,
+  allow = () => {},
+  arming;
+function arm() {
+  clearTimeout(arming);
+  allow();
+  const left = PAUSE - (performance.now() - since);
+  if (shown && left > 0) arming = setTimeout(arm, left + 1);
+}
+function meant() {
+  return !!shown && !sending && !document.hidden && performance.now() - since >= PAUSE;
+}
+document.addEventListener("visibilitychange", () => {
+  // Nobody read it while the tab was behind another.
+  since = performance.now();
+  arm();
+});
 function drawChoice() {
   decision.replaceChildren();
   decision.hidden = true;
-  if (!canAct()) return;
+  allow = () => {};
   const a = waiting[0],
     q = question,
     plan = q?.plan;
-  if (!a && !q) return;
+  if (!canAct() || (!a && !q)) {
+    shown = "";
+    return;
+  }
   decision.hidden = false;
+  const now = JSON.stringify([sid, a ? "approval" : "question", (a || q).id, (a || plan)?.fingerprint]);
+  if (shown !== now) {
+    shown = now;
+    since = performance.now();
+  }
   const key = epoch;
   const actions = node("div", "actions");
   const resolve = guarded(async (method, params) => {
     if (!canAct() || key !== epoch || a !== waiting[0] || q !== question) return;
     for (const b of decision.querySelectorAll("button,input")) b.disabled = true;
+    sending = true;
     try {
       await link.call(method, params, true);
       if (key !== epoch) return;
       if (a) waiting = waiting.filter((x) => x.id !== a.id);
       else if (q === question) question = null;
     } finally {
+      sending = false;
       drawChoice();
       sync();
     }
@@ -248,9 +285,8 @@ function drawChoice() {
   if (a) {
     const host = hello.hostname;
     decision.append(
-      node(
+      said(
         "p",
-        "",
         t("host") +
           " " +
           host +
@@ -265,50 +301,59 @@ function drawChoice() {
           " " +
           a.risk,
       ),
-      node("pre", "", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
-      node("p", "", t("reason") + " " + (a.reason || a.context?.summary || "")),
+      said("pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
+      said("p", t("reason") + " " + (a.reason || a.context?.summary || "")),
     );
     if (a.context?.diff) showDiff(decision, a.context.diff);
     const decide = (answer) =>
       resolve("approval.resolve", { id: a.id, decision: answer, fingerprint: a.fingerprint });
     const yes = button(t("approve"), () => decide("approve"), "primary");
-    yes.disabled = !a.fingerprint || !a.args;
+    let typed = () => true;
     if (!/^R[0-3]$/.test(a.risk) || a.context?.privileged) {
       const confirm = node("input");
       confirm.autocomplete = "off";
       confirm.placeholder = t("type");
       confirm.setAttribute("aria-label", t("type"));
-      confirm.oninput = () => {
-        yes.disabled = !host || confirm.value !== host || !a.fingerprint || !a.args;
-      };
-      yes.disabled = true;
+      confirm.oninput = () => allow();
+      typed = () => !!host && confirm.value === host;
       decision.append(confirm);
     }
+    allow = () => {
+      yes.disabled = !meant() || !typed() || !a.fingerprint || !a.args;
+    };
     actions.append(
       button(t("deny"), () => decide("deny")),
       yes,
     );
   } else if (plan) {
-    decision.append(node("pre", "", plan.text), node("p", "", plan.permission_after));
+    decision.append(said("pre", plan.text), said("p", plan.permission_after));
     const decide = (answer) =>
       resolve("plan.answer", { session: sid, id: q.id, answer, fingerprint: plan.fingerprint });
+    const yes = button(t("accept"), () => decide("yes"), "primary");
+    allow = () => {
+      yes.disabled = !meant() || !plan.fingerprint;
+    };
     actions.append(
       button(t("reject"), () => decide("no")),
-      button(t("accept"), () => decide("yes"), "primary"),
+      yes,
     );
   } else {
     const input = node("input");
     input.id = "answer";
     input.autocomplete = "off";
-    input.setAttribute("aria-label", q.question);
-    decision.append(node("p", "", q.question), input);
+    input.setAttribute("aria-label", seen(q.question));
+    decision.append(said("p", q.question), input);
     const send = (text) => {
       if (text.trim()) return resolve("question.answer", { session: sid, question: q.id, text });
     };
     input.onkeydown = (e) => {
       if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) send(input.value);
     };
-    for (const option of q.options || []) actions.append(button(option, () => send(option)));
+    const options = (q.options || []).map((option) => button(seen(option), () => send(option)));
+    actions.append(...options);
+    allow = () => {
+      for (const b of options) b.disabled = !meant();
+    };
     actions.append(button(t("answer"), () => send(input.value), "primary"));
   }
   if (a || plan) {
@@ -316,6 +361,7 @@ function drawChoice() {
     actions.lastChild.id = "approve";
   }
   decision.append(actions);
+  arm();
 }
 
 // Keep a bounded event window and only mount the visible end of it. Mutations
@@ -619,6 +665,33 @@ $("language").onclick = () => {
   if (!records.length) empty();
   sync();
 };
+// The cookie reaches every program on this host, whatever its port. This half
+// of the login stays with this origin and this tab.
+const KEY = "healix.key";
+let key = "";
+try {
+  key = sessionStorage.getItem(KEY) || "";
+} catch {
+  // Storage is off. The login lasts until a reload.
+}
+function keep(value) {
+  key = value;
+  try {
+    if (value) sessionStorage.setItem(KEY, value);
+    else sessionStorage.removeItem(KEY);
+  } catch {}
+}
+function post(path) {
+  const headers = { "X-Healix-Key": key };
+  return fetch(path, { method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(10000) });
+}
+function signIn(message = "") {
+  notice();
+  $("workspace").hidden = true;
+  $("auth").hidden = false;
+  $("error").textContent = message && t(message);
+  $("code").focus();
+}
 let poll;
 function lock() {
   online = false;
@@ -637,25 +710,35 @@ function lock() {
 }
 function connect() {
   clearTimeout(reconnect);
+  if (!key) return signIn();
+  const old = link,
+    used = key;
   const socket = new Wire(
+    used,
     (e, id) => {
       if (link === socket && online && id === sub) event(e);
     },
-    () => {
+    async () => {
       if (socket !== link) return;
       lock();
       notice(t("offline"));
-      if (!hello || ++failures > 5) {
-        $("auth").hidden = false;
-        $("workspace").hidden = true;
-        $("code").focus();
-        if (hello) $("error").textContent = t("offline");
-        return;
+      // A socket does not say why it was refused.
+      const refused = await post("/session").then(
+        (r) => r.status === 401,
+        () => false,
+      );
+      // Somebody may have signed in again while this was asked.
+      if (socket !== link || used !== key) return;
+      if (refused) {
+        keep("");
+        return signIn("ended");
       }
+      if (++failures > 5) return signIn("offline");
       reconnect = setTimeout(connect, Math.min(5000, 500 * 2 ** failures));
     },
   );
   link = socket;
+  old?.socket.close();
   socket
     .hello()
     .then(async (info) => {
@@ -700,17 +783,23 @@ $("login").onsubmit = async (e) => {
   try {
     const res = await fetch("/login", { method: "POST", body: code, redirect: "error" });
     if (!res.ok) throw Error();
+    keep(await res.text());
+    failures = 0;
     $("error").textContent = "";
     connect();
   } catch {
     $("error").textContent = t("invalid");
   }
 };
-$("logout").onclick = guarded(async () => {
-  const r = await fetch("/logout", { method: "POST", redirect: "error" });
-  if (!r.ok) throw Error(t("unknown"));
+$("logout").onclick = async () => {
+  // Without the key nobody can use what the server may still remember.
+  const done = post("/logout").catch(() => {});
+  keep("");
+  link = null;
+  lock();
+  await done;
   location.replace("/");
-});
+};
 window.addEventListener("pagehide", () => {
   link?.socket.close();
 });
