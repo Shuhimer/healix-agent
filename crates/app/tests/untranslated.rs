@@ -30,6 +30,7 @@ const STAYS: &[&str] = &[
     "session {} has more permissions than this one",
     "a subagent cannot hand work off; report what remains as your result",
     "work cannot be delegated any deeper",
+    "{} was changed meanwhile",
     // Only a broken client meets these.
     "sub is required",
     "not valid JSON",

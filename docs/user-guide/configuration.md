@@ -66,7 +66,7 @@ Other keys are accepted, have no effect and are named by `config validate` and
 | `default` | `interactive`: asks before changes |
 | `acceptEdits` | the same, but edits in the workspace do not ask |
 | `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies, if `healix.policy.plan` is `true`; without that key it is `read_only`, so that a yes changes nothing. |
-| `auto` | `autonomous`: bounded changes in the workspace run, more asks |
+| `auto` | `autonomous`: bounded changes in the workspace run, more asks. It also removes files that it made itself and that nobody changed since; `/undo` brings them back. Not on Windows. |
 | `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
 | `dontAsk` | what would ask is refused |
 
@@ -104,7 +104,8 @@ Differences that make it stricter:
 - `allow` ends at risk class R3. What destroys data or changes a system (R4)
   asks every time, and what is forbidden stays forbidden. Classify a command of
   your own in `healix.policy.commands` if you disagree.
-- Every command of a script has to be allowed or only read. A script that
+- Every command of a script has to be allowed or only read. With `auto`, what that mode permits anyway needs
+  no rule if it stands before the other commands. A script that
   cannot be taken apart, for example one with `$(...)` or a redirection into a
   file, asks.
 - An `ask` rule asks every time.

@@ -1661,6 +1661,11 @@ async fn a_monitor_of_the_agent_follows_the_rules_for_what_it_does() {
         let asked = matches!(d, Decision::Ask { always: true, .. });
         assert!(asked || matches!(d, Decision::Deny { .. }), "{check}: {d:?}");
     }
+    // What a session may do once with its own files, no monitor does again and again.
+    for check in [command("rm -f gone"), shell("rm -f gone"), command("cp log new")] {
+        let d = e.decide("monitor_create", &monitor(check.clone()), Profile::Autonomous);
+        assert!(matches!(d, Decision::Ask { .. }), "{check}: {d:?}");
+    }
     for check in [
         command("uptime"),
         shell("uptime | head -1"),
