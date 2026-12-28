@@ -139,7 +139,9 @@ pub fn tools() -> Vec<Tool> {
             let mut found = vec![];
             // Several exact names may be requested at once.
             for q in s(&a, "query").split(',') {
-                c.rt.mcp.wait_for(&c.rt, &c.session, q, &c.cancel).await?;
+                if let Err(e) = c.rt.mcp.wait_for(&c.rt, &c.session, q, &c.cancel).await {
+                    return crate::mcp::failed_call(e);
+                }
                 let q=q.trim().strip_suffix('*').filter(|p|p.starts_with("mcp__") && p.ends_with("__")).unwrap_or(q);
                 let hits = c.rt.registry.search(q, 6, &c.session.workspace);
                 let exact = hits.first().filter(|t| t.name == q.trim().to_lowercase()).cloned();
@@ -149,13 +151,15 @@ pub fn tools() -> Vec<Tool> {
             if found.is_empty() {
                 return Ok(ToolOutput::text("No matching tools."));
             }
+            // Their descriptions and schemas are the words of a server.
+            let untrusted = found.iter().any(|t| t.name.starts_with("mcp__"));
             let mut live = c.session.live();
             let mut out = String::from("Loaded, callable from now on:\n");
             for t in found {
                 live.activated.insert(t.name.clone());
                 out.push_str(&format!("- {}: {}\n  {}\n", t.name, t.description, t.schema));
             }
-            Ok(ToolOutput::text(out))
+            Ok(ToolOutput { untrusted, ..ToolOutput::text(out) })
         }),
         Tool::new(
             "memory", crate::context::RECALL,

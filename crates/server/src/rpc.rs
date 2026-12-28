@@ -617,6 +617,18 @@ impl Server {
         r
     }
 
+    /// Who logged in to or out of a server. What a provider or a client sent
+    /// for it is a secret and does not get here. It has happened, whatever
+    /// becomes of its record.
+    fn audit_login(&self, conn: &Conn, method: &str, server: &str, session: Option<String>, outcome: &str) {
+        let known = self.rt.external.current().mcp.contains_key(server);
+        let what = json!({"session": session, "outcome": outcome});
+        let user = format!("user:{}", conn.user);
+        if let Err(e) = self.rt.db.audit(&user, method, if known { server } else { "" }, &what) {
+            tracing::error!(method, "keeping the record of a login failed: {e:#}");
+        }
+    }
+
     /// Refuse input for a session that somebody else controls.
     fn check_control(&self, conn: &Conn, session: &str) -> Result<()> {
         let mode = lock(&self.conns).get(&conn.no).and_then(|c| c.attached.get(session).copied());
@@ -1218,6 +1230,7 @@ impl Server {
                 self.set_state(&i.id, "stopped")?;
                 self.interrupt_session(&i.id, &conn.user);
                 self.stop_processes(&i.id).await;
+                self.rt.mcp.leave(&self.rt, &i.id).await;
                 if let Some(s) = self.opened(&i.id) {
                     self.session_ended(&s, "other", "stop");
                 }
@@ -1230,6 +1243,9 @@ impl Server {
                     self.require_quiet(&i.id)?;
                 }
                 self.rt.sessions.archive(&i.id, archive)?;
+                if archive {
+                    self.rt.mcp.leave(&self.rt, &i.id).await;
+                }
                 if let Some(s) = self.opened(&i.id).filter(|_| archive) {
                     self.session_ended(&s, "other", "archive");
                 }
@@ -1245,6 +1261,7 @@ impl Server {
                 self.stop_processes(&i.id).await;
                 let open = lock(&self.open).remove(&i.id);
                 self.rt.sessions.delete(&i.id)?;
+                self.rt.mcp.leave(&self.rt, &i.id).await;
                 healix_agent::grants::forget(&self.rt.db, &i.id, &conn.user)?;
                 if let Some(s) = open {
                     self.session_ended(&s, "other", "delete");
@@ -1555,16 +1572,24 @@ impl Server {
                 json!({"prompt": healix_agent::custom::expand(&self.rt, &place()?, s("name"), s("arguments"))?})
             }
             "mcp.oauth.login" => {
-                let address =
-                    self.rt.mcp.login(&self.rt, conn.no, s("name"), s("session"), p["client_id"].as_str()).await?;
+                let id = session().ok().map(|i| i.id);
+                let r = self.rt.mcp.login(&self.rt, conn.no, s("name"), s("session"), p["client_id"].as_str()).await;
+                self.audit_login(conn, method, s("name"), id, if r.is_ok() { "started" } else { "failed" });
+                let address = r?;
                 json!({"address":address})
             }
             "mcp.oauth.complete" => {
-                self.rt.mcp.complete(&self.rt, conn.no, s("name"), s("session"), s("callback")).await?;
+                let id = session().ok().map(|i| i.id);
+                let r = self.rt.mcp.complete(&self.rt, conn.no, s("name"), s("session"), s("callback")).await;
+                self.audit_login(conn, method, s("name"), id, if r.is_ok() { "authorized" } else { "failed" });
+                r?;
                 json!({"authorized":true})
             }
             "mcp.oauth.logout" => {
-                self.rt.mcp.logout(&self.rt, s("name")).await?;
+                let r = self.rt.mcp.logout(&self.rt, s("name")).await;
+                let id = r.as_ref().ok().cloned().flatten();
+                self.audit_login(conn, method, s("name"), id, if r.is_ok() { "logged_out" } else { "failed" });
+                r?;
                 json!({"authorized":false})
             }
             "mcp.list" => json!(self.rt.mcp.status(&self.rt, &place()?).await),

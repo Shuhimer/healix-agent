@@ -853,8 +853,7 @@ impl Runtime {
         self.allowed_by(&s.settings, tool)
     }
     pub fn allowed_by(&self, settings: &healix_core::config::SessionPreset, tool: &str) -> bool {
-        let hit =
-            |l: &[String]| l.iter().any(|p| globset::Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)));
+        let hit = |l: &[String]| crate::policy::listed(l, tool);
         self.policy.tool_available(tool)
             && (settings.tools.is_empty() || hit(&settings.tools))
             && !hit(&settings.deny_tools)
@@ -973,7 +972,13 @@ impl Runtime {
             && self.registry.get(&call.name, &s.workspace).is_none()
             && let Err(e) = self.mcp.wait_for(self, s, &call.name, cancel).await
         {
-            return fail(call, e.to_string());
+            let mut p = fail(call, e.to_string())?;
+            if crate::mcp::outside(&e)
+                && let Prep::Answer(o) = &mut p.outcome
+            {
+                o.text = prompt::untrusted("mcp", &o.text);
+            }
+            return Ok(p);
         }
         let Some(tool) = self.registry.get(&call.name, &s.workspace) else {
             let near: Vec<String> =
@@ -1122,6 +1127,9 @@ impl Runtime {
 
     /// What the policy says about a call at this moment.
     pub(crate) fn judge(&self, s: &Session, tool: &Tool, a: &Assessment) -> Decision {
+        if a.also.iter().any(|n| crate::policy::listed(&s.settings.deny_tools, n)) {
+            return Decision::Deny { reason: format!("tool {} is not available in this session", tool.name) };
+        }
         match s.planning() {
             true => self.policy.decide_planning(&tool.name, a, &s.workspace),
             false => self.policy.decide(&tool.name, a, s.permission(), &s.workspace),

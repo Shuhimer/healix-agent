@@ -185,6 +185,9 @@ impl Tool {
             Some(f) => {
                 let mut a = f(args, ctx);
                 a.risk = a.risk.max(self.base_risk);
+                if !a.commands.is_empty() || a.script.is_some() {
+                    a.cwd = opt(args, "cwd").map(|d| ctx.path(d));
+                }
                 a
             }
             None => Assessment::new(self.base_risk, summarize(&self.name, args)),

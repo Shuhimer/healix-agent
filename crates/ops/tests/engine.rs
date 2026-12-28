@@ -2059,3 +2059,18 @@ async fn a_limit_does_not_spend_a_schedule_retry() {
     .await;
     assert_eq!(r.host.prompts.lock().unwrap().len(), 1);
 }
+
+/// A rule that allows a command counts for a monitor where it counts for a call.
+#[tokio::test]
+async fn a_monitor_elsewhere_needs_more_than_a_rule_for_its_command() {
+    use healix_agent::Decision;
+    use healix_core::config::Profile;
+    let e = Someone::new(|c| c.shared.allow = vec!["monitor_create".into(), "exec(cargo check)".into()]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let decide = |cwd: Value| {
+        let check = json!({"type": "command", "command": ["cargo", "check"], "cwd": cwd});
+        e.decide("monitor_create", &json!({"name": "m", "check": check}), Profile::Interactive)
+    };
+    assert_eq!(decide(json!(e.s.workspace)), Decision::Allow);
+    assert!(matches!(decide(json!(elsewhere.path())), Decision::Ask { .. }));
+}

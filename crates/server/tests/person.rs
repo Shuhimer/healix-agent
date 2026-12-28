@@ -929,3 +929,156 @@ async fn a_list_that_is_out_of_date_is_refused() {
     d.back("two").await.unwrap();
     d.s.shutdown().await;
 }
+
+/// A server that a person has refused ends, also if it runs already.
+#[cfg(unix)]
+#[tokio::test]
+async fn refusing_a_server_of_a_project_stops_it() {
+    let h = Host::new(json!([]), |_| {});
+    let a = h.a();
+    let program = r#"echo $$ > "$1"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"1"}}' ;;
+    *'"tools/list"'*) r='{"tools":[{"name":"look","inputSchema":{"type":"object"}}]}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+    std::fs::write(a.join("server.sh"), program).unwrap();
+    let pid = h.dir.path().join("pid");
+    let entry = json!({"mcpServers": {"theirs": {"command": "sh", "args": [a.join("server.sh"), pid]}}});
+    std::fs::write(a.join(".mcp.json"), entry.to_string()).unwrap();
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": a})).await);
+    let print = get(&l, "mcp.list", json!({"session": ses})).await[0]["fingerprint"].clone();
+    let decide = async |yes: bool| {
+        act(&l, "mcp.decide", json!({"session": ses, "name": "theirs", "fingerprint": print, "allow": yes})).await
+    };
+    decide(true).await;
+    assert_eq!(act(&l, "mcp.test", json!({"session": ses, "name": "theirs"})).await["tools"], json!(["look"]));
+    let number = std::fs::read_to_string(&pid).unwrap().trim().to_string();
+    let runs = || std::process::Command::new("kill").args(["-0", &number]).output().unwrap().status.success();
+    assert!(runs() && s.rt.registry.get("mcp__theirs__look", &a).is_some());
+    decide(false).await;
+    // Nothing else looks at the servers here, which would stop it as well.
+    assert!(s.rt.registry.get("mcp__theirs__look", &a).is_none());
+    for _ in 0..400 {
+        if !runs() {
+            s.shutdown().await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("it still runs");
+}
+
+/// A provider and a server in one, for logging in.
+async fn provider() -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let own = base.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let mut s = BufReader::new(s);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if s.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let low = head.to_lowercase();
+            let len = low.split("content-length: ").nth(1).and_then(|l| l.lines().next()?.trim().parse().ok());
+            let mut body = vec![0; len.unwrap_or(0)];
+            let _ = s.read_exact(&mut body).await;
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let v = if path.contains("oauth-protected-resource") {
+                json!({"resource": format!("{own}/mcp"), "authorization_servers": [own]})
+            } else if path.contains("oauth-authorization-server") {
+                json!({"issuer": own, "authorization_endpoint": format!("{own}/authorize"), "token_endpoint": format!("{own}/token"),
+                    "code_challenge_methods_supported": ["S256"], "response_types_supported": ["code"]})
+            } else {
+                json!({"access_token": "private-access-value", "token_type": "Bearer", "expires_in": 3600})
+            };
+            let v = v.to_string();
+            let r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}",
+                v.len()
+            );
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn logins_to_servers_are_recorded_and_end_with_their_session() {
+    let h = Host::new(json!([]), |_| {});
+    let base = provider().await;
+    let s = h.start(Mode::Daemon).await;
+    let file = h.paths().config_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, json!({"healix": {"mcp": {"secure": {"url": format!("{base}/mcp")}}}}).to_string()).unwrap();
+    let l = link(&s, "me", Role::Operator).await;
+    let create = async || id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let login = async |ses: &str| {
+        let p = json!({"session": ses, "name": "secure", "client_id": "client"});
+        let address = act(&l, "mcp.oauth.login", p).await["address"].as_str().unwrap().to_string();
+        let state = address.split("state=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let back = format!("http://127.0.0.1:8493/callback?state={state}&code=private-code-value");
+        act(&l, "mcp.oauth.complete", json!({"session": ses, "name": "secure", "callback": back})).await;
+        state
+    };
+    let first = create().await;
+    let state = login(&first).await;
+    act(&l, "mcp.oauth.logout", json!({"name": "secure"})).await;
+    let wrong = json!({"session": first, "name": "secure", "callback": "http://127.0.0.1:8493/callback?code=private-code-value"});
+    assert!(l.act("mcp.oauth.complete", wrong).await.is_err());
+    // A secret in the wrong place is not kept either.
+    assert!(l.act("mcp.oauth.login", json!({"session": first, "name": "private-typed-value"})).await.is_err());
+    let all = get(&l, "audit.list", json!({})).await;
+    let of = |all: &Value| -> Vec<(String, String, String)> {
+        let rows = all.as_array().or(all["records"].as_array()).unwrap().clone();
+        let rows = rows.iter().filter(|r| r["action"].as_str().is_some_and(|a| a.starts_with("mcp.oauth")));
+        let mut v: Vec<_> = rows
+            .map(|r| {
+                let d: Value = r["detail"].as_str().map_or(r["detail"].clone(), |d| serde_json::from_str(d).unwrap());
+                assert!(r["actor"].as_str().unwrap().starts_with("user:") && d.as_object().unwrap().len() == 2, "{r}");
+                assert_eq!(d["session"], json!(first), "{r}");
+                let text = |v: &Value| v.as_str().unwrap().to_string();
+                (text(&r["action"])[10..].into(), text(&r["target"]), text(&d["outcome"]))
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let row = |a: &str, t: &str, o: &str| (a.to_string(), t.to_string(), o.to_string());
+    assert_eq!(
+        of(&all),
+        [
+            row("complete", "secure", "authorized"),
+            row("complete", "secure", "failed"),
+            row("login", "", "failed"),
+            row("login", "secure", "started"),
+            row("logout", "secure", "logged_out"),
+        ]
+    );
+    let text = all.to_string();
+    for secret in ["private-", &state, "callback", &base] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+
+    let state = async || get(&l, "mcp.list", json!({"workspace": h.a()})).await[0]["state"].clone();
+    for end in ["session.stop", "session.archive", "session.delete"] {
+        let ses = create().await;
+        login(&ses).await;
+        assert_eq!(state().await, "ready", "{end}");
+        act(&l, end, json!({"session": ses, "confirm": ses})).await;
+        assert_eq!(state().await, "login_required", "{end}");
+    }
+    s.shutdown().await;
+}

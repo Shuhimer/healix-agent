@@ -85,6 +85,11 @@ through other commands (`timeout 5 …`) only with options that are known. One t
 command in every form that it may have. Where a line is worse than each of its commands, such as when one gives
 another the names of files, no such rule is enough.
 
+A rule that allows counts only where the command runs in the workspace or in a directory of `write_paths`. The
+words `cargo check` say nothing about whose project it is, and in a directory that was downloaded they start the code of somebody else.
+`cwd` of the call and each `cd` before the command count alike; as a `cd` can fail, the directory before it counts as well.
+This holds for every such rule, also for `Bash` without a pattern. Rules that forbid or ask count everywhere.
+
 ### Files that a command names
 
 Words are resolved from where the command runs: `cwd`, each target of `cd`, and `git -C`. `cd` with more than one

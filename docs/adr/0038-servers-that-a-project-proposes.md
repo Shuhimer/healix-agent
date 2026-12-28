@@ -14,7 +14,7 @@ An entry is a proposal. A person answers for one directory and the content of
 one entry, identified by a hash of the text as it is in the file. The client
 sends the hash of what it showed, and the server compares it with the file. Any
 change is a new question. Before a yes nothing is started, contacted or filled
-in.
+in. A no also stops the server if it runs already.
 
 Variables (`${NAME}`) are filled in after the approval. Secret references are
 not, because `command:` would start another program. A server of the person's
