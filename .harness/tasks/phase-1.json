@@ -1913,5 +1913,51 @@
       "Linux before the change: the new tests failed, those for read_only because agent_spawn did not know it",
       "Linux after the change: the tests of healix-providers, healix-agent, healix-server, healix-tui, healix-core and healix passed"
     ]
+  },
+  {
+    "id": "A-35",
+    "title": "Tables stay tables in a narrow terminal",
+    "description": "A table of an answer that does not fit was turned into a list at once. Its cells are wrapped instead, and tables of commands wrap in a terminal where they cut.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Columns that fit keep their width and the widest give way first, none below the smaller of 8 and its own width; only where that does not fit is the list shown",
+      "Text is wrapped between words, a word is broken only when it is wider than its column, and characters are counted by display width and never cut",
+      "Colours end with their line of the cell, escaped marks stay, and where rows have several lines the end of a row is visible",
+      "The alignment of the delimiter row is followed and a table that fits and names none looks as before",
+      "Tables of commands wrap only where the output is a terminal of a known width; other output is unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/markdown.rs::no_line_of_a_table_is_wider_than_the_width",
+      "crates/app/src/markdown.rs::a_table_that_fits_is_shown_as_before",
+      "crates/app/src/markdown.rs::a_narrow_table_wraps_inside_its_cells",
+      "crates/app/src/markdown.rs::colours_end_where_their_line_of_the_cell_does",
+      "crates/app/src/markdown.rs::columns_are_aligned_as_the_table_says",
+      "crates/app/src/markdown.rs::narrow_columns_end_in_the_list",
+      "crates/app/src/view.rs::a_terminal_wraps_cells_and_a_pipe_does_not"
+    ],
+    "verify": [
+      "cargo xtask fmt",
+      "cargo xtask lint",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cargo test -p healix"
+    ],
+    "files": [
+      "crates/app/src/markdown.rs",
+      "crates/app/src/view.rs"
+    ],
+    "limitations": [
+      "Not looked at in a real terminal; that a command recognises its terminal has no test",
+      "Colours of a wrapped table are tested for a single cell, not for a whole table",
+      "Windows code was only cross-checked from Linux; nothing ran on Windows or macOS"
+    ],
+    "evidence": [
+      "Linux, the former implementation with the new tests of markdown.rs that do not use new functions: four failed",
+      "Linux after the change: fmt, lint, lint for x86_64-pc-windows-gnu and the tests of package healix passed"
+    ]
   }
 ]

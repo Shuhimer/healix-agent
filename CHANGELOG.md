@@ -30,6 +30,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A table in an answer stays a table in a narrow terminal: text is wrapped inside
+  the cells, and where a row has several lines, the next one is set apart. Only where
+  the columns cannot be narrow enough is it shown as a list. The columns are
+  aligned as the table says (`:--`, `:-:`, `--:`).
+- Tables of commands wrap their cells in a terminal where they cut them before.
+  Output into pipes and files is as it was.
 - `mkdir` with `-p` and `-v` in the workspace is judged like writing a file, so `autonomous` does not wait for it. Links that
   lead outside, `.git`, variables and other options still ask.
 - Files that the model has read stay known after a restart of the daemon. A file that changed must still be read again.
