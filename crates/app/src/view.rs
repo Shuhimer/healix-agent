@@ -664,7 +664,7 @@ pub fn grant_report(v: &Value) -> String {
 pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     let c = &a["context"];
     let mut flat = a.clone();
-    for k in ["summary", "workspace", "user", "reason_detail", "kubernetes_context", "impact"] {
+    for k in ["summary", "workspace", "user", "why", "reason_detail", "kubernetes_context", "impact"] {
         if !c[k].is_null() {
             flat[k] = c[k].clone();
         }
@@ -688,6 +688,7 @@ pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
         "summary",
         "risk",
         "reason",
+        "why",
         "impact",
         "requested_at",
         "expires_at",

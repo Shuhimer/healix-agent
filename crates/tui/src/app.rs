@@ -177,6 +177,8 @@ pub enum Modal {
         input: Editor,
         closed: Option<String>,
         scroll: u16,
+        /// It is approved only after all of it was on the screen.
+        read: Read,
     },
     /// The session is controlled by someone else.
     Controlled {
@@ -602,6 +604,7 @@ impl Ui {
                     choice: 0,
                     input: Editor::default(),
                     scroll: 0,
+                    read: Read::default(),
                 });
             }
             (Purpose::Text(title), Ok(v)) => {
@@ -1810,7 +1813,7 @@ impl Ui {
                 KeyCode::Char('n') => *yes = false,
                 _ => {}
             },
-            Modal::Review { target, detail, choice, word, input, closed, scroll } => {
+            Modal::Review { target, detail, choice, word, input, closed, scroll, read } => {
                 let longer = for_this_work(detail);
                 let n = if longer.is_some() { 4 } else { 3 };
                 let typing = word.is_some() && approves(*choice);
@@ -1822,6 +1825,8 @@ impl Ui {
                     KeyCode::Enter => {
                         let decision = match *choice {
                             1 | 3 if self.readonly || closed.is_some() => None,
+                            // The dialog says why.
+                            1 | 3 if !read.all() => return vec![],
                             1 | 3 if word.as_ref().is_some_and(|w| input.buf.trim() != w) => {
                                 let m = self.t("dash.not_confirmed");
                                 self.toast(m, true);
@@ -1843,6 +1848,7 @@ impl Ui {
                         self.modal = None;
                         return e.into_iter().collect();
                     }
+                    KeyCode::PageUp | KeyCode::PageDown => scrolled(scroll),
                     _ if typing => drop(input.key(k)),
                     _ => scrolled(scroll),
                 }

@@ -79,6 +79,7 @@ fn press(ui: &mut Ui, keys: &str) -> Vec<Effect> {
         let (m, k) = k.strip_prefix("ctrl+").map_or((KeyModifiers::NONE, k), |k| (KeyModifiers::CONTROL, k));
         let code = match k {
             "enter" => KeyCode::Enter,
+            "pgup" => KeyCode::PageUp,
             "pgdn" => KeyCode::PageDown,
             "esc" => KeyCode::Esc,
             "tab" => KeyCode::Tab,
@@ -851,4 +852,80 @@ fn a_daemon_that_says_no_details_is_told_as_such() {
     let mut u = proposal(Lang::En, json!({"n": 1, "summary": "cargo check", "risk": "R3", "grantable": true}));
     press(&mut u, "enter down down enter");
     assert!(shot(&mut u, 160, 34).contains("does not say what else"));
+}
+
+/// The dashboard with this request open.
+fn review(a: Value) -> Ui {
+    let mut u = ui(&["local"]);
+    live(&mut u, "local", "srv", json!({"approvals": [a.clone()]}));
+    let fetch = press(&mut u, "7 enter").into_iter().find_map(|e| match e {
+        Effect::Fetch { target, purpose: Purpose::Approval, .. } => Some(target),
+        _ => None,
+    });
+    u.fetched(&fetch.unwrap(), Purpose::Approval, Ok(a));
+    u
+}
+fn asked(risk: &str, command: &str) -> Value {
+    json!({"id": "apr_1", "status": "pending", "risk": risk, "tool": "shell", "session_id": "ses_1", "fingerprint": "f",
+        "reason": "changes a file", "args": {"command": command}, "requested_at": healix_core::now(),
+        "context": {"summary": "x", "grantable": true, "why": "Reason: read-only", "caller": {"attended": true}}})
+}
+fn decided(e: &[Effect]) -> Option<&str> {
+    e.iter().find_map(|e| match e {
+        Effect::Call(c) if c.method == "approval.resolve" => c.params["decision"].as_str(),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_request_is_approved_after_its_end_was_on_the_screen() {
+    let long = format!("{} --the-end", "word ".repeat(900));
+    for (risk, choose, enter) in [
+        ("R3", "tab", "enter"),
+        ("R3", "left", "enter"),
+        ("R4", "tab l o c a l", "enter"),
+        ("R4", "left l o c a l", "enter"),
+    ] {
+        let mut u = review(asked(risk, &long));
+        let s = shot(&mut u, 100, 24);
+        assert!(s.contains("▼ …") && s.contains("PgDn") && !s.contains("--the-end"), "{s}");
+        press(&mut u, choose);
+        shot(&mut u, 100, 24);
+        assert_eq!(decided(&press(&mut u, enter)), None, "{risk} {choose}");
+        assert!(u.modal.is_some(), "it is still open");
+        // Also while the name is typed.
+        for _ in 0..40 {
+            press(&mut u, "pgdn");
+            shot(&mut u, 100, 24);
+        }
+        assert!(!shot(&mut u, 100, 24).contains("▼ …"));
+        assert_eq!(decided(&press(&mut u, enter)), Some("approve"), "{risk} {choose}");
+    }
+    let mut u = review(asked("R4", &long));
+    shot(&mut u, 100, 24);
+    assert_eq!(decided(&press(&mut u, "tab tab enter")), Some("deny"), "a no needs no reading");
+}
+
+/// More rows than fit into the number that they were counted with.
+#[test]
+fn a_request_of_very_many_lines_says_that_there_is_more() {
+    let mut u = review(asked("R3", "x"));
+    let Some(Modal::Review { detail, .. }) = &mut u.modal else { panic!() };
+    detail["context"]["impact"] = json!("a\n".repeat(65_536));
+    let s = shot(&mut u, 100, 24);
+    assert!(s.contains("▼ …"), "{s}");
+    assert_eq!(decided(&press(&mut u, "tab enter")), None);
+}
+
+#[test]
+fn a_request_names_the_words_of_the_agent() {
+    for lang in [Lang::En, Lang::Ko] {
+        let mut u = review(asked("R3", "x"));
+        u.lang = lang;
+        let s = shot(&mut u, 120, 34);
+        let row = s.lines().find(|l| l.contains("Reason: read-only")).unwrap();
+        assert!(row.contains(&*lang.t("dash.col.agent_says")), "{s}");
+        let ours = s.lines().find(|l| l.contains(&lang.reason("changes a file"))).unwrap();
+        assert!(ours.contains(&*lang.t("dash.col.reason")), "{s}");
+    }
 }

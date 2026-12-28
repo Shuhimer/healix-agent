@@ -74,6 +74,12 @@ fn said(tool: &str, key: &str, v: &Value) -> bool {
         }
 }
 
+/// What the agent says about a call, on one line. It is never our reason.
+pub fn in_words(s: &str) -> String {
+    let s = visible(&healix_core::text::strip_ansi(&redact(s)).replace(char::is_control, " "));
+    healix_core::text::fit(s.trim(), 300)
+}
+
 /// The arguments beside the summary, without secrets and with what nobody
 /// would see made visible. `cwd` is the directory of a command.
 fn details(tool: &str, args: &Value, summary: &str, cwd: Option<&Path>, ws: &Path) -> Vec<Detail> {
@@ -1004,11 +1010,8 @@ impl Runtime {
             } else if self.granted(ctx, &op, args)?.is_some() {
                 said.push(format!("- {about}: is approved already"));
             } else {
-                let why = redact(call["reason"].as_str().unwrap_or(""));
-                let why = visible(&healix_core::text::strip_ansi(&why).replace(char::is_control, " "));
-                items.push(
-                    json!({"op": op, "why": healix_core::text::fit(why.trim(), 300), "approval": null, "once": false, "least": c.least()}),
-                );
+                let why = in_words(call["reason"].as_str().unwrap_or(""));
+                items.push(json!({"op": op, "why": why, "approval": null, "once": false, "least": c.least()}));
             }
         }
         if items.is_empty() {
