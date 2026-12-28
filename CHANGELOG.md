@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Monitors save notification queues and event acknowledgements together. Failed writes leave
+  events pending and allow later events to proceed.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added
