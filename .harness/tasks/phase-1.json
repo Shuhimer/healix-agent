@@ -2050,6 +2050,7 @@
       "Linux before the change: 17 of the 18 tests in resize.rs failed against the program built from da2ec48, two of them because it does not know healix.ui. The other one, about keys during a change, failed in 2 of 15 runs",
       "Linux after the change: cargo test -p healix, -p healix-tui and -p healix-core passed; the test about keys passed 60 times in a row",
       "Linux, together with A-35 and A-37: all 1,059 tests of cargo xtask verify passed",
+      "CI on macOS: a request was approved during a drag, after it had been drawn for a moment by all appearances. A new change of the size starts the wait again since then",
       "xterm.js with node-pty on Linux: after a fast drag from 100 to 40 columns and back 15 lines of frames were there before the change, and the 2 of the input after it",
       "The greatest transcript of 5,000 rows (0.5 MB of source) was laid out in 12 to 15 ms by the release build on 4 cores, 280 to 290 ms by the debug build",
       "cargo xtask lint for Linux and for x86_64-pc-windows-gnu passed. The latter compiles only"

@@ -24,14 +24,18 @@ pub enum Reply {
 /// Whether keys are meant for a list that has just appeared.
 #[derive(Default)]
 pub struct Arm {
-    /// When it was drawn first. Nothing is while the size of the terminal
-    /// changes, and nobody decides about what cannot be seen.
+    /// Since when it can be seen. Nothing is drawn while the size of the
+    /// terminal changes, and nobody decides about what cannot be seen.
     shown: Option<Instant>,
     armed: bool,
 }
 impl Arm {
     pub fn drawn(&mut self) {
         self.shown.get_or_insert_with(Instant::now);
+    }
+    /// The size changes, so what was drawn is no longer as it was.
+    pub fn hidden(&mut self) {
+        *self = Self::default();
     }
     /// `last` is when the key before came.
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
@@ -88,8 +92,8 @@ impl Choice {
     pub fn meant(&mut self, last: Option<Instant>) -> bool {
         self.arm.meant(last)
     }
-    pub fn drawn(&mut self) {
-        self.arm.drawn();
+    pub fn arm(&mut self) -> &mut Arm {
+        &mut self.arm
     }
     pub fn step(&mut self, down: bool) {
         let n = self.rows.len();
@@ -140,6 +144,13 @@ mod tests {
         assert!(!a.meant(None), "it has just appeared");
         std::thread::sleep(PAUSE);
         a.drawn();
+        assert!(a.meant(None));
+        // The size changes once more.
+        a.hidden();
+        assert!(!a.meant(None));
+        a.drawn();
+        assert!(!a.meant(None));
+        std::thread::sleep(PAUSE);
         assert!(a.meant(None));
     }
 
