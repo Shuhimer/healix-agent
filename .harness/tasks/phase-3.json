@@ -112,5 +112,45 @@
       "Local Linux x86_64: each fault was seen in a failing test before it was mended, except for the tests of the first health request, `--alive`, opening a session, a panicking handler, a failed check, given up together and retention with a transcript, which were written with the change or guard what held",
       "Clippy for x86_64-pc-windows-gnu from Linux; nothing ran on Windows or macOS"
     ]
+  },
+  {
+    "id": "O-03",
+    "title": "Monitor events and their notification queues agree",
+    "description": "A failed notification write could leave an event marked notified with no message for any channel. An acknowledgement failure could leave messages for a pending event.",
+    "phase": 3,
+    "priority": "P0",
+    "dependencies": [
+      "O-02"
+    ],
+    "acceptance": [
+      "The notification batch and its event acknowledgement either both commit or both roll back",
+      "A later event in the same read can still be processed, and a restart recovers pending messages",
+      "Clients and hooks hear about a notification only after a successful commit, including when no channels match",
+      "A check that cannot run retries its warning after the reminder or notification batch could not be saved"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/ops/tests/engine.rs::an_event_and_its_notifications_commit_together",
+      "crates/ops/tests/engine.rs::a_relay_cannot_see_half_a_batch_of_destinations",
+      "crates/ops/tests/engine.rs::even_without_channels_clients_only_hear_about_committed_events",
+      "crates/ops/tests/engine.rs::a_blind_monitor_retries_after_the_queue_could_not_be_written"
+    ],
+    "verify": [
+      "cargo test --locked -p healix-ops --test engine",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/ops/src/monitor.rs",
+      "crates/ops/src/notify.rs",
+      "docs/adr/0077-monitor-notifications.md"
+    ],
+    "limitations": [
+      "The startup recovery pass still checks at most 1,000 pending events",
+      "Delivery over the network and live hooks are outside the transaction"
+    ],
+    "evidence": [
+      "Linux x86_64, temporary SQLite databases and local channels. Fault injection reproduced the failures before the changes. All four regression tests passed after the changes.",
+      "Of 49 engine tests, 45 passed. Four tests require Landlock, which this kernel did not provide."
+    ]
   }
 ]

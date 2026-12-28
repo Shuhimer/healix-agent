@@ -496,6 +496,11 @@ starts an agent session on the incident. A problem that lasts is investigated ag
 only when it gets worse or after growing pauses, at most five times. P0 and P1 are
 repeated until you run `healix incident ack ID`. More in [operations](../operations/README.md).
 
+For `--on-event notify` without remediation, `notified` means the daemon
+has processed the event and saved any messages for matching channels.
+Delivery happens separately. If saving fails, the event stays `pending`.
+The daemon checks up to 1,000 pending events when monitoring starts.
+
 ### Hooks
 
 Programs of yours, or addresses, can hear when an approval waits, when work in the
