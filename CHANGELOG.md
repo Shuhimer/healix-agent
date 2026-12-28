@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Retention keeps sessions with pending or resumable work and the records needed to recover them.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added
