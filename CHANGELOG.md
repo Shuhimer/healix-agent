@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added
