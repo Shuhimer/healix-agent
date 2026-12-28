@@ -3,7 +3,7 @@
 //! This holds the list of denied paths and the rules for files against what
 //! can be read in a command. It is no guarantee: a program may open any file
 //! that its user may open, and only a sandbox prevents that.
-use crate::command::{MAX_DEPTH, options};
+use crate::command::{MAX_DEPTH, goes_back, options};
 use crate::command::{Script, Word, base_name, cmdlets, git_command, names_only, reads_listed, unwrapped};
 use crate::policy::{is_device, normalize};
 use crate::tool::{ToolCtx, resolve};
@@ -31,6 +31,9 @@ pub struct Named {
     pub mentions: BTreeSet<PathBuf>,
     /// Directories that a command makes, with its number.
     pub makes: Vec<(usize, PathBuf)>,
+    /// Files that `rm` removes or `cp` writes, with the number of the command,
+    /// and what is copied there. Only if every word is certain.
+    pub alters: Vec<(usize, PathBuf, Option<PathBuf>)>,
     /// Why the command cannot count as harmless.
     pub ask: Option<String>,
     /// Words that cannot become an option, though they begin with a pattern:
@@ -55,6 +58,7 @@ impl Default for Named {
             reads: BTreeSet::new(),
             mentions: BTreeSet::new(),
             makes: vec![],
+            alters: vec![],
             ask: None,
             settled: vec![],
             literal: vec![],
@@ -148,6 +152,9 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
                 let made = out.places(w, &bases, false);
                 out.makes.extend(made.into_iter().map(|p| (n, p)));
             }
+        }
+        if certain && script.kind.is_none() {
+            out.altered(n, &base_name(&program.text), args, &bases);
         }
         let own_name = |t: &str| if cmdlets { cmdlets::cmdlet(&base_name(t), cfg!(windows)) } else { base_name(t) };
         let name = own_name(&program.text);
@@ -407,6 +414,40 @@ impl Named {
                     dirs.push((path, place));
                 }
             }
+        }
+    }
+
+    fn altered(&mut self, n: usize, name: &str, args: &[Word], bases: &[PathBuf]) {
+        if !matches!(name, "rm" | "cp") {
+            return;
+        }
+        let Some(Ok(g)) = options(name).map(|o| o.read(args, false)) else { return };
+        let words: Vec<&Word> = g.operands.iter().map(|i| &args[*i]).collect();
+        let odd = |w: &&&Word| {
+            let t = w.text.as_str();
+            !w.certain() || t.is_empty() || t.len() > MAX_PATH || t.starts_with('~') || goes_back(t)
+        };
+        if args.iter().any(|a| !a.certain()) || words.iter().any(|w| odd(&w)) {
+            return;
+        }
+        match (name, words.as_slice()) {
+            ("rm", all) if all.iter().all(|w| !w.text.ends_with('/')) => {
+                for w in all {
+                    let found = self.places(w, bases, false);
+                    self.alters.extend(found.into_iter().map(|p| (n, p, None)));
+                }
+            }
+            ("cp", [from, to]) => {
+                for b in bases {
+                    let b = std::slice::from_ref(b);
+                    let (from, to) = (self.places(from, b, false), self.places(to, b, false));
+                    for (f, t) in from.iter().flat_map(|f| to.iter().map(move |t| (f, t))) {
+                        let into = if t.is_dir() { f.file_name().map(|f| t.join(f)) } else { None };
+                        self.alters.push((n, into.unwrap_or_else(|| t.clone()), Some(f.clone())));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

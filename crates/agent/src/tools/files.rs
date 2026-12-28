@@ -74,6 +74,7 @@ async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, 
     let p = c.path(s(a, "path"));
     let _files = c.rt.files.lock().await;
     let (c2, q, a2) = (c.clone(), p.clone(), a.clone());
+    let made = c.session.live().made.clone();
     let late = Arc::new(AtomicBool::new(false));
     let stop = late.clone();
     let r = with_deadline(FS_LIMIT, &c.cancel, move || -> Result<_> {
@@ -83,13 +84,15 @@ async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, 
         if stop.load(Ordering::SeqCst) {
             bail!("nothing was written");
         }
+        let ours = crate::made::place(&q).filter(|p| made.now(p) != crate::made::Now::Other);
         let kept = crate::undo::keep(&c2, &q, &new.bytes)?;
         file::replace(&q, &new.bytes).inspect_err(|_| crate::undo::forget(&c2, kept))?;
-        Ok((now.map(|b| b.text), new.text))
+        let ours = ours.and_then(|p| crate::made::left(&p).map(|m| (p, m)));
+        Ok((now.map(|b| b.text), new.text, ours))
     })
     .await;
     late.store(true, Ordering::SeqCst);
-    let (old, new) = r??;
+    let (old, new, ours) = r??;
     {
         let mut live = c.session.live();
         // The lines have moved, so parts of it do not count any more.
@@ -97,6 +100,9 @@ async fn change(c: &ToolCtx, tool: &'static str, a: &Value) -> Result<(PathBuf, 
         let hash = sha256_hex(&new);
         let seen = if partly { Seen::partly(hash, new.lines().count()) } else { Seen::whole(hash) };
         live.seen.insert(p.clone(), seen);
+        if let Some((place, mark)) = ours {
+            live.made.wrote(place, mark);
+        }
     }
     c.ui.event(crate::ui::AgentEvent::FileChanged { path: p.display().to_string() });
     Ok((p, old, new))

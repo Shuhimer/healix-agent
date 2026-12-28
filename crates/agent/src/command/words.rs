@@ -46,6 +46,8 @@ pub struct Script {
     pub commands: Vec<Vec<Word>>,
     /// Files that are read with `<`, and the number of the command.
     pub inputs: Vec<(usize, Word)>,
+    /// Commands of a pipe. They run at the same time.
+    pub piped: Vec<usize>,
     /// A construct that prevents a low-risk classification.
     pub floor: Option<String>,
     /// Not a shell of POSIX.
@@ -109,7 +111,7 @@ pub fn read(script: &str, braces: bool) -> Result<Script, String> {
     };
     r.all()?;
     let mut out = r.out;
-    // The numbers of the inputs count only commands that are left.
+    // The numbers of inputs and pipes count only commands that are left.
     let kept: Vec<usize> = out
         .commands
         .iter()
@@ -120,6 +122,7 @@ pub fn read(script: &str, braces: bool) -> Result<Script, String> {
         })
         .collect();
     out.inputs.iter_mut().for_each(|i| i.0 = kept[i.0]);
+    out.piped.iter_mut().for_each(|i| *i = kept[*i]);
     out.commands.retain(|c| !c.is_empty());
     Ok(out)
 }
@@ -177,6 +180,10 @@ impl Reader<'_> {
                 '&' | '|' | ';' | '\n' => {
                     if c == '&' && self.it.peek() != Some(&'&') {
                         self.floor("starts a background job");
+                    }
+                    if c == '|' && self.it.peek() != Some(&'|') {
+                        let n = self.out.commands.len();
+                        self.out.piped.extend([n - 1, n]);
                     }
                     if matches!(c, '&' | '|') && self.it.peek() == Some(&c) || c == '|' && self.it.peek() == Some(&'&')
                     {

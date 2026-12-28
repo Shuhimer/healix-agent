@@ -77,7 +77,8 @@ A line of more than 64 KiB, or with more than 16 commands in each other, is not 
    `kubectl get -o yaml` or `json`.
 8. Classes that an operator wrote apply only to words that are certain.
 9. `mkdir` is R2, and the policy looks at where the directories are made
-   ([ADR 71](0071-work-that-nobody-watches.md)).
+   ([ADR 71](0071-work-that-nobody-watches.md)). `rm` and `cp` of files that the session made are R2 as well
+   ([ADR 73](0073-files-that-a-session-made.md)).
 
 A rule that allows (`Bash(npm run *)`) counts only for a line that could be taken apart, and looks
 through other commands (`timeout 5 …`) only with options that are known. One that forbids or asks finds its
