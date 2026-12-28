@@ -89,6 +89,8 @@ A rule that allows counts only where the command runs in the workspace or in a d
 words `cargo check` say nothing about whose project it is, and in a directory that was downloaded they start the code of somebody else.
 `cwd` of the call and each `cd` before the command count alike; as a `cd` can fail, the directory before it counts as well.
 This holds for every such rule, also for `Bash` without a pattern. Rules that forbid or ask count everywhere.
+Only `cwd` and `cd` in the line itself are seen. A program that changes the directory by an option or inside (`npm --prefix`,
+`env -C`, `sh -c 'cd …'`) is not, so a rule as broad as `Bash(npm *)` or `Bash` permits that too.
 
 ### Files that a command names
 

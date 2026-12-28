@@ -592,7 +592,8 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf]) -> bool {
                 for d in at.clone() {
                     let d = crate::tool::resolve(&d, to);
                     if !at.contains(&d) {
-                        lost |= !inside(&d);
+                        // Shells take `..` after a link away by its name, programs follow the link.
+                        lost |= !inside(&d) || !inside(&crate::tools::named::lexical(&d));
                         at.push(d);
                     }
                 }

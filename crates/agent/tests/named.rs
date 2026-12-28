@@ -1015,7 +1015,15 @@ fn a_rule_that_allows_a_command_does_not_follow_it_out_of_the_workspace() {
     let e = env(|c| c.shared.allow = vec!["Bash(npm run *)".into()]);
     std::fs::create_dir_all(e.s.workspace.join("sub")).unwrap();
     std::os::unix::fs::symlink(&out, e.s.workspace.join("link")).unwrap();
-    for s in ["cd sub && npm run x", "npm run x && cd sub && npm run y", &format!("npm run x && cd {out} && ls")] {
+    std::fs::create_dir_all(e.s.workspace.join("a/b")).unwrap();
+    std::fs::create_dir_all(e.s.workspace.join("a/link")).unwrap();
+    std::os::unix::fs::symlink("a/b", e.s.workspace.join("deep")).unwrap();
+    for s in [
+        "cd deep && npm run x",
+        "cd sub && npm run x",
+        "npm run x && cd sub && npm run y",
+        &format!("npm run x && cd {out} && ls"),
+    ] {
         assert_eq!(e.shell(s), Runs, "{s}");
     }
     for s in [
@@ -1027,6 +1035,9 @@ fn a_rule_that_allows_a_command_does_not_follow_it_out_of_the_workspace() {
         &format!("cd sub || cd {out}; npm run x"),
         "cd .. && npm run x",
         "cd link && npm run x",
+        // `a/link` for a program, `link` for the shell.
+        "cd deep/../link && npm run x",
+        "cd deep && cd ../link && npm run x",
         "cd && npm run x",
         "cd ~ && npm run x",
         "cd \"$HOME\" && npm run x",

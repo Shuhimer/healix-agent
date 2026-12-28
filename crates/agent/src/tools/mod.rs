@@ -4,7 +4,7 @@ mod approval;
 pub(crate) mod body;
 pub(crate) mod exec;
 pub(crate) mod files;
-mod named;
+pub(crate) mod named;
 mod net;
 pub mod plan;
 pub mod search;

@@ -111,6 +111,7 @@ Differences that make it stricter:
   file, asks.
 - A rule that allows commands counts only in the workspace and in `write_paths`
   (`additionalDirectories`). Elsewhere, by `cwd` or after `cd`, the command asks. `deny` and `ask` count everywhere.
+  A broad rule such as `Bash(npm *)` still permits options like `--prefix` that lead elsewhere.
 - An `ask` rule asks every time.
 - A command that reads a file whose name is not known beforehand (`cat $FILE`), or everything below a directory
   with closed files, asks in spite of a rule. For `xargs`, the rule has to end with `*`, because more words follow.

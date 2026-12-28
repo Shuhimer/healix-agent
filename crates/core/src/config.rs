@@ -87,6 +87,9 @@ pub struct WebConfig {
     pub read_only: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// A key given on the command line, closed to the agent as well.
+    #[serde(skip)]
+    pub given_key: Option<PathBuf>,
     pub allowed_hosts: Vec<String>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
 }
@@ -97,6 +100,7 @@ defaults!(WebConfig {
     read_only: false,
     tls_cert: None,
     tls_key: None,
+    given_key: None,
     allowed_hosts: vec![],
     trusted_proxies: vec![],
 });
@@ -1276,7 +1280,12 @@ impl Config {
     /// Files that hold credentials for this program, the key of the web listener among them.
     pub fn secret_files(&self) -> Vec<std::path::PathBuf> {
         let file = |r: &str| Some(r.strip_prefix("file:")?.split("#/").next()?.trim().into());
-        self.secrets().into_iter().filter_map(file).chain(self.web.tls_key.clone()).collect()
+        self.secrets()
+            .into_iter()
+            .filter_map(file)
+            .chain(self.web.tls_key.clone())
+            .chain(self.web.given_key.clone())
+            .collect()
     }
 
     fn secrets(&self) -> Vec<&str> {
@@ -1419,6 +1428,9 @@ mod tests {
     fn the_key_of_the_web_listener_is_a_secret_file() {
         let c = parse("[web]\ntls_cert='/etc/web/cert.pem'\ntls_key='/etc/web/key.pem'\n[search]\nkind='brave'\napi_key='file:/k'").unwrap();
         assert_eq!(c.secret_files(), [Path::new("/k"), Path::new("/etc/web/key.pem")]);
+        let mut c = parse("[web]\ntls_cert='/c'\ntls_key='/k'").unwrap();
+        c.web.given_key = Some("/given".into());
+        assert_eq!(c.secret_files(), [Path::new("/k"), Path::new("/given")]);
         assert!(parse("").unwrap().secret_files().is_empty());
     }
 

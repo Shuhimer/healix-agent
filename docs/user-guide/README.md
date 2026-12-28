@@ -765,6 +765,7 @@ Use `healix web --no-open --port 0 --json` to start a temporary listener.
 Keep its output private. Without a daemon, closing this process stops its
 work. Use `--read-only` to request observer access. The default address is
 127.0.0.1:4371. Supply absolute paths with `--tls-cert` and `--tls-key` for TLS.
+With a daemon that already runs, name the key in its settings (`web.tls_key`): only then does its sandbox close the file.
 
 Set `{"healix":{"web":{"enabled":true,"host":"127.0.0.1","port":4371}}}`
 in personal settings to start with the daemon. Check `healix web status`,

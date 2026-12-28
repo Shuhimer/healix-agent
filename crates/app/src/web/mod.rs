@@ -255,7 +255,7 @@ pub async fn command(app: &App, args: Args) -> Result<i32> {
     } else {
         // The sandbox closes the key given here as it closes one in the settings.
         let mut own = app.clone();
-        Arc::make_mut(&mut own.config).web.tls_key = cfg.tls_key.clone();
+        Arc::make_mut(&mut own.config).web.given_key = cfg.tls_key.clone();
         let s = Server::start(own.runtime(None)?, Options { mode: Mode::Standalone, safe_mode: false }).await?;
         standalone = Some(s.clone());
         Target::Here(s)

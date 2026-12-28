@@ -429,7 +429,8 @@ impl Op {
             }
             "similar" => match (&self.prefix, &g.prefix) {
                 (None, None) => self.scope.is_some() && self.scope == g.scope,
-                (own, theirs) => own == theirs,
+                // An older version did not name the directory in it.
+                (own, theirs) => g.details.is_some() && own == theirs,
             },
             _ => false,
         }
@@ -1281,7 +1282,7 @@ mod tests {
         let old: Op = serde_json::from_value(old).unwrap();
         assert!(!old.whole() && !old.grantable() && old.similar().is_none() && old.pattern().is_some());
         let new = Op { details: Some(vec![]), ..old.clone() };
-        assert!(new.covered_by(&old, "exact") && new.covered_by(&old, "similar"));
+        assert!(new.covered_by(&old, "exact") && !new.covered_by(&old, "similar") && new.covered_by(&new, "similar"));
         let more = Op { details: Some(of("exec", json!({"env": {"X": "1"}}))), ..old.clone() };
         assert!(!more.covered_by(&old, "exact") && more.covered_by(&more, "exact"));
     }
