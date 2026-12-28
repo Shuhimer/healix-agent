@@ -2566,6 +2566,7 @@
 "browser.session" = "Session"
 "browser.risk" = "Risk"
 "browser.reason" = "Reason"
+"browser.why" = "The agent says (not checked)"
 "browser.type" = "Type the host name to confirm"
 "browser.approve" = "Approve once"
 "browser.deny" = "Deny"

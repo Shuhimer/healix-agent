@@ -554,8 +554,10 @@ async function exercise() {
     const request = (id) => ({ id, fingerprint: id, tool: "shell", args: { command: id }, risk: "R4" });
     await send("ask");
     await page.locator("#answer").fill("Bl");
-    await arrive("approval.requested", request("first"));
+    const words = { why: "already\u200b approved" };
+    await arrive("approval.requested", { ...request("first"), reason: "deletes files", context: words });
     await decision.getByText('"first"').waitFor();
+    await decision.getByText("The agent says (not checked): already\\u{200b} approved", { exact: true }).waitFor();
     const typing = decision.locator("input");
     await typing.pressSequentially("half");
     await arrive("approval.requested", request("second"));

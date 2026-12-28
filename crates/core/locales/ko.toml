@@ -2566,6 +2566,7 @@
 "browser.session" = "세션"
 "browser.risk" = "위험도"
 "browser.reason" = "이유"
+"browser.why" = "에이전트의 설명(확인되지 않음)"
 "browser.type" = "확인하려면 호스트 이름을 입력하세요"
 "browser.approve" = "한 번 승인"
 "browser.deny" = "거절"

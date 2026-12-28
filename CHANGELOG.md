@@ -77,7 +77,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Security: a remote MCP server cannot send a login to private addresses or to this machine. Its errors and descriptions are
   marked as untrusted for the model. Logins and logouts are in the audit and end with their session.
 - Security: in the dashboard a yes counts only after you have paged to the end. The judgement of the policy and the words of
-  the agent are labelled, and requests of subagents and schedules can only be refused there.
+  the agent are labelled, and requests of subagents and schedules can only be refused there. When the agent itself asks for
+  an approval, its words are no longer shown as the reason.
 - Security: the sandbox also closes the private key in `web.tls_key`.
 - An MCP server that refused a token is tried again and says so, instead of staying off until its settings change.
 - `/mcp deny` stops a server of a project that already runs.

@@ -322,6 +322,7 @@ function drawChoice() {
       said("pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
       said("p", t("reason") + " " + (a.reason || a.context?.summary || "")),
     );
+    if (a.context?.why) decision.append(said("p", t("why") + ": " + a.context.why));
     const whole = !a.context?.diff || showDiff(decision, a.context.diff);
     if (!whole) decision.append(node("p", "", t("terminal")));
     const decide = (answer) =>
