@@ -501,9 +501,11 @@ fn set(app: &App, what: &str) -> Result<()> {
         }
     }
     let now = StatusLine::new(app);
+    let mut about = String::new();
     if let Some(p) = &now.program {
         let command = view::clean(&p.setting.command);
-        say(dim(&app.lang.tf("status.program", &[("command", &command)])));
+        about = dim(&app.lang.tf("status.program", &[("command", &command)]));
+        say(&about);
     }
     // Chosen ones first, in their order.
     let mut names: Vec<&str> =
@@ -515,7 +517,7 @@ fn set(app: &App, what: &str) -> Result<()> {
         .enumerate()
         .map(|(n, name)| Item { on: n < chosen, ..Item::new(*name, t(&format!("status.item.{name}"))) })
         .collect();
-    let Picked::These(i) = arrange(&t("status.title"), &t("status.keys"), &mut list)? else { return Ok(()) };
+    let Picked::These(i) = arrange(&about, &t("status.title"), &t("status.keys"), &mut list)? else { return Ok(()) };
     let new: Vec<&str> = i.iter().map(|i| list[*i].label.as_str()).collect();
     let usual = StatusLineConfig::default().items;
     items(if new == usual { Value::Null } else { json!(new) })?;

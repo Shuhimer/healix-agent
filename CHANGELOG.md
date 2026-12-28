@@ -33,6 +33,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - A conversation is drawn again as a whole when the width of the terminal changes: tables and paragraphs fit the new width.
   This clears the scrollback, also of what the shell showed before `healix` started. Ctrl+L does the same.
+- Lists to choose from (`/resume`, `/model`, `/rewind`, the start, `healix init`) take the whole screen and leave nothing behind,
+  also when the size of the terminal changes. What there is to know before a choice stands in the list.
 - A table in an answer stays a table in a narrow terminal: text is wrapped inside
   the cells, and where a row has several lines, the next one is set apart. Only where
   the columns cannot be narrow enough is it shown as a list. The columns are

@@ -36,6 +36,12 @@ together with the signal for a new size, until another key is pressed. The size 
 **`healix.ui.on_resize`** is `redraw`, or `keep` for people who need what their shell showed before. `keep` never clears the
 scrollback. Older output is left to the terminal, and the old input is found by arithmetic as before.
 
+**Lists beside the conversation are on the alternate screen**: `/resume`, `/model`, `/rewind`, `/copy`, `/statusline`,
+earlier prompts, the start and the setup. It has no scrollback, so a list is drawn as a whole after a change of the size, also
+with `keep`, and closing it brings back what was there. It covers what was printed before, so what a person has to know for the
+choice stands in the list itself, above the question, and PgUp and PgDn page through it where there is no room. Approvals and
+the menu belong to the conversation and stay in it.
+
 ## Not chosen
 
 The whole conversation on the alternate screen, like the dashboard: scrolling, searching and copying would have to be
@@ -63,4 +69,7 @@ What other programs print between two visits, for example an editor or a sign-in
 
 Ages in tables, such as "3m ago", are those of the moment when they are drawn.
 
-The lists of `/resume`, `/model` and the start still use the arithmetic (`Screen::draw`).
+A line of text or a key that the setup asks for is still drawn on the normal screen with the arithmetic (`Screen::draw`).
+
+No list listens for `SIGTERM`. Before a conversation, for example in the setup, it ends the program and leaves the terminal on
+the alternate screen and in raw mode; `reset` helps. In a list of a conversation it has no effect, as before.

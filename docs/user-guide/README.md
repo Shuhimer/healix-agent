@@ -207,6 +207,10 @@ does the same when the screen was disturbed. To keep the scrollback, run
 `healix config set ui.on_resize keep`. Older output then stays as the terminal breaks
 it, and in some terminals rows of the old input remain.
 
+Lists to choose from, such as those of `/resume`, `/model` and `healix init`, take the
+whole screen until you choose or leave with Esc. Then the conversation is back as it was.
+If an explanation above a list has no room, PgUp and PgDn page through it.
+
 Shift+Enter is a new line only if the terminal tells it from Enter. Most do not
 unless they are set up: let the key send Escape and Enter, in kitty for example
 with `map shift+enter send_text all \x1b\r`. The keys in the table work everywhere.

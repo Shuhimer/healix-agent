@@ -513,7 +513,7 @@ async fn part(app: &App, answer: &str) -> Result<()> {
         let about = [view::clean(lang), lines(code)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
         Item::new(label, about.join(" · "))
     }));
-    let Picked::These(i) = wait(|| choose(&t("copy.title"), &t("init.keys"), &mut items))? else { return Ok(()) };
+    let Picked::These(i) = wait(|| choose("", &t("copy.title"), &t("init.keys"), &mut items))? else { return Ok(()) };
     let (what, label) = match i[0] {
         0 => (answer, app.lang.tf("copy.answer", &[("n", &answer.lines().count().to_string())])),
         n => (blocks[n - 1].1.as_str(), items[n].label.clone()),
