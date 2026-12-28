@@ -123,19 +123,39 @@ impl Lang {
         // a warning look like something else, so the fixed end counts first.
         self.fixed(reason)
             // `python3: not known to be read-only`
-            .or_else(|| reason.rsplit_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.fixed(r)?))))
+            .or_else(|| {
+                let (n, r) = reason.rsplit_once(": ")?;
+                let r = self.fixed(r)?;
+                // Other reasons may stand before the name.
+                Some(match n.rsplit_once("; ").filter(|(a, _)| !a.starts_with("read-only")) {
+                    Some((a, name)) => format!("{}; {name}: {r}", self.parts(a)),
+                    None => format!("{n}: {r}"),
+                })
+            })
             .or_else(|| self.varying(reason))
             .or_else(|| reason.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.varying(r)?))))
-            // What a hook added stays after the reason.
+            // Several reasons of the program itself, or also the words of a hook, which stay.
             .or_else(|| {
                 let (a, b) = reason.split_once("; ").filter(|(a, _)| !a.starts_with("read-only"))?;
-                // Two reasons of the program itself, or one and the words of a hook.
-                let second = || match b.rsplit_once(": ") {
-                    Some((n, r)) => Some(format!("{n}: {}", self.fixed(r)?)),
-                    None => self.fixed(b),
-                };
-                Some(format!("{}; {}", self.known_reason(a)?, second().unwrap_or_else(|| b.into())))
+                Some(format!("{}; {}", self.known_reason(a)?, self.parts(b)))
             })
+    }
+
+    /// Each reason of several, those that are not known as they are.
+    fn parts(self, all: &str) -> String {
+        // Our own are few. More comes from somebody who wants to keep us busy.
+        const MOST: usize = 6;
+        if all.split("; ").nth(MOST).is_some() {
+            return all.into();
+        }
+        let one = |s: &str| {
+            let named = |(n, r): (&str, &str)| Some(format!("{n}: {}", self.fixed(r)?));
+            // The fixed end counts first here too.
+            let known = self.fixed(s).or_else(|| named(s.rsplit_once(": ")?)).or_else(|| self.varying(s));
+            let varies = || s.split_once(": ").and_then(|(n, r)| Some(format!("{n}: {}", self.varying(r)?)));
+            known.or_else(varies).unwrap_or_else(|| s.into())
+        };
+        all.split("; ").map(one).collect::<Vec<_>>().join("; ")
     }
 
     fn fixed(self, s: &str) -> Option<String> {
@@ -360,6 +380,39 @@ mod tests {
         assert_eq!(Lang::En.word("chat.doing", "waiting_for_model"), "waiting_for_model");
         assert_eq!(Lang::Ko.word("chat.doing", "waiting_for_model"), "생각 중");
         assert_eq!(Lang::Ko.word("chat.doing", "shell"), "shell");
+    }
+
+    #[test]
+    fn a_reason_of_several_parts_is_translated_whole() {
+        let ko = |s: &str| Lang::Ko.reason(s);
+        let [high, unknown, env, file] =
+            ["high impact", "not known to be read-only", "sets environment variables", "changes a file"].map(ko);
+        for (s, t) in [
+            (
+                "rm: high impact; python3: not known to be read-only; sets environment variables",
+                format!("rm: {high}; python3: {unknown}; {env}"),
+            ),
+            (
+                "rm: high impact; sets environment variables; python3: not known to be read-only",
+                format!("rm: {high}; {env}; python3: {unknown}"),
+            ),
+            ("rm: high impact; python3: not known to be read-only", format!("rm: {high}; python3: {unknown}")),
+            (
+                "rm: high impact; sets environment variables; said by a hook",
+                format!("rm: {high}; {env}; said by a hook"),
+            ),
+            (
+                "elevated privileges; rm: high impact; sets environment variables; changes a file",
+                format!("{}; rm: {high}; {env}; {file}", ko("elevated privileges")),
+            ),
+        ] {
+            assert_eq!(ko(s), t, "{s}");
+        }
+        let varied = ko("rm: high impact; find: -exec acts on files; $X is not known before it runs");
+        let [exec, word] = ["find: -exec acts on files", "$X is not known before it runs"].map(ko);
+        assert_eq!(varied, format!("rm: {high}; {exec}; {word}"));
+        // What is not ours stays, and does not hide what is.
+        assert_eq!(ko("x; y: not known to be read-only"), format!("x; y: {unknown}"));
     }
 
     #[test]

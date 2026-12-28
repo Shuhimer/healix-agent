@@ -64,8 +64,11 @@ does not say them all: `cargo check` with another `PATH` runs another program.
   directory as the one that was shown. The pattern names the directory if it is not the
   workspace. A time limit, an encoding and the kind of shell are not compared. For tools that
   run no command, similar means every call of that tool in that scope, with any arguments.
-- The reason of the policy and the words of the agent have a label each.
-- The dashboard takes a yes only after the end of the text was on the screen. It sends terms for
+- The reason of the policy and the words of the agent have a label each. A request that the agent
+  makes itself (`approval_request`) has them in `context.why`, and in `reason` what the policy
+  is told about the call.
+- The dashboard takes a yes only after the end of the text was on the screen, also to a single
+  request. For a list it sends terms for
   this session and this work only, so what needs more reach can only be refused there.
 
 **The agent proposes** with `approval_propose`, or with `approvals` in `plan_propose`: the

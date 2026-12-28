@@ -149,6 +149,8 @@ repeats that with the `fingerprint`. The terms are `covers` (`exact`, `similar`)
 (`session`, `subagents`, `workspace`), and `until` (`work`, `withdrawn` or a time) or
 `for_secs`. `grant.withdraw` takes an `id`, or `all`. `approval.resolve` takes the same terms
 as `grant` to approve more than this one time, if the `context` has `grantable` or `similar`.
+`context.why` is what the agent says about a request that it made itself. A client names it as
+such and never as the `reason`.
 A client that refuses because it has no person adds `nobody: true`. The model then does not
 take it for the decision of a person. With `approve` it is an error.
 

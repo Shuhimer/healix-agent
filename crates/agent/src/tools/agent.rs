@@ -207,13 +207,14 @@ pub fn tools() -> Vec<Tool> {
             let fp = runtime::fingerprint(&t.name, &a["arguments"], &c.session.workspace);
             let ttl = Duration::from_secs(c.rt.config.policy.approval_timeout_secs);
             let id = c.rt.db.request_approval(
-                &c.session.id, c.session.incident.as_deref(), &t.name, &a["arguments"], &x.risk.to_string(), &fp, s(&a, "reason"), ttl,
+                &c.session.id, c.session.incident.as_deref(), &t.name, &a["arguments"], &x.risk.to_string(), &fp, &healix_core::redact::redact(&x.reason), ttl,
             )?;
             let op = crate::grants::Op::of(&c, &t, &a["arguments"], &x, x.risk, &x.reason).await;
-            let context = json!({"files": op.files(), "summary": healix_core::redact::redact(&x.summary), "caller": crate::grants::Caller::of(&c.session)});
+            let context = json!({"files": op.files(), "summary": healix_core::redact::redact(&x.summary), "caller": crate::grants::Caller::of(&c.session),
+                "why": crate::grants::in_words(s(&a, "reason"))});
             c.rt.db.exec("UPDATE approvals SET context=?2 WHERE id=?1", [&id, &context.to_string()])?;
             c.ui.event(crate::ui::AgentEvent::ApprovalPending {
-                id: id.clone(), tool: t.name.clone(), summary: x.summary, risk: x.risk.to_string(), reason: s(&a, "reason").into(),
+                id: id.clone(), tool: t.name.clone(), summary: x.summary, risk: x.risk.to_string(), reason: op.reason,
             });
             Ok(ToolOutput::json(&json!({"approval_id": id, "status": "pending", "expires_in_secs": ttl.as_secs()})))
         }),

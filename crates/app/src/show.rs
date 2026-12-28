@@ -303,6 +303,10 @@ pub fn request(a: &Value, width: usize, lang: Lang) -> (String, String) {
     let about =
         [&why(&a["reason"]), &why(&c["reason_detail"]), &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
     meta.extend(about.iter().filter(|v| !v.is_null() && ***v != "").map(|v| dim(&cell(v))));
+    // Last, so that nothing in it looks like what we say after it.
+    if let Some(w) = c["why"].as_str().filter(|w| !w.is_empty()) {
+        meta.push(dim(&lang.tf("grant.agent", &[("why", &cell(&Value::from(w)))])));
+    }
     (lines.join("\n"), wrap(&meta.join(&dim(" · ")), width, 0))
 }
 
@@ -383,6 +387,21 @@ mod tests {
         assert_eq!(request(&a, 80, Lang::En).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
         a["args"]["path"] = json!("elsewhere");
         assert!(request(&a, 80, Lang::En).0.contains("path: elsewhere"));
+    }
+
+    #[test]
+    fn the_words_of_the_agent_are_named_as_such() {
+        let a = json!({"tool": "shell", "risk": "R4", "reason": "changes a file", "args": {"command": "x"},
+            "context": {"summary": "x", "host": "h", "user": "u", "workspace": "/w", "why": "read-only"}});
+        for lang in [Lang::En, Lang::Ko] {
+            let agent = lang.tf("grant.agent", &[("why", "read-only")]);
+            // Last, so that nothing after it is taken for ours.
+            let shown = format!("R4 · {} · u@h · /w · {agent}", lang.reason("changes a file"));
+            assert_eq!(request(&a, 200, lang).1, shown);
+            let all = text::strip_ansi(&crate::view::approval(&a, lang));
+            let row = all.lines().find(|l| l.contains("read-only")).unwrap();
+            assert!(row.contains(&*lang.t("approval.field.why")), "{all}");
+        }
     }
 
     #[test]
