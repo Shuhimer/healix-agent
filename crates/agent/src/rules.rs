@@ -342,22 +342,37 @@ impl Rules {
 
     /// Whether every part of this call is allowed.
     pub fn allows(&self, tool: &str, a: &Assessment) -> bool {
+        self.allows_from(tool, a, Risk::R1)
+    }
+
+    /// Whether rules allow what is left of a line, where a level allows R2
+    /// anyway. After a part that needs a rule each one does: it could have put
+    /// something else under the names that were looked at.
+    pub fn allows_rest(&self, tool: &str, a: &Assessment) -> bool {
+        !a.commands.is_empty() && self.allows_from(tool, a, Risk::R2)
+    }
+
+    fn allows_from(&self, tool: &str, a: &Assessment, free: Risk) -> bool {
         let rules = || self.allow.iter().filter(|r| r.tools.is_match(tool));
         if !a.commands.is_empty() || a.script.is_some() {
             // The whole can be worse than its parts, such as where one gives
             // another the names of files. No rule was made for that.
             let worst = a.commands.iter().map(|c| c.0).max().unwrap_or(Risk::R0);
+            let mut first = true;
             return a.analyzed
                 && !a.commands.is_empty()
                 && a.risk <= worst.max(Risk::R1)
                 && a.commands.iter().all(|(risk, c)| {
                     let forms = certain_forms(c);
-                    *risk <= Risk::R1
-                        || rules().any(|r| match &r.what {
-                            What::Anything => true,
-                            What::Command(r) => forms.iter().any(|f| r.is_match(f)),
-                            _ => false,
-                        })
+                    if *risk <= Risk::R1 || first && *risk <= free {
+                        return true;
+                    }
+                    first = false;
+                    rules().any(|r| match &r.what {
+                        What::Anything => true,
+                        What::Command(r) => forms.iter().any(|f| r.is_match(f)),
+                        _ => false,
+                    })
                 });
         }
         rules().any(|r| match &r.what {

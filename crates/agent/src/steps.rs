@@ -16,6 +16,14 @@ pub const THIS: &str = "session_id=?2 AND rewound IS NULL
 /// What is over, whatever came of it.
 pub const ENDED: &str = "'completed','failed','cancelled'";
 
+/// Whether steps were noted or taken up again since `at`. To cancel what is
+/// left of earlier work is neither.
+pub fn noted_since(db: &healix_storage::Db, session: &str, at: &str) -> Result<bool> {
+    let sql = "SELECT count(*) FROM tasks WHERE session_id=?1 AND rewound IS NULL
+         AND (created_at>=?2 OR updated_at>=?2 AND status<>'cancelled')";
+    Ok(db.count(sql, [session, at])? > 0)
+}
+
 fn original(id: &str) -> &str {
     id.split('~').next().unwrap_or(id)
 }

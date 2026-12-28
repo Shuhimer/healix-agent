@@ -55,8 +55,8 @@ impl Extend<String> for Loaded {
     }
 }
 
-/// State that matters only while the session is open, except `activated` and
-/// `seen`, which are part of the checkpoint, and `frame`, which is stored.
+/// State that matters only while the session is open, except `activated`,
+/// `seen` and `made`, which are part of the checkpoint, and `frame`, which is stored.
 #[derive(Default)]
 pub struct Live {
     /// On-demand tools the model has loaded.
@@ -67,6 +67,8 @@ pub struct Live {
     pub allowed: HashSet<String>,
     /// Files as last seen by the model.
     pub seen: HashMap<PathBuf, crate::tools::body::Seen>,
+    /// Files that it has made and may remove again.
+    pub made: crate::made::Made,
     /// Remarks for the model, added to the conversation at the next step.
     pub inbox: Vec<String>,
     /// Messages with pictures, added after them.
@@ -788,6 +790,11 @@ impl Sessions {
         let state = self.load_checkpoint(id)?.map(|mut c| c["state"]["seen"].take());
         // What cannot be read is read again by the model.
         Ok(state.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+    /// Files that it had made at the last checkpoint.
+    pub fn made(&self, id: &str) -> Result<crate::made::Made> {
+        let state = self.load_checkpoint(id)?.map(|mut c| c["state"]["made"].take());
+        Ok(state.map(crate::made::Made::read).unwrap_or_default())
     }
     /// Sessions whose turn never finished.
     pub fn interrupted(&self) -> Result<Vec<SessionInfo>> {

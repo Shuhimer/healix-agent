@@ -590,6 +590,65 @@ async fn a_whole_line_as_a_program_is_refused_before_anybody_is_asked() {
     assert_eq!(e.rt.db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 0);
 }
 
+/// Some models write the list of words as text. The hint must not cut it at
+/// its blanks.
+#[tokio::test]
+async fn a_list_written_as_text_is_split_as_a_list() {
+    let programs =
+        [r#"["rm", "-f", "ledger data.json"]"#, r#"["ls"]"#, r#"["rm", "-f", ledger]"#, r#"["", "x y"]"#, "[ 1, 2 ]"];
+    let calls: Vec<Value> = programs.iter().map(|p| call("exec", json!({"program": p, "args": ["last"]}))).collect();
+    let script = json!([{"step": 0, "tool_calls": calls}, {"step": 1, "text": "done"}]);
+    let e = env(script.clone(), Approval::Once);
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(e.ui.asked.lock().unwrap().is_empty(), "{r:?}");
+    assert!(r.iter().all(|r| r.contains("There is no program named")), "{r:?}");
+    assert!(r[0].contains(r#"program="rm" and args=["-f","ledger data.json","last"]"#), "{}", r[0]);
+    assert!(r[1].contains(r#"program="ls" and args=["last"]"#), "{}", r[1]);
+    // No hint is better than a wrong one, and no shell takes such a list.
+    assert!(r[2..].iter().all(|r| !r.contains("here program=")), "{r:?}");
+    assert!(r.iter().all(|r| !r.contains("`shell`")), "{r:?}");
+    assert_eq!(e.rt.db.count("SELECT count(*) FROM tool_executions", []).unwrap(), 0);
+
+    // What is denied says nothing about what is there.
+    let e = env_with(script, Approval::Once, |c| c.policy.profile = Profile::ReadOnly);
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r[0].contains("DENIED by policy") && !r[0].contains("There is no program"), "{}", r[0]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_test_in_brackets_is_a_line_and_no_list() {
+    let lists = ["[ \"rm\", x ]", "['cargo', 'build']", "[cargo, build]", "[ cargo, build ]", "[cargo build]"];
+    let lines = ["[ -f x ]", "[ -f x ] && cargo build", "[ \"$X\" = y ]"];
+    let calls: Vec<_> = lines.iter().chain(&lists).map(|p| call("exec", json!({"program": p}))).collect();
+    let e = env(json!([{"step": 0, "tool_calls": calls}, {"step": 1, "text": "done"}]), Approval::Once);
+    let (s, _) = e.go("go").await;
+    let r = e.results(&s);
+    assert!(r[0].contains(r#"program="[" and args=["-f","x","]"]"#) && r[0].contains("`shell`"), "{}", r[0]);
+    assert!(!r[1].contains("here program=") && r[1].contains("`shell`"), "{}", r[1]);
+    assert!(r[2].contains("`shell`"), "{}", r[2]);
+    assert_eq!(r.len(), 8);
+    for r in &r[3..] {
+        assert!(!r.contains("here program=") && !r.contains("`shell`"), "{r}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_is_named_like_a_list_runs() {
+    let script = json!([
+        {"step": 0, "tool_calls": [call("exec", json!({"program": "[\"./x\"]"}))]}, {"step": 1, "text": "done"}]);
+    let e = env(script, Approval::Once);
+    std::fs::create_dir_all(e.ws().join("[\".")).unwrap();
+    let f = e.ws().join("[\"./x\"]");
+    std::fs::write(&f, "#!/bin/sh\necho it runs\n").unwrap();
+    std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (s, _) = e.go("go").await;
+    assert!(e.results(&s)[0].contains("it runs"), "{:?}", e.results(&s));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_program_with_a_space_in_its_name_runs() {

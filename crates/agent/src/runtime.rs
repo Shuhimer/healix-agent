@@ -1,7 +1,9 @@
 //! The agent loop.
 use crate::context::{self, Why};
+use crate::ending::Ending;
 use crate::external::External;
 use crate::grants::Op;
+use crate::made::{Before, Now};
 use crate::mcp::Mcp;
 use crate::policy::{Assessment, Decision, PolicyEngine, READ_ONLY, Risk};
 use crate::repeats::Repeats;
@@ -10,19 +12,19 @@ use crate::skills::Skills;
 use crate::subagent::Subagents;
 use crate::tool::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::tools::plan::{DENIED as PLANNING_DENIED, PROPOSE};
-use crate::tools::{FILE_EDITS, body};
+use crate::tools::{FILE_EDITS, body, files::FS_LIMIT};
 use crate::ui::{AgentEvent, Approval, ApprovalRequest, Ui};
 use crate::{prompt, tools};
 use anyhow::{Context, Result};
 use healix_core::i18n::Said;
 use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
-use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo};
+use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo, sys::with_deadline};
 use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -152,10 +154,19 @@ struct Prepared {
     outcome: Prep,
 }
 enum Prep {
-    Run { tool: Arc<Tool>, exec_id: String, mutates: bool, summary: String, granted: bool },
+    Run {
+        tool: Arc<Tool>,
+        exec_id: String,
+        mutates: bool,
+        summary: String,
+        granted: bool,
+        alters: BTreeMap<PathBuf, bool>,
+    },
     Answer(ToolOutput),
 }
 
+/// For looking through the workspace beside a command.
+const LOOK: Duration = Duration::from_secs(5);
 const CANCELLED: &str = "NOT EXECUTED: cancelled by the operator.";
 const REFUSED: &str = "DENIED by policy";
 /// For the refusal of a client that has no person, such as `healix run` in a
@@ -248,6 +259,7 @@ impl Runtime {
         let live = Live {
             activated: self.sessions.loaded(&info.id)?,
             seen: self.sessions.seen(&info.id)?,
+            made: self.sessions.made(&info.id)?,
             auto_edits: self.config.policy.auto_accept_edits,
             only_reads: info.only_reads(),
             ..Default::default()
@@ -377,7 +389,7 @@ impl Runtime {
     fn checkpoint(&self, s: &Session, phase: &str, step: u32) -> Result<()> {
         let state = {
             let live = s.live();
-            json!({"activated": live.activated.names(), "incident": s.incident, "seen": body::stored(&live.seen)})
+            json!({"activated": live.activated.names(), "incident": s.incident, "seen": body::stored(&live.seen), "made": live.made.stored()})
         };
         self.sessions.checkpoint(&s.id, phase, step, &state)
     }
@@ -405,7 +417,8 @@ impl Runtime {
         let mut repeats = Repeats::new(cfg.max_identical_calls);
         // Input that the service had in its cache is no new work.
         let mut fresh = 0;
-        let (mut overflow, mut continued, mut held) = (0, 0, 0);
+        let (mut overflow, mut continued) = (0, 0);
+        let mut end = Ending::default();
         context::begin(s);
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
@@ -416,6 +429,14 @@ impl Runtime {
             (live.plan, live.waited) = (None, Duration::ZERO);
         }
         loop {
+            if std::mem::take(&mut end.over) {
+                let more = !cancel.is_cancelled()
+                    && !s.pause.load(Relaxed)
+                    && self.reached(s, out.steps, fresh, started).is_ok_and(|l| l.is_none());
+                if self.may_end(task, s, &ui, cancel, (&mut repeats, &mut end, &mut out), more).await? {
+                    return Ok(out);
+                }
+            }
             if cancel.is_cancelled() {
                 self.place_images(s)?;
                 out.stop = StopKind::Cancelled;
@@ -427,27 +448,27 @@ impl Runtime {
                 self.checkpoint(s, "paused", out.steps)?;
                 return Ok(out);
             }
-            let limit = if out.steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
-                Some(StopKind::StepBudget)
-            } else if fresh >= cfg.max_turn_tokens || self.over_budget(s)? {
-                Some(StopKind::TokenBudget)
-            } else if started.elapsed().saturating_sub(s.live().waited)
-                >= Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs))
-            {
-                Some(StopKind::TimeBudget)
-            } else if out.stop == StopKind::Loop {
-                Some(StopKind::Loop)
-            } else {
-                None
-            };
+            let mut limit = self.reached(s, out.steps, fresh, started)?;
+            if out.stop == StopKind::Loop {
+                limit = limit.or(Some(StopKind::Loop));
+            }
+            if limit.is_some() && self.stands(s, &repeats, &mut end, &mut out) {
+                continue;
+            }
             self.checkpoint(s, "model", out.steps)?;
             if limit.is_none() && self.join(task, s, &ui, cancel).await {
                 repeats.news();
+                end.goes_on();
+                end.forget();
             }
             match context::compact_for(self, s, task, None, Why::Full, &ui, cancel).await {
                 Ok(Some((before, after))) => ui.event(AgentEvent::Compacted { before, after }),
                 Ok(None) => {}
                 Err(_) if cancel.is_cancelled() => continue,
+                Err(e) if self.stands(s, &repeats, &mut end, &mut out) => {
+                    tracing::warn!("no check before the end: {e:#}");
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
             let found = self.subagents.news(s, self.config.agent.max_result_bytes);
@@ -552,7 +573,13 @@ impl Runtime {
                         // With what is known now it may fit as it is.
                         let new = context::refused(self, s, task, &e, fell.load(Relaxed))?;
                         let force = (!new).then_some("");
-                        let done = context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await?;
+                        let done = match context::compact_for(self, s, task, force, Why::Refused, &ui, cancel).await {
+                            Err(e) if !cancel.is_cancelled() && self.stands(s, &repeats, &mut end, &mut out) => {
+                                tracing::warn!("no check before the end: {e:#}");
+                                continue;
+                            }
+                            r => r?,
+                        };
                         if done.is_none() && new {
                             continue;
                         }
@@ -569,6 +596,11 @@ impl Runtime {
                     // images: it may be a passing one.
                     let (next, blamed) = if fresh.is_empty() { (older, e.speaks_of_images()) } else { (fresh, true) };
                     if next.is_empty() {
+                        if self.stands(s, &repeats, &mut end, &mut out) {
+                            tracing::warn!("no check before the end: {e}");
+                            ui.event(AgentEvent::TextReset);
+                            continue;
+                        }
                         return Err(e.into());
                     }
                     tracing::warn!("trying again without images: {e}");
@@ -663,39 +695,23 @@ impl Runtime {
             }
             if resp.stop == StopReason::Length && continued < 3 {
                 continued += 1;
+                end.cut(&resp.text);
                 self.sessions.append(&s.id, &Message::notice(CUT))?;
                 continue;
             }
             if calls.is_empty() && resp.stop != StopReason::End {
+                if self.stands(s, &repeats, &mut end, &mut out) {
+                    continue;
+                }
                 // Keep the partial answer, but never release dependent work.
                 out.stop = if resp.stop == StopReason::Refusal { StopKind::Refused } else { StopKind::Incomplete };
                 return Ok(out);
             }
             if calls.is_empty() {
-                // Somebody added something while the last answer was written.
-                if self.join(task, s, &ui, cancel).await {
-                    repeats.news();
-                    continue;
-                }
-                // Or a subagent has finished meanwhile.
-                if self.subagents.has_news(s) {
-                    continue;
-                }
-                if held < 3 {
-                    let input = json!({"stop_hook_active": held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
-                    let role =
-                        self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
-                    let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
-                    let o = self.hooks(s, event, &role, None, input, &ui, cancel).await;
-                    if let Some(why) = o.block {
-                        held += 1;
-                        let m = format!("a hook does not let this turn end yet:\n{why}");
-                        self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
-                        continue;
-                    }
-                }
-                return Ok(out);
+                end.answered(&mut out.text);
+                continue;
             }
+            end.works();
             self.checkpoint(s, "tools", out.steps)?;
             let looping = match self.execute(s, calls, &ui, cancel, &mut repeats).await {
                 Ok(l) => l,
@@ -721,6 +737,76 @@ impl Runtime {
                 out.stop = StopKind::Loop;
             }
         }
+    }
+
+    /// The limit that this turn has reached, except that of going in a circle.
+    fn reached(&self, s: &Session, steps: u32, fresh: u64, started: Instant) -> Result<Option<StopKind>> {
+        let cfg = &self.config.agent;
+        let time = Duration::from_secs(s.settings.max_turn_secs.unwrap_or(cfg.max_turn_secs));
+        Ok(if steps >= s.settings.max_steps.unwrap_or(cfg.max_steps) {
+            Some(StopKind::StepBudget)
+        } else if fresh >= cfg.max_turn_tokens || self.over_budget(s)? {
+            Some(StopKind::TokenBudget)
+        } else if started.elapsed().saturating_sub(s.live().waited) >= time {
+            Some(StopKind::TimeBudget)
+        } else {
+            None
+        })
+    }
+
+    /// Whether a turn that has its answer ends with it. `more`: the model may
+    /// still be asked something.
+    async fn may_end(
+        self: &Arc<Self>,
+        task: &str,
+        s: &Arc<Session>,
+        ui: &Arc<dyn Ui>,
+        cancel: &CancellationToken,
+        (repeats, end, out): (&mut Repeats, &mut Ending, &mut TurnOutcome),
+        more: bool,
+    ) -> Result<bool> {
+        let now = self.changed(s, repeats, end);
+        end.accept(&mut out.text, now);
+        // Somebody added something while the last answer was written.
+        if self.join(task, s, ui, cancel).await {
+            repeats.news();
+            end.goes_on();
+            end.forget();
+            return Ok(false);
+        }
+        // Or a subagent has finished meanwhile.
+        if self.subagents.has_news(s) && (!end.stands() || more && end.hears_news(now)) {
+            return Ok(false);
+        }
+        // Before the hooks, which look at the final answer.
+        let check = if more && !end.stands() { self.before_the_end(s, &**ui, now, end) } else { Ok(None) };
+        match check {
+            Ok(Some(m)) => {
+                self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
+                end.ask(&out.text, now);
+                // It is asked to look at the same files again.
+                repeats.news();
+                let message = Said::new("turn.checked").text(self.config.language.interface());
+                ui.event(AgentEvent::Notice { message });
+                return Ok(false);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("no check before the end: {e:#}"),
+        }
+        if end.held < 3 {
+            let input = json!({"stop_hook_active": end.held > 0, "last_assistant_message": out.text, "waiting_approvals": self.left_open(s)});
+            let role = self.subagents.list().into_iter().find(|a| a.session == s.id).map_or(String::new(), |a| a.role);
+            let event = if s.depth == 0 { "Stop" } else { "SubagentStop" };
+            let o = self.hooks(s, event, &role, None, input, ui, cancel).await;
+            if let Some(why) = o.block {
+                end.held += 1;
+                end.goes_on();
+                let m = format!("a hook does not let this turn end yet:\n{why}");
+                self.sessions.append(&s.id, &Message::notice(&redact(&m)))?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// What a person reads who can simply go on after this limit. Work that
@@ -1028,7 +1114,10 @@ impl Runtime {
             summary: summary.clone(),
             risk: a.risk.to_string(),
         });
-        Ok(Prepared { call, outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted } })
+        Ok(Prepared {
+            call,
+            outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted, alters: a.alters },
+        })
     }
 
     /// What the policy says about a call at this moment.
@@ -1216,12 +1305,20 @@ impl Runtime {
             };
             let out = match p.outcome {
                 Prep::Answer(o) => o,
-                Prep::Run { tool, exec_id, summary, granted, .. } => {
-                    if granted
-                        && let Some(why) = self
-                            .start_granted(&self.ctx(s, ui, cancel, &p.call), &tool, &p.call.arguments, &exec_id)
-                            .await?
-                    {
+                Prep::Run { tool, exec_id, summary, granted, mutates, alters } => {
+                    let ctx = self.ctx(s, ui, cancel, &p.call);
+                    let mut refused = match granted {
+                        true => self.start_granted(&ctx, &tool, &p.call.arguments, &exec_id).await?,
+                        false => None,
+                    };
+                    let mut kept = vec![];
+                    if refused.is_none() && !alters.is_empty() {
+                        match keep_files(&ctx, alters).await {
+                            Ok(k) => kept = k,
+                            Err(e) => refused = Some(format!("NOT EXECUTED: {e:#}")),
+                        }
+                    }
+                    if let Some(why) = refused {
                         let sql = "UPDATE tool_executions SET status='denied', finished_at=?2 WHERE id=?1";
                         self.db.exec(sql, params![exec_id, now()])?;
                         ui.event(AgentEvent::ToolFinished {
@@ -1236,7 +1333,13 @@ impl Runtime {
                         });
                         return Ok((p.call, ToolOutput::text(why).error(true), None));
                     }
-                    self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await?
+                    let before = match mutates && matches!(&*tool.name, "exec" | "shell" | "terminal") {
+                        true => look_before(&ctx).await,
+                        false => None,
+                    };
+                    let out = self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await;
+                    look_after(&ctx, before, kept).await;
+                    out?
                 }
             };
             Ok::<_, anyhow::Error>((p.call, out, ran))
@@ -1420,6 +1523,66 @@ impl Runtime {
         self.beside.shutdown().await;
         self.procs.stop_all().await;
         self.mcp.shutdown().await;
+    }
+}
+
+/// Keep what a command may remove or replace, if it is still as it was when
+/// that was allowed.
+async fn keep_files(c: &ToolCtx, files: BTreeMap<PathBuf, bool>) -> Result<Vec<(i64, PathBuf)>> {
+    let c2 = c.clone();
+    let made = c.session.live().made.clone();
+    with_deadline(FS_LIMIT, &c.cancel, move || {
+        let mut out = vec![];
+        for (p, writes) in files {
+            let kept = match made.now(&p) {
+                Now::Absent if !writes => continue,
+                Now::Absent | Now::Ours => crate::undo::keep_going(&c2, &p),
+                Now::Other => Err(anyhow::anyhow!("{} was changed meanwhile", p.display())),
+            };
+            match kept {
+                Ok(id) => out.push((id, p)),
+                Err(e) => {
+                    out.iter().for_each(|(id, _)| crate::undo::forget(&c2, *id));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+async fn look_before(c: &ToolCtx) -> Option<Before> {
+    if !healix_platform::file::MARKS {
+        return None;
+    }
+    let (ws, made) = (c.session.workspace.clone(), c.session.live().made.clone());
+    with_deadline(LOOK, &c.cancel, move || Before::new(&ws, &made)).await.ok()
+}
+
+/// Whatever became of the command. If the disk does not answer, nothing counts
+/// as made by the session.
+async fn look_after(c: &ToolCtx, before: Option<Before>, kept: Vec<(i64, PathBuf)>) {
+    let on = CancellationToken::new();
+    if !kept.is_empty() {
+        let c2 = c.clone();
+        let work = move || {
+            for (id, p) in kept {
+                if let Err(e) = crate::undo::settle(&c2, id, &p) {
+                    tracing::warn!("what a command left is not recorded: {e:#}");
+                }
+            }
+        };
+        if let Err(e) = with_deadline(FS_LIMIT, &on, work).await {
+            tracing::warn!("what a command left is not recorded: {e:#}");
+        }
+    }
+    if healix_platform::file::MARKS {
+        let made = match before {
+            Some(b) => with_deadline(LOOK, &on, move || b.after()).await.unwrap_or_default(),
+            None => return,
+        };
+        c.session.live().made = made;
     }
 }
 
