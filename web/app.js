@@ -203,14 +203,17 @@ function empty() {
   if (!sid && hello?.role === "operator") e.append(button(t("new"), () => $("new").click(), "primary"));
   feed.replaceChildren(e);
 }
+// Says what is left out, and returns whether all is shown.
 function showDiff(parent, diff) {
   const pre = node("pre");
-  for (const part of seen(diff)
-    .split(/(?=^[-+])|(?<=\n)(?=[^-+])/m)
-    .slice(0, 5000)) {
+  const parts = seen(diff).split(/(?=^[-+])|(?<=\n)(?=[^-+])/m);
+  const rest = parts.splice(5000).length;
+  for (const part of parts) {
     pre.append(node("span", part.startsWith("+") ? "add" : part.startsWith("-") ? "remove" : "", part));
   }
   parent.append(pre);
+  if (rest) parent.append(node("p", "cut", t("cut").replace("{n}", rest.toLocaleString(lang))));
+  return !rest;
 }
 $("changes").onclick = guarded(async () => {
   const key = epoch;
@@ -228,7 +231,15 @@ $("changes").onclick = guarded(async () => {
 // A click so soon after a request appeared was meant for the one before it.
 // The terminal waits as long: PAUSE in crates/app/src/chat/choice.rs.
 const PAUSE = 500;
+// What was typed for a request stays with it while others come and go.
+const typed = new Map();
+function keepTyped(input) {
+  const request = shown;
+  input.value = typed.get(request) || "";
+  input.addEventListener("input", () => typed.set(request, input.value));
+}
 let shown = "",
+  drawn = [],
   since = 0,
   sending = false,
   allow = () => {},
@@ -248,14 +259,20 @@ document.addEventListener("visibilitychange", () => {
   arm();
 });
 function drawChoice() {
+  const a = waiting[0],
+    q = question,
+    plan = q?.plan,
+    acts = canAct() && !!(a || q);
+  // Nothing about it changed. Drawing it again would interrupt who is typing.
+  const parts = [acts, epoch, lang, a, a ? null : q];
+  if (acts && parts.every((x, i) => x === drawn[i])) return arm();
+  drawn = parts;
   decision.replaceChildren();
   decision.hidden = true;
   allow = () => {};
-  const a = waiting[0],
-    q = question,
-    plan = q?.plan;
-  if (!canAct() || (!a && !q)) {
+  if (!acts) {
     shown = "";
+    if (!a && !q) typed.clear();
     return;
   }
   decision.hidden = false;
@@ -267,7 +284,7 @@ function drawChoice() {
   const key = epoch;
   const actions = node("div", "actions");
   const resolve = guarded(async (method, params) => {
-    if (!canAct() || key !== epoch || a !== waiting[0] || q !== question) return;
+    if (!canAct() || key !== epoch || a !== waiting[0] || (!a && q !== question)) return;
     for (const b of decision.querySelectorAll("button,input")) b.disabled = true;
     sending = true;
     try {
@@ -277,6 +294,7 @@ function drawChoice() {
       else if (q === question) question = null;
     } finally {
       sending = false;
+      drawn = [];
       drawChoice();
       sync();
     }
@@ -304,22 +322,24 @@ function drawChoice() {
       said("pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
       said("p", t("reason") + " " + (a.reason || a.context?.summary || "")),
     );
-    if (a.context?.diff) showDiff(decision, a.context.diff);
+    const whole = !a.context?.diff || showDiff(decision, a.context.diff);
+    if (!whole) decision.append(node("p", "", t("terminal")));
     const decide = (answer) =>
       resolve("approval.resolve", { id: a.id, decision: answer, fingerprint: a.fingerprint });
     const yes = button(t("approve"), () => decide("approve"), "primary");
-    let typed = () => true;
+    let named = () => true;
     if (!/^R[0-3]$/.test(a.risk) || a.context?.privileged) {
       const confirm = node("input");
       confirm.autocomplete = "off";
       confirm.placeholder = t("type");
       confirm.setAttribute("aria-label", t("type"));
+      keepTyped(confirm);
       confirm.oninput = () => allow();
-      typed = () => !!host && confirm.value === host;
+      named = () => !!host && confirm.value === host;
       decision.append(confirm);
     }
     allow = () => {
-      yes.disabled = !meant() || !typed() || !a.fingerprint || !a.args;
+      yes.disabled = !meant() || !whole || !named() || !a.fingerprint || !a.args;
     };
     actions.append(
       button(t("deny"), () => decide("deny")),
@@ -341,6 +361,7 @@ function drawChoice() {
     const input = node("input");
     input.id = "answer";
     input.autocomplete = "off";
+    keepTyped(input);
     input.setAttribute("aria-label", seen(q.question));
     decision.append(said("p", q.question), input);
     const send = (text) => {

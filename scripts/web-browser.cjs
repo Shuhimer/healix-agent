@@ -31,6 +31,9 @@ const reply =
   "The second request should reuse the ETag. When the server returns 304, keep the local index and skip the download.";
 // Overrides the direction and hides a character.
 const masked = "a\u202eb\u200bc";
+// Pushes what follows out of sight, to the side and downwards.
+const gaps = "start" + " ".repeat(300) + "side\n" + "\n".repeat(400) + "below\n        indented\n";
+const long = Array.from({ length: 6000 }, (_, i) => "line " + i).join("\n") + "\n";
 const prompt = "Why is the package index still slow on a warm cache?";
 
 async function until(test, label) {
@@ -67,6 +70,16 @@ function setup() {
         when: "masked",
         step: 0,
         tool_calls: [{ name: "write", arguments: { path: "masked.txt", content: masked } }],
+      },
+      {
+        when: "gaps",
+        step: 0,
+        tool_calls: [{ name: "write", arguments: { path: "gaps.txt", content: gaps } }],
+      },
+      {
+        when: "too long",
+        step: 0,
+        tool_calls: [{ name: "write", arguments: { path: "long.txt", content: long } }],
       },
       { when: "ask", step: 0, tool_calls: [{ name: "ask_user", arguments: { question: "Which color?" } }] },
       { when: "plan", step: 0, tool_calls: [{ name: "plan_propose", arguments: { plan: "Read the manifest" } }] },
@@ -255,10 +268,13 @@ async function exercise() {
           });
         }
         send(data) {
-          const { method } = JSON.parse(data);
+          const { method, params } = JSON.parse(data);
           if (method === "task.submit") window.submits++;
           if (method === "approval.resolve") window.decisions++;
-          if (method === "event.subscribe") window.subscriptions++;
+          if (method === "event.subscribe") {
+            window.subscriptions++;
+            window.subscribed = params.sub;
+          }
           super.send(data);
         }
       };
@@ -478,16 +494,13 @@ async function exercise() {
     const quick = await page.evaluate(() => (window.watcher.disconnect(), window.quick));
     assert.deepEqual(quick[0], [true, false]);
     await page.waitForFunction(() => !document.querySelector("#approve").disabled);
-    // Drawn again, and not made to wait again. The host name is typed again.
+    // Drawn again, and not made to wait again. The host name stays.
     const again = await page.evaluate(() => {
       document.querySelector("#language").click();
       document.querySelector("#language").click();
-      const [input, yes] = ["#decision input", "#approve"].map((x) => document.querySelector(x));
-      const before = yes.disabled === !!input;
-      window.typeHost();
-      return [before, yes.disabled];
+      return document.querySelector("#approve").disabled;
     });
-    assert.deepEqual(again, [true, false]);
+    assert.equal(again, false);
     // Nobody reads what is behind another tab.
     const behind = await page.evaluate(() =>
       [true, false].map((hidden) => {
@@ -508,9 +521,54 @@ async function exercise() {
     assert.ok(!/[\u202e\u200b]/.test(clear));
     await deny.click();
     await state(active.id, "masked");
-    console.log("A double click, drawing again and characters that nobody sees passed.");
+    await send("gaps");
+    await deny.waitFor();
+    const drawn = await decision.locator("pre").last().textContent();
+    assert.ok(drawn.includes("+start [300 spaces] side\n+⏎ [400 empty lines]\n+below\n+        indented"), drawn);
+    await deny.click();
+    await state(active.id, "gaps");
+
+    await send("too long");
+    await deny.waitFor();
+    assert.match(await decision.locator(".cut").textContent(), /^1,00\d more lines/);
+    await decision.getByText("Decide in the terminal", { exact: false }).waitFor();
+    await page.evaluate(() => window.typeHost());
+    await sleep(700);
+    assert.ok(await approve.isDisabled(), "A request that is not shown in full could be approved");
+    await deny.click();
+    await state(active.id, "too long");
+    assert.equal(fs.existsSync(join(cwd, "long.txt")), false);
+    console.log("A double click, drawing again, characters that nobody sees, gaps and a long diff passed.");
+
+    // Another request comes while somebody types. The events are what the
+    // server sends; only their moment is chosen here.
+    const arrive = (kind, payload) =>
+      page.evaluate(
+        ([kind, payload, session]) => {
+          const sub = window.subscribed;
+          const data = { method: "event", params: { sub, event: { kind, payload, session } } };
+          window.connection.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) }));
+        },
+        [kind, payload, active.id],
+      );
+    const request = (id) => ({ id, fingerprint: id, tool: "shell", args: { command: id }, risk: "R4" });
     await send("ask");
-    await page.locator("#answer").fill("Blue");
+    await page.locator("#answer").fill("Bl");
+    await arrive("approval.requested", request("first"));
+    await decision.getByText('"first"').waitFor();
+    const typing = decision.locator("input");
+    await typing.pressSequentially("half");
+    await arrive("approval.requested", request("second"));
+    assert.equal(await typing.inputValue(), "half");
+    await typing.pressSequentially("way");
+    assert.equal(await typing.inputValue(), "halfway", "Typing goes on where it was");
+    await arrive("approval.resolved", { id: "first" });
+    await decision.getByText('"second"').waitFor();
+    assert.equal(await typing.inputValue(), "", "What was typed for one request is not taken for the next");
+    await arrive("approval.resolved", { id: "second" });
+    assert.equal(await page.locator("#answer").inputValue(), "Bl");
+    await page.locator("#answer").pressSequentially("ue");
+    console.log("Typing while another request arrives passed.");
     await page.locator("#answer").press("Enter");
     await state(active.id, "ask");
     await send("hold");

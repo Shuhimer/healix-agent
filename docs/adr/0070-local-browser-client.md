@@ -28,6 +28,10 @@ again does not start the time again; a tab that was in the background does.
 Refusing is possible at once. Arguments, reasons, diffs, plans and
 questions show characters that nobody sees, or that change the direction of
 text, as `\u{…}`. The set is that of the terminal, and a test compares the two.
+More than 100 columns of blanks or five empty lines are replaced by their number. A diff is
+cut after 5,000 parts and says how many lines are missing. Such a request
+can be refused but not approved in the browser. What somebody types for a request stays
+while others arrive and never moves to another request.
 
 Keep the latest 12,000 presentation records in memory. Mount the most recent
 140 rows by default, let a reader expand older rows and coalesce updates at

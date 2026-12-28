@@ -754,6 +754,7 @@ session. Use Enter to send or Shift+Enter for a new line. A new prompt during
 work joins it when supported. Review the full command before approving once.
 **Approve once** and **Accept plan** can be clicked half a second after the
 request appeared. Characters that cannot be seen are shown as `\u{…}`.
+A request with a very long diff can only be approved in the terminal.
 For higher risks type the host name. Use **Changes** to inspect file diffs.
 If disconnected, check the latest result after reconnecting before submitting
 anything again. Unsent drafts are lost on reload. Sign out on shared machines.
