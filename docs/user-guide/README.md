@@ -643,7 +643,7 @@ variable. A server that a project brings along is not started before you have
 said yes to it: you are told in the conversation, `/mcp show NAME` shows the
 entry and `/mcp approve NAME` or `healix mcp approve NAME` allows it. When the
 entry changes, you are asked again. Approving means that its program runs with
-your rights, so look at what it starts.
+your rights, so look at what it starts. `/mcp deny NAME` also stops one that runs.
 
 Discovery runs in the background. Check `/mcp` or `healix mcp list` for
 connecting, connected, failed or login required. To use OAuth, register a
@@ -662,8 +662,15 @@ must allow dynamic registration. Open the displayed address in a trusted
 browser. Paste the complete resulting address into the terminal within five
 minutes, even if the browser reports that the local page is unavailable.
 The daemon keeps one login per server, for that session only, until replaced,
-logged out or restarted. Revoke it separately at the provider. Use HTTPS
-except on loopback. Proxies and redirects are disabled for OAuth traffic.
+logged out or restarted, or until the session is stopped, archived or deleted.
+Other sessions see the names of the tools meanwhile but cannot use them.
+Revoke it separately at the provider. Use HTTPS
+except on loopback. Proxies and redirects are disabled for OAuth traffic. A
+server on the internet cannot send the login to private addresses or to this
+machine.
+
+If a server with a token or headers refuses them, `healix mcp list` says so.
+It is tried again later, and at once with `healix mcp test NAME`.
 
 Agents elsewhere that speak the Agent2Agent protocol can be given work:
 
@@ -678,7 +685,8 @@ as the agent's `risk` is R3. A message leaves this machine: it goes to whoever
 runs that agent. HEALIX is not an A2A agent for others, and streaming and gRPC
 are not supported.
 
-Tools of MCP servers count as R3 until you classify them:
+Tools of MCP servers count as R3 until you classify them, and reading their
+[resources](configuration.md#mcpname) too:
 
 ```json
 {
