@@ -1,9 +1,9 @@
 //! Whether a turn goes round in a circle: calls that are made again although
 //! nothing has changed since.
 //!
-//! A change is a successful call that may change something and was not made
+//! A change is a successful call that may change something and did not succeed
 //! before in this turn, news from outside, or another result of a call that
-//! only looks. A changing call that was made before is none, so that two that
+//! only looks. A changing call that succeeded before is none, so that two that
 //! undo each other do not look like progress.
 use healix_core::sha256_hex;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ const PATIENCE: u32 = 20;
 struct Call {
     /// How often it was made since the last change.
     times: u32,
-    ran: bool,
+    worked: bool,
     /// Its latest result, without what may be only the time.
     shape: Option<String>,
 }
@@ -74,9 +74,9 @@ impl Repeats {
     pub fn done(&mut self, tool: &str, args: &serde_json::Value, mutates: bool, ok: bool, result: &str) {
         let key = key(tool, args);
         let c = self.calls.entry(key.clone()).or_default();
-        let first = !std::mem::replace(&mut c.ran, true);
         if mutates {
-            if ok && first {
+            // One that failed before has changed something only now.
+            if ok && !std::mem::replace(&mut c.worked, true) {
                 self.changes += 1;
                 self.calls.iter_mut().filter(|(k, _)| **k != key).for_each(|(_, c)| c.times = 0);
             }
@@ -125,6 +125,15 @@ mod tests {
             }
         }
         (refused.unwrap_or(1000), 1000)
+    }
+
+    #[test]
+    fn a_change_counts_when_it_first_succeeds() {
+        let (mut r, a) = (Repeats::new(3), json!({}));
+        for (ok, changes) in [(false, 0), (true, 1), (false, 1), (true, 1)] {
+            r.done("push", &a, true, ok, "");
+            assert_eq!(r.changes(), changes);
+        }
     }
 
     #[test]

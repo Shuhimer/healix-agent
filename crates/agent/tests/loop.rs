@@ -620,13 +620,19 @@ async fn a_list_written_as_text_is_split_as_a_list() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_test_in_brackets_is_a_line_and_no_list() {
-    let calls = ["[ -f x ]", "[ -f x ] && cargo build", "[ \"rm\", x ]"].map(|p| call("exec", json!({"program": p})));
+    let lists = ["[ \"rm\", x ]", "['cargo', 'build']", "[cargo, build]", "[ cargo, build ]", "[cargo build]"];
+    let lines = ["[ -f x ]", "[ -f x ] && cargo build", "[ \"$X\" = y ]"];
+    let calls: Vec<_> = lines.iter().chain(&lists).map(|p| call("exec", json!({"program": p}))).collect();
     let e = env(json!([{"step": 0, "tool_calls": calls}, {"step": 1, "text": "done"}]), Approval::Once);
     let (s, _) = e.go("go").await;
     let r = e.results(&s);
     assert!(r[0].contains(r#"program="[" and args=["-f","x","]"]"#) && r[0].contains("`shell`"), "{}", r[0]);
     assert!(!r[1].contains("here program=") && r[1].contains("`shell`"), "{}", r[1]);
-    assert!(!r[2].contains("here program=") && !r[2].contains("`shell`"), "{}", r[2]);
+    assert!(r[2].contains("`shell`"), "{}", r[2]);
+    assert_eq!(r.len(), 8);
+    for r in &r[3..] {
+        assert!(!r.contains("here program=") && !r.contains("`shell`"), "{r}");
+    }
 }
 
 #[cfg(unix)]

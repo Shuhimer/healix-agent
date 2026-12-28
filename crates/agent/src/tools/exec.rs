@@ -57,9 +57,11 @@ pub(crate) fn no_such_program(tool: &str, a: &Value, c: &ToolCtx) -> Option<Stri
         return None;
     }
     // What only looks like a list is not split: no hint is better than a wrong one.
-    // A test in brackets is a command line.
-    let like_list = serde_json::from_str::<Vec<Value>>(program).is_ok()
-        || program.trim_start().strip_prefix('[').is_some_and(|p| p.trim_start().starts_with('"'));
+    // A test in brackets is a command line: they are words of their own, and no commas follow words.
+    let mut words = program.split_whitespace();
+    let test = words.next() == Some("[") && words.clone().any(|w| w == "]") && !words.any(|w| w.ends_with(','));
+    let like_list =
+        serde_json::from_str::<Vec<Value>>(program).is_ok() || program.trim_start().starts_with('[') && !test;
     let split = match crate::command::split_posix(program) {
         _ if like_list => list.filter(|w| w.first().is_some_and(|p| !p.trim().is_empty())),
         Ok((mut l, None)) if l.len() == 1 => l.pop().filter(|w| w.len() > 1),

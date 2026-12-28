@@ -684,6 +684,7 @@ impl Runtime {
             }
             if resp.stop == StopReason::Length && continued < 3 {
                 continued += 1;
+                end.cut(&resp.text);
                 self.sessions.append(&s.id, &Message::notice(CUT))?;
                 continue;
             }
@@ -696,9 +697,10 @@ impl Runtime {
                 return Ok(out);
             }
             if calls.is_empty() {
-                end.answered();
+                end.answered(&mut out.text);
                 continue;
             }
+            end.works();
             self.checkpoint(s, "tools", out.steps)?;
             let looping = match self.execute(s, calls, &ui, cancel, &mut repeats).await {
                 Ok(l) => l,

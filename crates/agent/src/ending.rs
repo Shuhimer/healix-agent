@@ -41,6 +41,8 @@ pub(crate) struct Ending {
     /// had been changed by then.
     answer: String,
     then: Changed,
+    /// Parts of an answer to the check that was cut off and goes on.
+    parts: String,
     news: u32,
 }
 
@@ -52,8 +54,20 @@ impl Ending {
         self.checked = Some(now);
         (self.answer, self.then) = (answer.into(), now);
     }
-    /// The model has given an answer.
-    pub fn answered(&mut self) {
+    /// An answer was cut off, and the model is asked for the rest. The rest
+    /// alone must not replace the whole answer from before the check.
+    pub fn cut(&mut self, text: &str) {
+        if self.checks > 0 {
+            self.parts.push_str(text);
+        }
+    }
+    /// It works again. What it said before that is no part of its answer.
+    pub fn works(&mut self) {
+        self.parts.clear();
+    }
+    /// The model has given an answer, or the rest of one.
+    pub fn answered(&mut self, text: &mut String) {
+        text.insert_str(0, &std::mem::take(&mut self.parts));
         self.waits = false;
         self.over = true;
     }

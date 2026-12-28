@@ -218,6 +218,23 @@ async fn looking_again_without_a_change_leaves_the_answer_as_it_was() {
     }
 }
 
+/// The rest of an answer is not all of it.
+#[tokio::test]
+async fn an_answer_to_the_check_that_was_cut_is_put_together() {
+    let cut = |t: &str| json!({"text": t, "cut": true});
+    let remark = json!({"text": "I look.", "tool_calls": [call("glob", json!({"pattern": "*"}))]});
+    for (after, whole) in [
+        (vec![cut("The re"), cut("port, "), text("again.")], "The report, again."),
+        (vec![cut("Let me"), remark, text("The end.")], "The end."),
+    ] {
+        let mut all = vec![calls(json!([step("one")])), text("The report.")];
+        all.extend(after);
+        let e = env(script(all));
+        let o = e.alone(&e.session(), "go").await;
+        assert_eq!((o.stop, o.text.as_str()), (StopKind::Completed, whole));
+    }
+}
+
 #[tokio::test]
 async fn an_answer_from_before_the_work_is_not_that_of_the_work() {
     let e = env(script(vec![

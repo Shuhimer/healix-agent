@@ -38,7 +38,7 @@ restart in the middle the count begins anew; how often work is recovered is limi
 **It cannot make a finished work fail.** Until something is successfully changed after it, the work is as finished as it was before.
 So if the model only reads files again and is then refused, cut off, goes round in a circle, meets a limit or an error of the service, the
 answer from before the check stands, whole, and the task is `completed`. The same holds if a subagent ends meanwhile and the request that
-tells of it fails. After a change such an end counts as always.
+tells of it fails. After a change such an end counts as always. An answer to the check that was cut off and goes on is put together.
 
 **An empty answer replaces nothing, but an old one is not passed off as new.** The latest answer counts if nothing was changed since it.
 If something was, an empty answer stays empty, because "the rest follows" would be wrong by then.
@@ -56,6 +56,8 @@ after the check is the result. Hooks for `Stop` run after it and see that answer
 - A deadline or a timeout of the task counts for the check too.
 - What counts as a change is a call that may change something and succeeded. A command that failed half-way is none. If the
   model only noted what is missing and then met a limit, the task is `completed`, and `unfinished_steps` tells of it.
+  The same holds if it only started a subagent for the rest, which has not changed anything by then.
+- The handoff to another session quotes the last text of the conversation. That can be a remark of a check that failed.
 - The answer before the check is not kept over a pause or a restart. If the check fails after that, the task does.
 
 ## Not chosen
