@@ -380,9 +380,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 size,
                 over,
             )?;
-            if c.choosing() && c.menu.is_none() {
-                c.drawn();
+            let seen = c.choosing() && c.menu.is_none();
+            if let Some(a) = c.arm().filter(|_| seen) {
+                a.drawn();
             }
+        } else if let Some(a) = c.arm() {
+            a.hidden();
         }
         let asked = Instant::now();
         tokio::select! {
@@ -1344,12 +1347,12 @@ impl Chat<'_> {
     fn keep(&mut self, s: &str) {
         self.stash.get_or_insert_default().push(s);
     }
-    /// The list can be seen now.
-    fn drawn(&mut self) {
+    /// Of the list that asks for a decision, if there is one.
+    fn arm(&mut self) -> Option<&mut choice::Arm> {
         match (&mut self.offer, &mut self.choice) {
-            (Some(o), _) => o.arm.drawn(),
-            (None, Some(c)) => c.drawn(),
-            _ => {}
+            (Some(o), _) => Some(&mut o.arm),
+            (None, Some(c)) => Some(c.arm()),
+            _ => None,
         }
     }
     /// Whether the list took the key.
