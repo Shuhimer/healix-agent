@@ -644,6 +644,14 @@ impl Classifier<'_> {
         })
     }
 
+    /// Whether this is certainly the well-known program of that name, called
+    /// directly and without a class that a person gave it.
+    pub fn is_plain(&self, words: &[Word], name: &str) -> bool {
+        words.first().is_some_and(|p| {
+            p.certain() && (p.text == name || is_system_path(&p.text) && p.text.rsplit('/').next() == Some(name))
+        }) && !self.has_rule(words)
+    }
+
     /// One command of a script.
     pub fn judge_for(&self, kind: ShellKind, c: &[Word]) -> Verdict {
         match kind {
@@ -798,7 +806,7 @@ impl Classifier<'_> {
 
 /// Whether `sort` may write: in `cmd` its option `/o` names a file.
 /// Whether a path goes up again behind a directory that it named.
-fn goes_back(path: &str) -> bool {
+pub(crate) fn goes_back(path: &str) -> bool {
     path.split('/').filter(|p| !matches!(*p, "" | ".")).skip_while(|p| *p == "..").any(|p| p == "..")
 }
 

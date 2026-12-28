@@ -127,8 +127,8 @@ impl Back {
             f.back_to(seq);
             c.execute("UPDATE sessions SET frame=?2 WHERE id=?1", params![id, serde_json::to_string(&f)?])?;
         }
-        // Nor does the model know any more what it had read.
-        c.execute("UPDATE checkpoints SET state=json_remove(state,'$.seen') WHERE session_id=?1", [id])?;
+        // Nor does the model know any more what it had read or made.
+        c.execute("UPDATE checkpoints SET state=json_remove(state,'$.seen','$.made') WHERE session_id=?1", [id])?;
         // A title from what is gone is written anew; without any prompt left
         // the next one is the first.
         c.execute(
@@ -155,6 +155,7 @@ impl Back {
         // The model does not know these files any more, so it has to read them
         // before it changes them.
         live.seen.clear();
+        live.made.clear();
         live.inbox.clear();
         live.images.clear();
         if empty {
