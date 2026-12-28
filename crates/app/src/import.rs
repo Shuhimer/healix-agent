@@ -314,7 +314,10 @@ pub fn command(app: &App, o: &Import) -> Result<i32> {
         if !more.is_empty() && !allow {
             allow = yes(lang, &asks, "import.ask_loose", false)?;
         }
-        if !yes(lang, &shown, "import.ask", true)? {
+        // What was allowed on the command line has not been seen yet.
+        let unseen = !more.is_empty() && o.allow_rules;
+        let about = if unseen { format!("{asks}\n{shown}") } else { shown };
+        if !yes(lang, &about, "import.ask", true)? {
             println!("{}", lang.t("import.nothing"));
             return Ok(exit::INTERRUPTED);
         }

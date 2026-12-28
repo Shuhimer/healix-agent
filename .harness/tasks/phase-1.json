@@ -2154,7 +2154,7 @@
       "A list is drawn anew once the size has stayed the same for 100 ms, and keys count meanwhile",
       "After a choice, Esc or Ctrl+C the screen, the scrollback and the modes of the terminal are those of a run without a change of the size, and the line about the choice stays",
       "The selected entry can be seen and no row is wider than the terminal, also with 30 columns and 7 rows and with wide characters",
-      "What a person has to know before choosing stands in the list and can be paged through",
+      "What a person has to know before choosing stands in the list and can be paged through; in a terminal too low for that nothing can be chosen",
       "With healix.ui.on_resize keep the scrollback is not cleared either",
       "SIGTERM during a list ends the program and leaves the terminal as it was",
       "Approvals stay in the conversation"
@@ -2169,6 +2169,7 @@
       "crates/app/tests/resize.rs::keys_count_while_a_list_changes_its_size",
       "crates/app/src/chat/list.rs::the_current_entry_is_seen_at_any_size",
       "crates/app/src/chat/list.rs::a_text_without_room_is_paged_to_its_end",
+      "crates/app/src/chat/list.rs::a_text_is_read_or_nothing_is_chosen",
       "crates/app/src/chat/list.rs::a_long_line_shows_the_part_with_the_cursor",
       "crates/app/tests/person.rs::the_first_setup_offers_what_other_agents_have"
     ],

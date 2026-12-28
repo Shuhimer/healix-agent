@@ -24,6 +24,10 @@ pub fn fit(s: &str, max: usize) -> String {
         out.push(c);
     }
     if max > 0 {
+        // Some characters are wider together than one by one.
+        while width(&out) + 1 > max {
+            out.pop();
+        }
         out.push('…');
     }
     out
@@ -235,6 +239,16 @@ pub fn visible(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_cut_is_never_wider() {
+        for t in ["⚠️⚠️⚠️⚠️⚠️⚠️", "a❤️b❤️c❤️d❤️e", "한글과 words 👍🏽👍🏽👍🏽"]
+        {
+            for max in 0..12 {
+                assert!(width(&fit(t, max)) <= max, "{t} at {max}: {:?}", fit(t, max));
+            }
+        }
+    }
 
     #[test]
     fn what_nobody_sees_is_made_visible() {

@@ -133,6 +133,8 @@ fn ask(
                     items[*i].on = !items[*i].on;
                 }
             }
+            // Nobody agrees to what could not be read.
+            (KeyCode::Enter, _) if list.hidden => {}
             (KeyCode::Enter, _) if many => break Picked::These((0..items.len()).filter(|i| items[*i].on).collect()),
             (KeyCode::Enter, _) => {
                 if let Some(i) = shown.get(at) {

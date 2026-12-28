@@ -399,6 +399,7 @@
 "chat.help.a2a" = "agents elsewhere that can be given work"
 "chat.help.export" = "write this conversation to a Markdown file"
 "chat.help.update" = "install the newest version and come back here"
+"list.low" = "The window is too low. Make it higher to read what this is about · Esc leaves"
 "list.part" = "{from}–{to} of {n} lines · PgUp PgDn"
 "history.keys" = "Enter opens · ^R rename · ^D delete · ^B branch · ^X archive · ^A show archived · Esc leaves · type to filter"
 "history.none" = "No session matches"

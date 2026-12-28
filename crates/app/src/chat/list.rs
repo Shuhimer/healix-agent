@@ -40,6 +40,10 @@ pub struct List {
     /// First row of `about` that is shown, and how many are. None if all are.
     about: usize,
     part: Option<usize>,
+    /// The terminal is too low for `about`, so nothing can be chosen.
+    pub hidden: bool,
+    /// How far `turn` can go.
+    last: usize,
     _alt: AltScreen,
     // After the terminal is as before.
     end: HoldEnd,
@@ -63,6 +67,9 @@ impl List {
             page: 1,
             about: 0,
             part: None,
+            // Until it is drawn.
+            hidden: true,
+            last: 0,
             _alt: AltScreen::enter()?,
         })
     }
@@ -104,9 +111,19 @@ impl List {
             foot.extend(label.iter().map(|l| paint(&format!("{l} "))));
         }
         let label = foot.pop().unwrap_or_default();
-        let title = if room > 3 { painted((s.title, bold), width, most) } else { vec![] };
+        // What to read comes before the rest: a row of it, its place and an entry.
+        let tight = !s.about.is_empty() && room < 9;
+        if tight {
+            foot.clear();
+        }
+        let title = if room > 3 && !(tight && room < 6) { painted((s.title, bold), width, most) } else { vec![] };
         let mut rest = room.saturating_sub(title.len() + foot.len() + 1).max(1);
 
+        self.hidden = !s.about.is_empty() && rest < 3;
+        if self.hidden {
+            self.part = None;
+            return (vec![text::fit(&crate::view::t("list.low"), width)], label, last.0, last.1);
+        }
         let mut rows = self.about(s, width, &mut rest);
         rows.extend(title);
         if s.count == 0 {
@@ -156,6 +173,7 @@ impl List {
         let room = *rest - entries.clamp(1, half);
         let mut all: Vec<String> = s
             .about
+            .replace('\t', "    ")
             .trim_end()
             .lines()
             .flat_map(|l| wrap(l, width, 0).lines().map(String::from).collect::<Vec<_>>())
@@ -163,7 +181,8 @@ impl List {
         if all.len() > room {
             let part = room.saturating_sub(1);
             self.part = Some(part);
-            self.about = self.about.min(all.len() - part);
+            self.last = all.len() - part;
+            self.about = self.about.min(self.last);
             let (from, n) = (self.about, all.len().to_string());
             all = all.into_iter().skip(from).take(part).collect();
             if room > 0 {
@@ -178,11 +197,12 @@ impl List {
         all
     }
 
-    /// Page through `about`. False if all of it can be seen.
+    /// Page through `about`. False if there is no more of it that way.
     pub fn turn(&mut self, down: bool) -> bool {
         let Some(n) = self.part else { return false };
-        self.about = if down { self.about + n } else { self.about.saturating_sub(n) };
-        true
+        let before = self.about;
+        self.about = if down { (before + n).min(self.last) } else { before.saturating_sub(n) };
+        self.about != before
     }
 
     /// How long to wait for a key, or `None` if it is time to draw.
@@ -264,6 +284,8 @@ mod tests {
             page: 1,
             about: 0,
             part: None,
+            hidden: false,
+            last: 0,
             _alt: AltScreen::none(),
             end: HoldEnd::default(),
         }
@@ -294,10 +316,13 @@ mod tests {
                         keys: ("Enter chooses · Esc leaves · type to filter", plain),
                         input: input.map(|i| ("/ ", plain as Paint, i, i.len())),
                     };
-                    let (rows, label, input, pos) = list().rows(&s, width, room);
+                    let mut l = list();
+                    let (rows, label, input, pos) = l.rows(&s, width, room);
+                    assert_eq!(l.hidden, !about.is_empty() && room < 4);
                     let last = text::width(&format!("{label}{input}"));
                     assert!(rows.len() < room && last < width.max(12) && pos == input.len(), "{width}x{room} {rows:?}");
-                    assert!(rows.iter().any(|r| r.contains(&format!("<{at}>"))), "{at} at {width}x{room}: {rows:?}");
+                    let seen = rows.iter().any(|r| r.contains(&format!("<{at}>")));
+                    assert!(l.hidden || seen, "{at} at {width}x{room}: {rows:?}");
                     assert!(rows.iter().all(|r| text::width(&text::strip_ansi(r)) <= width), "{rows:?}");
                 }
             }
@@ -321,13 +346,44 @@ mod tests {
         let mut l = list();
         assert!(l.rows(&s, 40, 40).0.contains(&"line 29.".to_string()) && !l.turn(true), "there is room for all");
         let mut seen = vec![];
-        for _ in 0..30 {
+        loop {
             seen.extend(l.rows(&s, 40, 6).0);
-            assert!(l.turn(true));
+            if !l.turn(true) {
+                break;
+            }
         }
         assert!((0..30).all(|n| seen.contains(&format!("line {n}."))), "{seen:?}");
-        (0..40).for_each(|_| assert!(l.turn(false)));
+        while l.turn(false) {}
         assert_eq!(l.rows(&s, 40, 6).0[0], "line 0.");
+    }
+
+    #[test]
+    fn a_text_is_read_or_nothing_is_chosen() {
+        let about = "one\n\ttwo\nthree\nfour\nfive\nsix";
+        let entry = |i: usize, _: usize| vec![format!("<{i}>")];
+        for input in [None, Some(("/", plain as Paint, "", 0))] {
+            for room in 2..12 {
+                let mut l = list();
+                let s = Shown {
+                    about,
+                    title: "Sure?",
+                    count: 2,
+                    at: 1,
+                    entry: &entry,
+                    none: "-",
+                    keys: ("k", plain),
+                    input,
+                };
+                let mut seen = l.rows(&s, 40, room).0;
+                assert_eq!(l.hidden, room < 4, "{room}: {seen:?}");
+                assert!(seen.len() < room && (l.hidden || seen.contains(&"<1>".to_string())), "{room}: {seen:?}");
+                while l.turn(true) {
+                    seen.extend(l.rows(&s, 40, room).0);
+                }
+                let all = ["one", "    two", "three", "four", "five", "six"];
+                assert!(l.hidden || all.iter().all(|t| seen.iter().any(|r| r == t)), "{room}: {seen:?}");
+            }
+        }
     }
 
     #[test]
