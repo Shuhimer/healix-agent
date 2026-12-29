@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Resume SDK event subscriptions through brief daemon outages, recover dashboard
+  history after disconnects and keep browser drafts until submission is confirmed.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added

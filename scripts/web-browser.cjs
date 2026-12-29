@@ -269,7 +269,19 @@ async function exercise() {
         }
         send(data) {
           const { method, params } = JSON.parse(data);
-          if (method === "task.submit") window.submits++;
+          if (method === "task.submit") {
+            window.submits++;
+            const fault = window.submitFault;
+            window.submitFault = "";
+            if (fault === "drop") return this.close();
+            if (fault === "reject") {
+              const { id } = JSON.parse(data);
+              const error = { code: -32001, message: "refused" };
+              return this.dispatchEvent(new MessageEvent("message", {
+                data: JSON.stringify({ jsonrpc: "2.0", id, error }),
+              }));
+            }
+          }
           if (method === "approval.resolve") window.decisions++;
           if (method === "event.subscribe") {
             window.subscriptions++;
@@ -359,6 +371,17 @@ async function exercise() {
     });
     assert.equal(await page.evaluate(() => window.submits), initial);
     assert.equal(await promptBox.inputValue(), "한글");
+    await page.evaluate(() => (window.submitFault = "reject"));
+    await promptBox.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#notice").textContent === "refused");
+    assert.equal(await promptBox.inputValue(), "한글");
+    const subscribed = await page.evaluate(() => (window.submitFault = "drop", window.subscriptions));
+    await promptBox.press("Enter");
+    await page.waitForFunction(n => window.subscriptions > n, subscribed);
+    await ready();
+    assert.equal(await promptBox.inputValue(), "한글");
+    assert.equal(await page.evaluate(() => window.submits), initial + 2);
+    assert.ok(await page.locator("#notice").isVisible());
     await send(prompt);
     await show(answer);
     await state(active.id, prompt);
