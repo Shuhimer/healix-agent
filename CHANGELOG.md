@@ -9,6 +9,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Pin browser tabs and view up to four sessions together. Review each
   session's file changes and request Git status for its working tree.
+- Limit local prompt recall to a session, exclude prefixes or disable it.
+  Doctor reports damaged entries without showing their contents.
 
 - Review the current auto-approval scope and recent decisions with
   `/permissions` in chat or the web. Dashboard session details show the scope.

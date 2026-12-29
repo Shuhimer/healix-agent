@@ -131,6 +131,11 @@ pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value 
             r.add("configuration", "permissions", "warn", say("readable", &[("file", &f.display().to_string())]));
         }
     }
+    match crate::chat::input_history::load(app, "") {
+        Ok((_, 0)) => {}
+        Ok((_, n)) => r.add("storage", "input history", "warn", say("history_skipped", &[("n", &n.to_string())])),
+        Err(_) => r.add("storage", "input history", "warn", say("history_unavailable", &[])),
+    }
     match app.db().and_then(|db| Ok((db.integrity()?, db.verify_audit()?, db.schema_version()?))) {
         Ok((p, a, v)) if p.is_empty() && a.is_ok() => {
             let n = a.unwrap_or(0).to_string();

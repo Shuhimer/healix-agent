@@ -3107,6 +3107,44 @@
     ]
   },
   {
+    "id": "A-56",
+    "title": "Bound local prompt recall",
+    "description": "Keep attaching independent of input file size and support private recall options.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Keep healthy records around broken bytes within a bounded suffix",
+      "Respect scope, filters and opt-in retention without sharing pictures",
+      "Serialize concurrent writers and report damaged records without content"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/chat/copy.rs::input_history_keeps_a_bounded_tail",
+      "crates/app/src/chat/copy.rs::input_history_bad_bytes_do_not_hide_neighbors_or_recall_an_unfinished_write",
+      "crates/app/src/chat/copy.rs::input_history_scope_prefix_and_off_apply_to_reads_and_writes",
+      "crates/app/src/chat/copy.rs::input_history_concurrent_appends_and_replacements_keep_complete_rows",
+      "crates/app/src/chat/copy.rs::input_history_byte_cap_and_torn_tail_are_independent"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/input_history.rs",
+      "crates/app/src/chat/mod.rs",
+      "crates/core/src/config.rs"
+    ],
+    "limitations": [
+      "Older clients ignore the scope marker and writer lock."
+    ],
+    "evidence": [
+      "Before the change, both bounded recall tests failed. Recall returned 1,020 records and lost both valid neighbors around one invalid byte."
+    ]
+  },
+  {
     "id": "A-57",
     "title": "Review four sessions on one browser page",
     "description": "Keep layout and pins in page memory and distinguish session patches from Git status.",

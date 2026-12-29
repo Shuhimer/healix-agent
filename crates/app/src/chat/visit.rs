@@ -144,6 +144,7 @@ pub(super) struct Back {
     pub(super) steps_hidden: bool,
     /// With what was written and cleared, which no file has.
     pub(super) history: Vec<Text>,
+    pub(super) history_loaded: bool,
 }
 
 /// Decides what of a visit is left for the next one, wherever that was begun.
