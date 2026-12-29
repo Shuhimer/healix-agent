@@ -338,6 +338,12 @@ to every other request; `agent.auto_title: false` avoids those for titles.
 
 ### When the model does not answer
 
+HEALIX stops reading a stream when the service sends its final event. If the
+server leaves the HTTP connection open after that, HEALIX keeps the answer
+without waiting or retrying. For Chat Completions, usage can arrive between
+`finish_reason` and `[DONE]`, so HEALIX reads through `[DONE]` or the end of
+the HTTP body.
+
 For Chat Completions, HEALIX discards tool calls if the response ends early,
 is filtered or reaches the output limit.
 
@@ -754,6 +760,14 @@ remove the rule. The [audit](../development/command-audit.md) lists prompts.
 
 ### Browser sessions
 
+To share sessions, start the daemon before opening terminals and the
+browser in the same HEALIX home. The session filter covers live work in
+every directory on that server, including older sessions outside recent
+history. Search by name, folder or ID. **View** opens a session without
+claiming control. Running subagents appear with the parent conversation.
+A standalone server only knows its own live work. Old daemons can only
+show recent sessions.
+
 Run `healix web` and enter the code printed in your terminal. On a headless
 machine use `--no-open` and open the address through a secure connection.
 The browser shows sessions of this server. Choose **New session** or select
@@ -765,10 +779,38 @@ request appeared. Characters that cannot be seen are shown as `\u{…}`.
 A request with a very long diff can only be approved in the terminal.
 For higher risks type the host name. Use **Changes** to inspect file diffs.
 If disconnected, check the latest result after reconnecting before submitting
-anything again. Unsent drafts are lost on reload. Sign out on shared machines.
+anything again. The browser keeps the draft until the server acknowledges
+it. Switching tabs keeps the draft. Closing the tab or reloading loses it.
+Drafts are never resent automatically. Sign out on shared machines.
 A login belongs to one tab and survives a reload. A new tab asks for a new
 code. Signing in there replaces the login of the first tab, which asks for a code
 when it is reloaded or reconnects.
+
+#### Tabs, commands and files
+
+Select sessions in the sidebar to open up to eight tabs on this page. Each
+keeps its own input, scroll position and decisions. A background tab can
+still hold control. Use **Release control** to let another client take over.
+Closing a tab detaches it. Work continues and the session stays on the server.
+
+Choose the right or bottom split in the tab bar. With one session, pick
+another from the sidebar. With several, choose the pane to replace, then
+select a tab. Click a visible session to focus it. Drag the divider or use
+its arrow keys. Double-click or press Enter on it to reset. Collapse keeps
+both tabs. A small screen shows one pane until both fit again.
+
+Type `/` at the beginning of a prompt. Use arrows and Tab or Enter to fill,
+then Enter to run. Escape closes suggestions. The **/** button also offers
+views in read-only mode. Try `/help`, `/status`, `/context`, `/changes`,
+`/mcp` or `/sessions`. Use `/new` to open the creation form. Check the task
+before confirming `/stop`. Review the source and expanded prompt of a custom
+command before sending. An unknown command stays in the editor until you
+change it or choose **Send as text**. Terminal shell commands stay in the terminal.
+
+Type `@src/` to find names in the server workspace. Choose a directory to
+keep searching. A path with spaces becomes `@"sample guide.md"`. Selecting
+a suggestion inserts a name. On submission the agent considers up to ten
+references and checks its read policy. Older servers may lack suggestions.
 
 Use `healix web --no-open --port 0 --json` to start a temporary listener.
 Keep its output private. Without a daemon, closing this process stops its
@@ -812,7 +854,8 @@ child server which stops when you close the client. Call
 `client.sessions.resume(id)` to join one. Check `session.readOnly` before
 sending input. Another controller keeps control. `session.interrupt()`
 requests a stop. Read retained events after a saved number with
-`session.events(seq)`. A lost reply can mean that the task already started.
+`session.events(seq)`. A live subscription retries the same daemon up to three
+times between delivered events. It never repeats prompts or decisions. A lost reply can mean that the task already started.
 Check `session.tasks()` before sending anything else.
 
 For images, model selection, single approvals and an MCP tool, see the
