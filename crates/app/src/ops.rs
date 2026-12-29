@@ -1521,7 +1521,12 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         TaskCmd::List(_) => {}
         TaskCmd::Submit { session, prompt, opts } => {
             let p = json!({"session": session, "prompt": prompt.join(" "), "background": true});
-            let v = link.act("task.submit", merge(p, task_params(&opts))).await?;
+            let p = merge(p, task_params(&opts));
+            let v = if out.show.is_some() {
+                link.act("task.submit", p).await?
+            } else {
+                crate::admission::submit(link, out.lang, p).await?
+            };
             out.put(&v, |v| {
                 out.lang.tf(
                     "ops.task_in",

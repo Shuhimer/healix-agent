@@ -238,6 +238,11 @@ answer; the same id returns the same answer and does nothing again. After a
 lost connection a client repeats the request with the same id, so it need not
 guess whether it arrived.
 
+For a fresh `task.submit` without join, request `req_UUID` produces task
+`tsk_UUID`. After a lost reply, a client may instead read `task.get` and
+require the full ID to match. Absence cannot establish rejection while
+the original write is pending. See [ADR 86](../adr/0086-task-submission-receipts.md).
+
 If the daemon ended before it had stored the answer, the same id does one of two
 things. A change that sets what the request says, or whose result has an id made
 from the request (`session.create`, `task.submit`, also with `new_session`), is

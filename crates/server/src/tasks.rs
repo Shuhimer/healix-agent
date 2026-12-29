@@ -231,7 +231,7 @@ impl Server {
         let info = self.rt.sessions.get(&p.session)?;
         // Derived from the request, so that a repeated request is one task.
         let id = match &p.request_id {
-            Some(r) => format!("tsk_{}", r.trim_start_matches("req_")),
+            Some(r) => healix_client::proto::submitted_task(r),
             None => new_id("tsk"),
         };
         if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
