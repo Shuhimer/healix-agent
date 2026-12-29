@@ -283,6 +283,13 @@ The same without the list: `healix resume NAME`, `healix session rename`,
 `fork`, `archive`, `restore`, `delete`. A single word after `rename` is the name
 for commands, several words are the title.
 
+Automatic cleanup and `healix data prune` keep old sessions while work is
+pending, interrupted or waiting for approval. They also keep sessions needed
+by active schedules, dependencies and recovery. Once these reasons end, the
+next cleanup can remove the session if its conversation and task activity are
+older than `healix.storage.session_retention_days` (180 days by default).
+You can still delete a session explicitly.
+
 The model writes the title after the first answer and again after every five
 prompts, from the latest five prompts and answers. A title that you chose
 stays; an empty one is automatic again. `agent.auto_title` `false` keeps the

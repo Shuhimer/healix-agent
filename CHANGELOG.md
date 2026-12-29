@@ -17,6 +17,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Resume SDK event subscriptions through brief daemon outages, recover dashboard
   history after disconnects and keep browser drafts until submission is confirmed.
 - A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
+- Retention keeps sessions with pending or resumable work and the records needed to recover them.
 
 ## [0.1.6] - 2026-12-28
 
