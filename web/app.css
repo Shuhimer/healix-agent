@@ -73,7 +73,7 @@ header,
 footer,
 .meta,
 .eyebrow,
-#access {
+[data-part="access"] {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -124,7 +124,7 @@ svg {
 :focus-visible,
 form input:focus,
 .search:focus-within,
-#compose:focus-within {
+[data-part="compose"]:focus-within {
   outline: 2px solid var(--green);
   outline-offset: 2px;
 }
@@ -168,7 +168,7 @@ form label {
   margin: 18px 0 6px;
 }
 form input,
-#decision input {
+[data-part="decision"] input {
   border: 1px solid var(--line);
   width: 100%;
   padding: 11px 12px;
@@ -218,7 +218,7 @@ aside {
 .search {
   padding: 8px 10px;
   color: var(--sub);
-  margin: 14px 0 24px;
+  margin: 14px 0 8px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--bg);
@@ -232,7 +232,7 @@ aside {
 .meta,
 footer,
 #files .row,
-#access {
+[data-part="access"] {
   justify-content: space-between;
 }
 .eyebrow {
@@ -248,6 +248,33 @@ nav {
   overflow: auto;
   flex: 1;
 }
+#scope {
+  font: inherit;
+  font-size: 14px;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px;
+}
+#coverage {
+  color: var(--sub);
+  font-size: 12px;
+  padding: 6px 9px 12px;
+}
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.watch {
+  font-size: 12px;
+  padding: 5px 8px;
+  color: var(--green);
+}
+.more {
+  width: 100%;
+}
 button.session {
   width: 100%;
   border: none;
@@ -262,10 +289,10 @@ button.session {
 .session small,
 h1,
 small,
-#model,
+[data-part="model"],
 #host,
 .meta span,
-#permission {
+[data-part="permission"] {
   display: block;
   white-space: nowrap;
   overflow: hidden;
@@ -338,23 +365,23 @@ h1 {
   letter-spacing: -0.025em;
   font-weight: 650;
 }
-#path {
+[data-part="path"] {
   direction: rtl;
   text-align: left;
   unicode-bidi: plaintext;
 }
-#scroll {
+[data-part="scroll"] {
   flex: 1;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable both-edges;
 }
-#feed,
-#bottom {
+[data-part="feed"],
+[data-part="bottom"] {
   width: min(100% - 48px, 780px);
   margin: 0 auto;
 }
-#feed {
+[data-part="feed"] {
   padding: 28px 0;
 }
 .message {
@@ -416,20 +443,20 @@ pre {
   color: var(--green);
 }
 .remove,
-#stop {
+[data-part="stop"] {
   color: var(--red);
 }
-#bottom {
+[data-part="bottom"] {
   flex: none;
   padding: 8px 0 max(14px, env(safe-area-inset-bottom));
 }
-#compose {
+[data-part="compose"] {
   border: 1px solid var(--line);
   border-radius: 18px;
   padding: 13px 14px 11px;
   box-shadow: var(--shadow);
 }
-#prompt {
+[data-part="prompt"] {
   display: block;
   resize: none;
   width: 100%;
@@ -446,17 +473,17 @@ pre {
   margin-top: 6px;
   gap: 10px;
 }
-#model {
+[data-part="model"] {
   font-weight: 600;
   color: var(--ink);
 }
-#permission {
+[data-part="permission"] {
   padding-left: 10px;
   border-left: 1px solid var(--line);
   margin-right: auto;
 }
-#send,
-#stop {
+[data-part="send"],
+[data-part="stop"] {
   width: 38px;
   padding: 0;
   flex: none;
@@ -464,17 +491,17 @@ pre {
 .meta {
   margin: 10px 5px 0;
 }
-#notice,
-#access {
+[data-part="notice"],
+[data-part="access"] {
   padding: 10px 22px;
   background: var(--side);
   font-size: 14px;
   overflow-wrap: anywhere;
 }
-#notice {
+[data-part="notice"] {
   color: var(--red);
 }
-#decision {
+[data-part="decision"] {
   border: 1px solid var(--line);
   padding: 15px;
   border-radius: 12px;
@@ -483,10 +510,10 @@ pre {
   overflow: auto;
   overflow-wrap: anywhere;
 }
-#decision p {
+[data-part="decision"] p {
   margin: 7px 0;
 }
-#decision pre {
+[data-part="decision"] pre {
   max-height: none;
 }
 #files {
@@ -547,28 +574,28 @@ pre {
   h1 {
     font-size: 15px;
   }
-  #changes {
+  [data-part="changes"] {
     border: 0;
     padding: 0;
     width: 38px;
   }
-  #changes span {
+  [data-part="changes"] span {
     display: none;
   }
-  #feed,
-  #bottom {
+  [data-part="feed"],
+  [data-part="bottom"] {
     width: calc(100% - 26px);
   }
-  #feed {
+  [data-part="feed"] {
     padding-top: 18px;
   }
-  #compose {
+  [data-part="compose"] {
     padding: 9px 10px;
   }
-  #prompt {
+  [data-part="prompt"] {
     min-height: 40px;
   }
-  #bottom {
+  [data-part="bottom"] {
     padding-bottom: max(9px, env(safe-area-inset-bottom));
   }
   .meta {
@@ -585,7 +612,7 @@ pre {
   dialog {
     padding: 20px;
   }
-  #decision {
+  [data-part="decision"] {
     max-height: 44dvh;
   }
   .user {
@@ -594,7 +621,7 @@ pre {
   .message {
     margin-bottom: 17px;
   }
-  #model {
+  [data-part="model"] {
     max-width: 43%;
   }
   input {
@@ -602,24 +629,24 @@ pre {
   }
 }
 @media (max-height: 500px) {
-  #bottom {
+  [data-part="bottom"] {
     padding: 4px 0;
   }
   .meta,
-  #path {
+  [data-part="path"] {
     display: none;
   }
   header {
     min-height: 44px;
     padding-block: 2px;
   }
-  #prompt {
+  [data-part="prompt"] {
     min-height: 26px;
   }
-  #decision {
+  [data-part="decision"] {
     max-height: 52dvh;
   }
-  #bottom:has(#decision:not([hidden])) #compose {
+  [data-part="bottom"]:has([data-part="decision"]:not([hidden])) [data-part="compose"] {
     display: none;
   }
 }
@@ -632,10 +659,10 @@ pre {
 .failure {
   color: var(--red);
 }
-#older {
+[data-part="older"] {
   margin: 0 auto 20px;
 }
-#language {
+[data-part="language"] {
   width: auto;
   min-width: 42px;
   padding-inline: 6px;

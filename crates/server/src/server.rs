@@ -660,22 +660,80 @@ impl Server {
         Ok(v)
     }
 
+    /// Use this instance's runtime membership, independent of the history
+    /// cutoff. Copy one registry at a time, before doing any SQLite work.
+    pub(crate) fn live_page(&self, after: &str, limit: usize) -> Result<Value> {
+        let roots = self.rt.subagents.running_roots();
+        let mut ids: std::collections::BTreeSet<_> = roots.keys().cloned().collect();
+        ids.extend(lock(&self.running).keys().cloned());
+        ids.extend(lock(&self.leases).keys().cloned());
+        for c in lock(&self.conns).values() {
+            ids.extend(c.attached.keys().cloned());
+        }
+        ids.extend(lock(&self.shells).iter().map(|(id, _)| id.clone()));
+        ids.extend(self.rt.procs.list().into_iter().filter(|p| p.running).map(|p| p.owner));
+        // A changing timestamp must never move a row past the cursor. An
+        // arrival before it will be picked up on the next refresh.
+        let mut ids = ids.iter().map(String::as_str).filter(|id| *id > after);
+        let mut list = Vec::new();
+        while list.len() <= limit {
+            let chunk: Vec<_> = ids.by_ref().take(limit + 1).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            list.extend(self.rt.sessions.directory(&chunk)?);
+        }
+        let next = (list.len() > limit).then(|| list[limit - 1].id.clone());
+        list.truncate(limit);
+        let mut rows = self.session_rows(&list, true)?;
+        for (row, info) in rows.iter_mut().zip(&list) {
+            for key in ["description", "labels", "title", "step"] {
+                row.as_object_mut().unwrap().remove(key);
+            }
+            for key in ["name", "workspace", "model", "controller", "tool", "activity"] {
+                if let Some(value) = row[key].as_str() {
+                    let clean = healix_core::redact::redact(value);
+                    row[key] = json!(&clean[..text::floor_boundary(&clean, 4096)]);
+                }
+            }
+            row["agents"] = json!(roots.get(&info.id).copied().unwrap_or_default());
+        }
+        Ok(json!({"rows":rows, "next_cursor":next}))
+    }
+
     pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {
+        self.session_rows(list, false)
+    }
+
+    fn session_rows(&self, list: &[SessionInfo], directory: bool) -> Result<Vec<Value>> {
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
         let one = if let [s] = list { s.id.as_str() } else { "" };
+        let scope = if directory {
+            serde_json::to_string(&list.iter().map(|s| &s.id).collect::<Vec<_>>())?
+        } else {
+            one.to_owned()
+        };
         let mut counts: HashMap<String, [i64; 3]> = HashMap::new();
-        for (i, sql) in [
-            "SELECT session_id s, count(*) n FROM agent_tasks WHERE state NOT IN ('completed','failed','cancelled','interrupted','queued','scheduled') AND (?1='' OR session_id=?1) GROUP BY 1",
-            "SELECT session_id s, count(*) n FROM agent_tasks WHERE state IN ('queued','scheduled') AND (?1='' OR session_id=?1) GROUP BY 1",
-            "SELECT session_id s, count(*) n FROM approvals WHERE status='pending' AND (?1='' OR session_id=?1) GROUP BY 1",
+        let selected =
+            if directory { "session_id IN (SELECT value FROM json_each(?1))" } else { "(?1='' OR session_id=?1)" };
+        for (i, source) in [
+            "agent_tasks WHERE state NOT IN ('completed','failed','cancelled','interrupted','queued','scheduled')",
+            "agent_tasks WHERE state IN ('queued','scheduled')",
+            "approvals WHERE status='pending'",
         ]
         .iter()
         .enumerate()
         {
-            for r in self.rt.db.rows(sql, [one])? {
+            let sql = format!("SELECT session_id s, count(*) n FROM {source} AND {selected} GROUP BY 1");
+            for r in self.rt.db.rows(&sql, [&scope])? {
                 counts.entry(r["s"].as_str().unwrap_or("").into()).or_default()[i] = r["n"].as_i64().unwrap_or(0);
             }
         }
-        let mut steps = self.step_counts(one)?;
+        // A directory refresh must not read transcripts or compute the
+        // current step of every session in history on each page.
+        let mut steps = if directory { HashMap::new() } else { self.step_counts(one)? };
         let mut procs: HashMap<String, usize> = HashMap::new();
         for p in self.rt.procs.list().into_iter().filter(|p| p.running) {
             *procs.entry(p.owner).or_default() += 1;

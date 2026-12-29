@@ -468,6 +468,10 @@ async fn nothing_goes_back_while_a_subagent_works() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    let live = get(&d.l, "session.list", json!({"live":true})).await;
+    assert_eq!(live["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(live["rows"][0]["id"], d.ses);
+    assert_eq!(live["rows"][0]["agents"], 1);
     let e = d.back("start").await.unwrap_err();
     assert!(e.contains("subagent") && e.contains("still working"), "{e}");
     for m in ["session.undo", "session.redo"] {

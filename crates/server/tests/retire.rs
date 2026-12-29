@@ -241,6 +241,7 @@ async fn what_nobody_has_heard_keeps_it() {
     }
     stays(&s, &l, "results").await;
     run(0, "hello").await;
+    run(2, "hello").await;
     // The one is told what the other has changed. Nobody may ever go on with it,
     // so that is kept for it and does not keep the daemon.
     run(1, "change").await;

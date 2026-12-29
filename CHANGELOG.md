@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
+
+- Open up to eight sessions in the browser, work in two resizable panes, find
+  workspace files with `@` and use session and custom commands with `/`.
 - `healix usage`, `/context`, the status line and the dashboard show what OpenRouter says a request cost, without entering
   prices. Other services: `reports_cost_usd` of the provider ([ADR 80](docs/adr/0080-what-a-service-says-a-request-cost.md)).
   Schema 16.
@@ -29,6 +33,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Resume SDK event subscriptions through brief daemon outages, recover dashboard
+  history after disconnects and keep browser drafts until submission is confirmed.
 - `healix usage` no longer cuts the cost when the terminal is narrow.
 
 ## [0.1.6] - 2026-12-28

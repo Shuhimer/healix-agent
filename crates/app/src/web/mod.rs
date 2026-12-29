@@ -115,7 +115,11 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" => ("text/html; charset=utf-8", include_bytes!("../../../../web/index.html")),
         "/app.css" => ("text/css", include_bytes!("../../../../web/app.css")),
+        "/completion.css" => ("text/css", include_bytes!("../../../../web/completion.css")),
+        "/layout.css" => ("text/css", include_bytes!("../../../../web/layout.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/app.js")),
+        "/completion.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/completion.js")),
+        "/layout.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/layout.js")),
         "/wire.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/wire.js")),
         "/text.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/text.js")),
         "/mark.svg" => ("image/svg+xml", include_bytes!("../../../../web/mark.svg")),
@@ -304,7 +308,18 @@ mod browser_tests {
 
     #[test]
     fn the_browser_is_embedded_and_only_named_assets_are_public() {
-        for path in ["/", "/app.js", "/wire.js", "/text.js", "/app.css", "/mark.svg"] {
+        for path in [
+            "/",
+            "/app.js",
+            "/completion.css",
+            "/completion.js",
+            "/layout.css",
+            "/layout.js",
+            "/wire.js",
+            "/text.js",
+            "/app.css",
+            "/mark.svg",
+        ] {
             let (_, bytes) = asset(path).unwrap();
             assert!(!bytes.is_empty());
         }

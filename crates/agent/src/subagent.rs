@@ -455,6 +455,15 @@ impl Subagents {
         all.find(|s| s.state == "running" && sessions.contains(&s.session)).cloned()
     }
 
+    /// Count nested work under the session a person can actually join.
+    pub fn running_roots(&self) -> BTreeMap<String, usize> {
+        let mut roots = BTreeMap::new();
+        for child in self.map().values().filter(|c| c.status.state == "running") {
+            *roots.entry(child.root.clone()).or_default() += 1;
+        }
+        roots
+    }
+
     pub fn list(&self) -> Vec<AgentStatus> {
         self.map().values().map(|c| c.status.clone()).collect()
     }

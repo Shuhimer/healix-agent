@@ -238,7 +238,33 @@ export class Link {
   async *events(filter: Filter, after: number, signal?: AbortSignal): AsyncGenerator<Event> {
     let retries = 0;
     while (!this.closed && !signal?.aborted) {
-      if (this.connecting) await this.connecting;
+      // Several readers can share a reconnect. A failed handshake consumes
+      // the same budget as losing the pipe before receiving another event.
+      if (this.connecting || this.bridge.failure) {
+        const failed = this.bridge;
+        const reason = failed.failure;
+        if (reason && (!["LOST", "CLOSED"].includes(reason.code) || this.options.mode !== "daemon"))
+          throw reason;
+        if (retries >= 3) throw reason ?? this.error("LOST");
+        retries++;
+        try {
+          if (this.connecting) await this.connecting;
+          else {
+            await pause(150 * retries);
+            if (this.closed || signal?.aborted) return;
+            if (this.bridge === failed) await this.connect();
+          }
+        } catch (err) {
+          if (this.closed || signal?.aborted) return;
+          if (
+            !(err instanceof HealixError) ||
+            !["LOST", "UNAVAILABLE"].includes(err.code) ||
+            this.options.mode !== "daemon" ||
+            retries >= 3
+          ) throw err;
+        }
+        continue;
+      }
       const bridge = this.bridge;
       const sub = randomUUID();
       const queue: Event[] = [];
@@ -278,17 +304,7 @@ export class Link {
         return;
       } catch (err) {
         if (this.closed || signal?.aborted) return;
-        if (
-          !(err instanceof HealixError) ||
-          !["LOST", "CLOSED"].includes(err.code) ||
-          this.options.mode !== "daemon" ||
-          retries++ >= 3
-        )
-          throw err;
-        if (bridge === this.bridge) {
-          await pause(150 * retries);
-          if (bridge === this.bridge) await this.connect();
-        }
+        if (!bridge.failure || err !== bridge.failure) throw err;
       } finally {
         signal?.removeEventListener("abort", notify);
         bridge.subscriptions.delete(sub);
