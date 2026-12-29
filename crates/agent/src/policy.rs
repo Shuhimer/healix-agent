@@ -910,8 +910,15 @@ mod tests {
             assert_eq!(decide(write(&p)), Decision::Allow);
             assert!(session(&write(&p)) && e.engine.may_quote(&p, &ws, false));
         }
+        std::fs::write(ws.join("mark"), "").unwrap();
         let twin = e.dir.path().join("wor\u{212a}");
-        for made in [false, true] {
+        // The disks of macOS take the sign for kelvin for a K, so it is no twin.
+        let one = twin.join("mark").exists();
+        assert!(!one || cfg!(target_os = "macos"));
+        if one {
+            assert_eq!(decide(write(&twin.join("a"))), Decision::Allow);
+        }
+        for made in [false, true].into_iter().filter(|_| !one) {
             if made {
                 std::fs::create_dir(&twin).unwrap();
             }
@@ -924,7 +931,6 @@ mod tests {
             assert!(!session(&there), "{made}");
         }
         // Other capitals are the same place where the disk does not tell them apart.
-        std::fs::write(ws.join("mark"), "").unwrap();
         let _ = std::fs::create_dir(e.dir.path().join("WORK"));
         let same = e.dir.path().join("WORK/mark").exists();
         assert_eq!(decide(write(&e.dir.path().join("WORK/new/a"))) == Decision::Allow, same);

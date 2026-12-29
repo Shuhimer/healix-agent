@@ -237,10 +237,12 @@ impl Rule {
 
 /// The names under which one file can be reached.
 fn spellings(p: &Path) -> Vec<String> {
-    let real = normalize(p);
-    let mut v = vec![slashed(&std::path::absolute(p).unwrap_or_else(|_| p.into())), slashed(&real)];
-    v.extend(familiar_path(&real).map(|p| slashed(&p)));
-    v.extend(with_streams(p).iter().skip(1).map(|p| slashed(p)));
+    let mut v = vec![slashed(&std::path::absolute(p).unwrap_or_else(|_| p.into()))];
+    for (n, p) in with_streams(p).iter().enumerate() {
+        v.push(slashed(p));
+        // The first is the file without links.
+        v.extend(familiar_path(p).filter(|_| n == 0).map(|p| slashed(&p)));
+    }
     v
 }
 

@@ -327,13 +327,16 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         assert!(is_inside(&own, &own) && is_inside(&own.join("new/x"), &own));
         assert!(!is_inside(&top, &own) && !is_inside(&top.join("workshop/x"), &own));
-        let kelvin = top.join("wor\u{212a}/x");
-        assert!(!is_inside(&kelvin, &own), "it is not there");
-        std::fs::create_dir(kelvin.parent().unwrap()).unwrap();
-        assert!(!is_inside(&kelvin, &own) && !is_inside(&own.join("x"), kelvin.parent().unwrap()));
-        let _ = std::fs::create_dir(top.join("Work"));
-        // Whether this is another directory differs between disks.
+        // Whether these are other directories differs between disks.
         std::fs::write(own.join("mark"), "").unwrap();
+        let kelvin = top.join("wor\u{212a}/x");
+        let one = kelvin.with_file_name("mark").exists();
+        assert!(!one || cfg!(target_os = "macos"), "only the disks of macOS take the sign for a K");
+        assert_eq!(is_inside(&kelvin, &own), one, "it is not there");
+        let _ = std::fs::create_dir(kelvin.parent().unwrap());
+        assert_eq!(is_inside(&kelvin, &own), one);
+        assert_eq!(is_inside(&own.join("x"), kelvin.parent().unwrap()), one);
+        let _ = std::fs::create_dir(top.join("Work"));
         assert_eq!(is_inside(&top.join("Work/new/x"), &own), top.join("Work/mark").exists());
     }
 
@@ -360,9 +363,14 @@ mod tests {
         let own = ws.join("work");
         std::fs::create_dir(&own).unwrap();
         assert!(is_direct(&own.join("a"), &[&own], false));
-        assert!(!is_direct(&ws.join("wor\u{212a}/a"), &[&own], false), "the sign for kelvin");
-        std::fs::create_dir(ws.join("wor\u{212a}")).unwrap();
-        assert!(!is_direct(&ws.join("wor\u{212a}/a"), &[&own], false));
+        // The disks of macOS take the sign for kelvin for a K.
+        std::fs::write(own.join("mark"), "").unwrap();
+        let kelvin = ws.join("wor\u{212a}");
+        let one = kelvin.join("mark").exists();
+        assert!(!one || cfg!(target_os = "macos"));
+        assert_eq!(is_direct(&kelvin.join("a"), &[&own], false), one, "the sign for kelvin");
+        let _ = std::fs::create_dir(&kelvin);
+        assert_eq!(is_direct(&kelvin.join("a"), &[&own], false), one);
         let _ = std::fs::create_dir(ws.join("Work"));
         let one = ws.join("Work").canonicalize().unwrap() == own.canonicalize().unwrap();
         assert_eq!(is_direct(&ws.join("Work/a"), &[&own], false), one, "as the disk says");
