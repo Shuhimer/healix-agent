@@ -82,45 +82,129 @@ document.onkeydown = (e) => {
   }
 };
 for (const e of document.querySelectorAll("[data-dismiss]")) e.onclick = () => e.closest("dialog").close();
+let live = new Map(),
+  recent = [],
+  recentAt = 0,
+  pageSize = 100,
+  generation = 0,
+  pendingList = 0,
+  stale = false,
+  mode = "";
+function working(s) {
+  return s.tasks > (s.tasks_queued || 0);
+}
+function group(s) {
+  if (!live.has(s.id)) return "";
+  if (s.approvals || ["waiting_for_input", "waiting_for_approval"].includes(s.state)) return "waiting";
+  if (s.processes || s.agents || working(s) || s.state === "running") return "busy";
+  return "connectedOnly";
+}
 function list() {
   const term = $("search").value.toLocaleLowerCase();
-  const entries = sessions.filter((s) => (s.name + " " + s.workspace).toLocaleLowerCase().includes(term));
+  const scope = $("scope").value;
+  const entries = sessions.filter((s) => {
+    if (scope !== "all" && (scope === "live" ? !live.has(s.id) : scope !== group(s))) return false;
+    return !term || (s.name + " " + s.workspace + " " + s.id).toLocaleLowerCase().includes(term);
+  });
   $("count").textContent = entries.length;
+  const coverage = !online || stale
+    ? t("stale")
+    : hello.capabilities.includes("live_sessions")
+      ? t("live") + " · " + live.size
+      : t("legacyList");
+  const caption = mode ? t(mode) + " — " + coverage : coverage;
+  if ($("coverage").textContent !== caption) $("coverage").textContent = caption;
+  const focusedItem = document.activeElement;
   const frag = document.createDocumentFragment();
-  for (const s of entries) {
-    const item = button(
-      "",
-      guarded(() => attach(s.id)),
-      "session",
-    );
+  let restore;
+  for (const s of entries.slice(0, pageSize)) {
+    const row = node("div", "entry");
+    row.dataset.id = s.id;
+    const item = button("", guarded(() => attach(s.id)), "session");
     item.setAttribute("aria-current", String(s.id === focused));
     item.disabled = !online;
-    const state = s.approvals || s.state?.startsWith("waiting") ? "wait" : s.tasks ? "busy" : "";
-    const folder = s.workspace?.split(/[\\/]/).pop() || "";
+    const state = group(s);
+    const name = seen(s.name || s.id);
+    const detail = [seen(s.workspace), s.id.slice(-8)];
+    if (state && s.controller) detail.push(t("controller") + " " + seen(s.controller));
+    if (s.agents) detail.push(t("agents") + " " + s.agents);
+    item.title = detail.join(" · ");
+    const label = state ? t(state) : s.updated_at?.slice(0, 10) || t("history");
     item.append(
-      node("span", "dot " + state),
-      node("b", "", s.name),
-      node(
-        "small",
-        "",
-        folder +
-          " · " +
-          (state === "wait" ? t("waiting") : state ? t("busy") : s.updated_at?.slice(0, 10) || s.state),
-      ),
+      node("span", "dot " + (state === "waiting" ? "wait" : state)),
+      node("b", "", name),
+      node("small", "", label + " · " + (seen(s.workspace).split(/[\\/]/).pop() || s.id.slice(-8))),
+      node("small", "", detail.slice(1).join(" · ")),
     );
-    frag.append(item);
+    row.append(item);
+    if (!tabs.has(s.id) && hello?.role === "operator") {
+      const watch = button(t("view"), guarded(() => attach(s.id, true)), "watch");
+      watch.setAttribute("aria-label", t("view") + " · " + name);
+      watch.disabled = !online;
+      row.append(watch);
+    }
+    if (focusedItem?.parentElement?.dataset.id === s.id)
+      restore = focusedItem.classList.contains("watch") ? row.lastElementChild : item;
+    frag.append(row);
+  }
+  if (entries.length > pageSize) {
+    const more = button(t("more"), () => {
+      pageSize += 100;
+      list();
+      $("sessions").querySelectorAll(".session")[pageSize - 100]?.focus();
+    }, "more");
+    if (focusedItem?.classList.contains("more")) restore = more;
+    frag.append(more);
   }
   $("sessions").replaceChildren(frag);
+  restore?.focus({ preventScroll: true });
 }
-$("search").oninput = list;
-async function reload() {
-  const socket = link;
-  const rows = await socket.list();
-  if (socket !== link || !online) return;
-  sessions = rows.filter((s) => s.state !== "archived");
-  for (const view of tabs.values()) view.refresh(sessions.find((s) => s.id === view.id));
+$("scope").onchange = $("search").oninput = () => {
+  pageSize = 100;
+  $("sessions").scrollTop = 0;
   list();
-  status();
+};
+async function reload(full = true) {
+  const socket = link,
+    key = ++generation;
+  pendingList++;
+  const supported = hello.capabilities.includes("live_sessions");
+  try {
+    const next = supported ? await socket.live() : new Map();
+    if (socket !== link || !online || key !== generation) return;
+    const removed = [...live.keys()].some((id) => !next.has(id));
+    if (full || !supported || removed || Date.now() - recentAt >= 15000) {
+      const rows = await socket.list();
+      if (socket !== link || !online || key !== generation) return;
+      recent = rows.filter((s) => s.state !== "archived");
+      recentAt = Date.now();
+    }
+    live = next;
+    // Old daemons only have the capped list. Mark its coverage explicitly.
+    if (!supported) {
+      for (const s of recent)
+        if (s.clients || s.processes || working(s) || s.approvals) live.set(s.id, s);
+    }
+    const order = { waiting: 0, busy: 1, connectedOnly: 2 };
+    const rows = [...live.values()].sort((a, b) =>
+      order[group(a)] - order[group(b)] || b.updated_at.localeCompare(a.updated_at),
+    );
+    sessions = [...rows, ...recent.filter((s) => !live.has(s.id))];
+    stale = false;
+    for (const view of tabs.values()) view.refresh(sessions.find((s) => s.id === view.id));
+    list();
+    status();
+  } catch (err) {
+    if (socket !== link || key !== generation) return;
+    stale = true;
+    list();
+    throw err;
+  } finally {
+    pendingList--;
+  }
+}
+function pollList() {
+  if (!document.hidden && online && !pendingList) guarded(() => reload(false))();
 }
 $("new").onclick = () => {
   if (!online || hello.role !== "operator" || !space()) return;
@@ -229,7 +313,7 @@ function space() {
   tabs.get(focused)?.notice(t("tabsFull"));
   return false;
 }
-async function attach(id) {
+async function attach(id, watch = false) {
   if (!online || !id || closing.has(id)) return;
   menu(false);
   if (tabs.has(id)) return focus(id);
@@ -239,6 +323,7 @@ async function attach(id) {
   const view = pane(
     id,
     sessions.find((s) => s.id === id),
+    watch,
   );
   tabs.set(id, view);
   for (const tab of tabs.values()) tab.trim();
@@ -283,6 +368,11 @@ function clearTabs() {
   for (const view of tabs.values()) view.dispose();
   tabs.clear();
   sessions = [];
+  recent = [];
+  live.clear();
+  mode = "";
+  $("scope").value = "all";
+  pageSize = 100;
   desk.reset();
   $("diff").replaceChildren();
   $("create").reset();
@@ -291,6 +381,7 @@ function clearTabs() {
 }
 document.addEventListener("visibilitychange", () => {
   for (const v of tabs.values()) v.rearm();
+  if (poll) pollList();
 });
 window.addEventListener("beforeunload", (e) => {
   if ([...tabs.values()].some((v) => v.dirty())) {
@@ -298,7 +389,7 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = true;
   }
 });
-function pane(sid, summary) {
+function pane(sid, summary, watch = false) {
   const element = template.cloneNode(true);
   element.dataset.session = sid;
   const $ = (id) =>
@@ -317,7 +408,7 @@ function pane(sid, summary) {
     current = summary,
     active = false,
     control = false,
-    observe = false;
+    observe = watch || hello?.role === "observer";
   let visible = false,
     unread = false,
     savedTop,
@@ -942,7 +1033,7 @@ function pane(sid, summary) {
     refresh(row) {
       if (row) {
         current = row;
-        active = !!row.tasks;
+        active = working(row);
       }
       sync();
     },
@@ -1017,6 +1108,7 @@ function lock() {
   for (const view of tabs.values()) view.disconnect();
   clearTimeout(refresh);
   clearInterval(poll);
+  poll = null;
   $("dialog").close();
   $("files").close();
   menu(false);
@@ -1075,6 +1167,9 @@ function connect() {
       $("workspace").hidden = false;
       $("auth").hidden = true;
       status();
+      const infoMode = await socket.call("daemon.info").catch(() => null);
+      if (socket !== link || !online) return;
+      mode = infoMode?.mode === "daemon" || infoMode?.mode === "standalone" ? infoMode.mode : "";
       await reload();
       if (socket !== link || !online) return;
       const pending = [...tabs.values()].sort((a, b) => Number(b.id === focused) - Number(a.id === focused));
@@ -1093,9 +1188,7 @@ function connect() {
       }
       await Promise.all([resume(), resume()]);
       if (socket !== link || !online) return;
-      poll = setInterval(() => {
-        if (!document.hidden && online) guarded(reload)();
-      }, 15000);
+      poll = setInterval(pollList, info.capabilities.includes("live_sessions") ? 2000 : 15000);
     })
     .catch(() => socket.socket.close());
 }

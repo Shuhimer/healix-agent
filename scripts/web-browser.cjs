@@ -351,6 +351,28 @@ async function exercise() {
             .get(id, text)?.state === expected,
         expected + " state for " + text,
       );
+    // Discover a session from another workspace, even before opening a tab.
+    const elsewhere = join(root, "other-directory");
+    fs.mkdirSync(elsewhere);
+    const watch = await rpc("session.create", { name: "remote-work", cwd: elsewhere });
+    await rpc("session.attach", { session: watch.id, mode: "read_only" });
+    assert.equal(await page.locator("#scope").count(), 1, "A live directory should be available");
+    await page.locator("#scope").selectOption("live");
+    await session("remote-work").waitFor();
+    assert.equal(await page.locator(".session").count(), 2);
+    assert.equal(await page.evaluate(() => window.connection.subscriptions.size), 0);
+    await page.locator("#search").fill("other-directory");
+    assert.equal(await page.locator(".session").count(), 1);
+    await page.locator(".watch").click();
+    await page.locator("#take").waitFor();
+    assert.ok(await promptBox.isDisabled());
+    assert.equal((await rpc("session.get", { session: watch.id })).controller, null);
+    await page.locator(".layout-tab [data-layout=close]").click();
+    await rpc("session.detach", { session: watch.id });
+    await session("remote-work").waitFor({ state: "hidden" });
+    await page.locator("#search").fill("");
+    await page.locator("#scope").selectOption("all");
+    console.log("Live discovery, directory search, view without control and removal passed.");
     await session("release-notes").click();
     await show("Review the changelog.");
     await page.locator("#take").waitFor();

@@ -46,6 +46,20 @@ export class Wire {
   list() {
     return this.call("session.list");
   }
+  // Follow the live cursor independently of the recent history limit.
+  async live() {
+    const rows = new Map();
+    const visited = new Set();
+    let cursor;
+    do {
+      const page = await this.call("session.list", { live: true, limit: 100, cursor });
+      for (const row of page.rows) rows.set(row.id, row);
+      cursor = page.next_cursor;
+      if (visited.has(cursor)) throw new Error();
+      visited.add(cursor);
+    } while (cursor != null);
+    return rows;
+  }
   /** @param {import('./proto').Submit} body */
   submit(body) {
     return this.call("task.submit", body, true);

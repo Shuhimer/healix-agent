@@ -218,7 +218,7 @@ aside {
 .search {
   padding: 8px 10px;
   color: var(--sub);
-  margin: 14px 0 24px;
+  margin: 14px 0 8px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--bg);
@@ -247,6 +247,33 @@ footer,
 nav {
   overflow: auto;
   flex: 1;
+}
+#scope {
+  font: inherit;
+  font-size: 14px;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px;
+}
+#coverage {
+  color: var(--sub);
+  font-size: 12px;
+  padding: 6px 9px 12px;
+}
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.watch {
+  font-size: 12px;
+  padding: 5px 8px;
+  color: var(--green);
+}
+.more {
+  width: 100%;
 }
 button.session {
   width: 100%;
