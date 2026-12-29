@@ -85,7 +85,7 @@ fn writer(app: &App) -> Result<File> {
                 }
                 return Ok(file);
             }
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(250) => {
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
                 std::thread::sleep(Duration::from_millis(2))
             }
             Err(e) => return Err(e.into()),
