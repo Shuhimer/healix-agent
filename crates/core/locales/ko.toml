@@ -992,6 +992,8 @@
 "reason.reads_a_device" = "장치를 읽습니다"
 "reason.may_show_the_secrets_of_a_service" = "서비스의 비밀 값을 보여 줄 수 있습니다"
 "reason.changes_the_settings_hooks_or_state_of_git" = "git의 설정, 훅 또는 상태를 변경합니다"
+"reason.a_name_with_a_colon_can_be_another_file_or_a_hidden_part_of_one" = "콜론이 있는 이름은 다른 파일이거나 파일의 숨은 부분일 수 있습니다"
+"reason.which_place_is_meant_is_not_certain" = "어느 위치를 뜻하는지 확실하지 않습니다"
 "reason.another_session_started_this_process" = "다른 세션이 시작한 프로세스입니다"
 "reason.can_become_an_option" = "{word}은(는) 옵션이 될 수 있습니다. 앞에 ./ 또는 --를 쓰세요"
 "reason.can_become_an_action" = "{word}은(는) 작업이 될 수 있습니다"

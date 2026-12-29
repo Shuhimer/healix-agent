@@ -60,7 +60,10 @@ pub struct Acted {
     pub does: Does,
     /// For each path that it names, the files that this may be.
     pub files: Vec<Vec<PathBuf>>,
-    /// The directories where it may run. More than one after a `cd`.
+    /// After a `cd`, the file for each path in the directory where the line is
+    /// if all went as written. `None` if that is not one.
+    pub at: Vec<Option<PathBuf>>,
+    /// The directories where it may run, also if a `cd` fails.
     pub from: Vec<PathBuf>,
 }
 
@@ -106,6 +109,7 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
     let home = std::env::var_os("HOME").is_some_and(|h| clean(Path::new(&h)));
     let here_is_clean = clean(&start) && clean(&normalize(&start));
     let mut moved = false;
+    let mut end = Some(start.clone());
     let mut bases = vec![start];
     let mut looked = BTreeSet::new();
     let searched = script.kind.is_none()
@@ -165,7 +169,9 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
         let words = skip_command(all);
         let Some((program, args)) = words.split_first() else { continue };
         // Otherwise it asks there, but what is refused at this place stays so.
-        let read = certain && cfg!(windows) && out.acts(n, script.kind, &script.commands[n], &bases);
+        let read = certain
+            && cfg!(windows)
+            && out.acts(n, script.kind, &script.commands[n], &bases, moved.then_some(end.as_deref()));
         if certain
             && !read
             && makes(&base_name(&program.text))
@@ -227,6 +233,8 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
             {
                 out.ask("cd: CDPATH may lead somewhere else");
             }
+            let one = end.map(|e| out.places(&to, &[e], false)).filter(|d| d.len() == 1);
+            end = one.and_then(|mut d| d.pop());
             let found = out.places(&to, &bases, false);
             if certain && found.iter().any(|d| of_another_program(d)) {
                 out.ask("a file that only the program itself can tell");
@@ -445,11 +453,23 @@ impl Named {
     }
 
     /// What a command makes or removes on Windows, and whether that is certain.
-    fn acts(&mut self, n: usize, kind: Option<ShellKind>, words: &[Word], bases: &[PathBuf]) -> bool {
+    fn acts(
+        &mut self,
+        n: usize,
+        kind: Option<ShellKind>,
+        words: &[Word],
+        bases: &[PathBuf],
+        end: Option<Option<&Path>>,
+    ) -> bool {
         let Some(act) = windows::act(kind.map_or(Caller::Program, Caller::Shell), words) else { return false };
-        let mut files = vec![];
+        let (mut files, mut at) = (vec![], vec![]);
         for path in &act.paths {
-            let found = self.places(&Word::plain(path), bases, false);
+            let word = Word::plain(path);
+            let found = self.places(&word, bases, false);
+            if let Some(end) = end {
+                let one = end.map(|e| self.places(&word, &[e.into()], false)).filter(|p| p.len() == 1);
+                at.push(one.and_then(|mut p| p.pop()));
+            }
             // Rules for files look here.
             self.mentions.extend(found.iter().cloned());
             if act.does != Does::RemovesFiles {
@@ -457,7 +477,7 @@ impl Named {
             }
             files.push(found);
         }
-        self.acts.insert(n, Acted { does: act.does, files, from: bases.to_vec() });
+        self.acts.insert(n, Acted { does: act.does, files, at, from: bases.to_vec() });
         true
     }
 

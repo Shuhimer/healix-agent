@@ -492,14 +492,22 @@ async fn after_going_elsewhere_a_file_has_to_be_found() {
         ] {
             assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}");
         }
-        w.make(&[r"sub\own.txt"]).await;
-        // One that is known does not speak for another one.
-        let l = format!("cd sub {and} {del} own.txt {and} {del} never.txt");
+        // A name that was used a moment ago asks for that reason alone, so each
+        // shell has its own.
+        let (up, own) = (format!("up-{shell}.txt"), format!("own-{shell}.txt"));
+        // It is not in the directory where the line goes.
+        w.make(&[&up]).await;
+        assert_eq!(w.line(shell, &format!("{del} {up}")), Decision::Allow, "{shell}");
+        let l = format!("cd sub {and} {del} {up}");
         assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}");
-        let l = format!("cd sub {and} {del} own.txt");
+        w.make(&[&format!(r"sub\{own}")]).await;
+        // One that is known does not speak for another one.
+        let l = format!("cd sub {and} {del} {own} {and} {del} never.txt");
+        assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}");
+        let l = format!("cd sub {and} {del} {own}");
         let asked = w.shell(shell, &[&l]).await;
         assert!(asked.is_empty(), "{shell}: {asked:?}");
-        assert!(!w.has("sub/own.txt"), "{shell}: {:?}", w.said());
+        assert!(!w.has(&format!("sub/{own}")), "{shell}: {:?}", w.said());
     }
     let numbers = powershells().into_iter().flat_map(|s| ["cd 0x10; mkdir a", "sl 1.0; mkdir a"].map(|l| (s, l)));
     for (shell, l) in numbers {
@@ -527,6 +535,8 @@ fn another_name_is_not_the_workspace() {
             for name in ["work", "WORK"] {
                 assert_eq!(w.line(shell, &format!(r"mkdir {top}\{name}\a")), Decision::Allow, "{shell}: {name}");
             }
+            let d = w.decide("write", json!({"path": format!("{top}\\wor\u{212a}\\a"), "content": "x"}));
+            assert!(!matches!(d, Decision::Allow), "write");
             for l in [format!("mkdir {top}\\wor\u{212a}\\a"), format!("del {top}\\wor\u{212a}\\a")] {
                 assert!(!matches!(w.line(shell, &l), Decision::Allow), "{shell}: {l}");
             }
@@ -680,6 +690,83 @@ fn what_comes_before_counts() {
     }
 }
 
+/// NTFS has more names for a file and for a directory, which end in a colon and
+/// a kind. They open what is kept closed under the usual name.
+#[test]
+fn names_of_streams_open_nothing() {
+    let w = work();
+    let ws = w.ws();
+    for d in ["there", ".ssh", ".aws", "src"] {
+        std::fs::create_dir(ws.join(d)).unwrap();
+    }
+    for f in ["there/f", ".ssh/key", ".aws/credentials", "src/x"] {
+        w.write(f, "x");
+    }
+    // What the system makes of them, for whoever reads the output of the CI.
+    for p in
+        ["there/f::$DATA", "there::$INDEX_ALLOCATION", r"there::$INDEX_ALLOCATION\f", r"there::$INDEX_ALLOCATION\new"]
+    {
+        let _ = writeln!(std::io::stderr(), "SEEN: canonicalize {p}: {:?}", ws.join(p).canonicalize());
+    }
+    let write = |p: &str| w.decide("write", json!({"path": p, "content": "x"}));
+    let asked = |p: &str| {
+        let d = write(p);
+        assert!(matches!(d, Decision::Ask { always: true, risk, .. } if risk >= Risk::R3), "{p}: {d:?}");
+    };
+    let places = [".claude", ".healix", ".git"];
+    for made in [false, true] {
+        for d in places {
+            if made {
+                std::fs::create_dir(ws.join(d)).unwrap();
+                w.write(&format!("{d}/settings.json"), "{}");
+            }
+            for f in [
+                format!(r"{d}::$INDEX_ALLOCATION\settings.json"),
+                format!(r"{d}:$I30:$INDEX_ALLOCATION\settings.json"),
+                format!(r"{}::$index_allocation\settings.json", d.to_uppercase()),
+                format!(r"{d}\settings.json::$DATA"),
+                format!(r"{d}\settings.json:hidden"),
+                format!("{}\\{d}\\settings.json::$DATA", ws.display()),
+            ] {
+                asked(&f);
+            }
+        }
+        for f in ["mine.txt:hidden", "mine.txt::$DATA", r"sub::$INDEX_ALLOCATION\new", "new.txt:x"] {
+            asked(f);
+        }
+    }
+    for f in [r".ssh\key::$DATA", r".ssh::$INDEX_ALLOCATION\key", r".ssh::$INDEX_ALLOCATION\new", r".SSH\new::$DATA"] {
+        assert!(matches!(write(f), Decision::Deny { .. }), "write {f}");
+        assert!(matches!(w.decide("read", json!({"path": f})), Decision::Deny { .. }), "read {f}");
+        for shell in powershells() {
+            let d = w.line(shell, &format!("Get-Content '{f}'"));
+            assert!(matches!(d, Decision::Deny { .. }), "{shell}: {f}: {d:?}");
+        }
+        assert!(matches!(w.line("cmd", &format!("type {f}")), Decision::Deny { .. }), "cmd: {f}");
+    }
+    // A colon in what a command reads is nothing unusual.
+    let git = json!({"program": "git", "args": ["show", "HEAD:src/x"]});
+    assert_eq!(w.decide("exec", git), Decision::Allow);
+    assert_eq!(write(r"src\x"), Decision::Allow);
+}
+
+/// A line that `cmd` cannot be followed in is read by its rough parts, and
+/// where these lead counts as before.
+#[test]
+fn a_line_that_is_not_followed_strays_as_before() {
+    let mut w = work();
+    let out = w.dir.path().join("outside").display().to_string();
+    w.rt = runtime(w.dir.path(), |c| c.shared.allow = vec!["Bash(npm run *)".into(), "Bash(cd *)".into()]);
+    assert_eq!(w.line("cmd", "cd sub & npm run its"), Decision::Allow);
+    for l in [
+        format!("cd /d {out} & npm run its"),
+        format!("cd /d \"{out}\" & npm run it's"),
+        format!("cd /d \"{out}\" & npm run its"),
+    ] {
+        assert!(!matches!(w.line("cmd", &l), Decision::Allow), "{l}");
+    }
+}
+
 /// Rules of a person stay the last word.
 #[test]
 fn rules_hold() {
@@ -694,6 +781,10 @@ fn rules_hold() {
     assert!(matches!(with("mkdir a", &|c| c.shared.deny = list("Bash(mkdir:*)")), Decision::Deny { .. }));
     assert!(matches!(with("mkdir Secret\\a", &|c| c.shared.deny = list("Edit(secret/**)")), Decision::Deny { .. }));
     let refuse = |c: &mut Config| c.shared.deny = list("Edit(secret/**)");
+    w.rt = runtime(w.dir.path(), |c| c.shared.deny = list("Edit(ä/**)"));
+    for l in [r"mkdir ä\x", r"mkdir Ä\x", "cd Ä & mkdir x"] {
+        assert!(matches!(w.line("cmd", l), Decision::Deny { .. }), "{l}");
+    }
     let line = |w: &Work, args: Value| w.decide("exec", json!({"program": "mkdir", "args": args}));
     w.rt = runtime(w.dir.path(), refuse);
     for args in [json!(["secret/a"]), json!(["-p", "SECRET\\a"]), json!(["secret/a b"]), json!(["sub/../secret/a"])] {

@@ -2498,6 +2498,12 @@
       "crates/agent/tests/windows.rs::a_program_that_is_not_of_git_asks",
       "crates/agent/src/tools/named.rs::cmd_goes_where_it_was_told",
       "crates/agent/src/policy.rs::a_line_strays_where_it_was_told_to_go",
+      "crates/agent/tests/windows.rs::names_of_streams_open_nothing",
+      "crates/agent/tests/windows.rs::a_line_that_is_not_followed_strays_as_before",
+      "crates/agent/src/policy.rs::a_twin_of_the_workspace_is_outside",
+      "crates/agent/src/policy.rs::a_name_in_other_capitals_is_restricted_too",
+      "crates/platform/src/paths.rs::streams_are_taken_from_each_part",
+      "crates/platform/src/paths.rs::inside_is_what_the_disk_says",
       "crates/platform/src/paths.rs::only_plain_names_are_plain_on_windows",
       "crates/platform/src/paths.rs::a_direct_way_has_no_links_and_no_other_names",
       "crates/platform/src/file.rs::a_file_is_known_again_until_somebody_changes_it"
@@ -2512,6 +2518,8 @@
       "crates/agent/src/tools/exec.rs",
       "crates/agent/src/tools/named.rs",
       "crates/agent/src/made.rs",
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/rules.rs",
       "crates/platform/src/file.rs",
       "crates/platform/src/paths.rs",
       "crates/platform/src/shell.rs",
@@ -2522,8 +2530,8 @@
       "A file that takes the name of one deleted a moment before asks, because Windows gives it the older time of creation"
     ],
     "evidence": [
-      "CI on windows-2025 at a2baf6b: 12 of the 13 tests in crates/agent/tests/windows.rs passed with the real PowerShell, cmd, junctions and a name used again. The other one and the test of file marks stopped at a mistake in the tests, so extra streams, a hard link in the platform test and an open writer had not run",
-      "What a review changed after that commit, such as names that differ in capitals and going to another directory, has not run on Windows yet, nor has anything on windows-11-arm",
+      "CI on windows-2025 at 9ad4c29: 17 of the 18 tests in crates/agent/tests/windows.rs passed, and those of the platform, with the real PowerShell 5.1 and 7, cmd, programs of Git, junctions, extra streams, hard links, names that differ only in capitals and a name used again. The other one failed because it used a name again that another shell had just removed, which asks by design; it has a name for each shell now",
+      "What a second review changed after that commit, such as names of streams for file tools, twins of the workspace for all tools and where a file is looked for after a cd, has not run on Windows yet. Nothing is known from windows-11-arm",
       "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
       "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
     ]

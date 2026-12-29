@@ -61,10 +61,21 @@ letters, but a name in small letters can be another file: the sign for ohm (U+21
 directory can be set to tell `Docs` from `docs`. For the same reason a path that spells the workspace in another way counts as inside only if
 the disk says that it is the same directory.
 
-After a `cd` a file is removed only if it is found and is the session's, and only if each directory that the line may be in exists. Where
+What only looks like the workspace is outside for every tool, also for `write`, for answers that count for the session and for rules that allow
+commands. An added directory in `write_paths` that does not exist yet has to be spelled as in the settings. Where something is
+refused or asked about, more counts as the same: letters of every language are compared without their case.
+
+After a `cd` a file is removed only if it is found in the directory where the line is then and is the session's, and only if each directory that the line may be in exists. Where
 nothing was found under the name, the line could be somewhere else than was thought. Without a `cd`, removing what is not there stays harmless.
 
 For programs of Git a name also asks if `name.exe` or `name.lnk` stands there, because MSYS takes these for `name`.
+
+### Names of streams
+
+On NTFS `.claude::$INDEX_ALLOCATION` is another name for the directory `.claude`, and `f::$DATA` for the file `f`. So on Windows a file tool that
+writes to a path with a colon behind the drive asks each time, also if edits are accepted or were allowed for the session. Denied paths, rules that
+deny or ask, and the checks for protected files, `.git` and settings of agents look at the path without what stands behind the colon
+as well. Reading is not asked about for that reason, since `git show HEAD:src/x` is no stream.
 
 ### Who made a file
 

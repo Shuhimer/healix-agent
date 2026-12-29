@@ -76,19 +76,53 @@ pub fn is_plain_on_windows(word: &str, slash: bool, blank: bool) -> bool {
 /// So that no program comes near the 260 characters of `MAX_PATH`.
 const MAX_PLAIN: usize = 240;
 
+/// Whether two paths are one directory. Another spelling counts only if the disk
+/// says so: `K` can also be the sign for kelvin, and `Work` can stand beside
+/// `work`.
+fn is_same(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    a == b || fold(a) == fold(b) && leads_to_same(a, b)
+}
+#[cfg(unix)]
+fn leads_to_same(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| p.metadata().ok().map(|m| (m.dev(), m.ino()));
+    id(a).is_some_and(|a| id(b) == Some(a))
+}
+#[cfg(not(unix))]
+fn leads_to_same(a: &Path, b: &Path) -> bool {
+    a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
+/// Whether a path is certainly in a directory, for permitting something there.
+/// Both without links. What only looks alike in small letters is not inside.
+pub fn is_inside(p: &Path, dir: &Path) -> bool {
+    p.starts_with(dir) || p.ancestors().any(|a| is_same(a, dir))
+}
+
+/// An absolute path of Windows as if no part named a stream: `x\\.git::$DATA` is
+/// `x\\.git`. `None` if none does. Only the text is looked at.
+pub fn without_streams(p: &str) -> Option<String> {
+    let start = if p.starts_with(r"\\?\") || p.starts_with(r"\\.\") { 4 } else { 0 };
+    let b = p.as_bytes();
+    let drive = b.get(start).is_some_and(u8::is_ascii_alphabetic) && b.get(start + 1) == Some(&b':');
+    let (front, rest) = p.split_at(start + if drive { 2 } else { 0 });
+    let sign = ['/', '\\'];
+    let part = |c: &str| {
+        let name = c.trim_end_matches(sign);
+        // Windows takes away what is at the end.
+        let own = name.split_once(':').map_or(name, |n| n.0.trim_end_matches(['.', ' ']));
+        format!("{own}{}", &c[name.len()..])
+    };
+    rest.contains(':').then(|| format!("{front}{}", rest.split_inclusive(sign).map(part).collect::<String>()))
+}
+
 /// Whether the way from one of these directories to a file goes only through
 /// directories themselves: no link, junction, mounted volume or place of a cloud
 /// service, also not at its end. `suffixes`: also as programs of Cygwin and
 /// MSYS see it, such as those of Git, which take `x.exe` and `x.lnk` for `x`
 /// and some small files for links.
 pub fn is_direct(p: &Path, from: &[&Path], suffixes: bool) -> bool {
-    // Another spelling counts only if it is that directory. Which letters are
-    // the same is for the disk to say: `K` can also be the sign for kelvin, and
-    // `Work` can stand beside `work`.
-    let same = |a: &Path, b: &Path| {
-        let l = |p: &Path| p.to_string_lossy().to_lowercase();
-        a == b || l(a) == l(b) && a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
-    };
     let on_drive = |p: &Path| {
         let p = p.to_string_lossy();
         !cfg!(windows) || p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && p.get(1..3) == Some(r":\")
@@ -97,7 +131,7 @@ pub fn is_direct(p: &Path, from: &[&Path], suffixes: bool) -> bool {
         return false;
     }
     for at in p.ancestors() {
-        if from.iter().any(|f| same(at, f)) {
+        if from.iter().any(|f| is_same(at, f)) {
             return true;
         }
         let fine = match at.symlink_metadata() {
@@ -265,6 +299,42 @@ mod tests {
         assert!(is_plain_on_windows(r"a\b", false, false));
         assert!(!is_plain_on_windows("a/b", false, true) && !is_plain_on_windows("a b", true, false));
         assert!(go(&"a".repeat(240)) && !go(&"a".repeat(241)) && !go(&"\u{10400}".repeat(121)));
+    }
+
+    #[test]
+    fn streams_are_taken_from_each_part() {
+        for (p, plain) in [
+            (r"C:\ws\.claude::$INDEX_ALLOCATION\settings.json", r"C:\ws\.claude\settings.json"),
+            (r"C:\ws\.claude:$I30:$INDEX_ALLOCATION\x", r"C:\ws\.claude\x"),
+            (r"C:\u\.aws\credentials::$DATA", r"C:\u\.aws\credentials"),
+            (r"C:/ws/.git::$INDEX_ALLOCATION/config:a", "C:/ws/.git/config"),
+            (r"\\?\C:\ws\.git. ::$X\a", r"\\?\C:\ws\.git\a"),
+            (r"\\host\share\f:s", r"\\host\share\f"),
+            (r"C:\ws\é:x", r"C:\ws\é"),
+        ] {
+            assert_eq!(without_streams(p).as_deref(), Some(plain), "{p}");
+        }
+        for p in [r"C:\ws\a", "C:", r"\\?\C:\a", r"\\host\share\f", "", "é", r"C:\ws\a. \b"] {
+            assert_eq!(without_streams(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn inside_is_what_the_disk_says() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().canonicalize().unwrap();
+        let own = top.join("work");
+        std::fs::create_dir(&own).unwrap();
+        assert!(is_inside(&own, &own) && is_inside(&own.join("new/x"), &own));
+        assert!(!is_inside(&top, &own) && !is_inside(&top.join("workshop/x"), &own));
+        let kelvin = top.join("wor\u{212a}/x");
+        assert!(!is_inside(&kelvin, &own), "it is not there");
+        std::fs::create_dir(kelvin.parent().unwrap()).unwrap();
+        assert!(!is_inside(&kelvin, &own) && !is_inside(&own.join("x"), kelvin.parent().unwrap()));
+        let _ = std::fs::create_dir(top.join("Work"));
+        // Whether this is another directory differs between disks.
+        std::fs::write(own.join("mark"), "").unwrap();
+        assert_eq!(is_inside(&top.join("Work/new/x"), &own), top.join("Work/mark").exists());
     }
 
     #[test]

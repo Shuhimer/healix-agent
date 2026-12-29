@@ -8,6 +8,7 @@ use crate::policy::{Assessment, Risk, normalize};
 use globset::{Glob, GlobBuilder, GlobMatcher};
 use healix_core::sandbox::Tighter;
 use healix_core::settings::{Shared, expand_home, project_rules, split_rule};
+use healix_platform::paths::without_streams;
 use healix_platform::sys::{CASE_INSENSITIVE_PATHS, familiar_path};
 use regex::{Regex, RegexBuilder};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,8 @@ struct Rule {
     /// Written for file tools, so it also restricts commands naming the file.
     kind: Kind,
     what: What,
+    /// Patterns for paths in small letters, for a rule that restricts.
+    folded: Vec<GlobMatcher>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,6 +79,34 @@ fn glob(p: &str) -> Result<GlobMatcher, String> {
 fn slashed(p: &Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
+}
+
+/// The same patterns in small letters. `globset` compares only those of English
+/// without their case.
+fn folded(globs: &[GlobMatcher]) -> Vec<GlobMatcher> {
+    let small = |g: &GlobMatcher| glob(&g.glob().glob().to_lowercase()).ok();
+    globs.iter().filter(|_| CASE_INSENSITIVE_PATHS).filter_map(small).collect()
+}
+
+/// A path and what it is without the names of streams, which lead to the same
+/// file or directory. Windows alone knows them.
+pub fn with_streams(p: &Path) -> Vec<PathBuf> {
+    let real = normalize(p);
+    let mut out = vec![real.clone()];
+    if cfg!(windows) {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.into());
+        for plain in [&abs, &real].into_iter().filter_map(|p| without_streams(&p.to_string_lossy())) {
+            let plain = PathBuf::from(plain);
+            out.extend([normalize(&plain), plain]);
+        }
+    }
+    out
+}
+
+/// Whether a path names a stream of a file or a directory.
+pub fn names_stream(p: &Path) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into());
+    cfg!(windows) && [abs(p), normalize(p)].iter().any(|p| without_streams(&p.to_string_lossy()).is_some())
 }
 
 fn path_globs(p: &str, b: &Bases) -> Result<Vec<GlobMatcher>, String> {
@@ -166,12 +197,21 @@ impl Rule {
                 None => What::Name(name(p)?),
             },
         };
-        Ok(Rule { text: text.into(), project: false, tools: name(&tools)?, kind, what })
+        let small = if let What::Path(globs) = &what { folded(globs) } else { vec![] };
+        Ok(Rule { text: text.into(), project: false, tools: name(&tools)?, kind, what, folded: small })
     }
 
     fn path(&self, p: &Path) -> bool {
         let What::Path(globs) = &self.what else { return matches!(self.what, What::Anything) };
-        spellings(p).iter().any(|s| globs.iter().any(|g| g.is_match(s)))
+        spellings(p).iter().any(|s| globs.iter().any(|g| g.is_match(s)) || self.is_folded(s))
+    }
+
+    /// Only for rules that restrict: more can match than the disk would say.
+    fn is_folded(&self, path: &str) -> bool {
+        !self.folded.is_empty() && {
+            let path = path.to_lowercase();
+            self.folded.iter().any(|g| g.is_match(&path))
+        }
     }
 
     /// Whether the rule restricts this call.
@@ -200,6 +240,7 @@ fn spellings(p: &Path) -> Vec<String> {
     let real = normalize(p);
     let mut v = vec![slashed(&std::path::absolute(p).unwrap_or_else(|_| p.into())), slashed(&real)];
     v.extend(familiar_path(&real).map(|p| slashed(&p)));
+    v.extend(with_streams(p).iter().skip(1).map(|p| slashed(p)));
     v
 }
 
@@ -333,11 +374,13 @@ impl Rules {
     /// Whether a file on another computer is closed, without looking for it.
     pub fn closes(&self, p: &Path) -> bool {
         let name = slashed(p);
-        let named = |w: &What| match w {
-            What::Path(globs) => globs.iter().any(|g| g.is_match(&name)),
+        let plain = without_streams(&name).filter(|_| cfg!(windows));
+        let names: Vec<String> = std::iter::once(name).chain(plain).collect();
+        let named = |r: &Rule| match &r.what {
+            What::Path(globs) => names.iter().any(|n| globs.iter().any(|g| g.is_match(n)) || r.is_folded(n)),
             _ => false,
         };
-        self.deny.iter().any(|r| matches!(r.kind, Kind::Read | Kind::Edit) && named(&r.what))
+        self.deny.iter().any(|r| matches!(r.kind, Kind::Read | Kind::Edit) && named(r))
     }
 
     /// Whether every part of this call is allowed.

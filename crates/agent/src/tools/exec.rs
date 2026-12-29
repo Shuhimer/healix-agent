@@ -213,15 +213,17 @@ fn on_windows(c: &ToolCtx, a: &Value, read: &Script, n: &Named, caller: Caller, 
                     }
                 };
                 // That nothing is there says only after a `cd` that it leads
-                // elsewhere than was thought. So the file has to be found.
-                let moved = act.from.len() > 1;
+                // elsewhere than was thought. So the file has to be found, where
+                // the line should be then.
+                let ours = |p: &PathBuf| fits(p).is_some_and(|f| f.1);
+                let found = act.at.iter().all(|p| p.as_ref().is_some_and(ours));
                 let here = act.from.iter().all(|d| d.is_dir() && direct(d));
                 let known = |f: &Vec<PathBuf>| {
                     let f = f.iter().map(fits).collect::<Option<Vec<_>>>()?;
-                    (if moved { f.iter().any(|f| f.1) } else { !f.is_empty() }).then_some(f)
+                    (!f.is_empty()).then_some(f)
                 };
                 let files = act.files.iter().map(known).collect::<Option<Vec<_>>>();
-                match files.filter(|_| here && !read.piped.contains(&i)) {
+                match files.filter(|_| here && found && !read.piped.contains(&i)) {
                     Some(f) if program() => {
                         out.files.extend(f.into_iter().flatten().map(|f| (f.0, false)));
                         allowed = Some(own(&words[0].text));
@@ -234,7 +236,8 @@ fn on_windows(c: &ToolCtx, a: &Value, read: &Script, n: &Named, caller: Caller, 
         // What is low for its words alone is not, if the way is not certain.
         let plain = allowed.is_none() && risk == Risk::R2 && words.first().is_some_and(|p| makes(&base_name(&p.text)));
         if plain {
-            allowed = Some((Risk::R3, format!("{}: which place is meant is not certain", words[0].text)));
+            let why = (Risk::R3, format!("{}: which place is meant is not certain", words[0].text));
+            allowed = Some(why);
         }
         out.commands.extend(allowed.map(|v| (i, v)));
     }
@@ -413,7 +416,10 @@ fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
         words.cloned().collect()
     };
     let typed = match read.kind {
-        Some(ShellKind::Cmd) if read.commands.len() == commands.len() => read.commands.iter().map(shown).collect(),
+        // Otherwise `commands` was read in another way.
+        Some(ShellKind::Cmd) if read.floor.is_none() && read.commands.len() == commands.len() => {
+            read.commands.iter().map(shown).collect()
+        }
         _ => vec![],
     };
     Assessment { commands, typed, script: Some(script.into()), ..x }
