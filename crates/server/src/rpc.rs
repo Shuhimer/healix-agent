@@ -1828,6 +1828,8 @@ impl Server {
         if running.contains_key(&i.id) {
             open.live().inbox.push(text.into());
         } else {
+            // Calls of a turn that failed can still be without results.
+            self.rt.sessions.repair(&i.id)?;
             self.rt.sessions.append(&i.id, &healix_providers::Message::notice(text))?;
         }
         Ok(())

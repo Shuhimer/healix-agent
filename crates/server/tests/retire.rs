@@ -227,7 +227,7 @@ async fn what_nobody_has_heard_keeps_it() {
     let s = detached(&h).await;
     let l = from(&s, peer(), Role::Operator).await;
     let mut ses = vec![];
-    for _ in 0..2 {
+    for _ in 0..3 {
         ses.push(id(&act(&l, "session.create", json!({"cwd": h.a()})).await));
     }
     let run = async |n: usize, what: &str| {
@@ -250,7 +250,16 @@ async fn what_nobody_has_heard_keeps_it() {
         all.iter().filter(|(_, m)| m.is_notice() && m.text().contains("f.txt")).count()
     };
     assert_eq!(notes(&s), 0, "not before it is necessary");
+    // As if the last turn of another one had failed before the result was stored.
+    let open =
+        healix_providers::ToolCall { id: "open".into(), name: "read".into(), arguments: json!({}), invalid: None };
+    let open = healix_providers::Message::Assistant { text: String::new(), tool_calls: vec![open], meta: Value::Null };
+    s.rt.sessions.append_aside(&ses[2], &open).unwrap();
     ends(&s, &l).await;
+    let all = s.rt.sessions.active(&ses[2]).unwrap();
+    let at = all.iter().position(|(_, m)| *m == open).unwrap();
+    assert!(matches!(&all[at + 1].1, healix_providers::Message::Tool { call_id, .. } if call_id == "open"), "{all:?}");
+    assert!(all[at + 2].1.is_notice(), "the note comes after the result");
     s.shutdown().await;
     drop(s);
     let s = h.start(Mode::Daemon).await;

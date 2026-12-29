@@ -70,8 +70,7 @@ impl Server {
     /// What to ask about the surroundings in which the next one would start.
     /// None if that is not known.
     async fn ask_about(&self) -> anyhow::Result<Option<Asked>> {
-        let Ok(text) = tokio::time::timeout(READING, self.rt.says()).await else { return Ok(None) };
-        let Some(text) = text? else { return Ok(None) };
+        let Some(text) = self.rt.says(READING).await? else { return Ok(None) };
         let vars = surroundings::vars();
         let own = vars.keys().filter(|n| surroundings::alike(n)).cloned();
         let mut names: Vec<String> = surroundings::referred(&text, &vars).into_iter().chain(own).collect();
