@@ -409,6 +409,16 @@ otherwise an object with boolean `cargo`, `node`, `reject`, numeric `minutes`,
 `remaining_secs` and `uses`. Refresh after `session.updated`, control changes
 and task completion. The server checks expiry independently of the display.
 
+With capability `session.auto_history`, an observer or operator can request
+`session.auto_history {session}`. It returns `auto_approve` (the current scope
+or null) and `rows` (newest first). Active scopes add a boolean `bound` for
+an assigned foreground task. Each row has UTC `at` (YYYY-MM-DD HH:MM:SS)
+and a `reason`. Allowed reasons are `write`, `edit`, `cargo`, `npm` and `used`
+(unspecified). Refusals are `outside_scope` or `scope_changed`. Do not infer
+success or permissions from the report. At most 20 entries for this session
+within the last 4,096 host audit sequence numbers are returned. Older clients
+can continue reading session summaries.
+
 Send `session.auto_approve` with a fresh request_id, session ID and action.
 Only the live interactive operator can change it. Never retry automatically.
 

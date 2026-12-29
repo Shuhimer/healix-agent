@@ -2951,5 +2951,45 @@
     "evidence": [
       "The regression tests found a missing filtered page after 5,001 idle sessions, an unknown CLI flag and a legacy array from the SDK despite advertised paging."
     ]
+  },
+  {
+    "id": "A-54",
+    "title": "Review temporary approvals after work ends",
+    "description": "Show whether consent is bound and explain recent uses and refusals without displaying sensitive inputs.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-47"
+    ],
+    "acceptance": [
+      "Read scope and recent decisions without acquiring control or replaying consent",
+      "Keep sensitive values and unrelated sessions out of the bounded report",
+      "Retain current policy for additional common development commands"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::auto_history_survives_revoke_without_exposing_actions_or_tokens",
+      "crates/agent/src/runtime/auto_tests.rs::a_scope_shows_its_binding_and_never_covers_unreviewed_commands",
+      "crates/app/tests/startup.rs::auto_approve_requires_a_person_and_defaults_to_cancel"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-completion.mjs"
+    ],
+    "files": [
+      "crates/agent/src/auto.rs",
+      "crates/server/src/rpc/auto.rs",
+      "crates/app/src/chat/auto.rs",
+      "crates/tui/src/draw.rs",
+      "web/completion.js"
+    ],
+    "limitations": [
+      "The bounded report can omit older decisions. The command matrix simulates sandbox availability and does not launch commands."
+    ],
+    "evidence": [
+      "The previous daemon rejected the history method, the binding field was absent and Chromium could not show a permissions report.",
+      "The server tests, observer terminal session and Chromium report passed. The policy matrix covered 26 structured commands. The real Cargo sandbox test requires Landlock on Linux."
+    ]
   }
 ]

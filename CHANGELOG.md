@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Review the current auto-approval scope and recent decisions with
+  `/permissions` in chat or the web. Dashboard session details show the scope.
+
 - Search sessions by ID, name or title and filter by directory or activity with
   `session list`. The CLI and SDK can list sessions beyond the first 5,000.
 

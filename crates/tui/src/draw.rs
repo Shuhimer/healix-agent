@@ -684,6 +684,7 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
         }
         Kind::Session => {
             if v["auto_approve"].is_object() {
+                add("detail", ui.lang.auto_scope(&v["auto_approve"]), Tone::Warn);
                 add("detail", ui.t("auto.dashboard"), Tone::Warn);
             }
             add("workspace", raw("workspace"), Tone::Plain);

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
+    "session.auto_history",
     "tasks",
     "task.result",
     "tasks.join",
@@ -105,6 +106,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
+        "session.auto_history" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -1134,6 +1136,7 @@ impl Server {
                 v
             }
             "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
+            "session.auto_history" => self.auto_history(&session()?.id)?,
             "session.auto_approve" => self.auto_approve(conn, p).await?,
             "session.update" => self.update_session(conn, p)?,
             "session.history" => {

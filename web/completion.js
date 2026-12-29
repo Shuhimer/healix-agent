@@ -3,7 +3,7 @@ import { seen } from "./text.js";
 
 /** @typedef {import('./proto').Hello} Hello */
 /** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
-const views = ["help", "sessions", "status", "context", "changes", "mcp"];
+const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions"];
 const builtins = [...views, "new", "stop"];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
 const commandName = /^[\p{L}\p{N}_.:-]+$/u;
@@ -331,6 +331,27 @@ export function completion({ draft, form, t, context, action }) {
   }
 
   function result(name, data) {
+    if (name === "permissions") {
+      const scope = data.auto_approve;
+      const lines = [scope ? t("autoFiles") + " · " + t("autoScope") : t("autoInactive")];
+      if (scope) {
+        if (scope.cargo) lines.push("cargo check / build / test / clippy");
+        if (scope.node) lines.push("npm test / npm run build");
+        lines.push(
+          scope.bound ? t("autoBound") : t("autoWaiting"),
+          scope.minutes ? Math.ceil(scope.remaining_secs / 60) + " " + t("autoMinutes") : t("autoTask"),
+          scope.reject ? t("autoReject") : t("autoAsk"),
+          t("autoUses") + " " + Number(scope.uses),
+        );
+      }
+      lines.push("", t(data.rows.length ? "autoRecent" : "autoEmpty"));
+      const known = ["write", "edit", "cargo", "npm", "outside_scope", "scope_changed", "used"];
+      for (const row of data.rows.slice(0, 20)) {
+        const key = known.includes(row.reason) ? row.reason : "unknown";
+        lines.push(seen(row.at ?? "—") + " · " + t("autoReason_" + key));
+      }
+      return lines.join("\n");
+    }
     if (name === "mcp") {
       return data.map((m) => [m.server, m.state, m.tools].map(seen).join(" · ")).join("\n") || t("cmdNoMcp");
     }
@@ -377,7 +398,12 @@ export function completion({ draft, form, t, context, action }) {
         );
         return;
       }
-      if (args || (name === "mcp" && !capable(s, "mcp")) || (name === "changes" && !capable(s, "undo"))) {
+      if (
+        args ||
+        (name === "permissions" && !capable(s, "session.auto_history")) ||
+        (name === "mcp" && !capable(s, "mcp")) ||
+        (name === "changes" && !capable(s, "undo"))
+      ) {
         return open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
       }
       if (["new", "changes", "sessions"].includes(name)) {
@@ -389,7 +415,8 @@ export function completion({ draft, form, t, context, action }) {
         open(t("cmdMenu"), node("p", "cmd-help", t("cmdHelp")));
         return;
       }
-      const method = name === "context" ? "session.context" : name === "mcp" ? "mcp.list" : "session.get";
+      const method =
+        { permissions: "session.auto_history", context: "session.context", mcp: "mcp.list" }[name] ?? "session.get";
       const data = await call(method);
       if (!current(s)) return;
       if (name === "stop") {

@@ -753,3 +753,52 @@ async fn history_pages_filter_before_limiting_and_include_old_sessions() {
     assert!(reader.get("session.list", json!({"page":true,"cursor":"bad"})).await.is_err());
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn auto_history_survives_revoke_without_exposing_actions_or_tokens() {
+    let h = Host::new(
+        json!([
+            {"when":"outside","step":0,"tool_calls":[call("write",json!({"path":"package.json","content":"private-text"}))]},
+            {"when":"outside","step":1,"text":"done"},
+            {"when":"inside","step":0,"tool_calls":[call("write",json!({"path":"private-path.rs","content":"// private-text"}))]},
+            {"when":"inside","step":1,"text":"done"}
+        ]),
+        |c| c.policy.auto_accept_edits = false,
+    );
+    let server = h.start(Mode::Standalone).await;
+    let owner = link(&server, "terminal", Role::Operator).await;
+    let observer = link(&server, "viewer", Role::Observer).await;
+    let sid = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    let other = id(&act(&owner, "session.create", json!({"cwd":h.b()})).await);
+    let method = "session.auto_approve";
+    get(&owner, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let preview = act(&owner, method, json!({"session":sid,"action":"preview"})).await;
+    act(&owner,method,json!({"session":sid,"action":"enable","token":preview["token"],"minutes":30,"cargo":false,"node":false,"reject":true})).await;
+    for (prompt, expected) in [("outside", "failed"), ("inside", "completed")] {
+        let task = act(&owner, "task.submit", json!({"session":sid,"prompt":prompt})).await;
+        let result = until(&owner, &id(&task), &["failed", "completed", "waiting_for_approval"]).await;
+        assert_eq!(result["state"], expected, "{result}");
+    }
+    act(&owner, method, json!({"session":sid,"action":"off"})).await;
+    let history = "session.auto_history";
+    let report = get(&observer, history, json!({"session":sid})).await;
+    assert!(report["auto_approve"].is_null());
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["reason"], "write");
+    assert_eq!(rows[1]["reason"], "outside_scope");
+    assert!(rows[0]["at"].is_string());
+    for text in ["private-text", "private-path", "package.json", preview["token"].as_str().unwrap()] {
+        assert!(!report.to_string().contains(text));
+    }
+    assert_eq!(get(&observer, history, json!({"session":other})).await["rows"], json!([]));
+    let db = healix_storage::Db::open(&h.paths().database()).unwrap();
+    for _ in 0..21 {
+        db.audit("test", "auto.used", &sid, &json!({"tool":"private-text","reason":"private-text"})).unwrap();
+    }
+    let report = get(&observer, history, json!({"session":sid})).await;
+    assert_eq!(report["rows"].as_array().unwrap().len(), 20);
+    assert_eq!(report["rows"][0]["reason"], "used");
+    assert!(!report.to_string().contains("private-text"));
+    server.shutdown().await;
+}

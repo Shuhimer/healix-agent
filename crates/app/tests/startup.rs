@@ -215,6 +215,8 @@ fn auto_approve_requires_a_person_and_defaults_to_cancel() {
     dash.wait("[AUTO 0]");
     let observer = e.tui(&["attach", id, "--readonly"]);
     observer.wait("[AUTO 0]");
+    observer.line("/permissions").wait("No recent decisions");
+    observer.wait("Waiting for foreground work");
     observer.line("/permissions normal").wait("You are only watching");
     let scope = &e.json(&["session", "show", id])["auto_approve"];
     assert_eq!(scope["minutes"], 0);
