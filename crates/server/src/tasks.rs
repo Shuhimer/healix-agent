@@ -224,6 +224,10 @@ pub(crate) fn kind(preset: &str) -> &'static str {
 
 impl Server {
     pub fn submit(&self, p: Submit) -> Result<Value> {
+        self.submit_from(p, None)
+    }
+
+    pub(crate) fn submit_from(&self, p: Submit, connection: Option<u64>) -> Result<Value> {
         let info = self.rt.sessions.get(&p.session)?;
         // Derived from the request, so that a repeated request is one task.
         let id = match &p.request_id {
@@ -315,6 +319,17 @@ impl Server {
             let fits = t.len() <= MAX_TYPED && healix_agent::typed::is_from(&t, &p.prompt);
             overrides["typed"] = json!(if fits { redact(&t) } else { String::new() });
         }
+        // Serialize admission with activation and dispatch, never infer consent
+        // from persisted origin strings or a client-supplied task identifier.
+        let admission = connection
+            .filter(|_| {
+                !p.background
+                    && p.parent.is_none()
+                    && state == "queued"
+                    && self.opened(&info.id).is_some_and(|s| s.live().auto.active())
+            })
+            .map(|_| lock(&self.task_control));
+        let eligible = admission.is_some() && self.tasks(&info.id, "active", 1)?.is_empty();
         self.rt.db.exec(
             "INSERT INTO agent_tasks(id,session_id,parent_id,prompt,title,state,origin,background,priority,depth,depends_on,labels,not_before,deadline,
              timeout_secs,notify,overrides,max_attempts,created_at,updated_at)
@@ -326,6 +341,14 @@ impl Server {
                 p.max_attempts.unwrap_or(1).clamp(1, 20), now()
             ],
         )?;
+        if eligible
+            && let Some(l) = lock(&self.leases).get(&info.id)
+            && l.consent.owner == connection
+            && let Some(s) = self.opened(&info.id)
+        {
+            s.live().auto.bind(&id);
+        }
+        drop(admission);
         // So that nobody has to look for it in every prompt.
         if let Some(n) = healix_client::proto::image_numbers(&p.prompt).max() {
             self.rt.db.exec("UPDATE sessions SET pictures=max(pictures,?2) WHERE id=?1", params![info.id, n as i64])?;
@@ -515,6 +538,11 @@ impl Server {
     fn announce(&self, id: &str, state: &str) -> Result<()> {
         let t = self.task(id)?;
         let session = t["session"].as_str().unwrap_or("").to_string();
+        if (finished(state) || state == "paused")
+            && let Some(s) = self.opened(&session)
+        {
+            s.live().auto.finish(id);
+        }
         self.hub.emit(&session, Some(id), kind_of(state), t.clone());
         if finished(state) {
             self.wake.notify_one();
@@ -1241,6 +1269,17 @@ impl Server {
     /// Store the end of a task, for a while also if that does not work at
     /// first, and let go of the session. Nothing else starts in it meanwhile.
     async fn conclude(&self, mut end: End, t: &Value, reason: &Mutex<Option<Stop>>, cancel: &CancellationToken) {
+        if let Some(s) = self.opened(&end.session) {
+            let active = {
+                let mut live = s.live();
+                let active = live.auto.active();
+                live.auto.finish(&end.task);
+                active
+            };
+            if active {
+                let _ = self.changed(&end.session, "session.updated");
+            }
+        }
         let until = Instant::now() + KEEP_TRYING;
         let mut pause = Duration::from_millis(250);
         let mut told = false;
@@ -1281,6 +1320,7 @@ impl Server {
     /// Work stopped because another process has the session. What that says of
     /// the task counts.
     fn gone(&self, session: &str, id: &str) {
+        self.revoke_auto(session);
         self.hub.invalidate_preview(session);
         lock(&self.questions).remove(session);
         lock(&self.activity).remove(session);
@@ -1550,6 +1590,7 @@ impl Ui for HubUi {
             Some(_) => Ok(false),
             None => {
                 let text = |k: &str| t[k].as_str().unwrap_or("");
+                s.revoke_auto(&self.session);
                 s.enter(&self.session, id, text("prompt"), text("origin"), Some(&self.task))
             }
         });

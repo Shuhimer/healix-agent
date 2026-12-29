@@ -1,3 +1,5 @@
+"auto.unavailable" = "Auto-approval is unavailable in this session or workspace."
+"auto.stale" = "Control or the preview changed. Review the scope again."
 "chat.rule_offer" = "Add {rule} to user settings for ALL projects? This can execute project code. Type /allow-rule {rule} as your next input to add it. Otherwise it will not be added."
 "chat.rule_saved" = "Saved. Restart HEALIX and its daemon for the setting to take effect."
 "chat.rule_skipped" = "No rule added."

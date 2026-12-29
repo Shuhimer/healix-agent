@@ -1,4 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
+pub(crate) mod auto;
 use crate::server::{AttachMode, ConnInfo, CreateSession, Gates, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
 use anyhow::{Context, Result, bail};
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 /// Optional features a client may look for before using them.
 pub const CAPABILITIES: &[&str] = &[
     "sessions",
+    "session.auto_approve",
     "tasks",
     "tasks.join",
     "tasks.limits",
@@ -102,6 +104,7 @@ fn access(method: &str) -> Option<Access> {
         | "agent.definitions" => Read,
         "daemon.stop"
         | "session.create"
+        | "session.auto_approve"
         | "session.update"
         | "session.pause"
         | "session.resume"
@@ -522,6 +525,11 @@ impl Server {
 
     fn leave(&self, conn: &Conn) {
         let Some(info) = lock(&self.conns).remove(&conn.no) else { return };
+        for (id, l) in lock(&self.leases).iter_mut() {
+            if l.consent.belongs_to(conn.no) {
+                self.clear_auto(id, l);
+            }
+        }
         let still = lock(&self.conns).values().any(|c| c.client == conn.client);
         if !still {
             for l in lock(&self.leases).values_mut().filter(|l| l.client == conn.client) {
@@ -551,7 +559,7 @@ impl Server {
         };
         // Authorization URLs and callbacks are single-use capabilities. Keep
         // them out of the durable request journal. The CLI never retries them.
-        if method.starts_with("mcp.oauth.") {
+        if method.starts_with("mcp.oauth.") || method == "session.auto_approve" {
             return self.call(conn, method, p).await.map_err(RpcError::from);
         }
         let turn = Turn::new(&self.inflight, id);
@@ -658,7 +666,11 @@ impl Server {
                 Some(_) if !force => return Ok(false),
                 _ => {}
             }
+            if let Some(old) = l.get_mut(session) {
+                self.clear_auto(session, old);
+            }
             let mine = Lease {
+                consent: Default::default(),
                 client: conn.client.clone(),
                 name: conn.name.clone(),
                 user: conn.user.clone(),
@@ -680,8 +692,8 @@ impl Server {
         let held = {
             let mut l = lock(&self.leases);
             let held = l.get(session).is_some_and(|l| l.client == conn.client);
-            if held {
-                l.remove(session);
+            if held && let Some(mut prev) = l.remove(session) {
+                self.clear_auto(session, &mut prev);
             }
             held
         };
@@ -870,6 +882,12 @@ impl Server {
         }
         if let Some(c) = lock(&self.conns).get_mut(&conn.no) {
             c.attached.insert(info.id.clone(), mode);
+            if mode != AttachMode::Interactive
+                && let Some(l) = lock(&self.leases).get_mut(&info.id)
+                && l.consent.belongs_to(conn.no)
+            {
+                self.clear_auto(&info.id, l);
+            }
         }
         self.hub.emit(
             &info.id,
@@ -1097,6 +1115,7 @@ impl Server {
                 v
             }
             "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
+            "session.auto_approve" => self.auto_approve(conn, p).await?,
             "session.update" => self.update_session(conn, p)?,
             "session.history" => {
                 let i = session()?;
@@ -1199,6 +1218,7 @@ impl Server {
             }
             "session.pause" => {
                 let i = session()?;
+                self.revoke_auto(&i.id);
                 self.adopt(&i.id)?;
                 let task = {
                     let _control = lock(&self.task_control);
@@ -1212,6 +1232,7 @@ impl Server {
             }
             "session.resume" | "session.restart" => {
                 let i = session()?;
+                self.revoke_auto(&i.id);
                 self.adopt(&i.id)?;
                 if i.status == "archived" {
                     bail!(Said::new("e.the_session_is_archived_restore_it_first"));
@@ -1230,6 +1251,7 @@ impl Server {
             }
             "session.stop" => {
                 let i = session()?;
+                self.revoke_auto(&i.id);
                 self.adopt(&i.id)?;
                 self.set_state(&i.id, "stopped")?;
                 self.interrupt_session(&i.id, &conn.user);
@@ -1242,6 +1264,7 @@ impl Server {
             }
             "session.archive" | "session.restore" => {
                 let i = session()?;
+                self.revoke_auto(&i.id);
                 let archive = method == "session.archive";
                 if archive {
                     self.require_quiet(&i.id)?;
@@ -1258,6 +1281,7 @@ impl Server {
             }
             "session.delete" => {
                 let i = session()?;
+                self.revoke_auto(&i.id);
                 if p["confirm"] != i.id.as_str() {
                     bail!(Said::new("e.deleting_needs_confirm_set_to_the_full"));
                 }
@@ -1447,7 +1471,7 @@ impl Server {
                 if !t.background {
                     self.check_control(conn, &t.session)?;
                 }
-                self.submit(t)?
+                self.submit_from(t, Some(conn.no))?
             }
             "task.cancel" => self.cancel_task(s("id"), &conn.user)?,
             "task.pause" => self.pause_task(s("id"))?,
@@ -1770,7 +1794,13 @@ impl Server {
                 "remediation_disabled": self.rt.db.get(healix_agent::policy::KV_REMEDIATION_OFF)?.is_some(),
                 "profile": self.rt.config.policy.profile, "daemon_profile": self.rt.config.policy.daemon_profile}),
             "policy.pause" => {
-                self.rt.db.set(healix_agent::policy::KV_PAUSED, &conn.user)?;
+                {
+                    let _one = lock(&self.modes);
+                    self.rt.db.set(healix_agent::policy::KV_PAUSED, &conn.user)?;
+                    for (id, l) in lock(&self.leases).iter_mut() {
+                        self.clear_auto(id, l);
+                    }
+                }
                 self.hub.emit("", None, "policy.changed", json!({"paused": true, "by": conn.user}));
                 json!({"paused": true})
             }
@@ -1888,6 +1918,9 @@ impl Server {
         }
         if let Some(n) = p["notify"].as_bool() {
             st.notify = n;
+        }
+        if st != i.settings || level || p["planning"].is_boolean() {
+            self.revoke_auto(&i.id);
         }
         if st != i.settings {
             self.rt.sessions.update_settings(&i.id, &st)?;

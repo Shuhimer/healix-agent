@@ -66,6 +66,7 @@ pub(crate) struct Activity {
 }
 
 pub(crate) struct Lease {
+    pub consent: crate::rpc::auto::Consent,
     pub client: String,
     pub name: String,
     /// Set while the controlling client is disconnected.
@@ -757,6 +758,7 @@ impl Server {
                     "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,
                     "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
                     "step": steps.remove(&s.id),
+                    "auto_approve": self.opened(&s.id).map(|o| o.live().auto.summary()),
                     "controller": leases.get(&s.id).map(|l| l.name.clone()),
                     "context_tokens": a.context_tokens, "context_window": a.context_window,
                     "input_tokens": s.input_tokens, "output_tokens": s.output_tokens, "cached_tokens": s.cached_tokens,
