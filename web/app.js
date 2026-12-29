@@ -82,6 +82,9 @@ document.onkeydown = (e) => {
   }
 };
 for (const e of document.querySelectorAll("[data-dismiss]")) e.onclick = () => e.closest("dialog").close();
+$("files").onclose = () => {
+  if (!$("files").open) $("diff").replaceChildren();
+};
 let live = new Map(),
   recent = [],
   recentAt = 0,
@@ -604,17 +607,55 @@ function pane(sid, summary, watch = false) {
     if (rest) parent.append(node("p", "cut", t("cut").replace("{n}", rest.toLocaleString(lang))));
     return !rest;
   }
+  function gitStatus(parent, key) {
+    const report = node("section");
+    report.setAttribute("role", "status");
+    const read = button(t("gitStatus"), async () => {
+      const stillOpen = () =>
+        online && key === epoch && sid === focused && $("files").open && parent.contains(read);
+      if (!stillOpen()) return;
+      read.disabled = true;
+      report.textContent = t("gitReading");
+      let status;
+      try {
+        status = await link.call("workspace.status", { session: sid });
+      } catch {
+        // Missing Git, a non-repository and sandbox refusal never imply a clean tree.
+      }
+      if (!stillOpen()) return;
+      read.disabled = false;
+      if (!status?.git || !Array.isArray(status.changes)) {
+        report.textContent = t("gitUnavailable");
+        return;
+      }
+      report.replaceChildren(said("p", [status.root, status.branch].filter(Boolean).join(" · ")));
+      report.append(said("pre", status.changes.join("\n") || t("gitClean")));
+      if (status.changes.length >= 200) report.append(node("p", "cut", t("gitLimit")));
+    });
+    parent.append(read, report);
+  }
   $("changes").onclick = guarded(async () => {
     const key = epoch;
     const files = await link.call("session.changes", { session: sid });
-    if (key !== epoch || sid !== focused) return;
+    if (key !== epoch || sid !== focused || disposed || !online || $("files").open) return;
     const diff = $("diff");
-    diff.replaceChildren();
+    diff.replaceChildren(said("p", [current?.name, sid].filter(Boolean).join(" · ")));
+    if (hello.capabilities.includes("workspaces")) gitStatus(diff, key);
+    diff.append(node("h3", "", t("sessionDiff") + " · " + files.length));
+    const states = new Map([["created", "fileAdded"], ["changed", "fileModified"], ["deleted", "fileDeleted"]]);
     for (const f of files) {
-      diff.append(said("h3", f.path));
-      showDiff(diff, f.diff || f.state);
+      const block = node("details");
+      block.open = files.length === 1;
+      block.append(said("summary", t(states.get(f.state) ?? "changes") + " · " + f.path));
+      if (f.changed_since) block.append(node("p", "cut", t("fileExternal")));
+      const render = () => {
+        if (block.open && !block.querySelector("pre")) showDiff(block, f.diff || t("empty"));
+      };
+      block.ontoggle = render;
+      render();
+      diff.append(block);
     }
-    if (!files.length) diff.textContent = t("empty");
+    if (!files.length) diff.append(node("p", "", t("empty")));
     $("files").showModal();
   });
   // A click so soon after a request appeared was meant for the one before it.
@@ -1183,6 +1224,7 @@ function pane(sid, summary, watch = false) {
     commands.reset();
     drawChoice();
     sync();
+    if (sid === focused) $("files").close();
     notice(t("offline"));
   }
   return {

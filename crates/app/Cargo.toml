@@ -41,6 +41,7 @@ crossterm.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -51,7 +52,6 @@ tracing-subscriber.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 vt100 = "0.18.1"
 portable-pty = "0.9"
 # Breaks and joins rows when its width changes, which vt100 does not.
