@@ -119,7 +119,7 @@ fn binary(program: &str, root: &Path) -> Option<(PathBuf, String)> {
         return None;
     }
     let m = real.metadata().ok()?;
-    let id = match file::mark(&m) {
+    let id = match file::look(&real).map(|(mark, _)| mark) {
         Some(mark) => json!(mark),
         None => {
             if !m.is_file() || m.len() > 128 << 20 {
