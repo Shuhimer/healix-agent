@@ -2,11 +2,12 @@
 //! The daemon decides that itself: from outside, something could begin between
 //! the question and the end.
 use crate::rpc::Conn;
-use crate::server::{Mode, Server, lock};
+use crate::server::{ConnInfo, Mode, Server, lock};
 use healix_agent::gate::Pass;
 use healix_core::{brand, now, surroundings, version};
 use healix_storage::rusqlite::params_from_iter;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub(crate) struct Asked {
 /// For what is about to end anyway, such as the last connection of a client
 /// that has just left.
 const PATIENCE: Duration = Duration::from_millis(400);
+/// For all files of projects together. The client waits a little longer.
+const READING: Duration = Duration::from_secs(6);
 /// A schedule this close to its time is not kept waiting for a start.
 const SOON: chrono::Duration = chrono::Duration::seconds(15);
 
@@ -65,16 +68,16 @@ impl Server {
     }
 
     /// What to ask about the surroundings in which the next one would start.
-    async fn ask_about(&self) -> anyhow::Result<Asked> {
-        let rt = self.rt.clone();
-        // Reads files of projects.
-        let text = tokio::task::spawn_blocking(move || rt.says()).await??;
+    /// None if that is not known.
+    async fn ask_about(&self) -> anyhow::Result<Option<Asked>> {
+        let Ok(text) = tokio::time::timeout(READING, self.rt.says()).await else { return Ok(None) };
+        let Some(text) = text? else { return Ok(None) };
         let vars = surroundings::vars();
         let own = vars.keys().filter(|n| surroundings::alike(n)).cloned();
         let mut names: Vec<String> = surroundings::referred(&text, &vars).into_iter().chain(own).collect();
         names.sort();
         names.dedup();
-        Ok(Asked { key: healix_core::sha256_hex(rand::random::<[u8; 32]>()), names })
+        Ok(Some(Asked { key: healix_core::sha256_hex(rand::random::<[u8; 32]>()), names }))
     }
 
     /// What is in progress, or would be lost. Whoever can change this goes
@@ -88,7 +91,7 @@ impl Server {
                 why.push(what);
             }
         };
-        // Each lock only for a moment. Only a session is locked inside another.
+        // Each lock only for a moment, and never two.
         add("tasks", !lock(&self.running).is_empty());
         add("tasks", !lock(&self.ends).is_empty());
         // Those of a standalone process are not ours. It has a lock while it lives.
@@ -101,9 +104,8 @@ impl Server {
         let asked = "SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>?1";
         add("approvals", some(asked, &[&time])?);
         add("subagents", self.rt.subagents.list().iter().any(|a| a.state == "running"));
-        // Results and notes that nobody has heard are only in memory.
+        // It is only in memory.
         add("results", self.rt.subagents.unheard());
-        add("results", lock(&self.open).values().any(|s| !s.live().inbox.is_empty()));
         add("processes", self.rt.procs.list().iter().any(|p| p.running));
         add("commands", !lock(&self.shells).is_empty());
         add("files", !lock(&self.reserved).is_empty());
@@ -137,7 +139,14 @@ impl Server {
                 if !busy.is_empty() {
                     return no(busy);
                 }
-                let asked = self.ask_about().await?;
+                let asked = match self.ask_about().await {
+                    Ok(Some(a)) => a,
+                    Ok(None) => return no(vec!["projects"]),
+                    Err(e) => {
+                        tracing::warn!("what the next daemon would need is not known: {e:#}");
+                        return no(vec!["projects"]);
+                    }
+                };
                 let question = json!({"key": asked.key, "names": asked.names});
                 *lock(&conn.asked) = Some(asked);
                 return Ok(json!({"stopping": false, "because": ["environment"], "compare": question}));
@@ -160,10 +169,19 @@ impl Server {
             if !busy.is_empty() {
                 return no(busy);
             }
-            {
+            let alone = |c: &BTreeMap<u64, ConnInfo>| c.len() == 1 && c.contains_key(&conn.no);
+            let quiet = alone(&lock(&self.conns));
+            if quiet {
+                // Nothing runs and nothing comes, so they get into no turn.
+                let mut open: Vec<_> = lock(&self.open).values().cloned().collect();
+                open.extend(self.rt.subagents.sessions());
+                if let Err(e) = self.rt.keep_notes(&open) {
+                    tracing::warn!("notes for sessions could not be kept: {e:#}");
+                    return no(vec!["results"]);
+                }
                 // Who greets does it with this lock, and is refused after it.
                 let conns = lock(&self.conns);
-                if conns.len() == 1 && conns.contains_key(&conn.no) {
+                if alone(&conns) {
                     held.close();
                     break;
                 }

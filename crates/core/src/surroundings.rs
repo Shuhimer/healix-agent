@@ -19,8 +19,9 @@ pub fn vars() -> Vars {
 /// it decides what HEALIX itself does, how it reaches others or where things are.
 pub fn alike(name: &str) -> bool {
     if let Some(n) = name.strip_prefix(brand::ENV_PREFIX).and_then(|n| n.strip_prefix('_')) {
-        // These mark a child, or are between the program and its launcher.
-        let passing = n == brand::AGENT_CHILD_SUFFIX || n == "PROJECT_DIR";
+        // These mark a child, or are between the program and its launcher. The
+        // home can also be given otherwise, and the directory itself is compared.
+        let passing = n == brand::AGENT_CHILD_SUFFIX || n == "PROJECT_DIR" || n == "HOME";
         return !passing && !n.starts_with("NPM_") && !n.starts_with("TEST_");
     }
     const PROXIES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
@@ -79,14 +80,24 @@ pub struct Told {
     pub places: BTreeSet<String>,
 }
 
-/// Answer the question about `names`.
-pub fn tell(key: &str, names: &[String], vars: &Vars) -> Told {
-    let own = vars.keys().filter(|n| alike(n)).cloned();
-    let marked = |n: String| (vars.get(&n).map(|v| mark(key, &n, v)), n);
-    Told {
-        vars: names.iter().cloned().chain(own).map(marked).map(|(m, n)| (n, m)).collect(),
-        places: places(vars).iter().map(|p| mark(key, "PATH", p)).collect(),
+/// More than anybody refers to.
+const MOST: usize = 500;
+
+/// Answer the question about `names`. `known` are the variables that are to be
+/// compared by what this side knows itself. Of others nothing is told, whoever
+/// asks. None if there are too many.
+pub fn tell(key: &str, names: &[String], known: &BTreeSet<String>, vars: &Vars) -> Option<Told> {
+    if names.len() > MOST {
+        return None;
     }
+    let own = vars.keys().filter(|n| alike(n));
+    let all: BTreeSet<&String> = names.iter().chain(known).chain(own).collect();
+    let marked = |n: &String| {
+        let value = vars.get(n).filter(|_| alike(n) || known.contains(n));
+        (n.clone(), value.map(|v| mark(key, n, v)))
+    };
+    let places = places(vars).iter().map(|p| mark(key, "PATH", p)).collect();
+    Some(Told { vars: all.into_iter().map(marked).collect(), places })
 }
 
 /// The names of what `vars`, of which `names` were asked for, has and the other
@@ -120,7 +131,8 @@ mod tests {
         let (daemon, other) = (vars(daemon), vars(other));
         let own = daemon.keys().filter(|n| alike(n)).cloned();
         let names: Vec<String> = referred(text, &daemon).into_iter().chain(own).collect();
-        missing("k", &names, &daemon, &tell("k", &names, &other))
+        let known = names.iter().cloned().collect();
+        missing("k", &names, &daemon, &tell("k", &names, &known, &other).unwrap())
     }
 
     #[test]
@@ -147,7 +159,9 @@ mod tests {
                 assert_eq!(compare(a, b, ""), [n]);
             }
         }
-        for n in ["HEALIX_AGENT_CHILD", "HEALIX_NPM_REQUEST", "HEALIX_TEST_VERSION", "SSH_AUTH_SOCK", "LANG"] {
+        for n in
+            ["HEALIX_AGENT_CHILD", "HEALIX_NPM_REQUEST", "HEALIX_HOME", "HEALIX_TEST_VERSION", "SSH_AUTH_SOCK", "LANG"]
+        {
             assert_eq!(compare(&[(n, "1")], &[(n, "2")], ""), none);
         }
     }
@@ -169,8 +183,13 @@ mod tests {
         assert!(!m.contains("hunter2") && m != mark("l", "N", v) && m != mark("k", "M", v));
         let names = ["N".to_string()];
         assert_eq!(missing("k", &names, &vars(&[("N", "x")]), &Told::default()), ["N"]);
-        let t = tell("k", &names, &vars(&[("N", "hunter2")]));
+        let known = names.iter().cloned().collect();
+        let t = tell("k", &names, &known, &vars(&[("N", "hunter2")])).unwrap();
         assert!(!serde_json::to_string(&t).unwrap().contains("hunter2"));
         assert_eq!(missing("other", &names, &vars(&[("N", "hunter2")]), &t), ["N"]);
+        // Nobody can ask for something else than this side would compare.
+        let t = tell("k", &names, &BTreeSet::new(), &vars(&[("N", "hunter2")])).unwrap();
+        assert_eq!(t.vars["N"], None);
+        assert!(tell("k", &vec!["N".to_string(); 501], &known, &Vars::new()).is_none());
     }
 }

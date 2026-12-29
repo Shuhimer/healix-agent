@@ -3,15 +3,17 @@ use crate::cli::{DaemonCmd, ServiceCmd};
 use crate::connect::{App, Conn, Exit, Kind, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
-use healix_client::Connector;
 use healix_client::transport::{BRIDGE_READY, Local};
+use healix_client::{Connector, Link, LinkOptions};
 use healix_core::version::newer;
 use healix_core::{brand, now, parse_time, surroundings};
 use healix_platform::{ipc, service, sys};
 use healix_server::{Mode, Options, Server};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -68,8 +70,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 None => app.daemon_running().await,
             };
             if stays {
-                let n = view::tf("update.daemon_old", &[("program", brand::BIN_NAME)]);
-                app.say(&json!({"replaced": false}), &view::yellow(&n));
+                app.say(&json!({"replaced": false}), &view::yellow(&old_daemon()));
             }
         }
         DaemonCmd::Status { alive } => {
@@ -407,10 +408,49 @@ pub async fn being_replaced(app: &App) -> bool {
 
 /// Variables that the settings refer to as they are now, whether they are set
 /// here or not. The daemon knows those of the settings that it has read.
-fn referred(app: &App) -> Vec<String> {
-    let mut names = app.config.secret_env_names();
-    names.extend(surroundings::referred(&app.config.text(), &surroundings::vars()));
+fn referred(app: &App) -> BTreeSet<String> {
+    let mut names = surroundings::referred(&app.config.text(), &surroundings::vars());
+    names.extend(app.config.secret_env_names());
     names
+}
+
+/// Why the daemon stayed when it was asked, for people. Empty if it was not.
+static STAYS: Mutex<String> = Mutex::new(String::new());
+
+/// The hint that the daemon has an older version, with the reason if there is one.
+pub fn old_daemon() -> String {
+    let hint = view::tf("update.daemon_old", &[("program", brand::BIN_NAME)]);
+    let why = STAYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if why.is_empty() { hint } else { format!("{hint} {why}") }
+}
+
+/// Remember the first of the reasons that a daemon or this program gave.
+fn stays(because: &Value, names: &Value) {
+    let all: Vec<&str> = because.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    tracing::info!("the daemon stays: {all:?} {names}");
+    let why = match all.first().copied().unwrap_or("") {
+        "tasks" | "subagents" | "processes" | "commands" | "files" | "schedules" | "remediation" | "hooks"
+        | "changes" => "work",
+        "questions" | "approvals" => "asks",
+        "results" => "results",
+        "clients" | "control" | "logins" => "clients",
+        "other_process" => "other_process",
+        "environment" => "environment",
+        "projects" => "projects",
+        "start" | "program" | "account" | "data_dir" => "start",
+        "safe_mode" => "safe_mode",
+        // A newer one knows more words. The hint is enough then.
+        _ => return,
+    };
+    // Names of variables, never what they are set to.
+    let mut names: Vec<String> =
+        names.as_array().into_iter().flatten().filter_map(Value::as_str).map(view::clean).collect();
+    if names.len() > 5 {
+        names.truncate(5);
+        names.push("…".into());
+    }
+    let text = view::tf(&format!("stays.{why}"), &[("names", &names.join(", "))]);
+    *STAYS.lock().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
 /// Whether a daemon whose answer did not come ends all the same.
@@ -441,7 +481,24 @@ async fn agrees(app: &App, c: Conn, by: Option<bool>) -> bool {
     let here = sys::FileLock::held(&app.paths.daemon_lock());
     let (Ok(program), Ok(dir), true) = (program(), app.paths.data_dir.canonicalize(), may && here) else {
         c.close().await;
+        stays(&json!(["start"]), &Value::Null);
         return false;
+    };
+    // It is told something about the variables here, so only one of this account
+    // may be at the other end. What a service gives is not asked for.
+    let c = if by.is_some() {
+        c
+    } else {
+        c.close().await;
+        let o = LinkOptions::new(app.identity("update"));
+        match Link::connect(Arc::new(Local::own(&app.paths)), o).await {
+            Ok(link) => Conn::borrowed(link, Kind::Daemon),
+            Err(e) => {
+                tracing::info!("the daemon was not asked: {}", e.message);
+                stays(&json!(["start"]), &Value::Null);
+                return false;
+            }
+        }
     };
     let mut p = json!({"version": brand::version(), "program": program, "data_dir": dir, "service": by.is_some()});
     let ask = async |p: Value| {
@@ -449,22 +506,21 @@ async fn agrees(app: &App, c: Conn, by: Option<bool>) -> bool {
         tokio::time::timeout(ANSWER, c.link.act_now("daemon.retire", p)).await.map_err(lost).flatten()
     };
     let mut r = ask(p.clone()).await;
-    // Not told to a program of another account that waits at this address.
     if let Ok(v) = &r
         && let Some(key) = v["compare"]["key"].as_str()
-        && ipc::ours(&ipc::address(&app.paths))
+        && by.is_none()
     {
-        let mut names: Vec<String> = serde_json::from_value(v["compare"]["names"].clone()).unwrap_or_default();
-        names.extend(referred(app));
-        p["told"] = json!(surroundings::tell(key, &names, &surroundings::vars()));
-        r = ask(p).await;
+        let names: Vec<String> = serde_json::from_value(v["compare"]["names"].clone()).unwrap_or_default();
+        if let Some(told) = surroundings::tell(key, &names, &referred(app), &surroundings::vars()) {
+            p["told"] = json!(told);
+            r = ask(p).await;
+        }
     }
     c.close().await;
     match r {
         Ok(v) if v["stopping"] == true => true,
         Ok(v) => {
-            // Names of variables, never what they are set to.
-            tracing::info!("the daemon stays: {} {}", v["because"], v["names"]);
+            stays(&v["because"], &v["names"]);
             false
         }
         Err(e) if e.code == healix_client::proto::code::LOST => {
