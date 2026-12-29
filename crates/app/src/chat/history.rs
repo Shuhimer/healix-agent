@@ -41,12 +41,15 @@ fn ours(conn: &Conn, s: &Value) -> bool {
 }
 
 /// Sessions of this directory first, the latest on top.
-async fn load(conn: &Conn, all: bool) -> Result<Vec<Value>> {
-    let v = conn.link.get("session.list", json!({"all": all})).await?;
-    let mut v: Vec<Value> = v.as_array().cloned().unwrap_or_default();
-    v.retain(|s| s["kind"] != "subagent");
-    v.sort_by_cached_key(|s| std::cmp::Reverse((ours(conn, s), s["updated_at"].as_str().unwrap_or("").to_string())));
-    Ok(v)
+async fn load(conn: &Conn, all: bool) -> Result<(Vec<Value>, usize)> {
+    let v = crate::sessions::Query { all, ..Default::default() }.list(&conn.link).await?;
+    // Pages are newest first. Check the filesystem once per session
+    // on load, rather than on every keystroke while filtering.
+    let (mut here, other): (Vec<_>, Vec<_>) =
+        v.into_iter().filter(|s| s["kind"] != "subagent").partition(|s| ours(conn, s));
+    let count = here.len();
+    here.extend(other);
+    Ok((here, count))
 }
 
 /// Make an old session usable again.
@@ -68,9 +71,9 @@ pub async fn revive(conn: &Conn, s: &Value) -> Result<()> {
 pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
     let t = |k: &str| app.lang.t(k);
     let mut all = false;
-    let mut list = load(conn, all).await?;
+    let (mut list, mut count) = load(conn, all).await?;
     // Tab switches between this directory and everywhere.
-    let mut only_here = list.iter().any(|s| ours(conn, s));
+    let mut only_here = count > 0;
     let mut asking = Asking::Filter;
     let mut editor = Editor::default();
     let mut at = 0usize;
@@ -84,7 +87,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
         }
         let shown: Vec<&Value> = list
             .iter()
-            .filter(|s| !only_here || ours(conn, s))
+            .take(if only_here { count } else { list.len() })
             .filter(|s| {
                 let hay = format!("{} {} {}", title(s), s["workspace"].as_str().unwrap_or(""), s["id"]).to_lowercase();
                 filter.split_whitespace().all(|w| hay.contains(w))
@@ -103,7 +106,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
             let l = text::fit(&format!("{} {head}{tail}", if i == at { "›" } else { " " }), width);
             vec![if i == at { cyan(&l) } else { l }]
         };
-        let mine = list.iter().filter(|s| ours(conn, s)).count().to_string();
+        let mine = count.to_string();
         let (key, total) = (if only_here { "history.here" } else { "history.everywhere" }, list.len().to_string());
         let (label, paint): (_, Paint) = match asking {
             Asking::Filter => ("/".into(), dim),
@@ -160,13 +163,13 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
                 }
                 (KeyCode::Tab, _) => {
                     // Without sessions here there is nothing to switch to.
-                    only_here = !only_here && list.iter().any(|s| ours(conn, s));
+                    only_here = !only_here && count > 0;
                     at = 0;
                     continue;
                 }
                 (KeyCode::Char('a'), true) => {
                     all = !all;
-                    list = load(conn, all).await?;
+                    (list, count) = load(conn, all).await?;
                     continue;
                 }
                 (KeyCode::Char(c @ ('r' | 'd' | 'b' | 'x')), true) => Some(c),
@@ -201,7 +204,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
                 }
             };
             note = outcome(r);
-            list = load(conn, all).await?;
+            (list, count) = load(conn, all).await?;
             continue;
         }
         let Action::Submit(input) = editor.key(k) else { continue };
@@ -219,7 +222,7 @@ pub async fn choose(app: &App, conn: &Conn) -> Result<Option<String>> {
                 _ => Ok(String::new()),
             };
             note = outcome(r.map_err(Into::into));
-            list = load(conn, all).await?;
+            (list, count) = load(conn, all).await?;
         }
         asking = Asking::Filter;
         editor.set(&filter);

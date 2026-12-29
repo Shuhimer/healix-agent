@@ -93,16 +93,16 @@ impl Server {
         }
     }
 
-    /// Of all sessions, or of one, where steps are open or work runs: how many
+    /// For the selected session IDs, where steps are open or work runs: how many
     /// are done, and the current one.
-    pub(crate) fn step_counts(&self, session: &str) -> Result<std::collections::HashMap<String, Value>> {
+    pub(crate) fn step_counts(&self, ids: &str) -> Result<std::collections::HashMap<String, Value>> {
         let live = crate::tasks::LIVE;
         let rows = self.rt.db.rows(
             &format!(
-                "SELECT DISTINCT session_id s FROM tasks WHERE rewound IS NULL AND (?1='' OR session_id=?1)
+                "SELECT DISTINCT session_id s FROM tasks WHERE rewound IS NULL AND session_id IN (SELECT value FROM json_each(?1))
                  AND (status NOT IN ({ENDED}) OR session_id IN (SELECT session_id FROM agent_tasks WHERE state IN ({live})))"
             ),
-            [session],
+            [ids],
         )?;
         let mut out = std::collections::HashMap::new();
         for r in rows {

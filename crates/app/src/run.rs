@@ -16,11 +16,14 @@ use std::time::Duration;
 
 /// The latest session of this very directory, never an unrelated one.
 async fn latest(conn: &Conn) -> Result<Option<String>> {
-    let v = conn.link.get("session.list", json!({})).await?;
-    let here = |x: &&Value| x["workspace"].as_str().is_some_and(chat::history::is_here);
-    let ours = v.as_array().into_iter().flatten().filter(|x| x["kind"] == "chat").filter(here);
-    let last = ours.max_by_key(|x| x["updated_at"].as_str().map(String::from));
-    Ok(last.and_then(|x| x["id"].as_str().map(String::from)))
+    let query = crate::sessions::Query { limit: Some(1), ..Default::default() };
+    let ours = query
+        .matching(
+            &conn.link,
+            Some(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(chat::history::is_here)),
+        )
+        .await?;
+    Ok(ours.first().and_then(|x| x["id"].as_str().map(String::from)))
 }
 /// A session to go on with, also one that was archived.
 async fn named(conn: &Conn, name: &str) -> Result<Option<String>> {
@@ -363,17 +366,20 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             }
         }
     };
+    let end = if r.stream && !json_out { end } else { conn.link.complete_result(end).await? };
     let result = view::clean(end["result"].as_str().unwrap_or(""));
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
+        let mut summary = json!({"session": id, "task": task, "state": end["state"], "result": result, "result_truncated": end["result_truncated"], "error": end["error"],
             "limit_kind":end["limit_kind"], "can_resume":end["can_resume"], "attempt":end["attempt"],
             "unfinished_steps": end["unfinished_steps"], "open_approvals": end["open_approvals"],
-            "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]})
-            )?
-        );
+            "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]});
+        if r.stream {
+            // This CLI summary has no event sequence and is never replayed.
+            summary["kind"] = json!("run.result");
+            println!("{summary}");
+        } else {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
     } else if !r.stream && end["state"] == "completed" {
         println!("{}", if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
     }

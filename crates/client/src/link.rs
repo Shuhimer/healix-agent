@@ -399,6 +399,43 @@ impl Link {
         }
     }
 
+    /// Expand a task preview only where the caller will use the whole answer.
+    pub async fn complete_result(&self, mut task: Value) -> Result<Value, RpcError> {
+        // Older summaries retain 4,000 bytes plus a marker when shortened.
+        let cut = task["result_truncated"]
+            .as_bool()
+            .unwrap_or_else(|| task["result"].as_str().is_some_and(|s| s.len() > 4000));
+        if cut {
+            if !self.hello().capabilities.iter().any(|c| c == "task.result") {
+                return Err(RpcError::said(
+                    code::INCOMPATIBLE,
+                    Said::new("e.result_short").with("id", task["id"].as_str().unwrap_or("")),
+                ));
+            }
+            let mut full = String::new();
+            let mut total = None;
+            let invalid = || RpcError::said(code::INVALID, Said::new("e.result_page"));
+            loop {
+                let params = json!({"id":task["id"],"attempt":task["attempt"],"offset":full.len()});
+                let page: TaskResultPage =
+                    serde_json::from_value(self.get("task.result", params).await?).map_err(|_| invalid())?;
+                if page.text.is_empty()
+                    || *total.get_or_insert(page.total) != page.total
+                    || (full.len() + page.text.len()) as u64 > page.total
+                {
+                    return Err(invalid());
+                }
+                full.push_str(&page.text);
+                if full.len() as u64 == page.total {
+                    task["result"] = Value::String(full);
+                    break;
+                }
+            }
+        }
+        task["result_truncated"] = json!(false);
+        Ok(task)
+    }
+
     /// A whole conversation, in several answers if the daemon can: one alone
     /// may be larger than a line of the protocol.
     pub async fn export(&self, session: &str) -> Result<Value, RpcError> {
@@ -601,6 +638,14 @@ mod tests {
         let line = Arc::new(Odd { answers, speed, opened: Default::default() });
         let opts = LinkOptions::new(Identity::new("test", Role::Operator));
         (line.clone(), Link::connect(line, opts).await.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_daemon_cannot_return_a_preview_as_a_complete_answer() {
+        let (_, link) = odd(None, usize::MAX).await;
+        let summary = |n| json!({"id":"one","result":"가".repeat(n)});
+        assert_eq!(link.complete_result(summary(1333)).await.unwrap()["result_truncated"], false);
+        assert_eq!(link.complete_result(summary(1340)).await.unwrap_err().code, code::INCOMPATIBLE);
     }
 
     /// An older daemon sends it all the same.

@@ -177,3 +177,20 @@ test(
     await client.close();
   },
 );
+
+test("results span UTF-8 pages but lists stay short", async (t) => {
+  const f = fixture(t);
+  const text = JSON.stringify({ answer: "테스트".repeat(120000) });
+  writeFileSync(join(f.cwd, "steps.json"), JSON.stringify([{ text }]));
+  const client = await createHealix(f);
+  f.shutdown.push(() => client.close());
+  const s = await client.sessions.create({ cwd: f.cwd });
+  const { task } = (await Array.fromAsync(s.run("report"))).at(-1);
+  assert.equal(task.result.length, text.length);
+  assert.equal(task.result, text);
+  assert.equal(task.result_truncated, false);
+  assert.equal((await s.result(task.id)).result, text);
+  const [summary] = await s.tasks();
+  assert.equal(summary.result_truncated, true);
+  assert.ok(Buffer.byteLength(summary.result) < 4100);
+});

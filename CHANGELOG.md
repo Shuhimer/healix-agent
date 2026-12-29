@@ -5,8 +5,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Search sessions by ID, name or title and filter by directory or activity with
+  `session list`. The CLI and SDK can list sessions beyond the first 5,000.
+
 ### Fixed
 
+- Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
+  when a task result exceeds the 4,000-byte preview.
+- Keep every line of `healix run --stream --json` valid JSON, including the final run summary.
 - `run` avoids attaching to the session just to follow a new task. Both
   `run` and `task submit` show delayed receipts on standard error and check
   for the task after a lost reply without sending the prompt again.

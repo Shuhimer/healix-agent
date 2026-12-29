@@ -2137,3 +2137,44 @@ fn programs_of_the_agent_do_not_learn_of_the_launcher() {
         assert!(env.contains("for-everybody") && !env.contains("HEALIX_NPM_"), "{name}: {env}");
     }
 }
+
+#[test]
+fn streaming_json_keeps_one_record_per_line_and_one_run_summary() {
+    let e = Env::new();
+    let answer = "한 줄\nsecond line";
+    std::fs::write(e.dir.path().join("script.json"), json!([{"when":"","text":answer}]).to_string()).unwrap();
+    let plain = e.json(&["--standalone", "run", "hello"]);
+    assert_eq!(plain["result"], answer);
+    for (flags, summary) in [
+        (vec!["--standalone", "run", "--stream", "--json", "hello"], true),
+        (vec!["--standalone", "run", "--stream", "hello"], false),
+    ] {
+        let out = e.ok(&flags);
+        let mut records: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        if summary {
+            let result = records.pop().unwrap();
+            assert_eq!(result["kind"], "run.result");
+            assert_eq!(result["result"], answer);
+            assert_eq!(result["state"], "completed");
+            assert_eq!(result["declined"], false);
+            assert_eq!(result["task"], records.last().unwrap()["task"]);
+        }
+        assert_eq!(records.last().unwrap()["kind"], "task.completed");
+        assert!(records.iter().all(|r| r["seq"].is_number()));
+        assert_eq!(records.iter().filter(|r| r["kind"] == "task.completed").count(), 1);
+    }
+}
+
+#[test]
+fn streaming_json_preserves_a_decline_and_its_exit_code() {
+    let e = Env::new();
+    let out = e.run(&["--standalone", "--json", "run", "--stream", "메모"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!out.stderr.is_empty());
+    assert!(!e.work().join("메모.txt").exists());
+    let lines = String::from_utf8(out.stdout).unwrap();
+    let records: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let last = records.last().unwrap();
+    assert_eq!(last["kind"], "run.result");
+    assert_eq!(last["declined"], true);
+}

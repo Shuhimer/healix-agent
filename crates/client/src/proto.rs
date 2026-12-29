@@ -251,6 +251,13 @@ pub struct SessionSummary {
     pub updated_at: String,
 }
 
+/// A complete run of UTF-8 characters starting at a requested byte offset.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TaskResultPage {
+    pub text: String,
+    pub total: u64,
+}
+
 /// Common fields of task.get, task.list and the end of a task.
 #[derive(Debug, Deserialize)]
 pub struct TaskSummary {
@@ -259,6 +266,10 @@ pub struct TaskSummary {
     pub state: String,
     pub prompt: String,
     pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
     pub error: String,
 }
 

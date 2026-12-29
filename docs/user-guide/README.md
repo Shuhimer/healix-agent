@@ -284,6 +284,15 @@ The same without the list: `healix resume NAME`, `healix session rename`,
 `fork`, `archive`, `restore`, `delete`. A single word after `rename` is the name
 for commands, several words are the title.
 
+Run `healix session list --search review --cwd . --limit 20` for the newest
+20 matches in this directory. Search matches literal text in the name, ID
+or title and ignores ASCII case. The directory must match the recorded
+path. Use an absolute path on a remote host. Add `--running` to see work
+in progress or waiting for input or approval. Use `--all` to include archived
+sessions and subagents. Without a limit, all matching sessions are returned
+as before in a single table or JSON array. Older daemons can only supply
+their most recent 5,000 entries.
+
 Automatic cleanup and `healix data prune` keep old sessions while work is
 pending, interrupted or waiting for approval. They also keep sessions needed
 by active schedules, dependencies and recovery. Once these reasons end, the
@@ -404,6 +413,11 @@ Without a terminal nobody can approve, so what needs approval is refused, and th
 is told that no person decided it. Allow what the work needs before: with a rule in
 `permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
 
+For the complete answer use `run`, `task show ID` or `task wait ID`. With `--json`
+read `result`. In lists and raw task events, `result_truncated: true` marks a
+preview. If an older daemon shortened the answer, update and restart the
+daemon and run `healix task show ID` again. You do not need to repeat the work.
+
 A model may say that everything is done when it is not. `healix run`, `task show`,
 `task wait` and the notification at the end therefore name steps that are not finished and
 requests that still wait for you. With `--json` these are `unfinished_steps` and
@@ -448,6 +462,13 @@ outcome is still unknown (exit 4), use `healix task show ID` on the same
 host before trying again. A pending write may appear later. Ctrl+C during
 submission requests cancellation once the task is confirmed. Ctrl+C again
 leaves without that guarantee (exit 130).
+
+For scripts, `healix run --json "hello"` writes one result object.
+`--stream` alone writes one session event per line. With both flags, the last
+line after those events is a single summary with `"kind":"run.result"` and
+the fields of the JSON result. It has no event sequence number. Read diagnostics
+from stderr and check the exit code even if you receive a completed event.
+A disconnected or interrupted command may end without a summary.
 
 Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
 If it is already running, it pauses between steps. Use `healix task cancel ID`
