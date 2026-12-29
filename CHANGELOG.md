@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Choose how to send a browser prompt during work. The default follows
+  the session server's `execution.while_busy` setting.
 - Search sessions by ID, name or title and filter by directory or activity with
   `session list`. The CLI and SDK can list sessions beyond the first 5,000.
 

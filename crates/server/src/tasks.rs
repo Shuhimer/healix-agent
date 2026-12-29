@@ -651,8 +651,11 @@ impl Server {
             r.cancel.cancel();
         }
     }
-    pub(crate) fn interrupt_session(&self, session: &str, by: &str) -> Option<String> {
+    pub(crate) fn interrupt_session(&self, session: &str, by: &str, expected: Option<&str>) -> Option<String> {
         let task = lock(&self.running).get(session).map(|r| r.task.clone())?;
+        if expected.is_some_and(|id| id != task) {
+            return None;
+        }
         self.interrupt(&task, Stop::Operator(by.into())).then_some(task)
     }
 
