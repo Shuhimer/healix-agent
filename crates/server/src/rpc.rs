@@ -25,6 +25,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
     "tasks",
+    "task.result",
     "tasks.join",
     "tasks.limits",
     "summary",
@@ -102,7 +103,7 @@ fn access(method: &str) -> Option<Access> {
         | "report.list" | "report.get" | "notification.list" | "learning.list" | "learning.get" | "audit.list"
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
-        | "agent.definitions" => Read,
+        | "agent.definitions" | "task.result" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -1430,6 +1431,7 @@ impl Server {
                 let sid = if s("session").is_empty() { String::new() } else { session()?.id };
                 json!(self.tasks(&sid, s("state"), limit(200, 10_000))?)
             }
+            "task.result" => json!(self.result_page(p)?),
             "task.get" => {
                 let mut t = self.task(s("id"))?;
                 let id = t["id"].as_str().unwrap_or_default().to_string();

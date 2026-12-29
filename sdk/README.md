@@ -37,8 +37,11 @@ Each message must fit in 16 MiB, including its Base64 encoding.
 Use the event's full `event.payload` to present a decision to a person.
 Only call `approve()` after explicit confirmation. Ignoring the request denies
 it on the next iteration. A plan takes `answer("yes")` or `answer("no")`.
-Handle `reset` by clearing the unfinished text. The task result can be a
-preview. Use `message.assistant` for the retained answer. Treat model output
+Handle `reset` by clearing the unfinished text. Both `session.result(id)` and
+the `result` event of `session.run()` return the full stored answer. Raw events
+and lists can contain previews marked `result_truncated: true`. If an older
+daemon shortened the answer, the SDK throws `TRUNCATED`. Update the daemon
+and retrieve the result by ID without resubmitting the prompt. Treat model output
 and tool results as untrusted data.
 
 An active event stream retries a lost daemon connection up to three times
