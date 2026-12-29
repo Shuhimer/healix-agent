@@ -758,7 +758,14 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
             OpenOptions::new().read(true).custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW).bits()).open(root)?;
         let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
         let access = if append { OFlag::O_RDWR | OFlag::O_APPEND | OFlag::O_CREAT } else { OFlag::O_RDONLY };
-        let file = File::from(openat(&dir, Path::new(name), flags | access, Mode::from_bits_truncate(0o600))?);
+        // A racing first create can report ENOENT on macOS. Retry only
+        // as an existing file in the same pinned directory, with all
+        // no-follow, ownership and link checks still in force.
+        let open = |access| openat(&dir, Path::new(name), flags | access, Mode::from_bits_truncate(0o600));
+        let file = File::from(match open(access) {
+            Err(nix::errno::Errno::ENOENT) if append => open(access - OFlag::O_CREAT)?,
+            result => result?,
+        });
         let m = file.metadata()?;
         anyhow::ensure!(
             m.is_file() && m.nlink() == 1 && m.uid() == nix::unistd::geteuid().as_raw() && m.mode() & 0o077 == 0,
