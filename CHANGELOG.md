@@ -18,6 +18,7 @@ versions follow [Semantic Versioning](https://semver.org/).
   history after disconnects and keep browser drafts until submission is confirmed.
 - A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
 - Retention keeps sessions with pending or resumable work and the records needed to recover them.
+- An incident and its resolution timeline entry now commit together.
 - Monitors save notification queues and event acknowledgements together. Failed writes leave
   events pending and allow later events to proceed.
 - The daemon retries pending monitor events without a restart, including those beyond the first

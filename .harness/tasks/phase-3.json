@@ -126,14 +126,16 @@
       "The notification batch and its event acknowledgement either both commit or both roll back",
       "A later event in the same read can still be processed, and a restart recovers pending messages",
       "Clients and hooks hear about a notification only after a successful commit, including when no channels match",
-      "A check that cannot run retries its warning after the reminder or notification batch could not be saved"
+      "A check that cannot run retries its warning after the reminder or notification batch could not be saved",
+      "An incident cannot become resolved without its resolution timeline entry"
     ],
     "status": "implemented",
     "tests": [
       "crates/ops/tests/engine.rs::an_event_and_its_notifications_commit_together",
       "crates/ops/tests/engine.rs::a_relay_cannot_see_half_a_batch_of_destinations",
       "crates/ops/tests/engine.rs::even_without_channels_clients_only_hear_about_committed_events",
-      "crates/ops/tests/engine.rs::a_blind_monitor_retries_after_the_queue_could_not_be_written"
+      "crates/ops/tests/engine.rs::a_blind_monitor_retries_after_the_queue_could_not_be_written",
+      "crates/ops/tests/engine.rs::resolving_an_incident_commits_its_timeline_together"
     ],
     "verify": [
       "cargo test --locked -p healix-ops --test engine",
@@ -142,7 +144,8 @@
     "files": [
       "crates/ops/src/monitor.rs",
       "crates/ops/src/notify.rs",
-      "docs/adr/0077-monitor-notifications.md"
+      "docs/adr/0077-monitor-notifications.md",
+      "crates/ops/src/incident.rs"
     ],
     "limitations": [
       "The startup recovery pass still checks at most 1,000 pending events",
@@ -150,7 +153,8 @@
     ],
     "evidence": [
       "Linux x86_64, temporary SQLite databases and local channels. Fault injection reproduced the failures before the changes. All four regression tests passed after the changes.",
-      "Of 49 engine tests, 45 passed. Four tests require Landlock, which this kernel did not provide."
+      "Of 49 engine tests, 45 passed. Four tests require Landlock, which this kernel did not provide.",
+      "An injected timeline failure left the incident resolved before the fix. The regression checks rollback and exactly one resolution after retry."
     ]
   },
   {
