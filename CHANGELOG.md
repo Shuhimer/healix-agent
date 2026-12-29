@@ -8,7 +8,6 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
-
 - Open up to eight sessions in the browser, work in two resizable panes, find
   workspace files with `@` and use session and custom commands with `/`.
 - `healix usage`, `/context`, the status line and the dashboard show what OpenRouter says a request cost, without entering
@@ -35,6 +34,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Resume SDK event subscriptions through brief daemon outages, recover dashboard
   history after disconnects and keep browser drafts until submission is confirmed.
+- A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
 - `healix usage` no longer cuts the cost when the terminal is narrow.
 
 ## [0.1.6] - 2026-12-28

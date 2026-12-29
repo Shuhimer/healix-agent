@@ -332,6 +332,12 @@ to every other request; `agent.auto_title: false` avoids those for titles.
 
 ### When the model does not answer
 
+HEALIX stops reading a stream when the service sends its final event. If the
+server leaves the HTTP connection open after that, HEALIX keeps the answer
+without waiting or retrying. For Chat Completions, usage can arrive between
+`finish_reason` and `[DONE]`, so HEALIX reads through `[DONE]` or the end of
+the HTTP body.
+
 For Chat Completions, HEALIX discards tool calls if the response ends early,
 is filtered or reaches the output limit.
 

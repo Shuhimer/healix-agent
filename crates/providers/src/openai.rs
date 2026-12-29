@@ -272,11 +272,11 @@ impl Provider for OpenAi {
         let read = if is_sse {
             sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(true);
+                    return Ok(sse::Step::Done);
                 }
                 let v = billed::json(data).map_err(bad)?;
                 acc.apply(&v, sink)?;
-                Ok(sse::delivers(&v))
+                Ok(sse::step(&v))
             })
             .await
         } else {
