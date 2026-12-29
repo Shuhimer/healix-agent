@@ -49,6 +49,17 @@ fields. A new ID before the cursor appears on the next refresh. Discard
 partial pages if the instance changes. Ordinary `session.list` still
 returns an array. See [ADR 82](../adr/0082-live-sessions.md).
 
+With capability `session_pages`, call `session.list` with `{"page":true}`
+for history. Optional fields are `limit` (1–100 rows per reply, default 100),
+`all` (include archived and subagent sessions), `running` (running or waiting
+for input or approval), `cwd` (exact workspace path) and `search` (literal
+substring in name, title or ID, ASCII case insensitive). The reply contains
+`rows` in descending update time and ID order. Pass the opaque `next_cursor`
+string as `cursor` with the same filters until null. A short page can have a
+successor. Deduplicate IDs and discard partial history on instance change.
+Changes during paging can move sessions ahead of the cursor. Refresh to see
+them. Use the live directory separately. See [ADR 87](../adr/0087-session-pages.md).
+
 With capability `snapshot.task_pages`, request `daemon.snapshot` with
 `{"tasks":5000,"task_summaries":true}`. The first page contains up to 1,000
 task summaries, with live tasks first, then newest creation time and ID first.
@@ -91,6 +102,15 @@ The request is not repeated for the same `request_id`: each one is decided anew.
 next daemon.
 
 ### Tasks and tools
+
+With capability `task.result`, `task.get`, `task.wait`, `task.list` and task end
+events mark a shortened `result` with `result_truncated: true`. Request
+`task.result` with the full `id`, `attempt` and `offset` starting at zero.
+Each reply has `text` (up to 1 MiB) and `total` (full byte length). Advance by
+the UTF-8 byte length of `text` until reaching `total`. Reject empty intermediate
+pages and changes in total. Observers may read. A stale attempt or an offset
+inside a character fails. Older peers omit the flag and keep at most 4,000
+bytes plus an omission marker. See [ADR 84](../adr/0084-task-result-pages.md).
 
 With `tasks.limits`, a terminal `failed` task may have `limit_kind` (
 `steps`, `tokens`, `time`, `loop` or `timeout`)

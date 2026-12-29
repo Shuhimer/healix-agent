@@ -679,3 +679,77 @@ async fn auto_approval_rejection_cannot_be_reported_as_success() {
     assert_eq!(summary["approvals"], 0);
     assert!(act(&owner, method, json!({"session":sid,"action":"off"})).await["auto_approve"].is_null());
 }
+
+#[tokio::test]
+async fn result_pages_check_the_attempt_and_utf8_cursor() {
+    let h = Host::new(json!([{"text":"가".repeat(2000)}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let one = link(&s, "one", Role::Operator).await;
+    let sid = id(&act(&one, "session.create", json!({"cwd": h.a()})).await);
+    let t = act(&one, "task.submit", json!({"session":sid,"prompt":"answer"})).await;
+    let end = until(&one, &id(&t), &["completed"]).await;
+    let read = link(&s, "reader", Role::Observer).await;
+    let mut p = json!({"id":id(&t),"attempt":end["attempt"],"offset":3});
+    let page = get(&read, "task.result", p.clone()).await;
+    assert_eq!(page["text"], "가".repeat(1999));
+    assert_eq!(page["total"], 6000);
+    for bad in [json!(-1), json!(1), json!(9999), json!(null)] {
+        p["offset"] = bad;
+        assert!(read.get("task.result", p.clone()).await.is_err());
+    }
+    p["offset"] = json!(0);
+    p["attempt"] = json!(99);
+    assert!(read.get("task.result", p).await.is_err());
+}
+
+#[tokio::test]
+async fn history_pages_filter_before_limiting_and_include_old_sessions() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let reader = link(&s, "history", Role::Observer).await;
+    s.rt.db
+        .exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5001)
+         INSERT INTO sessions(id,created_at,updated_at) SELECT printf('idle-%04d',i),'9999','9999' FROM n",
+            [],
+        )
+        .unwrap();
+    s.rt.db
+        .exec(
+            "INSERT INTO sessions(id,kind,title,workspace,state,status,created_at,updated_at) VALUES
+         ('a','chat','검토 A','/a','running','active','9998','9998'),
+         ('b','chat','검토 B','/b','waiting_for_input','active','9998','9998'),
+         ('c','chat','검토 C','/a','idle','archived','9998','9998'),
+         ('d','subagent','검토 D','/a','running','active','9998','9998')",
+            [],
+        )
+        .unwrap();
+    let p = json!({"page":true,"search":"검토","limit":1});
+    let first = get(&reader, "session.list", p.clone()).await;
+    assert_eq!(first["rows"][0]["id"], "b");
+    let mut next = p;
+    next["cursor"] = first["next_cursor"].clone();
+    let second = get(&reader, "session.list", next).await;
+    assert_eq!(second["rows"][0]["id"], "a");
+    assert!(second["next_cursor"].is_null());
+    let all = get(&reader, "session.list", json!({"page":true,"all":true,"cwd":"/a"})).await;
+    assert_eq!(all["rows"].as_array().unwrap().len(), 3);
+    let running = get(&reader, "session.list", json!({"page":true,"running":true})).await;
+    assert_eq!(running["rows"].as_array().unwrap().len(), 2, "{running}");
+    let mut ids = std::collections::HashSet::new();
+    let mut cursor = serde_json::Value::Null;
+    loop {
+        let page = get(&reader, "session.list", json!({"page":true,"cursor":cursor})).await;
+        for row in page["rows"].as_array().unwrap() {
+            assert!(ids.insert(id(row)));
+        }
+        cursor = page["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(ids.len(), 5003);
+    assert!(reader.hello().capabilities.iter().any(|c| c == "session_pages"));
+    assert!(reader.get("session.list", json!({"page":true,"cursor":"bad"})).await.is_err());
+    s.shutdown().await;
+}

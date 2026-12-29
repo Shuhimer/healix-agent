@@ -703,7 +703,7 @@ pub async fn wait_task(link: &Link, id: &str, limit: Option<u64>) -> Result<Valu
         if matches!(s, "completed" | "failed" | "cancelled" | "interrupted" | "paused")
             || end.is_some_and(|e| std::time::Instant::now() > e)
         {
-            return Ok(t);
+            return Ok(link.complete_result(t).await?);
         }
     }
 }
@@ -1294,8 +1294,13 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         anyhow::Ok(())
     };
     match cmd {
-        SessionCmd::List { all } => {
-            let v = link.get("session.list", json!({"all": all})).await?;
+        SessionCmd::List { all, limit, search, cwd, running } => {
+            let cwd = match cwd {
+                Some(d) if local => Some(std::path::absolute(d)?.to_string_lossy().into_owned()),
+                other => other,
+            };
+            let query = crate::sessions::Query { all, limit, search, cwd, running };
+            let v = Value::Array(query.list(link).await?);
             out.wide(&v, view::sessions);
         }
         SessionCmd::Create { name, new, description, label, instructions, priority, tool, token_budget } => {
@@ -1530,7 +1535,7 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Show { id } => {
             let v = link.get("task.get", json!({"id": id})).await?;
-            out.wide(&v, view::task);
+            out.wide(&link.complete_result(v).await?, view::task);
         }
         TaskCmd::Logs { id, follow: f, since } => {
             let v = link.get("task.logs", json!({"id": id, "since": since})).await?;

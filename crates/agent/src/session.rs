@@ -405,6 +405,35 @@ impl Sessions {
         self.db.read(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
+    /// Newest first, with the identifier breaking timestamp ties. Bind the
+    /// literal search term so that '%' and '_' are ordinary characters.
+    pub fn list_page(
+        &self,
+        before: Option<(&str, &str)>,
+        limit: usize,
+        all: bool,
+        running: bool,
+        cwd: Option<&str>,
+        search: &str,
+    ) -> Result<Vec<SessionInfo>> {
+        let range = if before.is_some() { "(updated_at,id) < (?1,?2)" } else { "1" };
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE {range}
+             AND (?3 OR (status='active' AND kind<>'subagent'))
+             AND (NOT ?4 OR (status='active' AND state IN ('running','waiting_for_input','waiting_for_approval')))
+             AND (?5 IS NULL OR workspace=?5)
+             AND (?6='' OR instr(lower(id),lower(?6)) OR instr(lower(name),lower(?6)) OR instr(lower(title),lower(?6)))
+             ORDER BY updated_at DESC,id DESC LIMIT ?7",
+            Self::COLS
+        );
+        let (time, id) = before.unwrap_or_default();
+        self.db.read(|c| {
+            c.prepare_cached(&sql)?
+                .query_map(params![time, id, all, running, cwd, search, limit as i64], Self::map)?
+                .collect()
+        })
+    }
+
     /// Resolve only the directory page requested by the server. IDs are exact,
     /// never names or the varying suffix accepted at the command line.
     pub fn directory(&self, ids: &[&str]) -> Result<Vec<SessionInfo>> {

@@ -25,6 +25,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
     "tasks",
+    "task.result",
     "tasks.join",
     "tasks.limits",
     "summary",
@@ -32,6 +33,7 @@ pub const CAPABILITIES: &[&str] = &[
     "snapshot",
     "snapshot.task_pages",
     "live_sessions",
+    "session_pages",
     "agents",
     "approvals",
     "processes",
@@ -102,7 +104,7 @@ fn access(method: &str) -> Option<Access> {
         | "report.list" | "report.get" | "notification.list" | "learning.list" | "learning.get" | "audit.list"
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
-        | "agent.definitions" => Read,
+        | "agent.definitions" | "task.result" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -1114,6 +1116,7 @@ impl Server {
             "session.list" if p["live"] == true => {
                 self.live_page(p["cursor"].as_str().unwrap_or(""), limit(100, 100).max(1))?
             }
+            "session.list" if p["page"] == true => self.history_page(p, limit(100, 100).max(1))?,
             "session.list" => json!(self.summaries(&self.sessions(p["all"] == true)?)?),
             "session.profiles" => json!(self.rt.config.session_presets()),
             "session.get" => {
@@ -1430,6 +1433,7 @@ impl Server {
                 let sid = if s("session").is_empty() { String::new() } else { session()?.id };
                 json!(self.tasks(&sid, s("state"), limit(200, 10_000))?)
             }
+            "task.result" => json!(self.result_page(p)?),
             "task.get" => {
                 let mut t = self.task(s("id"))?;
                 let id = t["id"].as_str().unwrap_or_default().to_string();

@@ -443,8 +443,8 @@ pub async fn session_loop(
                 Err(e) => warn(red(&view::clean(&view::error(&e)))),
             },
             Outcome::Next | Outcome::Previous => {
-                let v = conn.link.get("session.list", json!({})).await?;
-                let ids: Vec<&str> = v.as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()).collect();
+                let v = crate::sessions::Query::default().list(&conn.link).await?;
+                let ids: Vec<&str> = v.iter().filter_map(|s| s["id"].as_str()).collect();
                 let i = ids.iter().position(|i| *i == session).unwrap_or(0);
                 let n = ids.len().max(1);
                 let j = if outcome == Outcome::Next { (i + 1) % n } else { (i + n - 1) % n };
@@ -524,9 +524,8 @@ pub async fn pick(app: &App, conn: &Conn, name: Option<&str>) -> Result<String> 
         let v = conn.link.get("session.get", json!({"session": n})).await?;
         return Ok(v["id"].as_str().unwrap_or_default().into());
     }
-    let v = conn.link.get("session.list", json!({})).await?;
-    let all = v.as_array().cloned().unwrap_or_default();
-    match &all[..] {
+    let v = Value::Array(crate::sessions::Query::default().list(&conn.link).await?);
+    match v.as_array().map(Vec::as_slice).unwrap_or_default() {
         [] => anyhow::bail!(view::t("err.no_sessions_yet")),
         [one] => Ok(one["id"].as_str().unwrap_or_default().into()),
         _ => anyhow::bail!(view::tf("err.say_which_session", &[("list", &view::sessions(&v))])),

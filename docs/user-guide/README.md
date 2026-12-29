@@ -284,6 +284,15 @@ The same without the list: `healix resume NAME`, `healix session rename`,
 `fork`, `archive`, `restore`, `delete`. A single word after `rename` is the name
 for commands, several words are the title.
 
+Run `healix session list --search review --cwd . --limit 20` for the newest
+20 matches in this directory. Search matches literal text in the name, ID
+or title and ignores ASCII case. The directory must match the recorded
+path. Use an absolute path on a remote host. Add `--running` to see work
+in progress or waiting for input or approval. Use `--all` to include archived
+sessions and subagents. Without a limit, all matching sessions are returned
+as before in a single table or JSON array. Older daemons can only supply
+their most recent 5,000 entries.
+
 Automatic cleanup and `healix data prune` keep old sessions while work is
 pending, interrupted or waiting for approval. They also keep sessions needed
 by active schedules, dependencies and recovery. Once these reasons end, the
@@ -403,6 +412,11 @@ Exit status: 0 done, 1 failed, 2 wrong use, 3 declined or needs approval,
 Without a terminal nobody can approve, so what needs approval is refused, and the model
 is told that no person decided it. Allow what the work needs before: with a rule in
 `permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
+
+For the complete answer use `run`, `task show ID` or `task wait ID`. With `--json`
+read `result`. In lists and raw task events, `result_truncated: true` marks a
+preview. If an older daemon shortened the answer, update and restart the
+daemon and run `healix task show ID` again. You do not need to repeat the work.
 
 A model may say that everything is done when it is not. `healix run`, `task show`,
 `task wait` and the notification at the end therefore name steps that are not finished and
