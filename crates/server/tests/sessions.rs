@@ -676,6 +676,8 @@ async fn auto_approval_rejection_cannot_be_reported_as_success() {
     assert!(h.a().join("hello.rs").exists());
     let summary = get(&owner, "session.get", json!({"session":sid})).await;
     assert_eq!(summary["auto_approve"]["uses"], 1);
+    assert_eq!(summary["changed_files"], 1);
+    assert_eq!(summary["tools_running"], 0);
     assert_eq!(summary["approvals"], 0);
     assert!(act(&owner, method, json!({"session":sid,"action":"off"})).await["auto_approve"].is_null());
 }

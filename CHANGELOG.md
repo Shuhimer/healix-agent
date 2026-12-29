@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- See active tools and the number of edited files in chat and the dashboard.
+  Check the session cost with `/session`. The terminal shows provider retry
+  delays and warns when a result has not reached the database.
+
 - Review the current auto-approval scope and recent decisions with
   `/permissions` in chat or the web. Dashboard session details show the scope.
 

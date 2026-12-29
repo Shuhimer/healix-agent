@@ -2750,3 +2750,10 @@
 "doctor.coding_ready" = "설정한 코딩 모델을 이 컴퓨터에서 불러올 수 있습니다."
 "doctor.coding_required" = "이 세션에서 사용할 수 있는 모델이 없습니다. 이 호스트의 모델과 키를 확인하거나 `{program} init`을 실행하세요."
 "doctor.web_required" = "데몬의 웹 서버가 꺼져 있거나 시작에 실패했습니다. `{program} daemon status`와 웹 설정을 확인하세요."
+
+"progress.retry" = "{ms}ms 후 모델 요청 재시도 {attempt}/{max}"
+"progress.tools" = "실행 중 도구 {n}개"
+"progress.files" = "편집 파일 {n}개"
+"progress.pending_save" = "결과가 데이터베이스에 저장되지 않았습니다. 재시도 전에 저장소와 작업 상태를 확인하세요."
+"progress.approval" = "세션을 열어 승인 요청을 검토하세요."
+"progress.input" = "세션을 열어 답변하세요."

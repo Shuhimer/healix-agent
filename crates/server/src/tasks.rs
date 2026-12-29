@@ -14,7 +14,7 @@ use healix_providers::{Image, Message};
 use healix_storage::rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,6 +87,9 @@ impl End {
         let mut t = row.clone();
         (t["state"], t["updated_at"]) = (json!(self.state), json!(self.at));
         t["finished_at"] = json!(finished(self.state).then_some(&self.at));
+        if !self.recorded {
+            t["pending_save"] = json!(true);
+        }
         if !self.error.is_empty() {
             t["error"] = json!(self.error);
         }
@@ -992,11 +995,19 @@ impl Server {
         }
         // What earlier work has finished is not part of this.
         self.tell_new_steps(&info.id, steps);
+        {
+            let mut activity = lock(&self.activity);
+            let a = activity.entry(info.id.clone()).or_default();
+            a.activity = "waiting_for_model".into();
+            a.tool.clear();
+            a.tools_running = 0;
+            a.changed_files = Some(0);
+        }
         if let Err(e) = self.set_state(&info.id, "running") {
             lock(&self.running).remove(&info.id);
             return Err(e);
         }
-        self.doing(&info.id, "waiting_for_model", "");
+
         let kind = kind(&info.preset);
         let stopped = cancel.clone();
         let mut row = t.clone();
@@ -1156,6 +1167,7 @@ impl Server {
     fn outcome(&self, session: &str, t: &Value, r: Result<TurnOutcome>, stop: Option<Stop>) -> End {
         lock(&self.activity).entry(session.into()).and_modify(|a| {
             a.activity.clear();
+            a.tools_running = 0;
             a.tool.clear();
         });
         lock(&self.questions).remove(session);
@@ -1451,15 +1463,6 @@ impl Server {
         Ok(())
     }
 
-    // ---- activity ----
-
-    pub(crate) fn doing(&self, session: &str, activity: &str, tool: &str) {
-        let mut a = lock(&self.activity);
-        let a = a.entry(session.into()).or_default();
-        a.activity = activity.into();
-        a.tool = tool.into();
-    }
-
     /// A person said something for the running work that is in no prompt of it.
     pub(crate) fn answered_in_work(&self, session: &str) -> Result<()> {
         let sql = "UPDATE agent_tasks SET overrides=json_set(overrides,'$.answered',json('true')) WHERE session_id=?1 AND state IN";
@@ -1545,6 +1548,8 @@ struct HubUi {
     task: String,
     text: Mutex<(String, Instant)>,
     output: Mutex<HashMap<String, usize>>,
+    tools: Mutex<Vec<(String, &'static str, String)>>,
+    files: Mutex<HashSet<String>>,
     waiting: std::sync::atomic::AtomicBool,
 }
 
@@ -1556,11 +1561,33 @@ impl HubUi {
             task: task.into(),
             text: Mutex::new((String::new(), Instant::now())),
             output: Default::default(),
+            tools: Default::default(),
+            files: Default::default(),
             waiting: Default::default(),
         }
     }
     fn emit(&self, s: &Server, kind: &str, payload: Value) {
         s.hub.emit(&self.session, Some(&self.task), kind, payload);
+    }
+    /// Finishing one call does not mean that its siblings have finished.
+    fn tool_progress(&self, s: &Server, call: &str, start: Option<(&'static str, &str)>, mut payload: Value) -> Value {
+        let mut tools = lock(&self.tools);
+        if let Some((activity, tool)) = start {
+            tools.push((call.into(), activity, tool.into()));
+        } else if let Some(index) = tools.iter().position(|t| t.0 == call) {
+            tools.remove(index);
+        }
+        let mut activity = lock(&s.activity);
+        let a = activity.entry(self.session.clone()).or_default();
+        let (phase, tool) = tools.last().map_or(("waiting_for_model", ""), |t| (t.1, t.2.as_str()));
+        a.activity = phase.into();
+        a.tool = tool.into();
+        a.tools_running = tools.len();
+        payload["activity"] = json!(phase);
+        payload["active_tool"] = json!(tool);
+        payload["tools_running"] = json!(tools.len());
+        payload["changed_files"] = json!(a.changed_files);
+        payload
     }
     fn flush(&self) {
         let t = {
@@ -1651,18 +1678,19 @@ impl Ui for HubUi {
                     self.emit(&s, "message.assistant", json!({"text": text}));
                 }
             }
+            AgentEvent::ProviderRetry { attempt, max, delay_ms } => {
+                let mut p = json!({"code":"provider_retry","attempt":attempt,"max":max,"delay_ms":delay_ms});
+                p["message"] = json!(healix_core::Lang::En.provider_retry(&p));
+                self.emit(&s, "notice", p);
+            }
             AgentEvent::TextReset => {
                 s.hub.drop_deltas(&self.session);
                 self.emit(&s, "message.reset", json!({}));
             }
             AgentEvent::ToolStarted { call_id, tool, summary, risk } => {
                 let activity = activity_of(&tool, &summary);
-                s.doing(&self.session, activity, &tool);
-                self.emit(
-                    &s,
-                    "tool.started",
-                    json!({"call_id": call_id, "tool": tool, "summary": summary, "risk": risk, "activity": activity}),
-                );
+                let payload = json!({"call_id": call_id, "tool": tool, "summary": summary, "risk": risk});
+                self.emit(&s, "tool.started", self.tool_progress(&s, &call_id, Some((activity, &tool)), payload));
             }
             AgentEvent::ToolOutput { call_id, chunk } => {
                 let room = {
@@ -1679,14 +1707,10 @@ impl Ui for HubUi {
             }
             AgentEvent::ToolFinished { call_id, tool, ok, preview, lines, brief, diff, duration_ms } => {
                 lock(&self.output).remove(&call_id);
-                s.doing(&self.session, "waiting_for_model", "");
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
-                self.emit(
-                    &s,
-                    kind,
-                    json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
-                        "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms}),
-                );
+                let payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
+                    "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms});
+                self.emit(&s, kind, self.tool_progress(&s, &call_id, None, payload));
             }
             AgentEvent::ApprovalPending { id, .. } => {
                 if let Ok(a) = s.approval(&id) {
@@ -1765,7 +1789,15 @@ impl Ui for HubUi {
             AgentEvent::Attached { path, note, code, detail } => {
                 self.emit(&s, "file.attached", json!({"path": path, "note": note, "code": code, "detail": detail}));
             }
-            AgentEvent::FileChanged { path } => s.file_changed(&self.session, &path),
+            AgentEvent::FileChanged { path } => {
+                {
+                    let mut files = lock(&self.files);
+                    if files.len() < 1000 && files.insert(path.clone()) {
+                        lock(&s.activity).entry(self.session.clone()).or_default().changed_files = Some(files.len());
+                    }
+                }
+                s.file_changed(&self.session, &path);
+            }
             AgentEvent::StepsChanged => s.tell_steps(&self.session, Some(&self.task)),
             AgentEvent::Agent { status } => self.emit(&s, "agent.updated", json!(status)),
         }
@@ -1830,6 +1862,45 @@ mod tests {
     use crate::server::{CreateSession, Options};
     use healix_core::{Config, Paths};
     use healix_storage::Db;
+
+    #[tokio::test]
+    async fn a_sibling_tool_is_still_active_after_a_call_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        s.set_state(&session, "running").unwrap();
+        for name in ["read", "glob"] {
+            ui.event(AgentEvent::ToolStarted {
+                call_id: name.into(),
+                tool: name.into(),
+                summary: String::new(),
+                risk: "R0".into(),
+            });
+            ui.event(AgentEvent::FileChanged { path: "one.rs".into() });
+        }
+        ui.event(AgentEvent::ToolFinished {
+            call_id: "glob".into(),
+            tool: "glob".into(),
+            ok: true,
+            preview: String::new(),
+            lines: 0,
+            brief: String::new(),
+            diff: false,
+            duration_ms: 0,
+        });
+        let row = s.summary(&s.rt.sessions.get(&session).unwrap()).unwrap();
+        assert_eq!(row["tool"], "read");
+        assert_eq!(row["tools_running"], 1);
+        assert_eq!(row["changed_files"], 1);
+        s.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_dispatch_snapshot_cannot_revive_cancelled_or_paused_work() {

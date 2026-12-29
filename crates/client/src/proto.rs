@@ -68,6 +68,21 @@ fn one() -> u32 {
     1
 }
 
+/// Update the current session from a tool event. Older servers report
+/// only the tool that just ended.
+pub fn tool_progress(session: &mut Value, started: bool, payload: &Value) {
+    if payload["active_tool"].is_string() {
+        session["tool"] = payload["active_tool"].clone();
+        session["activity"] = payload["activity"].clone();
+        session["tools_running"] = payload["tools_running"].clone();
+        session["changed_files"] = payload["changed_files"].clone();
+    } else {
+        session["tool"] = if started { payload["tool"].clone() } else { json!("") };
+        session["activity"] = if started { payload["activity"].clone() } else { json!("waiting_for_model") };
+        session["tools_running"] = Value::Null;
+    }
+}
+
 /// Which events a subscription delivers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

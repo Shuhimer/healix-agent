@@ -1595,6 +1595,9 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Wait { id, timeout } => {
             let v = wait_task(link, &id, timeout).await?;
+            if !out.json && v["pending_save"] == true {
+                eprintln!("{}", view::yellow(&out.lang.t("progress.pending_save")));
+            }
             if !out.json
                 && let Some(left) = out.lang.left_over(&v)
             {

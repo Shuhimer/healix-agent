@@ -28,6 +28,17 @@ record a failed session. Explicit session creation works without a model.
 
 ## Sessions
 
+During work, chat shows active tools and how many distinct files the agent
+reported editing this attempt (up to 1,000). Parallel calls stay visible
+until the last one ends. Use `/session` for the session cost including
+subagents and `/changes` to inspect edits. Shell changes may escape the
+count. The count resets on a new attempt or server restart.
+
+If the provider schedules a retry, chat shows the attempt and delay.
+If a result is waiting for database storage, keep the server running,
+check disk space and use `healix task show ID` before repeating work.
+A successful command may already have changed files.
+
 Run `healix` in the directory where you want to work. The opening message
 says whether you are connected to the local daemon or running standalone.
 If the daemon has work running or waiting for an answer in this directory,
