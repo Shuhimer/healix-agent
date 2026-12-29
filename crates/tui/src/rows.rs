@@ -526,9 +526,7 @@ pub fn cell(h: &Host, kind: Kind, v: &Value, key: &str) -> (String, Tone) {
         },
         "sessions" if h.fresh == Fresh::Unknown => dim("-".into()),
         "sessions" => {
-            let active = h.count(Kind::Session, |s| {
-                !matches!(str(s, "state"), "idle" | "stopped" | "archived" | "failed" | "created")
-            });
+            let active = h.count(Kind::Session, active_session);
             plain(format!("{active}/{}", h.count(Kind::Session, |_| true)))
         }
         "tasks" if kind == Kind::Host => {
@@ -740,9 +738,7 @@ pub fn build(hosts: &[Host], q: &Query) -> Vec<Line> {
                 add(&mut out, i, h, Kind::Task, &|v| {
                     matches!(str(v, "state"), "failed" | "interrupted") && v["acknowledged"] != true && recent(v)
                 });
-                add(&mut out, i, h, Kind::Session, &|v| {
-                    !matches!(str(v, "state"), "idle" | "stopped" | "archived" | "created" | "failed")
-                });
+                add(&mut out, i, h, Kind::Session, &active_session);
                 if h.profile.enabled
                     && matches!(h.state, LinkState::Failed { .. } | LinkState::Reconnecting { .. })
                     && q.filter.matches(h, Kind::Host, &json!({"name": h.name()}))
@@ -782,6 +778,13 @@ pub fn build(hosts: &[Host], q: &Query) -> Vec<Line> {
 pub fn distinct(hosts: &[Host], chosen: impl Fn(&Host) -> bool) -> Vec<bool> {
     let mut seen: HashSet<&str> = HashSet::new();
     hosts.iter().map(|h| chosen(h) && (h.server.is_empty() || seen.insert(&h.server))).collect()
+}
+
+/// A prompt can finish before its background work does.
+fn active_session(v: &Value) -> bool {
+    !matches!(str(v, "state"), "idle" | "stopped" | "archived" | "created" | "failed")
+        || v["agents"].as_u64().unwrap_or_default() > 0
+        || v["processes"].as_u64().unwrap_or_default() > 0
 }
 
 fn recent(v: &Value) -> bool {

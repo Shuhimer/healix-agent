@@ -978,3 +978,52 @@ fn reconnect_fills_history_without_replaying_changes_over_the_snapshot() {
     ui.update("local", history(&[1]));
     assert_eq!(ui.hosts[0].events.len(), 1);
 }
+
+#[test]
+fn a_nested_agents_work_opens_the_owning_session_with_control_intact() {
+    let mut ui = ui(&["local"]);
+    let mut owner = session("root", "owner", "running");
+    owner["controller"] = json!("Alice");
+    live(
+        &mut ui,
+        "local",
+        "srv",
+        json!({
+            "sessions":[owner],
+            "agents":[
+                {"id":"child","parent":"root","session":"first","state":"running"},
+                {"id":"grandchild","parent":"first","session":"second","state":"running"}
+            ],
+            "tasks":[{"id":"work","session":"second","state":"running"}]
+        }),
+    );
+    let effects = press(&mut ui, "4 o");
+    let (target, mode) = attached(&effects).unwrap();
+    assert_eq!(target.id, "root");
+    assert_eq!(mode, Mode::ReadOnly);
+    for keys in ["0 home enter", "0 end enter"] {
+        assert!(attached(&press(&mut ui, keys)).is_none());
+        assert!(shot(&mut ui, 100, 30).contains("Alice controls this session."));
+        let effects = press(&mut ui, "enter");
+        let (target, mode) = attached(&effects).unwrap();
+        assert_eq!(target.id, "root");
+        assert_eq!(mode, Mode::ReadOnly);
+    }
+}
+
+#[test]
+fn the_overview_keeps_owners_of_running_agents_and_processes_visible() {
+    let mut ui = ui(&["local"]);
+    let mut agent = session("owner", "owner", "idle");
+    agent["agents"] = json!(1);
+    let mut process = session("build", "build", "idle");
+    process["processes"] = json!(1);
+    let mut scheduled = session("later", "later", "idle");
+    scheduled["tasks"] = json!(1);
+    scheduled["tasks_queued"] = json!(1);
+    live(&mut ui, "local", "srv", json!({"sessions":[agent,process,scheduled]}));
+    assert_eq!(ui.view, View::Overview);
+    let mut ids: Vec<_> = ui.lines.iter().map(|l| l.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["build", "owner"]);
+}
