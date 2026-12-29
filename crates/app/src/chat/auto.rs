@@ -57,10 +57,12 @@ impl Chat<'_> {
             text.push('\n');
             text.push_str(&self.t(if rows.is_empty() { "browser.autoEmpty" } else { "browser.autoRecent" }));
             for row in rows.iter().take(20) {
-                let key = match row["reason"].as_str() {
-                    Some(v @ ("write" | "edit" | "cargo" | "npm" | "outside_scope" | "scope_changed" | "used")) => v,
-                    _ => "unknown",
-                };
+                let key = row["reason"]
+                    .as_str()
+                    .filter(|r| {
+                        matches!(*r, "write" | "edit" | "cargo" | "npm" | "outside_scope" | "scope_changed" | "used")
+                    })
+                    .unwrap_or("unknown");
                 text.push_str(&format!(
                     "\n{} · {}",
                     identity(row["at"].as_str().unwrap_or("—")),
