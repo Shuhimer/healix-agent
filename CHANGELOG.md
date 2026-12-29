@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Pin browser tabs and view up to four sessions together. Review each
+  session's file changes and request Git status for its working tree.
+
 - Review the current auto-approval scope and recent decisions with
   `/permissions` in chat or the web. Dashboard session details show the scope.
 

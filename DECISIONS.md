@@ -97,3 +97,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0088 | [Recover a prompt after a missing receipt](docs/adr/0088-recovering-prompts.md) |
 | 0089 | [Choose how to send a prompt during work](docs/adr/0089-choices-while-busy.md) |
 | 0090 | [Review temporary approval without replaying consent](docs/adr/0090-auto-approval-history.md) |
+| 0092 | [Show up to four sessions on one browser page](docs/adr/0092-web-workspace.md) |
