@@ -97,23 +97,26 @@ impl Chat<'_> {
             let mut p = json!({"session": self.id, "prompt": prompt});
             self.add_pictures(&mut p, prompt);
             self.add_typed(&mut p, prompt);
-            p
+            (self.submission(format!("/plan {prompt}")), p)
         });
         let told = dim(&self.t("chat.plan.begun"));
         let (link, tx, me, lang) = (self.link.clone(), self.tx.clone(), self.id.clone(), self.app.lang);
         tokio::spawn(async move {
-            let work = async {
-                let v = link.act("session.update", json!({"session": me, "planning": true})).await?;
-                let _ = tx.send(Msg::Refresh(v));
-                let _ = tx.send(Msg::Print(told));
-                // Only now: otherwise it would run with what was permitted.
-                if let Some(p) = task {
-                    link.act("task.submit", p).await?;
+            let v = match link.act_now("session.update", json!({"session": me, "planning": true})).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some((delivery, _)) = task {
+                        return delivery.failed(e.into());
+                    }
+                    let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
+                    return;
                 }
-                Ok::<_, healix_client::RpcError>(())
             };
-            if let Err(e) = work.await {
-                let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
+            let _ = tx.send(Msg::Refresh(v));
+            let _ = tx.send(Msg::Print(told));
+            // Only now: otherwise it would run with what was permitted.
+            if let Some((delivery, p)) = task {
+                delivery.deliver(&link, p).await;
             }
         });
     }

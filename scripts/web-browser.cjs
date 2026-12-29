@@ -270,6 +270,7 @@ async function exercise() {
     // Observe the original browser's live socket so we can close it mid-approval.
     await page.addInitScript(() => {
       window.submits = 0;
+      window.receipts = [];
       window.streamed = 0;
       window.decisions = 0;
       window.subscriptions = 0;
@@ -279,7 +280,12 @@ async function exercise() {
           super(...args);
           window.connection = this;
           this.subscriptions = new Set();
-          this.addEventListener("message", ({ data }) => {
+          this.addEventListener("message", event => {
+            const { data } = event;
+            if (this.discard && JSON.parse(data).id === this.discard) {
+              event.stopImmediatePropagation();
+              this.close();
+            }
             if (JSON.parse(data).params?.event?.kind === "message.delta") window.streamed++;
           });
         }
@@ -289,6 +295,10 @@ async function exercise() {
             window.submits++;
             const fault = window.submitFault;
             window.submitFault = "";
+            if (fault === "accepted") {
+              this.discard = JSON.parse(data).id;
+              window.expectedReceipt = "tsk_" + params.request_id.replace(/^req_/, "");
+            }
             if (fault === "drop") return this.close();
             if (fault === "reject") {
               const { id } = JSON.parse(data);
@@ -298,6 +308,7 @@ async function exercise() {
               }));
             }
           }
+          if (method === "task.get") window.receipts.push(params.id);
           if (method === "approval.resolve") window.decisions++;
           if (method === "event.subscribe") {
             window.subscriptions++;
@@ -496,7 +507,13 @@ async function exercise() {
     assert.equal(await promptBox.inputValue(), "한글");
     assert.equal(await page.evaluate(() => window.submits), initial + 2);
     assert.ok(await page.locator("#notice").isVisible());
+    const prior = await page.evaluate(() => (window.submitFault = "accepted", window.subscriptions));
     await send(prompt);
+    await page.waitForFunction(n => window.subscriptions > n, prior);
+    await ready();
+    assert.ok(await page.evaluate(() => window.receipts.includes(window.expectedReceipt)), "missing read-only receipt check");
+    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+    assert.equal(await page.evaluate(() => window.submits), initial + 3);
     await show(answer);
     await state(active.id, prompt);
     await until(() => screen.includes(answer), "web reply in the terminal");

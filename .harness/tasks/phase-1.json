@@ -2951,5 +2951,44 @@
     "evidence": [
       "The regression tests found a missing filtered page after 5,001 idle sessions, an unknown CLI flag and a legacy array from the SDK despite advertised paging."
     ]
+  },
+  {
+    "id": "A-52",
+    "title": "Recover a draft after a lost task receipt",
+    "description": "Let a person recover rejected input and reconcile uncertain delivery with a read.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-50"
+    ],
+    "acceptance": [
+      "Recover text and pictures without replacing newer input or entering a question",
+      "Require an exact receipt after reconnect and never resubmit automatically"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/person.rs::a_refused_prompt_returns_to_the_editor",
+      "crates/app/tests/person.rs::a_refused_picture_is_still_attached_on_retry",
+      "crates/app/tests/person.rs::a_late_refusal_never_replaces_new_input",
+      "crates/app/tests/person.rs::a_refused_command_keeps_its_original_mode"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "crates/app/src/chat/delivery.rs",
+      "crates/app/src/admission.rs",
+      "web/app.js",
+      "web/wire.js",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "In-memory drafts do not survive a restart or page reload. A late database write may remain uncertain."
+    ],
+    "evidence": [
+      "Before the change, rejected text and picture prompts left the editor empty and the browser never checked an accepted task after losing its response."
+    ]
   }
 ]

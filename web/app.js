@@ -963,7 +963,6 @@ function pane(sid, summary, watch = false) {
       without_steps: true,
     });
     if (key !== epoch) return;
-    if (delivery.uncertain) notice(t("unknown"));
     current = a.session;
     control = a.mode === "interactive";
     observe = !control;
@@ -986,6 +985,8 @@ function pane(sid, summary, watch = false) {
       socket.socket.close();
       throw error;
     }
+    if (key !== epoch) return;
+    if (delivery.uncertain) await checkReceipt(socket, delivery);
     if (key !== epoch) return;
     attached = true;
     drawChoice();
@@ -1074,17 +1075,47 @@ function pane(sid, summary, watch = false) {
     if (await commands.submit(prompt)) return;
     if (key === epoch && canAct() && !$("send").disabled && draft.value.trim() === prompt) await send(prompt);
   });
+  function received(attempt, row) {
+    if (row?.id !== attempt.task || row.session !== attempt.session) return false;
+    if (attempt === delivery) {
+      attempt.uncertain = false;
+      if (draft.value === attempt.input) draft.value = "";
+      attempt.input = "";
+    }
+    return true;
+  }
+
+  // A missing row can race a delayed write. Only a positive match is a receipt.
+  async function checkReceipt(socket, attempt) {
+    const key = epoch;
+    const row = await socket.call("task.get", { id: attempt.task }).catch(() => null);
+    if (key !== epoch || socket !== link || attempt !== delivery) return;
+    notice(received(attempt, row) ? t("received") : t("unknown") + " " + attempt.task);
+  }
+
   async function send(prompt) {
-    const attempt = (delivery = { pending: true });
+    if (delivery.uncertain && delivery.input.trim() === draft.value.trim() && !confirm(t("duplicate"))) return false;
+    const request = crypto.randomUUID();
+    const attempt = (delivery = { pending: true, input: draft.value, session: sid, task: "tsk_" + request });
+    const socket = link;
     notice();
     sync();
     draft.focus();
     try {
-      await link.submit({ session: sid, prompt, join: active && hello.capabilities.includes("tasks.join") });
-      if (attempt === delivery) draft.value = "";
+      const row = await socket.submit(
+        { session: sid, prompt, join: active && hello.capabilities.includes("tasks.join") },
+        request,
+      );
+      if (!received(attempt, row)) throw new Error();
     } catch (err) {
-      attempt.uncertain = !online;
-      throw err;
+      if (err.refused) {
+        attempt.input = "";
+        if (attempt === delivery) notice(err.message || t("unknown"));
+      } else {
+        attempt.uncertain = true;
+        if (online && socket === link) await checkReceipt(socket, attempt);
+      }
+      return false;
     } finally {
       attempt.pending = false;
       if (attempt === delivery) sync();
