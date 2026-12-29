@@ -1,6 +1,6 @@
 # 0008. Clients come and go, the daemon stays
 
-Status: accepted
+Status: accepted. Updated by [ADR 79](0079-a-new-daemon-after-an-update.md) for the time after an update.
 
 ## Situation
 

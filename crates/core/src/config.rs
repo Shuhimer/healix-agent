@@ -278,7 +278,7 @@ pub struct SessionPreset {
     pub priority: Priority,
     pub max_steps: Option<u32>,
     pub max_turn_secs: Option<u64>,
-    /// Total tokens the session may ever use.
+    /// Total tokens the session may ever use, also those of failed attempts that the service charged for.
     pub token_budget: Option<u64>,
     /// Notify through the configured channels when a background task ends.
     pub notify: bool,
@@ -447,6 +447,8 @@ pub struct ProviderConfig {
     /// Whether the models take images. Unless set: yes for `openai` and
     /// `anthropic`, no for `openai_compatible`, where nobody can know.
     pub supports_images: Option<bool>,
+    /// Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`.
+    pub reports_cost_usd: Option<bool>,
     /// Name of the output limit field for `openai_compatible`; some servers
     /// want `max_completion_tokens`.
     pub max_tokens_field: String,
@@ -477,6 +479,7 @@ defaults!(ProviderConfig {
     supports_tools: true,
     supports_streaming: true,
     supports_images: None,
+    reports_cost_usd: None,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),
     request_timeout_secs: 600,
@@ -488,6 +491,16 @@ defaults!(ProviderConfig {
 impl ProviderConfig {
     pub fn images(&self) -> bool {
         self.supports_images.unwrap_or(self.kind != ProviderKind::OpenaiCompatible)
+    }
+    /// Whether a cost that the service names is in US dollars. Nothing in an
+    /// answer says so, and it is never guessed.
+    pub fn costs_in_usd(&self) -> bool {
+        self.reports_cost_usd.unwrap_or_else(|| {
+            url::Url::parse(self.address()).is_ok_and(|u| {
+                let ours = |h: &str| h == "openrouter.ai" || h.ends_with(".openrouter.ai");
+                u.scheme() == "https" && u.host_str().is_some_and(ours)
+            })
+        })
     }
     pub fn address(&self) -> &str {
         match self.kind {
@@ -1064,7 +1077,7 @@ pub fn migrate(doc: &mut toml::Table) -> Result<bool, ConfigError> {
 }
 
 /// Updates of an installation with npm.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
     /// `ask`: say that there is a new version and ask whether to install it.
@@ -1073,6 +1086,14 @@ pub struct UpdateConfig {
     pub mode: UpdateMode,
     /// Never install an older version than this. `minimumVersion` sets it too.
     pub minimum_version: String,
+    /// Replace a daemon of an older version when nothing is in progress in it.
+    /// Not with `mode` `off`.
+    pub replace_daemon: bool,
+}
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { mode: UpdateMode::default(), minimum_version: String::new(), replace_daemon: true }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1162,6 +1183,9 @@ impl Config {
                 && let Err(e) = secret::validate_key(k)
             {
                 bad(format!("providers.{name}.api_key: {e}"));
+            }
+            if p.kind == ProviderKind::Anthropic && p.reports_cost_usd == Some(true) {
+                bad(format!("providers.{name}.reports_cost_usd: not for the kind anthropic"));
             }
         }
         if self.prices.values().any(|price| !price.valid()) {
@@ -1272,6 +1296,12 @@ impl Config {
         out
     }
 
+    /// All that the settings say, to look for variables in it. It can contain
+    /// secrets, so it is for nobody to read.
+    pub fn text(&self) -> String {
+        format!("{} {}", serde_json::json!(self), serde_json::json!(self.shared))
+    }
+
     /// Environment variables that hold credentials for this program.
     pub fn secret_env_names(&self) -> Vec<String> {
         self.secrets().into_iter().filter_map(secret::env_var).map(String::from).collect()
@@ -1362,6 +1392,39 @@ mod tests {
 
     fn parse(s: &str) -> Result<Config, ConfigError> {
         Config::parse_toml(s, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn the_currency_of_a_cost_is_known_or_told() {
+        let of = |kind, url: &str, told| ProviderConfig {
+            kind,
+            base_url: url.into(),
+            reports_cost_usd: told,
+            ..Default::default()
+        };
+        let chat = ProviderKind::OpenaiCompatible;
+        for url in ["https://openrouter.ai/api/v1", "https://OpenRouter.ai/api/v1/", "https://eu.openrouter.ai/api/v1"]
+        {
+            assert!(of(chat, url, None).costs_in_usd(), "{url}");
+            assert!(of(ProviderKind::Openai, url, None).costs_in_usd(), "{url}");
+            assert!(!of(chat, url, Some(false)).costs_in_usd(), "{url}");
+        }
+        for url in [
+            "http://openrouter.ai/api/v1",
+            "https://notopenrouter.ai/v1",
+            "https://openrouter.ai.example.com/v1",
+            "https://openrouter.ai@example.com/v1",
+            "https://example.com/openrouter.ai",
+            "http://localhost:8000/v1",
+            "",
+        ] {
+            assert!(!of(chat, url, None).costs_in_usd(), "{url}");
+            assert!(of(chat, url, Some(true)).costs_in_usd(), "{url}");
+        }
+        assert!(!of(ProviderKind::Openai, "", None).costs_in_usd());
+        let mut c = Config::default();
+        c.providers.insert("a".into(), of(ProviderKind::Anthropic, "", Some(true)));
+        assert!(c.validate().iter().any(|p| p.contains("reports_cost_usd")), "{:?}", c.validate());
     }
 
     #[test]

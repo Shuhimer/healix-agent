@@ -286,6 +286,17 @@ impl Mcp {
         }
     }
 
+    /// What the servers of this directory say that a person has allowed.
+    pub(crate) fn text(rt: &Runtime, workspace: &Path) -> Result<String> {
+        // Nothing is read where nobody has.
+        let any = format!("{}*", answer_key(workspace, ""));
+        if rt.db.count("SELECT count(*) FROM kv WHERE key GLOB ?1", [any])? == 0 {
+            return Ok(String::new());
+        }
+        let all = Self::proposed(rt, workspace).0.into_iter().filter(|(_, answer)| *answer == Some(true));
+        Ok(all.map(|(e, _)| e.raw.to_string()).collect())
+    }
+
     /// Bring the servers in line with the settings and with what the project
     /// proposes and a person allowed.
     fn sync(&self, rt: &Runtime, workspace: &Path) {

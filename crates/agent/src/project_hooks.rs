@@ -359,6 +359,13 @@ fn answered(db: &Db, workspace: &Path) -> Result<Option<Answer>> {
     Ok(v.map(|v| serde_json::from_str(&v)).transpose()?)
 }
 
+/// What the hooks of this directory say, if a person has allowed any.
+pub(crate) fn text(db: &Db, workspace: &Path) -> Result<String> {
+    let yes = answered(db, workspace)?.is_some_and(|a| a.allow);
+    let hooks = if yes { load(workspace).hooks } else { vec![] };
+    Ok(hooks.iter().map(|h| json!(h.group).to_string()).collect())
+}
+
 /// Whether somebody has decided again since then.
 pub(crate) fn decided_since(db: &Db, workspace: &Path, since: &str) -> bool {
     // Which decision is meant is not known while nothing can be read.
@@ -370,7 +377,7 @@ pub(crate) fn decided_since(db: &Db, workspace: &Path, since: &str) -> bool {
 pub(crate) fn touches(db: &Db, workspace: &Path, a: &Assessment) -> bool {
     let command = !a.commands.is_empty() || a.script.is_some();
     let named = a.mentions.iter().filter(|_| command && a.risk > Risk::R1);
-    let mut changed = a.writes.iter().chain(named).map(|p| normalize(p)).peekable();
+    let mut changed = a.writes.iter().chain(named).flat_map(|p| crate::rules::with_streams(p)).peekable();
     if changed.peek().is_none() {
         return false;
     }

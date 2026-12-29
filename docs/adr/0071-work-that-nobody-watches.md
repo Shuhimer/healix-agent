@@ -21,7 +21,8 @@ have helped it on:
 only options are `-p` and `-v`. A path that goes up again behind a directory (`a/../b`) stays R3, because `-p` makes `a`
 too. Its directories count as files that are written, so the policy asks about what is
 outside the workspace, also by a link, about `.git` and about protected files. Behind another program (`nice mkdir`),
-in PowerShell and in `cmd` it stays R3. The principle of [ADR 59](0059-how-commands-are-classed.md) stays. A class
+in PowerShell and in `cmd` it stays R3 (amended: [ADR 78](0078-making-and-removing-files-on-windows.md) lists the forms there that are R2, and
+which paths are certain on Windows). The principle of [ADR 59](0059-how-commands-are-classed.md) stays. A class
 that an operator gave to `mkdir` counts instead of all this.
 
 **So is making an empty file** (added later). `touch` follows the same rules, with `-c` as its only option. With a time of

@@ -151,6 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bill_and_an_estimate_are_told_apart() {
+        let show = |lang, cost: Value| {
+            let s = show(lang, 80, &json!({"usage": {"total": 1, "window": 10, "parts": []}, "cost": cost}));
+            s.lines().last().unwrap().to_string()
+        };
+        let cost = |all: f64, estimated: Value| json!({"amounts": {"USD": all}, "unknown": 0, "unpriced": 0, "reported": 1, "estimated": estimated});
+        let s = show(Lang::En, cost(6.72e-6, json!({})));
+        assert!(s.contains("Cost  USD 0.00000672") && !s.contains("estimate"), "{s}");
+        let s = show(Lang::Ko, cost(1.5, json!({"USD": 1.0})));
+        assert!(s.contains("비용  USD 1.500000 (예상 USD 1.000000 포함)"), "{s}");
+        // A daemon before 0.1.7.
+        let s = show(Lang::Ko, json!({"amounts": {"USD": 1.0}, "unknown": 0, "unpriced": 0}));
+        assert!(s.contains("비용  USD 1.000000 (예상)"), "{s}");
+    }
+
+    #[test]
     fn an_older_daemon_and_a_full_window_are_shown_too() {
         let old = json!({"messages": 2, "compacted": false, "estimated_tokens": 25, "context_window": 128_000});
         let s = show(Lang::Ko, 80, &old);

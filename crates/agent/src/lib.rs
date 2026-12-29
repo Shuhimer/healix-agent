@@ -11,6 +11,7 @@ pub mod custom;
 mod ending;
 pub mod external;
 pub mod find;
+pub mod gate;
 pub mod grants;
 mod hook_files;
 pub mod hooks;

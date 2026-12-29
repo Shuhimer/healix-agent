@@ -493,6 +493,9 @@ pub enum DaemonCmd {
     /// End running tasks in a resumable state and stop
     Stop,
     Restart,
+    /// Put this version in the place of an older daemon if nothing is in progress in it. After an update
+    #[command(hide = true)]
+    Replace,
     /// Exit status: 0 healthy or not checked yet, 1 not healthy (for example safe mode), 4 not running
     Status {
         /// Only ask whether the daemon answers, in whatever condition; for liveness probes
@@ -507,6 +510,9 @@ pub enum DaemonCmd {
         /// Answer clients but run no tasks, monitors or schedules
         #[arg(long)]
         safe_mode: bool,
+        /// Started in the background by the program itself
+        #[arg(long, hide = true)]
+        detached: bool,
     },
 }
 

@@ -90,6 +90,9 @@ impl Pool {
         });
         true
     }
+    fn is_empty(&self) -> bool {
+        self.places.available_permits() == WAITING
+    }
     async fn empty(&self) {
         let _ = self.places.acquire_many(WAITING as u32).await;
     }
@@ -559,6 +562,56 @@ impl Runtime {
         let same = |p: &HookGroup| json!(p.hooks[0]) == json!(h);
         let now = self.proposed(workspace, event, cancel).await;
         now.is_some_and(|(p, _)| p.hooks.iter().any(|p| p.allowed && p.event == event && same(&p.group)))
+    }
+
+    /// All that the settings, the servers and what a person has allowed in
+    /// projects say, to look for variables in it. For nobody to read. None if
+    /// the directories do not answer within this time.
+    pub async fn says(self: &std::sync::Arc<Self>, limit: Duration) -> Result<Option<String>> {
+        let until = tokio::time::Instant::now() + limit;
+        let now = self.external.current();
+        let mut all = format!("{} {} {}", self.config.text(), json!(now.mcp), json!(now.a2a));
+        for r in self.db.rows("SELECT DISTINCT workspace FROM sessions WHERE workspace<>''", [])? {
+            let dir = std::path::PathBuf::from(r["workspace"].as_str().unwrap_or(""));
+            let (rt, at) = (self.clone(), dir.clone());
+            let read = move || anyhow::Ok(crate::mcp::Mcp::text(&rt, &at)? + &crate::project_hooks::text(&rt.db, &at)?);
+            let left = until.saturating_duration_since(tokio::time::Instant::now()).min(crate::aside::LIMIT);
+            let text = crate::aside::aside(left, "surroundings", &dir, read).await;
+            let Some(text) = text else {
+                tracing::warn!("{} does not answer", dir.display());
+                return Ok(None);
+            };
+            all += &text?;
+        }
+        Ok(Some(all))
+    }
+
+    /// Put the notes that wait for the next request of these sessions into their
+    /// conversations, because this process ends. Nothing may run in them.
+    pub fn keep_notes(&self, sessions: &[std::sync::Arc<Session>]) -> Result<()> {
+        for s in sessions {
+            let notes = std::mem::take(&mut s.live().inbox);
+            if notes.is_empty() {
+                continue;
+            }
+            let there = self.db.count("SELECT count(*) FROM sessions WHERE id=?1", [&s.id]);
+            // One message, however many there are.
+            let text = healix_providers::Message::notice(&redact(&notes.join("\n")));
+            // After a turn that failed, calls can be without results, and
+            // nothing may stand between them.
+            let add = || self.sessions.repair(&s.id).and_then(|_| self.sessions.append_aside(&s.id, &text));
+            let kept = there.and_then(|n| if n > 0 { add() } else { Ok(0) });
+            if let Err(e) = kept {
+                s.live().inbox.splice(0..0, notes);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether hooks run beside the work, or wait for that.
+    pub fn hooks_running(&self) -> bool {
+        !self.beside.aside.is_empty() || !self.beside.news.is_empty()
     }
 
     /// Tell hooks of something that has happened. Nothing waits for them, and

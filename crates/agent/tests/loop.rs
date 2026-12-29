@@ -974,3 +974,173 @@ async fn the_record_of_the_state_says_the_same_once() {
     assert!(changes[0] == "write first" && changes.last().unwrap() == "edit d (200 times)", "{changes:?}");
     assert_eq!(section("Operations that failed").len(), 4);
 }
+
+/// Requests, those with a reported amount, that amount and those that are left
+/// for an estimate, by model.
+fn paid(e: &Env, id: &str) -> Vec<(String, i64, i64, i64, i64)> {
+    let sql =
+        "SELECT model,requests,reported,reported_picousd,metered FROM usage_daily WHERE session_id=?1 ORDER BY model";
+    let rows = e.rt.db.rows(sql, [id]).unwrap();
+    let n = |v: &Value, k: &str| v[k].as_i64().unwrap();
+    rows.iter()
+        .map(|r| {
+            let model = r["model"].as_str().unwrap().to_string();
+            (model, n(r, "requests"), n(r, "reported"), n(r, "reported_picousd"), n(r, "metered"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_attempt_that_a_service_charges_for_counts_once() {
+    let usage = |pico: u64| json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": pico});
+    // Fails twice at a price, then answers.
+    let retried = json!([{"error": "rate_limit", "error_times": 2, "text": "ok", "usage": usage(7)}]);
+    let e = env(retried, Approval::Deny);
+    let (s, o) = e.go("go").await;
+    assert_eq!((o.text.as_str(), o.input_tokens), ("ok", 10), "the turn is about its answer");
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 3, 3, 21, 0)]);
+
+    // No model answers: what was paid is there all the same.
+    let e = env(json!([{"error": "auth", "usage": usage(7)}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    assert!(e.rt.run_turn(&s, "go", e.ui.clone(), &CancellationToken::new()).await.is_err());
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 1, 1, 7, 0)]);
+
+    // Another service takes over, which says nothing about its price.
+    let e = env_with(json!([{"error": "auth", "usage": usage(7)}]), Approval::Deny, |c| {
+        let other = healix_core::config::ProviderConfig { script: None, ..c.providers["mock"].clone() };
+        c.providers.insert("b".into(), other);
+        c.model.fallback = vec!["b/other".into()];
+    });
+    let (s, o) = e.go("go").await;
+    assert_eq!(o.stop, StopKind::Completed);
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 1, 1, 7, 0), ("mock/other".to_string(), 1, 0, 0, 1)]);
+
+    // Free is an amount, and an amount needs no tokens.
+    let e = env(
+        json!([{"text": "ok", "usage": {"input": 0, "output": 0, "cached": 0, "cost_picousd": 0}}]),
+        Approval::Deny,
+    );
+    let (s, _) = e.go("go").await;
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 1, 1, 0, 0)]);
+}
+
+/// Stops the turn when an attempt has failed.
+struct Stops(CancellationToken);
+#[async_trait]
+impl Ui for Stops {
+    fn event(&self, e: AgentEvent) {
+        if let AgentEvent::TextReset = e {
+            self.0.cancel();
+        }
+    }
+    async fn approve(&self, _: &ApprovalRequest) -> Approval {
+        Approval::Deny
+    }
+    async fn ask(&self, _: &str, _: &[String]) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_turn_has_cost_what_its_attempts_cost() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 9});
+    let e = env(json!([{"error": "unavailable", "usage": usage}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let token = CancellationToken::new();
+    let o = e.rt.run_turn(&s, "go", Arc::new(Stops(token.clone())), &token).await.unwrap();
+    assert_eq!(o.stop, StopKind::Cancelled);
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 1, 1, 9, 0)]);
+}
+
+#[tokio::test]
+async fn titles_and_summaries_count_what_they_cost() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    let e = env(json!([{"error": "rate_limit", "error_times": 1, "text": "words", "usage": usage}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    for n in 0..12 {
+        e.rt.sessions.append(&s.id, &Message::user(format!("go {n}"))).unwrap();
+        e.rt.sessions.append(&s.id, &Message::assistant("answer")).unwrap();
+    }
+    title::refresh(&e.rt, &s.id, &CancellationToken::new()).await.unwrap();
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 2, 2, 14, 0)], "one attempt failed");
+    context::compact(&e.rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 3, 3, 21, 0)]);
+}
+
+/// Wait for what is written beside the caller, less than the pause of 30
+/// seconds below.
+async fn paid_soon(e: &Env, id: &str, want: &[(String, i64, i64, i64, i64)]) {
+    for _ in 0..2000 {
+        if paid(e, id) == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{:?} and not {want:?}", paid(e, id));
+}
+
+/// A title has a minute, a report a minute and a half, and a session that
+/// another process took over is dropped at once.
+#[tokio::test]
+async fn who_gives_up_waiting_has_still_paid() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    // After the first attempt comes a pause of 30 seconds.
+    let e = env(json!([{"error": "rate_limit", "retry_after_secs": 30, "usage": usage}]), Approval::Deny);
+    let titled = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.sessions.append(&titled.id, &Message::user("go")).unwrap();
+    let once = [("mock/m".to_string(), 1, 1, 7, 0)];
+    let never = CancellationToken::new();
+    // It is known while the caller still waits, so who drops it loses nothing.
+    tokio::select! {
+        r = title::refresh(&e.rt, &titled.id, &never) => panic!("it did not wait: {r:?}"),
+        _ = paid_soon(&e, &titled.id, &once) => {}
+    }
+
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let (rt, t, ui) = (e.rt.clone(), s.clone(), e.ui.clone());
+    let turn = tokio::spawn(async move { rt.run_turn(&t, "go", ui, &CancellationToken::new()).await.map(|_| ()) });
+    paid_soon(&e, &s.id, &once).await;
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+    assert_eq!(paid(&e, &s.id), once);
+}
+
+#[tokio::test]
+async fn an_amount_that_cannot_be_recorded_changes_no_result() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    let script = json!([
+        {"system": "You name conversations", "error": "rate_limit", "error_times": 1, "text": "A title", "usage": usage},
+        {"error": "auth", "usage": usage}
+    ]);
+    let e = env(script, Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    for n in 0..12 {
+        e.rt.sessions.append(&s.id, &Message::user(format!("go {n}"))).unwrap();
+        e.rt.sessions.append(&s.id, &Message::assistant("answer")).unwrap();
+    }
+    e.rt.db.exec("ALTER TABLE usage_daily RENAME TO away", []).unwrap();
+    let c = CancellationToken::new();
+    assert!(title::refresh(&e.rt, &s.id, &c).await.unwrap());
+    assert_eq!(e.rt.sessions.get(&s.id).unwrap().title, "A title");
+    // No model answers, so the summary is an excerpt as always.
+    context::compact(&e.rt, &s, "default", Some(""), &c).await.unwrap().unwrap();
+    // What the turn fails with is what the service said.
+    let r = e.rt.run_turn(&s, "go", e.ui.clone(), &c).await;
+    assert!(format!("{:#}", r.unwrap_err()).contains("simulated"));
+}
+
+#[tokio::test]
+async fn attempts_that_were_paid_use_up_the_budget_of_a_session() {
+    for (cost, want) in [(json!(7), StopKind::TokenBudget), (Value::Null, StopKind::Completed)] {
+        let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": cost});
+        let e = env(json!([{"error": "auth", "error_times": 1, "text": "ok", "usage": usage}]), Approval::Deny);
+        let id = e.rt.create_session("chat", &e.ws()).unwrap().id.clone();
+        let mut settings = e.rt.sessions.get(&id).unwrap().settings;
+        settings.token_budget = Some(15);
+        e.rt.sessions.update_settings(&id, &settings).unwrap();
+        let s = e.rt.open(&e.rt.sessions.get(&id).unwrap()).unwrap();
+        assert!(e.rt.run_turn(&s, "go", e.ui.clone(), &CancellationToken::new()).await.is_err());
+        assert_eq!(e.turn(&s, "again").await.stop, want);
+    }
+}

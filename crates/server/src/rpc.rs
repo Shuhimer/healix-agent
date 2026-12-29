@@ -62,6 +62,7 @@ pub const CAPABILITIES: &[&str] = &[
     "grants",
     "grant_item",
     "session.export_pages",
+    "daemon.retire",
 ];
 
 /// About how much one page of an export has. More than one line of the
@@ -103,6 +104,7 @@ fn access(method: &str) -> Option<Access> {
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" => Read,
         "daemon.stop"
+        | "daemon.retire"
         | "session.create"
         | "session.auto_approve"
         | "session.update"
@@ -288,14 +290,18 @@ fn too_large(method: &str, size: usize) -> RpcError {
     e
 }
 
-struct Conn {
-    no: u64,
+pub(crate) struct Conn {
+    pub no: u64,
     client: String,
-    name: String,
-    user: String,
+    pub name: String,
+    pub user: String,
+    /// Of the account that the daemon runs as, as far as the system tells.
+    pub own: bool,
     role: Role,
     out: mpsc::Sender<String>,
     subs: Mutex<HashMap<String, CancellationToken>>,
+    /// What was asked about the surroundings of the client.
+    pub asked: Mutex<Option<crate::retire::Asked>>,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -476,11 +482,16 @@ impl Server {
             client: if client.is_empty() { healix_core::new_id("cli") } else { client },
             name: clean(&p["client"]["name"]),
             user: user.clone(),
+            own: peer.uid.map_or(cfg!(windows) && peer.pid.is_some(), healix_platform::sys::same_user),
             role,
             out,
             subs: Default::default(),
+            asked: Default::default(),
         };
         let mut conns = lock(&self.conns);
+        if self.rt.gate.is_closed() {
+            return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_being_replaced")));
+        }
         if conns.len() >= max_clients {
             return Err(RpcError::said(
                 code::BUSY,
@@ -510,7 +521,7 @@ impl Server {
             protocol: proto::PROTOCOL,
             server_id: self.server_id.clone(),
             instance_id: self.instance_id.clone(),
-            version: brand::VERSION.into(),
+            version: brand::version().into(),
             role: Role::Operator,
             capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
             hostname: self.rt.host.hostname.clone(),
@@ -557,6 +568,13 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
+        let Some(pass) = self.rt.gate.enter().await else {
+            return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_being_replaced")));
+        };
+        if method == "daemon.retire" {
+            // The answer is only true now, so there is nothing to keep of it.
+            return self.retire(conn, &pass, p).await.map_err(RpcError::from);
+        }
         // Authorization URLs and callbacks are single-use capabilities. Keep
         // them out of the durable request journal. The CLI never retries them.
         if method.starts_with("mcp.oauth.") || method == "session.auto_approve" {
@@ -1030,7 +1048,8 @@ impl Server {
     fn usage(&self) -> Result<Vec<Value>> {
         let mut rows=self.rt.db.rows(
             "SELECT day, model, sum(requests) requests, sum(input) input, sum(output) output, sum(cached) cached,
-             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated
+             sum(metered) metered, sum(fresh) fresh, sum(cache_read) cache_read, sum(cache_write) cache_write, sum(generated) generated,
+             sum(reported) reported, CAST(total(reported_picousd) AS INTEGER) reported_picousd
              FROM usage_daily GROUP BY day, model ORDER BY day DESC, model LIMIT 300",
             [],
         )?;
@@ -1049,7 +1068,8 @@ impl Server {
             "WITH RECURSIVE family(id) AS (
              VALUES(?1) UNION SELECT s.id FROM sessions s JOIN family f ON f.id=s.parent_id WHERE s.kind='subagent')
              SELECT model,sum(requests) requests,sum(metered) metered,sum(fresh) fresh,sum(cache_read) cache_read,
-             sum(cache_write) cache_write,sum(generated) generated FROM usage_daily
+             sum(cache_write) cache_write,sum(generated) generated,sum(reported) reported,
+             CAST(total(reported_picousd) AS INTEGER) reported_picousd FROM usage_daily
              WHERE session_id IN (SELECT id FROM family) GROUP BY model",
             [id],
         )? {
@@ -1087,11 +1107,7 @@ impl Server {
                 if self.mode != Mode::Daemon {
                     bail!(Said::new("e.this_is_not_a_daemon"));
                 }
-                let me = self.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    me.stop.cancel();
-                });
+                self.stop_soon();
                 json!({"stopping": true, "pid": std::process::id()})
             }
 
@@ -1846,6 +1862,8 @@ impl Server {
         if running.contains_key(&i.id) {
             open.live().inbox.push(text.into());
         } else {
+            // Calls of a turn that failed can still be without results.
+            self.rt.sessions.repair(&i.id)?;
             self.rt.sessions.append(&i.id, &healix_providers::Message::notice(text))?;
         }
         Ok(())

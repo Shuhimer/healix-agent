@@ -23,6 +23,14 @@ pub struct Word {
     /// Begins with `$HOME` or `$PWD` outside of quotes, so the shell takes the
     /// value apart if that has blanks or patterns.
     pub place: bool,
+    /// Stood in quotes as a whole. Only known of PowerShell, where such a word
+    /// is never the name of a parameter.
+    pub quoted: bool,
+    /// The first word of a command that gets what another one gives. Only known
+    /// of PowerShell, where this can say what the command acts on.
+    pub fed: bool,
+    /// As it was written, if `text` is not. Only known of `cmd`.
+    pub typed: Option<String>,
 }
 
 impl Word {
@@ -33,6 +41,15 @@ impl Word {
     /// Whether the program gets exactly this.
     pub fn certain(&self) -> bool {
         !(self.open || self.many || self.vars || self.glob || self.place)
+    }
+    /// The word as it was written, for whoever looks for a file. `cmd` leaves
+    /// the letters as they are, and in small ones a name can be another file.
+    pub fn as_written(&self) -> Word {
+        Word { text: self.written().into(), typed: None, ..self.clone() }
+    }
+    /// The word with the letters that were written.
+    pub fn written(&self) -> &str {
+        self.typed.as_deref().unwrap_or(&self.text)
     }
     /// `$?`, `$$` or `$#`, which are always a number.
     pub fn number(&self) -> bool {
@@ -46,7 +63,8 @@ pub struct Script {
     pub commands: Vec<Vec<Word>>,
     /// Files that are read with `<`, and the number of the command.
     pub inputs: Vec<(usize, Word)>,
-    /// Commands of a pipe. They run at the same time.
+    /// Commands of a pipe. They run at the same time. Of other shells all
+    /// commands of a line that has one.
     pub piped: Vec<usize>,
     /// A construct that prevents a low-risk classification.
     pub floor: Option<String>,
@@ -523,7 +541,9 @@ pub fn read_powershell(script: &str) -> Result<Vec<Vec<Word>>, char> {
         let r = r#"^\{\s*\$_\.\w+\s+-\w+\s+(?:'[^'\u2018-\u201f]*'|"[^"$`\u2018-\u201f]*"|[\w.]+)\s*\}"#;
         regex::Regex::new(r).expect("static")
     });
-    let mut out = vec![vec![]];
+    let mut out: Vec<Vec<Word>> = vec![vec![]];
+    // Whether a pipe stands before the command that is being read.
+    let mut fed = vec![false];
     let mut word: Option<String> = None;
     if script.len() > MAX_LINE {
         return Err('…');
@@ -545,7 +565,10 @@ pub fn read_powershell(script: &str) -> Result<Vec<Vec<Word>>, char> {
             ' ' | '\t' => done(&mut out, &mut word),
             '|' | ';' | '\n' | '\r' => {
                 done(&mut out, &mut word);
+                // A pipe can also stand at the end or the beginning of a line.
+                let goes_on = out.last().is_none_or(Vec::is_empty) && fed.last() == Some(&true);
                 out.push(vec![]);
+                fed.push(c == '|' || goes_on);
             }
             '2' if word.is_none() && rest.strip_prefix(">&1").is_some_and(ends) => at += 3,
             '\'' | '"' if word.is_none() => {
@@ -573,7 +596,8 @@ pub fn read_powershell(script: &str) -> Result<Vec<Vec<Word>>, char> {
                 }
                 let cmd = out.last_mut().expect("never empty");
                 // In the place of a command it is a text and no command.
-                cmd.push(Word::plain(if cmd.is_empty() { format!("'{text}'") } else { text }));
+                let text = if cmd.is_empty() { format!("'{text}'") } else { text };
+                cmd.push(Word { quoted: true, ..Word::plain(text) });
             }
             '{' if word.is_none() => {
                 let m = FILTER.find(&script[at - 1..]).ok_or('{')?;
@@ -595,6 +619,9 @@ pub fn read_powershell(script: &str) -> Result<Vec<Vec<Word>>, char> {
         }
     }
     done(&mut out, &mut word);
+    for (c, fed) in out.iter_mut().zip(fed) {
+        c.iter_mut().take(1).for_each(|w| w.fed = fed);
+    }
     out.retain(|c| !c.is_empty());
     Ok(out)
 }

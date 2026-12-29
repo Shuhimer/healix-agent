@@ -571,7 +571,9 @@ impl Ops {
         // The outcome belongs to the record even if the agent forgets to write it.
         if let Some(me) = self.me.upgrade() {
             let task = text(&t, "id").to_string();
+            let pass = self.rt.gate.try_enter();
             tokio::spawn(async move {
+                let _pass = pass;
                 let r = match me.host() {
                     Ok(h) => h.wait(&task).await,
                     Err(e) => Err(e),

@@ -6,6 +6,7 @@
 //! actual boundary. The rule for what is not understood is in ADR 59.
 pub mod cmdlets;
 mod programs;
+pub mod windows;
 mod words;
 
 use crate::policy::Risk;
@@ -662,13 +663,21 @@ impl Classifier<'_> {
             ShellKind::PowerShell => self.cmdlet(c),
             ShellKind::Posix => self.judge(c),
             // There it is a command of the shell itself, with other options.
-            ShellKind::Cmd => match self.judge(c) {
+            ShellKind::Cmd => match self.judge_both(c) {
                 (r, _) if r == Risk::R2 && !self.has_rule(c) && makes(&base_name(&c[0].text)) => {
                     (Risk::R3, format!("{}: not known to be read-only", c[0].text))
                 }
                 v => v,
             },
         }
+    }
+
+    /// `cmd` does not tell its own commands apart by their case, but programs do
+    /// so with options: `curl -K` reads settings from a file and `-k` does not.
+    fn judge_both(&self, c: &[Word]) -> Verdict {
+        let option = |w: &Word| if w.text.starts_with('-') { w.as_written() } else { w.clone() };
+        let (v, exact) = (self.judge(c), self.judge(&c.iter().map(option).collect::<Vec<_>>()));
+        if exact.0 > v.0 { exact } else { v }
     }
 
     fn worst(&self, kind: ShellKind, commands: &[Vec<Word>], floor: Option<Verdict>) -> Verdict {
@@ -808,7 +817,6 @@ impl Classifier<'_> {
     }
 }
 
-/// Whether `sort` may write: in `cmd` its option `/o` names a file.
 /// Programs that only make something, so that its place decides, as for a file
 /// that is written.
 pub(crate) fn makes(program: &str) -> bool {
@@ -820,6 +828,7 @@ pub(crate) fn goes_back(path: &str) -> bool {
     path.split('/').filter(|p| !matches!(*p, "" | ".")).skip_while(|p| *p == "..").any(|p| p == "..")
 }
 
+/// Whether `sort` may write: in `cmd` its option `/o` names a file.
 fn sorts_into(commands: &[Vec<Word>]) -> bool {
     commands.iter().any(|c| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/')))
 }
@@ -827,19 +836,21 @@ fn sorts_into(commands: &[Vec<Word>]) -> bool {
 /// The commands of a line for `cmd`, and a character that is not followed.
 fn cmd_words(script: &str) -> (Vec<Vec<Word>>, Option<char>) {
     static NOWHERE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(^|\s)(?:2>&1|[12]?>\s?nul)(\s|[&|]|$)").expect("static"));
-    let mut s = script.to_lowercase();
+        LazyLock::new(|| Regex::new(r"(?i)(^|\s)(?:2>&1|[12]?>\s?nul)(\s|[&|]|$)").expect("static"));
+    let mut s = script.to_string();
     // Two of them share the space between them.
     for _ in 0..2 {
         s = NOWHERE.replace_all(&s, "$1$2").into_owned();
     }
-    let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(String::from).collect::<Vec<_>>());
+    // A directory can tell names apart that differ only in case.
+    let word = |w: &str| Word { typed: Some(w.into()), ..Word::plain(w.to_lowercase()) };
+    let commands = s.split(['&', '|', '\n']).map(|p| p.split_whitespace().map(word).collect::<Vec<_>>());
     // What separates words there is only a blank or these.
     let odd = |c: &char| {
         let blank = c.is_whitespace() && !c.is_ascii() || c.is_control() && !matches!(c, '\t' | '\n');
         blank || "^%()<>!\"".contains(*c)
     };
-    (plain_words(commands.filter(|c| !c.is_empty()).collect()), s.replace("\r\n", "\n").chars().find(odd))
+    (commands.filter(|c| !c.is_empty()).collect(), s.replace("\r\n", "\n").chars().find(odd))
 }
 
 /// Whether a program shows nothing of what is in the files it is given.
@@ -958,7 +969,9 @@ pub fn read(kind: ShellKind, script: &str) -> Script {
         Ok(c) => (None, c),
         Err((why, c)) => (Some(why), c),
     };
-    Script { commands, floor, kind: Some(kind), ..Default::default() }
+    // Which ones is not told apart.
+    let piped = if script.contains('|') { (0..commands.len()).collect() } else { vec![] };
+    Script { commands, floor, piped, kind: Some(kind), ..Default::default() }
 }
 
 /// Where the command begins that `name` runs with these arguments. `None` if
@@ -1920,6 +1933,9 @@ mod tests {
             (Cmd, "tasklist /s host", 3),
             (Cmd, "findstr /f:list x", 3),
             (Cmd, "sort x /O y", 3),
+            // Options of programs differ in their case.
+            (Cmd, "curl -K x", 3),
+            (Cmd, "curl -F x", 3),
             (Cmd, "sort x /o y", 3),
             (Cmd, "dir >nulx", 3),
             (Cmd, "dir 2>nul.txt", 3),

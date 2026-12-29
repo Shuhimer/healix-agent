@@ -1,13 +1,15 @@
 use super::named::{Named, named};
+use crate::command::windows::{self, Caller, Does};
 use crate::command::{Classifier, Script, Word, base_name, makes};
 use crate::made::{self, Now};
 use crate::policy::{Assessment, Risk, normalize};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
 use anyhow::{Context, Result};
-use healix_platform::shell::ShellKind;
+use healix_platform::paths::{is_direct, is_plain_on_windows};
+use healix_platform::shell::{ShellKind, of_git};
 use healix_platform::{ExecOutput, ExecSpec, Shell, file};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -87,11 +89,15 @@ fn classifier(c: &ToolCtx) -> Classifier<'_> {
     Classifier { rules: &p.commands, restricted_network: !p.allow_hosts.is_empty() || !p.allow_private_hosts }
 }
 
-/// Commands of a line that only remove or replace files which the session made,
-/// or copy to where nothing is.
+/// Commands of a line whose files decide about them.
 #[derive(Default)]
 struct Own {
-    commands: Vec<usize>,
+    /// By number, with what is said of them instead of the class of their words.
+    commands: BTreeMap<usize, (Risk, String)>,
+    /// Those that only make something.
+    makes: BTreeSet<usize>,
+    /// Files which the session made, or where nothing is, and whether the
+    /// command writes there.
     files: BTreeMap<PathBuf, bool>,
 }
 
@@ -104,7 +110,7 @@ const MAX_OWN: usize = 20;
 
 fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
     let mut out = Own::default();
-    if !file::MARKS || n.alters.is_empty() || n.ask.is_some() || read.kind.is_some() {
+    if cfg!(windows) || !file::MARKS || n.alters.is_empty() || n.ask.is_some() || read.kind.is_some() {
         return out;
     }
     let (rules, ws) = (classifier(c), normalize(&c.session.workspace));
@@ -133,7 +139,7 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
         let places: Option<Vec<(PathBuf, bool)>> = files.iter().map(made).collect();
         match places {
             Some(p) if !p.is_empty() && !read.piped.contains(&i) && (known("rm") || known("cp")) => {
-                out.commands.push(i);
+                out.commands.insert(i, own(&words[0].text));
                 for (p, writes) in p {
                     *out.files.entry(p).or_default() |= writes;
                 }
@@ -143,6 +149,103 @@ fn own_files(c: &ToolCtx, read: &Script, n: &Named) -> Own {
         }
     }
     if out.files.len() > MAX_OWN { Own::default() } else { out }
+}
+
+/// The same on Windows, also for what makes directories and empty files: there
+/// the words alone say too little. Where a path can mean something else to the
+/// program, or its way goes over a link, it asks (ADR 78). `waits`: files may be
+/// removed. `found`: as for a program.
+fn on_windows(c: &ToolCtx, a: &Value, read: &Script, n: &Named, caller: Caller, (waits, found): (bool, bool)) -> Own {
+    let mut out = Own::default();
+    let rules = classifier(c);
+    let kind = read.kind.unwrap_or(ShellKind::Posix);
+    let real = normalize(&c.session.workspace);
+    let from = [c.session.workspace.as_path(), &real];
+    // From another directory the same words lead elsewhere.
+    let plain = |d: &str| d == "." || is_plain_on_windows(d, true, true);
+    // PowerShell could take the workspace itself for a pattern.
+    let pattern = caller == Caller::Shell(ShellKind::PowerShell) && real.to_string_lossy().contains(['[', ']', '`']);
+    let known = !pattern
+        && opt(a, "cwd").is_none_or(plain)
+        && read.commands.iter().all(|w| windows::leads_somewhere_known(caller, w));
+    let msys = matches!(caller, Caller::Program | Caller::Shell(ShellKind::Posix));
+    // Otherwise it is found with another `PATH`, or is some other program.
+    let of_git = |program: &str| {
+        let changed = c.rt.config.shared.env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+        let there = || of_git(program).is_some_and(|p| !normalize(&p).starts_with(&real));
+        caller != Caller::Program || found && !changed && there()
+    };
+    let made = c.session.live().made.clone();
+    // Whether nothing before can have put a link or another file under a name.
+    let mut still = true;
+    let mut order = waits && n.ask.is_none() && caller != Caller::Shell(ShellKind::Posix);
+    for (i, words) in read.commands.iter().enumerate() {
+        let (risk, _) = rules.judge_for(kind, words);
+        if rules.has_rule(words) {
+            still &= risk <= Risk::R1;
+            continue;
+        }
+        order &= still;
+        // What removes a whole disk is refused.
+        let act = n.acts.get(&i).filter(|_| still && risk < Risk::R5);
+        let direct = |p: &PathBuf| is_direct(p, &from, msys);
+        let program = || known && of_git(&words[0].text);
+        let mut allowed = None;
+        match act {
+            Some(act) if act.does != Does::RemovesFiles => {
+                let directories = act.does == Does::MakesDirectories;
+                let what = if directories { "makes directories" } else { "makes empty files" };
+                if act.files.iter().all(|f| !f.is_empty() && f.iter().all(direct)) && program() {
+                    out.makes.insert(i);
+                    allowed = Some((Risk::R2, format!("{}: {what}", words[0].text)));
+                }
+                order &= directories && allowed.is_some();
+            }
+            Some(act) if order => {
+                // Of a file that is its own, whether it is there.
+                let fits = |p: &PathBuf| {
+                    let place = made::place(p).filter(|q| q.starts_with(&real) && direct(p))?;
+                    let small = || place.symlink_metadata().is_ok_and(|m| m.len() <= crate::undo::MAX_FILE as u64);
+                    match made.now(&place) {
+                        Now::Absent => Some((place, false)),
+                        Now::Ours => small().then_some((place, true)),
+                        Now::Other => None,
+                    }
+                };
+                // That nothing is there says only after a `cd` that it leads
+                // elsewhere than was thought. So the file has to be found, where
+                // the line should be then.
+                let ours = |p: &PathBuf| fits(p).is_some_and(|f| f.1);
+                let found = act.at.iter().all(|p| p.as_ref().is_some_and(ours));
+                let here = act.from.iter().all(|d| d.is_dir() && direct(d));
+                let known = |f: &Vec<PathBuf>| {
+                    let f = f.iter().map(fits).collect::<Option<Vec<_>>>()?;
+                    (!f.is_empty()).then_some(f)
+                };
+                let files = act.files.iter().map(known).collect::<Option<Vec<_>>>();
+                match files.filter(|_| here && found && !read.piped.contains(&i)) {
+                    Some(f) if program() => {
+                        out.files.extend(f.into_iter().flatten().map(|f| (f.0, false)));
+                        allowed = Some(own(&words[0].text));
+                    }
+                    _ => still = false,
+                }
+            }
+            _ => still &= risk <= Risk::R1,
+        }
+        // What is low for its words alone is not, if the way is not certain.
+        let plain = allowed.is_none() && risk == Risk::R2 && words.first().is_some_and(|p| makes(&base_name(&p.text)));
+        if plain {
+            let why = (Risk::R3, format!("{}: which place is meant is not certain", words[0].text));
+            allowed = Some(why);
+        }
+        out.commands.extend(allowed.map(|v| (i, v)));
+    }
+    if out.files.len() > MAX_OWN {
+        out.files.clear();
+        out.commands.retain(|i, _| n.acts.get(i).is_none_or(|a| a.does != Does::RemovesFiles));
+    }
+    out
 }
 
 /// Turn a classification into an assessment, and check the files that the
@@ -176,8 +279,9 @@ fn assess(
         a.writes.extend(mine.files.keys().cloned());
         a.alters = mine.files;
         let kind = read.kind.unwrap_or(ShellKind::Posix);
-        a.elsewhere = read.commands.iter().any(|c| {
-            let makes = c.first().is_some_and(|p| makes(&base_name(&p.text))) && !own.has_rule(c);
+        a.elsewhere = read.commands.iter().enumerate().any(|(i, c)| {
+            let makes =
+                mine.makes.contains(&i) || c.first().is_some_and(|p| makes(&base_name(&p.text))) && !own.has_rule(c);
             !makes && own.judge_for(kind, c).0 > Risk::R1
         });
     }
@@ -185,12 +289,12 @@ fn assess(
 }
 
 pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
-    exec_with(a, c, false)
+    exec_with(a, c, false, true)
 }
 
 /// `waits`: the tool returns when the program has ended, so that it is known
-/// what became of the files.
-fn exec_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
+/// what became of the files. `found`: Windows finds the program as we do.
+fn exec_with(a: &Value, c: &ToolCtx, waits: bool, found: bool) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
     let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
     let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
@@ -198,8 +302,12 @@ fn exec_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     let v = with_input(a, &read, classifier(c).argv(prog, &args));
     let command = std::iter::once(prog.to_string()).chain(args.iter().cloned()).collect();
     let n = named(c, opt(a, "cwd"), &read, &[]);
-    let mine = if waits && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
-    let v = if mine.commands.is_empty() { v } else { own(prog) };
+    let mine = match cfg!(windows) {
+        true => on_windows(c, a, &read, &n, Caller::Program, (waits && !has_env(a), found)),
+        false if waits && !has_env(a) => own_files(c, &read, &n),
+        false => Own::default(),
+    };
+    let v = mine.commands.get(&0).cloned().unwrap_or(v);
     let commands = vec![(v.0, command)];
     let x = assess(c, &read, with_env(a, v), shown, (n, mine), format!("exec:{prog}"), !has_env(a));
     Assessment { commands, ..x }
@@ -280,16 +388,20 @@ fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     // Remembering one script does not cover others.
     let scope = format!("shell:{script}");
     let analyzed = analyzed && !(opt(a, "stdin").is_some() && crate::command::reads_listed(&read.commands));
-    let mine = if waits && analyzed && !has_env(a) { own_files(c, &read, &n) } else { Own::default() };
+    let mine = match &kind {
+        Ok(k) if cfg!(windows) && analyzed => {
+            on_windows(c, a, &read, &n, Caller::Shell(*k), (waits && opt(a, "stdin").is_none() && !has_env(a), true))
+        }
+        _ if waits && analyzed && !has_env(a) => own_files(c, &read, &n),
+        _ => Own::default(),
+    };
     if !mine.commands.is_empty() {
         // All that the line does is in its commands, so the worst of them counts.
         let rules = classifier(c);
+        let kind = read.kind.unwrap_or(ShellKind::Posix);
         v = (Risk::R0, "read-only".into());
         for (i, words) in read.commands.iter().enumerate() {
-            let one = match mine.commands.contains(&i) {
-                true => own(&words[0].text),
-                false => rules.judge_for(ShellKind::Posix, words),
-            };
+            let one = mine.commands.get(&i).cloned().unwrap_or_else(|| rules.judge_for(kind, words));
             commands[i].0 = one.0;
             if one.0 > v.0 {
                 v = one;
@@ -298,7 +410,19 @@ fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     }
     let v = with_env(a, with_input(a, &read, v));
     let x = assess(c, &read, v, script.replace('\n', "; "), (n, mine), scope, analyzed && !has_env(a));
-    Assessment { commands, script: Some(script.into()), ..x }
+    let shown = |c: &Vec<Word>| {
+        let words =
+            c.iter().enumerate().map(|(i, w)| if i == 0 { &w.text } else { w.typed.as_ref().unwrap_or(&w.text) });
+        words.cloned().collect()
+    };
+    let typed = match read.kind {
+        // Otherwise `commands` was read in another way.
+        Some(ShellKind::Cmd) if read.floor.is_none() && read.commands.len() == commands.len() => {
+            read.commands.iter().map(shown).collect()
+        }
+        _ => vec![],
+    };
+    Assessment { commands, typed, script: Some(script.into()), ..x }
 }
 
 fn render(o: &ExecOutput) -> ToolOutput {
@@ -400,7 +524,7 @@ pub fn tools() -> Vec<Tool> {
         )
         .core()
         .output("[exit status] then stdout and stderr")
-        .assess(|a, c| exec_with(a, c, true))
+        .assess(|a, c| exec_with(a, c, true, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
             run(&c, spec).await
@@ -486,7 +610,8 @@ pub fn tools() -> Vec<Tool> {
         )
         .output("[exit status] then terminal text")
         .assess(|a, c| {
-            let mut x = exec_with(a, c, true);
+            // It looks in the registry for `PATH` there.
+            let mut x = exec_with(a, c, true, false);
             // Input can drive the program to do anything.
             if opt(a, "input").is_some() && x.risk < Risk::R3 {
                 x.risk = Risk::R3;

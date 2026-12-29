@@ -347,6 +347,10 @@ impl Ops {
         self.resume_runs()?;
         loop {
             tokio::select! { _ = self.stop.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
+            let Some(_pass) = self.rt.gate.enter().await else {
+                self.stop.cancelled().await;
+                return Ok(());
+            };
             // Leave the due time for the schedule's normal misfire policy.
             if self.disk_critical() {
                 continue;
@@ -600,7 +604,7 @@ impl Ops {
     /// While the result is held, a restarted engine leaves this run alone.
     fn own(&self, run: &str) -> Own {
         lock(&self.runs).insert(run.into());
-        Own(self.me.clone(), run.into())
+        Own(self.me.clone(), run.into(), self.rt.gate.try_enter())
     }
 
     /// Runs that were active when the daemon ended, or whose work here has.
@@ -643,7 +647,8 @@ impl Ops {
     }
 }
 
-struct Own(std::sync::Weak<Ops>, String);
+/// A run that this process works on.
+struct Own(std::sync::Weak<Ops>, String, #[allow(dead_code)] Option<healix_agent::gate::Pass>);
 impl Drop for Own {
     fn drop(&mut self) {
         if let Some(o) = self.0.upgrade() {

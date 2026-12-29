@@ -708,3 +708,120 @@ async fn a_reason_does_not_change_what_kind_of_error_it_is() {
         assert!(matches!(e, ProviderError::Unavailable(_)) && !e.speaks_of_images(), "{e:?}");
     }
 }
+
+/// The usage as OpenRouter sends it, seen on 2026-12-28.
+fn billed(cost: Value, byok: bool) -> Value {
+    json!({"prompt_tokens": 32, "completion_tokens": 32, "total_tokens": 64, "cost": cost, "is_byok": byok,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "cost_details": {"upstream_inference_cost": 6.72e-06, "upstream_inference_prompt_cost": 2.88e-06}})
+}
+
+#[tokio::test]
+async fn a_service_says_what_an_answer_cost() {
+    let whole = |usage: Value| {
+        let v = json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": usage});
+        (200, "application/json", v.to_string())
+    };
+    let streamed = |usage: Value| {
+        // The last chunk repeats the end and has the usage.
+        let end = json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]);
+        let all = [
+            json!({"choices": [{"index": 0, "delta": {"content": "ok"}}]}),
+            json!({"choices": end}),
+            json!({"choices": end, "usage": usage}),
+        ];
+        (200, "text/event-stream", sse(&all) + "data: [DONE]\n\n")
+    };
+    let responses = |usage: Value| {
+        let item = json!({"type": "message", "content": [{"type": "output_text", "text": "ok"}]});
+        let v = json!({"type": "response.completed", "response": {"status": "completed", "output": [item], "usage": usage}});
+        (200, "text/event-stream", sse(&[v]))
+    };
+    let (chat, other) = (ProviderKind::OpenaiCompatible, ProviderKind::Openai);
+    let cost = json!(6.72e-06);
+    let nan = |(status, kind, body): (u16, &'static str, String)| (status, kind, body.replace("\"no\"", "NaN"));
+    let cases = [
+        (chat, Some(true), whole(billed(cost.clone(), false)), Some(6_720_000)),
+        (chat, Some(true), streamed(billed(cost.clone(), false)), Some(6_720_000)),
+        (chat, Some(true), streamed(billed(json!(0), false)), Some(0)),
+        (chat, Some(true), streamed(billed(json!(-1), false)), None),
+        (chat, Some(true), whole(billed(json!("0.1"), false)), None),
+        (chat, Some(true), whole(billed(json!(1e12), false)), None),
+        (chat, Some(true), nan(whole(billed(json!("no"), false))), None),
+        (chat, Some(true), nan(streamed(billed(json!("no"), false))), None),
+        (chat, Some(true), whole(billed(cost.clone(), true)), None),
+        // This address is not one whose currency is known.
+        (chat, None, whole(billed(cost.clone(), false)), None),
+        (chat, Some(false), streamed(billed(cost.clone(), false)), None),
+        (other, Some(true), responses(json!({"input_tokens": 32, "output_tokens": 32, "cost": 1e-7})), Some(100_000)),
+        (other, None, responses(json!({"input_tokens": 32, "output_tokens": 32, "cost": 1e-7})), None),
+    ];
+    let (url, _) = serve(cases.iter().map(|c| c.2.clone()).collect()).await;
+    for (n, (kind, usd, _, want)) in cases.into_iter().enumerate() {
+        let p = create("p", &ProviderConfig { reports_cost_usd: usd, ..cfg(kind, &url) }).unwrap();
+        let sink = |e| assert!(!matches!(e, StreamEvent::Billed { .. }), "{n}: it comes with the answer");
+        let r = p.chat(&tool_history(), &sink, &CancellationToken::new()).await.unwrap();
+        assert_eq!((r.text.as_str(), r.usage.input, r.usage.output), ("ok", 32, 32), "{n}");
+        assert_eq!(r.usage.cost_picousd, want, "{n}");
+        assert!(!r.usage.incomplete, "{n}");
+    }
+}
+
+/// What failed or was stopped after the service had named its price.
+#[tokio::test]
+async fn a_failure_that_was_charged_for_is_told() {
+    let usage = billed(json!(0.5), false);
+    let empty = json!({"choices": [], "usage": usage});
+    let error =
+        json!({"error": {"message": "gone"}, "choices": [{"delta": {}, "finish_reason": "error"}], "usage": usage});
+    let failed = json!({"type": "response.failed", "response": {"error": {"message": "gone"},
+        "usage": {"input_tokens": 32, "output_tokens": 32, "cost": 0.5}}});
+    let bare = json!({"error": {"message": "gone"}});
+    let (chat, other) = (ProviderKind::OpenaiCompatible, ProviderKind::Openai);
+    let stream = |v: &Value| (200, "text/event-stream", sse(std::slice::from_ref(v)));
+    let cases = [
+        (chat, stream(&empty), true),
+        (chat, stream(&error), true),
+        (chat, (200, "application/json", error.to_string()), true),
+        (chat, stream(&bare), false),
+        (other, stream(&failed), true),
+    ];
+    let (url, _) = serve(cases.iter().map(|c| c.1.clone()).collect()).await;
+    for (n, (kind, _, told)) in cases.into_iter().enumerate() {
+        let p = create("p", &ProviderConfig { reports_cost_usd: Some(true), ..cfg(kind, &url) }).unwrap();
+        let got = Mutex::new(vec![]);
+        let sink = |e| {
+            if let StreamEvent::Billed { model, usage } = e {
+                got.lock().unwrap().push((model, usage.cost_picousd, usage.input));
+            }
+        };
+        assert!(p.chat(&tool_history(), &sink, &CancellationToken::new()).await.is_err(), "{n}");
+        let want = if told { vec![("p/m".to_string(), Some(500_000_000_000), 32)] } else { vec![] };
+        assert_eq!(*got.lock().unwrap(), want, "{n}");
+    }
+
+    // A stream that is stopped after its price came.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let body =
+        sse(&[json!({"choices": [{"index": 0, "delta": {"content": "half"}}], "usage": billed(json!(0.5), false)})]);
+    let open = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = [0; 4096];
+        let _ = s.read(&mut b).await.unwrap();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        s.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        // Kept open until the test ends.
+        std::future::pending::<()>().await;
+    });
+    let p = create("p", &ProviderConfig { reports_cost_usd: Some(true), ..cfg(chat, &url) }).unwrap();
+    let (cancel, got) = (CancellationToken::new(), Mutex::new(vec![]));
+    let sink = |e| match e {
+        StreamEvent::Text(_) => cancel.cancel(),
+        StreamEvent::Billed { usage, .. } => got.lock().unwrap().push(usage.cost_picousd),
+        _ => {}
+    };
+    assert!(matches!(p.chat(&tool_history(), &sink, &cancel).await, Err(ProviderError::Cancelled)));
+    assert_eq!(*got.lock().unwrap(), [Some(500_000_000_000)]);
+    open.abort();
+}

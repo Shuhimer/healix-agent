@@ -1501,7 +1501,7 @@
       "crates/app/tests/person.rs::programs_of_the_agent_do_not_learn_of_the_launcher",
       "crates/app/tests/launcher.rs::only_newer_versions_and_known_ways_to_go_on_are_accepted",
       "crates/app/tests/launcher.rs::the_daemon_is_started_again_whatever_happens_to_the_update",
-      "crates/app/src/update.rs::versions_are_compared_as_numbers",
+      "crates/core/src/version.rs::versions_are_compared_as_numbers",
       "crates/platform/src/paths.rs::a_share_is_found_wherever_a_value_begins",
       "crates/platform/src/paths.rs::names_of_devices_are_known",
       "crates/platform/src/shell.rs::a_program_of_the_directory_is_not_started"
@@ -2490,6 +2490,275 @@
     ],
     "evidence": [
       "Linux x86_64. All three tests failed before the change. With one retry enabled a complete Chat Completions stream timed out after two requests. After the change all 40 provider tests passed and each completed stream needed one request."
+    ]
+  },
+  {
+    "id": "A-43",
+    "title": "What a service says that a request cost",
+    "description": "healix usage said only that there is no price unless prices were entered by hand. OpenRouter names in the usage of each answer what it charged; that amount is shown, apart from estimates.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-29"
+    ],
+    "acceptance": [
+      "The amount that a trusted service reports for a request is stored and shown, streamed or not, and zero is an amount",
+      "The currency is never guessed: only openrouter.ai counts as US dollars by itself, other services if the settings say so",
+      "An amount that is negative, not finite, not a number or absurd does not fail the request and is not counted; neither is the fee for a key of one's own",
+      "A request counts either as reported or as estimated, and a sum of both names its estimated part in data and display",
+      "Attempts that failed or were stopped after the service named a price are counted once, also with a fallback, in subagents, summaries, titles and reports",
+      "Rows from before stay unknown, and older and newer programs and daemons understand each other",
+      "Who gives up waiting loses no attempt that was priced before, and a record that fails changes no result of a model"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/providers/src/billed.rs::only_a_plausible_amount_is_taken",
+      "crates/providers/src/billed.rs::an_amount_that_is_no_json_costs_only_the_amount",
+      "crates/providers/tests/wire.rs::a_service_says_what_an_answer_cost",
+      "crates/providers/tests/wire.rs::a_failure_that_was_charged_for_is_told",
+      "crates/core/src/config.rs::the_currency_of_a_cost_is_known_or_told",
+      "crates/core/src/cost.rs::a_bill_and_an_estimate_look_different",
+      "crates/core/src/cost.rs::older_and_newer_programs_understand_each_other",
+      "crates/storage/src/lib.rs::upgrade_leaves_what_was_not_known_unknown",
+      "crates/agent/src/session.rs::a_stop_does_not_undo_what_an_answer_cost",
+      "crates/agent/tests/loop.rs::every_attempt_that_a_service_charges_for_counts_once",
+      "crates/agent/tests/loop.rs::a_stopped_turn_has_cost_what_its_attempts_cost",
+      "crates/agent/tests/loop.rs::titles_and_summaries_count_what_they_cost",
+      "crates/ops/tests/engine.rs::a_report_that_a_model_writes_counts_as_usage",
+      "crates/server/tests/cost.rs::what_a_service_said_wins_over_an_estimate",
+      "crates/tui/tests/dashboard.rs::a_host_tells_a_bill_from_an_estimate",
+      "crates/app/src/view.rs::an_amount_is_never_cut",
+      "crates/app/tests/screens.rs::usage_shows_what_a_service_said_a_request_cost",
+      "crates/agent/src/session.rs::a_busy_database_does_not_lose_an_amount",
+      "crates/agent/tests/loop.rs::who_gives_up_waiting_has_still_paid",
+      "crates/agent/tests/loop.rs::an_amount_that_cannot_be_recorded_changes_no_result",
+      "crates/agent/tests/loop.rs::attempts_that_were_paid_use_up_the_budget_of_a_session"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/providers/src/billed.rs",
+      "crates/core/src/cost.rs",
+      "crates/storage/src/migrations/016_reported_cost.sql",
+      "crates/agent/src/session.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/view.rs"
+    ],
+    "limitations": [
+      "The tests replay the usage object of OpenRouter from a local server; the change was not run against OpenRouter itself",
+      "Requests that were stopped before the amount came are not counted, and the trial request of the setup is not either",
+      "The Messages API of OpenRouter (kind anthropic) does not document an amount, so none is read there"
+    ],
+    "evidence": [
+      "Linux x86_64: the tests of core, storage, providers, server, tui, ops, agent and app pass with the change"
+    ]
+  },
+  {
+    "id": "A-45",
+    "title": "Releases are tried with a real model",
+    "description": "CI has only scripted answers. Commands repeated after a refusal and a wrong speed were found only by using real models.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-40"
+    ],
+    "acceptance": [
+      "One command gives a real model fixed pieces of work and judges the files afterwards, not the words of the model",
+      "The result can be kept and shown beside that of an earlier release",
+      "Nothing of it runs in CI or verify, and no key is written to the result"
+    ],
+    "status": "implemented",
+    "tests": [
+      "xtask/src/models.rs::work_that_was_not_done_fails",
+      "xtask/src/models.rs::a_refusal_is_told_and_not_asked_for_again_and_again",
+      "xtask/src/models.rs::only_what_leads_to_the_model_is_taken_over",
+      "xtask/src/models.rs::runs_are_shown_as_means_beside_earlier_ones"
+    ],
+    "verify": [
+      "cargo test -p xtask models",
+      "cargo xtask test-models --settings FILE"
+    ],
+    "files": [
+      "xtask/src/models.rs"
+    ],
+    "limitations": [
+      "Four small pieces of work; long work, compaction, subagents and MCP servers are not among them",
+      "Settings that were copied stay in the temporary directory if the command is killed",
+      "Needs python3; tried on Linux only"
+    ],
+    "evidence": [
+      "Linux x86_64, 2026-12-28, the released 0.1.6 from npm with deepseek-v4.1-flash-1214 over OpenRouter: all four passed in two runs each (.harness/evidence/models)",
+      "The same with a free model, nemotron-3.5-lightning, only the refused work: one run failed because total.txt was missing or wrong, a second one passed"
+    ]
+  },
+  {
+    "id": "A-46",
+    "title": "A new daemon after an update",
+    "description": "After an update the daemon kept its old version until somebody typed healix daemon restart. It is replaced by the installed version by itself, but only if nothing is in progress.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-41"
+    ],
+    "acceptance": [
+      "The daemon decides whether anything is in progress in one step with taking no more work",
+      "Tasks, questions, approvals, processes, schedules that are due, remediation, stream monitors, logins and other clients keep it",
+      "A daemon of the same or a newer version, of another program file or data directory, in a terminal, in safe mode or without the request stays",
+      "An observer, another account and the agent cannot cause it",
+      "Several at once end with one daemon, and one that does not start is said and not tried again by itself",
+      "Sessions and tasks stay, and a replacement does not count towards safe mode",
+      "A variable or a directory of PATH that the daemon needs is not lost, and no value is told",
+      "What goes wrong before the old daemon has agreed fails nothing, and a lost answer is looked into",
+      "The hint says why a daemon stays",
+      "It can be switched off"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/src/gate.rs::what_was_begun_keeps_it_open",
+      "crates/agent/src/gate.rs::who_comes_during_the_look_waits_for_the_decision",
+      "crates/agent/src/gate.rs::nothing_slips_in_between_the_look_and_the_end",
+      "crates/core/src/surroundings.rs::every_way_to_refer_to_a_variable_counts",
+      "crates/core/src/surroundings.rs::a_daemon_loses_nothing_that_it_has",
+      "crates/core/src/surroundings.rs::no_directory_of_programs_is_lost",
+      "crates/core/src/surroundings.rs::a_mark_tells_nothing_and_an_answer_that_is_missing_is_no_yes",
+      "crates/server/tests/retire.rs::an_idle_daemon_ends_and_takes_nothing_after_that",
+      "crates/server/tests/retire.rs::only_an_older_daemon_of_the_same_account_and_program_ends",
+      "crates/server/tests/retire.rs::one_that_would_lose_a_variable_stays",
+      "crates/server/tests/retire.rs::what_nobody_has_heard_keeps_it",
+      "crates/server/tests/retire.rs::a_project_that_does_not_answer_keeps_it",
+      "crates/server/tests/retire.rs::one_that_somebody_else_runs_or_limits_stays",
+      "crates/server/tests/retire.rs::work_of_every_kind_keeps_it",
+      "crates/server/tests/retire.rs::a_monitor_keeps_it_only_while_it_looks",
+      "crates/server/tests/retire.rs::a_schedule_that_is_about_to_run_keeps_it",
+      "crates/server/tests/retire.rs::work_that_comes_at_the_same_moment_is_taken_or_refused",
+      "crates/app/tests/replace.rs::a_conversation_brings_the_new_daemon_and_keeps_the_sessions",
+      "crates/app/tests/replace.rs::a_single_request_in_a_terminal_does_it_too",
+      "crates/app/tests/replace.rs::work_in_progress_keeps_the_old_daemon_until_later",
+      "crates/app/tests/replace.rs::it_never_goes_back_and_can_be_switched_off",
+      "crates/app/tests/replace.rs::a_replacement_is_no_crash",
+      "crates/app/tests/replace.rs::several_at_once_end_with_one_daemon",
+      "crates/app/tests/replace.rs::a_new_daemon_that_does_not_start_is_said_and_not_tried_again",
+      "crates/app/tests/replace.rs::an_end_in_the_middle_leaves_no_daemon_and_nothing_to_repair",
+      "crates/app/tests/replace.rs::a_daemon_that_somebody_else_runs_stays",
+      "crates/app/tests/replace.rs::a_daemon_that_has_a_key_that_is_not_here_stays",
+      "crates/app/tests/replace.rs::a_daemon_of_another_directory_stays",
+      "crates/app/tests/replace.rs::other_surroundings_keep_it",
+      "crates/app/tests/replace.rs::what_goes_wrong_before_it_is_touched_fails_nothing",
+      "crates/app/tests/replace.rs::a_lost_answer_is_looked_into",
+      "crates/app/tests/replace.rs::a_slow_start_is_waited_for_and_no_failure",
+      "crates/app/tests/replace.rs::a_daemon_that_does_not_know_the_request_is_left_alone",
+      "crates/app/tests/launcher.rs::only_newer_versions_and_known_ways_to_go_on_are_accepted",
+      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work",
+      "crates/ops/tests/engine.rs::unattended_recovery_begins_nothing_in_a_daemon_that_ends"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask test-daemon",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/gate.rs",
+      "crates/core/src/surroundings.rs",
+      "crates/server/src/retire.rs",
+      "crates/server/src/rpc.rs",
+      "crates/app/src/daemon.rs",
+      "crates/app/src/connect.rs",
+      "crates/app/src/update.rs",
+      "packaging/npm/healix.js",
+      "docs/adr/0079-a-new-daemon-after-an-update.md"
+    ],
+    "limitations": [
+      "Daemons up to 0.1.6 do not know the request and need healix daemon restart once",
+      "On Windows healix update still needs --restart while a daemon runs, and a daemon started in the background is not replaced",
+      "SSH_AUTH_SOCK, the locale, the umask and the working directory are not compared",
+      "A daemon run by systemd, launchd or the Windows service was not replaced in a test",
+      "Not run on macOS and Windows",
+      "The old version in the tests is the same program that is told another version, not an older release"
+    ],
+    "evidence": [
+      "Linux x86_64: cargo xtask verify passes. crates/app/tests/replace.rs replaces real daemons, and 30 rounds of a client that hands in work at the moment of the decision leave no task in a daemon that ends. For Windows the code was only checked by the compiler"
+    ]
+  },
+  {
+    "id": "A-44",
+    "title": "Autonomous work on Windows asks less about its own files",
+    "description": "On Windows autonomous work waited for approval of directories and empty files in the workspace, and of removing small files that the session itself had made. Linux and macOS do these without asking.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-41"
+    ],
+    "acceptance": [
+      "Listed forms in a direct call, PowerShell and cmd that make a directory or an empty file in the workspace do not ask in autonomous",
+      "Listed forms that remove an unchanged file of the session on NTFS do not ask, and undo brings the content back",
+      "Every other form, spelling of a path, link, junction, disk and place asks, and what was refused stays refused",
+      "What is judged low on Linux and macOS is unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/src/command/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/src/command/windows.rs::powershell_removes_named_files",
+      "crates/agent/src/command/windows.rs::cmd_makes_directories_and_deletes_files",
+      "crates/agent/src/command/windows.rs::programs_of_git_get_plain_names",
+      "crates/agent/src/command/windows.rs::other_directories_are_plain_too",
+      "crates/agent/tests/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/tests/windows.rs::cmd_makes_directories",
+      "crates/agent/tests/windows.rs::a_directory_counts_as_an_edit",
+      "crates/agent/tests/windows.rs::places_that_are_not_certain_ask",
+      "crates/agent/tests/windows.rs::a_file_that_the_session_made_is_removed_and_can_be_taken_back",
+      "crates/agent/tests/windows.rs::so_is_one_that_a_file_tool_made",
+      "crates/agent/tests/windows.rs::what_the_session_did_not_make_still_asks",
+      "crates/agent/tests/windows.rs::a_file_that_somebody_changed_or_replaced_since_asks",
+      "crates/agent/tests/windows.rs::a_file_in_use_stays",
+      "crates/agent/tests/windows.rs::a_name_that_is_used_again_at_once_never_counts_as_older_work",
+      "crates/agent/tests/windows.rs::programs_of_git_are_judged_like_elsewhere",
+      "crates/agent/tests/windows.rs::what_comes_before_counts",
+      "crates/agent/tests/windows.rs::rules_hold",
+      "crates/agent/tests/windows.rs::a_line_goes_to_the_directory_that_it_names",
+      "crates/agent/tests/windows.rs::after_going_elsewhere_a_file_has_to_be_found",
+      "crates/agent/tests/windows.rs::another_name_is_not_the_workspace",
+      "crates/agent/tests/windows.rs::directories_can_tell_capitals_apart",
+      "crates/agent/tests/windows.rs::a_program_that_is_not_of_git_asks",
+      "crates/agent/src/tools/named.rs::cmd_goes_where_it_was_told",
+      "crates/agent/src/policy.rs::a_line_strays_where_it_was_told_to_go",
+      "crates/agent/tests/windows.rs::names_of_streams_open_nothing",
+      "crates/agent/tests/windows.rs::a_line_that_is_not_followed_strays_as_before",
+      "crates/agent/src/policy.rs::a_twin_of_the_workspace_is_outside",
+      "crates/agent/src/policy.rs::a_name_in_other_capitals_is_restricted_too",
+      "crates/platform/src/paths.rs::streams_are_taken_from_each_part",
+      "crates/platform/src/paths.rs::inside_is_what_the_disk_says",
+      "crates/platform/src/paths.rs::only_plain_names_are_plain_on_windows",
+      "crates/platform/src/paths.rs::a_direct_way_has_no_links_and_no_other_names",
+      "crates/platform/src/file.rs::a_file_is_known_again_until_somebody_changes_it"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/command/windows.rs",
+      "crates/agent/src/command/words.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/agent/src/tools/named.rs",
+      "crates/agent/src/made.rs",
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/rules.rs",
+      "crates/platform/src/file.rs",
+      "crates/platform/src/paths.rs",
+      "crates/platform/src/shell.rs",
+      "docs/adr/0078-making-and-removing-files-on-windows.md"
+    ],
+    "limitations": [
+      "Copying, moving and empty files in cmd still ask, as do all forms that ADR 78 does not list",
+      "A file that takes the name of one deleted a moment before asks, because Windows gives it the older time of creation"
+    ],
+    "evidence": [
+      "CI on windows-2025 at 9ad4c29: 17 of the 18 tests in crates/agent/tests/windows.rs passed, and those of the platform, with the real PowerShell 5.1 and 7, cmd, programs of Git, junctions, extra streams, hard links, names that differ only in capitals and a name used again. The other one failed because it used a name again that another shell had just removed, which asks by design; it has a name for each shell now",
+      "CI at 333a774: all tests in crates/agent/tests/windows.rs and those of the platform passed on windows-2025 and windows-11-arm, also names of streams for file tools, twins of the workspace and where a file is looked for after a cd; macos-15 passed too. Windows gives the plain path for the stream of a file that exists, but cannot find a new name below there::$INDEX_ALLOCATION, so that way in was open only for what did not exist yet",
+      "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
+      "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
     ]
   },
   {

@@ -12,9 +12,32 @@ versions follow [Semantic Versioning](https://semver.org/).
   or the web session controls. Defaults are unchanged.
 
 - Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
-
 - Open up to eight sessions in the browser, work in two resizable panes, find
   workspace files with `@` and use session and custom commands with `/`.
+- `healix usage`, `/context`, the status line and the dashboard show what OpenRouter says a request cost, without entering
+  prices. Other services: `reports_cost_usd` of the provider ([ADR 80](docs/adr/0080-what-a-service-says-a-request-cost.md)).
+  Schema 16.
+- Attempts that failed or were stopped after the service named its price are counted.
+- After an update, a daemon of the older version is replaced by the installed one when nothing is in progress in it: at the
+  end of `healix update`, or when a conversation or `healix run` starts in a terminal. One line says so.
+  `updates.replace_daemon` turns it off. It stays if a variable, a proxy or a directory in `PATH` that it uses is missing or
+  different in your terminal, and the hint says why. On Windows only a daemon run by the service is replaced by itself.
+  Daemons up to 0.1.6 need `healix daemon restart` once more
+  ([ADR 79](docs/adr/0079-a-new-daemon-after-an-update.md)).
+- Session protocol: `daemon.retire`.
+- For developers: `cargo xtask test-models` gives a real model small pieces of work and compares with an earlier release.
+
+### Changed
+
+- The column "Estimated cost" is called "Cost". Amounts from entered prices are marked as estimates, and a sum of both names
+  its estimated part. `--json` has `cost.reported` and `cost.estimated`.
+- Report texts written by a model count in `healix usage`.
+- Failed attempts that the service charged for use up `token_budget`.
+- On Windows, `autonomous` no longer asks before making a directory or an empty file in the workspace, or before removing
+  a small file that the session itself made, for the forms of PowerShell, `cmd` and Git for Windows listed in
+  [ADR 78](docs/adr/0078-making-and-removing-files-on-windows.md). `/undo` brings removed files back.
+- On Windows, `mkdir` and `touch` run directly or in `bash` now ask when it is not certain which place a path means
+  (`C:x`, `a:b`, `con`, a way over a junction), or when a directly run program is not the one of Git.
 
 ### Fixed
 
@@ -29,6 +52,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The daemon retries pending monitor events without a restart, including those beyond the first
   1,000. An unreadable schedule no longer stops other schedules from resuming. Scheduled work
   waits for its attempt number to be saved.
+- `healix usage` no longer cuts the cost when the terminal is narrow.
+- On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
+  in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small
+  counterparts.
+- On Windows, a file tool that writes to a name with a colon (`.claude::$INDEX_ALLOCATION\...`, `file:stream`) asks each
+  time, and denied paths, rules and protected files are recognised under such names.
+- A directory whose name only looks like the workspace, such as one with the sign for kelvin in place of `k`, no longer
+  counts as the workspace on Windows and macOS.
+- Rules that deny or ask, and `deny_paths`, ignore the case of letters in every language on Windows and macOS, not only of
+  English ones.
 
 ## [0.1.6] - 2026-12-28
 

@@ -74,16 +74,22 @@ pub trait Connector: Send + Sync {
 /// The daemon of this machine and user.
 pub struct Local {
     pub address: String,
+    own: bool,
 }
 impl Local {
     pub fn new(paths: &Paths) -> Self {
-        Self { address: ipc::address(paths) }
+        Self { address: ipc::address(paths), own: false }
+    }
+    /// Only if the system says that it is a program of this account.
+    pub fn own(paths: &Paths) -> Self {
+        Self { address: ipc::address(paths), own: true }
     }
 }
 #[async_trait]
 impl Connector for Local {
     async fn open(&self) -> Result<Stream, ConnectError> {
-        ipc::connect(&self.address).await.map_err(|e| match e.kind() {
+        let open = if self.own { ipc::connect_own(&self.address).await } else { ipc::connect(&self.address).await };
+        open.map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied => ConnectError::said(
                 ErrorKind::Unauthorized,
                 Said::new("e.daemon_of_another_user").with("address", self.address.clone()),

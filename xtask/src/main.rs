@@ -2,6 +2,7 @@
 //!
 //! Every command that checks something fails if there was nothing to check.
 mod harness;
+mod models;
 mod npm;
 mod package;
 #[cfg(all(test, unix))]
@@ -94,6 +95,9 @@ enum Cmd {
     },
     /// Start, attach and input times, memory and processor use of a release build
     Measure,
+    /// Small pieces of work with a real model. Costs money and needs a key; runs what the model
+    /// writes on this machine
+    TestModels(models::Args),
     /// Consistency of tasks, state and documents
     HarnessCheck,
     /// Format, lint, all tests, documents
@@ -204,6 +208,7 @@ fn main() -> Result<()> {
             suite::run(&[File("healix", "sessions")], &["configuration_and_diagnosis"])?;
             suite::run(&[File("healix", "sessions")], &["daemon"])?;
             suite::run(&[File("healix", "operations")], &["safe_mode"])?;
+            suite::run(&[File("healix-server", "retire"), File("healix", "replace")], &[])?;
         }
         Cmd::TestAttach => {
             suite::run(&[File("healix-server", "sessions")], &["replayed"])?;
@@ -285,6 +290,7 @@ fn main() -> Result<()> {
         Cmd::Measure => {
             tests(&["--release", "-p", "healix", "--test", "measure", "--", "--ignored", "--nocapture"])?;
         }
+        Cmd::TestModels(a) => models::test(&a)?,
         Cmd::HarnessCheck => harness::check()?,
         Cmd::Verify => verify()?,
         Cmd::Package { target, no_build } => package::package(target.as_deref(), no_build)?,
