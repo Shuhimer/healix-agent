@@ -18,6 +18,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
   in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small
   counterparts.
+- On Windows, a file tool that writes to a name with a colon (`.claude::$INDEX_ALLOCATION\...`, `file:stream`) asks each
+  time, and denied paths, rules and protected files are recognised under such names.
+- A directory whose name only looks like the workspace, such as one with the sign for kelvin in place of `k`, no longer
+  counts as the workspace on Windows and macOS.
+- Rules that deny or ask, and `deny_paths`, ignore the case of letters in every language on Windows and macOS, not only of
+  English ones.
 
 ## [0.1.6] - 2026-12-28
 
