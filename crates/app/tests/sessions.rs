@@ -312,6 +312,10 @@ fn updates_are_found_and_requested() {
     };
     assert_eq!(then(&[]), (json!(["daemon", "replace"]), false));
     assert_eq!(then(&[("DISABLE_AUTOUPDATER", "1")]), (json!(null), true));
+    assert_eq!(run(&["--json", "update"], &[]).0, Some(0));
+    let asked = std::fs::read_to_string(&request).unwrap();
+    std::fs::remove_file(&request).unwrap();
+    assert!(asked.contains(r#""then":["--json","daemon","replace"]"#), "{asked}");
     let (code, t) = run(&["update", "--restart"], &[]);
     assert_eq!(code, Some(0), "{t}");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();

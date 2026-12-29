@@ -13,7 +13,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Attempts that failed or were stopped after the service named its price are counted.
 - After an update, a daemon of the older version is replaced by the installed one when nothing is in progress in it: at the
   end of `healix update`, or when a conversation or `healix run` starts in a terminal. One line says so.
-  `updates.replace_daemon` turns it off. Daemons up to 0.1.6 need `healix daemon restart` once more.
+  `updates.replace_daemon` turns it off. It stays if a variable, a proxy or a directory in `PATH` that it uses is missing or
+  different in your terminal. Daemons up to 0.1.6 need `healix daemon restart` once more
+  ([ADR 76](docs/adr/0076-a-new-daemon-after-an-update.md)).
 - Session protocol: `daemon.retire`.
 - For developers: `cargo xtask test-models` gives a real model small pieces of work and compares with an earlier release.
 

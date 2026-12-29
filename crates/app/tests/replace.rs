@@ -96,14 +96,14 @@ fn work_in_progress_keeps_the_old_daemon_until_later() {
     let task = e.json(&["run", "--background", "slow work"]);
     let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
     assert!(o.status.success() && text(&o).contains("daemon restart"), "{}", text(&o));
-    let mut t = terminal(&e, &[], &[]);
-    // Whoever starts beside it is asked about the session at work first.
-    t.wait_until("the conversation or the question", |s| s.contains('›') || s.contains("1"));
-    drop(std::mem::replace(&mut t, terminal(&e, &["session", "list"], &[])));
-    assert_eq!(pid(&e), old);
+    // The answer comes after the program has asked the daemon and was refused.
+    let mut t = terminal(&e, &["run", "hello"], &[]);
+    let screen = t.wait("Hello! I heard you.");
+    assert!(!screen.contains("was replaced"), "{screen}");
+    assert_eq!((t.exit_code(), pid(&e)), (0, old));
     let id = task["id"].as_str().unwrap();
     assert_eq!(e.wait_task(id, "completed")["attempt"], 1);
-    // The conversation that was closed may come back for half a minute.
+    // Its session may be held for a moment longer.
     let start = std::time::Instant::now();
     loop {
         let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
@@ -266,6 +266,104 @@ fn a_daemon_that_has_a_key_that_is_not_here_stays() {
     assert!(text(&o).contains("daemon restart") && pid(&e) == old, "{}", text(&o));
     let o = cmd(&e, "", &["daemon", "replace"]).env("HEALIX_TEST_SOME_KEY", "k-1234567").output().unwrap();
     assert!(text(&o).contains("was replaced"), "{}", text(&o));
+}
+
+/// The address says nothing about the directory.
+#[test]
+fn a_daemon_of_another_directory_stays() {
+    let (e, other) = (Env::new(), Env::new());
+    let socket = e.dir.path().join("s").display().to_string();
+    let socket = if cfg!(windows) { format!(r"\\.\pipe\hx-test-{}", std::process::id()) } else { socket };
+    let at = |e: &Env, version: &str, args: &[&str]| {
+        let o = cmd(e, version, args).env("HEALIX_SOCKET", &socket).output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        text(&o)
+    };
+    at(&e, OLD, &["daemon", "start"]);
+    let instance = || {
+        let v: Value = serde_json::from_str(&at(&e, "", &["--json", "daemon", "status", "--alive"])).unwrap();
+        v["instance_id"].clone()
+    };
+    let before = instance();
+    let said = at(&other, "", &["daemon", "replace"]);
+    assert!(said.contains("daemon restart"), "{said}");
+    assert_eq!(instance(), before);
+    assert!(!other.home().join("data/daemon.lock").exists(), "none was started for the other one");
+    assert!(at(&e, "", &["daemon", "replace"]).contains("was replaced"));
+    at(&e, "", &["daemon", "stop"]);
+}
+
+#[test]
+fn other_surroundings_keep_it() {
+    let e = Env::new();
+    let old = old_daemon(&e, OLD);
+    let settings = e.home().join("config/settings.json").display().to_string();
+    let path = std::env::split_paths(&std::env::var_os("PATH").unwrap()).next().unwrap();
+    for (k, v) in
+        [("HEALIX_CONFIG", settings.as_str()), ("HTTPS_PROXY", "http://127.0.0.1:9"), ("PATH", path.to_str().unwrap())]
+    {
+        let o = cmd(&e, "", &["daemon", "replace"]).env(k, v).output().unwrap();
+        assert!(o.status.success() && text(&o).contains("daemon restart"), "{k}: {}", text(&o));
+        assert_eq!(pid(&e), old, "{k}");
+    }
+    // Not promised, and said so in the guide.
+    let o =
+        cmd(&e, "", &["--json", "daemon", "replace"]).env("SSH_AUTH_SOCK", "/x").env("LC_ALL", "C").output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["replaced"] == true && pid(&e) != old, "{}", text(&o));
+}
+
+/// The version is installed and the person wants to work: that the daemon could
+/// not be asked is no reason to fail.
+#[test]
+fn what_goes_wrong_before_it_is_touched_fails_nothing() {
+    let e = Env::new();
+    let old = old_daemon(&e, OLD);
+    let lock = e.home().join("data/daemon-replace.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
+    assert!(o.status.success() && text(&o).contains("daemon restart"), "{}", text(&o));
+    let mut t = terminal(&e, &["run", "hello"], &[]);
+    t.wait("Hello! I heard you.");
+    assert_eq!((t.exit_code(), pid(&e)), (0, old));
+}
+
+#[test]
+fn a_lost_answer_is_looked_into() {
+    let e = Env::new();
+    let o = cmd(&e, OLD, &["daemon", "start"]).env("HEALIX_TEST_NO_ANSWER", "1").output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let old = pid(&e);
+    let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
+    assert!(o.status.success() && text(&o).contains("was replaced"), "{}", text(&o));
+    assert_ne!(pid(&e), old);
+}
+
+/// Who comes meanwhile is told what it waits for, and does not work alone.
+#[test]
+fn a_slow_start_is_waited_for_and_no_failure() {
+    let e = Env::new();
+    let piped = std::process::Stdio::piped;
+    old_daemon(&e, OLD);
+    let mut first = cmd(&e, "", &["daemon", "replace"]);
+    let first = first.env("HEALIX_TEST_SLOW_START", "8").stdout(piped()).stderr(piped()).spawn().unwrap();
+    let state = e.home().join("data/update.json");
+    wait("it has begun", || std::fs::read_to_string(&state).ok().filter(|s| !s.contains("\"daemon\":\"\"")));
+    let o = cmd(&e, "", &["--json", "session", "list"]).output().unwrap();
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("is being replaced"), "{}", text(&o));
+    serde_json::from_slice::<Value>(&o.stdout).unwrap();
+    let o = first.wait_with_output().unwrap();
+    assert!(text(&o).contains("is being replaced") && text(&o).contains("was replaced"), "{}", text(&o));
+
+    // Longer than anybody waits.
+    let slow = [("HEALIX_TEST_SLOW_START", "6"), ("HEALIX_TEST_REPLACE_SECS", "1")];
+    let o = cmd(&e, "98.0.0", &["daemon", "replace"]).envs(slow).output().unwrap();
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o));
+    assert!(text(&o).contains("still starting") && !text(&o).contains("No daemon runs"), "{}", text(&o));
+    wait("it comes", || e.run(&["daemon", "status", "--alive"]).status.success().then_some(()));
+    assert_eq!(alive(&e)["version"], "98.0.0");
+    let o = cmd(&e, "98.1.0", &["daemon", "replace"]).output().unwrap();
+    assert!(text(&o).contains("→ 98.1.0"), "{}", text(&o));
 }
 
 /// 0.1.6 and earlier do not know the request. They are asked nothing.

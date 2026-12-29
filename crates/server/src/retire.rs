@@ -4,7 +4,7 @@
 use crate::rpc::Conn;
 use crate::server::{Mode, Server, lock};
 use healix_agent::gate::Pass;
-use healix_core::{brand, now, version};
+use healix_core::{brand, now, surroundings, version};
 use healix_storage::rusqlite::params_from_iter;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -18,6 +18,13 @@ pub struct Started {
     /// In the background by the program itself, and not by a terminal, a
     /// container or another supervisor, which would miss it.
     pub detached: bool,
+}
+
+/// A question about the surroundings of the program that asks. The key is used
+/// for one answer.
+pub(crate) struct Asked {
+    key: String,
+    names: Vec<String>,
 }
 
 /// For what is about to end anyway, such as the last connection of a client
@@ -39,6 +46,12 @@ impl Server {
         if !conn.own {
             return Some("account");
         }
+        // An address can be given that has nothing to do with the directory. The
+        // next daemon would work with another one.
+        let here = self.rt.paths.data_dir.canonicalize().ok();
+        if here.is_none_or(|h| p["data_dir"].as_str().is_none_or(|d| h.as_os_str() != d)) {
+            return Some("data_dir");
+        }
         if !p["program"].as_str().is_some_and(|f| started.program.as_os_str() == f) {
             return Some("program");
         }
@@ -47,12 +60,21 @@ impl Server {
         if !started.detached && !service {
             return Some("start");
         }
-        let set = |v: &Value| v.as_str().is_some_and(|n| std::env::var_os(n).is_some());
-        if !service && p["unset"].as_array().is_some_and(|names| names.iter().any(set)) {
-            return Some("environment");
-        }
         // Somebody chose this, or it is there to be looked at.
         self.safe_mode.then_some("safe_mode")
+    }
+
+    /// What to ask about the surroundings in which the next one would start.
+    async fn ask_about(&self) -> anyhow::Result<Asked> {
+        let rt = self.rt.clone();
+        // Reads files of projects.
+        let text = tokio::task::spawn_blocking(move || rt.says()).await??;
+        let vars = surroundings::vars();
+        let own = vars.keys().filter(|n| surroundings::alike(n)).cloned();
+        let mut names: Vec<String> = surroundings::referred(&text, &vars).into_iter().chain(own).collect();
+        names.sort();
+        names.dedup();
+        Ok(Asked { key: healix_core::sha256_hex(rand::random::<[u8; 32]>()), names })
     }
 
     /// What is in progress, or would be lost. Whoever can change this goes
@@ -66,7 +88,7 @@ impl Server {
                 why.push(what);
             }
         };
-        // Each lock only for a moment, and never two.
+        // Each lock only for a moment. Only a session is locked inside another.
         add("tasks", !lock(&self.running).is_empty());
         add("tasks", !lock(&self.ends).is_empty());
         // Those of a standalone process are not ours. It has a lock while it lives.
@@ -79,6 +101,9 @@ impl Server {
         let asked = "SELECT count(*) FROM approvals WHERE status='pending' AND expires_at>?1";
         add("approvals", some(asked, &[&time])?);
         add("subagents", self.rt.subagents.list().iter().any(|a| a.state == "running"));
+        // Results and notes that nobody has heard are only in memory.
+        add("results", self.rt.subagents.unheard());
+        add("results", lock(&self.open).values().any(|s| !s.live().inbox.is_empty()));
         add("processes", self.rt.procs.list().iter().any(|p| p.running));
         add("commands", !lock(&self.shells).is_empty());
         add("files", !lock(&self.reserved).is_empty());
@@ -102,6 +127,25 @@ impl Server {
         let no = |why: Vec<&str>| Ok(json!({"stopping": false, "because": why}));
         if let Some(why) = self.stays(conn, p) {
             return no(vec![why]);
+        }
+        // What a service gives to its daemon does not depend on who asks.
+        if p["service"] != true {
+            let asked = lock(&conn.asked).take();
+            let told = serde_json::from_value::<surroundings::Told>(p["told"].clone());
+            let (Some(asked), Ok(told)) = (asked, told) else {
+                let busy = self.in_progress()?;
+                if !busy.is_empty() {
+                    return no(busy);
+                }
+                let asked = self.ask_about().await?;
+                let question = json!({"key": asked.key, "names": asked.names});
+                *lock(&conn.asked) = Some(asked);
+                return Ok(json!({"stopping": false, "because": ["environment"], "compare": question}));
+            };
+            let names = surroundings::missing(&asked.key, &asked.names, &surroundings::vars(), &told);
+            if !names.is_empty() {
+                return Ok(json!({"stopping": false, "because": ["environment"], "names": names}));
+            }
         }
         let end = Instant::now() + PATIENCE;
         loop {
@@ -131,7 +175,15 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         tracing::info!(version = brand::version(), by = p["version"].as_str(), "making room for a newer version");
+        // Before the end begins, because the answer can be lost.
+        let what = json!({"client": conn.name, "version": p["version"]});
+        if let Err(e) = self.rt.db.audit(&format!("client:{}", conn.user), "daemon.retire", "", &what) {
+            tracing::error!("keeping the record of a request failed: {e:#}");
+        }
         self.stop_soon();
+        if brand::told("NO_ANSWER").is_some() {
+            std::future::pending::<()>().await;
+        }
         Ok(json!({"stopping": true, "pid": std::process::id()}))
     }
 

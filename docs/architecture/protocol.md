@@ -57,15 +57,25 @@ With capability `daemon.retire`, an operator of the account that the daemon runs
 may ask it to end if nothing is in progress ([ADR 76](../adr/0076-a-new-daemon-after-an-update.md)):
 
 ```json
-{"version":"0.1.8","program":"/path/to/healix","service":false,"unset":["OPENAI_API_KEY"],"request_id":"..."}
+{"version":"0.1.8","program":"/path/to/healix","data_dir":"/home/me/.healix/data","service":false,"request_id":"..."}
 ```
 
-`program` is the resolved path of the program that would run next, `service` says that a
-service manager runs the daemon, and `unset` names variables that the settings refer to and
-that the asking program does not have. The answer is `{"stopping":true,"pid":1}`, after
-which every new connection and change is refused with code `-32004`, or `{"stopping":false,"because":["tasks"]}`,
-and nothing has changed. `because` is for logs; new words may be added. The request is not
-repeated for the same `request_id`: each one is decided anew. Whoever sends it starts the
+`program` and `data_dir` are resolved paths of the program that would run next and of the
+directory it would work with. `service` says that a service manager runs the daemon. The answer is
+`{"stopping":true,"pid":1}`, after which every new connection and change is refused with code
+`-32004`, or `{"stopping":false,"because":["tasks"]}`, and nothing has changed. `because` is for
+logs; new words may be added.
+
+Without a service manager a first request that finds nothing in the way is answered with
+`because` `environment` and `compare`: `{"key":"...","names":["OPENAI_API_KEY"]}`. The client
+repeats the request on the same connection with `told`: `vars` has for each of these names, and for
+each variable of its own that has to be the same, the mark of its value or null, and `places` has the
+marks of the directories in its `PATH`. A mark is the hexadecimal SHA-256 of `key`, a zero byte and the
+hexadecimal SHA-256 of `key`, a zero byte, the name, a zero byte and the value
+(`crates/core/src/surroundings.rs`). A key is good for one answer. If something would be lost, the
+answer has the `names`, never a value.
+
+The request is not repeated for the same `request_id`: each one is decided anew. Whoever sends it starts the
 next daemon.
 
 ### Tasks and tools

@@ -229,21 +229,39 @@ impl App {
         if self.global.standalone || e.default_mode == "standalone" {
             return self.open_standalone(me).await;
         }
-        let c = Local::new(&self.paths);
-        crate::daemon::being_replaced(self).await;
-        match c.open().await {
-            Ok(s) => {
-                drop(s);
-                let conn = match self.open_daemon(me.clone()).await {
-                    // It came between, and is refused by one that ends.
-                    Err(_) if crate::daemon::being_replaced(self).await => self.open_daemon(me.clone()).await?,
-                    r => r?,
-                };
-                return self.renewed(conn, me, purpose).await;
+        let mut asked = false;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if tries > 4 {
+                return self.open_daemon(me).await;
             }
-            // Present but not usable is an error, not a reason to start another.
-            Err(e) if e.kind != ErrorKind::Unavailable => bail!(Exit(exit::UNREACHABLE, e.text(view::screen()))),
-            Err(_) => {}
+            // Meanwhile there may be none, and another one beside it would do harm.
+            crate::daemon::being_replaced(self).await;
+            match Local::new(&self.paths).open().await {
+                Ok(s) => drop(s),
+                // Present but not usable is an error, not a reason to start another.
+                Err(e) if e.kind != ErrorKind::Unavailable => {
+                    bail!(Exit(exit::UNREACHABLE, e.text(view::screen())))
+                }
+                // It began after the look above.
+                Err(_) if crate::daemon::being_replaced(self).await => continue,
+                Err(_) => break,
+            }
+            let conn = match self.open_daemon(me.clone()).await {
+                Ok(c) => c,
+                // It came between, and is refused by one that ends.
+                Err(_) if crate::daemon::being_replaced(self).await => continue,
+                Err(e) => return Err(e),
+            };
+            if asked || !self.outdated(&conn, purpose) {
+                return Ok(conn);
+            }
+            asked = true;
+            let old = conn.link.hello().version;
+            if crate::daemon::replace(self, conn).await?.is_some() {
+                crate::chat::transcript::warn(view::dim(&crate::daemon::replaced(&old)));
+            }
         }
         if e.auto_start_daemon && !crate::update::by_agent() {
             crate::daemon::start(self, Duration::from_secs(20)).await?;
@@ -256,20 +274,13 @@ impl App {
         self.open_standalone(me).await
     }
 
-    /// With a daemon of this version instead of an older one, if a person
-    /// starts work in a terminal and nothing is in progress in the old one.
-    async fn renewed(&self, conn: Conn, me: Identity, purpose: &str) -> Result<Conn> {
-        let old = conn.link.hello().version;
-        let occasion = matches!(purpose, "terminal" | "run") && Self::interactive() && std::env::var_os("CI").is_none();
-        if !occasion || !healix_core::version::newer(brand::version(), &old) || !crate::update::replaces_daemon(self) {
-            return Ok(conn);
-        }
-        if crate::daemon::replace(self, conn).await?.is_some() {
-            crate::chat::transcript::warn(view::dim(&crate::daemon::replaced(&old)));
-        }
-        // Somebody else may be doing it.
-        crate::daemon::being_replaced(self).await;
-        self.open_daemon(me).await
+    /// Whether this is an occasion to put this version in the place of the
+    /// daemon: it is older, and a person starts work in a terminal.
+    fn outdated(&self, conn: &Conn, purpose: &str) -> bool {
+        let person = matches!(purpose, "terminal" | "run") && Self::interactive() && std::env::var_os("CI").is_none();
+        person
+            && healix_core::version::newer(brand::version(), &conn.link.hello().version)
+            && crate::update::replaces_daemon(self)
     }
 
     pub async fn daemon_running(&self) -> bool {

@@ -410,6 +410,7 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     let replace = running && !restart && replaces_daemon(app);
     if replace {
         let mut then = home(app)?;
+        then.extend(app.global.json.then(|| "--json".to_string()));
         then.extend(["daemon".into(), "replace".into()]);
         request["then"] = json!(then);
     }
