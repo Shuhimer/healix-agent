@@ -504,28 +504,27 @@ impl Ui {
     /// The session that a resource belongs to.
     fn session_of(&self, r: &Ref) -> Option<Ref> {
         let v = self.item(r);
-        let id = match r.kind {
+        let mut id: String = match r.kind {
             Kind::Session => r.id.clone(),
             Kind::Task | Kind::Approval | Kind::Event => str(&v, "session").into(),
-            Kind::Agent => {
-                // A subagent has no interface of its own; its session does.
-                let h = self.host(&r.host)?;
-                let mut parent = str(&v, "parent").to_string();
-                for _ in 0..10 {
-                    match h.all(Kind::Agent).find(|(_, a)| a["session"] == parent.as_str()) {
-                        Some((_, a)) => parent = str(a, "parent").into(),
-                        None => break,
-                    }
-                }
-                parent
-            }
+            Kind::Agent => str(&v, "parent").into(),
             Kind::Incident | Kind::Monitor | Kind::Schedule => {
                 [str(&v, "session"), str(&v, "owner_session")].into_iter().find(|s| !s.is_empty())?.into()
             }
             _ => return None,
         };
         let h = self.host(&r.host)?;
-        h.get(Kind::Session, &id).map(|_| Ref { kind: Kind::Session, id, ..r.clone() })
+        // A task, approval or event can name a nested agent's private
+        // session. Follow only this host's parents to a visible session.
+        let mut visited = HashSet::new();
+        while h.get(Kind::Session, &id).is_none() {
+            if id.is_empty() || !visited.insert(id.clone()) {
+                return None;
+            }
+            let (_, agent) = h.all(Kind::Agent).find(|(_, a)| a["session"] == id.as_str())?;
+            id = str(agent, "parent").into();
+        }
+        Some(Ref { kind: Kind::Session, id, ..r.clone() })
     }
 
     pub fn nav(&self) -> Vec<Nav> {

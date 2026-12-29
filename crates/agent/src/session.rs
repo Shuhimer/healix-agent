@@ -399,6 +399,18 @@ impl Sessions {
         self.db.read(|c| c.prepare(&sql)?.query_map(params![limit as i64, archived], Self::map)?.collect())
     }
 
+    /// Resolve only the directory page requested by the server. IDs are exact,
+    /// never names or the varying suffix accepted at the command line.
+    pub fn directory(&self, ids: &[&str]) -> Result<Vec<SessionInfo>> {
+        let sql = format!(
+            "SELECT {} FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+             AND kind <> 'subagent' ORDER BY id",
+            Self::COLS
+        );
+        let ids = serde_json::to_string(ids)?;
+        self.db.read(|c| c.prepare_cached(&sql)?.query_map([ids], Self::map)?.collect())
+    }
+
     /// The subagents of a session, and theirs.
     pub fn below(&self, id: &str) -> Result<Vec<String>> {
         let sql =
