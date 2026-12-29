@@ -407,6 +407,8 @@ function pane(sid, summary, watch = false) {
   let sub = "",
     current = summary,
     active = false,
+    running = "",
+    preferred = "queue",
     control = false,
     observe = watch || hello?.role === "observer";
   let visible = false,
@@ -424,6 +426,7 @@ function pane(sid, summary, watch = false) {
   const feed = $("feed"),
     scroll = $("scroll"),
     draft = $("prompt"),
+    choice = $("busyChoice"),
     decision = $("decision");
   scroll.onscroll = () => {
     if (visible) savedTop = scroll.scrollTop;
@@ -522,6 +525,12 @@ function pane(sid, summary, watch = false) {
       if (review === ticket) field("isolation").textContent = t("autoError");
     }
   });
+  function updateTask(id) {
+    if (running !== id) choice.value = preferred;
+    running = id;
+    active = !!id;
+  }
+  choice.onchange = () => sync();
   function sync() {
     syncAuto();
     const view = !canAct();
@@ -539,7 +548,15 @@ function pane(sid, summary, watch = false) {
     $("send").disabled =
       view || !!delivery.pending || !draft.value.trim() || !!question || waiting.length > 0;
     $("stop").hidden = !active || view;
-    draft.placeholder = t(active ? "join" : "message");
+    choice.hidden = !active || view || !!question || !!waiting.length;
+    choice.disabled = choice.hidden || !!delivery.pending;
+    if (choice.hidden) choice.value = preferred;
+    const guarded = running && hello?.capabilities.includes("tasks.busy_actions");
+    for (const item of choice.options) {
+      item.disabled = item.value === "join" ? !hello?.capabilities.includes("tasks.join")
+        : item.value !== "queue" && !guarded;
+    }
+    draft.placeholder = t(active && choice.value === "join" ? "join" : "message");
     $("activity").textContent = t(
       view ? "readonly" : question || waiting.length ? "waiting" : active ? "busy" : "idle",
     );
@@ -936,9 +953,14 @@ function pane(sid, summary, watch = false) {
     }
     if (e.kind.startsWith("task.") || e.kind.startsWith("session.")) {
       if (e.kind.startsWith("task.")) {
-        active =
-          !["task.completed", "task.failed", "task.cancelled", "task.interrupted"].includes(e.kind) &&
-          p.state !== "cancelled";
+        // A queued task or the end of an input that joined the active
+        // task does not change the target of a busy action.
+        const id = e.task || p.id;
+        if (id && ["running", "waiting_for_input", "waiting_for_approval"].includes(p.state)) {
+          updateTask(id);
+        } else if (id === running && ["completed", "failed", "interrupted", "cancelled", "paused"].includes(p.state)) {
+          updateTask("");
+        }
       }
       sync();
       clearTimeout(refresh);
@@ -966,7 +988,10 @@ function pane(sid, summary, watch = false) {
     current = a.session;
     control = a.mode === "interactive";
     observe = !control;
-    active = a.tasks?.length > 0;
+    preferred = a.while_busy !== "queue" && hello.capabilities.includes("tasks.join") ? "join" : "queue";
+    choice.value = preferred;
+    updateTask(a.running_task ?? a.tasks?.find((row) =>
+      ["running", "waiting_for_input", "waiting_for_approval"].includes(row.state))?.id ?? "");
     waiting = a.approvals || [];
     question = a.question;
     resetFeed();
@@ -1095,20 +1120,37 @@ function pane(sid, summary, watch = false) {
 
   async function send(prompt) {
     if (delivery.uncertain && delivery.input.trim() === draft.value.trim() && !confirm(t("duplicate"))) return false;
+    const action = active ? choice.value : "queue";
+    const target = running;
+    if (action === "interrupt" && !confirm(t("busyConfirm"))) return false;
+    if (action === "fork" && !space()) return false;
     const request = crypto.randomUUID();
+    const socket = link, key = epoch;
     const attempt = (delivery = { pending: true, input: draft.value, session: sid, task: "tsk_" + request });
-    const socket = link;
+    let submitting = false;
     notice();
     sync();
     draft.focus();
     try {
-      const row = await socket.submit(
-        { session: sid, prompt, join: active && hello.capabilities.includes("tasks.join") },
-        request,
-      );
+      if (action === "fork" || action === "interrupt") {
+        if (!target || !hello.capabilities.includes("tasks.busy_actions")) return false;
+        const args = { session: sid, expected_task: target };
+        const result = await socket.call("session." + action, args, true);
+        // Never continue a multi-step action across a disconnect or control loss.
+        if (key !== epoch || socket !== link || !canAct() || question || waiting.length) return false;
+        if (action === "fork") {
+          if (!result.id || result.id === sid) throw new Error();
+          attempt.session = result.id;
+        } else if (result.task !== target) throw new Error();
+      }
+      const body = { session: attempt.session, prompt };
+      if (hello.capabilities.includes("tasks.join")) body.join = action === "join";
+      submitting = true;
+      const row = await socket.submit(body, request);
       if (!received(attempt, row)) throw new Error();
+      if (action === "fork" && key === epoch && focused === sid && canAct()) await attach(attempt.session);
     } catch (err) {
-      if (err.refused) {
+      if (!submitting || err.refused) {
         attempt.input = "";
         if (attempt === delivery) notice(err.message || t("unknown"));
       } else {
@@ -1118,7 +1160,11 @@ function pane(sid, summary, watch = false) {
       return false;
     } finally {
       attempt.pending = false;
-      if (attempt === delivery) sync();
+      if (!submitting) attempt.input = "";
+      if (attempt === delivery) {
+        choice.value = preferred;
+        sync();
+      }
     }
   }
   $("stop").onclick = guarded(async () => {
@@ -1163,7 +1209,9 @@ function pane(sid, summary, watch = false) {
     refresh(row) {
       if (row) {
         current = row;
-        active = working(row);
+        // A list read can predate the latest event and cannot identify the
+        // task. Once attached, trust the snapshot and the ordered event feed.
+        if (!attached) active = working(row);
       }
       sync();
     },

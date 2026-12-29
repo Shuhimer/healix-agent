@@ -871,3 +871,42 @@ async fn dashboard_pages_five_thousand_large_tasks_within_the_frame_limit() {
     let full = get(&l, "task.get", json!({"id":"tsk_05000"})).await;
     assert_eq!(full["result"], body);
 }
+
+#[tokio::test]
+async fn attachment_carries_the_daemons_busy_preference() {
+    for (mode, wanted) in
+        [(healix_core::config::WhileBusy::Join, "join"), (healix_core::config::WhileBusy::Queue, "queue")]
+    {
+        let h = Host::new(json!([]), |c| c.execution.while_busy = mode);
+        let s = h.start(Mode::Daemon).await;
+        let l = link(&s, "operator", Role::Operator).await;
+        let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+        let a = get(&l, "session.attach", json!({"session": sid,"mode":"interactive"})).await;
+        assert_eq!(a["while_busy"], wanted);
+        assert!(l.hello().capabilities.iter().any(|c| c == "tasks.busy_actions"));
+        s.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_busy_choice_cannot_interrupt_a_successor_or_branch_without_control() {
+    let h = Host::new(json!([{"when":"hold","until":"never","text":"finished"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "operator", Role::Operator).await;
+    let w = link(&s, "watcher", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd":h.a()})).await);
+    get(&l, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    get(&w, "session.attach", json!({"session":sid,"mode":"read_only"})).await;
+    let task = id(&act(&l, "task.submit", json!({"session":sid,"prompt":"hold"})).await);
+    until(&l, &task, &["running"]).await;
+    let same = json!({"session":sid,"expected_task":task});
+    for method in ["session.interrupt", "session.fork"] {
+        assert!(l.act(method, json!({"session":sid,"expected_task":"previous"})).await.is_err());
+        assert!(w.act(method, same.clone()).await.is_err());
+    }
+    assert_eq!(get(&l, "task.get", json!({"id":task})).await["state"], "running");
+    assert_ne!(id(&act(&l, "session.fork", same.clone()).await), sid);
+    assert_eq!(act(&l, "session.interrupt", same).await["task"], task);
+    until(&l, &task, &["cancelled"]).await;
+    s.shutdown().await;
+}

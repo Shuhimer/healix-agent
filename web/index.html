@@ -93,6 +93,12 @@
             <section id="decision" hidden></section>
             <form id="compose">
               <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
+              <select id="busyChoice" data-label="busyLabel" hidden>
+                <option value="join" data-t="busyJoin"></option>
+                <option value="queue" data-t="busyQueue"></option>
+                <option value="interrupt" data-t="busyInterrupt"></option>
+                <option value="fork" data-t="busyFork"></option>
+              </select>
               <div class="bar">
                 <span id="model"></span><span id="permission"></span>
                 <button type="button" id="auto" data-t="auto" hidden></button>

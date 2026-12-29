@@ -456,6 +456,17 @@ pre {
   padding: 13px 14px 11px;
   box-shadow: var(--shadow);
 }
+[data-part="busyChoice"] {
+  width: 100%;
+  min-height: 36px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  font: inherit;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--side);
+  color: var(--ink);
+}
 [data-part="prompt"] {
   display: block;
   resize: none;

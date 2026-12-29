@@ -821,8 +821,17 @@ Run `healix web` and enter the code printed in your terminal. On a headless
 machine use `--no-open` and open the address through a secure connection.
 The browser shows sessions of this server. Choose **New session** or select
 a session. **Take control** needs confirmation when a terminal controls the
-session. Use Enter to send or Shift+Enter for a new line. A new prompt during
-work joins it when supported. Review the full command before approving once.
+session. Use Enter to send or Shift+Enter for a new line.
+
+During work, the selector follows the server's `healix.execution.while_busy`.
+Join the current task at its next step or queue a separate task. You can also
+confirm an interruption before queuing, or run in a copy in a new tab. The
+copy shares files and omits unfinished steps. If disconnected between actions,
+check whether the first action took effect before sending again. Older servers
+default to joining when supported and otherwise queue. They cannot target an
+interruption or copy from this selector.
+
+Review the full command before approving once.
 **Approve once** and **Accept plan** can be clicked half a second after the
 request appeared. Characters that cannot be seen are shown as `\u{…}`.
 A request with a very long diff can only be approved in the terminal.
