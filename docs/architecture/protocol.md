@@ -136,6 +136,13 @@ task takes it over between two steps, in one transaction with the message; if it
 ends earlier the prompt runs as an ordinary task. So it is neither lost nor used
 twice.
 
+`tasks.busy_actions` adds `while_busy` (`join` or `queue`) and `running_task`
+(ID or null) to `session.attach`. With that capability only, a controller
+can include `expected_task` in `session.interrupt` or `session.fork`. The
+server rejects a changed task or lost control. A targeted interrupt leaves
+other shells alone. Omit the argument for the existing session-wide actions.
+See [ADR 89](../adr/0089-choices-while-busy.md).
+
 `task.submit` takes `images` (capability `images`): a list of `name`, the word that
 stands for the picture in the prompt, and `data`, the file in Base64. The server
 checks them before it stores the task, and keeps the bytes with the session. A
@@ -414,6 +421,16 @@ control. Session summaries carry optional `auto_approve`, null when off,
 otherwise an object with boolean `cargo`, `node`, `reject`, numeric `minutes`,
 `remaining_secs` and `uses`. Refresh after `session.updated`, control changes
 and task completion. The server checks expiry independently of the display.
+
+With capability `session.auto_history`, an observer or operator can request
+`session.auto_history {session}`. It returns `auto_approve` (the current scope
+or null) and `rows` (newest first). Active scopes add a boolean `bound` for
+an assigned foreground task. Each row has UTC `at` (YYYY-MM-DD HH:MM:SS)
+and a `reason`. Allowed reasons are `write`, `edit`, `cargo`, `npm` and `used`
+(unspecified). Refusals are `outside_scope` or `scope_changed`. Do not infer
+success or permissions from the report. At most 20 entries for this session
+within the last 4,096 host audit sequence numbers are returned. Older clients
+can continue reading session summaries.
 
 Send `session.auto_approve` with a fresh request_id, session ID and action.
 Only the live interactive operator can change it. Never retry automatically.

@@ -209,3 +209,36 @@ test("read-only menus and stale interruption targets never mutate a session", as
   assert.ok(p.find("cmd-view"));
   assert.deepEqual(p.actions, []);
 });
+
+test("permission history is read-only, bounded and requires server support", async () => {
+  const p = pane(async (method, body) => {
+    assert.equal(method, "session.auto_history");
+    assert.deepEqual(body, { session: "a" });
+    return {
+      auto_approve: null,
+      rows: [
+        { reason: "write" },
+        { reason: "scope_changed" },
+        ...Array(19).fill({ reason: "untrusted-label" }),
+      ],
+    };
+  }, ["session.auto_history"]);
+  p.ctx.canAct = false;
+  p.ctx.hello.role = "observer";
+  await p.form.find("cmd-menu").onclick();
+  const item = p.form.panel.children.find((row) => row.textContent?.startsWith("/permissions"));
+  assert.ok(item);
+  await item.onclick();
+  const text = p.find("cmd-result").textContent;
+  assert.match(text, /autoInactive/);
+  assert.match(text, /autoReason_write/);
+  assert.match(text, /autoReason_scope_changed/);
+  assert.equal(text.match(/autoReason_unknown/g)?.length, 18);
+  assert.doesNotMatch(text, /untrusted-label/);
+  assert.deepEqual(p.actions, []);
+  const old = pane(() => assert.fail(), []);
+  old.type("/permissions");
+  await old.submit("/permissions");
+  assert.equal(old.find("cmd-heading").textContent, "cmdUnavailable");
+  assert.deepEqual(old.actions, []);
+});

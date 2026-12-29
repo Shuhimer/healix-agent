@@ -470,6 +470,14 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+When a prompt is refused, the terminal restores the draft and its attached
+pictures. If you started typing something else, or the result is uncertain,
+use ↑ in the prompt editor to recall it. Check the session and task ID
+before repeating uncertain work. Pictures stay in the session's bounded
+memory cache. The browser keeps a draft in its tab and checks the receipt
+after reconnecting. Neither client automatically resends a lost prompt.
+Close the program or reload the page and the in-memory draft is gone.
+
 If `healix run` or `healix task submit` waits a second for the server to
 save the task, it prints a lookup command on standard error. While a new
 session is being prepared, the prompt has not yet been sent. After a lost
@@ -829,8 +837,17 @@ Run `healix web` and enter the code printed in your terminal. On a headless
 machine use `--no-open` and open the address through a secure connection.
 The browser shows sessions of this server. Choose **New session** or select
 a session. **Take control** needs confirmation when a terminal controls the
-session. Use Enter to send or Shift+Enter for a new line. A new prompt during
-work joins it when supported. Review the full command before approving once.
+session. Use Enter to send or Shift+Enter for a new line.
+
+During work, the selector follows the server's `healix.execution.while_busy`.
+Join the current task at its next step or queue a separate task. You can also
+confirm an interruption before queuing, or run in a copy in a new tab. The
+copy shares files and omits unfinished steps. If disconnected between actions,
+check whether the first action took effect before sending again. Older servers
+default to joining when supported and otherwise queue. They cannot target an
+interruption or copy from this selector.
+
+Review the full command before approving once.
 **Approve once** and **Accept plan** can be clicked half a second after the
 request appeared. Characters that cannot be seen are shown as `\u{…}`.
 A request with a very long diff can only be approved in the terminal.
@@ -936,6 +953,15 @@ compatible restrictive sandbox with networking off. They cover only structured
 code. Use a disposable checkout. If isolation is unavailable, file edits can
 still be selected. This feature gives no extra approval to pushes, publishing,
 shell strings, settings, hidden paths, MCP or hooks. Normal rules still apply.
+
+Use `/permissions` in chat or the web to check whether the scope is waiting
+for foreground work or applies now. Dashboard session details show the
+selected commands, time and refusal setting. Refresh the view to check again.
+Even after revocation, the command shows up to 20 recent uses and refusals
+for this session from the host’s last 4,096 audit entries, newest first in UTC.
+An allowed operation can still fail. Other permission rules and manual
+decisions have separate records. No command arguments or paths appear
+in this history. Older servers may show only the current scope in chat.
 
 Check the badge and `/permissions`. Use `/permissions normal` or the web
 off button to revoke. Disconnect, loss of control, planning, emergency pause

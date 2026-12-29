@@ -1368,7 +1368,12 @@ impl Runtime {
         if let Some(t) = &mut ctx.session.live().turn {
             t.auto_blocked = true;
         }
-        self.db.audit(&ctx.actor(), "auto.refused", &ctx.session.id, &json!({"tool":tool.name,"reason":reason}))?;
+        // Other tools can have names supplied by an external server.
+        let name = match tool.name.as_str() {
+            "write" | "edit" | "exec" => tool.name.as_str(),
+            _ => "other",
+        };
+        self.db.audit(&ctx.actor(), "auto.refused", &ctx.session.id, &json!({"tool":name,"reason":reason}))?;
         Ok(())
     }
 
@@ -1409,11 +1414,19 @@ impl Runtime {
                         match ticket.start(&ctx, &tool, &p.call.arguments).await {
                             Some(cmd) => {
                                 spec = cmd;
+                                // Label a decision policy already made. Never log argv or paths.
+                                let reason = match tool.name.as_str() {
+                                    "write" => "write",
+                                    "edit" => "edit",
+                                    "exec" if p.call.arguments["program"] == "cargo" => "cargo",
+                                    "exec" if p.call.arguments["program"] == "npm" => "npm",
+                                    _ => "used",
+                                };
                                 self.db.audit(
                                     &ctx.actor(),
                                     "auto.used",
                                     &s.id,
-                                    &json!({"tool":tool.name,"task":ticket.task}),
+                                    &json!({"tool":tool.name,"task":ticket.task,"reason":reason}),
                                 )?;
                             }
                             None => {

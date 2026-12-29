@@ -25,9 +25,11 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
     "session.require_model",
+    "session.auto_history",
     "tasks",
     "task.result",
     "tasks.join",
+    "tasks.busy_actions",
     "tasks.limits",
     "summary",
     "events.resume",
@@ -106,6 +108,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
+        "session.auto_history" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -676,6 +679,19 @@ impl Server {
         Ok(())
     }
 
+    // An optional target binds a busy action to the task a controller saw.
+    // Existing callers that omit the field keep their session-wide behavior.
+    fn busy_target(&self, conn: &Conn, session: &str, p: &Value) -> Result<()> {
+        self.check_control(conn, session)?;
+        let controls = lock(&self.leases)
+            .get(session)
+            .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none());
+        if !controls || !lock(&self.running).get(session).is_some_and(|r| p["expected_task"] == r.task) {
+            bail!(Said::new("e.busy_task_changed"));
+        }
+        Ok(())
+    }
+
     fn take_control(&self, conn: &Conn, session: &str, force: bool) -> Result<bool> {
         let previous = {
             let mut l = lock(&self.leases);
@@ -937,8 +953,10 @@ impl Server {
         let left = events.len() - keep.count();
         let events = &events[left..];
         let (pictures, length) = self.pictures(&info.id)?;
+        let running = lock(&self.running).get(&info.id).map(|r| r.task.clone());
         Ok(json!({
             "pictures": pictures,
+            "while_busy": self.rt.config.execution.while_busy, "running_task": running,
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events, "events_left_out": left,
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
@@ -1135,6 +1153,7 @@ impl Server {
                 v
             }
             "session.create" => self.summary(&self.create_session(serde_json::from_value(p.clone())?)?)?,
+            "session.auto_history" => self.auto_history(&session()?.id)?,
             "session.auto_approve" => self.auto_approve(conn, p).await?,
             "session.update" => self.update_session(conn, p)?,
             "session.history" => {
@@ -1228,13 +1247,20 @@ impl Server {
             }
             "session.interrupt" => {
                 let i = session()?;
+                if p.get("expected_task").is_some() {
+                    self.busy_target(conn, &i.id, p)?;
+                    let task = self
+                        .interrupt_session(&i.id, &conn.user, Some(s("expected_task")))
+                        .ok_or_else(|| Said::new("e.busy_task_changed"))?;
+                    return Ok(json!({"task":task,"shells":0}));
+                }
                 self.check_control(conn, &i.id)?;
                 let mut shells = 0;
                 for (_, c) in lock(&self.shells).iter().filter(|(s, _)| *s == i.id) {
                     c.cancel();
                     shells += 1;
                 }
-                json!({"task": self.interrupt_session(&i.id, &conn.user), "shells": shells})
+                json!({"task": self.interrupt_session(&i.id, &conn.user, None), "shells": shells})
             }
             "session.pause" => {
                 let i = session()?;
@@ -1274,7 +1300,7 @@ impl Server {
                 self.revoke_auto(&i.id);
                 self.adopt(&i.id)?;
                 self.set_state(&i.id, "stopped")?;
-                self.interrupt_session(&i.id, &conn.user);
+                self.interrupt_session(&i.id, &conn.user, None);
                 self.stop_processes(&i.id).await;
                 self.rt.mcp.leave(&self.rt, &i.id).await;
                 if let Some(s) = self.opened(&i.id) {
@@ -1320,6 +1346,9 @@ impl Server {
             }
             "session.fork" => {
                 let i = session()?;
+                if p.get("expected_task").is_some() {
+                    self.busy_target(conn, &i.id, p)?;
+                }
                 let new = self.rt.sessions.branch(
                     &i.id,
                     p["name"].as_str(),

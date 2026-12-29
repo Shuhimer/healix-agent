@@ -69,6 +69,38 @@ impl Server {
         self.require_quiet(&i.id)
     }
 
+    /// Only an explicit inspection reads the audit log. Bound the scan by
+    /// sequence number even when the session has never used this feature.
+    pub(super) fn auto_history(&self, id: &str) -> Result<Value> {
+        let entries = self.rt.db.rows(
+            "SELECT strftime('%Y-%m-%d %H:%M:%S',at) AS at, action, substr(detail,1,512) AS data
+             FROM audit WHERE seq > (SELECT max(seq) FROM audit) - 4096
+             AND target=?1 AND action IN ('auto.used','auto.refused')
+             ORDER BY seq DESC LIMIT 20",
+            [id],
+        )?;
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                // Never forward untrusted labels, raw audit details, or identifiers.
+                let detail = &entry["data"];
+                let reason = if entry["action"] == "auto.used" {
+                    match detail["reason"].as_str().or_else(|| detail["tool"].as_str()) {
+                        Some(r @ ("write" | "edit" | "cargo" | "npm")) => r,
+                        _ => "used",
+                    }
+                } else if detail["reason"] == "scope_changed" {
+                    "scope_changed"
+                } else {
+                    "outside_scope"
+                };
+                json!({"at":entry["at"],"reason":reason})
+            })
+            .collect();
+        let scope = self.opened(id).map(|s| s.live().auto.summary());
+        Ok(json!({"auto_approve":scope,"rows":rows}))
+    }
+
     pub(super) async fn auto_approve(&self, conn: &Conn, p: &Value) -> Result<Value> {
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
         let id = &i.id;

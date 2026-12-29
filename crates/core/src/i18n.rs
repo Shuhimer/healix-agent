@@ -22,6 +22,31 @@ fn load(src: &str) -> Table {
 }
 
 impl Lang {
+    /// Summarize confirmed permissions and preview options without inferring
+    /// that the current foreground task owns an older daemon's consent.
+    pub fn auto_scope(self, options: &serde_json::Value) -> String {
+        let mut labels = vec![self.t("auto.files")];
+        if options["cargo"] == true {
+            labels.push("cargo check / build / test / clippy".into());
+        }
+        if options["node"] == true {
+            labels.push("npm test / npm run build".into());
+        }
+        if let Some(bound) = options["bound"].as_bool() {
+            labels.push(self.t(if bound { "browser.autoBound" } else { "browser.autoWaiting" }));
+        }
+        labels.push(match options["remaining_secs"].as_u64().filter(|_| options["minutes"] != 0) {
+            Some(s) => self.tf("auto.remaining", &[("s", &s.to_string())]),
+            None if options["minutes"] == 30 || options["minutes"] == 60 => {
+                self.tf("auto.minutes", &[("n", &options["minutes"].to_string())])
+            }
+            _ if options["bound"] == true => self.t("browser.autoTask"),
+            _ => self.t("auto.next"),
+        });
+        labels.push(self.t(if options["reject"] == true { "auto.reject" } else { "auto.ask" }));
+        labels.join(" · ")
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Lang::En => "en",

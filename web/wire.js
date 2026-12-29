@@ -31,7 +31,10 @@ export class Wire {
         if (msg.method === "event") return receive(msg.params.event, msg.params.sub);
         const call = this.pending.get(msg.id);
         this.pending.delete(msg.id);
-        if (call) msg.error ? call.reject(new Error(msg.error.message)) : call.resolve(msg.result);
+        if (call && msg.error) {
+          const refused = msg.error.data?.reason !== "unknown_outcome";
+          call.reject(Object.assign(new Error(msg.error.message), { refused }));
+        } else if (call) call.resolve(msg.result);
       } catch {
         this.socket.close();
       }
@@ -61,8 +64,8 @@ export class Wire {
     return rows;
   }
   /** @param {import('./proto').Submit} body */
-  submit(body) {
-    return this.call("task.submit", body, true);
+  submit(body, request = crypto.randomUUID()) {
+    return this.call("task.submit", { ...body, request_id: request });
   }
   /** @param {import('./proto').CreateSession} body */
   create(body) {
