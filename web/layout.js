@@ -1,0 +1,308 @@
+import { seen } from "./text.js";
+
+const paths = {
+  open: "M4 6h16M4 12h16M4 18h16",
+  new: "M12 5v14M5 12h14",
+  close: "M6 6l12 12M6 18 18 6",
+  right: "M3 4h18v16H3zM12 4v16M15 12h3m-1.5-1.5v3",
+  below: "M3 4h18v16H3zM3 12h18M10.5 16h3M12 14.5v3",
+  single: "M3 4h18v16H3z",
+  swap: "M3 8h17l-4-4M21 16H4l4 4",
+  equal: "M5 9h14M5 15h14",
+  view: "M2 12q10-15 20 0Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+};
+function icon(key) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", paths[key]);
+  svg.append(path);
+  return svg;
+}
+function add(parent, tag, cls, role) {
+  const el = document.createElement(tag);
+  el.className = cls;
+  if (role) el.setAttribute("role", role);
+  if (tag === "button") el.type = "button";
+  parent.append(el);
+  return el;
+}
+function label(el, text) {
+  if (el.title === text) return;
+  el.title = text;
+  el.setAttribute("aria-label", text);
+}
+function action(parent, key, run) {
+  const button = add(parent, "button", "icon");
+  button.dataset.layout = key;
+  button.append(icon(key));
+  button.onclick = run;
+  return button;
+}
+
+// Keep the tab order independent of the two pane slots. A narrow viewport
+// only hides a slot. Resizing never detaches a session or moves its editor.
+export function layout(root, t, callbacks) {
+  const bar = add(root, "div", "layout-bar");
+  const strip = add(bar, "div", "layout-tabs", "tablist");
+  const controls = add(bar, "div", "layout-controls");
+  const status = add(root, "div", "layout-status", "status");
+  const grid = add(root, "div", "layout-panes");
+  const divider = add(grid, "div", "layout-divider", "separator");
+  divider.tabIndex = 0;
+  const entries = new Map();
+  let tabs = [],
+    slots = [],
+    shown = [],
+    active = "",
+    pending = "",
+    mode = "single",
+    serial = 0,
+    fraction = 0.5,
+    drag = null;
+  const buttons = {
+    open: action(controls, "open", callbacks.open),
+    new: action(controls, "new", callbacks.newSession),
+    right: action(controls, "right", () => split("right")),
+    below: action(controls, "below", () => split("below")),
+    swap: action(controls, "swap", () => {
+      slots.reverse();
+      draw();
+    }),
+    equal: action(controls, "equal", () => resize(0.5)),
+    single: action(controls, "single", () => {
+      single();
+      draw();
+    }),
+  };
+  function single() {
+    slots = [active];
+    pending = "";
+    mode = "single";
+  }
+  function split(direction) {
+    const other = slots.find((id) => id !== active) ?? tabs.find((tab) => tab.id !== active)?.id;
+    if (!other) {
+      pending = direction;
+      callbacks.open();
+      return;
+    }
+    if (slots.length < 2) slots = [active, other];
+    mode = direction;
+    fraction = 0.5;
+    draw();
+  }
+  function select(id) {
+    if (pending && id !== active && active) {
+      slots = [active, id];
+      mode = pending;
+      fraction = 0.5;
+    } else if (!slots.includes(id)) {
+      slots[Math.max(0, slots.indexOf(active))] = id;
+    }
+    active = id;
+    pending = "";
+  }
+  function show(id) {
+    if (!tabs.some((tab) => tab.id === id)) return;
+    select(id);
+    draw();
+  }
+
+  function create(element) {
+    const panel = add(grid, "div", "layout-panel", "tabpanel");
+    panel.append(element);
+    const group = add(strip, "div", "layout-tab");
+    const tab = add(group, "button", "layout-label", "tab");
+    tab.id = "desk-tab-" + ++serial;
+    panel.id = "desk-pane-" + serial;
+    tab.setAttribute("aria-controls", panel.id);
+    panel.setAttribute("aria-labelledby", tab.id);
+    const copy = add(tab, "span", "layout-copy");
+    const title = add(copy, "span", "layout-title");
+    const state = add(copy, "small", "layout-state");
+    const eye = icon("view");
+    tab.append(eye);
+    const badge = add(tab, "span", "layout-badge");
+    const entry = { panel, group, tab, title, state, eye, badge };
+    entry.close = action(group, "close", () => callbacks.close(entry.id));
+    const focus = () => {
+      if (entry.id !== active) callbacks.focus(entry.id);
+    };
+    panel.addEventListener("pointerdown", focus, true);
+    panel.addEventListener("focusin", focus);
+    tab.onclick = focus;
+    tab.onkeydown = (e) => {
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+      const i = tabs.findIndex((item) => item.id === entry.id);
+      const target = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (typeof target !== "number") return;
+      e.preventDefault();
+      const next = tabs[(target + tabs.length) % tabs.length];
+      tab.tabIndex = -1;
+      const to = entries.get(next.element).tab;
+      to.tabIndex = 0;
+      to.focus();
+    };
+    return entry;
+  }
+  function update(next, focusedId) {
+    tabs = next.map((item) => ({ ...item }));
+    let lostFocus = false;
+    for (const [element, entry] of entries) {
+      if (tabs.some((tab) => tab.element === element)) continue;
+      lostFocus ||=
+        entry.group.contains(document.activeElement) || entry.panel.contains(document.activeElement);
+      entry.group.remove();
+      entry.panel.remove();
+      entries.delete(element);
+    }
+    if (active !== focusedId || !slots.length) select(focusedId);
+    if (slots.some((id) => !tabs.some((tab) => tab.id === id))) single();
+
+    strip.setAttribute("aria-label", t("tabs"));
+    label(divider, t("splitResize"));
+    for (const [key, word] of Object.entries({
+      open: "tabOpen",
+      new: "new",
+      right: "splitRight",
+      below: "splitBelow",
+      single: "splitSingle",
+      swap: "splitSwap",
+      equal: "splitEqual",
+    }))
+      label(buttons[key], t(word));
+    buttons.new.disabled = !!document.getElementById("new")?.disabled;
+    const announcements = [];
+    for (const item of tabs) {
+      const { id, element, approvals, unread, readonly, state } = item;
+      const entry = entries.get(element) ?? create(element);
+      entries.set(element, entry);
+      const name = seen(item.name || t("select"));
+      const attention = approvals ? t("tabAttention") + " " + Number(approvals) : "";
+      const summary = [name, state, readonly && t("readonly"), attention].filter(Boolean).join(" · ");
+      if (entry.id === id && entry.summary !== summary && !shown.includes(id)) announcements.push(summary);
+      entry.id = id;
+      entry.summary = summary;
+      entry.group.hidden = !id;
+      if (entry.title.textContent !== name) entry.title.textContent = name;
+      if (entry.state.textContent !== state) entry.state.textContent = state ?? "";
+      entry.eye.style.display = readonly ? "" : "none";
+      label(entry.tab, unread ? summary + " · " + t("tabUnread") : summary);
+      label(entry.close, t("tabClose") + " · " + name);
+      entry.badge.hidden = !approvals && !unread;
+      const count = approvals ? String(Number(approvals)) : "";
+      if (entry.badge.textContent !== count) entry.badge.textContent = count;
+    }
+    if (announcements.length) status.textContent = announcements.join(". ");
+    draw();
+    if (lostFocus) strip.querySelector('[aria-selected="true"]')?.focus();
+  }
+
+  const gutter = 12;
+  function draw() {
+    const canRight = grid.clientWidth >= 840 + gutter && grid.clientHeight >= 320;
+    const canBelow = grid.clientWidth >= 420 && grid.clientHeight >= 640 + gutter;
+    const both = slots.length === 2 && (mode === "right" ? canRight : canBelow);
+    const visible = both ? slots : [active];
+    buttons.right.hidden = !active || !canRight;
+    buttons.below.hidden = !active || !canBelow;
+    buttons.swap.hidden = buttons.equal.hidden = !both;
+    buttons.single.hidden = slots.length < 2;
+    divider.hidden = !both;
+    grid.dataset.mode = both ? mode : "single";
+    if (both) resize(fraction);
+    const roving =
+      strip.contains(document.activeElement) && document.activeElement.getAttribute("role") === "tab";
+    const changed =
+      strip.querySelector('[aria-selected="true"]') !==
+      entries.get(tabs.find((item) => item.id === active)?.element)?.tab;
+    for (const { id, element } of tabs) {
+      const entry = entries.get(element);
+      const position = visible.indexOf(id);
+      const focused = active === id;
+      element.hidden = entry.panel.hidden = position < 0;
+      entry.panel.classList.toggle("layout-first", position === 0);
+      entry.panel.classList.toggle("layout-current", focused);
+      entry.group.classList.toggle("layout-visible", position >= 0);
+      entry.group.classList.toggle("layout-current", focused);
+      entry.tab.setAttribute("aria-selected", String(focused));
+      if (changed || !roving) entry.tab.tabIndex = focused ? 0 : -1;
+      entry.close.tabIndex = focused ? 0 : -1;
+      if (focused && changed) entry.group.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    if (visible.length !== shown.length || visible.some((id, i) => shown[i] !== id)) {
+      shown = [...visible];
+      callbacks.visibility();
+    }
+  }
+
+  const across = () => mode === "right";
+  const extent = () => (across() ? grid.clientWidth : grid.clientHeight) - gutter;
+  function resize(value) {
+    const size = extent(),
+      min = across() ? 420 : 320;
+    if (size < 2 * min) return;
+    fraction = Math.min(1 - min / size, Math.max(min / size, value));
+    grid.style.setProperty("--lead", fraction * size + "px");
+    divider.setAttribute("aria-orientation", across() ? "vertical" : "horizontal");
+    divider.setAttribute("aria-valuemin", String(Math.round((min / size) * 100)));
+    divider.setAttribute("aria-valuemax", String(Math.round((1 - min / size) * 100)));
+    divider.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+  }
+  divider.onkeydown = (e) => {
+    if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+    const delta = 24 / extent();
+    const directions = across()
+      ? { ArrowLeft: -delta, ArrowRight: delta }
+      : { ArrowUp: -delta, ArrowDown: delta };
+    if (e.key === "Home") resize(0);
+    else if (e.key === "End") resize(1);
+    else if (e.key === "Enter") resize(0.5);
+    else if (typeof directions[e.key] === "number") resize(fraction + directions[e.key]);
+    else return;
+    e.preventDefault();
+  };
+  divider.ondblclick = () => resize(0.5);
+  const coordinate = (e) => (across() ? e.clientX : e.clientY);
+  divider.onpointerdown = (e) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    divider.setPointerCapture(e.pointerId);
+    drag = coordinate(e) - fraction * extent();
+  };
+  divider.onpointermove = (e) => {
+    if (drag !== null && divider.hasPointerCapture(e.pointerId)) resize((coordinate(e) - drag) / extent());
+  };
+  divider.onlostpointercapture = () => {
+    drag = null;
+  };
+  new ResizeObserver(() => {
+    if (tabs.length) draw();
+  }).observe(grid);
+
+  // A phone rotation or a narrower toolbar can push the active tab out
+  // of view without changing the selection. Leave manual scrolling alone.
+  new ResizeObserver(() => {
+    strip.querySelector(".layout-current")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }).observe(strip);
+  return {
+    update,
+    show,
+    visible: () => [...shown],
+    cancelSplit() {
+      pending = "";
+    },
+    reset() {
+      tabs = [];
+      shown = slots = [];
+      active = pending = status.textContent = "";
+      mode = "single";
+      for (const entry of entries.values()) entry.panel.remove();
+      entries.clear();
+      strip.replaceChildren();
+      divider.hidden = true;
+    },
+  };
+}

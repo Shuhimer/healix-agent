@@ -48,6 +48,9 @@ async function until(test, label) {
 function setup() {
   fs.mkdirSync(join(home, "config"), { recursive: true });
   fs.mkdirSync(cwd);
+  fs.writeFileSync(join(cwd, "sample guide.md"), "reference");
+  fs.mkdirSync(join(cwd, ".healix", "commands"), {recursive:true});
+  fs.writeFileSync(join(cwd, ".healix", "commands", "inspect.md"), "Inspect $ARGUMENTS");
   fs.writeFileSync(
     script,
     JSON.stringify([
@@ -151,7 +154,7 @@ async function thief(context, url) {
 
 // Seed only the test daemon's private event log. Its real subscription delivers
 // the burst to the real page. No rendered rows or server responses are mocked.
-async function measure(page, db, id) {
+async function measure(page, db, id, other) {
   const total = 10000;
   await page.evaluate(() => {
     const m = (window.meter = { frames: 0, worstMs: 0, start: performance.now() });
@@ -171,15 +174,24 @@ async function measure(page, db, id) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const at = new Date().toISOString();
-    for (let i = 1; i <= total; i++) insert.run(at, id, JSON.stringify({ text: "Batch event " + i }));
+    for (let i = 1; i <= total; i++) {
+      insert.run(at, id, JSON.stringify({ text: (other ? "Left event " : "Batch event ") + i }));
+      if (other) insert.run(at, other, JSON.stringify({ text: "Right event " + i }));
+    }
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
   }
   await page.waitForFunction(
-    (n) => document.querySelector("#feed").textContent.includes("Batch event " + n),
-    total,
+    ([n, other]) => {
+      const feed = document.querySelector("#feed").textContent;
+      if (!other) return feed.includes("Batch event " + n);
+      const second = document.querySelector('main[data-session="' + other + '"] [data-part="feed"]').textContent;
+      return feed.includes("Left event " + n) && second.includes("Right event " + n)
+        && !feed.includes("Right event ") && !second.includes("Left event ");
+    },
+    [total, other],
     { timeout: 60000 },
   );
   const metrics = await page.evaluate(async () => {
@@ -192,9 +204,11 @@ async function measure(page, db, id) {
       frames: m.frames,
       largestFrameGapMs: Math.round(m.worstMs),
       retainedRows: document.querySelector("#feed").childElementCount,
+      visibleRows: document.querySelectorAll('main:not([hidden]) .message').length,
     };
   });
-  console.log({ chromium: page.context().browser().version(), total, ...metrics });
+  console.log({ chromium: page.context().browser().version(), total: other ? total * 2 : total, ...metrics });
+  assert.ok(metrics.visibleRows <= (other ? 280 : 140));
   assert.ok(metrics.frames > 1 && metrics.largestFrameGapMs < 2000, "UI stopped rendering during replay");
 }
 
@@ -259,22 +273,38 @@ async function exercise() {
       window.streamed = 0;
       window.decisions = 0;
       window.subscriptions = 0;
+      window.watches = new Map();
       window.WebSocket = class extends WebSocket {
         constructor(...args) {
           super(...args);
           window.connection = this;
+          this.subscriptions = new Set();
           this.addEventListener("message", ({ data }) => {
             if (JSON.parse(data).params?.event?.kind === "message.delta") window.streamed++;
           });
         }
         send(data) {
           const { method, params } = JSON.parse(data);
-          if (method === "task.submit") window.submits++;
+          if (method === "task.submit") {
+            window.submits++;
+            const fault = window.submitFault;
+            window.submitFault = "";
+            if (fault === "drop") return this.close();
+            if (fault === "reject") {
+              const { id } = JSON.parse(data);
+              const error = { code: -32001, message: "refused" };
+              return this.dispatchEvent(new MessageEvent("message", {
+                data: JSON.stringify({ jsonrpc: "2.0", id, error }),
+              }));
+            }
+          }
           if (method === "approval.resolve") window.decisions++;
           if (method === "event.subscribe") {
             window.subscriptions++;
-            window.subscribed = params.sub;
+            this.subscriptions.add(params.sub);
+            window.watches.set(params.filter.session, params.sub);
           }
+          if (method === "event.unsubscribe") this.subscriptions.delete(params.sub);
           super.send(data);
         }
       };
@@ -321,6 +351,28 @@ async function exercise() {
             .get(id, text)?.state === expected,
         expected + " state for " + text,
       );
+    // Discover a session from another workspace, even before opening a tab.
+    const elsewhere = join(root, "other-directory");
+    fs.mkdirSync(elsewhere);
+    const watch = await rpc("session.create", { name: "remote-work", cwd: elsewhere });
+    await rpc("session.attach", { session: watch.id, mode: "read_only" });
+    assert.equal(await page.locator("#scope").count(), 1, "A live directory should be available");
+    await page.locator("#scope").selectOption("live");
+    await session("remote-work").waitFor();
+    assert.equal(await page.locator(".session").count(), 2);
+    assert.equal(await page.evaluate(() => window.connection.subscriptions.size), 0);
+    await page.locator("#search").fill("other-directory");
+    assert.equal(await page.locator(".session").count(), 1);
+    await page.locator(".watch").click();
+    await page.locator("#take").waitFor();
+    assert.ok(await promptBox.isDisabled());
+    assert.equal((await rpc("session.get", { session: watch.id })).controller, null);
+    await page.locator(".layout-tab [data-layout=close]").click();
+    await rpc("session.detach", { session: watch.id });
+    await session("remote-work").waitFor({ state: "hidden" });
+    await page.locator("#search").fill("");
+    await page.locator("#scope").selectOption("all");
+    console.log("Live discovery, directory search, view without control and removal passed.");
     await session("release-notes").click();
     await show("Review the changelog.");
     await page.locator("#take").waitFor();
@@ -334,6 +386,45 @@ async function exercise() {
       history.events.some((e) => e.kind === "message.user" && e.payload.text === "Check the release date."),
     );
 
+    await promptBox.fill("keep this draft");
+    await session("migration-plan").click();
+    await page.waitForFunction(() => document.querySelector("#title").textContent.includes("migration-plan"));
+    assert.equal(await promptBox.inputValue(), "");
+    await session("release-notes").click();
+    await page.waitForFunction(() => document.querySelector("#title").textContent.includes("release-notes"));
+    assert.equal(await promptBox.inputValue(), "keep this draft");
+    const layoutButton = name => page.locator('[data-layout="' + name + '"]');
+    const visiblePanes = page.locator("main:visible");
+    await layoutButton("right").click();
+    await until(async () => await visiblePanes.count() === 2, "side by side");
+    const divider = page.getByRole("separator");
+    const oldSize = await divider.getAttribute("aria-valuenow");
+    await divider.press("ArrowLeft");
+    assert.notEqual(await divider.getAttribute("aria-valuenow"), oldSize);
+    await layoutButton("equal").click();
+    await layoutButton("swap").click();
+    await layoutButton("below").click();
+    assert.equal(await divider.getAttribute("aria-orientation"), "horizontal");
+    await layoutButton("single").click();
+    assert.equal(await visiblePanes.count(), 1);
+    const beforeMenu = await page.evaluate(() => window.submits);
+    await promptBox.fill("@sample");
+    await page.locator(".cmd-option").filter({hasText:"sample guide.md"}).first().waitFor();
+    await promptBox.press("Tab");
+    assert.equal((await promptBox.inputValue()).trim(), '@"sample guide.md"');
+    await promptBox.fill("/sta");
+    await page.locator(".cmd-option").filter({hasText:"/status"}).first().click();
+    assert.equal((await promptBox.inputValue()).trim(), "/status");
+    await promptBox.press("Enter");
+    await page.locator(".cmd-result").filter({ hasText: "release-notes" }).waitFor();
+    assert.equal(await promptBox.inputValue(), "");
+    await send("/inspect changes");
+    await page.locator(".cmd-preview").filter({ hasText: "Inspect changes" }).waitFor();
+    assert.equal(await page.evaluate(() => window.submits), beforeMenu);
+    await page.locator(".cmd-confirm").click();
+    await state(demo.id, "Inspect changes");
+    assert.equal(await page.evaluate(() => window.submits), beforeMenu + 1);
+    await promptBox.fill("");
     await page.locator("#new").click();
     await page.locator("#sessionName").fill("index-refresh");
     await page.locator("#cwd").fill(cwd);
@@ -359,6 +450,17 @@ async function exercise() {
     });
     assert.equal(await page.evaluate(() => window.submits), initial);
     assert.equal(await promptBox.inputValue(), "한글");
+    await page.evaluate(() => (window.submitFault = "reject"));
+    await promptBox.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#notice").textContent === "refused");
+    assert.equal(await promptBox.inputValue(), "한글");
+    const subscribed = await page.evaluate(() => (window.submitFault = "drop", window.subscriptions));
+    await promptBox.press("Enter");
+    await page.waitForFunction(n => window.subscriptions > n, subscribed);
+    await ready();
+    assert.equal(await promptBox.inputValue(), "한글");
+    assert.equal(await page.evaluate(() => window.submits), initial + 2);
+    assert.ok(await page.locator("#notice").isVisible());
     await send(prompt);
     await show(answer);
     await state(active.id, prompt);
@@ -375,6 +477,12 @@ async function exercise() {
     if (captures) {
       fs.mkdirSync(captures, { recursive: true });
       await page.screenshot({ path: join(captures, "desktop.png"), animations: "disabled" });
+      await layoutButton("right").click();
+      await promptBox.fill("/");
+      await page.locator(".cmd-option").first().waitFor();
+      await page.screenshot({ path: join(captures, "split.png"), animations: "disabled" });
+      await promptBox.fill("");
+      await layoutButton("single").click();
     }
     await page.setViewportSize({ width: 360, height: 780 });
     await page.locator("#theme").click();
@@ -382,6 +490,11 @@ async function exercise() {
     await page.locator("#language").click();
     await page.waitForFunction(() => document.documentElement.lang.startsWith("ko"));
     await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
+    const activeTab = page.locator('[role="tab"][aria-selected="true"]');
+    await until(async () => activeTab.evaluate((el) => {
+      const rect = el.getBoundingClientRect(), strip = el.closest('[role="tablist"]').getBoundingClientRect();
+      return rect.right <= strip.right + 1 && rect.left >= strip.left - 1;
+    }), "selected tab in view");
     await page.locator("#menu").click();
     await page.locator("#close").click();
     await page.locator("#scroll").evaluate((el) => {
@@ -545,7 +658,7 @@ async function exercise() {
     const arrive = (kind, payload) =>
       page.evaluate(
         ([kind, payload, session]) => {
-          const sub = window.subscribed;
+          const sub = window.watches.get(session);
           const data = { method: "event", params: { sub, event: { kind, payload, session } } };
           window.connection.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) }));
         },
@@ -589,11 +702,68 @@ async function exercise() {
       "Offline controls, reconnect, decisions, hostile text, file diff, question, interruption and plan passed.",
     );
 
+    // Exercise all slots with real attachments. A reconnect must never
+    // multiply subscriptions or repeat a command or decision.
+    for (let i = 1; i <= 5; i++) {
+      await rpc("session.create", { name: "slot-" + i, cwd });
+    }
+    await page.locator("#search").fill("");
+    const baseline = await page.evaluate(() => [window.submits, window.decisions]);
+    for (let i = 1; i <= 5; i++) {
+      await session("slot-" + i).click();
+      await ready();
+    }
+    assert.equal(await page.getByRole("tab").count(), 8);
+    await promptBox.fill("draft survives reconnect");
+    for (let i = 0; i < 20; i++) {
+      const before = await page.evaluate(() => {
+        window.connection.close();
+        return window.subscriptions;
+      });
+      await page.waitForFunction(n => window.subscriptions >= n + 8, before);
+      await ready();
+      assert.equal(await promptBox.inputValue(), "draft survives reconnect");
+      assert.equal(await page.evaluate(() => window.connection.subscriptions.size), 8);
+    }
+    assert.deepEqual(await page.evaluate(() => [window.submits, window.decisions]), baseline);
+    await promptBox.fill("");
+    for (let i = 5; i > 0; i--) {
+      await page.locator(".layout-tab").filter({hasText:"slot-" + i}).locator("[data-layout=close]").click();
+    }
+    await page.waitForFunction(() => window.connection.subscriptions.size === 3);
+    console.log("Eight tabs and twenty reconnects passed without duplicate requests or subscriptions.");
+
     const series = run("session", "list").find((s) => s.name === "retry-policy");
     await session("retry-policy").click();
     await page.waitForFunction(() => document.querySelector("#title").textContent.includes("retry-policy"));
     await ready();
     await measure(page, db, series.id);
+    await layoutButton("right").click();
+    await until(async () => await visiblePanes.count() === 2, "two live feeds");
+    const second = page.locator('main[data-session="' + demo.id + '"]');
+    assert.ok(await second.isVisible());
+    await measure(page, db, series.id, demo.id);
+    await layoutButton("single").click();
+    const opened = page.getByRole("tab");
+    assert.equal(await opened.count(), 4);
+    const durations = await page.evaluate(async () => {
+      const tabs = document.querySelectorAll('[role="tab"]'), times = [];
+      for (let i=0; i<20; i++) {
+        const start = performance.now();
+        tabs[i%2 ? 3 : 0].click();
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        times.push(performance.now() - start);
+      }
+      return times.sort((a,b)=>a-b);
+    });
+    console.log({ tabSwitchP95Ms: Math.round(durations[18]) });
+    await page.locator("#release").click();
+    await page.locator("#take").waitFor();
+    assert.ok(await promptBox.isDisabled());
+    await page.locator(".layout-tab").filter({hasText:"retry-policy"}).locator("[data-layout=close]").click();
+    assert.equal(await opened.count(), 3);
+    assert.ok(run("session", "list").some(s => s.id === series.id));
     assert.deepEqual(unexpected, []);
     assert.deepEqual(await stored(), [0, ["healix.key"]]);
     // Ended from the terminal: the tab forgets the key and asks for a new code.

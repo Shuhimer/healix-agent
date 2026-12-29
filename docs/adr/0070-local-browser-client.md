@@ -59,3 +59,26 @@ Check the transport with `tsc --allowJs --checkJs --target es2022 --module es202
 
 This version presents one daemon. Multi-host navigation remains in the
 terminal dashboard. A reload loses unsent drafts and local display choices.
+
+## Several sessions in a page
+
+Keep the single login and connection. Use a tab per attached session. Two
+visible panes are views of those same tabs. Each owns its draft, stream,
+sequence, pending decisions and subscription. Reject events from any other
+subscription, including previous connections. Closing a tab unsubscribes
+and detaches. Switching tabs retains control until release or disconnection.
+On reconnect, restore observers as observers and never force a takeover.
+Losing authentication clears all tabs. Redisplaying a decision restarts its
+guard interval.
+
+Limit a page to eight sessions, sharing the presentation budget across them.
+Render only the visible panes. A resize can hide the second pane without
+changing attachments. Keep drafts in page memory only. Multiple browser
+windows would need separate authentication and could invalidate each
+other's login.
+
+The composer uses the server's existing file lookup and custom command
+expansion. Display names and expanded content as untrusted text. A selection
+can edit the draft but cannot submit it. Sending a custom command requires
+review of the expanded prompt. Only the owning server evaluates file access,
+control and policy. No new API, storage or browser credentials are needed.

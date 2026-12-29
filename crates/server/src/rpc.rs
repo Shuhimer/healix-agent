@@ -29,6 +29,7 @@ pub const CAPABILITIES: &[&str] = &[
     "events.resume",
     "snapshot",
     "snapshot.task_pages",
+    "live_sessions",
     "agents",
     "approvals",
     "processes",
@@ -1076,6 +1077,9 @@ impl Server {
                 json!({"stopping": true, "pid": std::process::id()})
             }
 
+            "session.list" if p["live"] == true => {
+                self.live_page(p["cursor"].as_str().unwrap_or(""), limit(100, 100).max(1))?
+            }
             "session.list" => json!(self.summaries(&self.sessions(p["all"] == true)?)?),
             "session.profiles" => json!(self.rt.config.session_presets()),
             "session.get" => {
