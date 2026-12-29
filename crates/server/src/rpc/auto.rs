@@ -85,10 +85,11 @@ impl Server {
                 // Never forward untrusted labels, raw audit details, or identifiers.
                 let detail = &entry["data"];
                 let reason = if entry["action"] == "auto.used" {
-                    match detail["reason"].as_str().or_else(|| detail["tool"].as_str()) {
-                        Some(r @ ("write" | "edit" | "cargo" | "npm")) => r,
-                        _ => "used",
-                    }
+                    detail["reason"]
+                        .as_str()
+                        .or_else(|| detail["tool"].as_str())
+                        .filter(|r| matches!(*r, "write" | "edit" | "cargo" | "npm"))
+                        .unwrap_or("used")
                 } else if detail["reason"] == "scope_changed" {
                     "scope_changed"
                 } else {
