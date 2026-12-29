@@ -520,6 +520,7 @@ async function exercise() {
       window.connection.readyState === WebSocket.OPEN &&
       window.connection.subscriptions.size > 0 && window.subscriptions > n, prior);
     await ready();
+    await page.waitForFunction(() => window.receipts.includes(window.expectedReceipt));
     assert.ok(await page.evaluate(() => window.receipts.includes(window.expectedReceipt)), "missing read-only receipt check");
     await page.waitForFunction(() => !document.querySelector("#prompt").value);
     assert.equal(await page.evaluate(() => window.submits), initial + 3);
