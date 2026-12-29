@@ -669,3 +669,41 @@ pre {
   white-space: nowrap;
   font-size: 13px;
 }
+
+[data-part="auto"] {
+  color: var(--green);
+  padding: 4px 7px;
+  font-size: 12px;
+  flex: none;
+}
+[data-part="autoStatus"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--selected);
+  color: var(--green);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 12px;
+}
+[data-part="autoOff"] {
+  flex: none;
+}
+#autoDialog {
+  width: min(540px, 100%);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#autoTarget {
+  white-space: pre-wrap;
+  margin-top: 12px;
+}
+#autoDialog label {
+  display: block;
+  padding: 6px 0;
+}
+#autoDialog select {
+  font: inherit;
+  margin-inline-start: 6px;
+}

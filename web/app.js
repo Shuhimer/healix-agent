@@ -133,7 +133,7 @@ function list() {
     item.append(
       node("span", "dot " + (state === "waiting" ? "wait" : state)),
       node("b", "", name),
-      node("small", "", label + " · " + (seen(s.workspace).split(/[\\/]/).pop() || s.id.slice(-8))),
+      node("small", "", (s.auto_approve ? t("auto") + " · " : "") + label + " · " + (seen(s.workspace).split(/[\\/]/).pop() || s.id.slice(-8))),
       node("small", "", detail.slice(1).join(" · ")),
     );
     row.append(item);
@@ -431,7 +431,99 @@ function pane(sid, summary, watch = false) {
   function canAct() {
     return !disposed && visible && online && attached && control && !!sid && hello?.role === "operator";
   }
+  const dialog = document.getElementById("autoDialog");
+  const method = "session.auto_approve";
+  let review, changing = false;
+  function cancelReview() {
+    if (!review) return;
+    review = null;
+    dialog.onclose = null;
+    dialog.querySelector("[data-confirm]").onclick = null;
+    dialog.close();
+  }
+  function syncAuto() {
+    const scope = current?.auto_approve;
+    const allowed = canAct() && hello.capabilities.includes(method);
+    if (!allowed || scope) cancelReview();
+    $("auto").hidden = !allowed || !!scope;
+    $("auto").disabled = changing;
+    $("autoStatus").hidden = !scope;
+    $("autoOff").hidden = !allowed || !scope;
+    $("autoOff").disabled = changing;
+    if (!scope) return;
+    const details = [t("auto"), t("autoFiles")];
+    if (scope.cargo) details.push("Cargo");
+    if (scope.node) details.push("npm");
+    if (scope.reject) details.push(t("autoReject"));
+    details.push(
+      scope.minutes ? Math.ceil(scope.remaining_secs / 60) + " " + t("autoMinutes") : t("autoTask"),
+      t("autoUses") + " " + scope.uses,
+    );
+    const badge = $("autoStatus").firstElementChild;
+    const text = details.join(" · ");
+    if (badge.textContent !== text) badge.textContent = text;
+  }
+  async function changeScope(action, options = {}) {
+    if (changing || !canAct()) return;
+    const key = epoch;
+    changing = true;
+    syncAuto();
+    try {
+      const row = await link.call(method, { session: sid, action, ...options }, true);
+      if (key === epoch && canAct() && row.id === sid) current = row;
+    } finally {
+      changing = false;
+      sync();
+      if (key === epoch) guarded(reload)();
+    }
+  }
+  $("autoOff").onclick = guarded(() => changeScope("off"));
+  $("auto").onclick = guarded(async () => {
+    if (!canAct() || dialog.open || current.auto_approve || !hello.capabilities.includes(method)) return;
+    // A response belongs only to this dialog opening, pane and connection.
+    const ticket = (review = {});
+    const confirm = dialog.querySelector("[data-confirm]");
+    const field = (id) => dialog.querySelector("#" + id);
+    const cargo = field("cargo"), npm = field("node"), reject = field("reject"), minutes = field("minutes");
+    cargo.checked = npm.checked = reject.checked = false;
+    cargo.disabled = npm.disabled = confirm.disabled = true;
+    minutes.value = "0";
+    field("autoTarget").textContent = "";
+    field("isolation").textContent = t("autoChecking");
+    dialog.onclose = () => {
+      if (!dialog.open) cancelReview();
+    };
+    dialog.showModal();
+    try {
+      const preview = await link.call(method, { session: sid, action: "preview" }, true);
+      if (review !== ticket || !dialog.open || !canAct()) return;
+      if (!preview.token || !preview.workspace) throw new Error();
+      field("autoTarget").textContent = [
+        t("host") + " · " + seen(hello.hostname) + " (" + seen(location.host) + ")",
+        t("session") + " · " + seen(preview.name) + " (" + seen(sid) + ")",
+        t("cwd") + " · " + seen(preview.workspace),
+      ].join("\n");
+      field("isolation").textContent = t(preview.commands ? "autoIsolated" : "autoFilesOnly");
+      cargo.disabled = !(preview.commands && preview.cargo);
+      npm.disabled = !(preview.commands && preview.node);
+      confirm.disabled = false;
+      confirm.onclick = guarded(async () => {
+        if (review !== ticket || !dialog.open || !canAct()) return;
+        cancelReview();
+        await changeScope("enable", {
+          token: preview.token,
+          cargo: cargo.checked && !cargo.disabled,
+          node: npm.checked && !npm.disabled,
+          minutes: Number(minutes.value),
+          reject: reject.checked,
+        });
+      });
+    } catch {
+      if (review === ticket) field("isolation").textContent = t("autoError");
+    }
+  });
   function sync() {
+    syncAuto();
     const view = !canAct();
     $("release").hidden = view;
     if (!visible || !attached || waiting.length || question) commands.reset();
@@ -810,6 +902,7 @@ function pane(sid, summary, watch = false) {
     }
     if (snapshot) return;
     if (e.kind === "client.control") {
+      cancelReview();
       commands.reset();
       control = p.client === hello.client_id;
       observe = !control;
@@ -838,9 +931,11 @@ function pane(sid, summary, watch = false) {
       sync();
     }
     if (e.kind.startsWith("task.") || e.kind.startsWith("session.")) {
-      active =
-        !["task.completed", "task.failed", "task.cancelled", "task.interrupted"].includes(e.kind) &&
-        p.state !== "cancelled";
+      if (e.kind.startsWith("task.")) {
+        active =
+          !["task.completed", "task.failed", "task.cancelled", "task.interrupted"].includes(e.kind) &&
+          p.state !== "cancelled";
+      }
       sync();
       clearTimeout(refresh);
       refresh = setTimeout(guarded(reload), 180);
@@ -1026,7 +1121,7 @@ function pane(sid, summary, watch = false) {
       unread,
       approvals: waiting.length + Number(!!question),
       readonly: !control,
-      state: t(
+      state: (current?.auto_approve ? t("auto") + " · " : "") + t(
         !attached ? "disconnected" : waiting.length || question ? "waiting" : active ? "busy" : "idle",
       ),
     }),

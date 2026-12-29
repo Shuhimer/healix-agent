@@ -84,6 +84,10 @@
           </header>
           <div id="notice" role="alert" hidden></div>
           <div id="access" hidden><span></span><button id="take" data-t="take"></button></div>
+          <div id="autoStatus" hidden>
+            <span role="status"></span>
+            <button id="autoOff" data-t="autoOff" hidden></button>
+          </div>
           <div id="scroll"><div id="feed" role="log" aria-live="polite" aria-relevant="additions"></div></div>
           <div id="bottom">
             <section id="decision" hidden></section>
@@ -91,6 +95,7 @@
               <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
               <div class="bar">
                 <span id="model"></span><span id="permission"></span>
+                <button type="button" id="auto" data-t="auto" hidden></button>
                 <button id="stop" type="button" data-label="stop" data-icon="stop" hidden></button>
                 <button id="send" class="primary" data-label="send" data-icon="up"></button>
               </div>
@@ -112,6 +117,28 @@
           ><button class="primary" data-t="create"></button>
         </div>
       </form>
+    </dialog>
+    <dialog id="autoDialog" aria-labelledby="autoTitle">
+      <h2 id="autoTitle" data-t="autoTitle"></h2>
+      <div id="autoTarget"></div>
+      <p data-t="autoScope"></p>
+      <strong data-t="autoWarning"></strong>
+      <p id="isolation" role="status"></p>
+      <label><input type="checkbox" id="cargo" disabled /> cargo check, cargo build, cargo test, cargo clippy</label>
+      <label><input type="checkbox" id="node" disabled /> npm test, npm run build</label>
+      <label><input type="checkbox" id="reject" /> <span data-t="autoReject"></span></label>
+      <label>
+        <span data-t="autoDuration"></span>
+        <select id="minutes">
+          <option value="0" data-t="autoTask"></option>
+          <option value="30" data-t="auto30"></option>
+          <option value="60" data-t="auto60"></option>
+        </select>
+      </label>
+      <div class="actions">
+        <button autofocus data-t="cancel" data-cancel data-dismiss></button>
+        <button class="primary" data-t="autoEnable" data-confirm disabled></button>
+      </div>
     </dialog>
     <dialog id="files">
       <div class="row">
