@@ -681,6 +681,28 @@ async fn auto_approval_rejection_cannot_be_reported_as_success() {
 }
 
 #[tokio::test]
+async fn result_pages_check_the_attempt_and_utf8_cursor() {
+    let h = Host::new(json!([{"text":"가".repeat(2000)}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let one = link(&s, "one", Role::Operator).await;
+    let sid = id(&act(&one, "session.create", json!({"cwd": h.a()})).await);
+    let t = act(&one, "task.submit", json!({"session":sid,"prompt":"answer"})).await;
+    let end = until(&one, &id(&t), &["completed"]).await;
+    let read = link(&s, "reader", Role::Observer).await;
+    let mut p = json!({"id":id(&t),"attempt":end["attempt"],"offset":3});
+    let page = get(&read, "task.result", p.clone()).await;
+    assert_eq!(page["text"], "가".repeat(1999));
+    assert_eq!(page["total"], 6000);
+    for bad in [json!(-1), json!(1), json!(9999), json!(null)] {
+        p["offset"] = bad;
+        assert!(read.get("task.result", p.clone()).await.is_err());
+    }
+    p["offset"] = json!(0);
+    p["attempt"] = json!(99);
+    assert!(read.get("task.result", p).await.is_err());
+}
+
+#[tokio::test]
 async fn history_pages_filter_before_limiting_and_include_old_sessions() {
     let h = Host::new(json!([]), |_| {});
     let s = h.start(Mode::Daemon).await;

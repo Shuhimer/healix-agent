@@ -10,6 +10,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Search sessions by ID, name or title and filter by directory or activity with
   `session list`. The CLI and SDK can list sessions beyond the first 5,000.
 
+### Fixed
+
+- Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
+  when a task result exceeds the 4,000-byte preview.
+
 ## [0.1.7] - 2026-12-29
 
 ### Added

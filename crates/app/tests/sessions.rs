@@ -525,6 +525,31 @@ fn conversation_storage_defaults_to_files_and_can_go_back() {
 }
 
 #[test]
+fn long_results_are_whole_in_scripts_but_short_in_lists() {
+    let e = Env::new();
+    let answer = json!({"글": "하나".repeat(180_000)}).to_string();
+    std::fs::write(e.dir.path().join("script.json"), json!([{"text":answer}]).to_string()).unwrap();
+    let run = e.json(&["--standalone", "run", "report"]);
+    let id = run["task"].as_str().unwrap();
+    let whole = |s: &str| {
+        assert_eq!(s.len(), answer.len());
+        assert!(s == answer);
+    };
+    whole(run["result"].as_str().unwrap());
+    assert_eq!(run["result_truncated"], false);
+    for command in ["show", "wait"] {
+        let v = e.json(&["--standalone", "task", command, id]);
+        assert_eq!(v["result_truncated"], false);
+        whole(v["result"].as_str().unwrap());
+    }
+    let list = e.json(&["--standalone", "task", "list"]);
+    assert_eq!(list[0]["result_truncated"], true);
+    assert!(list[0]["result"].as_str().unwrap().len() < 4100);
+    let plain = e.ok(&["--standalone", "run", "report"]);
+    whole(plain.trim_end());
+}
+
+#[test]
 fn list_sessions_filters_before_the_limit() {
     let e = Env::new();
     e.ok(&["session", "create", "한글"]);

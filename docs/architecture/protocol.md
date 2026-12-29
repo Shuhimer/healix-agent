@@ -103,6 +103,15 @@ next daemon.
 
 ### Tasks and tools
 
+With capability `task.result`, `task.get`, `task.wait`, `task.list` and task end
+events mark a shortened `result` with `result_truncated: true`. Request
+`task.result` with the full `id`, `attempt` and `offset` starting at zero.
+Each reply has `text` (up to 1 MiB) and `total` (full byte length). Advance by
+the UTF-8 byte length of `text` until reaching `total`. Reject empty intermediate
+pages and changes in total. Observers may read. A stale attempt or an offset
+inside a character fails. Older peers omit the flag and keep at most 4,000
+bytes plus an omission marker. See [ADR 84](../adr/0084-task-result-pages.md).
+
 With `tasks.limits`, a terminal `failed` task may have `limit_kind` (
 `steps`, `tokens`, `time`, `loop` or `timeout`)
 and `can_resume`. The task, page and event carry the same fields.

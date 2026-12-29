@@ -2803,6 +2803,46 @@
     ]
   },
   {
+    "id": "A-48",
+    "title": "Retrieve long task answers without losing the middle",
+    "description": "Fetch a selected result in bounded UTF-8 pages while preserving short previews elsewhere.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Retrieve multi-page Korean JSON intact in the CLI and SDK",
+      "Keep task lists bounded and mark shortened results",
+      "Reject stale attempts and invalid byte offsets",
+      "Report a shortened result from an older daemon explicitly"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/sessions.rs::long_results_are_whole_in_scripts_but_short_in_lists",
+      "crates/server/tests/sessions.rs::result_pages_check_the_attempt_and_utf8_cursor",
+      "crates/client/src/link.rs::an_old_daemon_cannot_return_a_preview_as_a_complete_answer"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/client/src/link.rs",
+      "crates/server/src/tasks.rs",
+      "crates/app/src/run.rs",
+      "sdk/src/index.ts",
+      "sdk/test/session.mjs",
+      "sdk/test/compat.mjs"
+    ],
+    "limitations": [
+      "Clients assemble the full answer in memory. Older daemons require an update to retrieve a shortened answer."
+    ],
+    "evidence": [
+      "The old CLI returned 4,030 of 1,080,010 bytes. The SDK returned 1,374 of 360,013 characters. Both tests use scripted responses."
+    ]
+  },
+  {
     "id": "A-51",
     "title": "Find sessions throughout a long history",
     "description": "Request newest-first filtered pages, keeping older clients and servers interoperable.",

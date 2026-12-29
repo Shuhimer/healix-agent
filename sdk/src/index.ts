@@ -1,6 +1,6 @@
 import { Link } from "./bridge.js";
 import type { Options } from "./bridge.js";
-import type { CreateSession, Event, SessionSummary, Submit, TaskSummary } from "./proto.js";
+import type { CreateSession, Event, SessionSummary, Submit, TaskResultPage, TaskSummary } from "./proto.js";
 
 export { HealixError } from "./bridge.js";
 export type { Options } from "./bridge.js";
@@ -28,6 +28,28 @@ export class Session {
   async result(id: string) {
     const task = await this.link.request<TaskSummary>("task.get", { id });
     if (task.session !== this.id) throw this.link.error("DENIED");
+    const cut = task.result_truncated ?? Buffer.byteLength(task.result) > 4000;
+    if (cut) {
+      if (!this.link.hello.capabilities.includes("task.result")) throw this.link.error("TRUNCATED");
+      const parts: string[] = [];
+      let total: number | undefined;
+      let offset = 0;
+      do {
+        const page = await this.link.request<TaskResultPage>("task.result", {
+          id: task.id,
+          attempt: task.attempt,
+          offset,
+        });
+        total ??= page.total;
+        if (!Number.isSafeInteger(total) || total !== page.total || typeof page.text !== "string" || !page.text)
+          throw this.link.error("FRAME");
+        offset += Buffer.byteLength(page.text);
+        if (offset > total) throw this.link.error("FRAME");
+        parts.push(page.text);
+      } while (offset < total);
+      task.result = parts.join("");
+    }
+    task.result_truncated = false;
     return task;
   }
   events(after = 0, signal?: AbortSignal) {

@@ -703,7 +703,7 @@ pub async fn wait_task(link: &Link, id: &str, limit: Option<u64>) -> Result<Valu
         if matches!(s, "completed" | "failed" | "cancelled" | "interrupted" | "paused")
             || end.is_some_and(|e| std::time::Instant::now() > e)
         {
-            return Ok(t);
+            return Ok(link.complete_result(t).await?);
         }
     }
 }
@@ -1535,7 +1535,7 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
         }
         TaskCmd::Show { id } => {
             let v = link.get("task.get", json!({"id": id})).await?;
-            out.wide(&v, view::task);
+            out.wide(&link.complete_result(v).await?, view::task);
         }
         TaskCmd::Logs { id, follow: f, since } => {
             let v = link.get("task.logs", json!({"id": id, "since": since})).await?;

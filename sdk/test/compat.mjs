@@ -185,6 +185,23 @@ for (const outages of [0, 1, 2, 3]) test(
   },
 );
 
+test("an old daemon cannot pass a shortened result off as complete", async () => {
+  const { Session } = await import("../dist/index.js");
+  const peer = {
+    hello: { capabilities: ["tasks"] },
+    async request(method, { id }) {
+      assert.equal(method, "task.get");
+      return { session: "x", id, result: id === "short" ? "ok" : "가".repeat(1340) };
+    },
+    error(code) {
+      return Object.assign(new Error(code), { code });
+    },
+  };
+  const session = new Session(peer, "x", true);
+  assert.equal((await session.result("short")).result, "ok");
+  await assert.rejects(session.result("long"), { code: "TRUNCATED" });
+});
+
 for (const paged of [true, false])
   test(`session history follows only advertised pages (paged=${paged})`, async (t) => {
     const spawn = childProcess.spawn;

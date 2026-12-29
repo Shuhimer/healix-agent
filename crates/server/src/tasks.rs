@@ -411,7 +411,11 @@ impl Server {
         let mut t = r.clone();
         limit_fields(&mut t);
         for (k, n) in [("prompt", 2000), ("result", 4000), ("error", 1000)] {
-            t[k] = json!(text::truncate_middle(r[k].as_str().unwrap_or(""), n).0);
+            let (preview, shortened) = text::truncate_middle(r[k].as_str().unwrap_or(""), n);
+            t[k] = Value::String(preview);
+            if k == "result" {
+                t["result_truncated"] = json!(shortened);
+            }
         }
         t["session"] = r["session_id"].clone();
         t["session_name"] = json!(self.rt.sessions.get(r["session_id"].as_str().unwrap_or("")).map(|s| s.label()).ok());
@@ -429,6 +433,27 @@ impl Server {
             }
         }
         t
+    }
+
+    /// Read an exact task attempt. Like task.get, include an end still waiting for disk.
+    pub(crate) fn result_page(&self, p: &Value) -> Result<healix_client::proto::TaskResultPage> {
+        let invalid = || Said::new("e.result_page");
+        let id = p["id"].as_str().ok_or_else(invalid)?;
+        let offset = p["offset"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(invalid)?;
+        let attempt = p["attempt"].as_i64().ok_or_else(invalid)?;
+        let row = self
+            .rt
+            .db
+            .row("SELECT id, state, result FROM agent_tasks WHERE id=?1 AND attempt=?2", params![id, attempt])?
+            .ok_or_else(invalid)?;
+        let row = self.known(row);
+        if row["state"] != "paused" && !finished(row["state"].as_str().unwrap_or("")) {
+            bail!(invalid());
+        }
+        let result = row["result"].as_str().unwrap_or_default();
+        let rest = result.get(offset..).ok_or_else(invalid)?;
+        let text = rest[..text::floor_boundary(rest, 1024 * 1024)].to_owned();
+        Ok(healix_client::proto::TaskResultPage { text, total: result.len() as u64 })
     }
 
     /// Dashboard rows in a stable order, with one extra row for continuation.
