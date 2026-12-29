@@ -39,21 +39,6 @@ pub fn address(paths: &Paths) -> String {
     }
 }
 
-/// Whether what listens there belongs to this account, as far as the system
-/// tells: Windows does not.
-pub fn ours(addr: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(addr).is_ok_and(|m| crate::sys::same_user(m.uid()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = addr;
-        true
-    }
-}
-
 #[cfg(unix)]
 pub struct Listener {
     inner: tokio::net::UnixListener,
@@ -114,6 +99,22 @@ impl Drop for Listener {
 #[cfg(unix)]
 pub async fn connect(addr: &str) -> Result<Stream> {
     Ok(Box::new(tokio::net::UnixStream::connect(addr).await?))
+}
+
+/// The same, only to a program of this account. The system says which one is at
+/// the other end; the path alone could lead to another one in the next moment.
+#[cfg(unix)]
+pub async fn connect_own(addr: &str) -> Result<Stream> {
+    let s = tokio::net::UnixStream::connect(addr).await?;
+    if !crate::sys::same_user(s.peer_cred()?.uid()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Box::new(s))
+}
+/// Not known here: whose pipe it is has not been looked at.
+#[cfg(not(unix))]
+pub async fn connect_own(_: &str) -> Result<Stream> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
@@ -191,7 +192,9 @@ mod tests {
             }
         });
         for i in 0..3u8 {
-            let mut c = connect(&addr).await.unwrap();
+            // Windows does not have the second one.
+            let own = cfg!(unix) && i == 1;
+            let mut c = if own { connect_own(&addr).await } else { connect(&addr).await }.unwrap();
             c.write_all(&[i; 4]).await.unwrap();
             let mut b = [0; 4];
             c.read_exact(&mut b).await.unwrap();

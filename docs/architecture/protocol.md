@@ -70,7 +70,8 @@ Without a service manager a first request that finds nothing in the way is answe
 `because` `environment` and `compare`: `{"key":"...","names":["OPENAI_API_KEY"]}`. The client
 repeats the request on the same connection with `told`: `vars` has for each of these names, and for
 each variable of its own that has to be the same, the mark of its value or null, and `places` has the
-marks of the directories in its `PATH`. A mark is the hexadecimal SHA-256 of `key`, a zero byte and the
+marks of the directories in its `PATH`. A client answers only a program of its own account, and gives null
+for names that it does not know itself. A mark is the hexadecimal SHA-256 of `key`, a zero byte and the
 hexadecimal SHA-256 of `key`, a zero byte, the name, a zero byte and the value
 (`crates/core/src/surroundings.rs`). A key is good for one answer. If something would be lost, the
 answer has the `names`, never a value.

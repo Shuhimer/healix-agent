@@ -25,7 +25,7 @@ Who comes during the look waits for the decision. After a yes, new connections a
 | | |
 | --- | --- |
 | work | tasks that run, wait or are paused, subagents, commands and processes of the agent, hooks, an undo that is not finished |
-| what is only in memory | the result of a subagent, or a note such as a file changed by another session, that a session has not heard yet |
+| what is only in memory | the result of a subagent that the session which started it has not heard yet |
 | people | open questions and approvals, any other connection, a session whose client vanished within the last half minute, a browser or MCP login |
 | operations | a monitor that follows a stream, a check under way, a schedule that runs or is due within 15 seconds, a remediation that is not finished |
 | others | another HEALIX process that works with the same data |
@@ -47,11 +47,18 @@ one would have those of the program that asks. It stays if that would change wha
   is missing or different here. Every name that stands there as a word counts, whatever the way to refer to it.
 - The `PATH` here lacks a directory that is in that of the daemon.
 
+`HEALIX_HOME` does not count, because the home can be given as `--home` too and the directory itself is compared.
+
 Values are compared without telling them. The daemon answers the first request with the names and a random key that it uses for one
-answer. The program sends a hash of key, name and value (SHA-256, twice) for each name, and the daemon compares it with its own. It is
-sent only over the local connection, and only if the socket belongs to this account. Who listens there with the key could try guesses
-for a short value, but that is this account, which can read the variables anyway; on Windows the system does not tell whose
-pipe it is. Records and logs have names at most.
+answer. The program sends a hash of key, name and value (SHA-256, twice) for each name, and the daemon compares it with its own. Records
+and logs have names at most.
+
+Who listens there could choose names and try guesses for a short value. So the program answers only on a connection whose other end is
+this account, as the system says of the connection itself, and only for names that it would compare by its own settings; the rest it
+calls not set. A variable that only the allowed definition of a project refers to is therefore always a reason to stay.
+Windows is not asked whose pipe it is. There nothing is answered, and only a daemon that is run by the service can be replaced.
+
+Files of projects are read with a limit of time. If a directory does not answer, the daemon stays.
 
 Not compared: `SSH_AUTH_SOCK`, `LANG` and the other variables of the locale, the umask and the working directory, and every variable that only
 a program of the agent reads without a mention in the settings. The new daemon has those of the terminal in which it was replaced, as with
@@ -94,6 +101,11 @@ A server with a stream monitor, or with a dashboard that is always connected, is
 A terminal with a tool that gives every shell its own directory in `PATH`, as some version managers do, never replaces a daemon that
 was started in another one. `healix daemon restart` does.
 
-A note for a session that nobody continues keeps the daemon until it is restarted.
+Notes that wait for the next request of a session, such as a file changed by another session or what a hook beside the work said, are no
+reason to stay: the session may never go on. They are put into its conversation as one message when the daemon has decided to end, while
+nothing can run. Not earlier, because they would pile up in a conversation that nobody continues, and the time of its last use
+does not change. The result of a subagent is work that somebody asked for, and stays a reason.
+
+The hint that the daemon is old says in a few words why it stays.
 
 A new kind of work that does not take a pass, or is not in `retire.rs`, could be cut off. Both belong to every such change.

@@ -728,8 +728,7 @@ impl Chat<'_> {
         }
         self.print(dim(&about.join(" · ")));
         if matches!(self.kind, Kind::Daemon) && healix_core::version::newer(healix_core::brand::version(), &h.version) {
-            let n = self.app.lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]);
-            self.print(yellow(&n));
+            self.print(yellow(&crate::daemon::old_daemon()));
         }
         if self.mode != "interactive" {
             let who = snap["controller"].as_str().map(|c| format!(" — {}", view::clean(c))).unwrap_or_default();

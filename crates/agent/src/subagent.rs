@@ -286,10 +286,12 @@ impl Subagents {
         self.map().values().any(|c| c.is_news(&parent.id))
     }
 
-    /// Whether there is a result, or something for a subagent, that nobody has
-    /// heard. It is only here.
+    /// Whether there is a result that nobody has heard. It is only here.
     pub fn unheard(&self) -> bool {
-        self.map().values().any(|c| c.is_news(&c.status.parent) || !c.session.live().inbox.is_empty())
+        self.map().values().any(|c| c.is_news(&c.status.parent))
+    }
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        self.map().values().map(|c| c.session.clone()).collect()
     }
 
     /// `caller` cancels it. If it finishes before that takes effect, its result

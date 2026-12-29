@@ -2474,6 +2474,7 @@
       "Sessions and tasks stay, and a replacement does not count towards safe mode",
       "A variable or a directory of PATH that the daemon needs is not lost, and no value is told",
       "What goes wrong before the old daemon has agreed fails nothing, and a lost answer is looked into",
+      "The hint says why a daemon stays",
       "It can be switched off"
     ],
     "status": "implemented",
@@ -2489,6 +2490,7 @@
       "crates/server/tests/retire.rs::only_an_older_daemon_of_the_same_account_and_program_ends",
       "crates/server/tests/retire.rs::one_that_would_lose_a_variable_stays",
       "crates/server/tests/retire.rs::what_nobody_has_heard_keeps_it",
+      "crates/server/tests/retire.rs::a_project_that_does_not_answer_keeps_it",
       "crates/server/tests/retire.rs::one_that_somebody_else_runs_or_limits_stays",
       "crates/server/tests/retire.rs::work_of_every_kind_keeps_it",
       "crates/server/tests/retire.rs::a_monitor_keeps_it_only_while_it_looks",
@@ -2531,7 +2533,7 @@
     ],
     "limitations": [
       "Daemons up to 0.1.6 do not know the request and need healix daemon restart once",
-      "On Windows healix update still needs --restart while a daemon runs",
+      "On Windows healix update still needs --restart while a daemon runs, and a daemon started in the background is not replaced",
       "SSH_AUTH_SOCK, the locale, the umask and the working directory are not compared",
       "A daemon run by systemd, launchd or the Windows service was not replaced in a test",
       "Not run on macOS and Windows",

@@ -565,16 +565,43 @@ impl Runtime {
     }
 
     /// All that the settings, the servers and what a person has allowed in
-    /// projects say, to look for variables in it. For nobody to read. Reads files.
-    pub fn says(&self) -> Result<String> {
+    /// projects say, to look for variables in it. For nobody to read. None if
+    /// a directory does not answer.
+    pub async fn says(self: &std::sync::Arc<Self>) -> Result<Option<String>> {
         let now = self.external.current();
         let mut all = format!("{} {} {}", self.config.text(), json!(now.mcp), json!(now.a2a));
         for r in self.db.rows("SELECT DISTINCT workspace FROM sessions WHERE workspace<>''", [])? {
-            let dir = Path::new(r["workspace"].as_str().unwrap_or(""));
-            all += &crate::mcp::Mcp::text(self, dir)?;
-            all += &crate::project_hooks::text(&self.db, dir)?;
+            let dir = std::path::PathBuf::from(r["workspace"].as_str().unwrap_or(""));
+            let (rt, at) = (self.clone(), dir.clone());
+            let read = move || anyhow::Ok(crate::mcp::Mcp::text(&rt, &at)? + &crate::project_hooks::text(&rt.db, &at)?);
+            let text = crate::aside::aside(crate::aside::LIMIT, "surroundings", &dir, read).await;
+            let Some(text) = text else {
+                tracing::warn!("{} does not answer", dir.display());
+                return Ok(None);
+            };
+            all += &text?;
         }
-        Ok(all)
+        Ok(Some(all))
+    }
+
+    /// Put the notes that wait for the next request of these sessions into their
+    /// conversations, because this process ends. Nothing may run in them.
+    pub fn keep_notes(&self, sessions: &[std::sync::Arc<Session>]) -> Result<()> {
+        for s in sessions {
+            let notes = std::mem::take(&mut s.live().inbox);
+            if notes.is_empty() {
+                continue;
+            }
+            let there = self.db.count("SELECT count(*) FROM sessions WHERE id=?1", [&s.id]);
+            // One message, however many there are.
+            let text = healix_providers::Message::notice(&redact(&notes.join("\n")));
+            let kept = there.and_then(|n| if n > 0 { self.sessions.append_aside(&s.id, &text) } else { Ok(0) });
+            if let Err(e) = kept {
+                s.live().inbox.splice(0..0, notes);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Whether hooks run beside the work, or wait for that.

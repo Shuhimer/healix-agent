@@ -65,7 +65,7 @@ A running daemon has the old version until it is replaced. That happens by itsel
 at the end of `healix update`, or when you start a conversation or `healix run`
 in a terminal, but only if nothing is in progress: no task, question, approval,
 process, schedule that is due, result that a session has not heard yet or other connected client. One line tells you. If
-something is in progress nothing changes, and it is tried again the next time.
+something is in progress nothing changes, the hint says why, and it is tried again the next time.
 `healix daemon restart` does it at once.
 
 It stays with the old version until you restart it if
@@ -75,8 +75,10 @@ It stays with the old version until you restart it if
   service of `healix service install`, or this account may not start that service,
 - it was started from another program file, by another account or for another data directory,
 - it was started in the background, and in your terminal a variable is missing or
-  different that the settings, hooks or MCP servers refer to, a `HEALIX_*` or proxy
+  different that the settings, hooks or MCP servers refer to, a project refers to
+  one that your settings do not name, a `HEALIX_*` or proxy
   variable or `HOME` is different, or a directory of its `PATH` is missing,
+- it was started in the background on Windows,
 - a monitor of type `stream` runs, or a dashboard is always connected.
 
 `SSH_AUTH_SOCK`, the language and other variables, the umask and the working

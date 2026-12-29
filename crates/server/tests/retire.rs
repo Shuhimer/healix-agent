@@ -51,7 +51,8 @@ async fn ask_with(l: &Link, mut p: Value, vars: &surroundings::Vars) -> Vec<Stri
     let mut v = l.act("daemon.retire", p.clone()).await.unwrap();
     if let Some(key) = v["compare"]["key"].as_str() {
         let names: Vec<String> = serde_json::from_value(v["compare"]["names"].clone()).unwrap();
-        p["told"] = json!(surroundings::tell(key, &names, vars));
+        let known = names.iter().cloned().collect();
+        p["told"] = json!(surroundings::tell(key, &names, &known, vars));
         v = l.act("daemon.retire", p).await.unwrap();
     }
     let why: Vec<String> = serde_json::from_value(v["because"].clone()).unwrap_or_default();
@@ -200,7 +201,7 @@ async fn one_that_would_lose_a_variable_stays() {
     }
     // An answer to an earlier question, or to none.
     let mut p = newer(&s);
-    p["told"] = json!(surroundings::tell("guess", &[], &vars));
+    p["told"] = json!(surroundings::tell("guess", &[], &Default::default(), &vars));
     let v = l.act("daemon.retire", p).await.unwrap();
     assert!(v["stopping"] == false && v["compare"]["key"].is_string(), "{v}");
     let log = s.rt.db.rows("SELECT * FROM audit WHERE action='daemon.retire'", []).unwrap();
@@ -240,11 +241,48 @@ async fn what_nobody_has_heard_keeps_it() {
     }
     stays(&s, &l, "results").await;
     run(0, "hello").await;
-    // The one is told what the other has changed.
+    // The one is told what the other has changed. Nobody may ever go on with it,
+    // so that is kept for it and does not keep the daemon.
     run(1, "change").await;
-    stays(&s, &l, "results").await;
-    run(0, "hello").await;
+    let before = s.rt.sessions.get(&ses[0]).unwrap().updated_at;
+    let notes = |s: &Server| {
+        let all = s.rt.sessions.active(&ses[0]).unwrap();
+        all.iter().filter(|(_, m)| m.is_notice() && m.text().contains("f.txt")).count()
+    };
+    assert_eq!(notes(&s), 0, "not before it is necessary");
     ends(&s, &l).await;
+    s.shutdown().await;
+    drop(s);
+    let s = h.start(Mode::Daemon).await;
+    let i = s.rt.sessions.get(&ses[0]).unwrap();
+    assert_eq!((notes(&s), &i.updated_at), (1, &before), "it is not the one that somebody was last at");
+    let l = link(&s, "next", Role::Operator).await;
+    let t = act(&l, "task.submit", json!({"session": ses[0], "prompt": "go on"})).await;
+    assert_eq!(until(&l, &id(&t), &["completed", "failed"]).await["state"], "completed");
+    assert_eq!(notes(&s), 1);
+    s.shutdown().await;
+}
+
+/// A project on a mount that is gone never answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_that_does_not_answer_keeps_it() {
+    let h = Host::new(json!([]), |_| {});
+    let file = h.a().join(".mcp.json");
+    std::fs::write(&file, json!({"mcpServers": {"m": {"command": "no-such-program-hx"}}}).to_string()).unwrap();
+    let s = detached(&h).await;
+    let l = from(&s, peer(), Role::Operator).await;
+    act(&l, "session.create", json!({"cwd": h.a()})).await;
+    let e = &healix_core::mcp_json::load(&h.a()).unwrap()[0];
+    healix_agent::mcp::answer(&s.rt, &h.a(), "m", &e.fingerprint(), true).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+    let begun = std::time::Instant::now();
+    stays(&s, &l, "projects").await;
+    assert!(begun.elapsed() < Duration::from_secs(9), "the one that asks has not given up yet");
+    // Work goes on, and nothing is left inside.
+    act(&l, "session.create", json!({"cwd": h.a()})).await;
+    std::fs::remove_file(&file).unwrap();
     s.shutdown().await;
 }
 

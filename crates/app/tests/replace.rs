@@ -44,6 +44,7 @@ fn terminal(e: &Env, args: &[&str], more: &[(&str, &str)]) -> Tui {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_conversation_brings_the_new_daemon_and_keeps_the_sessions() {
     let e = Env::new();
     let old = old_daemon(&e, OLD);
@@ -79,6 +80,7 @@ fn a_conversation_brings_the_new_daemon_and_keeps_the_sessions() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_single_request_in_a_terminal_does_it_too() {
     let e = Env::new();
     let old = old_daemon(&e, OLD);
@@ -90,12 +92,14 @@ fn a_single_request_in_a_terminal_does_it_too() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn work_in_progress_keeps_the_old_daemon_until_later() {
     let e = Env::new();
     let old = old_daemon(&e, OLD);
     let task = e.json(&["run", "--background", "slow work"]);
     let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
     assert!(o.status.success() && text(&o).contains("daemon restart"), "{}", text(&o));
+    assert!(text(&o).contains("because work is in progress"), "{}", text(&o));
     // The answer comes after the program has asked the daemon and was refused.
     let mut t = terminal(&e, &["run", "hello"], &[]);
     let screen = t.wait("Hello! I heard you.");
@@ -118,6 +122,7 @@ fn work_in_progress_keeps_the_old_daemon_until_later() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn it_never_goes_back_and_can_be_switched_off() {
     let e = Env::new();
     let old = old_daemon(&e, "1.0.0-rc.2");
@@ -151,6 +156,7 @@ fn it_never_goes_back_and_can_be_switched_off() {
 /// Each start counts until the daemon has ended in order. Three that did not
 /// would lead to safe mode.
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_replacement_is_no_crash() {
     let e = Env::new();
     old_daemon(&e, "0.1.0");
@@ -163,6 +169,7 @@ fn a_replacement_is_no_crash() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn several_at_once_end_with_one_daemon() {
     let e = Env::new();
     let old = old_daemon(&e, OLD);
@@ -190,6 +197,7 @@ fn several_at_once_end_with_one_daemon() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_new_daemon_that_does_not_start_is_said_and_not_tried_again() {
     let e = Env::new();
     old_daemon(&e, OLD);
@@ -220,6 +228,7 @@ fn a_new_daemon_that_does_not_start_is_said_and_not_tried_again() {
 
 /// The program that asked is killed after the old daemon has agreed.
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn an_end_in_the_middle_leaves_no_daemon_and_nothing_to_repair() {
     let e = Env::new();
     old_daemon(&e, OLD);
@@ -255,8 +264,23 @@ fn a_daemon_that_somebody_else_runs_stays() {
     assert!(c.wait().unwrap().success());
 }
 
+/// The system is not asked there who is at the other end, so nothing about the
+/// variables is told and the daemon is not replaced.
+#[cfg(windows)]
+#[test]
+fn on_windows_it_stays() {
+    let e = Env::new();
+    let old = old_daemon(&e, OLD);
+    let o = cmd(&e, "", &["daemon", "replace"]).output().unwrap();
+    assert!(o.status.success() && text(&o).contains("daemon restart"), "{}", text(&o));
+    let mut t = terminal(&e, &["run", "hello"], &[]);
+    t.wait("Hello! I heard you.");
+    assert_eq!((t.exit_code(), pid(&e)), (0, old));
+}
+
 /// Without the key that the settings name, the new one could not work.
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_daemon_that_has_a_key_that_is_not_here_stays() {
     let e = Env::with("[providers.other]\nkind = 'mock'\nmodels = ['x']\napi_key = 'env:HEALIX_TEST_SOME_KEY'\n");
     let o = cmd(&e, OLD, &["daemon", "start"]).env("HEALIX_TEST_SOME_KEY", "k-1234567").output().unwrap();
@@ -270,6 +294,7 @@ fn a_daemon_that_has_a_key_that_is_not_here_stays() {
 
 /// The address says nothing about the directory.
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_daemon_of_another_directory_stays() {
     let (e, other) = (Env::new(), Env::new());
     let socket = e.dir.path().join("s").display().to_string();
@@ -294,6 +319,7 @@ fn a_daemon_of_another_directory_stays() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn other_surroundings_keep_it() {
     let e = Env::new();
     let old = old_daemon(&e, OLD);
@@ -304,11 +330,13 @@ fn other_surroundings_keep_it() {
     {
         let o = cmd(&e, "", &["daemon", "replace"]).env(k, v).output().unwrap();
         assert!(o.status.success() && text(&o).contains("daemon restart"), "{k}: {}", text(&o));
+        assert!(text(&o).contains(&format!("cannot be compared: {k}.")) && !text(&o).contains(v), "{}", text(&o));
         assert_eq!(pid(&e), old, "{k}");
     }
-    // Not promised, and said so in the guide.
-    let o =
-        cmd(&e, "", &["--json", "daemon", "replace"]).env("SSH_AUTH_SOCK", "/x").env("LC_ALL", "C").output().unwrap();
+    // Not promised, and said so in the guide. The home is the same either way.
+    let home = e.home().display().to_string();
+    let mut c = cmd(&e, "", &["--home", &home, "--json", "daemon", "replace"]);
+    let o = c.env_remove("HEALIX_HOME").env("SSH_AUTH_SOCK", "/x").env("LC_ALL", "C").output().unwrap();
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(v["replaced"] == true && pid(&e) != old, "{}", text(&o));
 }
@@ -329,6 +357,7 @@ fn what_goes_wrong_before_it_is_touched_fails_nothing() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_lost_answer_is_looked_into() {
     let e = Env::new();
     let o = cmd(&e, OLD, &["daemon", "start"]).env("HEALIX_TEST_NO_ANSWER", "1").output().unwrap();
@@ -341,6 +370,7 @@ fn a_lost_answer_is_looked_into() {
 
 /// Who comes meanwhile is told what it waits for, and does not work alone.
 #[test]
+#[cfg_attr(windows, ignore = "see on_windows_it_stays")]
 fn a_slow_start_is_waited_for_and_no_failure() {
     let e = Env::new();
     let piped = std::process::Stdio::piped;

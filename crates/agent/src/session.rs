@@ -415,6 +415,16 @@ impl Sessions {
     }
 
     pub fn append(&self, id: &str, m: &Message) -> Result<i64> {
+        self.put(id, m, true)
+    }
+
+    /// Add what nobody has said now, so that the conversation does not count as
+    /// the one that somebody was last at.
+    pub fn append_aside(&self, id: &str, m: &Message) -> Result<i64> {
+        self.put(id, m, false)
+    }
+
+    fn put(&self, id: &str, m: &Message, now_at: bool) -> Result<i64> {
         let role = match m {
             Message::User { .. } => "user",
             Message::Assistant { .. } => "assistant",
@@ -423,7 +433,9 @@ impl Sessions {
         let t = now();
         self.db.message_tx(id, &serde_json::to_string(m)?, |c, put| {
             let seq = put(role, &t)?;
-            c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
+            if now_at {
+                c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
+            }
             Ok(seq)
         })
     }
