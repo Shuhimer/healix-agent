@@ -310,6 +310,14 @@ fn dot(look: &Look, h: &Host) -> (&'static str, Tone) {
     }
 }
 
+fn with_scope(ui: &Ui, v: &Value, name: String) -> String {
+    if !v["auto_approve"].is_object() {
+        return name;
+    }
+    let uses = v["auto_approve"]["uses"].as_u64().unwrap_or(0).to_string();
+    format!("{} {name}", ui.lang.tf("auto.badge", &[("uses", &uses)]))
+}
+
 fn navigation(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
     let on = ui.focus == Focus::Nav;
     let b = look.block(ui.t("dash.navigation"), on);
@@ -342,7 +350,7 @@ fn navigation(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
                 let h = &ui.hosts[*h];
                 let v = h.get(Kind::Session, id).cloned().unwrap_or(Value::Null);
                 let s = rows::state(h, Kind::Session, &v);
-                ("    ".into(), rows::title(Kind::Session, &v), rows::tone(&s), false)
+                ("    ".into(), with_scope(ui, &v, rows::title(Kind::Session, &v)), rows::tone(&s), false)
             }
         };
         let mut style = look.tone(tone);
@@ -490,6 +498,9 @@ fn table(f: &mut Frame, ui: &mut Ui, look: &Look, a: Rect) {
             if c.key == "detail" && l.kind == Kind::Event {
                 s = told(ui.lang, str(&v, "kind"), &s);
             }
+            if c.key == "name" && l.kind == Kind::Session {
+                s = with_scope(ui, &v, s);
+            }
             if c.key == "name" && tree {
                 let kind = if l.kind == Kind::Session {
                     String::new()
@@ -570,7 +581,7 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
         })
     };
     if r.kind != Kind::Host {
-        add("name", rows::title(r.kind, &v), Tone::Strong);
+        add("name", with_scope(ui, &v, rows::title(r.kind, &v)), Tone::Strong);
     }
     let (s, t) = cell("state");
     if r.kind != Kind::Event {
@@ -672,6 +683,9 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             add("error", clean(&h.error), Tone::Bad);
         }
         Kind::Session => {
+            if v["auto_approve"].is_object() {
+                add("detail", ui.t("auto.dashboard"), Tone::Warn);
+            }
             add("workspace", raw("workspace"), Tone::Plain);
             add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
             add("step", crate::model::step(&v["step"]), Tone::Plain);

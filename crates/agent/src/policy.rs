@@ -596,6 +596,128 @@ impl PolicyEngine {
     }
 }
 
+/// Extra authority applies only to a question a person could answer once.
+/// Returning false keeps normal approval in charge.
+impl PolicyEngine {
+    pub(crate) fn auto_isolated(&self, workspace: &Path) -> bool {
+        let Ok(Sandbox::On(_, tighter)) = self.sandbox(Some(workspace)) else { return false };
+        let Ok(limits) = self.limits(&tighter, Some(workspace)) else { return false };
+        !limits.network
+            && !self.config.shared.sandbox.credentials_readable
+            && limits.private.iter().chain(&limits.write).all(|p| normalize(p).starts_with(normalize(workspace)))
+            && self.config.shared.env.is_empty()
+    }
+
+    pub(crate) fn automatic(
+        &self,
+        scope: &crate::auto::Scope,
+        s: &crate::session::Session,
+        tool: &str,
+        args: &serde_json::Value,
+        a: &Assessment,
+        risk: Risk,
+    ) -> bool {
+        if risk > Risk::R3
+            || a.risk > risk
+            || self.config.shared.dont_ask
+            || self.paused()
+            || s.depth != 0
+            || s.incident.is_some()
+            || s.id != scope.session
+            || s.planning()
+            || scope.profile == Profile::ReadOnly
+            || scope.profile != s.permission()
+            || s.workspace.canonicalize().map(strip_verbatim).ok().as_ref() != Some(&scope.root)
+            || scope.revision.is_none()
+            || scope.revision != crate::auto::digest(rules::project_files(&s.workspace))
+        {
+            return false;
+        }
+        match tool {
+            "write" | "edit" if risk <= Risk::R2 && a.scope.as_deref() == Some(crate::tools::FILE_EDITS) => {
+                let [p] = a.writes.as_slice() else { return false };
+                let Ok(rel) = p.strip_prefix(&s.workspace) else { return false };
+                ordinary_source(&scope.root, rel)
+            }
+            "exec" if risk == Risk::R3 && a.analyzed && a.script.is_none() && self.auto_isolated(&s.workspace) => {
+                let Some(cargo) = exact_bundle(args) else { return false };
+                let old = if cargo { &scope.cargo } else { &scope.node };
+                old.is_some() && *old == crate::auto::bundle(&scope.root, cargo)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn exact_bundle(args: &serde_json::Value) -> Option<bool> {
+    if args.as_object()?.len() != 2 {
+        return None;
+    }
+    let words = args["args"].as_array()?;
+    match (args["program"].as_str()?, words.as_slice()) {
+        ("cargo", [what]) if matches!(what.as_str()?, "build" | "check" | "test" | "clippy") => Some(true),
+        ("npm", [what]) if what == "test" => Some(false),
+        ("npm", [run, build]) if run == "run" && build == "build" => Some(false),
+        _ => None,
+    }
+}
+
+fn ordinary_source(root: &Path, rel: &Path) -> bool {
+    let mut path = root.to_owned();
+    for part in rel.components() {
+        let Component::Normal(name) = part else { return false };
+        let Some(name) = name.to_str() else { return false };
+        let lower = name.to_lowercase();
+        if name.starts_with('.')
+            || name.ends_with([' ', '.'])
+            || name.contains([':', '\\'])
+            || name.contains(char::is_control)
+            || ["credential", "secret", "password", "token", "private_key", "settings", "config"]
+                .iter()
+                .any(|s| lower.contains(s))
+            || matches!(
+                lower.as_str(),
+                "hooks" | "node_modules" | "target" | "build.rs" | "agents.md" | "claude.md" | "id_rsa" | "id_ed25519"
+            )
+        {
+            return false;
+        }
+        path.push(name);
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() || (m.is_file() && healix_platform::file::single_name(&path)) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    normalize(&path) == path
+        && !is_device(&path)
+        && matches!(
+            rel.extension().and_then(|e| e.to_str()),
+            Some(
+                "rs" | "c"
+                    | "h"
+                    | "cpp"
+                    | "cc"
+                    | "hpp"
+                    | "go"
+                    | "java"
+                    | "kt"
+                    | "swift"
+                    | "cs"
+                    | "py"
+                    | "rb"
+                    | "js"
+                    | "jsx"
+                    | "ts"
+                    | "tsx"
+                    | "vue"
+                    | "css"
+                    | "html"
+                    | "md"
+                    | "txt"
+            )
+        )
+}
 /// Whether one of these patterns means a tool.
 pub(crate) fn listed(patterns: &[String], tool: &str) -> bool {
     patterns.iter().any(|p| Glob::new(p).is_ok_and(|g| g.compile_matcher().is_match(tool)))
@@ -812,6 +934,21 @@ pub fn suggested_rule(a: &serde_json::Value) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_node_calls_are_exact_argv() {
+        let selected = |args| exact_bundle(&serde_json::json!({"program":"npm","args":args}));
+        assert_eq!(selected(vec!["test"]), Some(false));
+        assert_eq!(selected(vec!["run", "build"]), Some(false));
+        for args in
+            [vec!["run", "test"], vec!["test", "--"], vec!["run", "build;pwd"], vec!["install"], vec!["publish"]]
+        {
+            assert_eq!(selected(args), None);
+        }
+        for other in ["./npm", "NPM", "node", "sh", "npx"] {
+            assert_eq!(exact_bundle(&serde_json::json!({"program":other,"args":["test"]})), None);
+        }
+    }
 
     struct Env {
         dir: tempfile::TempDir,

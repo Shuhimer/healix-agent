@@ -259,6 +259,19 @@ fn names(_: &Metadata) -> u64 {
     1
 }
 
+/// A file with more than one name may also be writable outside the workspace.
+pub fn single_name(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // The NTFS check also rejects reparse points and pending deletion.
+        look(path).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        path.metadata().is_ok_and(|m| names(&m) == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

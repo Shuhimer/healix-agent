@@ -1,4 +1,5 @@
 //! Commands that begin with a slash.
+use super::auto::{Action, METHOD};
 use super::transcript::Source;
 use super::visit::{Edit, Outcome};
 use super::{Chat, FILE, HOOKS, Msg, context, copy, keys_text, remember};
@@ -265,7 +266,12 @@ impl Chat<'_> {
             "model" => self.update(json!({"session": me, "model": rest})),
             "plan" => self.plan(rest),
             "permissions" | "permission" if rest == "plan" => self.plan(""),
+            "permissions" | "permission" if rest == "auto-approve" => self.auto_request = Some(Action::Review),
+            "permissions" | "permission" if rest == "normal" => self.auto_request = Some(Action::Off),
             "permissions" | "permission" if rest.is_empty() => {
+                if self.can(METHOD) {
+                    self.auto_request = Some(Action::Inspect);
+                }
                 let t = format!("{} — {}", self.level(), self.t("chat.permissions"));
                 self.print(t);
             }

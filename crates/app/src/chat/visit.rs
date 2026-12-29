@@ -17,6 +17,8 @@ use std::collections::HashMap;
 /// How a session is entered.
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
+    /// Open a review exactly once after attaching to a newly created session.
+    pub auto_approve: bool,
     pub readonly: bool,
     pub follow: bool,
     pub takeover: bool,
@@ -199,6 +201,7 @@ pub async fn visit(
             (entry.readonly, entry.follow, entry.asked) = (w.readonly, w.follow, w.asked);
         }
         let outcome = run(app, conn, session, entry, drafts).await;
+        entry.auto_approve = false;
         drop(raw.take());
         let outcome = outcome?;
         if !aside(app, conn, session, &outcome, drafts).await {

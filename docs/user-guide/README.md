@@ -871,3 +871,28 @@ Check `session.tasks()` before sending anything else.
 
 For images, model selection, single approvals and an MCP tool, see the
 [SDK guide and examples](../../sdk/README.md).
+
+## Approve a development task once
+
+For a trusted project, start `healix --auto-approve` in a terminal, enter
+`/permissions auto-approve` in an idle chat you control or choose Auto-approve
+in the web pane. Check the host, session and path. Cancel is selected first.
+The default covers ordinary source edits for the next foreground task. In the
+terminal use **t** for 30 or 60 minutes, **c** for Cargo, **n** for npm and
+**r** to refuse remaining requests. Select the confirmation and press Enter.
+A refusal can leave the task incomplete. Without that option you can still
+review other requests as usual.
+
+Command choices require the corresponding manifest, executable and a
+compatible restrictive sandbox with networking off. They cover only structured
+`cargo check`, `cargo build`, `cargo test`, `cargo clippy`, `npm test` and
+`npm run build` calls without extra options. These can run arbitrary project
+code. Use a disposable checkout. If isolation is unavailable, file edits can
+still be selected. This feature gives no extra approval to pushes, publishing,
+shell strings, settings, hidden paths, MCP or hooks. Normal rules still apply.
+
+Check the badge and `/permissions`. Use `/permissions normal` or the web
+off button to revoke. Disconnect, loss of control, planning, emergency pause
+and restart also end the scope. Interrupt running work separately. Never
+assume that changing a permission reverses a write. Background tasks and
+subagents get no new permission.

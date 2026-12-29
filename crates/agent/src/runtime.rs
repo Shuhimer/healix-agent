@@ -1,4 +1,5 @@
 //! The agent loop.
+use crate::auto::Ticket;
 use crate::context::{self, Why};
 use crate::ending::Ending;
 use crate::external::External;
@@ -143,6 +144,7 @@ pub(crate) enum Answer {
     Yes,
     /// There is a grant for it now, which is looked at when the call starts.
     Granted,
+    Automatic(Ticket),
     No(String),
     /// Nobody has decided, and the request stays open.
     Later {
@@ -164,6 +166,7 @@ enum Prep {
         mutates: bool,
         summary: String,
         granted: bool,
+        automatic: Option<Ticket>,
         alters: BTreeMap<PathBuf, bool>,
     },
     Answer(ToolOutput),
@@ -406,6 +409,7 @@ impl Runtime {
             }
             let ok = refused.is_none();
             if ui.settle(&id, refused.as_deref()) && ok {
+                s.live().auto.revoke();
                 self.attach_all(task, s, (&id, &text), ui, cancel).await;
                 // Somebody is there again.
                 if let Some(t) = &s.live().turn {
@@ -465,6 +469,12 @@ impl Runtime {
                     && !s.pause.load(Relaxed)
                     && self.reached(s, out.steps, fresh, started).is_ok_and(|l| l.is_none());
                 if self.may_end(task, s, &ui, cancel, (&mut repeats, &mut end, &mut out), more).await? {
+                    if out.stop == StopKind::Completed && s.live().turn.as_ref().is_some_and(|t| t.auto_blocked) {
+                        out.stop = StopKind::Incomplete;
+                        let message = Said::new("auto.incomplete").text(self.config.language.interface());
+                        out.text.push_str(&format!("\n{message}"));
+                        ui.event(AgentEvent::Notice { message });
+                    }
                     return Ok(out);
                 }
             }
@@ -1064,6 +1074,7 @@ impl Runtime {
         }
         let (mut by_hook, mut granted);
         let mut waits = None;
+        let mut automatic = None;
         let denied = loop {
             granted = false;
             let decision = if self.tool_allowed(s, &tool.name) {
@@ -1097,6 +1108,10 @@ impl Runtime {
                     }
                     match self.ask_operator(&ctx, &tool, &call.arguments, &a, &op, always, scope, lost).await? {
                         Answer::Yes => None,
+                        Answer::Automatic(ticket) => {
+                            automatic = Some(ticket);
+                            None
+                        }
                         Answer::Granted => {
                             granted = true;
                             None
@@ -1152,7 +1167,7 @@ impl Runtime {
         });
         Ok(Prepared {
             call,
-            outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted, alters: a.alters },
+            outcome: Prep::Run { tool, exec_id, mutates: a.mutates, summary, granted, automatic, alters: a.alters },
         })
     }
 
@@ -1191,9 +1206,11 @@ impl Runtime {
             return Ok(Answer::Yes);
         }
         let ask = Decision::Ask { risk, reason: reason.into(), always };
+        let mut mandatory = always;
         match self.hooks_answer(ctx, &tool.name, args, a, ask).await? {
             Some(Decision::Allow) => return Ok(Answer::Yes),
             Some(Decision::Deny { reason }) => return Ok(Answer::No(format!("DENIED by a hook: {reason}"))),
+            Some(Decision::Ask { always: true, .. }) => mandatory = true,
             _ => {}
         }
         if let Some(why) = self.undecided(ctx, a)? {
@@ -1203,6 +1220,20 @@ impl Runtime {
         // The same call again while its request is still open.
         let open = "SELECT reason, context FROM approvals WHERE session_id=?1 AND fingerprint=?2 AND status='pending' AND expires_at>?3";
         let before = self.db.row(open, [ctx.session.id.as_str(), &fp, &now()])?;
+        if let Some((ticket, reject)) = Ticket::current(&ctx.session) {
+            if before.is_none()
+                && !mandatory
+                && lost.is_none()
+                && op.files().is_some()
+                && self.policy.automatic(&ticket.scope, &ctx.session, &tool.name, args, a, risk)
+            {
+                return Ok(Answer::Automatic(ticket));
+            }
+            if reject {
+                self.auto_refused(ctx, tool, "outside_scope")?;
+                return Ok(Answer::No("NOT APPROVED: outside the confirmed scope. Do not retry. Continue independent work and report what was blocked.".into()));
+            }
+        }
         let known = before.as_ref().is_some_and(|b| b["reason"] == reason);
         let put_off = before.filter(|b| b["context"]["deferred"] == true);
         let id = self.db.request_approval(
@@ -1333,6 +1364,14 @@ impl Runtime {
         }
     }
 
+    fn auto_refused(&self, ctx: &ToolCtx, tool: &Tool, reason: &str) -> Result<()> {
+        if let Some(t) = &mut ctx.session.live().turn {
+            t.auto_blocked = true;
+        }
+        self.db.audit(&ctx.actor(), "auto.refused", &ctx.session.id, &json!({"tool":tool.name,"reason":reason}))?;
+        Ok(())
+    }
+
     async fn flush(
         self: &Arc<Self>,
         s: &Arc<Session>,
@@ -1348,7 +1387,7 @@ impl Runtime {
             };
             let out = match p.outcome {
                 Prep::Answer(o) => o,
-                Prep::Run { tool, exec_id, summary, granted, mutates, alters } => {
+                Prep::Run { tool, exec_id, summary, granted, automatic, mutates, alters } => {
                     let ctx = self.ctx(s, ui, cancel, &p.call);
                     let mut refused = match granted {
                         true => self.start_granted(&ctx, &tool, &p.call.arguments, &exec_id).await?,
@@ -1359,6 +1398,28 @@ impl Runtime {
                         match keep_files(&ctx, alters).await {
                             Ok(k) => kept = k,
                             Err(e) => refused = Some(format!("NOT EXECUTED: {e:#}")),
+                        }
+                    }
+                    let before = match mutates && matches!(&*tool.name, "exec" | "shell" | "terminal") {
+                        true => look_before(&ctx).await,
+                        false => None,
+                    };
+                    let mut spec = None;
+                    if let Some(ticket) = automatic {
+                        match ticket.start(&ctx, &tool, &p.call.arguments).await {
+                            Some(cmd) => {
+                                spec = cmd;
+                                self.db.audit(
+                                    &ctx.actor(),
+                                    "auto.used",
+                                    &s.id,
+                                    &json!({"tool":tool.name,"task":ticket.task}),
+                                )?;
+                            }
+                            None => {
+                                self.auto_refused(&ctx, &tool, "scope_changed")?;
+                                refused = Some("NOT EXECUTED: the confirmed scope changed.".into());
+                            }
                         }
                     }
                     if let Some(why) = refused {
@@ -1376,11 +1437,8 @@ impl Runtime {
                         });
                         return Ok((p.call, ToolOutput::text(why).error(true), None));
                     }
-                    let before = match mutates && matches!(&*tool.name, "exec" | "shell" | "terminal") {
-                        true => look_before(&ctx).await,
-                        false => None,
-                    };
-                    let out = self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel).await;
+
+                    let out = self.invoke(s, &p.call, &tool, &exec_id, &summary, ui, cancel, spec).await;
                     look_after(&ctx, before, kept).await;
                     out?
                 }
@@ -1410,6 +1468,7 @@ impl Runtime {
         summary: &str,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
+        spec: Option<ExecSpec>,
     ) -> Result<ToolOutput> {
         let t = Instant::now();
         let ctx = self.ctx(s, ui, &cancel.child_token(), call);
@@ -1419,7 +1478,10 @@ impl Runtime {
         let own = call.arguments["timeout_secs"].as_u64().unwrap_or(0).min(self.config.execution.max_timeout_secs);
         let limit = tool.timeout.max(Duration::from_secs(own + 15));
         // A separate task contains panics to this one call.
-        let mut job = tokio::spawn(tool.call(call.arguments.clone(), ctx));
+        let mut job = match spec {
+            Some(cmd) => tokio::spawn(async move { tools::exec::run(&ctx, cmd).await }),
+            None => tokio::spawn(tool.call(call.arguments.clone(), ctx)),
+        };
         let r = tokio::select! {
             r = &mut job => r.unwrap_or_else(|e| Err(anyhow::anyhow!("the tool crashed: {e}"))),
             _ = tokio::time::sleep(limit) => {
@@ -1501,8 +1563,9 @@ impl Runtime {
         summary: &str,
         ui: &Arc<dyn Ui>,
         cancel: &CancellationToken,
+        spec: Option<ExecSpec>,
     ) -> Result<ToolOutput> {
-        let mut out = self.perform(s, call, tool, exec_id, summary, ui, cancel).await?;
+        let mut out = self.perform(s, call, tool, exec_id, summary, ui, cancel, spec).await?;
         if out.untrusted {
             out.text = prompt::untrusted(&tool.name, &out.text);
         }
@@ -1559,7 +1622,7 @@ impl Runtime {
             ],
         )?;
         self.db.audit(&actor, "shell.start", &tool.name, &detail)?;
-        self.perform(s, &call, &tool, &id, &summary, &ui, cancel).await
+        self.perform(s, &call, &tool, &id, &summary, &ui, cancel, None).await
     }
 
     pub async fn shutdown(&self) {
@@ -1658,3 +1721,6 @@ pub fn fingerprint(tool: &str, args: &Value, workspace: &Path) -> String {
     }
     sha256_hex(json!([tool, sorted(args), workspace.to_string_lossy()]).to_string())
 }
+
+#[cfg(test)]
+mod auto_tests;

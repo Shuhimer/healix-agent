@@ -78,6 +78,7 @@ impl Server {
 
     /// The caller holds `modes`.
     pub(crate) fn begin_planning(&self, i: &SessionInfo) -> Result<()> {
+        self.revoke_auto(&i.id);
         if i.kind == "subagent" {
             bail!(Said::new("e.a_subagent_plans_with_the_session_that"));
         }

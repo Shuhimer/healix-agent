@@ -467,7 +467,7 @@ fn with_note(c: &ToolCtx, mut o: ToolOutput, failed: bool) -> ToolOutput {
 }
 
 /// Run while forwarding output to the interface.
-async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
+pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
     let (ui, id) = (c.ui.clone(), c.call_id.clone());
     let fwd = tokio::spawn(async move {

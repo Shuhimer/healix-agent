@@ -4,6 +4,7 @@ pub mod a2a;
 pub mod agents;
 pub mod aside;
 pub mod attach;
+pub mod auto;
 pub mod command;
 pub mod context;
 pub mod custom;

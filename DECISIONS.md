@@ -90,3 +90,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0080 | [What a service says that a request cost](docs/adr/0080-what-a-service-says-a-request-cost.md) |
 | 0081 | [Recovering pending monitor events and scheduled runs](docs/adr/0081-unattended-recovery.md) |
 | 0082 | [Find live sessions independently of recent history](docs/adr/0082-live-sessions.md) |
+| 0083 | [Temporary approval in one attended session](docs/adr/0083-session-auto-approval.md) |

@@ -1,0 +1,221 @@
+//! A local, deliberate choice for the attached session. The daemon binds each
+//! preview to its controller and options. Never print or remember its token.
+use super::choice::Arm;
+use super::list::{List, Shown};
+use super::{Chat, place};
+use crate::view::{self, cyan, dim, red, yellow};
+use anyhow::{Result, ensure};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use healix_core::{Lang, redact::redact, text};
+use healix_tui::input::Input;
+use serde_json::{Value, json};
+
+pub(super) enum Action {
+    Inspect,
+    Review,
+    Off,
+}
+
+pub(super) const METHOD: &str = "session.auto_approve";
+
+#[derive(Default)]
+struct Options {
+    cargo: bool,
+    node: bool,
+    minutes: u8,
+    reject: bool,
+}
+
+impl Options {
+    fn params(&self, session: &str, action: &str) -> Value {
+        json!({"session":session,"action":action,"cargo":self.cargo,"node":self.node,
+            "minutes":self.minutes,"reject":self.reject})
+    }
+}
+
+fn scope(lang: Lang, options: &Value) -> String {
+    let mut labels = vec![lang.t("auto.files")];
+    if options["cargo"] == true {
+        labels.push("cargo check / build / test / clippy".into());
+    }
+    if options["node"] == true {
+        labels.push("npm test / npm run build".into());
+    }
+    labels.push(match options["remaining_secs"].as_u64().filter(|_| options["minutes"] != 0) {
+        Some(s) => lang.tf("auto.remaining", &[("s", &s.to_string())]),
+        None if options["minutes"] == 30 || options["minutes"] == 60 => {
+            lang.tf("auto.minutes", &[("n", &options["minutes"].to_string())])
+        }
+        _ => lang.t("auto.next"),
+    });
+    labels.push(lang.t(if options["reject"] == true { "auto.reject" } else { "auto.ask" }));
+    labels.join(" · ")
+}
+
+fn identity(v: &str) -> String {
+    redact(&view::clean(v)).replace(['\r', '\n', '\t'], " ")
+}
+
+impl Chat<'_> {
+    fn auto_status(&self, info: &Value) -> String {
+        let active = &info["auto_approve"];
+        if !active.is_object() {
+            return self.t("auto.off");
+        }
+        format!("{} · {}\n{}", self.auto_badge(active), scope(self.app.lang, active), self.t("auto.stop"))
+    }
+
+    pub(super) fn auto_badge(&self, active: &Value) -> String {
+        self.app.lang.tf("auto.badge", &[("uses", &active["uses"].as_u64().unwrap_or(0).to_string())])
+    }
+
+    pub(super) async fn auto_action(&mut self, keys: &mut Input, action: Action) {
+        if !self.need(METHOD) {
+            return;
+        }
+        if !self.link.state().is_live() {
+            self.print(yellow(&self.t("chat.connection_lost")));
+            return;
+        }
+        if self.mode != "interactive" && !matches!(action, Action::Inspect) {
+            self.print(yellow(&self.t("chat.need_control")));
+            return;
+        }
+        let r = match action {
+            Action::Inspect => {
+                self.link.get("session.get", json!({"session":self.id})).await.map(Some).map_err(Into::into)
+            }
+            Action::Off => self
+                .link
+                .act_now(METHOD, Options::default().params(&self.id, "off"))
+                .await
+                .map(Some)
+                .map_err(Into::into),
+            Action::Review => self.review_auto(keys).await,
+        };
+        match r {
+            Ok(Some(v)) => {
+                self.print(yellow(&self.auto_status(&v)));
+                self.info["auto_approve"] = v["auto_approve"].clone();
+            }
+            Ok(None) => self.print(dim(&self.t("auto.cancelled"))),
+            Err(e) => self.print(red(&identity(&view::error(&e)))),
+        }
+    }
+
+    async fn review_auto(&mut self, keys: &mut Input) -> Result<Option<Value>> {
+        let mut list = List::open()?;
+        let mut options = Options::default();
+        'preview: loop {
+            let mut p = options.params(&self.id, "preview");
+            let v = self.link.act_now(METHOD, p.clone()).await?;
+            let commands = v["commands"] == true;
+            let cargo = commands && v["cargo"] == true;
+            let node = commands && v["node"] == true;
+            ensure!(
+                v["token"].as_str().is_some_and(|t| !t.is_empty())
+                    && v["workspace"].as_str().is_some_and(|w| !w.is_empty())
+                    && v["name"].is_string()
+                    && (cargo || !options.cargo)
+                    && (node || !options.node),
+                self.t("auto.preview_failed")
+            );
+            let about = format!(
+                "{}/{}\n{}\n{}\n{}\n{}",
+                identity(&place(&self.kind)),
+                identity(v["name"].as_str().unwrap_or_default()),
+                identity(v["workspace"].as_str().unwrap_or_default()),
+                scope(self.app.lang, &p),
+                self.t(if commands { "auto.isolated" } else { "auto.files_only" }),
+                self.t("auto.limits")
+            );
+            let mut hints = vec![];
+            if cargo {
+                hints.push("c Cargo".to_owned());
+            }
+            if node {
+                hints.push("n Node".to_owned());
+            }
+            hints.push(self.t("auto.keys"));
+            let hints = hints.join(" · ");
+            let mut at = 0;
+            let mut arm = Arm::default();
+            let mut state = self.link.watch_state();
+            loop {
+                let entry = |i: usize, width: usize| {
+                    let label = self.t(if i == 0 { "auto.cancel" } else { "auto.enable" });
+                    let s = text::fit(&label, width.saturating_sub(2));
+                    vec![if i == at { cyan(&format!("› {s}")) } else { format!("  {s}") }]
+                };
+                list.draw(&Shown {
+                    about: &about,
+                    title: &self.t("auto.review"),
+                    count: 2,
+                    at,
+                    entry: &entry,
+                    none: "",
+                    keys: (&hints, dim),
+                    input: None,
+                })?;
+                if list.hidden {
+                    arm.hidden();
+                } else {
+                    arm.drawn();
+                }
+                let key = tokio::select! {
+                    r = state.changed() => {
+                        if r.is_err() || !state.borrow().is_live() {return Ok(None);}
+                        continue;
+                    },
+                    e = list.next(keys) => e?,
+                };
+                let Some(Event::Key(k)) = key else {
+                    if matches!(key, Some(Event::Resize(..))) {
+                        arm.hidden();
+                        at = 0;
+                    }
+                    continue;
+                };
+                if k.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match k.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        list.turn(k.code == KeyCode::PageDown);
+                    }
+                    KeyCode::Up => at = 0,
+                    KeyCode::Down if arm.meant(None) => at = 1,
+                    KeyCode::Enter if at == 0 => return Ok(None),
+                    KeyCode::Enter if arm.meant(None) && self.link.state().is_live() => {
+                        p["action"] = json!("enable");
+                        p["token"] = v["token"].clone();
+                        return Ok(Some(self.link.act_now(METHOD, p).await?));
+                    }
+                    KeyCode::Char('c') if cargo => {
+                        options.cargo = !options.cargo;
+                        continue 'preview;
+                    }
+                    KeyCode::Char('n') if node => {
+                        options.node = !options.node;
+                        continue 'preview;
+                    }
+                    KeyCode::Char('t') => {
+                        options.minutes = match options.minutes {
+                            0 => 30,
+                            30 => 60,
+                            _ => 0,
+                        };
+                        continue 'preview;
+                    }
+                    KeyCode::Char('r') => {
+                        options.reject = !options.reject;
+                        continue 'preview;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

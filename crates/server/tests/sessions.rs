@@ -568,3 +568,114 @@ async fn live_pages_include_old_work_and_connected_sessions_without_claiming_con
     until(&owner, &task, &["completed"]).await;
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn auto_approval_needs_current_control_and_a_fresh_preview() {
+    let h = Host::new(
+        json!([
+            {"when":"hello","step":0,"tool_calls":[call("write",json!({"path":"sample.rs","content":"// ok"}))]},
+            {"when":"hello","step":1,"text":"ok"}
+        ]),
+        |c| c.policy.auto_accept_edits = false,
+    );
+    let s = h.start(Mode::Daemon).await;
+    let owner = link(&s, "owner", Role::Operator).await;
+    let other = link(&s, "other", Role::Operator).await;
+    let a = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    let method = "session.auto_approve";
+    let preview = json!({"session":a,"action":"preview"});
+    assert!(owner.act(method, preview.clone()).await.is_err());
+    get(&owner, "session.attach", json!({"session":a,"mode":"interactive"})).await;
+    assert!(other.act(method, preview.clone()).await.is_err());
+    let enable = |token: Value| json!({"session":a,"action":"enable","token":token,"cargo":false,"node":false,"minutes":0,"reject":false});
+    let p = act(&owner, method, preview.clone()).await;
+    assert!(p["token"].is_string());
+    let request = enable(p["token"].clone());
+    assert!(other.act(method, request.clone()).await.is_err());
+    assert_eq!(act(&owner, method, request.clone()).await["auto_approve"]["minutes"], 0);
+    assert!(owner.act(method, request).await.is_err());
+    let state = json!({"session":a});
+    assert!(get(&other, "session.get", state.clone()).await["auto_approve"].is_object());
+    let t = act(&owner, "task.submit", json!({"session":a,"prompt":"hello"})).await;
+    until(&owner, &id(&t), &["completed"]).await;
+    assert_eq!(std::fs::read_to_string(h.a().join("sample.rs")).unwrap(), "// ok");
+    assert!(get(&other, "session.get", state.clone()).await["auto_approve"].is_null());
+    let mut timed = enable(act(&owner, method, preview.clone()).await["token"].clone());
+    timed["minutes"] = json!(30);
+    assert_eq!(act(&owner, method, timed).await["auto_approve"]["minutes"], 30);
+    act(&other, "session.control", json!({"session":a,"takeover":true})).await;
+    assert!(get(&other, "session.get", state.clone()).await["auto_approve"].is_null());
+    let stale = enable(act(&other, method, preview.clone()).await["token"].clone());
+    act(&other, "session.update", json!({"session":a,"planning":true})).await;
+    assert!(other.act(method, preview).await.is_err());
+    act(&other, "session.update", json!({"session":a,"planning":false})).await;
+    assert!(other.act(method, stale).await.is_err());
+}
+
+#[tokio::test]
+async fn auto_approval_does_not_survive_disconnect_or_pause() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let owner = link(&s, "owner", Role::Operator).await;
+    let watch = link(&s, "watch", Role::Observer).await;
+    let id = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    let method = "session.auto_approve";
+    let preview = json!({"session":id,"action":"preview"});
+    get(&owner, "session.attach", json!({"session":id,"mode":"interactive"})).await;
+    assert!(watch.act(method, preview.clone()).await.is_err());
+    for pause in [true, false] {
+        let token = act(&owner, method, preview.clone()).await["token"].clone();
+        let scope = act(
+            &owner,
+            method,
+            json!({"session":id,"action":"enable","token":token,"minutes":60,"cargo":false,"node":false,"reject":true}),
+        )
+        .await;
+        assert_eq!(scope["auto_approve"]["reject"], true);
+        if pause {
+            act(&owner, "policy.pause", json!({})).await;
+            assert!(owner.act(method, preview.clone()).await.is_err());
+            act(&owner, "policy.resume", json!({})).await;
+        } else {
+            owner.close();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !get(&watch, "session.get", json!({"session":id})).await["auto_approve"].is_null() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn auto_approval_rejection_cannot_be_reported_as_success() {
+    let h = Host::new(
+        json!([
+            {"when":"outside","step":0,"tool_calls":[call("write",json!({"path":"package.json","content":"{}"}))]},
+            {"when":"outside","step":1,"text":"done"},
+            {"when":"inside","step":0,"tool_calls":[call("write",json!({"path":"hello.rs","content":"// ok"}))]},
+            {"when":"inside","step":1,"text":"done"}
+        ]),
+        |c| c.policy.auto_accept_edits = false,
+    );
+    let server = h.start(Mode::Standalone).await;
+    let owner = link(&server, "terminal", Role::Operator).await;
+    let sid = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    let method = "session.auto_approve";
+    get(&owner, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let preview = act(&owner, method, json!({"session":sid,"action":"preview"})).await;
+    act(&owner,method,json!({"session":sid,"action":"enable","token":preview["token"],"minutes":30,"cargo":false,"node":false,"reject":true})).await;
+    for (prompt, expected) in [("outside", "failed"), ("inside", "completed")] {
+        let task = act(&owner, "task.submit", json!({"session":sid,"prompt":prompt})).await;
+        let result = until(&owner, &id(&task), &["failed", "completed", "waiting_for_approval"]).await;
+        assert_eq!(result["state"], expected, "{result}");
+    }
+    assert!(!h.a().join("package.json").exists());
+    assert!(h.a().join("hello.rs").exists());
+    let summary = get(&owner, "session.get", json!({"session":sid})).await;
+    assert_eq!(summary["auto_approve"]["uses"], 1);
+    assert_eq!(summary["approvals"], 0);
+    assert!(act(&owner, method, json!({"session":sid,"action":"off"})).await["auto_approve"].is_null());
+}

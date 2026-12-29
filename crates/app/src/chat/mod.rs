@@ -1,5 +1,6 @@
 //! Interactive client of one session.
 
+mod auto;
 mod choice;
 mod complete;
 mod context;
@@ -91,6 +92,7 @@ struct Chat<'a> {
     id: String,
     info: Value,
     mode: String,
+    auto_request: Option<auto::Action>,
     follow: bool,
     /// Only watching, because the person wants it so.
     readonly: bool,
@@ -257,6 +259,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         last_clear: None,
         last_back: None,
         decided: None,
+        auto_request: entry.auto_approve.then_some(auto::Action::Review),
         link_state: conn.link.state(),
         tx,
         finished: vec![],
@@ -328,6 +331,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut version = crate::update::found();
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
     let outcome = loop {
+        if let Some(action) = c.auto_request.take() {
+            c.auto_action(&mut keys, action).await;
+        }
         c.offer_choice();
         c.offer_grants();
         c.notice();
@@ -872,6 +878,14 @@ impl Chat<'_> {
     }
 
     fn label(&self) -> String {
+        let scope = &self.info["auto_approve"];
+        if scope.is_object() {
+            return format!("{} {}", yellow(&self.auto_badge(scope)), self.input_label());
+        }
+        self.input_label()
+    }
+
+    fn input_label(&self) -> String {
         if self.asking_switch.is_some() {
             return yellow(&self.t("chat.switch_to"));
         }
@@ -1053,6 +1067,7 @@ impl Chat<'_> {
                 self.question = None;
                 self.unstash();
             }
+            "approval.scope_ended" => self.info["auto_approve"] = Value::Null,
             "client.control" => {
                 let mine = p["client"] == self.link.client_id();
                 if mine {
@@ -1169,6 +1184,11 @@ impl Chat<'_> {
             self.chord = false;
             return match healix_tui::keys::code(&k) {
                 KeyCode::Char('d') => self.leave(Outcome::Detached),
+                // Revocation remains available while a question covers the input.
+                KeyCode::Char('r') if self.can(auto::METHOD) => {
+                    self.auto_request = Some(auto::Action::Off);
+                    None
+                }
                 KeyCode::Char('n') => self.leave(Outcome::Next),
                 KeyCode::Char('p') => self.leave(Outcome::Previous),
                 KeyCode::Char('c') => self.leave(Outcome::New(None)),
