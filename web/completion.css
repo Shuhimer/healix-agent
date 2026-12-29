@@ -1,0 +1,89 @@
+.cmd-menu {
+  flex: none;
+  width: 36px;
+  padding: 0;
+  font: 600 16px monospace;
+  color: var(--green);
+}
+.cmd-panel {
+  max-height: min(32dvh, 32cqh, 320px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  padding: 0 8px 8px;
+  margin-bottom: 8px;
+  font-size: 14px;
+  scroll-padding-top: 46px;
+}
+.cmd-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.cmd-close {
+  border: 0;
+  font-size: 13px;
+  padding: 4px 8px;
+  flex: none;
+}
+.cmd-option,
+.cmd-view {
+  width: 100%;
+  border: 0;
+  justify-content: flex-start;
+  padding: 8px;
+  text-align: left;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+.cmd-option[aria-current="true"] {
+  background: var(--selected);
+  color: var(--green);
+  box-shadow: inset 3px 0 var(--green);
+}
+.cmd-detail {
+  flex: 1;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--sub);
+  font-weight: 400;
+  unicode-bidi: plaintext;
+}
+.cmd-source,
+.cmd-help,
+.cmd-preview,
+.cmd-result {
+  padding: 8px;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+.cmd-preview {
+  background: var(--code);
+  border-radius: 8px;
+}
+.cmd-confirm,
+.cmd-literal {
+  display: inline-flex;
+  margin: 6px 5px 0 0;
+}
+.cmd-confirm {
+  background: var(--selected);
+  color: var(--green);
+}
+.cmd-announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}

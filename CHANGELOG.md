@@ -5,6 +5,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
+
+- Open up to eight sessions in the browser, work in two resizable panes, find
+  workspace files with `@` and use session and custom commands with `/`.
+
 ### Changed
 
 - On Windows, `autonomous` no longer asks before making a directory or an empty file in the workspace, or before removing
@@ -15,6 +22,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Resume SDK event subscriptions through brief daemon outages, recover dashboard
+  history after disconnects and keep browser drafts until submission is confirmed.
 - On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
   in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small
   counterparts.

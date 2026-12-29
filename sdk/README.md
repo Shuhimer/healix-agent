@@ -41,7 +41,8 @@ Handle `reset` by clearing the unfinished text. The task result can be a
 preview. Use `message.assistant` for the retained answer. Treat model output
 and tool results as untrusted data.
 
-An active event stream can reconnect to the same daemon. After an error,
+An active event stream retries a lost daemon connection up to three times
+between delivered events. Only the subscription resumes, on the same daemon. After an error,
 inspect `HealixError.code` and the session before sending another prompt.
 Use `await client.reconnect()` to replace a daemon connection explicitly.
 A new standalone process cannot recover a live subscription. Never log
