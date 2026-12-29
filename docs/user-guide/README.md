@@ -404,6 +404,11 @@ Without a terminal nobody can approve, so what needs approval is refused, and th
 is told that no person decided it. Allow what the work needs before: with a rule in
 `permissions.allow`, with `"defaultMode": "auto"` there, or by [approval in advance](#approval-in-advance).
 
+For the complete answer use `run`, `task show ID` or `task wait ID`. With `--json`
+read `result`. In lists and raw task events, `result_truncated: true` marks a
+preview. If an older daemon shortened the answer, update and restart the
+daemon and run `healix task show ID` again. You do not need to repeat the work.
+
 A model may say that everything is done when it is not. `healix run`, `task show`,
 `task wait` and the notification at the end therefore name steps that are not finished and
 requests that still wait for you. With `--json` these are `unfinished_steps` and

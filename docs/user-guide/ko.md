@@ -709,6 +709,11 @@ healix --json run "실패하는 테스트를 알려줘" | jq -r .result
 거절한 것이 아니라고 알립니다. 필요한 작업은 `permissions.allow` 규칙,
 `permissions`의 `"defaultMode": "auto"`, 미리 승인으로 먼저 허용해 두세요.
 
+답변 전체는 `run`, `task show ID`, `task wait ID`로 확인하세요. `--json`에서는
+`result`에 담깁니다. 목록과 원본 작업 이벤트에서 `result_truncated: true`는
+미리보기라는 뜻입니다. 이전 버전의 데몬이 답변을 줄였다면 데몬을 업데이트하고
+재시작한 뒤 `healix task show ID`로 다시 조회하세요. 작업을 다시 시킬 필요는 없습니다.
+
 모델이 다 했다고 답해도 남은 일이 있을 수 있습니다. 그래서 `healix run`, `task show`,
 `task wait`와 종료 알림은 끝나지 않은 단계와 아직 승인을 기다리는 요청의 수를 따로 보여
 줍니다. `--json`에서는 `unfinished_steps`와 `open_approvals`입니다. 작업 상태는 그대로
