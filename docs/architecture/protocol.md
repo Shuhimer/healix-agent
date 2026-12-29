@@ -23,7 +23,7 @@ client that expects another `server_id` must stop there. Clients look at
 
 | Group | Methods |
 | --- | --- |
-| daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
+| daemon | `info`, `health`, `snapshot`, `logs`, `stop`, `retire` |
 | session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `points`, `rewind`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
@@ -50,6 +50,23 @@ While `tasks_next` is present and non-null, pass it unchanged as `cursor` to
 event replay, merge by task ID and restart the snapshot if the daemon restarts.
 Both methods allow observers. Calls without `task_summaries` keep the existing
 snapshot format. On older daemons the dashboard requests 500 ordinary tasks.
+
+### Making room for a newer version
+
+With capability `daemon.retire`, an operator of the account that the daemon runs as
+may ask it to end if nothing is in progress ([ADR 76](../adr/0076-a-new-daemon-after-an-update.md)):
+
+```json
+{"version":"0.1.8","program":"/path/to/healix","service":false,"unset":["OPENAI_API_KEY"],"request_id":"..."}
+```
+
+`program` is the resolved path of the program that would run next, `service` says that a
+service manager runs the daemon, and `unset` names variables that the settings refer to and
+that the asking program does not have. The answer is `{"stopping":true,"pid":1}`, after
+which every new connection and change is refused with code `-32004`, or `{"stopping":false,"because":["tasks"]}`,
+and nothing has changed. `because` is for logs; new words may be added. The request is not
+repeated for the same `request_id`: each one is decided anew. Whoever sends it starts the
+next daemon.
 
 ### Tasks and tools
 

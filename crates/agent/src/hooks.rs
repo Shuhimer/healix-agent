@@ -90,6 +90,9 @@ impl Pool {
         });
         true
     }
+    fn is_empty(&self) -> bool {
+        self.places.available_permits() == WAITING
+    }
     async fn empty(&self) {
         let _ = self.places.acquire_many(WAITING as u32).await;
     }
@@ -559,6 +562,11 @@ impl Runtime {
         let same = |p: &HookGroup| json!(p.hooks[0]) == json!(h);
         let now = self.proposed(workspace, event, cancel).await;
         now.is_some_and(|(p, _)| p.hooks.iter().any(|p| p.allowed && p.event == event && same(&p.group)))
+    }
+
+    /// Whether hooks run beside the work, or wait for that.
+    pub fn hooks_running(&self) -> bool {
+        !self.beside.aside.is_empty() || !self.beside.news.is_empty()
     }
 
     /// Tell hooks of something that has happened. Nothing waits for them, and

@@ -646,6 +646,16 @@ npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작�
 `healix update`는 바로 설치하고, `healix update --restart`는 데몬도 새 버전으로
 다시 시작합니다. 끄려면 `healix config set updates.mode off`를 실행하세요.
 
+실행 중이던 이전 버전의 데몬은 `healix update`가 끝날 때나 터미널에서 대화 또는
+`healix run`을 시작할 때 새 버전으로 자동 교체되고, 한 줄로 알려 줍니다. 진행 중인
+작업, 질문, 승인, 프로세스, 곧 실행될 예약, 연결된 다른 클라이언트가 하나도 없을 때만
+교체합니다. 있으면 그대로 두고 다음에 다시 시도합니다. 바로 바꾸려면
+`healix daemon restart`를 실행하세요. 0.1.6 이하의 데몬은 이 기능을 모르므로 한 번은
+직접 다시 시작해야 합니다. Windows에서는 데몬이 실행 중이면 `healix update --restart`가
+필요합니다. 자동 교체를 끄려면 `healix config set updates.replace_daemon false`를
+실행하세요. 교체되지 않는 경우는
+[설치 안내](../installation/README.md#the-daemon-after-an-update)에 있습니다.
+
 ## 스크립트에서 한 번만 요청하기
 
 ```sh

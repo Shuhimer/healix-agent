@@ -848,6 +848,7 @@ See [installation](../installation/README.md#updates).
 | --- | --- | --- |
 | `mode` | `"ask"` | `ask`: say that there is a new version and ask whether to install it. `auto`: install it when the program ends. `notify`: only say that there is one. `off`: do not look. |
 | `minimum_version` | `""` | Never install an older version than this. `minimumVersion` sets it too. |
+| `replace_daemon` | `true` | Replace a daemon of an older version by the installed one when [nothing is in progress in it](../installation/README.md#the-daemon-after-an-update). Not with `mode` `off`, `DISABLE_AUTOUPDATER` or `DISABLE_UPDATES`. Version 0.1.6 does not know this key and refuses a file that has it. |
 
 
 ## Rules for files

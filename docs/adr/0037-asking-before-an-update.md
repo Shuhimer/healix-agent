@@ -1,6 +1,6 @@
 # 0037. Asking before an update
 
-Status: accepted
+Status: accepted. Amended by [0076](0076-a-new-daemon-after-an-update.md) for the daemon.
 
 ## Situation
 

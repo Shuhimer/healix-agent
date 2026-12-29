@@ -59,6 +59,7 @@ pub const CAPABILITIES: &[&str] = &[
     "grants",
     "grant_item",
     "session.export_pages",
+    "daemon.retire",
 ];
 
 /// About how much one page of an export has. More than one line of the
@@ -100,6 +101,7 @@ fn access(method: &str) -> Option<Access> {
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" => Read,
         "daemon.stop"
+        | "daemon.retire"
         | "session.create"
         | "session.update"
         | "session.pause"
@@ -284,11 +286,13 @@ fn too_large(method: &str, size: usize) -> RpcError {
     e
 }
 
-struct Conn {
-    no: u64,
+pub(crate) struct Conn {
+    pub no: u64,
     client: String,
     name: String,
     user: String,
+    /// Of the account that the daemon runs as, as far as the system tells.
+    pub own: bool,
     role: Role,
     out: mpsc::Sender<String>,
     subs: Mutex<HashMap<String, CancellationToken>>,
@@ -472,11 +476,15 @@ impl Server {
             client: if client.is_empty() { healix_core::new_id("cli") } else { client },
             name: clean(&p["client"]["name"]),
             user: user.clone(),
+            own: peer.uid.map_or(cfg!(windows) && peer.pid.is_some(), healix_platform::sys::same_user),
             role,
             out,
             subs: Default::default(),
         };
         let mut conns = lock(&self.conns);
+        if self.rt.gate.is_closed() {
+            return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_being_replaced")));
+        }
         if conns.len() >= max_clients {
             return Err(RpcError::said(
                 code::BUSY,
@@ -506,7 +514,7 @@ impl Server {
             protocol: proto::PROTOCOL,
             server_id: self.server_id.clone(),
             instance_id: self.instance_id.clone(),
-            version: brand::VERSION.into(),
+            version: brand::version().into(),
             role: Role::Operator,
             capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
             hostname: self.rt.host.hostname.clone(),
@@ -548,6 +556,21 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
+        let Some(pass) = self.rt.gate.enter().await else {
+            return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_being_replaced")));
+        };
+        if method == "daemon.retire" {
+            // The answer is only true now, so there is nothing to keep of it.
+            let r = self.retire(conn, &pass, p).await.map_err(RpcError::from)?;
+            if r["stopping"] == true {
+                let by = format!("client:{}", conn.user);
+                let what = json!({"client": conn.name, "version": p["version"]});
+                if let Err(e) = self.rt.db.audit(&by, method, "", &what) {
+                    tracing::error!(method, "keeping the record of a request failed: {e:#}");
+                }
+            }
+            return Ok(r);
+        }
         // Authorization URLs and callbacks are single-use capabilities. Keep
         // them out of the durable request journal. The CLI never retries them.
         if method.starts_with("mcp.oauth.") {
@@ -1070,11 +1093,7 @@ impl Server {
                 if self.mode != Mode::Daemon {
                     bail!(Said::new("e.this_is_not_a_daemon"));
                 }
-                let me = self.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    me.stop.cancel();
-                });
+                self.stop_soon();
                 json!({"stopping": true, "pid": std::process::id()})
             }
 

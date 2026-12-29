@@ -113,6 +113,7 @@ impl Server {
         let (me, session) = (self.me.upgrade(), session.to_string());
         tokio::spawn(async move {
             let Some(s) = me else { return };
+            let Some(_pass) = s.rt.gate.enter().await else { return };
             let r = async {
                 if undo::unfinished(&s.rt.db, &session)?.is_some()
                     && let Some(mut r) = s.try_reserve(&session)

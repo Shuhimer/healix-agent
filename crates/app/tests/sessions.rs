@@ -302,6 +302,16 @@ fn updates_are_found_and_requested() {
     // A daemon without a service is started again without one.
     version("99.0.0");
     e.daemon();
+    // The new program looks whether anything is in progress then.
+    let then = |more: &[(&str, &str)]| {
+        let (code, t) = run(&["update"], more);
+        assert_eq!(code, Some(0), "{t}");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
+        std::fs::remove_file(&request).unwrap();
+        (v["then"].clone(), t.contains("daemon restart"))
+    };
+    assert_eq!(then(&[]), (json!(["daemon", "replace"]), false));
+    assert_eq!(then(&[("DISABLE_AUTOUPDATER", "1")]), (json!(null), true));
     let (code, t) = run(&["update", "--restart"], &[]);
     assert_eq!(code, Some(0), "{t}");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
