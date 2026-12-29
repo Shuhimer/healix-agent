@@ -1173,7 +1173,7 @@ impl Ops {
         };
         let Some(row) = row else { return record() };
         // Keep an unreadable definition pending. Do not put its content into the log.
-        let spec = Self::spec_of(&row).map_err(|_| anyhow::anyhow!("unreadable monitor definition"))?;
+        let spec = Self::spec_of(&row).map_err(|_| Said::new("e.monitor_unreadable"))?;
         if (spec.remediate.is_some() || spec.on_event == OnEvent::Investigate)
             && (row["enabled"] != 1 || text(&row, "updated_at") > text(e, "created_at"))
         {

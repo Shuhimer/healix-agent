@@ -2231,6 +2231,7 @@
 "e.task" = "작업 {id} {state}: {error}"
 "e.action_failed" = "{action}: {state} {detail}"
 "e.monitor_definition" = "모니터 정의가 잘못되었습니다"
+"e.monitor_unreadable" = "감시 설정을 읽을 수 없습니다. 설정을 확인하세요. 대기 이벤트는 다시 처리합니다."
 "e.the_monitor_needs_a_short_name" = "모니터에는 짧은 이름이 필요합니다"
 "e.severity_must_be_p0_to_p4" = "심각도는 P0~P4여야 합니다"
 "e.invalid_regular_expression" = "정규식이 잘못되었습니다: {pattern}"

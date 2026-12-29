@@ -2231,6 +2231,7 @@
 "e.task" = "task {id} {state}: {error}"
 "e.action_failed" = "{action}: {state} {detail}"
 "e.monitor_definition" = "monitor definition"
+"e.monitor_unreadable" = "The monitor could not be read. Check its definition. Pending events will be retried."
 "e.the_monitor_needs_a_short_name" = "the monitor needs a short name"
 "e.severity_must_be_p0_to_p4" = "severity must be P0 to P4"
 "e.invalid_regular_expression" = "invalid regular expression {pattern}"
