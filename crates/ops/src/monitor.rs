@@ -907,19 +907,34 @@ impl Ops {
                 if n >= BROKEN_LIMIT && due {
                     // As long as it is blind, what it watches can be in any state.
                     let severity = severity(&w.spec.severity);
-                    self.rt.db.exec(
-                        "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,handled,created_at,updated_at)
-                         VALUES(?1,?2,?3,'error',?7,?4,?5,'notified',?6,?6)",
-                        params![new_id("evt"), w.id, w.spec.name, m, fingerprint(&w.spec.name, "error"), now(), severity],
-                    )?;
-                    self.notify(notify::Message {
+                    let warning = notify::Message {
                         severity,
                         title: ("notify.monitor_broken", vec![("monitor", w.spec.name.clone())]),
                         body: m,
                         dedup: format!("broken:{}", w.id),
                         ..Default::default()
-                    });
-                    w.state["broken_told"] = json!({"times": told + 1, "at": now()});
+                    };
+                    let reminder = json!({"times": told + 1, "at": now()});
+                    let record = |db: &Connection| {
+                        let updated = db.execute(
+                            "UPDATE monitors SET state=json_set(state,'$.broken_told',json(?2)) WHERE id=?1",
+                            params![w.id, reminder.to_string()],
+                        )?;
+                        if updated == 0 {
+                            return Ok(0);
+                        }
+                        let sql = "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,
+                                   handled,created_at,updated_at) VALUES(?1,?2,?3,'error',?7,?4,?5,'notified',?6,?6)";
+                        let print = fingerprint(&w.spec.name, "error");
+                        db.execute(sql, params![new_id("evt"), w.id, w.spec.name, warning.body, print, now(), severity])
+                    };
+                    // On failure the next broken check should try again.
+                    match self.enqueue(&warning, Some(&record)) {
+                        Ok(()) => w.state["broken_told"] = reminder,
+                        Err(e) => {
+                            tracing::error!(monitor = w.id, "storing a monitor warning: {}", redact(&format!("{e:#}")))
+                        }
+                    }
                 }
             }
             Outcome::Lines(l) => {
@@ -994,22 +1009,31 @@ impl Ops {
         print: &str,
         since: Option<String>,
     ) -> Result<()> {
-        let done = |how: &str| {
-            self.rt.db.exec("UPDATE events SET handled=?2, updated_at=?3 WHERE id=?1", params![event, how, now()])
-        };
         if spec.on_event == OnEvent::Record && spec.remediate.is_none() {
-            done("recorded")?;
+            self.rt
+                .db
+                .exec("UPDATE events SET handled='recorded', updated_at=?2 WHERE id=?1", params![event, now()])?;
             return Ok(());
         }
-        if matches!(spec.on_event, OnEvent::Notify | OnEvent::Record) && spec.remediate.is_none() {
-            self.notify(notify::Message {
+        if spec.on_event == OnEvent::Notify && spec.remediate.is_none() {
+            let notice = notify::Message {
                 severity: severity(&spec.severity),
                 title: ("notify.monitor", vec![("monitor", spec.name.clone())]),
                 body: message.into(),
                 dedup: event.into(),
                 ..Default::default()
-            });
-            done("notified")?;
+            };
+            let record = |db: &Connection| {
+                db.execute(
+                    "UPDATE events SET handled='notified', updated_at=?2 WHERE id=?1 AND handled='pending'",
+                    params![event, now()],
+                )
+            };
+            // The event is durable. Keep it pending for recovery without
+            // stopping the monitor or losing the rest of this batch.
+            if let Err(e) = self.enqueue(&notice, Some(&record)) {
+                tracing::error!(event, "storing a notification: {}", redact(&format!("{e:#}")));
+            }
             return Ok(());
         }
         let title = if kind == "problem" { spec.name.clone() } else { tx::fit(message, 120) };

@@ -176,6 +176,36 @@ fn channel(dir: &Path, url: &str) -> String {
     format!("[notifications.channels.hook]\ntype = 'webhook'\nurl = '{url}'\n")
 }
 
+#[tokio::test]
+async fn resolving_an_incident_commits_its_timeline_together() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    let open = healix_ops::incident::Open { title: "outage".into(), ..Default::default() };
+    let incident = r.ops.open_incident(open, "monitor:m").unwrap();
+    let id = incident["id"].as_str().unwrap();
+    let resolve = || r.ops.resolve(id, "monitor:m", &json!({"note":"back online"}));
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TRIGGER stop_resolution BEFORE INSERT ON incident_timeline
+        WHEN NEW.kind='resolved' BEGIN SELECT RAISE(ABORT,'no history'); END",
+            [],
+        )
+        .unwrap();
+    assert!(resolve().is_err());
+    let still_open = r.ops.incident(id).unwrap();
+    assert_eq!(still_open["status"], incident["status"]);
+    assert!(still_open["resolved_at"].is_null());
+    r.ops.rt.db.exec("DROP TRIGGER stop_resolution", []).unwrap();
+    resolve().unwrap();
+    assert!(resolve().is_err());
+    let closed = r.ops.incident(id).unwrap();
+    assert_eq!(closed["status"], "resolved");
+    assert_eq!(closed["timeline"][1]["kind"], "resolved");
+    assert_eq!(r.count("SELECT count(*) FROM incident_timeline WHERE kind='resolved'"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
     let d = dir();
@@ -2010,9 +2040,11 @@ async fn a_relay_cannot_see_half_a_batch_of_destinations() {
         .unwrap();
     r.ops.notify(alarm("P0", "partial"));
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
     r.ops.rt.db.exec("DROP TRIGGER stop_batch", []).unwrap();
     r.ops.notify(alarm("P0", "partial"));
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 2);
+    assert_eq!(r.emitted("notification.sent"), 1);
 }
 
 #[tokio::test]
@@ -2074,4 +2106,127 @@ async fn a_monitor_elsewhere_needs_more_than_a_rule_for_its_command() {
     // As people write it: `\\?\C:\…`, which this setup has on Windows, asks for itself.
     assert_eq!(decide(json!(healix_agent::policy::normalize(&e.s.workspace))), Decision::Allow);
     assert!(matches!(decide(json!(elsewhere.path())), Decision::Ask { .. }));
+}
+
+#[tokio::test]
+async fn an_event_and_its_notifications_commit_together() {
+    let d = dir();
+    let cfg = "[notifications.channels.a]\ntype='console'\n[notifications.channels.b]\ntype='console'";
+    let log = d.path().join("app.log");
+    std::fs::write(&log, "").unwrap();
+    let r = Rig::started(d.path(), cfg);
+    r.monitor(json!({"name":"watch","check":{"type":"log","path":log},"interval_secs":1,"on_event":"notify"})).await;
+    r.health("watch", "ok").await;
+    let db = &r.ops.rt.db;
+    // Fail the second destination of one event and the acknowledgement of another.
+    db.exec(
+        "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         WHEN NEW.body='bad_batch' AND EXISTS (SELECT 1 FROM notifications WHERE dedup_key=NEW.dedup_key)
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    db.exec(
+        "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.message='bad_ack'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    std::fs::write(&log, "bad_batch\nbad_ack\ngood\n").unwrap();
+    until("a later event", async || {
+        (r.count("SELECT count(*) FROM events WHERE message='good' AND handled='notified'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 2);
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE body<>'good'"), 0);
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE body='good'"), 2);
+    assert_eq!(r.emitted("notification.sent"), 1);
+    end(r).await;
+
+    // The temporary triggers disappeared with the first connection.
+    let r = Rig::started(d.path(), cfg);
+    until("the unsent messages", async || {
+        (r.count("SELECT count(*) FROM events WHERE handled='notified'") == 3).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM notifications"), 6);
+    assert_eq!(r.count("SELECT count(*) FROM (SELECT DISTINCT channel,dedup_key FROM notifications)"), 6);
+    assert_eq!(r.emitted("notification.sent"), 2);
+}
+
+#[tokio::test]
+async fn a_blind_monitor_retries_after_the_queue_could_not_be_written() {
+    let d = dir();
+    let r = Rig::new(d.path(), "[notifications.channels.a]\ntype='console'");
+    r.monitor(json!({"name":"blind","check":{"type":"command","command":["no-such-program-hx"]},"interval_secs":1}))
+        .await;
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.run().unwrap();
+    until("four failed checks", async || {
+        (r.count("SELECT coalesce(json_extract(state,'$.broken'),0) FROM monitors") >= 4).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
+    // Recording the interval before the next reminder can fail too.
+    let db = &r.ops.rt.db;
+    db.exec(
+        "CREATE TEMP TRIGGER stop_reminder BEFORE UPDATE OF state ON monitors
+         WHEN json_extract(NEW.state,'$.broken_told.times')=1
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    db.exec("DROP TRIGGER stop_batch", []).unwrap();
+    let checks = || r.count("SELECT json_extract(state,'$.broken') FROM monitors");
+    let before = checks();
+    until("another failed check", async || (checks() > before || r.emitted("notification.sent") > 0).then_some(()))
+        .await;
+    assert_eq!(r.count("SELECT count(*) FROM notifications"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
+    db.exec("DROP TRIGGER stop_reminder", []).unwrap();
+    until("a reminder", async || {
+        (r.count("SELECT count(*) FROM notifications WHERE dedup_key LIKE 'broken:%'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
+    assert_eq!(r.emitted("notification.sent"), 1);
+}
+
+#[tokio::test]
+async fn even_without_channels_clients_only_hear_about_committed_events() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    for (id, age) in [("first", 30), ("second", 10)] {
+        db.exec(
+            "INSERT INTO events(id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+             VALUES(?1,'watch','line','P2','news',?1,?2,?2)",
+            params![id, ago(age)],
+        )
+        .unwrap();
+    }
+    db.exec(
+        "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.id='first'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    r.ops.run().unwrap();
+    until("a later event", async || {
+        (r.count("SELECT count(*) FROM events WHERE id='second' AND handled='notified'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
+    assert_eq!(r.emitted("notification.sent"), 1);
 }

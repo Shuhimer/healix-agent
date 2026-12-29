@@ -438,6 +438,7 @@
       "crates/storage/tests/maintenance.rs::prune_keeps_dependencies_and_resumable_limits_even_beyond_twenty_tasks",
       "crates/storage/tests/maintenance.rs::prune_preserves_pending_changes_undo_and_active_leases",
       "crates/storage/tests/maintenance.rs::prune_preserves_bound_and_explicit_prompt_sessions_during_scheduling",
+      "crates/storage/src/retention.rs::eligibility_changes_at_the_approval_deadline_on_the_callers_clock",
       "crates/storage/tests/maintenance.rs::prune_waits_for_processes_approvals_and_recent_task_activity",
       "crates/storage/tests/maintenance.rs::prune_keeps_the_result_of_a_change_until_recovery_can_record_the_answer",
       "crates/storage/tests/maintenance.rs::prune_ignores_broken_dependency_lists_and_keeps_known_dependencies"
