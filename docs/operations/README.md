@@ -94,6 +94,12 @@ that is still used, for example that of a schedule, loses its finished work afte
 `session_retention_days` except for the last 20 tasks, and messages that somebody
 went back over. The conversation that you see stays whole.
 
+Both automatic cleanup and `healix data prune` check the session and its
+tasks. A long gap before a scheduled prompt is safe. Unfinished work, a
+resumable limit stop, an active schedule or pending recovery can keep a
+session past the cutoff. Check the [retention rules](../adr/0076-retention-of-active-work.md)
+before treating that as a cleanup failure.
+
 New message bodies go to private JSON Lines files in `data/sessions`.
 The index in SQLite determines which records are committed. Protect both
 locations. The database can still contain prompts, results and summaries.

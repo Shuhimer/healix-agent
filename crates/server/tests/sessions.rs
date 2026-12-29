@@ -529,3 +529,42 @@ async fn left_work_starts_only_in_a_session_with_no_more_rights() {
     let none = Maker { tools: vec!["read".into()], ..maker };
     assert!(ask("7", Some("weak"), "schedule:x", &none).await.is_err());
 }
+
+#[tokio::test]
+async fn live_pages_include_old_work_and_connected_sessions_without_claiming_control() {
+    let h = Host::new(json!([{"until":"release","text":"done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let owner = link(&s, "owner", Role::Operator).await;
+    let reader = link(&s, "directory", Role::Observer).await;
+    let a = id(&act(&owner, "session.create", json!({"cwd":h.a(),"name":"older"})).await);
+    let b = id(&act(&owner, "session.create", json!({"cwd":h.b(),"name":"connected"})).await);
+    get(&owner, "session.attach", json!({"session":b,"mode":"interactive"})).await;
+    let task = id(&act(&owner, "task.submit", json!({"session":a,"prompt":"private prompt"})).await);
+    until(&owner, &task, &["running"]).await;
+    s.rt.db
+        .exec(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+        INSERT INTO sessions(id,created_at,updated_at) SELECT 'idle-'||i,'9999','9999' FROM n",
+            [],
+        )
+        .unwrap();
+    let first = get(&reader, "session.list", json!({"live":true,"limit":1})).await;
+    assert_eq!(first["rows"].as_array().map(Vec::len), Some(1));
+    assert!(first["next_cursor"].is_string());
+    let second = get(&reader, "session.list", json!({"live":true,"limit":1,"cursor":first["next_cursor"]})).await;
+    assert!(second["next_cursor"].is_null());
+    let mut rows = [&first["rows"][0], &second["rows"][0]];
+    rows.sort_by_key(|r| r["clients"].as_u64());
+    assert_eq!(rows[0]["id"], a);
+    assert_eq!(rows[0]["clients"], 0);
+    assert_eq!(rows[1]["id"], b);
+    assert_eq!(rows[1]["clients"], 1);
+    assert_eq!(rows[1]["controller"], "owner");
+    assert!(!json!(rows).to_string().contains("private prompt"));
+    assert!(reader.hello().capabilities.iter().any(|c| c == "live_sessions"));
+    let visit = get(&reader, "session.attach", json!({"session":b,"mode":"read_only"})).await;
+    assert_eq!(visit["mode"], "read_only");
+    std::fs::write(h.dir.path().join("release"), "ok").unwrap();
+    until(&owner, &task, &["completed"]).await;
+    s.shutdown().await;
+}

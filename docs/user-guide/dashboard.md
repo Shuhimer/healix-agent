@@ -3,6 +3,14 @@
 `healix dashboard` shows the local daemon and all configured remotes. It needs
 40x10 characters or more and no mouse.
 
+After reconnecting, the dashboard fills gaps in recent event history. Each
+host keeps up to 2,000 rows. The new snapshot supplies the current state.
+
+Press `3` for sessions across directories or `0` for agents. Use `o` to
+watch without taking control. For a nested agent this opens its top-level
+conversation. On hosts supporting live sessions, even work outside the
+5,000 most recent sessions can be reached. Older daemons keep their limit.
+
 The dashboard loads up to 5,000 tasks per host in pages of summaries. Open a
 task to see its details. Older daemons without paging return up to 500 tasks.
 

@@ -113,8 +113,8 @@ test("a reconnect never replaces the server identity", async (t) => {
   }
 });
 
-test(
-  "a broken pipe reopens only the subscription from the last delivered seq",
+for (const outages of [0, 1, 2, 3]) test(
+  `a broken pipe resumes only the subscription after ${outages} failed reconnects`,
   { timeout: 30000 },
   async (t) => {
     let generation = 0;
@@ -126,6 +126,7 @@ test(
           "-e",
           `
     const generation = ${++generation};
+    if (generation > 1 && generation <= 1 + ${outages}) process.exit(1);
     console.log(JSON.stringify({"healix-bridge":"test"}));
     require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
       const {id,method,params} = JSON.parse(line);
@@ -161,12 +162,19 @@ test(
       try {
         const session = await client.sessions.resume("x", true);
         const seen = [];
+        if (outages === 3) {
+          const events = session.events(10);
+          assert.equal((await events.next()).value.seq, 11);
+          await assert.rejects(events.next(), { code: "UNAVAILABLE" });
+          assert.equal(generation, 4);
+          return;
+        }
         for await (const event of session.events(10)) {
           seen.push(event.seq);
           if (event.seq === 13) break;
         }
         assert.deepEqual(seen, [11, 12, 13]);
-        assert.equal(generation, 2);
+        assert.equal(generation, 2 + outages);
       } finally {
         await client.close();
       }

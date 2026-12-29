@@ -416,5 +416,46 @@
       "Before: in Chromium on Linux a program on another port got the cookie and connected with the role of an operator",
       "Linux after the change: tests of web.rs and the browser script passed"
     ]
+  },
+  {
+    "id": "S-11",
+    "title": "Keep sessions while work still needs them",
+    "description": "The last message can predate scheduled work. Removing that session used to delete pending tasks and their transcript.",
+    "phase": 2,
+    "priority": "P0",
+    "dependencies": [
+      "S-01"
+    ],
+    "acceptance": [
+      "A scheduled or interrupted task in an expired session survives retention and reopening with its transcript",
+      "Unfinished tasks keep their dependencies, including short references across sessions",
+      "Schedules, ownership, pending approvals and recovery records survive cleanup",
+      "Expired sessions with no outstanding work are removed"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/storage/tests/maintenance.rs::prune_keeps_unfinished_work_and_the_actual_transcript_until_it_ends",
+      "crates/storage/tests/maintenance.rs::prune_keeps_dependencies_and_resumable_limits_even_beyond_twenty_tasks",
+      "crates/storage/tests/maintenance.rs::prune_preserves_pending_changes_undo_and_active_leases",
+      "crates/storage/tests/maintenance.rs::prune_preserves_bound_and_explicit_prompt_sessions_during_scheduling",
+      "crates/storage/tests/maintenance.rs::prune_waits_for_processes_approvals_and_recent_task_activity",
+      "crates/storage/tests/maintenance.rs::prune_keeps_the_result_of_a_change_until_recovery_can_record_the_answer",
+      "crates/storage/tests/maintenance.rs::prune_ignores_broken_dependency_lists_and_keeps_known_dependencies"
+    ],
+    "verify": [
+      "cargo test --locked -p healix-storage",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/storage/src/lib.rs",
+      "crates/storage/src/retention.rs",
+      "crates/storage/tests/maintenance.rs"
+    ],
+    "limitations": [
+      "Existing deletions cannot be undone. An unreadable dependency list cannot identify the tasks it meant."
+    ],
+    "evidence": [
+      "Linux x86_64 with SQLite and temporary files: seven new tests failed before their fixes and passed afterwards. Of ten old sessions in the transcript test, the original cleanup deleted all ten and the corrected cleanup deleted only the finished one."
+    ]
   }
 ]
