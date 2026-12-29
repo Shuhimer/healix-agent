@@ -59,6 +59,8 @@ impl Extend<String> for Loaded {
 /// `seen` and `made`, which are part of the checkpoint, and `frame`, which is stored.
 #[derive(Default)]
 pub struct Live {
+    /// Controller consent, never stored or copied to a child.
+    pub auto: crate::auto::Auto,
     /// On-demand tools the model has loaded.
     pub activated: Loaded,
     /// The instructions this conversation began with.
@@ -134,6 +136,7 @@ fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
 /// One prompt and the work on it, as the unit of undoing.
 #[derive(Debug, Clone)]
 pub struct Turn {
+    pub(crate) auto_blocked: bool,
     pub id: String,
     /// The session that a person sees.
     pub session: String,
@@ -151,6 +154,7 @@ impl Turn {
         let prompt = healix_core::redact::redact(prompt).replace(char::is_control, " ");
         Self {
             id: id.into(),
+            auto_blocked: false,
             session: session.into(),
             prompt: healix_core::text::fit(prompt.trim(), 80),
             attended: true,

@@ -130,6 +130,23 @@ fn names(_: &Metadata) -> u64 {
     1
 }
 
+/// A file with more than one name may also be writable outside the workspace.
+pub fn single_name(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+        let Ok(f) = File::open(path) else { return false };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file remains open and info points at writable storage.
+        unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) != 0 && info.nNumberOfLinks == 1 }
+    }
+    #[cfg(not(windows))]
+    {
+        path.metadata().is_ok_and(|m| names(&m) == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

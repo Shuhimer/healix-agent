@@ -630,7 +630,7 @@ impl Runtime {
         }
         let d = self.policy.conclude(ask, o.verdict, a.risk);
         if matches!(d, Decision::Ask { .. }) {
-            return Ok(None);
+            return Ok(Some(d));
         }
         let answer = if d == Decision::Allow { "allow" } else { "deny" };
         let detail = json!({"answer": answer, "hook": o.by, "tool": tool, "summary": a.summary, "risk": a.risk});
