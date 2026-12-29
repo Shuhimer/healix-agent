@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `run` avoids attaching to the session just to follow a new task. Both
+  `run` and `task submit` show delayed receipts on standard error and check
+  for the task after a lost reply without sending the prompt again.
+
 ## [0.1.7] - 2026-12-29
 
 ### Added

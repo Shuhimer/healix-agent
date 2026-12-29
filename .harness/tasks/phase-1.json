@@ -2801,5 +2801,46 @@
     "evidence": [
       "The old server returned unknown method for preview. The old CLI rejected the flag and the web test found no controls."
     ]
+  },
+  {
+    "id": "A-50",
+    "title": "Explain slow CLI task submissions",
+    "description": "Follow an exact task without attaching, and recover a lost receipt with reads only.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Report a slow submission on stderr before a blocked writer resumes, keeping JSON output intact",
+      "Match the exact task after a lost reply without resending the prompt",
+      "Interrupting a pending submission must not claim the task has stopped"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/admission.rs::a_blocked_writer_reports_one_receipt_before_the_lock_clears",
+      "crates/app/src/admission/tests.rs::a_lost_receipt_only_retries_reads_and_requires_an_exact_task",
+      "crates/app/src/admission/tests.rs::interrupt_waits_for_the_receipt_before_requesting_cancellation",
+      "crates/app/src/admission/tests.rs::a_mismatched_receipt_cannot_redirect_the_event_stream"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/admission.rs",
+      "crates/app/src/run.rs",
+      "crates/app/src/ops.rs",
+      "crates/client/src/proto.rs",
+      "crates/server/src/tasks.rs"
+    ],
+    "limitations": [
+      "A pending write can finish after disconnection. The CLI does not know the cause of a delayed reply."
+    ],
+    "evidence": [
+      "With a three-second writer lock, the 0.1.7 CLI produced no stderr before or after acceptance.",
+      "On Linux with a temporary database, run and task submit printed the expected task ID during the lock. Reads continued and only one task was created.",
+      "The 0.1.7 CLI and daemon each worked with the new peer. One interrupt requested cancellation after acceptance. Two interrupts reported an uncertain outcome. Both returned 130."
+    ]
   }
 ]

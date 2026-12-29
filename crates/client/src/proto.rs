@@ -9,6 +9,11 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+/// A fresh task's durable id for a task.submit request without join.
+pub fn submitted_task(request: &str) -> String {
+    format!("tsk_{}", request.trim_start_matches("req_"))
+}
+
 pub const PROTOCOL: u32 = 1;
 /// Oldest version this program still understands.
 pub const PROTOCOL_MIN: u32 = 1;

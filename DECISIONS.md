@@ -91,3 +91,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0081 | [Recovering pending monitor events and scheduled runs](docs/adr/0081-unattended-recovery.md) |
 | 0082 | [Find live sessions independently of recent history](docs/adr/0082-live-sessions.md) |
 | 0083 | [Temporary approval in one attended session](docs/adr/0083-session-auto-approval.md) |
+| 0086 | [A receipt for a slow task submission](docs/adr/0086-task-submission-receipts.md) |

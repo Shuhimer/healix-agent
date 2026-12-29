@@ -440,6 +440,15 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+If `healix run` or `healix task submit` waits a second for the server to
+save the task, it prints a lookup command on standard error. While a new
+session is being prepared, the prompt has not yet been sent. After a lost
+reply the CLI checks for the task without resending the prompt. If the
+outcome is still unknown (exit 4), use `healix task show ID` on the same
+host before trying again. A pending write may appear later. Ctrl+C during
+submission requests cancellation once the task is confirmed. Ctrl+C again
+leaves without that guarantee (exit 130).
+
 Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
 If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot

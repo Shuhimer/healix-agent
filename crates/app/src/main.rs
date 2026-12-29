@@ -1,3 +1,4 @@
+mod admission;
 mod chat;
 mod cli;
 mod connect;
@@ -291,9 +292,11 @@ async fn op_command(app: &App, op: Op) -> Result<i32> {
         place,
         lang: app.lang,
     };
+    // A submission handles an interrupt itself until its outcome is known.
+    let submitting = matches!(op, Op::Task { cmd: cli::TaskCmd::Submit { .. } });
     let r = tokio::select! {
         r = ops::exec(&conn.link, op, local, &out) => r,
-        _ = tokio::signal::ctrl_c() => Ok(exit::INTERRUPTED),
+        _ = tokio::signal::ctrl_c(), if !submitting => Ok(exit::INTERRUPTED),
     };
     conn.close().await;
     r

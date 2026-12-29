@@ -284,18 +284,15 @@ pub async fn run(app: &App, r: Run) -> Result<i32> {
 
 async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     let json_out = app.global.json;
-    let id = match &r.session {
-        Some(s) => conn.link.get("session.get", json!({"session": s})).await?["id"].as_str().unwrap_or("").to_string(),
-        None => chat::create(conn, &r.new, None).await?,
-    };
-    let seq = conn
-        .link
-        .get("daemon.info", json!({}))
-        .await
-        .and(conn.link.get("session.attach", json!({"session": id, "mode": "read_only", "tail": 0})).await)?["seq"]
-        .as_i64()
-        .unwrap_or(0);
-    let _ = conn.link.get("session.detach", json!({"session": id})).await;
+    let id = crate::admission::prepare(app.lang, async {
+        match &r.session {
+            Some(s) => {
+                Ok(conn.link.get("session.get", json!({"session": s})).await?["id"].as_str().unwrap_or("").to_string())
+            }
+            None => chat::create(conn, &r.new, None).await,
+        }
+    })
+    .await?;
     let mut p = ops::task_params(&r.task);
     p["session"] = json!(id);
     p["prompt"] = json!(prompt);
@@ -303,7 +300,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     if r.session.is_some() && r.new.model.is_some() {
         p["model"] = json!(r.new.model);
     }
-    let t = conn.link.act("task.submit", p).await?;
+    let t = crate::admission::submit(&conn.link, app.lang, p).await?;
     let task = t["id"].as_str().unwrap_or("").to_string();
     if r.background {
         app.say(
@@ -319,8 +316,10 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
         );
         return Ok(0);
     }
+    // A fresh task has no earlier events. Its indexed stream starts at zero,
+    // avoiding a session attach/detach pair (two writes) just to get a cursor.
     let mut feed =
-        conn.link.feed(Filter { task: task.clone(), exclude: vec!["message.delta".into()], ..Default::default() }, seq);
+        conn.link.feed(Filter { task: task.clone(), exclude: vec!["message.delta".into()], ..Default::default() }, 0);
     let mut printer = Printer::default().speaking(app.lang);
     let tty = App::interactive() && !json_out && !r.stream;
     let mut declined = false;
