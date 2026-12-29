@@ -1068,9 +1068,10 @@ async fn titles_and_summaries_count_what_they_cost() {
     assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 3, 3, 21, 0)]);
 }
 
-/// Wait for what is written beside the caller.
+/// Wait for what is written beside the caller, less than the pause of 30
+/// seconds below.
 async fn paid_soon(e: &Env, id: &str, want: &[(String, i64, i64, i64, i64)]) {
-    for _ in 0..200 {
+    for _ in 0..2000 {
         if paid(e, id) == want {
             return;
         }
@@ -1088,19 +1089,21 @@ async fn who_gives_up_waiting_has_still_paid() {
     let e = env(json!([{"error": "rate_limit", "retry_after_secs": 30, "usage": usage}]), Approval::Deny);
     let titled = e.rt.create_session("chat", &e.ws()).unwrap();
     e.rt.sessions.append(&titled.id, &Message::user("go")).unwrap();
-    let (never, short) = (CancellationToken::new(), Duration::from_millis(300));
-    let r = tokio::time::timeout(short, title::refresh(&e.rt, &titled.id, &never)).await;
-    assert!(r.is_err(), "it still waits");
     let once = [("mock/m".to_string(), 1, 1, 7, 0)];
-    paid_soon(&e, &titled.id, &once).await;
+    let never = CancellationToken::new();
+    // It is known while the caller still waits, so who drops it loses nothing.
+    tokio::select! {
+        r = title::refresh(&e.rt, &titled.id, &never) => panic!("it did not wait: {r:?}"),
+        _ = paid_soon(&e, &titled.id, &once) => {}
+    }
 
     let s = e.rt.create_session("chat", &e.ws()).unwrap();
     let (rt, t, ui) = (e.rt.clone(), s.clone(), e.ui.clone());
     let turn = tokio::spawn(async move { rt.run_turn(&t, "go", ui, &CancellationToken::new()).await.map(|_| ()) });
-    tokio::time::sleep(short).await;
+    paid_soon(&e, &s.id, &once).await;
     turn.abort();
     assert!(turn.await.unwrap_err().is_cancelled());
-    paid_soon(&e, &s.id, &once).await;
+    assert_eq!(paid(&e, &s.id), once);
 }
 
 #[tokio::test]

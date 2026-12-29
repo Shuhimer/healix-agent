@@ -481,8 +481,8 @@ impl Sessions {
         })
     }
 
-    /// Wait for them, so that what follows sees the numbers. A stop does not
-    /// wait for a database that is busy.
+    /// Wait for them, so that what follows sees the numbers, but not for long
+    /// behind a database that is busy, and less after a stop. They go on.
     pub(crate) async fn kept(work: Vec<JoinHandle<()>>, cancel: &CancellationToken) {
         let stopped = async {
             cancel.cancelled().await;
@@ -492,6 +492,7 @@ impl Sessions {
             biased;
             _ = futures::future::join_all(work) => {}
             _ = stopped => {}
+            _ = tokio::time::sleep(Duration::from_secs(45)) => {}
         }
     }
 
