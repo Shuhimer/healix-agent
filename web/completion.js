@@ -2,7 +2,7 @@
 import { seen } from "./text.js";
 
 /** @typedef {import('./proto').Hello} Hello */
-/** @typedef {{sid:string, hello:Hello, link:import('./wire.js').Wire, online:boolean, canAct:boolean}} Context */
+/** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
 const views = ["help", "sessions", "status", "context", "changes", "mcp"];
 const builtins = [...views, "new", "stop"];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
