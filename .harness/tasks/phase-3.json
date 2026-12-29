@@ -156,5 +156,46 @@
       "Of 49 engine tests, 45 passed. Four tests require Landlock, which this kernel did not provide.",
       "An injected timeline failure left the incident resolved before the fix. The regression checks rollback and exactly one resolution after retry."
     ]
+  },
+  {
+    "id": "O-04",
+    "title": "Recover unattended work without blocking unrelated monitors and schedules",
+    "description": "Restarting was the only recovery for pending monitor events. A damaged schedule could prevent the scheduler from resuming any work.",
+    "phase": 3,
+    "priority": "P1",
+    "dependencies": [
+      "O-03"
+    ],
+    "acceptance": [
+      "Retry pending events without a restart and reach the end even after 1,000 failed writes",
+      "A later investigation rule cannot launch an investigation on an earlier event",
+      "An unreadable schedule interrupts its own run and other schedules resume",
+      "Never dispatch an attempt while its number cannot be recorded"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/ops/tests/engine.rs::unattended_recovery_retries_failed_writes_without_a_restart",
+      "crates/ops/tests/engine.rs::unattended_recovery_goes_past_a_page_that_cannot_be_handled",
+      "crates/ops/tests/engine.rs::unattended_recovery_isolates_an_unreadable_schedule",
+      "crates/ops/tests/engine.rs::unattended_recovery_waits_for_a_durable_attempt_before_sending",
+      "crates/ops/tests/engine.rs::unattended_recovery_never_borrows_a_later_investigation_rule"
+    ],
+    "verify": [
+      "cargo test --locked -p healix-ops --test engine unattended_recovery",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/ops/src/monitor.rs",
+      "crates/ops/src/schedule.rs",
+      "docs/adr/0081-unattended-recovery.md"
+    ],
+    "limitations": [
+      "A slow database operation can exceed the page time budget",
+      "Channel delivery and live hooks are outside the recovery transaction"
+    ],
+    "evidence": [
+      "Linux x86_64, temporary SQLite databases and a local fake host. All five regressions failed on the previous version and passed with the changes.",
+      "Of 54 engine tests, 50 passed. Four require Landlock, which this kernel did not provide."
+    ]
   }
 ]

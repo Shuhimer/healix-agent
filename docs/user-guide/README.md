@@ -512,7 +512,11 @@ repeated until you run `healix incident ack ID`. More in [operations](../operati
 For `--on-event notify` without remediation, `notified` means the daemon
 has processed the event and saved any messages for matching channels.
 Delivery happens separately. If saving fails, the event stays `pending`.
-The daemon checks up to 1,000 pending events when monitoring starts.
+The daemon checks pending events in batches at startup and again while
+running. Each failed event gets another turn after the other events.
+If a schedule cannot be read at startup, its run is interrupted. Check its
+definition before starting it again. Other schedules continue. A scheduled
+attempt waits until the daemon can save its number.
 
 ### Hooks
 

@@ -227,6 +227,14 @@ struct Event {
     print: String,
 }
 
+/// A finite pass through the partial index on pending events. A failed
+/// row stays eligible on the next pass, even under a steady stream of arrivals.
+#[derive(Default)]
+struct Replay {
+    after: i64,
+    through: i64,
+}
+
 impl Watch {
     fn saved_state(&mut self) -> String {
         let files = self.state.as_object_mut().and_then(|s| s.remove("files"));
@@ -561,9 +569,14 @@ impl Ops {
 
     /// Keep exactly the enabled monitors running.
     pub(crate) async fn monitor_engine(self: Arc<Self>) -> Result<()> {
-        self.pending_events().await?;
+        let mut replay = Replay::default();
+        let mut next = tokio::time::Instant::now();
         let mut crashes: HashMap<String, (u32, Instant)> = HashMap::new();
         loop {
+            if tokio::time::Instant::now() >= next {
+                let pause = self.pending_events(&mut replay).await?;
+                next = tokio::time::Instant::now() + pause;
+            }
             let rows = self.rt.db.rows("SELECT id,name,revision FROM monitors WHERE enabled=1", [])?;
             let wanted: HashSet<&str> = rows.iter().map(|r| text(r, "id")).collect();
             let mut gone = vec![];
@@ -608,7 +621,7 @@ impl Ops {
                 _ = self.stop.cancelled() => return Ok(()),
                 _ = self.changed.notified() => {}
                 // Changes by other processes and ended workers.
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = tokio::time::sleep_until(next) => {}
             }
         }
     }
@@ -1010,9 +1023,10 @@ impl Ops {
         since: Option<String>,
     ) -> Result<()> {
         if spec.on_event == OnEvent::Record && spec.remediate.is_none() {
-            self.rt
-                .db
-                .exec("UPDATE events SET handled='recorded', updated_at=?2 WHERE id=?1", params![event, now()])?;
+            self.rt.db.exec(
+                "UPDATE events SET handled='recorded', updated_at=?2 WHERE id=?1 AND handled='pending'",
+                params![event, now()],
+            )?;
             return Ok(());
         }
         if spec.on_event == OnEvent::Notify && spec.remediate.is_none() {
@@ -1109,31 +1123,64 @@ impl Ops {
         Ok(())
     }
 
-    /// Events recorded just before a crash.
-    async fn pending_events(&self) -> Result<()> {
-        for e in self.rt.db.rows("SELECT * FROM events WHERE handled='pending' ORDER BY created_at LIMIT 1000", [])? {
-            let owner = text(&e, "monitor_id");
-            let key = if owner.is_empty() { text(&e, "monitor") } else { owner };
-            match self.find("monitors", key).and_then(|r| {
-                // A replacement with the same name can have different permissions.
-                if !owner.is_empty() && text(&r, "id") != owner {
-                    bail!("monitor removed");
+    /// Take a bounded turn before checking for changed monitors. Do not hold
+    /// a transaction across the batch or wait for a daemon restart to retry.
+    async fn pending_events(&self, replay: &mut Replay) -> Result<Duration> {
+        const PAGE: usize = 64;
+        if replay.after == 0 {
+            replay.through = self.rt.db.count("SELECT max(rowid) FROM events WHERE handled='pending'", [])?;
+        }
+        if replay.through > 0 {
+            let events = self.rt.db.rows(
+                "SELECT rowid AS position,* FROM events
+                 WHERE handled='pending' AND rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT ?3",
+                params![replay.after, replay.through, PAGE as i64],
+            )?;
+            let start = Instant::now();
+            for e in &events {
+                if self.stop.is_cancelled() {
+                    break;
                 }
-                Self::spec_of(&r)
-            }) {
-                Ok(s) => {
-                    let (id, kind, print) = (text(&e, "id"), text(&e, "kind"), text(&e, "fingerprint"));
-                    // One that cannot be handled must not keep all monitors from starting.
-                    if let Err(x) = self.handle(&s, id, kind, text(&e, "message"), print, None).await {
-                        tracing::error!(event = id, "{x:#}");
-                    }
+                replay.after = e["position"].as_i64().context("event position")?;
+                if let Err(x) = self.replay_event(e).await {
+                    tracing::error!(event = text(e, "id"), "recovering a monitor event: {}", redact(&format!("{x:#}")));
                 }
-                Err(_) => {
-                    self.rt.db.exec("UPDATE events SET handled='recorded' WHERE id=?1", [text(&e, "id")])?;
+                if replay.after < replay.through && start.elapsed() >= Duration::from_millis(100) {
+                    return Ok(Duration::from_millis(250));
                 }
             }
+            if events.len() == PAGE && replay.after < replay.through {
+                return Ok(Duration::from_millis(250));
+            }
         }
-        Ok(())
+        replay.after = 0;
+        Ok(Duration::from_secs(3))
+    }
+
+    async fn replay_event(&self, e: &Value) -> Result<()> {
+        let id = text(e, "id");
+        let owner = text(e, "monitor_id");
+        // Only old events have no owner ID. Never resolve a stored identifier
+        // as a name or suffix, or transfer work to a replacement monitor.
+        let row = if owner.is_empty() {
+            self.rt.db.row("SELECT * FROM monitors WHERE name=?1", [text(e, "monitor")])?
+        } else {
+            self.rt.db.row("SELECT * FROM monitors WHERE id=?1", [owner])?
+        };
+        let record = || -> Result<()> {
+            self.rt.db.exec("UPDATE events SET handled='recorded' WHERE id=?1 AND handled='pending'", [id])?;
+            Ok(())
+        };
+        let Some(row) = row else { return record() };
+        // Keep an unreadable definition pending. Do not put its content into the log.
+        let spec = Self::spec_of(&row).map_err(|_| Said::new("e.monitor_unreadable"))?;
+        if (spec.remediate.is_some() || spec.on_event == OnEvent::Investigate)
+            && (row["enabled"] != 1 || text(&row, "updated_at") > text(e, "created_at"))
+        {
+            // A later edit cannot authorize action on an earlier event.
+            return record();
+        }
+        self.handle(&spec, id, text(e, "kind"), text(e, "message"), text(e, "fingerprint"), None).await
     }
 }
 
