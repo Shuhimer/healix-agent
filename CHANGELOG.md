@@ -40,6 +40,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Resume SDK event subscriptions through brief daemon outages, recover dashboard
   history after disconnects and keep browser drafts until submission is confirmed.
 - A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
+- Retention keeps sessions with pending or resumable work and the records needed to recover them.
 - `healix usage` no longer cuts the cost when the terminal is narrow.
 - On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
   in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small

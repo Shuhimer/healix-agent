@@ -6,6 +6,7 @@ mod access;
 mod append;
 mod hybrid;
 pub use hybrid::TranscriptMode;
+mod retention;
 mod session_store;
 pub mod transcript;
 pub use session_store::{InlineStore, SessionStore};
@@ -589,7 +590,7 @@ impl Db {
             let sql = format!("DELETE FROM {table} WHERE {key} IN ({select} LIMIT ?2)");
             let mut total = 0;
             loop {
-                let n = self.exec(&sql, params![cutoff, limit as i64])?;
+                let n = self.with(|c| c.prepare_cached(&sql)?.execute(params![cutoff, limit as i64]))?;
                 total += n;
                 if n < limit {
                     break;
@@ -619,25 +620,10 @@ impl Db {
              (SELECT id FROM agent_tasks WHERE state IN ('completed','failed','cancelled')))",
             &se,
         )?;
-        del("sessions", "id", "SELECT id FROM sessions WHERE updated_at<?1", &se)?;
+        del("sessions", "id", &retention::sessions(), &se)?;
         del("messages", "seq", "SELECT seq FROM messages WHERE rewound<?1 AND created_at<?1", &se)?;
-        // Kept as well: what something waits for, what a grant ends with,
-        // and prompts that have used up numbers of pictures.
-        del(
-            "agent_tasks",
-            "id",
-            "WITH open(id) AS MATERIALIZED (SELECT d.value FROM agent_tasks w, json_each(w.depends_on) d
-                WHERE w.state NOT IN ('completed','failed','cancelled')),
-              recent(id) AS MATERIALIZED (SELECT id FROM (SELECT id, row_number() OVER
-                (PARTITION BY session_id ORDER BY created_at DESC, id DESC) n FROM agent_tasks) WHERE n<=20)
-             SELECT id FROM agent_tasks WHERE finished_at<?1 AND state IN ('completed','failed','cancelled')
-                AND id NOT IN (SELECT id FROM recent)
-                AND id NOT IN (SELECT task_id FROM grants WHERE task_id IS NOT NULL)
-                AND prompt NOT LIKE '%[Image #%'
-                AND NOT EXISTS (SELECT 1 FROM open WHERE substr(agent_tasks.id,-length(open.id))=open.id)",
-            &se,
-        )?;
-        del("tool_executions", "id", "SELECT id FROM tool_executions WHERE started_at<?1", &se)?;
+        del("agent_tasks", "id", &retention::tasks(), &se)?;
+        del("tool_executions", "id", retention::TOOLS, &se)?;
         // Remove a contiguous expired prefix only, even if the wall clock went
         // backwards. The anchor moves in the very same transaction as the prefix.
         while self.tx(|c| {
