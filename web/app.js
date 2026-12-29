@@ -985,7 +985,6 @@ function pane(sid, summary, watch = false) {
       without_steps: true,
     });
     if (key !== epoch) return;
-    if (delivery.uncertain) notice(t("unknown"));
     current = a.session;
     control = a.mode === "interactive";
     observe = !control;
@@ -1011,6 +1010,8 @@ function pane(sid, summary, watch = false) {
       socket.socket.close();
       throw error;
     }
+    if (key !== epoch) return;
+    if (delivery.uncertain) await checkReceipt(socket, delivery);
     if (key !== epoch) return;
     attached = true;
     drawChoice();
@@ -1099,13 +1100,34 @@ function pane(sid, summary, watch = false) {
     if (await commands.submit(prompt)) return;
     if (key === epoch && canAct() && !$("send").disabled && draft.value.trim() === prompt) await send(prompt);
   });
+  function received(attempt, row) {
+    if (row?.id !== attempt.task || row.session !== attempt.session) return false;
+    if (attempt === delivery) {
+      attempt.uncertain = false;
+      if (draft.value === attempt.input) draft.value = "";
+      attempt.input = "";
+    }
+    return true;
+  }
+
+  // A missing row can race a delayed write. Only a positive match is a receipt.
+  async function checkReceipt(socket, attempt) {
+    const key = epoch;
+    const row = await socket.call("task.get", { id: attempt.task }).catch(() => null);
+    if (key !== epoch || socket !== link || attempt !== delivery) return;
+    notice(received(attempt, row) ? t("received") : t("unknown") + " " + attempt.task);
+  }
+
   async function send(prompt) {
+    if (delivery.uncertain && delivery.input.trim() === draft.value.trim() && !confirm(t("duplicate"))) return false;
     const action = active ? choice.value : "queue";
     const target = running;
     if (action === "interrupt" && !confirm(t("busyConfirm"))) return false;
     if (action === "fork" && !space()) return false;
+    const request = crypto.randomUUID();
     const socket = link, key = epoch;
-    const attempt = (delivery = { pending: true, session: sid });
+    const attempt = (delivery = { pending: true, input: draft.value, session: sid, task: "tsk_" + request });
+    let submitting = false;
     notice();
     sync();
     draft.focus();
@@ -1123,14 +1145,22 @@ function pane(sid, summary, watch = false) {
       }
       const body = { session: attempt.session, prompt };
       if (hello.capabilities.includes("tasks.join")) body.join = action === "join";
-      await socket.submit(body);
-      if (attempt === delivery) draft.value = "";
+      submitting = true;
+      const row = await socket.submit(body, request);
+      if (!received(attempt, row)) throw new Error();
       if (action === "fork" && key === epoch && focused === sid && canAct()) await attach(attempt.session);
     } catch (err) {
-      attempt.uncertain = !online;
-      throw err;
+      if (!submitting || err.refused) {
+        attempt.input = "";
+        if (attempt === delivery) notice(err.message || t("unknown"));
+      } else {
+        attempt.uncertain = true;
+        if (online && socket === link) await checkReceipt(socket, attempt);
+      }
+      return false;
     } finally {
       attempt.pending = false;
+      if (!submitting) attempt.input = "";
       if (attempt === delivery) {
         choice.value = preferred;
         sync();

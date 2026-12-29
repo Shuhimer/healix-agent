@@ -454,6 +454,14 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+When a prompt is refused, the terminal restores the draft and its attached
+pictures. If you started typing something else, or the result is uncertain,
+use ↑ in the prompt editor to recall it. Check the session and task ID
+before repeating uncertain work. Pictures stay in the session's bounded
+memory cache. The browser keeps a draft in its tab and checks the receipt
+after reconnecting. Neither client automatically resends a lost prompt.
+Close the program or reload the page and the in-memory draft is gone.
+
 If `healix run` or `healix task submit` waits a second for the server to
 save the task, it prints a lookup command on standard error. While a new
 session is being prepared, the prompt has not yet been sent. After a lost
