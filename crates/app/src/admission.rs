@@ -29,6 +29,20 @@ pub async fn prepare<T>(lang: Lang, f: impl Future<Output = Result<T>>) -> Resul
     }
 }
 
+/// Chat owns its own keyboard and cancellation. Reuse the same receipt
+/// check as run without listening for process signals or writing to stderr.
+pub(crate) async fn prompt(link: &Link, lang: Lang, mut params: Value) -> Result<Value> {
+    let request = new_id("req");
+    let task = submitted_task(&request);
+    params["request_id"] = json!(request);
+    let session = params["session"].clone();
+    let row = send(link, lang, params, &task).await?;
+    if row["session"] != session || !session.is_string() {
+        bail!(Exit(exit::UNREACHABLE, note(lang, "run.receipt_unknown", &task)));
+    }
+    Ok(row)
+}
+
 /// Send the prompt once. Only a read may be repeated after losing the answer.
 async fn send(link: &Link, lang: Lang, params: Value, task: &str) -> Result<Value> {
     let Some(client) = link.live() else {

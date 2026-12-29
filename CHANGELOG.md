@@ -12,6 +12,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Recover rejected terminal prompts with their pictures. Check missing task
+  receipts in chat and web without automatically resending a prompt.
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
   when a task result exceeds the 4,000-byte preview.
 - Keep every line of `healix run --stream --json` valid JSON, including the final run summary.

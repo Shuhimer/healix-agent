@@ -156,7 +156,7 @@ impl Chat<'_> {
                     });
                 });
             }
-            "queue" if !rest.is_empty() => self.send(rest, false),
+            "queue" if !rest.is_empty() => self.send(rest, false, format!("/{line}")),
             "now" if !rest.is_empty() => {
                 // First in line, then the way is cleared.
                 let mut p = json!({"session": me, "prompt": rest, "priority": "critical"});
@@ -164,15 +164,17 @@ impl Chat<'_> {
                 self.add_typed(&mut p, rest);
                 let (link, tx, busy) = (self.link.clone(), self.tx.clone(), self.running.is_some());
                 let lang = self.app.lang;
+                let delivery = self.submission(format!("/{line}"));
                 tokio::spawn(async move {
-                    let work = async {
-                        link.act("task.submit", p).await?;
-                        if busy {
-                            link.act("session.interrupt", json!({"session": me})).await?;
-                        }
-                        Ok::<_, healix_client::RpcError>(())
-                    };
-                    if let Err(e) = work.await {
+                    let current = link.live();
+                    if delivery.deliver(&link, p).await.is_some()
+                        && busy
+                        && let Some(c) = current.filter(|c| !c.is_closed())
+                        && let Err(e) = c
+                            .call("session.interrupt", json!({"session":me, "request_id":healix_core::new_id("req")}))
+                            .await
+                    {
+                        // The prompt already has a receipt. Never restore or replay it here.
                         let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
                     }
                 });
@@ -191,9 +193,12 @@ impl Chat<'_> {
                 let mut p = json!({"session": me, "prompt": rest, "background": true});
                 self.add_pictures(&mut p, rest);
                 self.add_typed(&mut p, rest);
-                self.call("task.submit", p, move |v| {
-                    let state = lang.word("dash.state", &view::cell(&v["state"]));
-                    Some(dim(&format!("{} {state}", view::short(&v["id"]))))
+                let (link, tx, delivery) = (self.link.clone(), self.tx.clone(), self.submission(format!("/{line}")));
+                tokio::spawn(async move {
+                    if let Some(v) = delivery.deliver(&link, p).await {
+                        let state = lang.word("dash.state", &view::cell(&v["state"]));
+                        let _ = tx.send(Msg::Print(dim(&format!("{} {state}", view::short(&v["id"])))));
+                    }
                 });
             }
             "foreground" | "fg" => {

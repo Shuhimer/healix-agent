@@ -2178,3 +2178,77 @@ fn streaming_json_preserves_a_decline_and_its_exit_code() {
     assert_eq!(last["kind"], "run.result");
     assert_eq!(last["declined"], true);
 }
+
+#[test]
+fn a_refused_prompt_returns_to_the_editor() {
+    let e = Env::with("[limits]\nmax_queued_tasks=0");
+    let mut t = e.tui(&["--standalone"]);
+    t.wait("/help lists commands");
+    t.line("keep this draft");
+    t.wait("tasks are already waiting");
+    t.wait("› keep this draft");
+    t.send("\x15");
+    t.line("/exit");
+    t.exit_code();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_picture_is_still_attached_on_retry() {
+    let e = Env::with("[limits]\nmax_queued_tasks=0");
+    let (clip, path) = clipboard(&e);
+    let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0, 0, 0, 8, 0, 0, 0, 9]].concat();
+    std::fs::write(clip.join("content"), png).unwrap();
+    std::fs::write(clip.join("kind"), "picture").unwrap();
+    let mut t = with_clipboard(&e, &path, false, &["--standalone"]);
+    t.wait("/help lists commands");
+    t.send("recover \x16");
+    t.wait_until("read", |s| s.contains("› recover [Image #1]") && !s.contains("Reading the clipboard"));
+    t.line("");
+    t.wait("tasks are already waiting");
+    t.wait("› recover [Image #1]");
+    t.line("");
+    let screen = t.wait_until("two attempts", |s| s.matches("tasks are already waiting").count() == 2);
+    assert!(!screen.contains("without its picture"));
+    t.send("\x15");
+    t.line("/exit");
+    t.exit_code();
+}
+
+#[test]
+fn a_late_refusal_never_replaces_new_input() {
+    let e = Env::with("[limits]\nmax_queued_tasks=0");
+    e.daemon();
+    let mut t = e.tui(&[]);
+    t.wait("/help lists commands");
+    let db = healix_storage::rusqlite::Connection::open(e.home().join("data/healix.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    t.line("first prompt");
+    t.send("new input");
+    t.wait("› new input");
+    db.execute_batch("ROLLBACK").unwrap();
+    let s = t.wait("Draft kept in input history");
+    assert!(s.contains("› new input"), "{s}");
+    t.send("\x1b[A");
+    t.wait("› first prompt");
+    t.send("\x1b[B");
+    t.wait("› new input");
+    t.send("\x15");
+    t.line("/exit");
+    t.exit_code();
+}
+
+#[test]
+fn a_refused_command_keeps_its_original_mode() {
+    let e = Env::with("[limits]\nmax_queued_tasks=0");
+    let mut t = e.tui(&["--standalone"]);
+    t.wait("/help lists commands");
+    for (i, cmd) in ["/queue", "/bg", "/now"].iter().enumerate() {
+        t.line(&format!("{cmd} keep this draft"));
+        t.wait_until("refusal", |s| s.matches("tasks are already waiting").count() == i + 1);
+        t.wait(&format!("› {cmd} keep this draft"));
+        t.send("\x15");
+    }
+    t.line("/exit");
+    t.exit_code();
+}

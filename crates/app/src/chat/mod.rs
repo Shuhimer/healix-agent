@@ -5,6 +5,7 @@ mod choice;
 mod complete;
 mod context;
 pub(crate) mod copy;
+mod delivery;
 mod grants;
 pub mod history;
 pub(crate) mod list;
@@ -72,7 +73,7 @@ enum Msg {
     Clipboard(String, Result<Content, Problem>),
     Copied(String, Result<Put, Problem>),
     /// The prompt that such a command stands for.
-    Send(String, copy::Given),
+    Send(String, copy::Given, String),
     /// An answer to an approval or question did not arrive.
     Unsent,
     /// A command started with `!` has ended.
@@ -111,6 +112,7 @@ struct Chat<'a> {
     /// Long texts that stand as a word in the input.
     pastes: Vec<(String, String)>,
     pictures: copy::Pictures,
+    returns: delivery::Returns,
     /// The keys are listed below the input.
     keys_shown: bool,
     /// Text of the current answer that was already shown.
@@ -244,6 +246,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         small: false,
         pastes: vec![],
         pictures: Default::default(),
+        returns: Default::default(),
         keys_shown: false,
         streamed: String::new(),
         partial: String::new(),
@@ -427,6 +430,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Err(e)) => break Outcome::Ended(e.to_string()),
                 None => break Outcome::Detached,
             },
+            Some(failed) = c.returns.rx.recv() => c.restore_prompt(failed),
             f = feed.recv() => {
                 match f {
                     Some(Feed::Event(e)) => {
@@ -487,10 +491,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     let m = healix_tui::clip::told(app.lang, &r, &what);
                     c.print(if r.is_ok() { dim(&m) } else { yellow(&m) });
                 }
-                Some(Msg::Send(p, given)) => {
+                Some(Msg::Send(p, given, original)) => {
                     c.give(given);
                     c.by_hand.clear();
-                    c.send(&p, app.config.execution.while_busy == WhileBusy::Join);
+                    c.send(&p, app.config.execution.while_busy == WhileBusy::Join, original);
                 }
                 Some(Msg::Rule(rule)) => {
                     let message = c.app.lang.tf("chat.rule_offer", &[("rule", &rule)]);
@@ -1648,7 +1652,7 @@ impl Chat<'_> {
             return None;
         }
         let join = self.app.config.execution.while_busy == WhileBusy::Join;
-        self.send(&s, join);
+        self.send(&s, join, s.clone());
         None
     }
 
@@ -1659,7 +1663,7 @@ impl Chat<'_> {
     }
 
     /// Give a prompt to this session: to the running task, or after it.
-    fn send(&self, prompt: &str, join: bool) {
+    fn send(&self, prompt: &str, join: bool, original: String) {
         let mut p = json!({"session": self.id, "prompt": prompt});
         self.add_pictures(&mut p, prompt);
         self.add_typed(&mut p, prompt);
@@ -1670,7 +1674,14 @@ impl Chat<'_> {
         }
         let note = self.t(if join { "chat.will_join" } else { "chat.was_queued" });
         let busy = self.running.is_some();
-        self.call("task.submit", p, move |v| busy.then(|| dim(&format!("{note} ({})", view::short(&v["id"])))));
+        let (link, tx, delivery) = (self.link.clone(), self.tx.clone(), self.submission(original));
+        tokio::spawn(async move {
+            if let Some(v) = delivery.deliver(&link, p).await
+                && busy
+            {
+                let _ = tx.send(Msg::Print(dim(&format!("{note} ({})", view::short(&v["id"])))));
+            }
+        });
     }
     /// Run a command line at the session's place. Its output comes as an event.
     fn shell(&mut self, command: &str) {
@@ -1695,9 +1706,10 @@ impl Chat<'_> {
         let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
         let known = self.commands.iter().any(|c| c.0 == name);
         let given = self.given();
+        let original = format!("/{name} {args}").trim_end().to_owned();
         tokio::spawn(async move {
             let _ = tx.send(match link.get("command.expand", p).await {
-                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given),
+                Ok(v) => Msg::Send(copy::with_words(v["prompt"].as_str().unwrap_or(""), &given), given, original),
                 Err(e) if known => Msg::Print(red(&view::clean(&e.text(view::screen())))),
                 Err(_) => Msg::Print(yellow(&unknown)),
             });
@@ -1749,22 +1761,20 @@ impl Chat<'_> {
     /// or in an empty one for the same directory.
     fn elsewhere(&self, prompt: &str, copy: bool) {
         let (link, tx, hint) = (self.link.clone(), self.tx.clone(), self.t("chat.elsewhere"));
-        let lang = self.app.lang;
+        let delivery = self.submission(format!("/{} {prompt}", if copy { "branch" } else { "side" }));
         let me = self.id.clone();
         let mut p = json!({"prompt": prompt, "background": true});
         self.add_pictures(&mut p, prompt);
         self.add_typed(&mut p, prompt);
         tokio::spawn(async move {
-            let work = async {
-                let v = link.act("session.fork", json!({"session": me, "history": copy})).await?;
-                p["session"] = v["id"].clone();
-                link.act("task.submit", p).await?;
-                Ok::<_, healix_client::RpcError>(v)
+            let v = match link.act_now("session.fork", json!({"session": me, "history": copy})).await {
+                Ok(v) => v,
+                Err(e) => return delivery.failed(e.into()),
             };
-            let _ = tx.send(Msg::Print(match work.await {
-                Ok(v) => dim(&hint.replace("{session}", &view::short(&v["id"]))),
-                Err(e) => red(&copy::why(lang, &e)),
-            }));
+            p["session"] = v["id"].clone();
+            if delivery.deliver(&link, p).await.is_some() {
+                let _ = tx.send(Msg::Print(dim(&hint.replace("{session}", &view::short(&v["id"])))));
+            }
         });
     }
 
