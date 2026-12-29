@@ -256,8 +256,8 @@ impl Ops {
         };
         let limit = std::time::Duration::from_secs(90);
         let asked = self.rt.ask_model("reports", "report", req, &|_| {}, &self.stop);
-        let r = tokio::time::timeout(limit, asked).await???;
-        self.rt.sessions.add_usage("reports", &r.model, &r.usage)?;
+        let r = tokio::time::timeout(limit, asked).await??;
+        self.rt.sessions.count_answer("reports", &r.model, &r.usage, &self.stop).await;
         if r.text.trim().is_empty() {
             bail!(Said::new("e.empty_answer"));
         }

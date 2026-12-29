@@ -438,7 +438,8 @@ conversation. In the dashboard, select the task and choose **Pause or resume**.
 Check the reason and confirm. After a task timeout or a tool repeated without progress, read
 the warning first, then add `--reviewed-attempt N` with the displayed attempt
 number if you still want to proceed. A new turn uses a fresh turn allowance.
-It does not raise a session budget. Review any change with an unknown result.
+It does not raise a session budget (`token_budget`). Failed attempts that the
+service charged for use up that budget too. Review any change with an unknown result.
 Only a task from a person can continue. If the session has moved on or the
 deadline has passed, start a new request with the remaining work instead.
 In standalone mode the command waits for the result. With a daemon, use

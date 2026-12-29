@@ -278,7 +278,7 @@ pub struct SessionPreset {
     pub priority: Priority,
     pub max_steps: Option<u32>,
     pub max_turn_secs: Option<u64>,
-    /// Total tokens the session may ever use.
+    /// Total tokens the session may ever use, also those of failed attempts that the service charged for.
     pub token_budget: Option<u64>,
     /// Notify through the configured channels when a background task ends.
     pub notify: bool,

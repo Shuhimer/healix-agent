@@ -771,7 +771,7 @@ Defaults for new sessions of a kind. Extends a built-in profile of the same name
 | `priority` |  |  |
 | `max_steps` |  |  |
 | `max_turn_secs` |  |  |
-| `token_budget` |  | Total tokens the session may ever use. |
+| `token_budget` |  | Total tokens the session may ever use, also those of failed attempts that the service [charged for](#cost-estimates). |
 | `notify` |  | Notify through the configured channels when a background task ends. |
 
 ### `remotes.NAME`

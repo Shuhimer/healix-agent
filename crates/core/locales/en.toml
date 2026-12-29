@@ -2465,8 +2465,8 @@
 "help.Session name or ID. If omitted, prompt for it" = "Session name or ID. If omitted, prompt for it"
 
 "cost.invalid" = "Use three uppercase letters for currency and finite nonnegative rates in healix.prices."
-"cost.unpriced" = "No price for {n} requests"
-"cost.unknown" = "Excluded {n} requests without complete usage"
+"cost.unpriced" = "Requests without a price: {n}"
+"cost.unknown" = "Requests left out for incomplete usage: {n}"
 "cost.empty" = "No requests"
 "cost.unavailable" = "Cost unavailable"
 "cost.estimate" = "{amount} (estimate)"

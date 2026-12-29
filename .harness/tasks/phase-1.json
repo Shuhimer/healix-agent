@@ -2541,7 +2541,8 @@
       "An amount that is negative, not finite, not a number or absurd does not fail the request and is not counted; neither is the fee for a key of one's own",
       "A request counts either as reported or as estimated, and a sum of both names its estimated part in data and display",
       "Attempts that failed or were stopped after the service named a price are counted once, also with a fallback, in subagents, summaries, titles and reports",
-      "Rows from before stay unknown, and older and newer programs and daemons understand each other"
+      "Rows from before stay unknown, and older and newer programs and daemons understand each other",
+      "Who gives up waiting loses no attempt that was priced before, and a record that fails changes no result of a model"
     ],
     "status": "implemented",
     "tests": [
@@ -2561,7 +2562,11 @@
       "crates/server/tests/cost.rs::what_a_service_said_wins_over_an_estimate",
       "crates/tui/tests/dashboard.rs::a_host_tells_a_bill_from_an_estimate",
       "crates/app/src/view.rs::an_amount_is_never_cut",
-      "crates/app/tests/screens.rs::usage_shows_what_a_service_said_a_request_cost"
+      "crates/app/tests/screens.rs::usage_shows_what_a_service_said_a_request_cost",
+      "crates/agent/src/session.rs::a_busy_database_does_not_lose_an_amount",
+      "crates/agent/tests/loop.rs::who_gives_up_waiting_has_still_paid",
+      "crates/agent/tests/loop.rs::an_amount_that_cannot_be_recorded_changes_no_result",
+      "crates/agent/tests/loop.rs::attempts_that_were_paid_use_up_the_budget_of_a_session"
     ],
     "verify": [
       "cargo xtask verify",

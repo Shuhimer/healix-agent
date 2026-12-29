@@ -1,6 +1,6 @@
 # 0063. Discover MCP tools in the background and sign in for one session
 
-Status: proposed
+Status: accepted
 
 ## Situation
 
