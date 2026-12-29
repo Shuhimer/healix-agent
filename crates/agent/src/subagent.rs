@@ -317,7 +317,10 @@ impl Subagents {
     ) {
         let parent = ui.clone();
         let ui = Arc::new(ChildUi { parent: ui, rt: Arc::downgrade(&rt), id: id.clone() });
+        // Whoever starts it is inside, so there is always one.
+        let pass = rt.gate.try_enter();
         tokio::spawn(async move {
+            let _pass = pass;
             let mut input = first;
             loop {
                 let r = rt.run_turn_for("subagent", &session, &input, ui.clone(), &cancel).await;

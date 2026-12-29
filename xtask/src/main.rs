@@ -204,6 +204,7 @@ fn main() -> Result<()> {
             suite::run(&[File("healix", "sessions")], &["configuration_and_diagnosis"])?;
             suite::run(&[File("healix", "sessions")], &["daemon"])?;
             suite::run(&[File("healix", "operations")], &["safe_mode"])?;
+            suite::run(&[File("healix-server", "retire"), File("healix", "replace")], &[])?;
         }
         Cmd::TestAttach => {
             suite::run(&[File("healix-server", "sessions")], &["replayed"])?;

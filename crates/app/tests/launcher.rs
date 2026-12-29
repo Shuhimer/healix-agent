@@ -96,6 +96,8 @@ fn only_newer_versions_and_known_ways_to_go_on_are_accepted() {
     for then in [
         json!(["daemon", "start"]),
         json!(["--home", "/a b", "daemon", "start"]),
+        json!(["daemon", "replace"]),
+        json!(["--home", "/a b", "daemon", "replace"]),
         json!(["service", "start"]),
         json!(["service", "start", "--system"]),
         json!(["resume", "ses_1"]),
@@ -112,6 +114,8 @@ fn only_newer_versions_and_known_ways_to_go_on_are_accepted() {
         json!(["chat", "something else"]),
         json!(["--home", "/x", "config", "set", "a", "b"]),
         json!(["daemon", "start", "--more"]),
+        json!(["daemon", "replace", "--more"]),
+        json!(["--remote", "https://x", "daemon", "replace"]),
         json!(["--remote", "https://x", "daemon", "start"]),
         json!(["resume", "--permission"]),
         json!(["resume", "ses_1", "more"]),

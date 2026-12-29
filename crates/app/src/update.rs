@@ -9,6 +9,7 @@ use crate::connect::{App, Exit, Kind, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
 use healix_core::config::UpdateMode;
+use healix_core::version::{newer, parse};
 use healix_core::{brand, now, parse_time};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -43,26 +44,6 @@ pub fn news() -> Option<String> {
         false
     });
     (!v.is_empty()).then_some(v)
-}
-
-/// A part of `rc.1`. Numbers come before words.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Part<'a> {
-    Number(u64),
-    Word(&'a str),
-}
-
-/// `1.2.3` or `1.2.3-rc.1`, for comparing as npm does.
-fn parse(v: &str) -> Option<([u64; 3], bool, Vec<Part<'_>>)> {
-    let (n, pre) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
-    let mut it = n.split('.').map(|p| p.parse().ok());
-    let n = [it.next()??, it.next()??, it.next()??];
-    let part = |p| str::parse(p).map_or(Part::Word(p), Part::Number);
-    // A finished version is newer than its candidates.
-    it.next().is_none().then(|| (n, pre.is_empty(), pre.split('.').map(part).collect()))
-}
-pub fn newer(a: &str, than: &str) -> bool {
-    matches!((parse(a), parse(than)), (Some(a), Some(b)) if a > b)
 }
 
 /// The launcher of the npm package, if that started this program.
@@ -126,6 +107,9 @@ struct State {
     /// The version they want to be asked about later, and since when.
     later: String,
     later_at: String,
+    /// The version that was last put in the place of an older daemon, as long
+    /// as it is not known to work.
+    daemon: String,
 }
 
 /// Whether the agent started this program. A script can clear the mark for what
@@ -159,6 +143,21 @@ fn save(app: &App, s: &State) {
 fn switch(app: &App, name: &str) -> bool {
     let v = std::env::var(name).ok().or_else(|| app.config.shared.env.get(name).cloned()).unwrap_or_default();
     !matches!(v.to_lowercase().as_str(), "" | "0" | "false")
+}
+
+/// Whether an older daemon may be replaced by this program.
+pub fn replaces_daemon(app: &App) -> bool {
+    let u = &app.config.updates;
+    let off = !u.replace_daemon || u.mode == UpdateMode::Off;
+    let off = off || switch(app, "DISABLE_UPDATES") || switch(app, "DISABLE_AUTOUPDATER");
+    !off && !by_agent() && state(app).daemon != brand::version()
+}
+/// Remember an attempt to do that before it is known how it ends, so that it is
+/// not made again and again.
+pub fn replacing(app: &App, begun: bool) {
+    let mut s = state(app);
+    s.daemon = if begun { brand::version().into() } else { String::new() };
+    save(app, &s);
 }
 
 /// How updates are handled here, and what decides that.
@@ -407,6 +406,13 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
     // A service with another directory has the same program.
     let apart = by.is_none() && healix_platform::service::status(false).is_ok_and(|s| s.running);
     let mut request = json!({"version": v, "wait": true});
+    // The new program sees whether anything is in progress then.
+    let replace = running && !restart && replaces_daemon(app);
+    if replace {
+        let mut then = home(app)?;
+        then.extend(["daemon".into(), "replace".into()]);
+        request["then"] = json!(then);
+    }
     if running && restart {
         // Asked first: without a right to start it again it would stay off.
         let how = crate::daemon::start_again(by, healix_platform::sys::is_privileged());
@@ -427,34 +433,11 @@ pub async fn command(app: &App, check: bool, restart: bool) -> Result<i32> {
         return Err(e);
     }
     app.say(&said, &app.lang.tf("update.installing", &args));
-    if running && !restart {
+    if running && !restart && !replace {
         eprintln!("{}", view::yellow(&app.lang.tf("update.daemon_old", &args)));
     }
     if apart {
         eprintln!("{}", view::yellow(&app.lang.tf("update.service_old", &args)));
     }
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions_are_compared_as_numbers() {
-        for (a, b) in [
-            ("0.10.0", "0.9.9"),
-            ("1.0.0", "1.0.0-rc.2"),
-            ("1.0.1-rc.1", "1.0.0"),
-            ("2.0.0", "1.9.9"),
-            ("1.0.0-rc.10", "1.0.0-rc.2"),
-            ("1.0.0-rc.1", "1.0.0-rc"),
-        ] {
-            assert!(newer(a, b) && !newer(b, a), "{a} {b}");
-        }
-        assert!(!newer("1.0.0", "1.0.0"));
-        for bad in ["", "1.0", "1.0.0.0", "latest", "1.0.x", "--registry=http://x"] {
-            assert!(!newer(bad, "0.0.1"), "{bad}");
-        }
-    }
 }

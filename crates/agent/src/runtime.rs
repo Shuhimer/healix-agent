@@ -50,6 +50,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    /// Whoever starts work of a daemon goes in here first.
+    pub gate: Arc<crate::gate::Gate>,
     pub(crate) beside: crate::hooks::Beside,
     pub(crate) hashes: Arc<crate::project_hooks::Hashes>,
     pub(crate) me: std::sync::Weak<Runtime>,
@@ -218,6 +220,7 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            gate: Default::default(),
             beside: Default::default(),
             hashes: Default::default(),
             me: Default::default(),

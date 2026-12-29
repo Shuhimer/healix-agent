@@ -12,6 +12,7 @@ pub mod sandbox;
 pub mod secret;
 pub mod settings;
 pub mod text;
+pub mod version;
 
 pub use config::Config;
 pub use i18n::Lang;

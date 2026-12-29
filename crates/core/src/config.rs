@@ -1064,7 +1064,7 @@ pub fn migrate(doc: &mut toml::Table) -> Result<bool, ConfigError> {
 }
 
 /// Updates of an installation with npm.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
     /// `ask`: say that there is a new version and ask whether to install it.
@@ -1073,6 +1073,14 @@ pub struct UpdateConfig {
     pub mode: UpdateMode,
     /// Never install an older version than this. `minimumVersion` sets it too.
     pub minimum_version: String,
+    /// Replace a daemon of an older version when nothing is in progress in it.
+    /// Not with `mode` `off`.
+    pub replace_daemon: bool,
+}
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { mode: UpdateMode::default(), minimum_version: String::new(), replace_daemon: true }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

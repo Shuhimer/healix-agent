@@ -670,6 +670,10 @@ impl Ops {
             while let Some(d) = rhythm.wait(Utc::now()) {
                 tokio::select! { _ = stop.cancelled() => return Ok(()), _ = tokio::time::sleep(d) => {} }
             }
+            let Some(_pass) = self.rt.gate.enter().await else {
+                stop.cancelled().await;
+                return Ok(());
+            };
             let began = Utc::now();
             if !self.may_run(w)? {
                 return Ok(());
@@ -739,6 +743,12 @@ impl Ops {
     }
 
     async fn follow(&self, w: &mut Watch, stop: &CancellationToken) -> Result<()> {
+        // What it would say meanwhile is lost if the daemon ends, so this is
+        // in progress all the time.
+        let Some(_pass) = self.rt.gate.enter().await else {
+            stop.cancelled().await;
+            return Ok(());
+        };
         let mut wait = Duration::from_secs(1);
         while self.may_run(w)? {
             let started = Instant::now();
@@ -1035,7 +1045,9 @@ impl Ops {
         {
             let who = format!("monitor:{}", spec.name);
             let maker = spec.maker.clone();
+            let pass = self.rt.gate.try_enter();
             tokio::spawn(async move {
+                let _pass = pass;
                 let mut fixed = false;
                 if let Some(a) = action {
                     match me.remediate_as(&a, Some(&id), &who, maker.as_ref()).await {

@@ -272,6 +272,10 @@ impl Ops {
         let mut pressure = Pressure::Normal;
         loop {
             tokio::select! { _ = tick.tick() => {}, _ = self.stop.cancelled() => return Ok(()) }
+            let Some(_pass) = self.rt.gate.enter().await else {
+                self.stop.cancelled().await;
+                return Ok(());
+            };
             let previous = pressure;
             pressure = previous.sample(self.rt.paths.data_dir.clone()).await;
             self.disk_critical.store(pressure == Pressure::Critical, Ordering::Relaxed);

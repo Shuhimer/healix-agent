@@ -230,10 +230,16 @@ impl App {
             return self.open_standalone(me).await;
         }
         let c = Local::new(&self.paths);
+        crate::daemon::being_replaced(self).await;
         match c.open().await {
             Ok(s) => {
                 drop(s);
-                return self.open_daemon(me).await;
+                let conn = match self.open_daemon(me.clone()).await {
+                    // It came between, and is refused by one that ends.
+                    Err(_) if crate::daemon::being_replaced(self).await => self.open_daemon(me.clone()).await?,
+                    r => r?,
+                };
+                return self.renewed(conn, me, purpose).await;
             }
             // Present but not usable is an error, not a reason to start another.
             Err(e) if e.kind != ErrorKind::Unavailable => bail!(Exit(exit::UNREACHABLE, e.text(view::screen()))),
@@ -248,6 +254,22 @@ impl App {
             bail!(Exit(exit::UNREACHABLE, m));
         }
         self.open_standalone(me).await
+    }
+
+    /// With a daemon of this version instead of an older one, if a person
+    /// starts work in a terminal and nothing is in progress in the old one.
+    async fn renewed(&self, conn: Conn, me: Identity, purpose: &str) -> Result<Conn> {
+        let old = conn.link.hello().version;
+        let occasion = matches!(purpose, "terminal" | "run") && Self::interactive() && std::env::var_os("CI").is_none();
+        if !occasion || !healix_core::version::newer(brand::version(), &old) || !crate::update::replaces_daemon(self) {
+            return Ok(conn);
+        }
+        if crate::daemon::replace(self, conn).await?.is_some() {
+            crate::chat::transcript::warn(view::dim(&crate::daemon::replaced(&old)));
+        }
+        // Somebody else may be doing it.
+        crate::daemon::being_replaced(self).await;
+        self.open_daemon(me).await
     }
 
     pub async fn daemon_running(&self) -> bool {
