@@ -60,10 +60,13 @@ struct Rule {
 }
 
 impl Rule {
-    fn fail(&self) -> Result<(), ProviderError> {
+    fn fail(&self, model: &str, sink: Sink<'_>) -> Result<(), ProviderError> {
         let Some(e) = &self.error else { return Ok(()) };
         if self.failures.fetch_add(1, Ordering::Relaxed) >= self.error_times.unwrap_or(u32::MAX) {
             return Ok(());
+        }
+        if let Some(usage) = self.usage.filter(|u| u.cost_picousd.is_some()) {
+            sink(StreamEvent::Billed { model: format!("mock/{model}"), usage });
         }
         let m = "simulated".to_string();
         let asked = self.retry_after_secs.map(Duration::from_secs);
@@ -151,7 +154,7 @@ impl Provider for Mock {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             }
             if !r.late {
-                r.fail()?;
+                r.fail(&req.model, sink)?;
             }
         }
         let text = match rule {
@@ -174,7 +177,7 @@ impl Provider for Mock {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             }
             if r.late {
-                r.fail()?;
+                r.fail(&req.model, sink)?;
             }
         }
         let ids: Vec<String> = req

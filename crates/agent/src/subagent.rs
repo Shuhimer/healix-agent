@@ -286,6 +286,14 @@ impl Subagents {
         self.map().values().any(|c| c.is_news(&parent.id))
     }
 
+    /// Whether there is a result that nobody has heard. It is only here.
+    pub fn unheard(&self) -> bool {
+        self.map().values().any(|c| c.is_news(&c.status.parent))
+    }
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        self.map().values().map(|c| c.session.clone()).collect()
+    }
+
     /// `caller` cancels it. If it finishes before that takes effect, its result
     /// still counts.
     pub(crate) fn give_up(&self, caller: &Session, id: &str) -> Result<()> {
@@ -317,7 +325,10 @@ impl Subagents {
     ) {
         let parent = ui.clone();
         let ui = Arc::new(ChildUi { parent: ui, rt: Arc::downgrade(&rt), id: id.clone() });
+        // Whoever starts it is inside, so there is always one.
+        let pass = rt.gate.try_enter();
         tokio::spawn(async move {
+            let _pass = pass;
             let mut input = first;
             loop {
                 let r = rt.run_turn_for("subagent", &session, &input, ui.clone(), &cancel).await;

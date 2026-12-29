@@ -742,6 +742,7 @@ impl Server {
     // ---- dispatching ----
 
     pub(crate) async fn dispatch(&self) -> Result<()> {
+        let Some(_pass) = self.rt.gate.enter().await else { return Ok(()) };
         let _one = self.dispatching.lock().await;
         if self.stop.is_cancelled() || self.safe_mode {
             return Ok(());
@@ -880,6 +881,7 @@ impl Server {
 
     fn start_claimed(&self, t: &Value, steps: &Value, since: Confirmation) -> Result<()> {
         let me = self.me.upgrade().context("shutting down")?;
+        let pass = self.rt.gate.try_enter().context("shutting down")?;
         let id = t["id"].as_str().unwrap_or_default().to_string();
         let info = self.rt.sessions.get(t["session_id"].as_str().unwrap_or(""))?;
         let session = self.session(&info, &t["overrides"])?;
@@ -944,6 +946,7 @@ impl Server {
         let mut row = t.clone();
         row["attempt"] = json!(t["attempt"].as_i64().unwrap_or(0) + 1);
         tokio::spawn(async move {
+            let _pass = pass;
             running.check_time();
             if lost.is_cancelled() {
                 me.gone(&info.id, &id);

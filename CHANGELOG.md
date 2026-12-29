@@ -8,9 +8,27 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
-
 - Open up to eight sessions in the browser, work in two resizable panes, find
   workspace files with `@` and use session and custom commands with `/`.
+- `healix usage`, `/context`, the status line and the dashboard show what OpenRouter says a request cost, without entering
+  prices. Other services: `reports_cost_usd` of the provider ([ADR 80](docs/adr/0080-what-a-service-says-a-request-cost.md)).
+  Schema 16.
+- Attempts that failed or were stopped after the service named its price are counted.
+- After an update, a daemon of the older version is replaced by the installed one when nothing is in progress in it: at the
+  end of `healix update`, or when a conversation or `healix run` starts in a terminal. One line says so.
+  `updates.replace_daemon` turns it off. It stays if a variable, a proxy or a directory in `PATH` that it uses is missing or
+  different in your terminal, and the hint says why. On Windows only a daemon run by the service is replaced by itself.
+  Daemons up to 0.1.6 need `healix daemon restart` once more
+  ([ADR 79](docs/adr/0079-a-new-daemon-after-an-update.md)).
+- Session protocol: `daemon.retire`.
+- For developers: `cargo xtask test-models` gives a real model small pieces of work and compares with an earlier release.
+
+### Changed
+
+- The column "Estimated cost" is called "Cost". Amounts from entered prices are marked as estimates, and a sum of both names
+  its estimated part. `--json` has `cost.reported` and `cost.estimated`.
+- Report texts written by a model count in `healix usage`.
+- Failed attempts that the service charged for use up `token_budget`.
 
 ### Fixed
 
@@ -25,6 +43,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - The daemon retries pending monitor events without a restart, including those beyond the first
   1,000. An unreadable schedule no longer stops other schedules from resuming. Scheduled work
   waits for its attempt number to be saved.
+- `healix usage` no longer cuts the cost when the terminal is narrow.
 
 ## [0.1.6] - 2026-12-28
 

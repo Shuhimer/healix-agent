@@ -205,8 +205,11 @@ pub(crate) async fn daemon(app: &App, server: Arc<Server>) -> Option<DaemonWeb> 
         }
         return None;
     }
-    let (listener, info) = match start(app.config.web.clone(), Target::Here(server), dir.clone()).await {
+    let (listener, info) = match start(app.config.web.clone(), Target::Here(server.clone()), dir.clone()).await {
         Ok(l) => {
+            let gateway = Arc::downgrade(&l.gateway);
+            let guests = move || gateway.upgrade().is_some_and(|g| g.auth.anybody());
+            let _ = server.guests.set(Box::new(guests));
             let info = l.info.clone();
             (Some(l), info)
         }

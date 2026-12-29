@@ -228,8 +228,9 @@ impl Ops {
         let me = self.me.upgrade().context("shutting down")?;
         drop(lock(&self.workers));
         for r in open {
-            let me = me.clone();
+            let (me, pass) = (me.clone(), self.rt.gate.try_enter());
             tokio::spawn(async move {
+                let _pass = pass;
                 if let Err(e) = me.recover_run(&r).await {
                     tracing::error!(run = text(&r, "id"), "{e:#}");
                 }

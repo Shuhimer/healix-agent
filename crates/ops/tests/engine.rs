@@ -2108,6 +2108,26 @@ async fn a_monitor_elsewhere_needs_more_than_a_rule_for_its_command() {
     assert!(matches!(decide(json!(elsewhere.path())), Decision::Ask { .. }));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_a_model_writes_counts_as_usage() {
+    let d = dir();
+    let script = d.path().join("script.json");
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    std::fs::write(&script, json!([{"text": "calm", "usage": usage}]).to_string()).unwrap();
+    let cfg = format!(
+        "[reports]\nnarrative = true\n[model]\nprovider = 'mock'\nname = 'm'\n[providers.mock]\nkind = 'mock'\nscript = '{}'",
+        script.display()
+    );
+    let r = Rig::new(d.path(), &cfg);
+    let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
+    assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
+    assert_eq!(r.count("SELECT reported_picousd FROM usage_daily WHERE session_id='reports' AND requests=1"), 7);
+    // The finished text stays, also if that cannot be recorded.
+    r.ops.rt.db.exec("ALTER TABLE usage_daily RENAME COLUMN reported TO away", []).unwrap();
+    let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
+    assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
+}
+
 #[tokio::test]
 async fn an_event_and_its_notifications_commit_together() {
     let d = dir();
@@ -2258,6 +2278,29 @@ async fn unattended_recovery_retries_failed_writes_without_a_restart() {
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='retry'"), 1);
     assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
     assert_eq!(r.emitted("error"), 0);
+}
+
+#[tokio::test]
+async fn unattended_recovery_begins_nothing_in_a_daemon_that_ends() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    db.exec(
+        "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+         SELECT 'late',id,name,'line','P2','news','late',?1,?1 FROM monitors",
+        [now()],
+    )
+    .unwrap();
+    let own = r.ops.rt.gate.enter().await.unwrap();
+    let held = r.ops.rt.gate.hold(&own, Duration::from_secs(5)).await.unwrap();
+    r.ops.run().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pending = || r.count("SELECT count(*) FROM events WHERE handled='pending'");
+    assert_eq!(pending(), 1, "it is being decided whether the daemon ends");
+    held.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(pending(), 1, "the next daemon finds it");
 }
 
 #[tokio::test]

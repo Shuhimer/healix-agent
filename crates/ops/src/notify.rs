@@ -188,11 +188,14 @@ impl Ops {
             match self.next_messages(&lines, &busy) {
                 Ok(next) => {
                     for n in next {
+                        // It stays in the list of what is to be sent.
+                        let Some(pass) = self.rt.gate.try_enter() else { break };
                         let channel = text(&n, "channel").to_string();
                         let fails = lines.entry(channel.clone()).or_default().fails;
                         busy.insert(channel.clone());
                         let me = &self;
                         running.push(async move {
+                            let _pass = pass;
                             let id = text(&n, "id").to_string();
                             let again = lock(&me.held).contains_key(&id);
                             (channel, me.deliver(&n, fails + 1).await, id, again)
