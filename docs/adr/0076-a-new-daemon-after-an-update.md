@@ -25,16 +25,37 @@ Who comes during the look waits for the decision. After a yes, new connections a
 | | |
 | --- | --- |
 | work | tasks that run, wait or are paused, subagents, commands and processes of the agent, hooks, an undo that is not finished |
+| what is only in memory | the result of a subagent, or a note such as a file changed by another session, that a session has not heard yet |
 | people | open questions and approvals, any other connection, a session whose client vanished within the last half minute, a browser or MCP login |
 | operations | a monitor that follows a stream, a check under way, a schedule that runs or is due within 15 seconds, a remediation that is not finished |
 | others | another HEALIX process that works with the same data |
 | the daemon | safe mode |
 
-**Which daemon.** Local, of the same account, older (compared as updates are), and started from the same program file. The last
-one keeps a build in a work directory or `npx` from taking over an installed daemon, and ends a circle in which a service
+**Which daemon.** Local, of the same account, with the same data directory, older (compared as updates are), and started from
+the same program file. The directory is compared because `HEALIX_SOCKET` can lead to a daemon that works with another one. The program file
+keeps a build in a work directory or `npx` from taking over an installed daemon, and ends a circle in which a service
 starts another file again and again. It must have been started in the background by the program or be run by a service that this
-account may start again. One in a terminal, in a container or under an unknown supervisor stays. So does one that has a key in
-its environment which the settings name and the asking program does not have; only names are sent, never values.
+account may start again. One in a terminal, in a container or under an unknown supervisor stays.
+
+**The surroundings.** A daemon that was started in the background has the variables of the program that started it, and the next
+one would have those of the program that asks. It stays if that would change what it does:
+
+- `HEALIX_*` (without those that mark a child, belong to the launcher or to tests), `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `NO_PROXY` in both cases, and the variables that say where things are (`HOME`, `XDG_*_HOME`, `CLAUDE_CONFIG_DIR` and those of
+  Windows) are different, or set in only one of them.
+- A variable to which the settings, hooks, MCP servers or allowed definitions of a project refer is set in the daemon and
+  is missing or different here. Every name that stands there as a word counts, whatever the way to refer to it.
+- The `PATH` here lacks a directory that is in that of the daemon.
+
+Values are compared without telling them. The daemon answers the first request with the names and a random key that it uses for one
+answer. The program sends a hash of key, name and value (SHA-256, twice) for each name, and the daemon compares it with its own. It is
+sent only over the local connection, and only if the socket belongs to this account. Who listens there with the key could try guesses
+for a short value, but that is this account, which can read the variables anyway; on Windows the system does not tell whose
+pipe it is. Records and logs have names at most.
+
+Not compared: `SSH_AUTH_SOCK`, `LANG` and the other variables of the locale, the umask and the working directory, and every variable that only
+a program of the agent reads without a mention in the settings. The new daemon has those of the terminal in which it was replaced, as with
+`healix daemon restart`. For a daemon of a service the unit decides, so nothing is compared.
 
 **Who may ask.** Operators, as for `daemon.stop`, so an observer cannot stop anything with it, and only from the account of the
 daemon: root would start one of its own. The program does not ask when the agent runs it.
@@ -42,7 +63,9 @@ daemon: root would start one of its own. The program does not ask when the agent
 **Occasions**: the end of `healix update`, where the launcher starts the new program with `daemon replace`, and the start of a
 conversation (`healix`, `resume`, `attach`) or of `healix run` in a terminal. Scripts, CI and commands that only look have no such effect.
 
-**One at a time.** The program that replaces holds a lock file. Others wait until it is over and use the result. If the new daemon does not
+**One at a time.** The program that replaces holds a lock file. Others wait until it is over and use the result, and are told so if it
+takes more than a few seconds. What goes wrong before the daemon has agreed changes nothing and fails nothing. If its answer is lost, the lock of the
+daemon tells whether it ends. A new daemon that is slow, for example because it changes the database, is not called broken. If it does not
 start, this is an error that says so, and the version is remembered in `update.json`, so that it is not tried again by itself. A
 start by hand is always possible. If the program is killed in between there is no daemon, as after `daemon stop`.
 
@@ -67,5 +90,10 @@ does not have. It is refused as before.
 orderly end and does not count towards safe mode.
 
 A server with a stream monitor, or with a dashboard that is always connected, is never replaced by itself.
+
+A terminal with a tool that gives every shell its own directory in `PATH`, as some version managers do, never replaces a daemon that
+was started in another one. `healix daemon restart` does.
+
+A note for a session that nobody continues keeps the daemon until it is restarted.
 
 A new kind of work that does not take a pass, or is not in `retire.rs`, could be cut off. Both belong to every such change.

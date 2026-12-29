@@ -564,6 +564,19 @@ impl Runtime {
         now.is_some_and(|(p, _)| p.hooks.iter().any(|p| p.allowed && p.event == event && same(&p.group)))
     }
 
+    /// All that the settings, the servers and what a person has allowed in
+    /// projects say, to look for variables in it. For nobody to read. Reads files.
+    pub fn says(&self) -> Result<String> {
+        let now = self.external.current();
+        let mut all = format!("{} {} {}", self.config.text(), json!(now.mcp), json!(now.a2a));
+        for r in self.db.rows("SELECT DISTINCT workspace FROM sessions WHERE workspace<>''", [])? {
+            let dir = Path::new(r["workspace"].as_str().unwrap_or(""));
+            all += &crate::mcp::Mcp::text(self, dir)?;
+            all += &crate::project_hooks::text(&self.db, dir)?;
+        }
+        Ok(all)
+    }
+
     /// Whether hooks run beside the work, or wait for that.
     pub fn hooks_running(&self) -> bool {
         !self.beside.aside.is_empty() || !self.beside.news.is_empty()

@@ -289,13 +289,15 @@ fn too_large(method: &str, size: usize) -> RpcError {
 pub(crate) struct Conn {
     pub no: u64,
     client: String,
-    name: String,
-    user: String,
+    pub name: String,
+    pub user: String,
     /// Of the account that the daemon runs as, as far as the system tells.
     pub own: bool,
     role: Role,
     out: mpsc::Sender<String>,
     subs: Mutex<HashMap<String, CancellationToken>>,
+    /// What was asked about the surroundings of the client.
+    pub asked: Mutex<Option<crate::retire::Asked>>,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -480,6 +482,7 @@ impl Server {
             role,
             out,
             subs: Default::default(),
+            asked: Default::default(),
         };
         let mut conns = lock(&self.conns);
         if self.rt.gate.is_closed() {
@@ -561,15 +564,7 @@ impl Server {
         };
         if method == "daemon.retire" {
             // The answer is only true now, so there is nothing to keep of it.
-            let r = self.retire(conn, &pass, p).await.map_err(RpcError::from)?;
-            if r["stopping"] == true {
-                let by = format!("client:{}", conn.user);
-                let what = json!({"client": conn.name, "version": p["version"]});
-                if let Err(e) = self.rt.db.audit(&by, method, "", &what) {
-                    tracing::error!(method, "keeping the record of a request failed: {e:#}");
-                }
-            }
-            return Ok(r);
+            return self.retire(conn, &pass, p).await.map_err(RpcError::from);
         }
         // Authorization URLs and callbacks are single-use capabilities. Keep
         // them out of the durable request journal. The CLI never retries them.

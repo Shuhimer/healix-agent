@@ -1280,6 +1280,12 @@ impl Config {
         out
     }
 
+    /// All that the settings say, to look for variables in it. It can contain
+    /// secrets, so it is for nobody to read.
+    pub fn text(&self) -> String {
+        format!("{} {}", serde_json::json!(self), serde_json::json!(self.shared))
+    }
+
     /// Environment variables that hold credentials for this program.
     pub fn secret_env_names(&self) -> Vec<String> {
         self.secrets().into_iter().filter_map(secret::env_var).map(String::from).collect()

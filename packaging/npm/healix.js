@@ -115,7 +115,7 @@ function known(then) {
   const rest = [...then];
   const value = (v) => v !== undefined && /^[^-]/.test(v);
   if (rest[0] === "--home" && value(rest[1])) rest.splice(0, 2);
-  if (START.test(rest.join(" ")) || rest.join(" ") === "daemon replace" || (rest.length === 1 && rest[0] === "version")) return true;
+  if (START.test(rest.join(" ")) || /^(--json )?daemon replace$/.test(rest.join(" ")) || (rest.length === 1 && rest[0] === "version")) return true;
   if (rest[0] === "--remote" && value(rest[1])) rest.splice(0, 2);
   else if (rest[0] === "--standalone") rest.shift();
   return rest.length === 2 && rest[0] === "resume" && value(rest[1]);

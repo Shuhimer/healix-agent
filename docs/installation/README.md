@@ -64,7 +64,7 @@ packages below are not updated; upgrade those the way you installed them.
 A running daemon has the old version until it is replaced. That happens by itself
 at the end of `healix update`, or when you start a conversation or `healix run`
 in a terminal, but only if nothing is in progress: no task, question, approval,
-process, schedule that is due or other connected client. One line tells you. If
+process, schedule that is due, result that a session has not heard yet or other connected client. One line tells you. If
 something is in progress nothing changes, and it is tried again the next time.
 `healix daemon restart` does it at once.
 
@@ -73,9 +73,15 @@ It stays with the old version until you restart it if
 - it has version 0.1.6 or earlier, which cannot be asked,
 - it runs in a terminal, in a container or under a supervisor other than the
   service of `healix service install`, or this account may not start that service,
-- it was started from another program file or by another account,
-- it has a key in its environment that is missing in yours,
+- it was started from another program file, by another account or for another data directory,
+- it was started in the background, and in your terminal a variable is missing or
+  different that the settings, hooks or MCP servers refer to, a `HEALIX_*` or proxy
+  variable or `HOME` is different, or a directory of its `PATH` is missing,
 - a monitor of type `stream` runs, or a dashboard is always connected.
+
+`SSH_AUTH_SOCK`, the language and other variables, the umask and the working
+directory are not compared: the new daemon has those of the terminal in which it was
+replaced, as after `healix daemon restart`. For a service its unit decides.
 
 If the new daemon does not start, you are told, no daemon runs, and it is not
 tried again by itself with that version. See `healix logs`.

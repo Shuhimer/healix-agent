@@ -5,7 +5,7 @@ use common::*;
 use healix_client::client::Identity;
 use healix_client::transport::Memory;
 use healix_client::{Client, Link, LinkOptions, Role};
-use healix_core::{brand, fmt_time, now};
+use healix_core::{brand, fmt_time, now, surroundings};
 use healix_platform::ipc::Peer;
 use healix_platform::sys;
 use healix_server::{Mode, Options, Server, Started};
@@ -39,19 +39,28 @@ async fn detached(h: &Host) -> Arc<Server> {
 fn started(s: &Server, detached: bool) {
     assert!(s.started.set(Started { program: PROGRAM.into(), detached }).is_ok());
 }
-fn newer() -> Value {
-    json!({"version": "99.0.0", "program": PROGRAM, "service": false})
+fn newer(s: &Server) -> Value {
+    let dir = s.rt.paths.data_dir.canonicalize().unwrap();
+    json!({"version": "99.0.0", "program": PROGRAM, "data_dir": dir, "service": false})
 }
 /// Asks as a newer program does. Empty if the daemon ends.
 async fn ask(l: &Link, p: Value) -> Vec<String> {
-    let v = l.act("daemon.retire", p).await.unwrap();
+    ask_with(l, p, &surroundings::vars()).await
+}
+async fn ask_with(l: &Link, mut p: Value, vars: &surroundings::Vars) -> Vec<String> {
+    let mut v = l.act("daemon.retire", p.clone()).await.unwrap();
+    if let Some(key) = v["compare"]["key"].as_str() {
+        let names: Vec<String> = serde_json::from_value(v["compare"]["names"].clone()).unwrap();
+        p["told"] = json!(surroundings::tell(key, &names, vars));
+        v = l.act("daemon.retire", p).await.unwrap();
+    }
     let why: Vec<String> = serde_json::from_value(v["because"].clone()).unwrap_or_default();
     assert_eq!(v["stopping"] == true, why.is_empty(), "{v}");
     why
 }
 /// It says why it stays, and goes on as if nobody had asked.
 async fn stays(s: &Arc<Server>, l: &Link, what: &str) {
-    let why = ask(l, newer()).await;
+    let why = ask(l, newer(s)).await;
     assert!(why.iter().any(|w| w == what), "{what}: {why:?}");
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(!s.stop.is_cancelled() && !s.rt.gate.is_closed(), "{what}");
@@ -60,7 +69,7 @@ async fn stays(s: &Arc<Server>, l: &Link, what: &str) {
 async fn ends(s: &Arc<Server>, l: &Link) {
     let mut why = vec![];
     for _ in 0..100 {
-        why = ask(l, newer()).await;
+        why = ask(l, newer(s)).await;
         if why.is_empty() {
             tokio::time::timeout(Duration::from_secs(5), s.stop.cancelled()).await.expect("it ends");
             return;
@@ -103,7 +112,7 @@ async fn only_an_older_daemon_of_the_same_account_and_program_ends() {
     let s = detached(&h).await;
     let l = from(&s, peer(), Role::Operator).await;
     let with = |k: &str, v: Value| {
-        let mut p = newer();
+        let mut p = newer(&s);
         p[k] = v;
         p
     };
@@ -115,18 +124,126 @@ async fn only_an_older_daemon_of_the_same_account_and_program_ends() {
     for p in [json!("/tmp/other/healix"), json!(null)] {
         assert_eq!(ask(&l, with("program", p)).await, ["program"]);
     }
-    let set = if cfg!(windows) { "SystemRoot" } else { "PATH" };
-    assert_eq!(ask(&l, with("unset", json!(["HEALIX_TEST_NOT_SET", set]))).await, ["environment"]);
+    // An address can lead to a daemon that works with something else.
+    for d in [json!(h.a()), json!("/no/such/place"), json!(null)] {
+        assert_eq!(ask(&l, with("data_dir", d)).await, ["data_dir"]);
+    }
 
-    // Who only watches cannot use it to stop the daemon, nor can another account,
-    // a browser or a program that the agent has started.
+    // Who only watches cannot use it to stop the daemon, nor can another account
+    // or a browser.
     let watcher = from(&s, peer(), Role::Observer).await;
-    assert_eq!(code_of(watcher.act("daemon.retire", newer()).await), healix_client::proto::code::DENIED);
+    assert_eq!(code_of(watcher.act("daemon.retire", newer(&s)).await), healix_client::proto::code::DENIED);
     watcher.close();
     let guest = from(&s, Peer::default(), Role::Operator).await;
-    assert_eq!(ask(&guest, newer()).await, ["account"]);
+    assert_eq!(ask(&guest, newer(&s)).await, ["account"]);
     guest.close();
+    // Nor a program that the agent has started, whatever it says of itself.
+    let sleeper = sleeper(30);
+    let args: Vec<&str> = sleeper["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let mut child = std::process::Command::new(sleeper["program"].as_str().unwrap())
+        .args(args)
+        .env(brand::env_name(brand::AGENT_CHILD_SUFFIX), "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let agent = from(&s, Peer { pid: Some(child.id()), ..peer() }, Role::Operator).await;
+    let r = agent.act("daemon.retire", newer(&s)).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(code_of(r), healix_client::proto::code::DENIED);
+    agent.close();
     assert!(!s.stop.is_cancelled());
+    ends(&s, &l).await;
+    s.shutdown().await;
+}
+
+/// The next daemon would have the variables of the program that asks.
+#[tokio::test]
+async fn one_that_would_lose_a_variable_stays() {
+    let h = Host::new(json!([{"when": "", "text": "done"}]), |_| {});
+    // Every process of a test has this one, under one name or another.
+    let vars = surroundings::vars();
+    let known = |n: &&&str| vars.contains_key(**n);
+    let own = ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"].iter().find(known).unwrap().to_string();
+    let file = h.a().join(".mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers": {"m": {"command": "no-such-program-hx", "env": {"K": format!("${{{own}}}")}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let s = detached(&h).await;
+    let l = from(&s, peer(), Role::Operator).await;
+    act(&l, "session.create", json!({"cwd": h.a()})).await;
+    let without = |n: &str| {
+        let mut v = vars.clone();
+        v.remove(n);
+        v
+    };
+    let other = |n: &str| {
+        let mut v = vars.clone();
+        v.insert(n.into(), "another-value".into());
+        v
+    };
+    let asked = async || l.act("daemon.retire", newer(&s)).await.unwrap()["compare"].clone();
+    assert!(!asked().await["names"].to_string().contains(&own), "nobody has allowed what the project says");
+    let e = &healix_core::mcp_json::load(&h.a()).unwrap()[0];
+    healix_agent::mcp::answer(&s.rt, &h.a(), "m", &e.fingerprint(), true).unwrap();
+    let first = asked().await;
+    assert!(first["names"].to_string().contains(&own), "{first}");
+    let value = vars[&own].to_string_lossy().into_owned();
+    assert!(!first.to_string().contains(&value), "names only");
+    assert_ne!(asked().await["key"], first["key"], "each question has its own key");
+
+    for v in [without(&own), other(&own), other("HEALIX_CONFIG"), other("HTTPS_PROXY"), without("PATH")] {
+        assert_eq!(ask_with(&l, newer(&s), &v).await, ["environment"]);
+    }
+    // An answer to an earlier question, or to none.
+    let mut p = newer(&s);
+    p["told"] = json!(surroundings::tell("guess", &[], &vars));
+    let v = l.act("daemon.retire", p).await.unwrap();
+    assert!(v["stopping"] == false && v["compare"]["key"].is_string(), "{v}");
+    let log = s.rt.db.rows("SELECT * FROM audit WHERE action='daemon.retire'", []).unwrap();
+    assert!(log.is_empty() && !s.stop.is_cancelled(), "{log:?}");
+    // More than the daemon has is no loss, and neither is what nobody refers to.
+    let mut more = other("SSH_AUTH_SOCK");
+    more.insert("HX_ANOTHER_ONE".into(), "x".into());
+    assert!(ask_with(&l, newer(&s), &more).await.is_empty());
+    s.shutdown().await;
+}
+
+/// It is only in memory, and would be lost without a word.
+#[tokio::test]
+async fn what_nobody_has_heard_keeps_it() {
+    let script = json!([
+        {"when": "spawn", "step": 0, "tool_calls": [call("tool_search", json!({"query": "agent_spawn"}))]},
+        {"when": "spawn", "step": 1, "tool_calls": [call("agent_spawn", json!({"task": "look"}))]},
+        {"when": "look", "delay_ms": 1500, "text": "found it"},
+        {"when": "change", "step": 0, "tool_calls": [call("write", json!({"path": "f.txt", "content": "x"}))]},
+        {"when": "", "text": "done"}
+    ]);
+    let h = Host::new(script, |c| c.policy.auto_accept_edits = true);
+    let s = detached(&h).await;
+    let l = from(&s, peer(), Role::Operator).await;
+    let mut ses = vec![];
+    for _ in 0..2 {
+        ses.push(id(&act(&l, "session.create", json!({"cwd": h.a()})).await));
+    }
+    let run = async |n: usize, what: &str| {
+        let t = act(&l, "task.submit", json!({"session": ses[n], "prompt": what})).await;
+        assert_eq!(until(&l, &id(&t), &["completed", "failed"]).await["state"], "completed", "{what}");
+    };
+    // The subagent ends after the one that started it.
+    run(0, "spawn").await;
+    while get(&l, "agent.list", json!({})).await[0]["state"] != "completed" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stays(&s, &l, "results").await;
+    run(0, "hello").await;
+    // The one is told what the other has changed.
+    run(1, "change").await;
+    stays(&s, &l, "results").await;
+    run(0, "hello").await;
     ends(&s, &l).await;
     s.shutdown().await;
 }
@@ -141,7 +258,7 @@ async fn one_that_somebody_else_runs_or_limits_stays() {
     started(&s, false);
     stays(&s, &l, "start").await;
     // The program that asks has found the service that runs it.
-    let mut p = newer();
+    let mut p = newer(&s);
     p["service"] = json!(true);
     assert!(ask(&l, p).await.is_empty());
     s.shutdown().await;
@@ -247,7 +364,7 @@ async fn work_of_every_kind_keeps_it() {
     ] {
         // Its session is held, so that nobody tidies up meanwhile.
         s.rt.db.tx(|c| Ok(c.execute_batch(&sql(there))?)).unwrap();
-        let why = ask(&l, newer()).await;
+        let why = ask(&l, newer(&s)).await;
         assert!(why.iter().any(|w| w == what), "{what}: {why:?}");
         assert!(!s.stop.is_cancelled());
         s.rt.db.tx(|c| Ok(c.execute_batch(&sql(gone))?)).unwrap();
@@ -323,7 +440,7 @@ async fn work_that_comes_at_the_same_moment_is_taken_or_refused() {
             matches!(r, Ok(Ok(_)))
         });
         tokio::time::sleep(Duration::from_millis(n % 7)).await;
-        let why = ask(&l, newer()).await;
+        let why = ask(&l, newer(&s)).await;
         let taken = hand_in.await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let tasks = s.rt.db.count("SELECT count(*) FROM agent_tasks", []).unwrap() - before;

@@ -1396,6 +1396,7 @@ dependencies = [
  "healix-platform",
  "healix-providers",
  "healix-storage",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "tempfile",

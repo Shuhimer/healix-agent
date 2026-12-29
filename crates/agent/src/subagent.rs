@@ -286,6 +286,12 @@ impl Subagents {
         self.map().values().any(|c| c.is_news(&parent.id))
     }
 
+    /// Whether there is a result, or something for a subagent, that nobody has
+    /// heard. It is only here.
+    pub fn unheard(&self) -> bool {
+        self.map().values().any(|c| c.is_news(&c.status.parent) || !c.session.live().inbox.is_empty())
+    }
+
     /// `caller` cancels it. If it finishes before that takes effect, its result
     /// still counts.
     pub(crate) fn give_up(&self, caller: &Session, id: &str) -> Result<()> {

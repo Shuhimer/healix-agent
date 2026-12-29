@@ -39,6 +39,21 @@ pub fn address(paths: &Paths) -> String {
     }
 }
 
+/// Whether what listens there belongs to this account, as far as the system
+/// tells: Windows does not.
+pub fn ours(addr: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(addr).is_ok_and(|m| crate::sys::same_user(m.uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = addr;
+        true
+    }
+}
+
 #[cfg(unix)]
 pub struct Listener {
     inner: tokio::net::UnixListener,

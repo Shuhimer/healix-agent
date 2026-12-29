@@ -11,6 +11,7 @@ pub mod redact;
 pub mod sandbox;
 pub mod secret;
 pub mod settings;
+pub mod surroundings;
 pub mod text;
 pub mod version;
 

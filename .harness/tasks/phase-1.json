@@ -2468,10 +2468,12 @@
     "acceptance": [
       "The daemon decides whether anything is in progress in one step with taking no more work",
       "Tasks, questions, approvals, processes, schedules that are due, remediation, stream monitors, logins and other clients keep it",
-      "A daemon of the same or a newer version, of another program file, in a terminal, in safe mode or without the request stays",
+      "A daemon of the same or a newer version, of another program file or data directory, in a terminal, in safe mode or without the request stays",
       "An observer, another account and the agent cannot cause it",
       "Several at once end with one daemon, and one that does not start is said and not tried again by itself",
       "Sessions and tasks stay, and a replacement does not count towards safe mode",
+      "A variable or a directory of PATH that the daemon needs is not lost, and no value is told",
+      "What goes wrong before the old daemon has agreed fails nothing, and a lost answer is looked into",
       "It can be switched off"
     ],
     "status": "implemented",
@@ -2479,8 +2481,14 @@
       "crates/agent/src/gate.rs::what_was_begun_keeps_it_open",
       "crates/agent/src/gate.rs::who_comes_during_the_look_waits_for_the_decision",
       "crates/agent/src/gate.rs::nothing_slips_in_between_the_look_and_the_end",
+      "crates/core/src/surroundings.rs::every_way_to_refer_to_a_variable_counts",
+      "crates/core/src/surroundings.rs::a_daemon_loses_nothing_that_it_has",
+      "crates/core/src/surroundings.rs::no_directory_of_programs_is_lost",
+      "crates/core/src/surroundings.rs::a_mark_tells_nothing_and_an_answer_that_is_missing_is_no_yes",
       "crates/server/tests/retire.rs::an_idle_daemon_ends_and_takes_nothing_after_that",
       "crates/server/tests/retire.rs::only_an_older_daemon_of_the_same_account_and_program_ends",
+      "crates/server/tests/retire.rs::one_that_would_lose_a_variable_stays",
+      "crates/server/tests/retire.rs::what_nobody_has_heard_keeps_it",
       "crates/server/tests/retire.rs::one_that_somebody_else_runs_or_limits_stays",
       "crates/server/tests/retire.rs::work_of_every_kind_keeps_it",
       "crates/server/tests/retire.rs::a_monitor_keeps_it_only_while_it_looks",
@@ -2496,6 +2504,11 @@
       "crates/app/tests/replace.rs::an_end_in_the_middle_leaves_no_daemon_and_nothing_to_repair",
       "crates/app/tests/replace.rs::a_daemon_that_somebody_else_runs_stays",
       "crates/app/tests/replace.rs::a_daemon_that_has_a_key_that_is_not_here_stays",
+      "crates/app/tests/replace.rs::a_daemon_of_another_directory_stays",
+      "crates/app/tests/replace.rs::other_surroundings_keep_it",
+      "crates/app/tests/replace.rs::what_goes_wrong_before_it_is_touched_fails_nothing",
+      "crates/app/tests/replace.rs::a_lost_answer_is_looked_into",
+      "crates/app/tests/replace.rs::a_slow_start_is_waited_for_and_no_failure",
       "crates/app/tests/replace.rs::a_daemon_that_does_not_know_the_request_is_left_alone",
       "crates/app/tests/launcher.rs::only_newer_versions_and_known_ways_to_go_on_are_accepted",
       "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work"
@@ -2507,6 +2520,7 @@
     ],
     "files": [
       "crates/agent/src/gate.rs",
+      "crates/core/src/surroundings.rs",
       "crates/server/src/retire.rs",
       "crates/server/src/rpc.rs",
       "crates/app/src/daemon.rs",
@@ -2518,12 +2532,13 @@
     "limitations": [
       "Daemons up to 0.1.6 do not know the request and need healix daemon restart once",
       "On Windows healix update still needs --restart while a daemon runs",
+      "SSH_AUTH_SOCK, the locale, the umask and the working directory are not compared",
       "A daemon run by systemd, launchd or the Windows service was not replaced in a test",
       "Not run on macOS and Windows",
       "The old version in the tests is the same program that is told another version, not an older release"
     ],
     "evidence": [
-      "Linux x86_64: cargo test --workspace passes. crates/app/tests/replace.rs replaces real daemons, and 30 rounds of a client that hands in work at the moment of the decision leave no task in a daemon that ends. For Windows the code was only checked by the compiler"
+      "Linux x86_64: cargo xtask verify passes. crates/app/tests/replace.rs replaces real daemons, and 30 rounds of a client that hands in work at the moment of the decision leave no task in a daemon that ends. For Windows the code was only checked by the compiler"
     ]
   }
 ]
