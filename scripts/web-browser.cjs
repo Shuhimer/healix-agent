@@ -296,6 +296,7 @@ async function exercise() {
             const fault = window.submitFault;
             window.submitFault = "";
             if (fault === "accepted") {
+              window.unacknowledged = this;
               this.discard = JSON.parse(data).id;
               window.expectedReceipt = "tsk_" + params.request_id.replace(/^req_/, "");
             }
@@ -509,8 +510,15 @@ async function exercise() {
     assert.ok(await page.locator("#notice").isVisible());
     const prior = await page.evaluate(() => (window.submitFault = "accepted", window.subscriptions));
     await send(prompt);
-    await page.waitForFunction(n => window.subscriptions > n, prior);
+    // Another tab may still be subscribing after the previous disconnect.
+    // Require the connection that lost the receipt to have been replaced.
+    await page.waitForFunction(n =>
+      window.unacknowledged?.readyState === WebSocket.CLOSED &&
+      window.connection !== window.unacknowledged &&
+      window.connection.readyState === WebSocket.OPEN &&
+      window.connection.subscriptions.size > 0 && window.subscriptions > n, prior);
     await ready();
+    await page.waitForFunction(() => window.receipts.includes(window.expectedReceipt));
     assert.ok(await page.evaluate(() => window.receipts.includes(window.expectedReceipt)), "missing read-only receipt check");
     await page.waitForFunction(() => !document.querySelector("#prompt").value);
     assert.equal(await page.evaluate(() => window.submits), initial + 3);
