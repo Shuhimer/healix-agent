@@ -81,6 +81,7 @@ export interface TaskResultPage {
 }
 
 export interface CreateSession {
+  require_model?: boolean;
   request_id?: string | null;
   name?: string | null;
   description?: string;

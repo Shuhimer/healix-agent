@@ -169,6 +169,18 @@ impl ModelRouter {
         problems
     }
 
+    /// Check the route without sending a request. A valid fallback can
+    /// still serve a resolved model whose primary adapter cannot start.
+    pub fn ready_for(&self, model: Option<&str>, task: &str) -> bool {
+        let Ok(first) = self.resolve_for(model, task) else { return false };
+        let mut ready = self.client(&first.provider).is_ok();
+        for fallback in &self.setup().model.fallback {
+            let Ok(other) = self.parse(fallback) else { return false };
+            ready = ready || self.client(&other.provider).is_ok();
+        }
+        ready
+    }
+
     pub fn configured(&self) -> bool {
         self.resolve("default").is_ok()
     }

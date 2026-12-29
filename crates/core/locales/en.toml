@@ -2719,3 +2719,8 @@
 "help.Match a session directory" = "Match a session directory"
 "help.Only work in progress or waiting for input or approval" = "Only work in progress or waiting for input or approval"
 "e.session_cursor" = "The session history cursor is invalid."
+"help.Check readiness for a specific use" = "Check readiness for a specific use"
+"doctor.check.coding" = "coding model"
+"doctor.coding_ready" = "The configured coding route can load locally."
+"doctor.coding_required" = "No usable model for this session. Check the model and key on this host or run `{program} init`."
+"doctor.web_required" = "The daemon web listener is off or failed. Check `{program} daemon status` and the web settings."

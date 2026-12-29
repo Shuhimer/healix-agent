@@ -223,8 +223,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Some(Cmd::Daemon { cmd }) => daemon::command(&app, cmd).await,
         Some(Cmd::Init(i)) => init::run(&app, i).await,
         Some(Cmd::Config { cmd }) => local::config(&app, cmd),
-        Some(Cmd::Doctor { online }) => {
-            let r = doctor::check(&app, online).await;
+        Some(Cmd::Doctor { online, purpose }) => {
+            let r = doctor::check_for(&app, online, purpose.as_deref()).await;
             app.say(&r, &doctor::text(&r));
             Ok(if r["ok"] == true { 0 } else { exit::FAILED })
         }

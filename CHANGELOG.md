@@ -10,6 +10,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Search sessions by ID, name or title and filter by directory or activity with
   `session list`. The CLI and SDK can list sessions beyond the first 5,000.
 
+- Check local readiness with `doctor --for coding|daemon|monitoring|web`.
+  A new `run` no longer leaves an empty session when no model is configured.
+
 ### Fixed
 
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK

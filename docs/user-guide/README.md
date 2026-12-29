@@ -10,6 +10,22 @@ matching files. `healix usage`, `/context` and dashboard host details show what
 OpenRouter says a request cost. For other services see
 [cost estimates](configuration.md#cost-estimates) to set your own rates.
 
+## Check readiness
+
+Run `healix doctor --for coding` before scripting a new prompt. It checks
+the local coding profile and loads its model adapter without sending a request.
+Use `--online` only to contact configured services. `--for daemon` and
+`--for monitoring` require a reachable local daemon. Monitoring does not
+require a model or an existing monitor. `--for web` checks the daemon's own
+listener, excluding a separate `healix web` process. These checks also report
+general installation errors. Add `--json` for the requested `for`, `checks`
+and `ok`. A failed check exits with status 1.
+
+When `run` needs a new session, a current server checks its own route first,
+including model overrides. A missing model leaves no empty session. This
+cannot predict provider refusals or connectivity. Older servers may still
+record a failed session. Explicit session creation works without a model.
+
 ## Sessions
 
 Run `healix` in the directory where you want to work. The opening message

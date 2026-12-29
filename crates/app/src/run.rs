@@ -292,7 +292,14 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             Some(s) => {
                 Ok(conn.link.get("session.get", json!({"session": s})).await?["id"].as_str().unwrap_or("").to_string())
             }
-            None => chat::create(conn, &r.new, None).await,
+            None => {
+                let mut params = ops::new_session(&r.new, !matches!(conn.kind, Kind::Remote(_)))?;
+                if conn.link.hello().capabilities.iter().any(|cap| cap == "session.require_model") {
+                    params["require_model"] = json!(true);
+                }
+                let created = conn.link.act("session.create", params).await?;
+                Ok(created["id"].as_str().unwrap_or_default().to_owned())
+            }
         }
     })
     .await?;

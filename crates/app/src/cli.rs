@@ -181,6 +181,9 @@ pub enum Cmd {
     },
     /// Check this installation and its environment
     Doctor {
+        /// Check readiness for a specific use
+        #[arg(long = "for", value_name = "PURPOSE", value_parser = ["coding", "web", "daemon", "monitoring"])]
+        purpose: Option<String>,
         /// Also contact the configured model providers
         #[arg(long)]
         online: bool,

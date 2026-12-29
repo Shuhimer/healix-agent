@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
+    "session.require_model",
     "tasks",
     "task.result",
     "tasks.join",
