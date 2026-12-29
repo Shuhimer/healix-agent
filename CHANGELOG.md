@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
+
 - Open up to eight sessions in the browser, work in two resizable panes, find
   workspace files with `@` and use session and custom commands with `/`.
 
