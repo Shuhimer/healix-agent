@@ -165,7 +165,7 @@ mod tests {
         );
         // What was reported is in dollars and says nothing about euros.
         assert_eq!(show(&[said("a/m", 0), measured("a/e")])[0], "EUR 1.000000 (estimate) · USD 0.000000");
-        assert_eq!(show(&[said("a/m", 0), measured("x")])[0], "USD 0.000000 · No price for 1 requests");
+        assert_eq!(show(&[said("a/m", 0), measured("x")])[0], "USD 0.000000 · Requests without a price: 1");
         assert_eq!(show(&[])[0], "No requests");
     }
 

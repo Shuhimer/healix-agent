@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// A session that is open in this process.
 pub struct Session {
@@ -463,17 +465,70 @@ impl Sessions {
         self.db.tx(|c| Self::count_usage(c, id, model, u, &now()[..10]))
     }
 
-    /// Keep the answer in memory while SQLite is busy. Retry only a refused
-    /// BEGIN IMMEDIATE, never the model request, the statements or COMMIT.
+    /// Count a request on its own from now on: nobody has to wait, and who
+    /// stops waiting or is dropped loses nothing. A failure is only logged, as
+    /// it says nothing about the answer. The day is that of this call.
+    pub(crate) fn keep_usage(&self, id: &str, model: &str, u: &Usage) -> JoinHandle<()> {
+        self.keep_usage_of(id, model, u, now())
+    }
+    fn keep_usage_of(&self, id: &str, model: &str, u: &Usage, at: String) -> JoinHandle<()> {
+        let (all, id, model, u) = (self.clone(), id.to_string(), model.to_string(), *u);
+        tokio::spawn(async move {
+            if let Err(e) = all.when_free(&id, &model, &u, &at, &CancellationToken::new()).await {
+                let cost = u.cost_picousd.map_or("unknown".into(), |n| format!("{n} picodollars"));
+                tracing::warn!("usage of {model} for {id} is not recorded, cost {cost}: {e:#}");
+            }
+        })
+    }
+
+    /// Wait for them, so that what follows sees the numbers. A stop does not
+    /// wait for a database that is busy.
+    pub(crate) async fn kept(work: Vec<JoinHandle<()>>, cancel: &CancellationToken) {
+        let stopped = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        tokio::select! {
+            biased;
+            _ = futures::future::join_all(work) => {}
+            _ = stopped => {}
+        }
+    }
+
+    /// Count an answer whose result stands whether or not that succeeds.
+    pub async fn count_answer(&self, id: &str, model: &str, u: &Usage, cancel: &CancellationToken) {
+        Self::kept(vec![self.keep_usage(id, model, u)], cancel).await;
+    }
+
+    /// Count the answer of a turn. False if the turn was stopped.
     pub(crate) async fn record_answer_usage(
         &self,
         id: &str,
         model: &str,
         u: &Usage,
-        cancel: &tokio_util::sync::CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<bool> {
-        use healix_storage::rusqlite::{Error, ErrorCode};
         let at = now();
+        let done = self.when_free(id, model, u, &at, cancel).await?;
+        if done.is_none() && u.cost_picousd.is_some() {
+            // What was paid is paid. The turn does not wait for it.
+            drop(self.keep_usage_of(id, model, u, at));
+        }
+        Ok(done.unwrap_or(false))
+    }
+
+    /// Keep it in memory while SQLite is busy. Retry only a refused BEGIN
+    /// IMMEDIATE, never the model request, the statements or COMMIT. `None` if
+    /// it was given up for a stop.
+    async fn when_free(
+        &self,
+        id: &str,
+        model: &str,
+        u: &Usage,
+        at: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<bool>> {
+        use healix_storage::rusqlite::{Error, ErrorCode};
         let until = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut delay = Duration::from_millis(50);
         loop {
@@ -487,7 +542,10 @@ impl Sessions {
                 }
                 Ok(goes_on)
             });
-            let Err(e) = result else { return result };
+            let e = match result {
+                Ok(goes_on) => return Ok(Some(goes_on)),
+                Err(e) => e,
+            };
             if entered || e.downcast_ref::<Error>().and_then(Error::sqlite_error_code) != Some(ErrorCode::DatabaseBusy)
             {
                 return Err(e);
@@ -497,7 +555,7 @@ impl Sessions {
             }
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok(false),
+                _ = cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep(delay) => {}
             }
             if tokio::time::Instant::now() >= until {
@@ -901,7 +959,7 @@ mod tests {
     async fn a_stop_does_not_undo_what_an_answer_cost() {
         let s = sessions();
         let id = s.create("chat", Path::new("/"), Profile::Supervised, None).unwrap().id;
-        let stop = tokio_util::sync::CancellationToken::new();
+        let stop = CancellationToken::new();
         stop.cancel();
         let count = || s.db.count("SELECT sum(requests*1000+reported_picousd) FROM usage_daily", []).unwrap();
         let mut u = Usage { input: 10, output: 5, ..Default::default() };
@@ -910,6 +968,38 @@ mod tests {
         u.cost_picousd = Some(9);
         assert!(!s.record_answer_usage(&id, "p/m", &u, &stop).await.unwrap(), "the turn ends all the same");
         assert_eq!(count(), 1009);
+
+        // The day is the one on which it was priced, however long it waits.
+        s.keep_usage_of(&id, "p/late", &u, "2026-01-31T23:59:59.999Z".into()).await.unwrap();
+        let day = s.db.row("SELECT day FROM usage_daily WHERE model='p/late'", []).unwrap().unwrap();
+        assert_eq!(day["day"], "2026-01-31");
+    }
+
+    /// Stopped while another program writes: the turn ends, the amount follows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_database_does_not_lose_an_amount() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let s = Sessions { db: Db::open(&path).unwrap() };
+        s.db.with(|c| c.busy_timeout(Duration::from_millis(25))).unwrap();
+        let id = s.create("chat", dir.path(), Profile::Supervised, None).unwrap().id;
+        let other = healix_storage::rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let u = Usage { input: 10, output: 5, cost_picousd: Some(9), ..Default::default() };
+        let count = || s.db.count("SELECT sum(reported_picousd) FROM usage_daily", []).unwrap();
+        assert!(!s.record_answer_usage(&id, "p/m", &u, &stop).await.unwrap());
+        s.count_answer(&id, "p/m", &u, &stop).await;
+        assert_eq!(count(), 0);
+        other.execute_batch("ROLLBACK").unwrap();
+        for _ in 0..400 {
+            if count() == 18 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("never recorded: {}", count());
     }
 
     /// Exercise the real append and read paths, including JSON conversion.

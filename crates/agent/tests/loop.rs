@@ -1067,3 +1067,77 @@ async fn titles_and_summaries_count_what_they_cost() {
     context::compact(&e.rt, &s, "default", Some(""), &CancellationToken::new()).await.unwrap().unwrap();
     assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 3, 3, 21, 0)]);
 }
+
+/// Wait for what is written beside the caller.
+async fn paid_soon(e: &Env, id: &str, want: &[(String, i64, i64, i64, i64)]) {
+    for _ in 0..200 {
+        if paid(e, id) == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{:?} and not {want:?}", paid(e, id));
+}
+
+/// A title has a minute, a report a minute and a half, and a session that
+/// another process took over is dropped at once.
+#[tokio::test]
+async fn who_gives_up_waiting_has_still_paid() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    // After the first attempt comes a pause of 30 seconds.
+    let e = env(json!([{"error": "rate_limit", "retry_after_secs": 30, "usage": usage}]), Approval::Deny);
+    let titled = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.sessions.append(&titled.id, &Message::user("go")).unwrap();
+    let (never, short) = (CancellationToken::new(), Duration::from_millis(300));
+    let r = tokio::time::timeout(short, title::refresh(&e.rt, &titled.id, &never)).await;
+    assert!(r.is_err(), "it still waits");
+    let once = [("mock/m".to_string(), 1, 1, 7, 0)];
+    paid_soon(&e, &titled.id, &once).await;
+
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    let (rt, t, ui) = (e.rt.clone(), s.clone(), e.ui.clone());
+    let turn = tokio::spawn(async move { rt.run_turn(&t, "go", ui, &CancellationToken::new()).await.map(|_| ()) });
+    tokio::time::sleep(short).await;
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+    paid_soon(&e, &s.id, &once).await;
+}
+
+#[tokio::test]
+async fn an_amount_that_cannot_be_recorded_changes_no_result() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    let script = json!([
+        {"system": "You name conversations", "error": "rate_limit", "error_times": 1, "text": "A title", "usage": usage},
+        {"error": "auth", "usage": usage}
+    ]);
+    let e = env(script, Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    for n in 0..12 {
+        e.rt.sessions.append(&s.id, &Message::user(format!("go {n}"))).unwrap();
+        e.rt.sessions.append(&s.id, &Message::assistant("answer")).unwrap();
+    }
+    e.rt.db.exec("ALTER TABLE usage_daily RENAME TO away", []).unwrap();
+    let c = CancellationToken::new();
+    assert!(title::refresh(&e.rt, &s.id, &c).await.unwrap());
+    assert_eq!(e.rt.sessions.get(&s.id).unwrap().title, "A title");
+    // No model answers, so the summary is an excerpt as always.
+    context::compact(&e.rt, &s, "default", Some(""), &c).await.unwrap().unwrap();
+    // What the turn fails with is what the service said.
+    let r = e.rt.run_turn(&s, "go", e.ui.clone(), &c).await;
+    assert!(format!("{:#}", r.unwrap_err()).contains("simulated"));
+}
+
+#[tokio::test]
+async fn attempts_that_were_paid_use_up_the_budget_of_a_session() {
+    for (cost, want) in [(json!(7), StopKind::TokenBudget), (Value::Null, StopKind::Completed)] {
+        let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": cost});
+        let e = env(json!([{"error": "auth", "error_times": 1, "text": "ok", "usage": usage}]), Approval::Deny);
+        let id = e.rt.create_session("chat", &e.ws()).unwrap().id.clone();
+        let mut settings = e.rt.sessions.get(&id).unwrap().settings;
+        settings.token_budget = Some(15);
+        e.rt.sessions.update_settings(&id, &settings).unwrap();
+        let s = e.rt.open(&e.rt.sessions.get(&id).unwrap()).unwrap();
+        assert!(e.rt.run_turn(&s, "go", e.ui.clone(), &CancellationToken::new()).await.is_err());
+        assert_eq!(e.turn(&s, "again").await.stop, want);
+    }
+}

@@ -55,9 +55,19 @@ in `healix.estimated_cost_usd`. Very small amounts get more decimals, so that no
 | Attempt that failed without an amount | not counted, as before; there is nothing to go by |
 | Stopped before the amount came, which is the last thing in a stream | not counted. OpenRouter ends the charge at once only for [some makers](https://openrouter.ai/docs/api_reference/streaming) |
 | Stopped after it came | counted, although the answer is dropped |
-| Answer without usage | "without complete usage", as before |
+| Answer without usage | named as incomplete usage, as before |
 | Text of a report by a model | counted in `healix usage` from now on, under no session |
 | Trial request of the setup (`healix init`, `/login`) | not counted: there may be no database yet |
+
+**Recorded as soon as it is known.** An attempt that failed is written at once, on the day on which it was priced, by a piece of work of its own
+and not after all repetitions. A title and a report have a time limit, and a session that another process takes over is dropped; what
+was priced until then is recorded all the same. The same work goes on when a person stops a turn while the database is busy.
+
+**A record that fails changes no result.** For attempts that failed, summaries, titles and reports it is only logged, with the
+amount. The answer of a turn is as before: it waits for a busy database and fails with it, because the budget of the session rests on it.
+
+**Paid attempts use up `token_budget`.** Tokens of an attempt that failed but was priced count towards the budget of the session. It is
+there to limit what is spent, and these were. Attempts without an amount do not count, as before.
 
 ## Not chosen
 
@@ -75,7 +85,8 @@ Dollars as floating point in the database: sums would depend on the order.
 The sum is what services said about requests that were recorded. It is not the bill: stopped requests, fees for buying credit and other programs
 with the same key are missing.
 
-If another program keeps the database busy for longer than its limit while a person stops the turn, the amount of that answer is lost.
+What is still lost: the attempt in flight when its caller gives up or is dropped, as its stream has not ended; an answer of a turn that waits for
+a busy database while its session is taken over; what waits for a busy database longer than 40 seconds or when the program ends.
 
 A program before 0.1.7 with a newer daemon shows the right sum under its title "Estimated cost". A newer program with an older daemon
 marks everything as an estimate, which it is.

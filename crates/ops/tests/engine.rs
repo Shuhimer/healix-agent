@@ -2090,4 +2090,8 @@ async fn a_report_that_a_model_writes_counts_as_usage() {
     let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
     assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
     assert_eq!(r.count("SELECT reported_picousd FROM usage_daily WHERE session_id='reports' AND requests=1"), 7);
+    // The finished text stays, also if that cannot be recorded.
+    r.ops.rt.db.exec("ALTER TABLE usage_daily RENAME COLUMN reported TO away", []).unwrap();
+    let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
+    assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
 }

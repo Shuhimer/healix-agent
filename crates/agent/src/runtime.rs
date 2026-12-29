@@ -233,7 +233,8 @@ impl Runtime {
 
     /// Ask a model on behalf of a session, or of `owner` where there is none.
     /// Attempts that brought no answer are counted here if the service said
-    /// what they cost. The answer itself is counted by who asked.
+    /// what they cost, each as soon as it is known: who asks may give up during
+    /// the pauses between them. The answer itself is counted by who asked.
     pub async fn ask_model(
         &self,
         owner: &str,
@@ -241,20 +242,19 @@ impl Runtime {
         req: ChatRequest,
         sink: Sink<'_>,
         cancel: &CancellationToken,
-    ) -> Result<Result<ChatResponse, ProviderError>> {
+    ) -> Result<ChatResponse, ProviderError> {
         let billed = Mutex::new(vec![]);
-        // A sink must not block, so they are written afterwards.
+        // A sink must not block, so they are written beside it.
         let own = |e: StreamEvent| match e {
             StreamEvent::Billed { model, usage } => {
-                billed.lock().unwrap_or_else(|e| e.into_inner()).push((model, usage));
+                let work = self.sessions.keep_usage(owner, &model, &usage);
+                billed.lock().unwrap_or_else(|e| e.into_inner()).push(work);
             }
             e => sink(e),
         };
         let r = self.router.chat(task, req, &own, cancel).await;
-        for (model, usage) in billed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            self.sessions.record_answer_usage(owner, &model, &usage, cancel).await?;
-        }
-        Ok(r)
+        Sessions::kept(billed.into_inner().unwrap_or_else(|e| e.into_inner()), cancel).await;
+        r
     }
 
     /// Apply the operator's execution limits to a command.
@@ -576,7 +576,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let mut resp = match self.ask_model(&s.id, task, req, &sink, cancel).await? {
+            let mut resp = match self.ask_model(&s.id, task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => {
                     // The person has seen it and may speak of it.
