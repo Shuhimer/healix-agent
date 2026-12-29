@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-29
+
 ### Added
 
 - Review temporary auto-approval for ordinary source edits and selected isolated
