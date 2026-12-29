@@ -231,7 +231,7 @@ impl Acc {
                     self.stop = Some(s.into());
                 }
             }
-            "message_stop" => self.done = true,
+            "message_stop" => self.done = self.stop.is_some(),
             "error" => {
                 let msg = v["error"]["message"].as_str().unwrap_or("stream error").to_string();
                 return Err(ProviderError::Unavailable(healix_core::redact::redact(&msg).into()));
@@ -335,7 +335,7 @@ impl Provider for Anthropic {
             sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
                 let v = serde_json::from_str(data).map_err(bad)?;
                 acc.apply(&v, sink)?;
-                Ok(sse::delivers(&v))
+                Ok(if v["type"] == "message_stop" { sse::Step::Done } else { sse::step(&v) })
             })
             .await?;
         } else {

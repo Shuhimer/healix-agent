@@ -9,6 +9,18 @@ use tokio_util::sync::CancellationToken;
 /// Largest accepted single event, a guard against endless lines.
 const MAX_EVENT: usize = 16 * 1024 * 1024;
 
+/// The adapter knows which event ends its protocol. An end still needs
+/// validation by the adapter before it can yield an answer.
+pub enum Step {
+    Idle,
+    Progress,
+    Done,
+}
+
+pub fn step(v: &Value) -> Step {
+    if delivers(v) { Step::Progress } else { Step::Idle }
+}
+
 /// Incremental parser. Works on bytes because a multi-byte character may be
 /// split between network chunks.
 #[derive(Default)]
@@ -19,7 +31,8 @@ pub struct Parser {
 
 impl Parser {
     /// Feed bytes and call `f` for the data of every completed event.
-    pub fn push<E>(&mut self, bytes: &[u8], mut f: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    pub fn push<E>(&mut self, bytes: &[u8], mut f: impl FnMut(&str) -> Result<Step, E>) -> Result<Step, E> {
+        let mut step = Step::Idle;
         for &b in bytes {
             if b != b'\n' {
                 self.line.push(b);
@@ -30,7 +43,11 @@ impl Parser {
             if line.is_empty() {
                 if !self.data.is_empty() {
                     let d = std::mem::take(&mut self.data);
-                    f(&d)?;
+                    match f(&d)? {
+                        Step::Done => return Ok(Step::Done),
+                        Step::Progress => step = Step::Progress,
+                        Step::Idle => {}
+                    }
                 }
             } else if let Some(d) = line.strip_prefix(b"data:") {
                 if !self.data.is_empty() {
@@ -39,11 +56,11 @@ impl Parser {
                 self.data.push_str(&String::from_utf8_lossy(d.strip_prefix(b" ").unwrap_or(d)));
             }
         }
-        Ok(())
+        Ok(step)
     }
 
     /// Deliver a final event that was not followed by a blank line.
-    pub fn finish<E>(&mut self, mut f: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    pub fn finish<E>(&mut self, mut f: impl FnMut(&str) -> Result<Step, E>) -> Result<Step, E> {
         self.push(b"\n\n", &mut f)
     }
 
@@ -90,13 +107,13 @@ async fn within<T>(until: Instant, cancel: &CancellationToken, f: impl Future<Ou
 
 /// Read an event stream to its end. It may take any time as long as it
 /// delivers: `idle` limits the silence, and `limit` the time in which only
-/// signs of life come. `f` says whether an event had a part of the answer.
+/// signs of life come. The last event can arrive well before HTTP EOF.
 pub async fn read(
     resp: reqwest::Response,
     idle: Duration,
     limit: Duration,
     cancel: &CancellationToken,
-    mut f: impl FnMut(&str) -> Result<bool, ProviderError>,
+    mut f: impl FnMut(&str) -> Result<Step, ProviderError>,
 ) -> Result<(), ProviderError> {
     let mut body = resp.bytes_stream();
     let mut p = Parser::default();
@@ -108,14 +125,13 @@ pub async fn read(
         };
         match next {
             Err(_) => return Err(ProviderError::Timeout(format!("no data for {}s", idle.as_secs()))),
-            Ok(None) => return p.finish(|d| f(d).map(drop)),
+            Ok(None) => return p.finish(f).map(drop),
             Ok(Some(Err(e))) => return Err(ProviderError::from_reqwest(e)),
-            Ok(Some(Ok(b))) => p.push(&b, |d| {
-                if f(d)? {
-                    told = Instant::now();
-                }
-                Ok(())
-            })?,
+            Ok(Some(Ok(b))) => match p.push(&b, &mut f)? {
+                Step::Done => return Ok(()),
+                Step::Progress => told = Instant::now(),
+                Step::Idle => {}
+            },
         }
         if told.elapsed() > limit {
             return Err(ProviderError::Timeout(format!("only signs of life for {}s", limit.as_secs())));
@@ -192,9 +208,9 @@ mod tests {
         for size in [1, 2, 3, 7, 100] {
             let mut got = vec![];
             let mut p = Parser::default();
-            let mut f = |s: &str| -> Result<(), ()> {
+            let mut f = |s: &str| -> Result<Step, ()> {
                 got.push(s.to_string());
-                Ok(())
+                Ok(Step::Progress)
             };
             for c in src.chunks(size) {
                 p.push(c, &mut f).unwrap();
