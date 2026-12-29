@@ -74,8 +74,25 @@ pub(crate) fn load(app: &App, session: &str) -> Result<(Vec<Text>, usize)> {
 // Lock a stable sibling so replacement cannot strand another writer on an
 // unlinked inode. Contention must never indefinitely hold up a prompt.
 fn writer(app: &App) -> Result<File> {
-    let mut file = private_log(&app.paths.data_dir, "history.lock".as_ref(), true)?;
+    // Serialize first opens within one client. Other processes still
+    // coordinate through the file lock, including after replacement.
+    static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let start = Instant::now();
+    let budget = Duration::from_secs(1);
+    let mut file = {
+        use std::sync::TryLockError;
+        let _opening = loop {
+            match OPEN.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if start.elapsed() < budget => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into()),
+            }
+        };
+        private_log(&app.paths.data_dir, "history.lock".as_ref(), true)?
+    };
     loop {
         match file.try_lock() {
             Ok(()) => {
@@ -85,7 +102,7 @@ fn writer(app: &App) -> Result<File> {
                 }
                 return Ok(file);
             }
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < budget => {
                 std::thread::sleep(Duration::from_millis(2))
             }
             Err(e) => return Err(e.into()),
