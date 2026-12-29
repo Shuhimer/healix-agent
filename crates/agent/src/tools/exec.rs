@@ -192,30 +192,38 @@ fn on_windows(c: &ToolCtx, a: &Value, read: &Script, n: &Named, caller: Caller, 
         let program = || known && of_git(&words[0].text);
         let mut allowed = None;
         match act {
-            Some(does @ (Does::MakesDirectories | Does::MakesEmptyFiles)) => {
-                let what = if *does == Does::MakesDirectories { "makes directories" } else { "makes empty files" };
-                let mut places = n.makes.iter().filter(|m| m.0 == i).map(|m| &m.1).peekable();
-                if places.peek().is_some() && places.all(direct) && program() {
+            Some(act) if act.does != Does::RemovesFiles => {
+                let directories = act.does == Does::MakesDirectories;
+                let what = if directories { "makes directories" } else { "makes empty files" };
+                if act.files.iter().all(|f| !f.is_empty() && f.iter().all(direct)) && program() {
                     out.makes.insert(i);
                     allowed = Some((Risk::R2, format!("{}: {what}", words[0].text)));
                 }
-                order &= *does == Does::MakesDirectories && allowed.is_some();
+                order &= directories && allowed.is_some();
             }
-            Some(Does::RemovesFiles) if order => {
+            Some(act) if order => {
+                // Of a file that is its own, whether it is there.
                 let fits = |p: &PathBuf| {
                     let place = made::place(p).filter(|q| q.starts_with(&real) && direct(p))?;
                     let small = || place.symlink_metadata().is_ok_and(|m| m.len() <= crate::undo::MAX_FILE as u64);
-                    let fits = match made.now(&place) {
-                        Now::Absent => true,
-                        Now::Ours => small(),
-                        Now::Other => false,
-                    };
-                    fits.then_some(place)
+                    match made.now(&place) {
+                        Now::Absent => Some((place, false)),
+                        Now::Ours => small().then_some((place, true)),
+                        Now::Other => None,
+                    }
                 };
-                let files = n.alters.iter().filter(|f| f.0 == i).map(|f| fits(&f.1));
-                match files.collect::<Option<Vec<_>>>() {
-                    Some(f) if !f.is_empty() && !read.piped.contains(&i) && program() => {
-                        out.files.extend(f.into_iter().map(|p| (p, false)));
+                // That nothing is there says only after a `cd` that it leads
+                // elsewhere than was thought. So the file has to be found.
+                let moved = act.from.len() > 1;
+                let here = act.from.iter().all(|d| d.is_dir() && direct(d));
+                let known = |f: &Vec<PathBuf>| {
+                    let f = f.iter().map(fits).collect::<Option<Vec<_>>>()?;
+                    (if moved { f.iter().any(|f| f.1) } else { !f.is_empty() }).then_some(f)
+                };
+                let files = act.files.iter().map(known).collect::<Option<Vec<_>>>();
+                match files.filter(|_| here && !read.piped.contains(&i)) {
+                    Some(f) if program() => {
+                        out.files.extend(f.into_iter().flatten().map(|f| (f.0, false)));
                         allowed = Some(own(&words[0].text));
                     }
                     _ => still = false,
@@ -232,7 +240,7 @@ fn on_windows(c: &ToolCtx, a: &Value, read: &Script, n: &Named, caller: Caller, 
     }
     if out.files.len() > MAX_OWN {
         out.files.clear();
-        out.commands.retain(|i, _| n.acts.get(i) != Some(&Does::RemovesFiles));
+        out.commands.retain(|i, _| n.acts.get(i).is_none_or(|a| a.does != Does::RemovesFiles));
     }
     out
 }
@@ -399,7 +407,16 @@ fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     }
     let v = with_env(a, with_input(a, &read, v));
     let x = assess(c, &read, v, script.replace('\n', "; "), (n, mine), scope, analyzed && !has_env(a));
-    Assessment { commands, script: Some(script.into()), ..x }
+    let shown = |c: &Vec<Word>| {
+        let words =
+            c.iter().enumerate().map(|(i, w)| if i == 0 { &w.text } else { w.typed.as_ref().unwrap_or(&w.text) });
+        words.cloned().collect()
+    };
+    let typed = match read.kind {
+        Some(ShellKind::Cmd) if read.commands.len() == commands.len() => read.commands.iter().map(shown).collect(),
+        _ => vec![],
+    };
+    Assessment { commands, typed, script: Some(script.into()), ..x }
 }
 
 fn render(o: &ExecOutput) -> ToolOutput {

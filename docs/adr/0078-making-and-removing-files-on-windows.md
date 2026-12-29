@@ -56,6 +56,14 @@ place of a cloud service. That holds also for one that leads to nothing or back 
 protected names, and names that exist are resolved to what the disk calls them. The directory where the command runs, by `cwd`
 or `cd`, has to be plain too.
 
+A file is always looked for under the name that was written. `cmd` does not care about capitals and rules for it are compared in small
+letters, but a name in small letters can be another file: the sign for ohm (U+2126) becomes the letter omega, that for kelvin a `k`, and a
+directory can be set to tell `Docs` from `docs`. For the same reason a path that spells the workspace in another way counts as inside only if
+the disk says that it is the same directory.
+
+After a `cd` a file is removed only if it is found and is the session's, and only if each directory that the line may be in exists. Where
+nothing was found under the name, the line could be somewhere else than was thought. Without a `cd`, removing what is not there stays harmless.
+
 For programs of Git a name also asks if `name.exe` or `name.lnk` stands there, because MSYS takes these for `name`.
 
 ### Who made a file
@@ -80,6 +88,9 @@ seems older than the command that made it, and asks.
 - What ADR 73 cannot tell cannot be told here either: a person who makes a file while a command runs.
 - What was looked at can change before the command runs. A file that goes is compared once more; a directory that
   becomes a junction in that moment is not seen, as with links on Unix.
+- `/undo` writes the content into a new file. That has the permissions of its directory and the time of now: what was set for the file
+  itself is not kept, such as hidden, read-only, an own access list or another owner. `del /f` and `Remove-Item -Force` remove such files too.
+- A line with more than one `cd` in a row usually asks before it removes something, since any of them can fail.
 - A file that another program holds open stays, and the command says so. Its content was kept, and nothing is recorded as gone.
 
 ## What this rests on

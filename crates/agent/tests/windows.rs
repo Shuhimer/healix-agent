@@ -13,6 +13,7 @@ use healix_platform::shell::of_git;
 use healix_providers::Message;
 use healix_storage::Db;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,9 +68,16 @@ fn work() -> Work {
     Work { dir, rt, s, turns: 0 }
 }
 
-/// These shells are on every Windows, `pwsh` on most.
+/// Says it past what `cargo test` holds back. In the CI nothing may be left out.
+fn missing(what: &str) {
+    assert!(std::env::var_os("CI").is_none(), "{what} is missing, and in the CI it has to be there");
+    let _ = writeln!(std::io::stderr(), "NOT TRIED: {what} is missing");
+}
+
+/// The first one is on every Windows, `pwsh` on most.
 fn powershells() -> Vec<&'static str> {
-    let found = ["powershell", "pwsh"].into_iter().filter(|s| Shell::select(s).is_ok()).collect::<Vec<_>>();
+    let there = |s: &&str| Shell::select(s).inspect_err(|_| missing(s)).is_ok();
+    let found = ["powershell", "pwsh"].into_iter().filter(there).collect::<Vec<_>>();
     assert!(!found.is_empty(), "there is no PowerShell");
     found
 }
@@ -255,6 +263,21 @@ fn places_that_are_not_certain_ask() {
             assert!(!matches!(d, Decision::Allow), "exec: {p}");
         }
     }
+    // One letter is a drive, for Windows as for us, and never the workspace.
+    for p in ["a:more", "a:", r"a:sub\x", r"q:\x"] {
+        let d = w.decide("write", json!({"path": p, "content": "x"}));
+        assert!(!matches!(d, Decision::Allow), "write: {p}");
+        for shell in &shells {
+            for l in [format!("cd {p} & mkdir a"), format!("cd {p}; mkdir a"), format!("del {p}"), format!("mkdir {p}")]
+            {
+                assert!(!matches!(w.line(shell, &l), Decision::Allow), "{shell}: {l}");
+            }
+            let d = w.decide("shell", json!({"command": "mkdir a", "shell": shell, "cwd": p}));
+            assert!(!matches!(d, Decision::Allow), "{shell}: cwd {p}");
+        }
+        let d = w.decide("exec", json!({"program": "mkdir", "args": ["a"], "cwd": p}));
+        assert!(!matches!(d, Decision::Allow), "exec: cwd {p}");
+    }
     for shell in &shells {
         assert_eq!(w.line(shell, &format!(r"mkdir {real}\a")), Decision::Allow, "{shell}: {real}");
         for l in ["cd out; mkdir a", "cd out & mkdir a", "cd .. ; mkdir a", "cd C: & mkdir a"] {
@@ -365,7 +388,10 @@ async fn a_file_that_somebody_changed_or_replaced_since_asks() {
     // It has another name now, by which it stays.
     std::fs::hard_link(w.ws().join("d"), w.ws().join("other")).unwrap();
     // What stands beside the content is not kept.
-    std::fs::write(w.ws().join("e:more"), "x").unwrap();
+    // `join("e:more")` would be a file on the drive E.
+    let mut stream = w.ws().join("e").into_os_string();
+    stream.push(":more");
+    std::fs::write(stream, "x").unwrap();
     for n in ["a", "b", "c", "d", "e"] {
         assert_eq!(w.shell("cmd", &[&format!("del {n}")]).await.len(), 1, "{n}");
         assert!(w.has(n), "{n}");
@@ -411,17 +437,178 @@ async fn a_name_that_is_used_again_at_once_never_counts_as_older_work() {
     assert_eq!(w.has("a"), inherits);
 }
 
-/// If they are those of Git. Others ask, whatever they are.
+/// These are not the letters that they look like, or become, in small ones: the
+/// signs for ohm, kelvin and angstrom, the large sharp s, and I with a dot.
+const SIGNS: [&str; 5] = ["\u{2126}", "\u{212a}", "\u{212b}", "\u{1e9e}", "\u{130}"];
+
+/// A file of the person is in a directory whose name another reading of the
+/// line would not find, and so would take for absent.
 #[tokio::test]
-async fn programs_of_git_are_judged_like_elsewhere() {
+async fn a_line_goes_to_the_directory_that_it_names() {
     let mut w = work();
-    let exec = |p: &str, a: &[&str]| ("exec", json!({"program": p, "args": a}));
-    if of_git("mkdir").is_none() || of_git("touch").is_none() || of_git("rm").is_none() {
-        for call in [exec("mkdir", &["a"]), exec("touch", &["a"]), exec("rm", &["mine.txt"])] {
-            assert!(!matches!(w.decide(call.0, call.1), Decision::Allow));
+    let outside = w.dir.path().join("outside");
+    std::fs::write(outside.join("notes.txt"), "outside").unwrap();
+    let mut lines = vec![];
+    let mut all = vec![("cmd", "&", "del")];
+    all.extend(powershells().into_iter().map(|s| (s, ";", "Remove-Item")));
+    for sign in SIGNS {
+        std::fs::create_dir(w.ws().join(sign)).unwrap();
+        w.write(&format!("{sign}/notes.txt"), "of the person");
+        w.link(&format!("to{sign}"), &outside);
+        for (shell, and, del) in &all {
+            for dir in [sign.to_string(), format!("to{sign}")] {
+                lines.push((*shell, format!("cd {dir} {and} {del} notes.txt")));
+                lines.push((*shell, format!(r"{del} {dir}\notes.txt")));
+                let go = if *shell == "cmd" { "cd /d" } else { "Set-Location -LiteralPath" };
+                lines.push((*shell, format!("{go} {dir} {and} {del} notes.txt")));
+            }
+            // It leads outside.
+            for l in [format!("cd to{sign} {and} mkdir a"), format!(r"mkdir to{sign}\a")] {
+                assert!(!matches!(w.line(shell, &l), Decision::Allow), "{shell}: {l}");
+            }
+            let l = format!("cd {sign} {and} mkdir a");
+            assert_eq!(w.line(shell, &l), Decision::Allow, "{shell}: {l}");
         }
+    }
+    for (shell, l) in lines {
+        assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}: {:?}", w.said().last());
+    }
+    assert!(SIGNS.iter().all(|s| w.has(&format!("{s}/notes.txt"))) && outside.join("notes.txt").exists());
+}
+
+/// Nothing being there says nothing then: it may be elsewhere.
+#[tokio::test]
+async fn after_going_elsewhere_a_file_has_to_be_found() {
+    let mut w = work();
+    w.write("sub/notes.txt", "of the person");
+    let mut all = vec![("cmd", "&", "del")];
+    all.extend(powershells().into_iter().map(|s| (s, ";", "Remove-Item")));
+    for (shell, and, del) in all {
+        for l in [
+            format!("cd sub {and} {del} never.txt"),
+            format!("cd never {and} {del} never.txt"),
+            format!("cd sub {and} {del} notes.txt"),
+            format!("mkdir new {and} cd new {and} {del} never.txt"),
+        ] {
+            assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}");
+        }
+        w.make(&[r"sub\own.txt"]).await;
+        // One that is known does not speak for another one.
+        let l = format!("cd sub {and} {del} own.txt {and} {del} never.txt");
+        assert_eq!(w.shell(shell, &[&l]).await.len(), 1, "{shell}: {l}");
+        let l = format!("cd sub {and} {del} own.txt");
+        let asked = w.shell(shell, &[&l]).await;
+        assert!(asked.is_empty(), "{shell}: {asked:?}");
+        assert!(!w.has("sub/own.txt"), "{shell}: {:?}", w.said());
+    }
+    let numbers = powershells().into_iter().flat_map(|s| ["cd 0x10; mkdir a", "sl 1.0; mkdir a"].map(|l| (s, l)));
+    for (shell, l) in numbers {
+        assert!(!matches!(w.line(shell, l), Decision::Allow), "{shell}: {l}");
+    }
+    assert!(w.has("sub/notes.txt"));
+}
+
+/// `work` is not `worK` with the sign for kelvin.
+#[test]
+fn another_name_is_not_the_workspace() {
+    let mut w = work();
+    let top = w.dir.path().canonicalize().unwrap();
+    let top = PathBuf::from(top.to_str().unwrap().trim_start_matches(r"\\?\"));
+    std::fs::create_dir(top.join("work")).unwrap();
+    w.s = w.rt.create_session("chat", &top.join("work")).unwrap();
+    let mut all = powershells();
+    all.push("cmd");
+    let top = top.display();
+    for made in [false, true] {
+        if made {
+            std::fs::create_dir(format!("{top}\\wor\u{212a}")).unwrap();
+        }
+        for shell in &all {
+            for name in ["work", "WORK"] {
+                assert_eq!(w.line(shell, &format!(r"mkdir {top}\{name}\a")), Decision::Allow, "{shell}: {name}");
+            }
+            for l in [format!("mkdir {top}\\wor\u{212a}\\a"), format!("del {top}\\wor\u{212a}\\a")] {
+                assert!(!matches!(w.line(shell, &l), Decision::Allow), "{shell}: {l}");
+            }
+        }
+    }
+}
+
+/// Some directories tell `Docs` from `docs`, such as those that WSL makes.
+#[tokio::test]
+async fn directories_can_tell_capitals_apart() {
+    let mut w = work();
+    let top = w.ws().join("exact");
+    std::fs::create_dir(&top).unwrap();
+    let done = Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(&top).arg("enable").output();
+    std::fs::create_dir(top.join("Docs")).unwrap();
+    if top.join("docs").exists() {
+        // Not every Windows can do this, also in the CI.
+        let _ = writeln!(std::io::stderr(), "NOT TRIED: directories that tell capitals apart: {done:?}");
         return;
     }
+    w.write("exact/Docs/notes.txt", "of the person");
+    for l in [r"cd exact\Docs & del notes.txt", r"del exact\Docs\notes.txt"] {
+        assert_eq!(w.shell("cmd", &[l]).await.len(), 1, "{l}");
+    }
+    assert!(w.has("exact/Docs/notes.txt"));
+    // Such a directory beside the workspace is another one.
+    std::fs::create_dir(top.join("work")).unwrap();
+    std::fs::create_dir(top.join("Work")).unwrap();
+    let at = top.canonicalize().unwrap();
+    let at = at.to_str().unwrap().trim_start_matches(r"\\?\").to_string();
+    w.s = w.rt.create_session("chat", &top.join("work")).unwrap();
+    assert_eq!(w.line("cmd", &format!(r"mkdir {at}\work\a")), Decision::Allow);
+    for name in ["Work", "WORK"] {
+        assert!(!matches!(w.line("cmd", &format!(r"mkdir {at}\{name}\a")), Decision::Allow), "{name}");
+    }
+}
+
+/// Where `git` says that its own programs are, or where it is installed.
+fn programs_of_git() -> Option<PathBuf> {
+    let said = Command::new("git").arg("--exec-path").output().ok();
+    let said = said.map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    // <Git>/mingw64/libexec/git-core
+    let root = said.and_then(|p| p.ancestors().nth(3).map(Path::to_path_buf));
+    let usual = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Git"));
+    let found = root.into_iter().chain(usual).map(|r| r.join("usr").join("bin"));
+    // As HEALIX looks for them, with the signs of this system.
+    found.map(|d| d.components().collect()).find(|d: &PathBuf| d.join("rm.exe").is_file())
+}
+
+/// Others ask, whatever they are.
+#[test]
+fn a_program_that_is_not_of_git_asks() {
+    let w = work();
+    for (p, a) in [("mkdir", "a"), ("touch", "a"), ("rm", "mine.txt")] {
+        let d = w.decide("exec", json!({"program": w.ws().join(format!("{p}.exe")), "args": [a]}));
+        assert!(!matches!(d, Decision::Allow), "{p}");
+        if of_git(p).is_none() {
+            assert!(!matches!(w.decide("exec", json!({"program": p, "args": [a]})), Decision::Allow), "{p}");
+        }
+    }
+}
+
+/// If they are those of Git.
+#[tokio::test]
+async fn programs_of_git_are_judged_like_elsewhere() {
+    // `PATH` is only changed for another process, since other tests use it too.
+    const AGAIN: &str = "HEALIX_TEST_WITH_GIT";
+    let there = || ["mkdir", "touch", "rm"].iter().all(|p| of_git(p).is_some());
+    if !there() && std::env::var_os(AGAIN).is_none() {
+        let Some(dir) = programs_of_git() else { return missing("mkdir.exe, touch.exe and rm.exe of Git") };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap();
+        let name = "programs_of_git_are_judged_like_elsewhere";
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        let out = again.args([name, "--exact"]).env("PATH", path).env(AGAIN, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    assert!(there(), "found, but not taken for those of Git");
+    let mut w = work();
+    let exec = |p: &str, a: &[&str]| ("exec", json!({"program": p, "args": a}));
     let asked = w
         .calls(&[
             exec("mkdir", &["-p", "a/b"]),

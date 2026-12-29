@@ -293,7 +293,10 @@ mod tests {
             assert!(mark(&p).is_some() && before_it_goes(&p).is_none(), "somebody may be writing");
             drop(open);
             assert!(before_it_goes(&p).is_some());
-            std::fs::write(d.path().join("a:more"), "z").unwrap();
+            // `join("a:more")` would be a file on the drive A.
+            let mut stream = p.clone().into_os_string();
+            stream.push(":more");
+            std::fs::write(stream, "z").unwrap();
             assert!(mark(&p).is_some() && before_it_goes(&p).is_none(), "more than its content");
             std::fs::write(&q, "y").unwrap();
             std::fs::hard_link(&q, d.path().join("c")).unwrap();

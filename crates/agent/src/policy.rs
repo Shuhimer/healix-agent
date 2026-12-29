@@ -69,6 +69,9 @@ pub struct Assessment {
     pub scope: Option<String>,
     /// The single commands of a program or script call, each with its risk.
     pub commands: Vec<(Risk, Vec<String>)>,
+    /// The same commands with the words as they were written, if `commands` has
+    /// them in small letters, as rules for `cmd` do. For finding files.
+    pub typed: Vec<Vec<String>>,
     pub script: Option<String>,
     /// Whether `commands` is certainly all that the call does.
     pub analyzed: bool,
@@ -94,6 +97,15 @@ impl Assessment {
     fn only_writes_files(&self) -> bool {
         !self.writes.is_empty() && !self.elsewhere
     }
+    /// The commands with words that name files as they do in the shell.
+    pub fn as_written(&self) -> impl Iterator<Item = (Risk, &[String])> {
+        let typed = |(i, c): (usize, &(Risk, Vec<String>))| (i, c.0);
+        self.commands
+            .iter()
+            .enumerate()
+            .map(typed)
+            .map(|(i, r)| (r, &**self.typed.get(i).unwrap_or(&self.commands[i].1)))
+    }
     pub fn new(risk: Risk, summary: impl Into<String>) -> Self {
         Self {
             risk,
@@ -106,6 +118,7 @@ impl Assessment {
             reason: String::new(),
             scope: None,
             commands: vec![],
+            typed: vec![],
             script: None,
             analyzed: false,
             cwd: None,
@@ -609,7 +622,7 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option
     };
     let mut at = vec![a.cwd.clone().unwrap_or_else(|| workspace.into())];
     let mut lost = !a.commands.is_empty() && !inside(&at[0]);
-    for (risk, words) in &a.commands {
+    for (risk, words) in a.as_written() {
         match leads_to(words) {
             Some(Some(to)) if !lost => {
                 for d in at.clone() {
@@ -625,7 +638,7 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option
             Some(_) => lost = true,
             None => {}
         }
-        if lost && harmless.is_none_or(|h| *risk > h) {
+        if lost && harmless.is_none_or(|h| risk > h) {
             return true;
         }
     }
@@ -802,6 +815,28 @@ mod tests {
     }
     fn denies(d: &Decision) -> bool {
         matches!(d, Decision::Deny { .. })
+    }
+
+    /// Rules for `cmd` see small letters, but the directory is another one.
+    #[test]
+    fn a_line_strays_where_it_was_told_to_go() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, out) = (d.path().join("ws"), d.path().join("Out"));
+        std::fs::create_dir_all(ws.join("Docs")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let ws = normalize(&ws);
+        let words = |c: &[&str]| c.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let there = normalize(&out).join("\u{2126}").display().to_string();
+        let mut a = Assessment {
+            commands: vec![(Risk::R0, words(&["cd", "docs"])), (Risk::R3, words(&["npm", "run", "x"]))],
+            typed: vec![words(&["cd", "Docs"]), words(&["npm", "run", "x"])],
+            ..Assessment::new(Risk::R3, "x")
+        };
+        let strays = |a: &Assessment| strays(a, &ws, std::slice::from_ref(&ws), Some(Risk::R1));
+        assert!(!strays(&a));
+        a.typed[0][1] = there;
+        assert!(strays(&a));
+        assert_eq!(a.as_written().nth(1).unwrap().1[1], "run");
     }
 
     #[test]

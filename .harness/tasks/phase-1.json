@@ -2491,6 +2491,13 @@
       "crates/agent/tests/windows.rs::programs_of_git_are_judged_like_elsewhere",
       "crates/agent/tests/windows.rs::what_comes_before_counts",
       "crates/agent/tests/windows.rs::rules_hold",
+      "crates/agent/tests/windows.rs::a_line_goes_to_the_directory_that_it_names",
+      "crates/agent/tests/windows.rs::after_going_elsewhere_a_file_has_to_be_found",
+      "crates/agent/tests/windows.rs::another_name_is_not_the_workspace",
+      "crates/agent/tests/windows.rs::directories_can_tell_capitals_apart",
+      "crates/agent/tests/windows.rs::a_program_that_is_not_of_git_asks",
+      "crates/agent/src/tools/named.rs::cmd_goes_where_it_was_told",
+      "crates/agent/src/policy.rs::a_line_strays_where_it_was_told_to_go",
       "crates/platform/src/paths.rs::only_plain_names_are_plain_on_windows",
       "crates/platform/src/paths.rs::a_direct_way_has_no_links_and_no_other_names",
       "crates/platform/src/file.rs::a_file_is_known_again_until_somebody_changes_it"
@@ -2515,7 +2522,8 @@
       "A file that takes the name of one deleted a moment before asks, because Windows gives it the older time of creation"
     ],
     "evidence": [
-      "Nothing ran on Windows yet. crates/agent/tests/windows.rs needs the CI on windows-2025 and windows-11-arm",
+      "CI on windows-2025 at a2baf6b: 12 of the 13 tests in crates/agent/tests/windows.rs passed with the real PowerShell, cmd, junctions and a name used again. The other one and the test of file marks stopped at a mistake in the tests, so extra streams, a hard link in the platform test and an open writer had not run",
+      "What a review changed after that commit, such as names that differ in capitals and going to another directory, has not run on Windows yet, nor has anything on windows-11-arm",
       "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
       "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
     ]

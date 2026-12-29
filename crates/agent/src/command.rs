@@ -663,13 +663,21 @@ impl Classifier<'_> {
             ShellKind::PowerShell => self.cmdlet(c),
             ShellKind::Posix => self.judge(c),
             // There it is a command of the shell itself, with other options.
-            ShellKind::Cmd => match self.judge(c) {
+            ShellKind::Cmd => match self.judge_both(c) {
                 (r, _) if r == Risk::R2 && !self.has_rule(c) && makes(&base_name(&c[0].text)) => {
                     (Risk::R3, format!("{}: not known to be read-only", c[0].text))
                 }
                 v => v,
             },
         }
+    }
+
+    /// `cmd` does not tell its own commands apart by their case, but programs do
+    /// so with options: `curl -K` reads settings from a file and `-k` does not.
+    fn judge_both(&self, c: &[Word]) -> Verdict {
+        let option = |w: &Word| if w.text.starts_with('-') { w.as_written() } else { w.clone() };
+        let (v, exact) = (self.judge(c), self.judge(&c.iter().map(option).collect::<Vec<_>>()));
+        if exact.0 > v.0 { exact } else { v }
     }
 
     fn worst(&self, kind: ShellKind, commands: &[Vec<Word>], floor: Option<Verdict>) -> Verdict {
@@ -809,7 +817,6 @@ impl Classifier<'_> {
     }
 }
 
-/// Whether `sort` may write: in `cmd` its option `/o` names a file.
 /// Programs that only make something, so that its place decides, as for a file
 /// that is written.
 pub(crate) fn makes(program: &str) -> bool {
@@ -821,6 +828,7 @@ pub(crate) fn goes_back(path: &str) -> bool {
     path.split('/').filter(|p| !matches!(*p, "" | ".")).skip_while(|p| *p == "..").any(|p| p == "..")
 }
 
+/// Whether `sort` may write: in `cmd` its option `/o` names a file.
 fn sorts_into(commands: &[Vec<Word>]) -> bool {
     commands.iter().any(|c| base_name(&c[0].text) == "sort" && c[1..].iter().any(|a| a.text.contains('/')))
 }
@@ -1925,6 +1933,9 @@ mod tests {
             (Cmd, "tasklist /s host", 3),
             (Cmd, "findstr /f:list x", 3),
             (Cmd, "sort x /O y", 3),
+            // Options of programs differ in their case.
+            (Cmd, "curl -K x", 3),
+            (Cmd, "curl -F x", 3),
             (Cmd, "sort x /o y", 3),
             (Cmd, "dir >nulx", 3),
             (Cmd, "dir 2>nul.txt", 3),

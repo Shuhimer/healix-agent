@@ -244,7 +244,7 @@ fn named_files(ctx: &ToolCtx, a: &Assessment, cwd: &Path, all: bool) -> BTreeSet
     let ws = &ctx.session.workspace;
     let (mut bases, mut here) = (vec![cwd.to_path_buf(), ws.clone()], cwd.to_path_buf());
     let mut words: Vec<&str> = vec![];
-    for (_, c) in &a.commands {
+    for (_, c) in a.as_written() {
         let Some((first, rest)) = c.split_first() else { continue };
         words.push(first);
         if all || !DATA.contains(&first.as_str()) {
@@ -367,12 +367,12 @@ impl Op {
             && risk <= Risk::R3
             && !script.is_some_and(|s| expands(s, posix))
             && cwd.starts_with(normalize(ws))
-            && let Some(((_, first), others)) = a.commands.split_first()
+            && let Some(((_, first), others)) = a.as_written().collect::<Vec<_>>().split_first()
             && others.iter().all(|(r, c)| {
                 *r <= Risk::R1 && !matches!(c.first().map(String::as_str), Some("cd" | "pushd" | "popd" | "chdir"))
             })
         {
-            similar = Some(first).filter(|c| inside(c));
+            similar = Some(*first).filter(|c| inside(c));
         }
         // The same words do something else in another directory, so it is a part.
         let below = cwd.strip_prefix(normalize(ws)).unwrap_or(&cwd).to_string_lossy();
@@ -504,14 +504,14 @@ fn needing(a: &Assessment, workspace: &Path) -> Vec<String> {
         w => w.strip_prefix(&ws).or_else(|| w.strip_prefix("./")).unwrap_or(w).to_string(),
     };
     let own = a.cwd.as_ref().map(|d| d.display().to_string());
-    let moves = a.commands.iter().map(|c| &c.1).filter(|w| w.first().is_some_and(|p| p == "cd"));
+    let moves = a.as_written().map(|c| c.1).filter(|w| w.first().is_some_and(|p| p == "cd"));
     let places = own.into_iter().chain(moves.map(|w| w[1..].join(" "))).map(|d| short(&d)).filter(|d| d != ".");
     let place: String = places.map(|d| format!("cd {d} && ")).collect();
     let mut out: Vec<String> = vec![];
     if place.contains(['$', '`']) {
         return out;
     }
-    for (_, words) in a.commands.iter().filter(|c| Some(c.0) == worst) {
+    for (_, words) in a.as_written().filter(|c| Some(c.0) == worst) {
         if words.is_empty() || words.iter().any(|w| w.contains(['$', '`'])) {
             continue;
         }

@@ -66,7 +66,8 @@ pub fn leads_somewhere_known(caller: Caller, words: &[Word]) -> bool {
         (_, args) => args,
     };
     // `+` is the directory that comes next in the history.
-    matches!(args, [to] if to.written() != "+" && to.certain() && !program.fed && is_plain(caller, to.written()))
+    let number = |w: &Word| caller == Caller::Shell(ShellKind::PowerShell) && !w.quoted && like_number(&w.text);
+    matches!(args, [to] if to.written() != "+" && !number(to) && to.certain() && !program.fed && is_plain(caller, to.written()))
 }
 
 fn is_plain(caller: Caller, path: &str) -> bool {
@@ -505,6 +506,8 @@ mod tests {
             (PowerShell, "cd Sub"),
             (PowerShell, "Set-Location -LiteralPath Sub"),
             (PowerShell, "sl 'Sub'"),
+            (PowerShell, "cd '0x10'"),
+            (Cmd, "cd 0x10"),
             (Cmd, "cd /D Sub"),
             (Cmd, "CHDIR Sub"),
             (Posix, "cd Sub"),
@@ -519,6 +522,10 @@ mod tests {
             (PowerShell, "cd HKLM:"),
             (PowerShell, "cd .."),
             (PowerShell, "cd a -PassThru"),
+            // A number, which PowerShell writes as `16`, `1` or `1024`.
+            (PowerShell, "cd 0x10"),
+            (PowerShell, "Set-Location -Path 1.0"),
+            (PowerShell, "cd 1kb"),
             (PowerShell, "Push-Location a -StackName b"),
             (Cmd, "cd a*"),
             (Cmd, "cd C:a"),

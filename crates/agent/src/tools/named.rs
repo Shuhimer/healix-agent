@@ -35,8 +35,8 @@ pub struct Named {
     /// Files that `rm` removes or `cp` writes, with the number of the command,
     /// and what is copied there. Only if every word is certain.
     pub alters: Vec<(usize, PathBuf, Option<PathBuf>)>,
-    /// Of `makes` and `alters`, what was read as Windows does, by command.
-    pub acts: BTreeMap<usize, Does>,
+    /// What commands make or remove on Windows, by command.
+    pub acts: BTreeMap<usize, Acted>,
     /// Why the command cannot count as harmless.
     pub ask: Option<String>,
     /// Words that cannot become an option, though they begin with a pattern:
@@ -53,6 +53,15 @@ pub struct Named {
     plain: BTreeMap<PathBuf, bool>,
     /// What is left of the budget.
     left: usize,
+}
+
+/// What a command does on Windows, if its words are certain.
+pub struct Acted {
+    pub does: Does,
+    /// For each path that it names, the files that this may be.
+    pub files: Vec<Vec<PathBuf>>,
+    /// The directories where it may run. More than one after a `cd`.
+    pub from: Vec<PathBuf>,
 }
 
 impl Default for Named {
@@ -107,10 +116,21 @@ pub fn named(c: &ToolCtx, cwd: Option<&str>, script: &Script, raw: &[Vec<String>
     let raw: Vec<Vec<Word>> = raw.iter().map(|c| c.iter().map(Word::plain).collect()).collect();
     let exact = script.commands.len();
     let cmdlets = script.kind == Some(ShellKind::PowerShell);
-    let listed = reads_listed(&script.commands) || cmdlets && cmdlets::reads_found(&script.commands);
+    // Names are looked for as they were written.
+    let own: Vec<Vec<Word>>;
+    let commands = match script.kind {
+        Some(ShellKind::Cmd) => {
+            let word = |(i, w): (usize, &Word)| if i == 0 { w.clone() } else { w.as_written() };
+            own = script.commands.iter().map(|c| c.iter().enumerate().map(word).collect()).collect();
+            &own
+        }
+        _ => &script.commands,
+    };
+    let listed =
+        reads_listed(&script.commands) || reads_listed(commands) || cmdlets && cmdlets::reads_found(&script.commands);
     let below = |w: &str| w.starts_with('-') && w.contains(['R', 'r']);
-    let listed_deep = listed && (cmdlets || script.commands.iter().flatten().any(|w| below(&w.text)));
-    for (n, all) in script.commands.iter().chain(&raw).enumerate() {
+    let listed_deep = listed && (cmdlets || commands.iter().flatten().any(|w| below(&w.text)));
+    for (n, all) in commands.iter().chain(&raw).enumerate() {
         if out.left == 0 {
             break;
         }
@@ -427,16 +447,17 @@ impl Named {
     /// What a command makes or removes on Windows, and whether that is certain.
     fn acts(&mut self, n: usize, kind: Option<ShellKind>, words: &[Word], bases: &[PathBuf]) -> bool {
         let Some(act) = windows::act(kind.map_or(Caller::Program, Caller::Shell), words) else { return false };
-        self.acts.insert(n, act.does);
+        let mut files = vec![];
         for path in &act.paths {
             let found = self.places(&Word::plain(path), bases, false);
             // Rules for files look here.
             self.mentions.extend(found.iter().cloned());
-            match act.does {
-                Does::RemovesFiles => self.alters.extend(found.into_iter().map(|p| (n, p, None))),
-                _ => self.makes.extend(found.into_iter().map(|p| (n, p))),
+            if act.does != Does::RemovesFiles {
+                self.makes.extend(found.iter().map(|p| (n, p.clone())));
             }
+            files.push(found);
         }
+        self.acts.insert(n, Acted { does: act.does, files, from: bases.to_vec() });
         true
     }
 
@@ -884,6 +905,31 @@ mod tests {
             let n = go(kind, s);
             assert!(n.ask.is_none(), "{s}: {:?}", n.ask);
             assert!(n.reads.contains(&ws.join("sub/deep/x")), "{s}: {:?}", n.reads);
+        }
+    }
+
+    /// `cmd` gives no meaning to capitals, but a disk can: the sign for ohm is
+    /// not the letter omega, and directories can tell `Sub` from `sub`.
+    #[test]
+    fn cmd_goes_where_it_was_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let ws = c.session.workspace.clone();
+        for name in ["\u{2126}", "\u{212a}", "\u{212b}", "\u{1e9e}", "\u{130}", "Docs"] {
+            std::fs::create_dir_all(ws.join(name)).unwrap();
+            std::fs::write(ws.join(name).join("Notes.txt"), "").unwrap();
+            for s in [
+                format!("cd {name} & type Notes.txt"),
+                format!("CD /D {name} && TYPE Notes.txt"),
+                format!("type {name}\\Notes.txt").replace('\\', "/"),
+                format!("type x;{name}/Notes.txt"),
+            ] {
+                let n = named(&c, None, &read(ShellKind::Cmd, &s), &[]);
+                assert!(n.reads.contains(&ws.join(name).join("Notes.txt")), "{s}: {:?}", n.reads);
+                assert!(n.mentions.iter().all(|p| p.starts_with(&ws)), "{s}");
+            }
+            let n = named(&c, None, &read(ShellKind::Cmd, &format!("git -C {name} log")), &[]);
+            assert!(n.reads.contains(&ws.join(name)), "{name}: {:?}", n.reads);
         }
     }
 

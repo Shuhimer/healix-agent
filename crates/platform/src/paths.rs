@@ -82,9 +82,12 @@ const MAX_PLAIN: usize = 240;
 /// MSYS see it, such as those of Git, which take `x.exe` and `x.lnk` for `x`
 /// and some small files for links.
 pub fn is_direct(p: &Path, from: &[&Path], suffixes: bool) -> bool {
+    // Another spelling counts only if it is that directory. Which letters are
+    // the same is for the disk to say: `K` can also be the sign for kelvin, and
+    // `Work` can stand beside `work`.
     let same = |a: &Path, b: &Path| {
         let l = |p: &Path| p.to_string_lossy().to_lowercase();
-        if cfg!(windows) { l(a) == l(b) } else { a == b }
+        a == b || l(a) == l(b) && a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
     };
     let on_drive = |p: &Path| {
         let p = p.to_string_lossy();
@@ -283,6 +286,16 @@ mod tests {
         }
         assert!(!go("file/x", false), "a file is no way");
         assert!(!is_direct(ws.parent().unwrap(), &[&ws], false), "not from there");
+        // Letters that only look the same to a program.
+        let own = ws.join("work");
+        std::fs::create_dir(&own).unwrap();
+        assert!(is_direct(&own.join("a"), &[&own], false));
+        assert!(!is_direct(&ws.join("wor\u{212a}/a"), &[&own], false), "the sign for kelvin");
+        std::fs::create_dir(ws.join("wor\u{212a}")).unwrap();
+        assert!(!is_direct(&ws.join("wor\u{212a}/a"), &[&own], false));
+        let _ = std::fs::create_dir(ws.join("Work"));
+        let one = ws.join("Work").canonicalize().unwrap() == own.canonicalize().unwrap();
+        assert_eq!(is_direct(&ws.join("Work/a"), &[&own], false), one, "as the disk says");
         #[cfg(unix)]
         std::os::unix::fs::symlink(ws.join("sub"), ws.join("link")).unwrap();
         #[cfg(windows)]

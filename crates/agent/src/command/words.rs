@@ -42,6 +42,11 @@ impl Word {
     pub fn certain(&self) -> bool {
         !(self.open || self.many || self.vars || self.glob || self.place)
     }
+    /// The word as it was written, for whoever looks for a file. `cmd` leaves
+    /// the letters as they are, and in small ones a name can be another file.
+    pub fn as_written(&self) -> Word {
+        Word { text: self.written().into(), typed: None, ..self.clone() }
+    }
     /// The word with the letters that were written.
     pub fn written(&self) -> &str {
         self.typed.as_deref().unwrap_or(&self.text)
