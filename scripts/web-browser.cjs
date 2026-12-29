@@ -298,6 +298,7 @@ async function exercise() {
             const fault = window.submitFault;
             window.submitFault = "";
             if (fault === "accepted") {
+              window.unacknowledged = this;
               this.discard = JSON.parse(data).id;
               window.expectedReceipt = "tsk_" + params.request_id.replace(/^req_/, "");
             }
@@ -518,8 +519,15 @@ async function exercise() {
     assert.ok(await page.locator("#notice").isVisible());
     const prior = await page.evaluate(() => (window.submitFault = "accepted", window.subscriptions));
     await send(prompt);
-    await page.waitForFunction(n => window.subscriptions > n, prior);
+    // Another tab may still be subscribing after the previous disconnect.
+    // Require the connection that lost the receipt to have been replaced.
+    await page.waitForFunction(n =>
+      window.unacknowledged?.readyState === WebSocket.CLOSED &&
+      window.connection !== window.unacknowledged &&
+      window.connection.readyState === WebSocket.OPEN &&
+      window.connection.subscriptions.size > 0 && window.subscriptions > n, prior);
     await ready();
+    await page.waitForFunction(() => window.receipts.includes(window.expectedReceipt));
     assert.ok(await page.evaluate(() => window.receipts.includes(window.expectedReceipt)), "missing read-only receipt check");
     await page.waitForFunction(() => !document.querySelector("#prompt").value);
     assert.equal(await page.evaluate(() => window.submits), initial + 3);
@@ -790,6 +798,11 @@ async function exercise() {
     console.log("Busy defaults, joining, waiting, branching, control loss and interrupting passed.");
     await session("migration-plan").click();
     await page.waitForFunction(() => document.querySelector("#title").textContent.includes("migration-plan"));
+    // Create all five inactive sessions before the plan events refresh
+    // history. A timer-driven refresh can otherwise see a partial set.
+    for (let i = 1; i <= 5; i++) {
+      await rpc("session.create", { name: "slot-" + i, cwd });
+    }
     await send("plan");
     await decision.getByText("Read the manifest", { exact: false }).first().waitFor();
     assert.ok(await deny.isEnabled());
@@ -802,9 +815,6 @@ async function exercise() {
 
     // Exercise all slots with real attachments. A reconnect must never
     // multiply subscriptions or repeat a command or decision.
-    for (let i = 1; i <= 5; i++) {
-      await rpc("session.create", { name: "slot-" + i, cwd });
-    }
     await page.locator("#search").fill("");
     const baseline = await page.evaluate(() => [window.submits, window.decisions]);
     for (let i = 1; i <= 5; i++) {
