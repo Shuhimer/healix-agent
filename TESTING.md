@@ -53,6 +53,14 @@ sudo HEALIX_TEST_DISPOSABLE=1 cargo xtask test-service   # installs a service; o
 cargo xtask soak --seconds 3600
 ```
 
+The soak test matches every accepted task ID to its session and prompt after
+restarts. Once a CLI view fills (10,000 tasks or 5,000 monitor events), it
+also reads the disposable database in read-only mode to account for older
+records. Run `cargo test -p healix --test operations repeated_crashes_preserve`
+for a shorter recovery check. It kills the daemon twice and injects an
+incomplete UTF-8 record between runs, then checks earlier results, committed
+bytes and the exported conversation.
+
 ## Writing tests
 
 Wait for a state, never for a time. Use `Env` in `crates/app/tests/common`: it

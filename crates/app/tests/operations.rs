@@ -179,3 +179,63 @@ fn repeated_crashes_lead_to_safe_mode() {
     let t = e.json(&["run", "--session", "s", "--background", "hello"]);
     e.wait_task(t["id"].as_str().unwrap(), "completed");
 }
+
+#[test]
+fn repeated_crashes_preserve_receipts_and_committed_transcript_bytes() {
+    use std::io::Write;
+    let e = Env::with("[agent]\nauto_title=false");
+    let answer = "로그 복구".repeat(600);
+    std::fs::write(e.dir.path().join("script.json"), json!([{"when":"","text":answer}]).to_string()).unwrap();
+    e.daemon();
+    e.ok(&["session", "create", "recovery"]);
+    let submit = |prompt: &str| {
+        let run = e.json(&["run", "--session", "recovery", prompt]);
+        assert_eq!(run["result"], answer);
+        run["task"].as_str().unwrap().to_owned()
+    };
+    let mut receipts = vec![submit("first-request")];
+    let dir = e.home().join("data/sessions");
+    let file = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    for prompt in ["second-request", "third-request"] {
+        kill(&e);
+        let lock = e.home().join("data/daemon.lock");
+        let guard = wait("exclusive access after exit", || healix_platform::sys::FileLock::acquire(&lock).unwrap());
+        let before = std::fs::read(&file).unwrap();
+        assert!(before.ends_with(b"\n"));
+        // Simulate power loss after an incomplete UTF-8 append, before SQLite commit.
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writer.write_all(b"{\"partial\":\"\xea\xb0").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        drop(guard);
+        e.daemon();
+        for id in &receipts {
+            let task = e.json(&["task", "show", id]);
+            assert_eq!(task["state"], "completed");
+            assert_eq!(task["result"], answer);
+            assert_eq!(task["result_truncated"], false);
+        }
+        receipts.push(submit(prompt));
+        let after = std::fs::read(&file).unwrap();
+        assert!(after.starts_with(&before) && after.len() > before.len());
+        assert!(after.ends_with(b"\n"));
+        for line in std::str::from_utf8(&after).unwrap().lines() {
+            let _: Value = serde_json::from_str(line).unwrap();
+        }
+        assert_eq!(list(&e, &["task", "list"]).len(), receipts.len());
+    }
+    // The export also names the current objective outside the transcript.
+    let history = e.json(&["session", "export", "recovery"]);
+    let messages = history["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    for (i, prompt) in ["first-request", "second-request", "third-request"].iter().enumerate() {
+        assert_eq!(messages[2 * i]["role"], "user");
+        assert_eq!(messages[2 * i]["text"], *prompt);
+        assert_eq!(messages[2 * i + 1]["role"], "assistant");
+        assert_eq!(messages[2 * i + 1]["text"], answer);
+    }
+}
