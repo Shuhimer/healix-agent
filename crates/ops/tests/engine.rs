@@ -176,6 +176,36 @@ fn channel(dir: &Path, url: &str) -> String {
     format!("[notifications.channels.hook]\ntype = 'webhook'\nurl = '{url}'\n")
 }
 
+#[tokio::test]
+async fn resolving_an_incident_commits_its_timeline_together() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    let open = healix_ops::incident::Open { title: "outage".into(), ..Default::default() };
+    let incident = r.ops.open_incident(open, "monitor:m").unwrap();
+    let id = incident["id"].as_str().unwrap();
+    let resolve = || r.ops.resolve(id, "monitor:m", &json!({"note":"back online"}));
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TRIGGER stop_resolution BEFORE INSERT ON incident_timeline
+        WHEN NEW.kind='resolved' BEGIN SELECT RAISE(ABORT,'no history'); END",
+            [],
+        )
+        .unwrap();
+    assert!(resolve().is_err());
+    let still_open = r.ops.incident(id).unwrap();
+    assert_eq!(still_open["status"], incident["status"]);
+    assert!(still_open["resolved_at"].is_null());
+    r.ops.rt.db.exec("DROP TRIGGER stop_resolution", []).unwrap();
+    resolve().unwrap();
+    assert!(resolve().is_err());
+    let closed = r.ops.incident(id).unwrap();
+    assert_eq!(closed["status"], "resolved");
+    assert_eq!(closed["timeline"][1]["kind"], "resolved");
+    assert_eq!(r.count("SELECT count(*) FROM incident_timeline WHERE kind='resolved'"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
     let d = dir();
