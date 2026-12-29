@@ -1871,7 +1871,7 @@
 "help.Persistent monitors" = "상시 모니터"
 "help.Print JSON instead of text" = "글 대신 JSON으로 출력합니다"
 "help.Print a completion script" = "자동 완성 스크립트를 출력합니다"
-"help.Print events as JSON lines" = "이벤트를 JSON 줄로 출력합니다"
+"help.Print events as JSON lines" = "이벤트를 한 줄에 하나씩 JSON으로 출력합니다. --json과 함께 쓰면 마지막에 run.result 한 줄을 추가합니다"
 "help.Print events as they happen, without an interface" = "화면 없이 이벤트를 바로바로 출력합니다"
 "help.Print help" = "도움말 표시"
 "help.Print help (see a summary with '-h')" = "도움말 표시('-h'는 요약)"

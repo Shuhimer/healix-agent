@@ -366,15 +366,17 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     };
     let result = view::clean(end["result"].as_str().unwrap_or(""));
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
+        let mut summary = json!({"session": id, "task": task, "state": end["state"], "result": result, "error": end["error"],
             "limit_kind":end["limit_kind"], "can_resume":end["can_resume"], "attempt":end["attempt"],
             "unfinished_steps": end["unfinished_steps"], "open_approvals": end["open_approvals"],
-            "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]})
-            )?
-        );
+            "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]});
+        if r.stream {
+            // This CLI summary has no event sequence and is never replayed.
+            summary["kind"] = json!("run.result");
+            println!("{summary}");
+        } else {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
     } else if !r.stream && end["state"] == "completed" {
         println!("{}", if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
     }

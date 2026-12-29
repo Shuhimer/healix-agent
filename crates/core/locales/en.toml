@@ -1871,7 +1871,7 @@
 "help.Persistent monitors" = "Persistent monitors"
 "help.Print JSON instead of text" = "Print JSON instead of text"
 "help.Print a completion script" = "Print a completion script"
-"help.Print events as JSON lines" = "Print events as JSON lines"
+"help.Print events as JSON lines" = "Print events as JSON lines. With --json, add a final run.result line"
 "help.Print events as they happen, without an interface" = "Print events as they happen, without an interface"
 "help.Print help" = "Print help"
 "help.Print help (see a summary with '-h')" = "Print help (see a summary with '-h')"

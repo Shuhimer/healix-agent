@@ -5,6 +5,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep every line of `healix run --stream --json` valid JSON, including the final run summary.
+
 ## [0.1.7] - 2026-12-29
 
 ### Added
