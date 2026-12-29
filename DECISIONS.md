@@ -87,3 +87,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0077 | [Saving a monitor notification with its event](docs/adr/0077-monitor-notifications.md) |
 | 0081 | [Recovering pending monitor events and scheduled runs](docs/adr/0081-unattended-recovery.md) |
 | 0082 | [Find live sessions independently of recent history](docs/adr/0082-live-sessions.md) |
+| 0083 | [Temporary approval in one attended session](docs/adr/0083-session-auto-approval.md) |

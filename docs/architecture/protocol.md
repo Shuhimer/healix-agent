@@ -339,3 +339,24 @@ Closing stdin ends the bridge and requests shutdown of its embedded server.
 
 See [a Python observer](../../sdk/examples/sessions.py) and
 [the Node client](../../sdk/README.md).
+
+## Temporary approval
+
+Check the optional `session.auto_approve` capability before offering the
+control. Session summaries carry optional `auto_approve`, null when off,
+otherwise an object with boolean `cargo`, `node`, `reject`, numeric `minutes`,
+`remaining_secs` and `uses`. Refresh after `session.updated`, control changes
+and task completion. The server checks expiry independently of the display.
+
+Send `session.auto_approve` with a fresh request_id, session ID and action.
+Only the live interactive operator can change it. Never retry automatically.
+
+- `preview` returns name, workspace, commands, cargo, node and a one-use
+  token valid for 120 seconds on this connection. Never log or persist it.
+- `enable` requires that token, boolean cargo, node and reject, and minutes
+  equal to 0 (next task), 30 or 60. Obtain explicit consent first. Only
+  select available families. An active task prevents activation.
+- `off` revokes immediately. Both changes return a session summary.
+
+A normal SDK prompt never opts in. After disconnect, inspect state again
+and require a new confirmation. See [ADR 83](../adr/0083-session-auto-approval.md).

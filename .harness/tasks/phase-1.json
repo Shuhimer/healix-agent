@@ -2491,5 +2491,46 @@
     "evidence": [
       "Linux x86_64. All three tests failed before the change. With one retry enabled a complete Chat Completions stream timed out after two requests. After the change all 40 provider tests passed and each completed stream needed one request."
     ]
+  },
+  {
+    "id": "A-47",
+    "title": "Review temporary auto-approval in one attended session",
+    "description": "Let a controller confirm ordinary edits and selected isolated builds once. Keep policy and task boundaries at dispatch.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Require live interactive control and one fresh confirmation",
+      "Keep denies, protected paths and unsupported isolation outside additional approval",
+      "Revoke on disconnect, transfer, planning, emergency pause and task completion for single-task scopes"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::auto_approval_needs_current_control_and_a_fresh_preview",
+      "crates/server/tests/sessions.rs::auto_approval_does_not_survive_disconnect_or_pause",
+      "crates/app/tests/startup.rs::auto_approve_requires_a_person_and_defaults_to_cancel",
+      "crates/server/tests/sessions.rs::auto_approval_rejection_cannot_be_reported_as_success",
+      "crates/agent/src/runtime/auto_tests.rs::a_real_cargo_test_can_run_in_the_confirmed_sandbox",
+      "crates/agent/src/runtime/auto_tests.rs::dispatch_rechecks_consent_before_writing_and_tracks_uses"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/rpc/auto.rs",
+      "crates/agent/src/auto.rs",
+      "crates/agent/src/policy.rs",
+      "crates/app/src/chat/auto.rs",
+      "web/app.js"
+    ],
+    "limitations": [
+      "Some policy tests simulate sandbox availability. The real Cargo launch test requires a supported Unix sandbox. Repository code can execute inside permitted builds."
+    ],
+    "evidence": [
+      "The old server returned unknown method for preview. The old CLI rejected the flag and the web test found no controls."
+    ]
   }
 ]

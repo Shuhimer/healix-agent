@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Review temporary auto-approval for ordinary source edits and selected isolated
+  Cargo or npm commands with `healix --auto-approve`, `/permissions auto-approve`
+  or the web session controls. Defaults are unchanged.
+
 - Find live sessions beyond recent history in the browser and dashboard. View without claiming control and reach the parent conversation of running agents.
 
 - Open up to eight sessions in the browser, work in two resizable panes, find
