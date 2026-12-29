@@ -276,6 +276,7 @@ impl Server {
             let r = async {
                 self.dispatch().await?;
                 self.expire_control();
+                self.expire_auto();
                 self.record_processes()?;
                 if self.mode == Mode::Daemon && last_recovery.elapsed() > Duration::from_secs(30) {
                     last_recovery = Instant::now();

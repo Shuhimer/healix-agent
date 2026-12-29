@@ -901,6 +901,10 @@ function pane(sid, summary, watch = false) {
         break;
     }
     if (snapshot) return;
+    if (e.kind === "approval.scope_ended") {
+      current.auto_approve = null;
+      sync();
+    }
     if (e.kind === "client.control") {
       cancelReview();
       commands.reset();

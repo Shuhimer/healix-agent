@@ -1270,15 +1270,7 @@ impl Server {
     /// first, and let go of the session. Nothing else starts in it meanwhile.
     async fn conclude(&self, mut end: End, t: &Value, reason: &Mutex<Option<Stop>>, cancel: &CancellationToken) {
         if let Some(s) = self.opened(&end.session) {
-            let active = {
-                let mut live = s.live();
-                let active = live.auto.active();
-                live.auto.finish(&end.task);
-                active
-            };
-            if active {
-                let _ = self.changed(&end.session, "session.updated");
-            }
+            s.live().auto.finish(&end.task);
         }
         let until = Instant::now() + KEEP_TRYING;
         let mut pause = Duration::from_millis(250);

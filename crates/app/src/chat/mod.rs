@@ -1068,6 +1068,7 @@ impl Chat<'_> {
                 self.question = None;
                 self.unstash();
             }
+            "approval.scope_ended" => self.info["auto_approve"] = Value::Null,
             "client.control" => {
                 let mine = p["client"] == self.link.client_id();
                 if mine {

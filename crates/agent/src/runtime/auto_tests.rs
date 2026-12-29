@@ -180,3 +180,39 @@ async fn the_launch_is_confined_and_inherits_no_script_overrides_or_credentials(
         assert!(!spec.env.iter().any(|(k, _)| k == variable));
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_real_cargo_test_can_run_in_the_confirmed_sandbox() {
+    healix_platform::sandbox::support().expect("sandbox required to test a real bundle");
+    let mut config = Config::default();
+    config.shared.sandbox.tighter.enabled = true;
+    let (_dir, rt, s) = setup(config);
+    let root = &s.workspace;
+    std::fs::create_dir(root.join("target")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='local_check'\nversion='1.0.0'\nedition='2021'\n[lib]\npath='lib.rs'\ndoctest=false\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("Cargo.lock"), "version = 3\n[[package]]\nname = \"local_check\"\nversion = \"1.0.0\"\n")
+        .unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        r#"#[test] fn confined() {
+        assert!(std::fs::write("../outside", "no").is_err());
+        std::fs::write("target/inside", "ok").unwrap();
+    }"#,
+    )
+    .unwrap();
+    enable(&rt, &s);
+    let p = prepare(&rt, &s, "exec", json!({"program":"cargo","args":["test"]})).await;
+    let Prep::Run { automatic: Some(ticket), tool, .. } = p.outcome else { panic!("no automatic ticket") };
+    let ui: Arc<dyn Ui> = Arc::new(Decline);
+    let ctx = rt.ctx(&s, &ui, &CancellationToken::new(), &p.call);
+    let spec = ticket.start(&ctx, &tool, &p.call.arguments).await.unwrap().unwrap();
+    let out = spec.run(&ctx.cancel).await.unwrap();
+    assert!(out.success(), "{} {}", out.stdout, out.stderr);
+    assert!(root.join("target/inside").is_file());
+    assert!(!root.join("../outside").exists());
+}

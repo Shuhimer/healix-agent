@@ -648,3 +648,34 @@ async fn auto_approval_does_not_survive_disconnect_or_pause() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn auto_approval_rejection_cannot_be_reported_as_success() {
+    let h = Host::new(
+        json!([
+            {"when":"outside","step":0,"tool_calls":[call("write",json!({"path":"package.json","content":"{}"}))]},
+            {"when":"outside","step":1,"text":"done"},
+            {"when":"inside","step":0,"tool_calls":[call("write",json!({"path":"hello.rs","content":"// ok"}))]},
+            {"when":"inside","step":1,"text":"done"}
+        ]),
+        |c| c.policy.auto_accept_edits = false,
+    );
+    let server = h.start(Mode::Standalone).await;
+    let owner = link(&server, "terminal", Role::Operator).await;
+    let sid = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    let method = "session.auto_approve";
+    get(&owner, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let preview = act(&owner, method, json!({"session":sid,"action":"preview"})).await;
+    act(&owner,method,json!({"session":sid,"action":"enable","token":preview["token"],"minutes":30,"cargo":false,"node":false,"reject":true})).await;
+    for (prompt, expected) in [("outside", "failed"), ("inside", "completed")] {
+        let task = act(&owner, "task.submit", json!({"session":sid,"prompt":prompt})).await;
+        let result = until(&owner, &id(&task), &["failed", "completed", "waiting_for_approval"]).await;
+        assert_eq!(result["state"], expected, "{result}");
+    }
+    assert!(!h.a().join("package.json").exists());
+    assert!(h.a().join("hello.rs").exists());
+    let summary = get(&owner, "session.get", json!({"session":sid})).await;
+    assert_eq!(summary["auto_approve"]["uses"], 1);
+    assert_eq!(summary["approvals"], 0);
+    assert!(act(&owner, method, json!({"session":sid,"action":"off"})).await["auto_approve"].is_null());
+}

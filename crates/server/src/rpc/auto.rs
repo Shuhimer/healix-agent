@@ -16,6 +16,24 @@ impl Consent {
 }
 
 impl Server {
+    /// Notify observers after releasing the lease lock. Expiry is enforced
+    /// independently on the hot path even if this refresh is delayed.
+    pub(crate) fn expire_auto(&self) {
+        let mut ended = Vec::new();
+        for (id, l) in lock(&self.leases).iter_mut() {
+            if l.consent.owner.is_some() && !self.opened(id).is_some_and(|s| s.live().auto.active()) {
+                l.consent.owner = None;
+                ended.push(id.clone());
+            }
+            if l.consent.preview.as_ref().is_some_and(|p| p.1.elapsed() >= Duration::from_secs(120)) {
+                l.consent.preview = None;
+            }
+        }
+        for id in ended {
+            let _ = self.changed(&id, "session.updated");
+        }
+    }
+
     pub(crate) fn revoke_auto(&self, id: &str) {
         if let Some(lease) = lock(&self.leases).get_mut(id) {
             self.clear_auto(id, lease);
@@ -23,9 +41,15 @@ impl Server {
     }
 
     pub(super) fn clear_auto(&self, id: &str, lease: &mut Lease) {
+        let notify = lease.consent.owner.is_some();
         lease.consent = Consent::default();
+        if !notify {
+            return;
+        }
         if let Some(s) = self.opened(id) {
             s.live().auto.revoke();
+            // No database work under the lease lock.
+            self.hub.tell(id, None, "approval.scope_ended", json!({}));
         }
     }
 
