@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Search sessions by ID, name or title and filter by directory or activity with
+  `session list`. The CLI and SDK can list sessions beyond the first 5,000.
+
 ## [0.1.7] - 2026-12-29
 
 ### Added

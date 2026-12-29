@@ -32,6 +32,7 @@ pub const CAPABILITIES: &[&str] = &[
     "snapshot",
     "snapshot.task_pages",
     "live_sessions",
+    "session_pages",
     "agents",
     "approvals",
     "processes",
@@ -1114,6 +1115,7 @@ impl Server {
             "session.list" if p["live"] == true => {
                 self.live_page(p["cursor"].as_str().unwrap_or(""), limit(100, 100).max(1))?
             }
+            "session.list" if p["page"] == true => self.history_page(p, limit(100, 100).max(1))?,
             "session.list" => json!(self.summaries(&self.sessions(p["all"] == true)?)?),
             "session.profiles" => json!(self.rt.config.session_presets()),
             "session.get" => {

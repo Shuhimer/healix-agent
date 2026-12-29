@@ -1294,8 +1294,13 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
         anyhow::Ok(())
     };
     match cmd {
-        SessionCmd::List { all } => {
-            let v = link.get("session.list", json!({"all": all})).await?;
+        SessionCmd::List { all, limit, search, cwd, running } => {
+            let cwd = match cwd {
+                Some(d) if local => Some(std::path::absolute(d)?.to_string_lossy().into_owned()),
+                other => other,
+            };
+            let query = crate::sessions::Query { all, limit, search, cwd, running };
+            let v = Value::Array(query.list(link).await?);
             out.wide(&v, view::sessions);
         }
         SessionCmd::Create { name, new, description, label, instructions, priority, tool, token_budget } => {

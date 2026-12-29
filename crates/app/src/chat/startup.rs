@@ -53,11 +53,9 @@ pub async fn pick(app: &App, conn: &Conn) -> Result<Choice> {
     if !caps.iter().any(|c| c == "sessions") {
         return Ok(Choice::New);
     }
-    let list = conn.link.get("session.list", json!({})).await?;
+    let list = crate::sessions::Query::startup(&conn.link).await?;
     let mut rows = list
-        .as_array()
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|s| active(s) && s["kind"] != "subagent" && s["id"].as_str().is_some_and(|id| !id.is_empty()))
         .collect::<Vec<_>>();
     rows.sort_by_cached_key(|s| std::cmp::Reverse(s["updated_at"].as_str().unwrap_or_default()));

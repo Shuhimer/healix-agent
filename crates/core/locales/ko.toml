@@ -2702,3 +2702,9 @@
 "auto.keys" = "t 기간 · r 거절 · ↑↓ 선택 · Enter 확인 · Esc 취소"
 "auto.dashboard" = "대화에서 /permissions로 확인하거나 /permissions normal로 취소하세요."
 "auto.minutes" = "{n}분"
+
+"help.Limit the number of matching sessions" = "조건에 맞는 세션 수 제한"
+"help.Search session names, titles and IDs" = "세션 이름, 제목, ID 검색"
+"help.Match a session directory" = "지정한 폴더의 세션만 표시"
+"help.Only work in progress or waiting for input or approval" = "실행 중이거나 입력 또는 승인을 기다리는 작업만 표시"
+"e.session_cursor" = "세션 목록을 이어서 읽을 위치가 올바르지 않습니다."
