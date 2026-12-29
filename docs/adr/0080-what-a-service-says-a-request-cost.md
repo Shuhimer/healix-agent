@@ -1,4 +1,4 @@
-# 0077. What a service says that a request cost
+# 0080. What a service says that a request cost
 
 Status: accepted. Updates [ADR 64](0064-rules-and-usage.md).
 

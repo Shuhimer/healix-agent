@@ -182,7 +182,7 @@ Ctrl+T로 숨기거나 다시 볼 수 있습니다.
 ## 비용
 
 OpenRouter는 답변마다 실제로 청구한 금액을 알려 줍니다. 따로 설정하지 않아도 그 금액을 USD로
-표시합니다([ADR 77](../adr/0077-what-a-service-says-a-request-cost.md)). OpenRouter 앞에 둔
+표시합니다([ADR 80](../adr/0080-what-a-service-says-a-request-cost.md)). OpenRouter 앞에 둔
 프록시 등 다른 서비스는 응답의 `cost`가 실제 청구액이고 단위가 미국 달러일 때만 해당 provider의
 `reports_cost_usd`를 `true`로 설정하세요. OpenRouter에 모델 제공사의 본인 키를 등록해 쓰면
 알려 주는 금액이 수수료뿐이므로 집계하지 않습니다.

@@ -54,7 +54,7 @@ snapshot format. On older daemons the dashboard requests 500 ordinary tasks.
 ### Making room for a newer version
 
 With capability `daemon.retire`, an operator of the account that the daemon runs as
-may ask it to end if nothing is in progress ([ADR 76](../adr/0076-a-new-daemon-after-an-update.md)):
+may ask it to end if nothing is in progress ([ADR 79](../adr/0079-a-new-daemon-after-an-update.md)):
 
 ```json
 {"version":"0.1.8","program":"/path/to/healix","data_dir":"/home/me/.healix/data","service":false,"request_id":"..."}

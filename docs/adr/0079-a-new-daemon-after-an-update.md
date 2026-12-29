@@ -1,4 +1,4 @@
-# 0076. A new daemon after an update
+# 0079. A new daemon after an update
 
 Status: accepted. Updates [ADR 8](0008-client-and-daemon-lifecycle.md), [ADR 35](0035-updates-through-npm.md)
 and [ADR 37](0037-asking-before-an-update.md).

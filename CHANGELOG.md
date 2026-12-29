@@ -8,14 +8,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - `healix usage`, `/context`, the status line and the dashboard show what OpenRouter says a request cost, without entering
-  prices. Other services: `reports_cost_usd` of the provider ([ADR 77](docs/adr/0077-what-a-service-says-a-request-cost.md)).
+  prices. Other services: `reports_cost_usd` of the provider ([ADR 80](docs/adr/0080-what-a-service-says-a-request-cost.md)).
   Schema 16.
 - Attempts that failed or were stopped after the service named its price are counted.
 - After an update, a daemon of the older version is replaced by the installed one when nothing is in progress in it: at the
   end of `healix update`, or when a conversation or `healix run` starts in a terminal. One line says so.
   `updates.replace_daemon` turns it off. It stays if a variable, a proxy or a directory in `PATH` that it uses is missing or
-  different in your terminal. Daemons up to 0.1.6 need `healix daemon restart` once more
-  ([ADR 76](docs/adr/0076-a-new-daemon-after-an-update.md)).
+  different in your terminal, and the hint says why. On Windows only a daemon run by the service is replaced by itself.
+  Daemons up to 0.1.6 need `healix daemon restart` once more
+  ([ADR 79](docs/adr/0079-a-new-daemon-after-an-update.md)).
 - Session protocol: `daemon.retire`.
 - For developers: `cargo xtask test-models` gives a real model small pieces of work and compares with an earlier release.
 

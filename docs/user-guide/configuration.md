@@ -880,7 +880,7 @@ Check `/memory` or `/context` for active files.
 ## Cost estimates
 
 OpenRouter says with each answer what it charged. HEALIX shows that amount in USD
-without any setting ([ADR 77](../adr/0077-what-a-service-says-a-request-cost.md)).
+without any setting ([ADR 80](../adr/0080-what-a-service-says-a-request-cost.md)).
 For another service, such as a proxy in front of OpenRouter, set
 `reports_cost_usd` of the [provider](#providersname) to `true` only if its `cost`
 is what you pay and in US dollars. If you use a key of your own at the model's

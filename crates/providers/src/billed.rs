@@ -2,7 +2,7 @@
 //!
 //! OpenRouter puts it in the usage of an answer: `cost`, "the total amount
 //! charged to your account", in credits of one US dollar each. Which services
-//! are believed is decided in [`ProviderConfig::costs_in_usd`]; see ADR 77.
+//! are believed is decided in [`ProviderConfig::costs_in_usd`]; see ADR 80.
 //!
 //! [`ProviderConfig::costs_in_usd`]: healix_core::config::ProviderConfig::costs_in_usd
 use serde_json::Value;

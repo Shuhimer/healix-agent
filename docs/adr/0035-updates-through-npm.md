@@ -1,7 +1,7 @@
 # 0035. Updates through npm
 
 Status: accepted; since 0.1.3 it asks first, see [0037](0037-asking-before-an-update.md).
-Amended by [0076](0076-a-new-daemon-after-an-update.md): a daemon in which nothing is in progress is replaced by itself.
+Amended by [0079](0079-a-new-daemon-after-an-update.md): a daemon in which nothing is in progress is replaced by itself.
 
 ## Situation
 

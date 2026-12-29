@@ -2529,7 +2529,7 @@
       "crates/app/src/connect.rs",
       "crates/app/src/update.rs",
       "packaging/npm/healix.js",
-      "docs/adr/0076-a-new-daemon-after-an-update.md"
+      "docs/adr/0079-a-new-daemon-after-an-update.md"
     ],
     "limitations": [
       "Daemons up to 0.1.6 do not know the request and need healix daemon restart once",
