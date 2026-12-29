@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Open up to eight sessions in the browser, work in two resizable panes, find
+  workspace files with `@` and use session and custom commands with `/`.
+
 ### Fixed
 
 - Resume SDK event subscriptions through brief daemon outages, recover dashboard

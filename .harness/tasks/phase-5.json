@@ -116,5 +116,47 @@
       "Linux: before the fix the dashboard stopped at sequence 4 of 6, the SDK failed on the first unavailable bridge and Chromium lost the draft after rejection.",
       "Linux: the dashboard preserved sequences 1 through 6 without changing the snapshot. All 13 Node 24 SDK tests passed. Chromium 156 retained the draft after both rejection and disconnection without resubmission."
     ]
+  },
+  {
+    "id": "D-04",
+    "title": "Work with several sessions on one web page",
+    "description": "Find names and commands in the composer and keep decisions and drafts with their sessions.",
+    "phase": 5,
+    "priority": "P1",
+    "dependencies": [
+      "D-03"
+    ],
+    "acceptance": [
+      "Switch tabs without losing drafts or taking another client's control",
+      "Show two sessions with independent event streams and decisions and collapse at small widths",
+      "Complete file names and commands without executing suggestions or bypassing daemon checks"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public",
+      "crates/app/src/web/mod.rs::no_script_of_the_browser_makes_markup_or_code_of_text"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "web/app.js",
+      "web/layout.js",
+      "web/completion.js",
+      "scripts/web-browser.cjs",
+      "scripts/web-completion.mjs",
+      "crates/app/src/web/mod.rs"
+    ],
+    "limitations": [
+      "One server, eight open tabs and two visible panes. Nothing restores a draft after reloading the page.",
+      "The browser test uses Chromium and a local mock provider."
+    ],
+    "evidence": [
+      "Switching away and back lost the draft before this change. The Chromium test checks that it survives and that each of two panes receives its own 10000 events.",
+      "Linux x86_64, Chromium 156 and a temporary daemon with a mock provider: eight tabs and 20 reconnects preserved the draft without extra subscriptions or mutations. Twenty warm switches measured 37 ms p95. Two streams of 10000 events took 3319 ms with 280 visible message rows."
+    ]
   }
 ]

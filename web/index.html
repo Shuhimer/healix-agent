@@ -9,6 +9,8 @@
   <title>HEALIX</title>
   <link rel="icon" href="/mark.svg" />
   <link rel="stylesheet" href="/app.css" />
+  <link rel="stylesheet" href="/layout.css" />
+  <link rel="stylesheet" href="/completion.css" />
   <script type="module" src="/app.js"></script>
   <body>
     <div id="auth">
@@ -51,39 +53,44 @@
         </footer>
       </aside>
       <button id="scrim" data-label="close" tabindex="-1"></button>
-      <main>
-        <header>
-          <button
-            class="mobile icon"
-            id="menu"
-            data-icon="menu"
-            data-label="sessions"
-            aria-controls="sidebar"
-          ></button>
-          <div class="title">
-            <h1 id="title"></h1>
-            <small id="path"></small>
-          </div>
-          <button class="icon" id="language" data-label="language"></button>
-          <button id="theme" class="icon" data-icon="moon" data-label="theme"></button>
-          <button id="changes" data-icon="files" data-label="changes"><span data-t="changes"></span></button>
-        </header>
-        <div id="notice" role="alert" hidden></div>
-        <div id="access" hidden><span></span><button id="take" data-t="take"></button></div>
-        <div id="scroll"><div id="feed" role="log" aria-live="polite" aria-relevant="additions"></div></div>
-        <div id="bottom">
-          <section id="decision" hidden></section>
-          <form id="compose">
-            <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
-            <div class="bar">
-              <span id="model"></span><span id="permission"></span>
-              <button id="stop" type="button" data-label="stop" data-icon="stop" hidden></button>
-              <button id="send" class="primary" data-label="send" data-icon="up"></button>
+      <div id="desk">
+        <main>
+          <header>
+            <button
+              class="mobile icon"
+              id="menu"
+              data-icon="menu"
+              data-label="sessions"
+              aria-controls="sidebar"
+            ></button>
+            <div class="title">
+              <h1 id="title"></h1>
+              <small id="path"></small>
             </div>
-          </form>
-          <div class="meta"><span id="activity" role="status"></span><span id="usage"></span></div>
-        </div>
-      </main>
+            <button class="icon" id="release" data-label="releaseControl" data-icon="exit" hidden></button>
+            <button class="icon" id="language" data-label="language"></button>
+            <button id="theme" class="icon" data-icon="moon" data-label="theme"></button>
+            <button id="changes" data-icon="files" data-label="changes">
+              <span data-t="changes"></span>
+            </button>
+          </header>
+          <div id="notice" role="alert" hidden></div>
+          <div id="access" hidden><span></span><button id="take" data-t="take"></button></div>
+          <div id="scroll"><div id="feed" role="log" aria-live="polite" aria-relevant="additions"></div></div>
+          <div id="bottom">
+            <section id="decision" hidden></section>
+            <form id="compose">
+              <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
+              <div class="bar">
+                <span id="model"></span><span id="permission"></span>
+                <button id="stop" type="button" data-label="stop" data-icon="stop" hidden></button>
+                <button id="send" class="primary" data-label="send" data-icon="up"></button>
+              </div>
+            </form>
+            <div class="meta"><span id="activity" role="status"></span><span id="usage"></span></div>
+          </div>
+        </main>
+      </div>
     </div>
     <dialog id="dialog">
       <form id="create">

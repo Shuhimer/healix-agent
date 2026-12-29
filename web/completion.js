@@ -1,0 +1,428 @@
+// One composer owns its queries, command previews and keyboard selection.
+import { seen } from "./text.js";
+
+/** @typedef {import('./proto').Hello} Hello */
+/** @typedef {{sid:string, hello:Hello, link:import('./wire.js').Wire, online:boolean, canAct:boolean}} Context */
+const views = ["help", "sessions", "status", "context", "changes", "mcp"];
+const builtins = [...views, "new", "stop"];
+const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
+const commandName = /^[\p{L}\p{N}_.:-]+$/u;
+const capable = (s, name) => s.hello.capabilities?.includes(name);
+const writable = (s) => s?.online && s.canAct && s.hello?.role === "operator";
+const liveTask = (info) =>
+  info.recent_tasks?.find((task) =>
+    ["running", "waiting_for_input", "waiting_for_approval"].includes(task.state),
+  );
+
+function node(tag, cls, text = "") {
+  const el = document.createElement(tag);
+  el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
+function button(cls, text, click) {
+  const el = node("button", cls, text);
+  el.type = "button";
+  el.onclick = click;
+  return el;
+}
+
+// Match named() in crates/agent/src/attach.rs. Keep the remainder of the
+// prompt untouched when completing before another word or closing delimiter.
+function mention(prefix) {
+  const match = /(?:^|[\p{White_Space}([{"'])@(?:"([^"\n]*)|([^\p{White_Space}"]*))$/u.exec(prefix);
+  if (!match) return;
+  const query = match[1] ?? match[2];
+  const start = prefix.length - query.length - (match[1] === undefined ? 1 : 2);
+  return { query, start };
+}
+
+// An inserted name must round-trip through the daemon's prompt parser as
+// exactly one mention. In particular a space followed by @ starts another.
+function safe(name) {
+  return (
+    typeof name === "string" &&
+    name &&
+    seen(name) === name &&
+    !/^@.* /u.test(name) &&
+    !/["\\\n\t]|<untrusted|[\p{White_Space}([{"']@|^(?:\/|~\/|[a-z]:)|(?:^|\/)\.\.?(?:\/|$)/iu.test(name)
+  );
+}
+
+function paths(names, query) {
+  return names
+    .filter((name) => safe(name) && !(name.endsWith("/") && name === query))
+    .slice(0, 50)
+    .map((name) => {
+      const dir = name.endsWith("/");
+      const quote = /\s/.test(name);
+      return { label: name, insert: "@" + (quote ? '"' : "") + name + (quote && !dir ? '"' : ""), dir };
+    });
+}
+
+/** @param {{draft:HTMLTextAreaElement, form:HTMLFormElement, t:(key:string)=>string,
+ * context:()=>Context|null, action:(name:string, argument?:string)=>Promise<unknown>}} options */
+export function completion({ draft, form, t, context, action }) {
+  const panel = node("div", "cmd-panel");
+  panel.hidden = true;
+  form.before(panel);
+  const menu = button("cmd-menu", "/", openViews);
+  (form.querySelector(".bar") || form).prepend(menu);
+  const announce = node("span", "cmd-announce");
+  announce.setAttribute("role", "status");
+  form.append(announce);
+  let revision = 0,
+    choices,
+    timer,
+    pending,
+    looking = false,
+    commands;
+  let composing = false,
+    confirmed = false,
+    ended = -Infinity;
+
+  function dismiss() {
+    revision++;
+    choices = pending = undefined;
+    clearTimeout(timer);
+    panel.hidden = true;
+    panel.replaceChildren();
+    announce.textContent = "";
+    menu.setAttribute("aria-expanded", "false");
+  }
+  function reset() {
+    dismiss();
+    composing = false;
+    commands = undefined;
+    menu.setAttribute("aria-label", t("cmdMenu"));
+    menu.title = t("cmdMenu");
+  }
+  reset();
+
+  function snapshot() {
+    return { ...context(), revision, text: draft.value, pos: draft.selectionStart };
+  }
+  function current(s) {
+    const now = context();
+    return (
+      now?.online &&
+      now.sid === s.sid &&
+      now.link === s.link &&
+      s.revision === revision &&
+      s.text === draft.value
+    );
+  }
+  function editable(s) {
+    return current(s) && writable(context()) && !draft.readOnly && !draft.disabled;
+  }
+  function atCaret(s) {
+    return editable(s) && !composing && s.pos === draft.selectionStart && s.pos === draft.selectionEnd;
+  }
+  function open(title, ...children) {
+    choices = undefined;
+    const header = node("div", "cmd-head");
+    header.append(
+      node("strong", "cmd-heading", title),
+      button("cmd-close", t("close"), () => {
+        dismiss();
+        (draft.disabled ? menu : draft).focus();
+      }),
+    );
+    panel.replaceChildren(header, ...children);
+    panel.hidden = false;
+    panel.scrollTop = 0;
+    announce.textContent = title;
+  }
+  function openViews() {
+    if (!panel.hidden) return dismiss();
+    const s = snapshot();
+    if (!s.sid || !s.online) return;
+    const items = views.map((name) =>
+      button("cmd-view", "/" + name + " · " + t("cmd_" + name), () => {
+        if (current(s)) return run(name, "", true);
+      }),
+    );
+    open(t("cmdMenu"), ...items);
+    menu.setAttribute("aria-expanded", "true");
+    items[0].focus();
+  }
+  panel.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      dismiss();
+      (draft.disabled ? menu : draft).focus();
+    }
+  });
+
+  function highlight() {
+    const { rows, index } = choices;
+    rows.forEach((row, i) => row.setAttribute("aria-current", String(index === i)));
+    rows[index].scrollIntoView({ block: "nearest" });
+    announce.textContent = index + 1 + "/" + rows.length + " " + rows[index].textContent;
+  }
+  function suggest(s, start, items, title) {
+    if (!atCaret(s) || !items.length) return;
+    const rows = items.map((item) => {
+      const row = button("cmd-option", item.label, () => {
+        if (!atCaret(s)) return;
+        const end = s.pos + Number(s.text.startsWith('@"', start) && s.text[s.pos] === '"');
+        const space = item.dir || /^(?:\s|[,.;:!?)\]}"'])/.test(s.text.slice(end)) ? "" : " ";
+        draft.setRangeText(item.insert + space, start, end, "end");
+        draft.focus();
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      if (item.detail) row.append(node("small", "cmd-detail", item.detail));
+      return row;
+    });
+    const index = Math.max(
+      0,
+      rows.findIndex((row) => row.textContent === choices?.rows[choices.index].textContent),
+    );
+    open(title, ...rows);
+    choices = { rows, index, s };
+    highlight();
+  }
+
+  // Only one file.find at a time. Edits replace the pending query, including
+  // while the previous lookup is still in flight.
+  async function lookup() {
+    if (looking || !pending) return;
+    const { s, query, start } = pending;
+    pending = undefined;
+    if (!atCaret(s)) return;
+    looking = true;
+    try {
+      const result = await s.link.call("file.find", { session: s.sid, query });
+      if (atCaret(s)) suggest(s, start, paths(result.files, query), t("cmdFiles"));
+    } catch {
+      if (atCaret(s)) open(t("cmdUnavailable"));
+    } finally {
+      looking = false;
+      if (pending) lookup();
+    }
+  }
+
+  function custom(s) {
+    if (!capable(s, "commands")) return Promise.resolve([]);
+    if (commands?.link !== s.link || commands.sid !== s.sid) {
+      const list = s.link
+        .call("command.list", { session: s.sid })
+        .then((reply) =>
+          reply.commands.filter(
+            ({ name }) =>
+              commandName.test(name) &&
+              !builtins.includes(name) &&
+              !terminal.includes(name) &&
+              seen(name) === name,
+          ),
+        );
+      commands = { link: s.link, sid: s.sid, list };
+    }
+    return commands.list;
+  }
+  function slash(s, extra = []) {
+    const query = s.text.slice(1, s.pos).toLowerCase();
+    const names = builtins.map((name) => ({ name, description: t("cmd_" + name) }));
+    const items = [...names, ...extra]
+      .filter(
+        ({ name, description }) =>
+          name.toLowerCase().startsWith(query) || (query && description?.toLowerCase().includes(query)),
+      )
+      .sort(
+        (a, b) =>
+          Number(b.name.toLowerCase().startsWith(query)) - Number(a.name.toLowerCase().startsWith(query)),
+      )
+      .slice(0, 50)
+      .map(({ name, description, source }) => ({
+        label: "/" + name,
+        insert: "/" + name,
+        detail: [seen(description), seen(source)].filter(Boolean).join(" · "),
+      }));
+    suggest(s, 0, items, t("cmdMenu"));
+  }
+  function input() {
+    dismiss();
+    const s = snapshot();
+    if (!s.sid || !atCaret(s)) return;
+    const prefix = s.text.slice(0, s.pos);
+    if (/^\/[^\s/]*$/.test(prefix) && (s.pos === s.text.length || /\s/.test(s.text[s.pos]))) {
+      slash(s);
+      if (capable(s, "commands")) {
+        custom(s)
+          .then((items) => {
+            if (atCaret(s)) slash(s, items);
+          })
+          .catch(() => {
+            if (current(s)) commands = undefined;
+          });
+      }
+      return;
+    }
+    commands = undefined;
+    const token = mention(prefix);
+    if (!token || !capable(s, "files")) return;
+    timer = setTimeout(() => {
+      pending = { s, ...token };
+      lookup();
+    }, 150);
+  }
+
+  draft.addEventListener("compositionstart", () => {
+    composing = true;
+    confirmed = false;
+    dismiss();
+  });
+  draft.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (composing || e.isComposing || e.keyCode === 229)) confirmed = true;
+  });
+  draft.addEventListener("compositionend", () => {
+    composing = false;
+    ended = confirmed ? -Infinity : performance.now();
+    input();
+  });
+  draft.addEventListener("selectionchange", () => {
+    if (choices && !atCaret(choices.s)) dismiss();
+  });
+  function key(event) {
+    if (event.isComposing || composing || event.keyCode === 229) return event.key === "Enter";
+    // Some browsers report compositionend just before the confirming Enter.
+    if (event.key === "Enter" && performance.now() - ended < 50) return true;
+    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false;
+    if (event.key === "Escape") {
+      const visible = !panel.hidden;
+      dismiss();
+      return visible;
+    }
+    if (!choices || !atCaret(choices.s)) return false;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const n = choices.rows.length;
+      choices.index = (choices.index + (event.key === "ArrowDown" ? 1 : -1) + n) % n;
+      highlight();
+      return true;
+    }
+    if (event.key !== "Tab" && event.key !== "Enter") return false;
+    choices.rows[choices.index].onclick();
+    return true;
+  }
+
+  function clear(s) {
+    if (!current(s)) return;
+    draft.value = "";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function confirm(s, label, operation, cls = "cmd-confirm") {
+    const confirmButton = button(cls, label, async () => {
+      if (confirmButton.disabled || !editable(s)) return;
+      confirmButton.disabled = true;
+      try {
+        if ((await operation()) !== false) clear(s);
+        // The submission owner may already have cleared the draft.
+        if (revision === s.revision) dismiss();
+      } catch {
+        if (current(s)) open(t("unknown"));
+      }
+    });
+    return confirmButton;
+  }
+
+  function literal(s) {
+    return confirm(s, t("cmdLiteral"), () => action("send", s.text), "cmd-literal");
+  }
+
+  function result(name, data) {
+    if (name === "mcp") {
+      return data.map((m) => [m.server, m.state, m.tools].map(seen).join(" · ")).join("\n") || t("cmdNoMcp");
+    }
+    const fields =
+      name === "status"
+        ? [
+            ["session", data.name],
+            ["cwd", data.workspace],
+            ["cmdModel", data.model],
+            ["cmdState", data.state],
+            ["controller", data.controller],
+          ]
+        : [
+            ["cmdMessages", data.messages],
+            ["cmdEstimated", data.estimated_tokens],
+            ["cmdWindow", data.context_window],
+            ["input", data.input_tokens],
+            ["output", data.output_tokens],
+            ["cmdCached", data.cached_tokens],
+          ];
+    return fields.map(([label, value]) => t(label) + " · " + seen(value ?? "—")).join("\n");
+  }
+
+  async function run(name, args, fromMenu = false) {
+    dismiss();
+    const s = snapshot();
+    if (!s.sid || !s.online || (!fromMenu && !editable(s))) return;
+    const call = (method, params) => s.link.call(method, { session: s.sid, ...params });
+    const done = () => (fromMenu ? dismiss() : clear(s));
+    try {
+      if (!builtins.includes(name)) {
+        const found = commandName.test(name) && (await custom(s)).find((c) => c.name === name);
+        if (!editable(s)) return;
+        if (!found) return open(t("cmdUnknown"), literal(s));
+        const { prompt } = await call("command.expand", { name, arguments: args });
+        if (!editable(s)) return;
+        if (typeof prompt !== "string" || !prompt.trim()) throw new Error();
+        open(
+          t("cmdPreview"),
+          node("p", "cmd-source", "/" + name + " · " + seen(found.source)),
+          node("pre", "cmd-preview", seen(prompt)),
+          confirm(s, t("cmdSubmit"), () => action("send", prompt)),
+          literal(s),
+        );
+        return;
+      }
+      if (args || (name === "mcp" && !capable(s, "mcp")) || (name === "changes" && !capable(s, "undo"))) {
+        return open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
+      }
+      if (["new", "changes", "sessions"].includes(name)) {
+        if ((await action(name)) !== false && current(s)) done();
+        return;
+      }
+      if (name === "help") {
+        done();
+        open(t("cmdMenu"), node("p", "cmd-help", t("cmdHelp")));
+        return;
+      }
+      const method = name === "context" ? "session.context" : name === "mcp" ? "mcp.list" : "session.get";
+      const data = await call(method);
+      if (!current(s)) return;
+      if (name === "stop") {
+        const task = liveTask(data);
+        if (!editable(s)) return;
+        if (!task?.id) return open(t("cmdInactive"));
+        open(
+          t("cmdInterrupt"),
+          node("p", "cmd-source", [s.hello.hostname, data.name, s.sid, task.id].map(seen).join(" · ")),
+          node("pre", "cmd-preview", seen(task.prompt)),
+          confirm(s, t("stop"), async () => {
+            const latest = await call("session.get");
+            if (!editable(s) || liveTask(latest)?.id !== task.id) throw new Error();
+            return action("stop");
+          }),
+        );
+        return;
+      }
+      const text = result(name, data);
+      done();
+      open(t("cmd_" + name), node("pre", "cmd-result", text));
+    } catch {
+      if (current(s)) open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
+    }
+  }
+  async function submit(text) {
+    if (!text.startsWith("/")) {
+      dismiss();
+      return false;
+    }
+    const name = text.slice(1).split(/\s/, 1)[0];
+    await run(name, text.slice(name.length + 1).trim());
+    return true;
+  }
+  return { input, key, submit, reset };
+}
