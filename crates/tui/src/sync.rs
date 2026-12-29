@@ -5,6 +5,7 @@ use healix_client::transport::{ConnectError, Connector};
 use healix_client::{Feed, Filter, Link, RpcError};
 use healix_platform::ipc::Stream;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -35,16 +36,64 @@ impl Connector for Limited {
 /// Snapshots that correct whatever events could not express.
 const CHECK_EVERY: u32 = 12;
 
-/// Keep the initial event cursor until all task pages have arrived. Changes
+/// Keep the history and supplement it with all live sessions. A newer
+/// summary wins if the controller changed since the initial snapshot.
+async fn live_sessions(link: &Link, snap: &mut Value, instance: &str) -> Result<(), RpcError> {
+    let sessions = snap["sessions"].as_array_mut().ok_or_else(RpcError::lost)?;
+    let mut positions = HashMap::new();
+    for (i, row) in sessions.iter().enumerate() {
+        positions.insert(row["id"].as_str().ok_or_else(RpcError::lost)?.to_owned(), i);
+    }
+    let mut seen = HashSet::new();
+    let mut cursor = Value::Null;
+    loop {
+        let params = json!({"live":true,"limit":100,"cursor":cursor});
+        let mut page = link.get("session.list", params).await?;
+        if link.hello().instance_id != instance {
+            return Err(RpcError::lost());
+        }
+        cursor = page["next_cursor"].take();
+        let rows = page["rows"].as_array_mut().ok_or_else(RpcError::lost)?;
+        if rows.is_empty() && !cursor.is_null() {
+            return Err(RpcError::lost());
+        }
+        for row in rows.drain(..) {
+            let id = row["id"].as_str().ok_or_else(RpcError::lost)?.to_owned();
+            if let Some(&i) = positions.get(&id) {
+                // The lightweight directory omits fields such as title,
+                // labels and step that are available in recent history.
+                let current = sessions[i].as_object_mut().ok_or_else(RpcError::lost)?;
+                let Value::Object(fields) = row else { return Err(RpcError::lost()) };
+                current.extend(fields);
+            } else {
+                positions.insert(id, sessions.len());
+                sessions.push(row);
+            }
+        }
+        if cursor.is_null() {
+            return Ok(());
+        }
+        if !seen.insert(cursor.as_str().ok_or_else(RpcError::lost)?.to_owned()) {
+            return Err(RpcError::lost());
+        }
+    }
+}
+
+/// Keep the initial event cursor until all pages have arrived. Changes
 /// during the reads will be replayed on top of the assembled snapshot.
 async fn snapshot(link: &Link) -> Result<Value, RpcError> {
     const LIMIT: usize = 5000;
     let hello = link.hello();
-    if !hello.capabilities.iter().any(|c| c == "snapshot.task_pages") {
+    let params = if hello.capabilities.iter().any(|c| c == "snapshot.task_pages") {
+        json!({"tasks":LIMIT, "task_summaries":true})
+    } else {
         // Older daemons return prompt and result text for every task.
-        return link.get("daemon.snapshot", json!({"tasks":500})).await;
+        json!({"tasks":500})
+    };
+    let mut snap = link.get("daemon.snapshot", params).await?;
+    if hello.capabilities.iter().any(|c| c == "live_sessions") {
+        live_sessions(link, &mut snap, &hello.instance_id).await?;
     }
-    let mut snap = link.get("daemon.snapshot", json!({"tasks":LIMIT, "task_summaries":true})).await?;
     let mut cursor = snap["tasks_next"].take();
     let tasks = snap["tasks"].as_array_mut().ok_or_else(RpcError::lost)?;
     while !cursor.is_null() && tasks.len() < LIMIT {
@@ -177,4 +226,73 @@ pub async fn run(
         Some(())
     };
     tokio::select! { _ = work => {}, _ = stop.cancelled() => {} }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use healix_client::{LinkOptions, Role, client::Identity, proto, transport::Memory};
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    async fn daemon(live: bool, repeat: bool) -> Arc<Link> {
+        let connector = Memory(Box::new(move || {
+            let (client, server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(server);
+                let mut reader = BufReader::new(read);
+                while let Some(line) = proto::read_frame(&mut reader).await.unwrap() {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let mut caps = vec!["snapshot.task_pages"];
+                    if live {
+                        caps.push("live_sessions");
+                    }
+                    let result = match req["method"].as_str().unwrap() {
+                        "ping" => json!({}),
+                        "hello" => json!({"protocol":1,"server_id":"s","instance_id":"i","capabilities":caps}),
+                        "daemon.snapshot" => json!({"seq":12,"tasks":[],"sessions":[{"id":"a","step":9},{"id":"b"}]}),
+                        "session.list" if live && req["params"]["live"] == true => {
+                            if repeat || req["params"]["cursor"].is_null() {
+                                json!({"rows":[{"id":"a","controller":"Alice"}],"next_cursor":"one"})
+                            } else {
+                                assert_eq!(req["params"]["cursor"], "one");
+                                json!({"rows":[{"id":"old","state":"running"}],"next_cursor":null})
+                            }
+                        }
+                        _ => panic!("unexpected dashboard request"),
+                    };
+                    let reply = proto::response(&req["id"], Ok(result));
+                    write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+            });
+            Box::new(client)
+        }));
+        Link::connect(Arc::new(connector), LinkOptions::new(Identity::new("dashboard", Role::Observer))).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_sessions_beyond_history_reach_the_dashboard_once() {
+        let link = daemon(true, false).await;
+        let snap = snapshot(&link).await.unwrap();
+        link.close();
+        assert_eq!(snap["seq"], 12);
+        let rows = snap["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|s| s["id"] == "a" && s["controller"] == "Alice" && s["step"] == 9));
+        assert!(rows.iter().any(|s| s["id"] == "b"));
+        assert!(rows.iter().any(|s| s["id"] == "old" && s["state"] == "running"));
+    }
+
+    #[tokio::test]
+    async fn a_repeating_page_cannot_hold_up_the_dashboard() {
+        let link = daemon(true, true).await;
+        assert!(tokio::time::timeout(Duration::from_secs(2), snapshot(&link)).await.unwrap().is_err());
+        link.close();
+    }
+
+    #[tokio::test]
+    async fn older_daemons_keep_their_history_without_live_requests() {
+        let link = daemon(false, false).await;
+        assert_eq!(snapshot(&link).await.unwrap()["sessions"], json!([{"id":"a","step":9},{"id":"b"}]));
+        link.close();
+    }
 }

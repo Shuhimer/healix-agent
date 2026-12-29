@@ -158,5 +158,44 @@
       "Switching away and back lost the draft before this change. The Chromium test checks that it survives and that each of two panes receives its own 10000 events.",
       "Linux x86_64, Chromium 156 and a temporary daemon with a mock provider: eight tabs and 20 reconnects preserved the draft without extra subscriptions or mutations. Twenty warm switches measured 37 ms p95. Two streams of 10000 events took 3319 ms with 280 visible message rows."
     ]
+  },
+  {
+    "id": "D-05",
+    "title": "Reach live conversations beyond recent history",
+    "description": "Page the connected server's live sessions for the browser and dashboard.",
+    "phase": 5,
+    "priority": "P1",
+    "dependencies": [
+      "D-04"
+    ],
+    "acceptance": [
+      "Reach older running sessions from another directory without taking control",
+      "Open the owning conversation for nested agent work",
+      "Keep recent history available on older servers"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::live_pages_include_old_work_and_connected_sessions_without_claiming_control",
+      "crates/tui/tests/dashboard.rs::a_nested_agents_work_opens_the_owning_session_with_control_intact"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "crates/server/src/server.rs",
+      "crates/tui/src/sync.rs",
+      "web/app.js"
+    ],
+    "limitations": [
+      "A standalone process only reports its own live work. Paging converges on refresh."
+    ],
+    "evidence": [
+      "Linux mock daemon with 5000 newer records. Observer pages returned the older running task and the idle attached session without moving control.",
+      "A running grandchild retains its top-level conversation after the intermediate agent finishes.",
+      "The Linux pseudoterminal and Chromium could open the older session while its controller stayed attached. The Agents view opened a running child's owning session and returned without submitting input.",
+      "A local daemon with a raised session limit returned 105 connected sessions in pages of 100 and 5. Chromium 156 displayed all 105. The full browser suite measured 61 ms p95 switching tabs, with 280 visible rows across two 10000-event streams."
+    ]
   }
 ]

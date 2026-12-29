@@ -45,6 +45,14 @@
         <label class="search" data-icon="search"
           ><input type="search" id="search" data-placeholder="search" autocomplete="off"
         /></label>
+        <select id="scope" data-label="scope">
+          <option value="all" data-t="all"></option>
+          <option value="live" data-t="live"></option>
+          <option value="waiting" data-t="waiting"></option>
+          <option value="busy" data-t="busy"></option>
+          <option value="connectedOnly" data-t="connectedOnly"></option>
+        </select>
+        <div id="coverage" role="status"></div>
         <div class="eyebrow"><span data-t="sessions"></span><span id="count"></span></div>
         <nav id="sessions" data-label="sessions"></nav>
         <footer>

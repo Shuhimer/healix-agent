@@ -38,6 +38,17 @@ client that expects another `server_id` must stop there. Clients look at
 
 ### Dashboard task pages
 
+With capability `live_sessions`, observers and operators can call
+`session.list` with `{"live":true,"limit":100}`. The result is an object
+with `rows` and `next_cursor`. Pass a non-null cursor as `cursor` with
+`live:true` on the same instance until null. Pages hold 1–100 top-level
+summaries in ascending ID order. They omit title, description, labels and
+step, and add `agents`, the number of running descendants. They include
+attached idle sessions. Merge by ID over recent history, preserving extra
+fields. A new ID before the cursor appears on the next refresh. Discard
+partial pages if the instance changes. Ordinary `session.list` still
+returns an array. See [ADR 82](../adr/0082-live-sessions.md).
+
 With capability `snapshot.task_pages`, request `daemon.snapshot` with
 `{"tasks":5000,"task_summaries":true}`. The first page contains up to 1,000
 task summaries, with live tasks first, then newest creation time and ID first.

@@ -747,6 +747,14 @@ remove the rule. The [audit](../development/command-audit.md) lists prompts.
 
 ### Browser sessions
 
+To share sessions, start the daemon before opening terminals and the
+browser in the same HEALIX home. The session filter covers live work in
+every directory on that server, including older sessions outside recent
+history. Search by name, folder or ID. **View** opens a session without
+claiming control. Running subagents appear with the parent conversation.
+A standalone server only knows its own live work. Old daemons can only
+show recent sessions.
+
 Run `healix web` and enter the code printed in your terminal. On a headless
 machine use `--no-open` and open the address through a secure connection.
 The browser shows sessions of this server. Choose **New session** or select
