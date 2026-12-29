@@ -92,8 +92,9 @@ impl Chat<'_> {
         {
             let (link, tx) = (self.link.clone(), self.tx.clone());
             tokio::spawn(async move {
-                let v = link.get("session.list", json!({})).await.unwrap_or_default();
-                let all = v.as_array().into_iter().flatten().filter_map(|s| Some((s["name"].as_str()?, &s["title"])));
+                let query = crate::sessions::Query { search: Some(word.clone()), ..Default::default() };
+                let v = query.list(&link).await.unwrap_or_default();
+                let all = v.iter().filter_map(|s| Some((s["name"].as_str()?, &s["title"])));
                 let items = all
                     .filter(|(n, _)| n.starts_with(&word))
                     .map(|(n, t)| Item { insert: format!("{n} "), detail: view::cell(t), run: false })

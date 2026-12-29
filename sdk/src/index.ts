@@ -159,7 +159,30 @@ export async function createHealix(options: Options = {}) {
       return structuredClone(link.hello);
     },
     sessions: {
-      list: () => link.request<SessionSummary[]>("session.list"),
+      list: async () => {
+        if (!link.hello.capabilities.includes("session_pages"))
+          return link.request<SessionSummary[]>("session.list");
+        const instance = link.hello.instance_id;
+        const sessions = new Map<string, SessionSummary>();
+        const seen = new Set<string>();
+        let cursor: string | null = null;
+        for (;;) {
+          const page: { rows: SessionSummary[]; next_cursor: string | null } = await link.request(
+            "session.list",
+            { page: true, cursor },
+          );
+          if (link.hello.instance_id !== instance) throw link.error("LOST");
+          if (!Array.isArray(page?.rows) || page.rows.length > 100) throw link.error("FRAME");
+          for (const row of page.rows) {
+            if (typeof row?.id !== "string") throw link.error("FRAME");
+            if (!sessions.has(row.id)) sessions.set(row.id, row);
+          }
+          cursor = page.next_cursor;
+          if (cursor === null) return [...sessions.values()];
+          if (!page.rows.length || typeof cursor !== "string" || seen.has(cursor)) throw link.error("FRAME");
+          seen.add(cursor);
+        }
+      },
       create: async (params: Omit<CreateSession, "request_id"> = {}) => {
         const s = await link.request<SessionSummary>("session.create", params, true);
         return resume(s.id);

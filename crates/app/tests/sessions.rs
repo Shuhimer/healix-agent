@@ -548,3 +548,14 @@ fn long_results_are_whole_in_scripts_but_short_in_lists() {
     let plain = e.ok(&["--standalone", "run", "report"]);
     whole(plain.trim_end());
 }
+
+#[test]
+fn list_sessions_filters_before_the_limit() {
+    let e = Env::new();
+    e.ok(&["session", "create", "한글"]);
+    e.ok(&["session", "create", "other"]);
+    let list = e.json(&["session", "list", "--limit", "1", "--cwd", ".", "--search", "한"]);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "한글");
+    assert_eq!(e.json(&["session", "list", "--running"]), json!([]));
+}

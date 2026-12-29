@@ -2841,5 +2841,43 @@
     "evidence": [
       "The old CLI returned 4,030 of 1,080,010 bytes. The SDK returned 1,374 of 360,013 characters. Both tests use scripted responses."
     ]
+  },
+  {
+    "id": "A-51",
+    "title": "Find sessions throughout a long history",
+    "description": "Request newest-first filtered pages, keeping older clients and servers interoperable.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Return older sessions beyond 5,000 and preserve equal update times across pages",
+      "Filter before limiting and retain the JSON array contract",
+      "Use live membership at startup and follow history pages in the SDK and terminal"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::history_pages_filter_before_limiting_and_include_old_sessions",
+      "crates/app/tests/sessions.rs::list_sessions_filters_before_the_limit"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "cd sdk && npm test"
+    ],
+    "files": [
+      "crates/agent/src/session.rs",
+      "crates/server/src/server.rs",
+      "crates/app/src/sessions.rs",
+      "sdk/test/compat.mjs",
+      "sdk/src/index.ts"
+    ],
+    "limitations": [
+      "Older daemons can return only their most recent history. Concurrent updates may need a refresh."
+    ],
+    "evidence": [
+      "The regression tests found a missing filtered page after 5,001 idle sessions, an unknown CLI flag and a legacy array from the SDK despite advertised paging."
+    ]
   }
 ]

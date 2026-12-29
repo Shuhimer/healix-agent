@@ -703,6 +703,44 @@ impl Server {
         Ok(json!({"rows":rows, "next_cursor":next}))
     }
 
+    /// History is separate from the live directory and includes the
+    /// ordinary session summary. The cursor survives a deleted last row.
+    pub(crate) fn history_page(&self, p: &Value, limit: usize) -> Result<Value> {
+        let cursor: Option<(String, String)> = match &p["cursor"] {
+            Value::Null => None,
+            Value::String(s) => Some(serde_json::from_str(s).context(Said::new("e.session_cursor"))?),
+            _ => bail!(Said::new("e.session_cursor")),
+        };
+        let mut list = self.rt.sessions.list_page(
+            cursor.as_ref().map(|(time, id)| (time.as_str(), id.as_str())),
+            limit + 1,
+            p["all"] == true,
+            p["running"] == true,
+            p["cwd"].as_str(),
+            p["search"].as_str().unwrap_or_default(),
+        )?;
+        let more = list.len() > limit;
+        list.truncate(limit);
+        let mut rows = self.summaries(&list)?;
+        // Leave room for the envelope. A page of long descriptions can
+        // exhaust the frame budget before the row count is reached.
+        let mut bytes = 0;
+        for (i, row) in rows.iter().enumerate() {
+            bytes += serde_json::to_vec(row)?.len() + 1;
+            if bytes > healix_client::proto::MAX_FRAME / 2 && i > 0 {
+                rows.truncate(i);
+                break;
+            }
+        }
+        let next = if more || rows.len() < list.len() {
+            let last = &list[rows.len() - 1];
+            Some(serde_json::to_string(&(&last.updated_at, &last.id))?)
+        } else {
+            None
+        };
+        Ok(json!({"rows":rows,"next_cursor":next}))
+    }
+
     pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {
         self.session_rows(list, false)
     }
@@ -711,15 +749,9 @@ impl Server {
         if list.is_empty() {
             return Ok(Vec::new());
         }
-        let one = if let [s] = list { s.id.as_str() } else { "" };
-        let scope = if directory {
-            serde_json::to_string(&list.iter().map(|s| &s.id).collect::<Vec<_>>())?
-        } else {
-            one.to_owned()
-        };
+        let scope = serde_json::to_string(&list.iter().map(|s| &s.id).collect::<Vec<_>>())?;
         let mut counts: HashMap<String, [i64; 3]> = HashMap::new();
-        let selected =
-            if directory { "session_id IN (SELECT value FROM json_each(?1))" } else { "(?1='' OR session_id=?1)" };
+        let selected = "session_id IN (SELECT value FROM json_each(?1))";
         for (i, source) in [
             "agent_tasks WHERE state NOT IN ('completed','failed','cancelled','interrupted','queued','scheduled')",
             "agent_tasks WHERE state IN ('queued','scheduled')",
@@ -735,7 +767,7 @@ impl Server {
         }
         // A directory refresh must not read transcripts or compute the
         // current step of every session in history on each page.
-        let mut steps = if directory { HashMap::new() } else { self.step_counts(one)? };
+        let mut steps = if directory { HashMap::new() } else { self.step_counts(&scope)? };
         let mut procs: HashMap<String, usize> = HashMap::new();
         for p in self.rt.procs.list().into_iter().filter(|p| p.running) {
             *procs.entry(p.owner).or_default() += 1;

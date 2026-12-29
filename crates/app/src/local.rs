@@ -635,7 +635,7 @@ pub async fn remote(app: &App, cmd: RemoteCmd) -> Result<i32> {
         }
         RemoteCmd::Sessions { name } => {
             let c = app.open_remote(&name, app.identity("list")).await?;
-            let v = c.link.get("session.list", json!({})).await?;
+            let v = Value::Array(crate::sessions::Query::default().list(&c.link).await?);
             app.say(&v, &view::sessions(&v));
             c.close().await;
         }

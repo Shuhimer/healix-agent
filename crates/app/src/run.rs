@@ -16,11 +16,14 @@ use std::time::Duration;
 
 /// The latest session of this very directory, never an unrelated one.
 async fn latest(conn: &Conn) -> Result<Option<String>> {
-    let v = conn.link.get("session.list", json!({})).await?;
-    let here = |x: &&Value| x["workspace"].as_str().is_some_and(chat::history::is_here);
-    let ours = v.as_array().into_iter().flatten().filter(|x| x["kind"] == "chat").filter(here);
-    let last = ours.max_by_key(|x| x["updated_at"].as_str().map(String::from));
-    Ok(last.and_then(|x| x["id"].as_str().map(String::from)))
+    let query = crate::sessions::Query { limit: Some(1), ..Default::default() };
+    let ours = query
+        .matching(
+            &conn.link,
+            Some(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(chat::history::is_here)),
+        )
+        .await?;
+    Ok(ours.first().and_then(|x| x["id"].as_str().map(String::from)))
 }
 /// A session to go on with, also one that was archived.
 async fn named(conn: &Conn, name: &str) -> Result<Option<String>> {

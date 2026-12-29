@@ -201,3 +201,33 @@ test("an old daemon cannot pass a shortened result off as complete", async () =>
   assert.equal((await session.result("short")).result, "ok");
   await assert.rejects(session.result("long"), { code: "TRUNCATED" });
 });
+
+for (const paged of [true, false])
+  test(`session history follows only advertised pages (paged=${paged})`, async (t) => {
+    const spawn = childProcess.spawn;
+    t.mock.method(childProcess, "spawn", (_file, _args, options) =>
+      spawn(process.execPath, ["-e", `
+        console.log(JSON.stringify({"healix-bridge":"test"}));
+        require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+          const {method,id,params} = JSON.parse(line);
+          const hello = {protocol:1,server_id:"one",capabilities:["sessions","tasks","events.resume","approvals"]};
+          if (${paged}) hello.capabilities.push("session_pages");
+          const page = params?.cursor === "after" ? {rows:[{id:"b"}],next_cursor:null} : {rows:[{id:"a"}],next_cursor:"after"};
+          const result = method==="hello" ? hello : params?.page ? page : [{id:"legacy"}];
+          console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+        });
+      `], options),
+    );
+    syncBuiltinESMExports();
+    try {
+      const client = await createHealix({ mode: "daemon" });
+      try {
+        assert.deepEqual((await client.sessions.list()).map((row) => row.id), paged ? ["a", "b"] : ["legacy"]);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });

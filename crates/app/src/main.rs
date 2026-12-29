@@ -13,6 +13,7 @@ mod markdown;
 mod ops;
 mod pick;
 mod run;
+mod sessions;
 mod show;
 mod update;
 mod view;

@@ -937,6 +937,18 @@ pub enum SessionCmd {
         /// Include archived sessions and subagents
         #[arg(long)]
         all: bool,
+        /// Limit the number of matching sessions
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+        /// Search session names, titles and IDs
+        #[arg(long)]
+        search: Option<String>,
+        /// Match a session directory
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Only work in progress or waiting for input or approval
+        #[arg(long)]
+        running: bool,
     },
     Create {
         name: Option<String>,
