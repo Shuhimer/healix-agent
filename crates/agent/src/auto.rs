@@ -1,6 +1,6 @@
 //! The scope confirmed by one controller. Never serialized or inherited.
 //! Only policy decides which calls it covers.
-use crate::{Runtime, policy::normalize, session::Session};
+use crate::{Decision, Runtime, Tool, ToolCtx, policy::normalize, session::Session};
 use healix_core::{config::Profile, sha256_hex};
 use healix_platform::{file, shell::which};
 use serde_json::{Value, json};
@@ -167,9 +167,27 @@ pub(crate) fn bundle(root: &Path, cargo: bool) -> Option<Bundle> {
     }
     let (program, id) = binary(name, root)?;
     let node = if cargo { None } else { Some(binary("node", root)?) };
-    let files = digest(root.ancestors().flat_map(|p| files.iter().map(move |f| p.join(f))))?;
-    let identity = sha256_hex(json!([id, node, files]).to_string());
+    let home = std::env::home_dir()?;
+    let mut configs = vec![];
+    if cargo {
+        let base = std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
+        if !base.is_absolute() {
+            return None;
+        }
+        configs.extend(["config", "config.toml"].map(|name| base.join(name)));
+    }
+    let files = digest(root.ancestors().flat_map(|p| files.iter().map(move |f| p.join(f))).chain(configs))?;
+    let identity = sha256_hex(json!([id, node, files, environment()]).to_string());
     Some(Bundle { program, identity })
+}
+
+// Runtime overrides, preload variables and credentials do not belong to
+// a bundle. The operator's scrub list and the project's tighter rules still apply.
+fn environment() -> Vec<(String, String)> {
+    ["HOME", "PATH", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), std::env::var(key).ok()?)))
+        .collect()
 }
 
 impl Runtime {
@@ -189,8 +207,6 @@ impl Runtime {
     }
 }
 
-use crate::{Decision, Tool, ToolCtx, grants::Caller};
-
 pub(crate) struct Ticket {
     pub scope: Arc<Scope>,
     pub task: String,
@@ -198,12 +214,13 @@ pub(crate) struct Ticket {
 
 impl Ticket {
     pub(crate) fn current(s: &Session) -> Option<(Self, bool)> {
-        let c = Caller::of(s);
-        if !c.attended || c.subagent || s.id != c.session {
+        let live = s.live();
+        let turn = live.turn.as_ref()?;
+        if !turn.attended || s.depth != 0 || turn.session != s.id || live.above.is_some() {
             return None;
         }
-        let task = c.task?;
-        let (scope, reject) = s.live().auto.bound(&task)?;
+        let (scope, reject) = live.auto.bound(&turn.id)?;
+        let task = turn.id.clone();
         Some((Self { scope, task }, reject))
     }
 
@@ -230,11 +247,26 @@ impl Ticket {
             let path = b.as_ref()?.program.to_str()?;
             let cmd = healix_platform::ExecSpec::new(path, crate::tool::strings(args, "args"));
             let mut cmd = rt.confine(rt.limit(cmd, &s.workspace, None), &s.workspace, &s.id).ok()?;
+            let keep = environment().into_iter().filter(|(k, _)| !cmd.is_scrubbed(k.as_ref())).collect::<Vec<_>>();
+            if !keep.iter().any(|(k, _)| k == "PATH") {
+                return None;
+            }
+            cmd.scrub.push("*".into());
+            cmd.env.extend(keep);
             let limits = cmd.sandbox.as_mut()?;
             if limits.network {
                 return None;
             }
-            limits.no_write.push(self.scope.root.join(".git"));
+            let home = std::env::home_dir()?;
+            let cargo = std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
+            limits.no_read.extend(["credentials", "credentials.toml"].map(|p| cargo.join(p)));
+            limits
+                .no_read
+                .extend([".netrc", ".npmrc", ".git-credentials", ".docker/config.json"].map(|p| home.join(p)));
+            limits.no_read.extend([".env", ".npmrc"].map(|p| self.scope.root.join(p)));
+            limits
+                .no_write
+                .extend([".git", ".github", ".healix", ".claude", ".cargo"].map(|p| self.scope.root.join(p)));
             Some(cmd)
         } else {
             None

@@ -896,6 +896,21 @@ pub fn suggested_rule(a: &serde_json::Value) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn automatic_node_calls_are_exact_argv() {
+        let selected = |args| exact_bundle(&serde_json::json!({"program":"npm","args":args}));
+        assert_eq!(selected(vec!["test"]), Some(false));
+        assert_eq!(selected(vec!["run", "build"]), Some(false));
+        for args in
+            [vec!["run", "test"], vec!["test", "--"], vec!["run", "build;pwd"], vec!["install"], vec!["publish"]]
+        {
+            assert_eq!(selected(args), None);
+        }
+        for other in ["./npm", "NPM", "node", "sh", "npx"] {
+            assert_eq!(exact_bundle(&serde_json::json!({"program":other,"args":["test"]})), None);
+        }
+    }
+
     struct Env {
         dir: tempfile::TempDir,
         engine: PolicyEngine,

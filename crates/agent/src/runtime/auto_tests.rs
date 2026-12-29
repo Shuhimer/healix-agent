@@ -154,3 +154,29 @@ async fn an_edit_cannot_change_a_second_name() {
     let p = prepare(&rt, &s, "write", json!({"path":"src.rs","content":"new"})).await;
     assert!(matches!(p.outcome, Prep::Answer(_)));
 }
+
+#[tokio::test]
+async fn the_launch_is_confined_and_inherits_no_script_overrides_or_credentials() {
+    let mut config = Config::default();
+    config.shared.sandbox.tighter.enabled = true;
+    let (_dir, rt, s) = setup(config);
+    rt.policy
+        .sandbox_support
+        .set(|| Ok(healix_platform::sandbox::Support { means: "mock", devices: true, signals: true }))
+        .unwrap();
+    std::fs::write(s.workspace.join("Cargo.toml"), "[workspace]").unwrap();
+    enable(&rt, &s);
+    let prepared = prepare(&rt, &s, "exec", json!({"program":"cargo","args":["test"]})).await;
+    let Prep::Run { automatic: Some(ticket), tool, .. } = prepared.outcome else {
+        panic!("expected a confined launch")
+    };
+    let ui: Arc<dyn Ui> = Arc::new(Decline);
+    let ctx = rt.ctx(&s, &ui, &CancellationToken::new(), &prepared.call);
+    let spec = ticket.start(&ctx, &tool, &prepared.call.arguments).await.unwrap().unwrap();
+    assert!(Path::new(&spec.program).is_absolute());
+    assert!(spec.sandbox.as_ref().is_some_and(|l| !l.network));
+    for variable in ["NODE_OPTIONS", "BASH_ENV", "RUSTC_WRAPPER", "AWS_ACCESS_KEY_ID", "GITHUB_TOKEN"] {
+        assert!(spec.is_scrubbed(variable.as_ref()), "{variable}");
+        assert!(!spec.env.iter().any(|(k, _)| k == variable));
+    }
+}
