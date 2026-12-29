@@ -746,6 +746,13 @@ healix attach 백엔드             # Ctrl+B d 로 나오면 작업은 계속됩
 healix dashboard
 ```
 
+스크립트에서 `healix run --json "안녕"`은 결과 객체 하나를 출력합니다.
+`--stream`만 쓰면 세션 이벤트를 한 줄에 하나씩 출력합니다. 두 옵션을 함께
+쓰면 이벤트 다음에 `"kind":"run.result"`와 JSON 결과 필드를 담은 요약 한 줄이
+옵니다. 요약에는 이벤트 일련번호가 없습니다. 진단은 표준 오류로 출력하며
+완료 이벤트를 받아도 종료 코드를 확인하세요. 연결이 끊기거나 명령이 중단되면
+요약 없이 끝날 수 있습니다.
+
 대기 중인 작업을 `healix task pause ID`로 멈추면 `healix task resume ID`를
 실행할 때까지 시작하지 않습니다. 이미 실행 중이면 현재 단계가 끝날 때
 멈춥니다. `healix task cancel ID`로 대기 중인 작업을 취소하면 데몬이

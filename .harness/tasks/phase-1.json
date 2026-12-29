@@ -2843,6 +2843,37 @@
     ]
   },
   {
+    "id": "A-49",
+    "title": "Keep streaming run output line oriented",
+    "description": "Let scripts parse every line when both JSON and streaming are requested.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Emit one JSON record per line with a final run.result summary when both flags are set",
+      "Preserve stream-only events, JSON-only results and decline status"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/person.rs::streaming_json_keeps_one_record_per_line_and_one_run_summary",
+      "crates/app/tests/person.rs::streaming_json_preserves_a_decline_and_its_exit_code"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/app/src/run.rs"
+    ],
+    "limitations": [
+      "A broken transport can end the stream before a summary."
+    ],
+    "evidence": [
+      "The released command returned success but its multiline summary failed line-by-line JSON decoding."
+    ]
+  },
+  {
     "id": "A-51",
     "title": "Find sessions throughout a long history",
     "description": "Request newest-first filtered pages, keeping older clients and servers interoperable.",

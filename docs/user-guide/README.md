@@ -454,6 +454,13 @@ healix session fork api          # try something else with the same history
 healix session handoff api       # a fresh context with a structured record
 ```
 
+For scripts, `healix run --json "hello"` writes one result object.
+`--stream` alone writes one session event per line. With both flags, the last
+line after those events is a single summary with `"kind":"run.result"` and
+the fields of the JSON result. It has no event sequence number. Read diagnostics
+from stderr and check the exit code even if you receive a completed event.
+A disconnected or interrupted command may end without a summary.
+
 Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
 If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot

@@ -14,6 +14,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
   when a task result exceeds the 4,000-byte preview.
+- Keep every line of `healix run --stream --json` valid JSON, including the final run summary.
 
 ## [0.1.7] - 2026-12-29
 

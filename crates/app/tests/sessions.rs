@@ -547,6 +547,11 @@ fn long_results_are_whole_in_scripts_but_short_in_lists() {
     assert!(list[0]["result"].as_str().unwrap().len() < 4100);
     let plain = e.ok(&["--standalone", "run", "report"]);
     whole(plain.trim_end());
+    let lines = e.ok(&["--standalone", "run", "--stream", "--json", "report"]);
+    let summary: serde_json::Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["kind"], "run.result");
+    assert_eq!(summary["result_truncated"], false);
+    whole(summary["result"].as_str().unwrap());
 }
 
 #[test]
