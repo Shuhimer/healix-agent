@@ -330,15 +330,18 @@ fn files_of_another_account_give_no_instructions() {
     e.write("plain/.git/evil", "");
     assert!(instructions::project(&e.rt, &ws).0.contains("AROUND"), "as long as it is ours");
     let e = Env::new(&files);
-    e.write("plain/ws/AGENTS.md", "WS");
-    e.write("plain/AGENTS.md", "AROUND");
-    e.write("plain/.git/HEAD", "");
+    // A rejected repository path can contain WS, as a random temp directory did in CI.
+    let content = "WS: local instruction body";
+    e.write("WS/plain/ws/AGENTS.md", content);
+    e.write("WS/plain/AGENTS.md", "AROUND");
+    e.write("WS/plain/.git/HEAD", "");
     let git = |p: &Path| if p.ends_with(".git") { Some(4_000_001) } else { healix_platform::sys::owner_of(p) };
     assert!(e.rt.owner.set(git).is_ok());
-    for ws in ["plain/ws", "plain/ws/deeper"] {
+    for ws in ["WS/plain/ws", "WS/plain/ws/deeper"] {
         std::fs::create_dir_all(e.dir.path().join(ws)).unwrap();
         let (t, all) = instructions::project(&e.rt, &e.dir.path().join(ws));
-        assert!(t.contains("WS") == (ws == "plain/ws") && !t.contains("AROUND"), "{t}");
+        assert_eq!(t.matches(content).count(), usize::from(ws == "WS/plain/ws"), "{t}");
+        assert!(!t.contains("AROUND"), "{t}");
         assert!(t.contains(".git\" (belongs to another account, so nothing above"), "{t}");
         assert_eq!(why(&all, "plain/.git"), "left repository");
         let all = instructions::overview(&e.rt, "", &e.dir.path().join(ws)).unwrap();
