@@ -18,7 +18,7 @@ const REQUIRED: &str = "
            OR t.state>'failed'
            OR (t.state='failed' AND t.recovery GLOB 'limit.*'
                AND t.started=1 AND t.depth=0 AND t.origin IN ('operator','standalone')
-               AND (t.deadline IS NULL OR t.deadline>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+               AND (t.deadline IS NULL OR t.deadline>?3)
                AND NOT EXISTS (SELECT 1 FROM agent_tasks later WHERE later.session_id=t.session_id
                                AND later.started_at>t.finished_at))
     ),
@@ -53,13 +53,13 @@ pub(super) fn sessions() -> String {
            AND NOT EXISTS (SELECT 1 FROM scheduled WHERE bound=s.id OR target=s.id OR target=s.name
                            OR (length(target)>=4 AND substr(s.id,-length(target))=target COLLATE NOCASE))
            AND NOT EXISTS (SELECT 1 FROM locks WHERE resource='session:'||s.id
-                           AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                           AND expires_at>?3)
            AND NOT EXISTS (SELECT 1 FROM undoing WHERE session_id=s.id)
            AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE session_id=s.id AND status='started' AND mutates=1)
            AND s.id NOT IN (SELECT session_id FROM background_processes WHERE finished_at IS NULL)
            AND NOT EXISTS (SELECT 1 FROM grant_lists WHERE session_id=s.id AND status='open')
            AND s.id NOT IN (SELECT session_id FROM approvals WHERE session_id IS NOT NULL AND status='pending'
-                           AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+                           AND expires_at>?3)"
     )
 }
 
@@ -85,3 +85,32 @@ pub(super) const TOOLS: &str = "
     AND e.session_id NOT IN (SELECT session_id FROM agent_tasks
                              WHERE state NOT IN ('completed','failed','cancelled')
                              AND (started_at IS NOT NULL OR started=1))";
+
+#[cfg(test)]
+mod tests {
+    use crate::{Db, Result};
+    use rusqlite::params;
+
+    #[test]
+    fn eligibility_changes_at_the_approval_deadline_on_the_callers_clock() -> Result<()> {
+        let db = Db::memory()?;
+        db.exec("INSERT INTO sessions(id,created_at,updated_at) VALUES('old','2000','2000')", [])?;
+        let id = db.request_approval(
+            "old",
+            None,
+            "test",
+            &serde_json::Value::Null,
+            "R2",
+            "fp",
+            "",
+            std::time::Duration::ZERO,
+        )?;
+        let deadline = "2999-01-01T00:00:00.001Z";
+        db.exec("UPDATE approvals SET expires_at=?1 WHERE id=?2", params![deadline, id])?;
+        let sql = format!("SELECT count(*) FROM ({} LIMIT ?2)", super::sessions());
+        let eligible = |at: &str| db.count(&sql, params!["2020", 1, at]);
+        assert_eq!(eligible("2999-01-01T00:00:00.000Z")?, 0);
+        assert_eq!(eligible(deadline)?, 1);
+        Ok(())
+    }
+}

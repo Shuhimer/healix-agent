@@ -112,5 +112,90 @@
       "Local Linux x86_64: each fault was seen in a failing test before it was mended, except for the tests of the first health request, `--alive`, opening a session, a panicking handler, a failed check, given up together and retention with a transcript, which were written with the change or guard what held",
       "Clippy for x86_64-pc-windows-gnu from Linux; nothing ran on Windows or macOS"
     ]
+  },
+  {
+    "id": "O-03",
+    "title": "Monitor events and their notification queues agree",
+    "description": "A failed notification write could leave an event marked notified with no message for any channel. An acknowledgement failure could leave messages for a pending event.",
+    "phase": 3,
+    "priority": "P0",
+    "dependencies": [
+      "O-02"
+    ],
+    "acceptance": [
+      "The notification batch and its event acknowledgement either both commit or both roll back",
+      "A later event in the same read can still be processed, and a restart recovers pending messages",
+      "Clients and hooks hear about a notification only after a successful commit, including when no channels match",
+      "A check that cannot run retries its warning after the reminder or notification batch could not be saved",
+      "An incident cannot become resolved without its resolution timeline entry"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/ops/tests/engine.rs::an_event_and_its_notifications_commit_together",
+      "crates/ops/tests/engine.rs::a_relay_cannot_see_half_a_batch_of_destinations",
+      "crates/ops/tests/engine.rs::even_without_channels_clients_only_hear_about_committed_events",
+      "crates/ops/tests/engine.rs::a_blind_monitor_retries_after_the_queue_could_not_be_written",
+      "crates/ops/tests/engine.rs::resolving_an_incident_commits_its_timeline_together"
+    ],
+    "verify": [
+      "cargo test --locked -p healix-ops --test engine",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/ops/src/monitor.rs",
+      "crates/ops/src/notify.rs",
+      "docs/adr/0077-monitor-notifications.md",
+      "crates/ops/src/incident.rs"
+    ],
+    "limitations": [
+      "The startup recovery pass still checks at most 1,000 pending events",
+      "Delivery over the network and live hooks are outside the transaction"
+    ],
+    "evidence": [
+      "Linux x86_64, temporary SQLite databases and local channels. Fault injection reproduced the failures before the changes. All four regression tests passed after the changes.",
+      "Of 49 engine tests, 45 passed. Four tests require Landlock, which this kernel did not provide.",
+      "An injected timeline failure left the incident resolved before the fix. The regression checks rollback and exactly one resolution after retry."
+    ]
+  },
+  {
+    "id": "O-04",
+    "title": "Recover unattended work without blocking unrelated monitors and schedules",
+    "description": "Restarting was the only recovery for pending monitor events. A damaged schedule could prevent the scheduler from resuming any work.",
+    "phase": 3,
+    "priority": "P1",
+    "dependencies": [
+      "O-03"
+    ],
+    "acceptance": [
+      "Retry pending events without a restart and reach the end even after 1,000 failed writes",
+      "A later investigation rule cannot launch an investigation on an earlier event",
+      "An unreadable schedule interrupts its own run and other schedules resume",
+      "Never dispatch an attempt while its number cannot be recorded"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/ops/tests/engine.rs::unattended_recovery_retries_failed_writes_without_a_restart",
+      "crates/ops/tests/engine.rs::unattended_recovery_goes_past_a_page_that_cannot_be_handled",
+      "crates/ops/tests/engine.rs::unattended_recovery_isolates_an_unreadable_schedule",
+      "crates/ops/tests/engine.rs::unattended_recovery_waits_for_a_durable_attempt_before_sending",
+      "crates/ops/tests/engine.rs::unattended_recovery_never_borrows_a_later_investigation_rule"
+    ],
+    "verify": [
+      "cargo test --locked -p healix-ops --test engine unattended_recovery",
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/ops/src/monitor.rs",
+      "crates/ops/src/schedule.rs",
+      "docs/adr/0081-unattended-recovery.md"
+    ],
+    "limitations": [
+      "A slow database operation can exceed the page time budget",
+      "Channel delivery and live hooks are outside the recovery transaction"
+    ],
+    "evidence": [
+      "Linux x86_64, temporary SQLite databases and a local fake host. All five regressions failed on the previous version and passed with the changes.",
+      "Of 54 engine tests, 50 passed. Four require Landlock, which this kernel did not provide."
+    ]
   }
 ]

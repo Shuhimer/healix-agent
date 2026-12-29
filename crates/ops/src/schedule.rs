@@ -473,7 +473,25 @@ impl Ops {
     async fn execute_run(&self, s: &Spec, schedule: &str, run: &str, first: u32) {
         let mut attempt = first;
         let r = loop {
-            let _ = self.rt.db.exec("UPDATE schedule_runs SET attempt=?2 WHERE id=?1", params![run, attempt]);
+            // The attempt is part of the task key. Never dispatch a new key
+            // that a restart would be unable to reconstruct.
+            let mut pause = Duration::from_secs(1);
+            loop {
+                if self.stop.is_cancelled() {
+                    return;
+                }
+                match self
+                    .rt
+                    .db
+                    .exec("UPDATE schedule_runs SET attempt=?2 WHERE id=?1 AND status='running'", params![run, attempt])
+                {
+                    Ok(0) => return,
+                    Ok(_) => break,
+                    Err(_) => tracing::error!(run, attempt, "cannot save the scheduled attempt"),
+                }
+                tokio::select! { _ = tokio::time::sleep(pause) => {}, _ = self.stop.cancelled() => return }
+                pause = (pause * 2).min(Duration::from_secs(60));
+            }
             let r = self.perform(s, schedule, run, attempt).await;
             if self.stop.is_cancelled() {
                 // Continued by the next daemon.
@@ -598,7 +616,16 @@ impl Ops {
             if lock(&self.runs).contains(text(&r, "id")) {
                 continue;
             }
-            let s: Spec = serde_json::from_value(r["spec"].clone())?;
+            let Ok(s) = serde_json::from_value::<Spec>(r["spec"].clone()) else {
+                // Do not restart the whole engine over a damaged definition.
+                // A person can inspect the interrupted run and repair the schedule.
+                self.rt.db.exec(
+                    "UPDATE schedule_runs SET status='interrupted', detail=?2, finished_at=?3
+                     WHERE id=?1 AND status='running'",
+                    params![text(&r, "id"), self.rt.config.language.notification().t("e.schedule_unreadable"), now()],
+                )?;
+                continue;
+            };
             if matches!(s.action, Action::Remediation { .. }) {
                 // Remediation has its own recovery; never start it again from here.
                 self.rt.db.exec(

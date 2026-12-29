@@ -72,6 +72,10 @@ fn pause(tries: u64) -> i64 {
     5i64.saturating_mul(1 << tries.min(8)).min(LONGEST_PAUSE)
 }
 
+/// A monitor records the event in the same transaction as its destinations.
+/// Zero affected rows means another handler already claimed the event.
+type Record<'a> = dyn Fn(&Connection) -> healix_storage::rusqlite::Result<usize> + 'a;
+
 impl Ops {
     fn lang(&self, c: &ChannelConfig) -> Lang {
         c.language.as_deref().and_then(Lang::parse).unwrap_or_else(|| self.rt.config.language.notification())
@@ -80,23 +84,17 @@ impl Ops {
     /// Store a message for every channel it concerns. Failing to do so must
     /// not stop what caused it.
     pub fn notify(&self, m: Message) {
-        if let Err(e) = self.enqueue(&m) {
-            tracing::error!("notification {:?}: {e:#}", m.title.0);
+        if let Err(e) = self.enqueue(&m, None) {
+            tracing::error!("notification {:?}: {}", m.title.0, redact(&format!("{e:#}")));
         }
     }
 
-    fn enqueue(&self, m: &Message) -> Result<()> {
+    pub(crate) fn enqueue(&self, m: &Message, record: Option<&Record<'_>>) -> Result<()> {
         let c = &self.rt.config.notifications;
         let args: Vec<(&str, &str)> = m.title.1.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let level = parse_severity(m.severity).unwrap_or(4);
         let body = redact(&tx::strip_ansi(&m.body));
-        let l = self.rt.config.language.notification();
-        // Connected clients are told in any case.
-        self.emit(
-            "notification.sent",
-            json!({"severity": m.severity, "title": redact(&l.tf(m.title.0, &args)), "incident_id": m.incident}),
-        );
-        self.tell_hooks(m, &l.tf(m.title.0, &args), &body);
+        let title = redact(&self.rt.config.language.notification().tf(m.title.0, &args));
         let window = m.window.map_or(c.dedup_secs, |w| w.as_secs());
         let since = fmt_time(chrono::Utc::now() - chrono::Duration::seconds(window as i64));
         let mut recipients = Vec::new();
@@ -111,13 +109,18 @@ impl Ops {
             }
             recipients.push((name, redact(&self.lang(ch).tf(m.title.0, &args))));
         }
-        if recipients.is_empty() {
-            return Ok(());
-        }
         // A failed delivery may be relayed immediately. Publish all its
         // original destinations together so the relay sees the whole set.
         let at = now();
-        self.rt.db.tx(|db| {
+        let store = |db: &Connection| -> Result<bool> {
+            if let Some(record) = record
+                && record(db)? == 0
+            {
+                return Ok(false);
+            }
+            if recipients.is_empty() {
+                return Ok(true);
+            }
             let mut insert = db.prepare_cached(
                 "INSERT INTO notifications(id,channel,severity,title,body,dedup_key,incident_id,next_attempt,created_at)
                  SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?8
@@ -125,7 +128,7 @@ impl Ops {
                    SELECT 1 FROM notifications WHERE channel=?2 AND dedup_key=?6 AND created_at>?9
                  )",
             )?;
-            for (name, title) in recipients {
+            for (name, title) in &recipients {
                 insert.execute(params![
                     new_id("ntf"),
                     name,
@@ -138,9 +141,18 @@ impl Ops {
                     since
                 ])?;
             }
-            Ok(())
-        })?;
-        self.outbox.notify_one();
+            Ok(true)
+        };
+        if (record.is_some() || !recipients.is_empty()) && !self.rt.db.tx(store)? {
+            return Ok(());
+        }
+        if !recipients.is_empty() {
+            self.outbox.notify_one();
+        }
+        // Even without matching channels clients and hooks hear about a
+        // committed event. An aborted write must leave both untouched.
+        self.emit("notification.sent", json!({"severity": m.severity, "title": title, "incident_id": m.incident}));
+        self.tell_hooks(m, &title, &body);
         Ok(())
     }
 

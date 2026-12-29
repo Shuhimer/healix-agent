@@ -2650,7 +2650,8 @@
       "crates/app/tests/replace.rs::a_slow_start_is_waited_for_and_no_failure",
       "crates/app/tests/replace.rs::a_daemon_that_does_not_know_the_request_is_left_alone",
       "crates/app/tests/launcher.rs::only_newer_versions_and_known_ways_to_go_on_are_accepted",
-      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work"
+      "crates/app/tests/sessions.rs::a_new_version_is_installed_after_the_work",
+      "crates/ops/tests/engine.rs::unattended_recovery_begins_nothing_in_a_daemon_that_ends"
     ],
     "verify": [
       "cargo xtask verify",

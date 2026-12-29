@@ -176,6 +176,36 @@ fn channel(dir: &Path, url: &str) -> String {
     format!("[notifications.channels.hook]\ntype = 'webhook'\nurl = '{url}'\n")
 }
 
+#[tokio::test]
+async fn resolving_an_incident_commits_its_timeline_together() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    let open = healix_ops::incident::Open { title: "outage".into(), ..Default::default() };
+    let incident = r.ops.open_incident(open, "monitor:m").unwrap();
+    let id = incident["id"].as_str().unwrap();
+    let resolve = || r.ops.resolve(id, "monitor:m", &json!({"note":"back online"}));
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TRIGGER stop_resolution BEFORE INSERT ON incident_timeline
+        WHEN NEW.kind='resolved' BEGIN SELECT RAISE(ABORT,'no history'); END",
+            [],
+        )
+        .unwrap();
+    assert!(resolve().is_err());
+    let still_open = r.ops.incident(id).unwrap();
+    assert_eq!(still_open["status"], incident["status"]);
+    assert!(still_open["resolved_at"].is_null());
+    r.ops.rt.db.exec("DROP TRIGGER stop_resolution", []).unwrap();
+    resolve().unwrap();
+    assert!(resolve().is_err());
+    let closed = r.ops.incident(id).unwrap();
+    assert_eq!(closed["status"], "resolved");
+    assert_eq!(closed["timeline"][1]["kind"], "resolved");
+    assert_eq!(r.count("SELECT count(*) FROM incident_timeline WHERE kind='resolved'"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn outage_becomes_one_incident_and_closes_with_the_recovery() {
     let d = dir();
@@ -2010,9 +2040,11 @@ async fn a_relay_cannot_see_half_a_batch_of_destinations() {
         .unwrap();
     r.ops.notify(alarm("P0", "partial"));
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
     r.ops.rt.db.exec("DROP TRIGGER stop_batch", []).unwrap();
     r.ops.notify(alarm("P0", "partial"));
     assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='partial'"), 2);
+    assert_eq!(r.emitted("notification.sent"), 1);
 }
 
 #[tokio::test]
@@ -2094,4 +2126,292 @@ async fn a_report_that_a_model_writes_counts_as_usage() {
     r.ops.rt.db.exec("ALTER TABLE usage_daily RENAME COLUMN reported TO away", []).unwrap();
     let v = r.call("report.generate", json!({"kind": "daily", "format": "json"})).await;
     assert_eq!(v["content"]["narrative"]["text"], "calm", "{v}");
+}
+
+#[tokio::test]
+async fn an_event_and_its_notifications_commit_together() {
+    let d = dir();
+    let cfg = "[notifications.channels.a]\ntype='console'\n[notifications.channels.b]\ntype='console'";
+    let log = d.path().join("app.log");
+    std::fs::write(&log, "").unwrap();
+    let r = Rig::started(d.path(), cfg);
+    r.monitor(json!({"name":"watch","check":{"type":"log","path":log},"interval_secs":1,"on_event":"notify"})).await;
+    r.health("watch", "ok").await;
+    let db = &r.ops.rt.db;
+    // Fail the second destination of one event and the acknowledgement of another.
+    db.exec(
+        "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         WHEN NEW.body='bad_batch' AND EXISTS (SELECT 1 FROM notifications WHERE dedup_key=NEW.dedup_key)
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    db.exec(
+        "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.message='bad_ack'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    std::fs::write(&log, "bad_batch\nbad_ack\ngood\n").unwrap();
+    until("a later event", async || {
+        (r.count("SELECT count(*) FROM events WHERE message='good' AND handled='notified'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 2);
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE body<>'good'"), 0);
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE body='good'"), 2);
+    assert_eq!(r.emitted("notification.sent"), 1);
+    end(r).await;
+
+    // The temporary triggers disappeared with the first connection.
+    let r = Rig::started(d.path(), cfg);
+    until("the unsent messages", async || {
+        (r.count("SELECT count(*) FROM events WHERE handled='notified'") == 3).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM notifications"), 6);
+    assert_eq!(r.count("SELECT count(*) FROM (SELECT DISTINCT channel,dedup_key FROM notifications)"), 6);
+    assert_eq!(r.emitted("notification.sent"), 2);
+}
+
+#[tokio::test]
+async fn a_blind_monitor_retries_after_the_queue_could_not_be_written() {
+    let d = dir();
+    let r = Rig::new(d.path(), "[notifications.channels.a]\ntype='console'");
+    r.monitor(json!({"name":"blind","check":{"type":"command","command":["no-such-program-hx"]},"interval_secs":1}))
+        .await;
+    r.ops
+        .rt
+        .db
+        .exec(
+            "CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+            [],
+        )
+        .unwrap();
+    r.ops.run().unwrap();
+    until("four failed checks", async || {
+        (r.count("SELECT coalesce(json_extract(state,'$.broken'),0) FROM monitors") >= 4).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
+    // Recording the interval before the next reminder can fail too.
+    let db = &r.ops.rt.db;
+    db.exec(
+        "CREATE TEMP TRIGGER stop_reminder BEFORE UPDATE OF state ON monitors
+         WHEN json_extract(NEW.state,'$.broken_told.times')=1
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    db.exec("DROP TRIGGER stop_batch", []).unwrap();
+    let checks = || r.count("SELECT json_extract(state,'$.broken') FROM monitors");
+    let before = checks();
+    until("another failed check", async || (checks() > before || r.emitted("notification.sent") > 0).then_some(()))
+        .await;
+    assert_eq!(r.count("SELECT count(*) FROM notifications"), 0);
+    assert_eq!(r.emitted("notification.sent"), 0);
+    db.exec("DROP TRIGGER stop_reminder", []).unwrap();
+    until("a reminder", async || {
+        (r.count("SELECT count(*) FROM notifications WHERE dedup_key LIKE 'broken:%'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
+    assert_eq!(r.emitted("notification.sent"), 1);
+}
+
+#[tokio::test]
+async fn even_without_channels_clients_only_hear_about_committed_events() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    for (id, age) in [("first", 30), ("second", 10)] {
+        db.exec(
+            "INSERT INTO events(id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+             VALUES(?1,'watch','line','P2','news',?1,?2,?2)",
+            params![id, ago(age)],
+        )
+        .unwrap();
+    }
+    db.exec(
+        "CREATE TEMP TRIGGER stop_ack BEFORE UPDATE OF handled ON events WHEN OLD.id='first'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    r.ops.run().unwrap();
+    until("a later event", async || {
+        (r.count("SELECT count(*) FROM events WHERE id='second' AND handled='notified'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
+    assert_eq!(r.emitted("notification.sent"), 1);
+}
+
+#[tokio::test]
+async fn unattended_recovery_retries_failed_writes_without_a_restart() {
+    let d = dir();
+    let r = Rig::new(d.path(), "[notifications.channels.a]\ntype='console'");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    db.exec(
+        "CREATE TEMP TRIGGER no_queue BEFORE INSERT ON notifications
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    db.exec(
+        "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+         SELECT 'retry',id,name,'line','P2','news','retry',?1,?1 FROM monitors",
+        [now()],
+    )
+    .unwrap();
+    r.ops.run().unwrap();
+    r.health("watch", "ok").await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 1);
+    assert_eq!(r.emitted("notification.sent"), 0);
+    db.exec("DROP TRIGGER no_queue", []).unwrap();
+    until("recovered queue", async || (r.emitted("notification.sent") == 1).then_some(())).await;
+    assert_eq!(r.count("SELECT count(*) FROM notifications WHERE dedup_key='retry'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='notified'"), 1);
+    assert_eq!(r.emitted("error"), 0);
+}
+
+#[tokio::test]
+async fn unattended_recovery_begins_nothing_in_a_daemon_that_ends() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    db.exec(
+        "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+         SELECT 'late',id,name,'line','P2','news','late',?1,?1 FROM monitors",
+        [now()],
+    )
+    .unwrap();
+    let own = r.ops.rt.gate.enter().await.unwrap();
+    let held = r.ops.rt.gate.hold(&own, Duration::from_secs(5)).await.unwrap();
+    r.ops.run().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pending = || r.count("SELECT count(*) FROM events WHERE handled='pending'");
+    assert_eq!(pending(), 1, "it is being decided whether the daemon ends");
+    held.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(pending(), 1, "the next daemon finds it");
+}
+
+#[tokio::test]
+async fn unattended_recovery_goes_past_a_page_that_cannot_be_handled() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"notify"})).await;
+    let db = &r.ops.rt.db;
+    db.exec(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+         INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+         SELECT printf('e%04d',i),id,name,'line','P2','news',i,?1,?1 FROM n CROSS JOIN monitors",
+        [now()],
+    )
+    .unwrap();
+    db.exec(
+        "CREATE TEMP TRIGGER no_ack BEFORE UPDATE OF handled ON events WHEN OLD.id<>'e1001'
+         BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    r.ops.run().unwrap();
+    until("the last event", async || {
+        (r.count("SELECT count(*) FROM events WHERE id='e1001' AND handled='notified'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='pending'"), 1000);
+    db.exec("DROP TRIGGER no_ack", []).unwrap();
+    until("another pass over the failed events", async || {
+        (r.count("SELECT count(*) FROM events WHERE handled='pending'") == 0).then_some(())
+    })
+    .await;
+    assert_eq!(r.emitted("notification.sent"), 1001);
+}
+
+#[tokio::test]
+async fn unattended_recovery_isolates_an_unreadable_schedule() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    for name in ["bad", "good"] {
+        r.call(
+            "schedule.create",
+            json!({"spec":{"name":name,"when":{"every_secs":600},
+              "action":{"type":"prompt","prompt":name}}}),
+        )
+        .await;
+    }
+    let db = &r.ops.rt.db;
+    db.exec("UPDATE schedules SET spec='{}' WHERE name='bad'", []).unwrap();
+    db.exec(
+        "INSERT INTO schedule_runs(id,schedule_id,due_at,status,started_at)
+             SELECT name,id,?1,'running',?1 FROM schedules ORDER BY name",
+        [now()],
+    )
+    .unwrap();
+    r.ops.run().unwrap();
+    until("the good schedule resumes independently", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE id='good' AND status='completed'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.count("SELECT count(*) FROM schedule_runs WHERE id='bad' AND status='interrupted'"), 1);
+    assert_eq!(r.emitted("error"), 0);
+    let prompts = r.host.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].text, "good");
+}
+
+#[tokio::test]
+async fn unattended_recovery_waits_for_a_durable_attempt_before_sending() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.call(
+        "schedule.create",
+        json!({"spec":{"name":"test","when":{"every_secs":600},
+             "action":{"type":"prompt","prompt":"go"}}}),
+    )
+    .await;
+    let db = &r.ops.rt.db;
+    db.exec(
+        "CREATE TEMP TRIGGER no_attempt BEFORE UPDATE OF attempt ON schedule_runs
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        [],
+    )
+    .unwrap();
+    r.call("schedule.run", json!({"name":"test"})).await;
+    tokio::task::yield_now().await;
+    assert!(r.host.prompts.lock().unwrap().is_empty());
+    db.exec("DROP TRIGGER no_attempt", []).unwrap();
+    until("attempt saved", async || {
+        (r.count("SELECT count(*) FROM schedule_runs WHERE status='completed'") == 1).then_some(())
+    })
+    .await;
+    assert_eq!(r.host.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unattended_recovery_never_borrows_a_later_investigation_rule() {
+    let d = dir();
+    let r = Rig::new(d.path(), "");
+    r.monitor(json!({"name":"watch","check":{"type":"agent","prompt":"ok?"},"on_event":"investigate"})).await;
+    r.ops
+        .rt
+        .db
+        .exec(
+            "INSERT INTO events(id,monitor_id,monitor,kind,severity,message,fingerprint,created_at,updated_at)
+         SELECT 'old',id,name,'line','P2','earlier','old',?1,?1 FROM monitors",
+            [ago(3600)],
+        )
+        .unwrap();
+    r.ops.run().unwrap();
+    r.health("watch", "ok").await;
+    assert_eq!(r.count("SELECT count(*) FROM events WHERE handled='recorded'"), 1);
+    assert_eq!(r.count("SELECT count(*) FROM incidents"), 0);
 }
