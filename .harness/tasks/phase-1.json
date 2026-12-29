@@ -2531,7 +2531,7 @@
     ],
     "evidence": [
       "CI on windows-2025 at 9ad4c29: 17 of the 18 tests in crates/agent/tests/windows.rs passed, and those of the platform, with the real PowerShell 5.1 and 7, cmd, programs of Git, junctions, extra streams, hard links, names that differ only in capitals and a name used again. The other one failed because it used a name again that another shell had just removed, which asks by design; it has a name for each shell now",
-      "What a second review changed after that commit, such as names of streams for file tools, twins of the workspace for all tools and where a file is looked for after a cd, has not run on Windows yet. Nothing is known from windows-11-arm",
+      "CI at 333a774: all tests in crates/agent/tests/windows.rs and those of the platform passed on windows-2025 and windows-11-arm, also names of streams for file tools, twins of the workspace and where a file is looked for after a cd; macos-15 passed too. Windows gives the plain path for the stream of a file that exists, but cannot find a new name below there::$INDEX_ALLOCATION, so that way in was open only for what did not exist yet",
       "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
       "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
     ]
