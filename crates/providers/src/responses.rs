@@ -1,7 +1,7 @@
 //! Responses API adapter for OpenAI. Its current models call tools only here,
 //! not through Chat Completions.
 use crate::replay::{self, Part};
-use crate::{openai::OpenAi, sse, types::*};
+use crate::{billed, openai::OpenAi, sse, types::*};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -106,6 +106,9 @@ struct Acc {
     started: Vec<String>,
     /// The closing response object.
     end: Option<Value>,
+    usage: Usage,
+    /// Whether a cost in the usage means US dollars.
+    usd: bool,
 }
 
 fn failure(e: &Value) -> ProviderError {
@@ -121,6 +124,19 @@ fn failure(e: &Value) -> ProviderError {
 }
 
 impl Acc {
+    /// Of the closing response object, also of one that failed.
+    fn count(&mut self, u: &Value) {
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        self.usage = Usage {
+            input: n(&u["input_tokens"]),
+            cache_write: n(&u["input_tokens_details"]["cache_write_tokens"]),
+            incomplete: !u["input_tokens"].is_u64() || !u["output_tokens"].is_u64(),
+            output: n(&u["output_tokens"]),
+            cached: n(&u["input_tokens_details"]["cached_tokens"]),
+            cost_picousd: billed::take(u, self.usd, None),
+        };
+    }
+
     fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
         match v["type"].as_str().unwrap_or("") {
             "response.output_text.delta" | "response.refusal.delta" => {
@@ -137,8 +153,27 @@ impl Acc {
             "response.output_item.done" => {
                 self.items.push((v["output_index"].as_u64().unwrap_or(self.items.len() as u64), v["item"].clone()));
             }
-            "response.completed" | "response.incomplete" => self.end = Some(v["response"].clone()),
-            "response.failed" => return Err(failure(&v["response"]["error"])),
+            "response.completed" | "response.incomplete" => {
+                let end = &v["response"];
+                // It is charged for whether or not it is whole.
+                self.count(&end["usage"]);
+                // Without a reason an incomplete item could be mistaken for
+                // a request to execute a tool.
+                let valid = if v["type"] == "response.completed" {
+                    end["status"] == "completed"
+                } else {
+                    end["incomplete_details"]["reason"].is_string()
+                        && (end.get("status").is_none() || end["status"] == "incomplete")
+                };
+                if !valid {
+                    return Err(ProviderError::Malformed("the stream ended before the answer was complete".into()));
+                }
+                self.end = Some(end.clone());
+            }
+            "response.failed" => {
+                self.count(&v["response"]["usage"]);
+                return Err(failure(&v["response"]["error"]));
+            }
             "error" => return Err(failure(v.get("error").filter(|e| e.is_object()).unwrap_or(v))),
             _ => {}
         }
@@ -147,6 +182,7 @@ impl Acc {
 
     /// A complete response that was not streamed.
     fn whole(&mut self, v: Value, sink: Sink<'_>) -> Result<(), ProviderError> {
+        self.count(&v["usage"]);
         if v["status"] == "failed" {
             return Err(failure(&v["error"]));
         }
@@ -201,20 +237,12 @@ impl Acc {
             _ if stop != StopReason::ToolUse && !self.started.is_empty() => self.started,
             names => names,
         };
-        let n = |v: &Value| v.as_u64().unwrap_or(0);
-        let u = &end["usage"];
         Ok(ChatResponse {
             text,
             tool_calls,
             dropped,
             meta: replay::record(FORMAT, model, None, parts),
-            usage: Usage {
-                input: n(&u["input_tokens"]),
-                cache_write: n(&u["input_tokens_details"]["cache_write_tokens"]),
-                incomplete: !u["input_tokens"].is_u64() || !u["output_tokens"].is_u64(),
-                output: n(&u["output_tokens"]),
-                cached: n(&u["input_tokens_details"]["cached_tokens"]),
-            },
+            usage: self.usage,
             stop,
             model: format!("{name}/{model}"),
         })
@@ -244,23 +272,28 @@ impl Provider for Responses {
         let until = tokio::time::Instant::now() + limit;
         let send = self.0.request(reqwest::Method::POST, "/responses", &req.owner).json(&self.body(req));
         let resp = sse::open(send, until, cancel).await?;
-        let mut acc = Acc::default();
+        let mut acc = Acc { usd: self.0.cfg.costs_in_usd(), ..Default::default() };
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
-        if self.0.cfg.supports_streaming {
+        let read = if self.0.cfg.supports_streaming {
             sse::read(resp, Duration::from_secs(self.0.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(true);
+                    return Ok(sse::Step::Done);
                 }
-                let v = serde_json::from_str(data).map_err(bad)?;
+                let v = billed::json(data).map_err(bad)?;
                 acc.apply(&v, sink)?;
-                Ok(sse::delivers(&v))
+                Ok(if acc.end.is_some() { sse::Step::Done } else { sse::step(&v) })
             })
-            .await?;
+            .await
         } else {
-            let body = sse::whole(resp, until, cancel).await?;
-            acc.whole(serde_json::from_str(&body).map_err(bad)?, sink)?;
+            let body = sse::whole(resp, until, cancel).await;
+            body.and_then(|b| acc.whole(billed::json(&b).map_err(bad)?, sink))
+        };
+        let usage = acc.usage;
+        let r = read.and_then(|()| acc.finish(&self.0.name, &req.model));
+        if r.is_err() && usage.cost_picousd.is_some() {
+            sink(StreamEvent::Billed { model: format!("{}/{}", self.0.name, req.model), usage });
         }
-        acc.finish(&self.0.name, &req.model)
+        r
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {

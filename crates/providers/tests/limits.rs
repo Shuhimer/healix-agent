@@ -197,3 +197,82 @@ async fn esc_ends_every_kind_of_waiting() {
         }
     }
 }
+
+fn data(v: serde_json::Value) -> String {
+    format!("data: {v}\n\n")
+}
+
+#[tokio::test]
+async fn a_complete_stream_is_not_retried_when_http_stays_open() {
+    let call = json!({"id":"c","index":0,"function":{"name":"read","arguments":"{\"path\":\"x\"}"}});
+    let chat_end = data(json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]}));
+    let usage = data(json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}));
+    let counts = json!({"input_tokens":5,"output_tokens":7});
+    let completed = data(json!({"type":"response.completed","response":{"status":"completed","usage":counts,
+        "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}));
+    let incomplete = data(json!({"type":"response.incomplete","response":{"status":"incomplete","usage":counts,
+        "incomplete_details":{"reason":"max_output_tokens"}}}));
+    let claude = data(json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}))
+        + &data(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}))
+        + &data(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}))
+        + &data(json!({"type":"message_stop"}));
+    for (kind, pieces, stop) in [
+        (
+            "openai_compatible",
+            vec![(0, chat_end), (0, usage + "data: [DO"), (0, "NE]\r\n\r\n".into())],
+            StopReason::ToolUse,
+        ),
+        ("openai", vec![(0, completed)], StopReason::End),
+        ("openai", vec![(0, incomplete)], StopReason::Length),
+        ("anthropic", vec![(0, claude)], StopReason::End),
+    ] {
+        let (url, n) = serve(SSE, pieces, false).await;
+        let r = router(&url, None, &format!("kind='{kind}'\nidle_timeout_secs=1\nmax_retries=1"));
+        let (out, pauses) = chat(&r).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1, "{kind}: {out:?}");
+        assert!(pauses.is_empty());
+        let answer = out.unwrap();
+        assert_eq!((answer.stop, answer.usage.input, answer.usage.output), (stop, 5, 7), "{kind}");
+        match stop {
+            StopReason::ToolUse => {
+                assert_eq!(answer.tool_calls.len(), 1);
+                assert_eq!(answer.tool_calls[0].arguments, json!({"path":"x"}));
+            }
+            StopReason::End => assert_eq!(answer.text, "ok"),
+            _ => assert!(answer.tool_calls.is_empty()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_event_cannot_complete_a_partial_call() {
+    let item = json!({"type":"function_call","name":"read","call_id":"t","arguments":"{}"});
+    let call = data(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+    let partial = data(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t",
+        "function":{"name":"read","arguments":"{}"}}]}}]}));
+    let block = data(json!({"type":"content_block_start","index":0,"content_block":{
+        "type":"tool_use","name":"read","id":"t","input":{}}}));
+    let mut accepted = vec![];
+    for (kind, body) in [
+        ("openai_compatible", partial + "data: [DONE]\n\n"),
+        ("openai", call.clone() + "data: [DONE]\n\n"),
+        ("openai", call.clone() + &data(json!({"type":"response.completed"}))),
+        ("openai", call + &data(json!({"type":"response.incomplete","response":{"status":"incomplete"}}))),
+        ("anthropic", block + &data(json!({"type":"message_stop"}))),
+    ] {
+        let (url, _) = serve(SSE, vec![(0, body.clone())], true).await;
+        let r = router(&url, None, &format!("kind='{kind}'\nmax_retries=0"));
+        if chat(&r).await.0.is_ok() {
+            accepted.push((kind, body));
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[tokio::test]
+async fn nothing_after_done_is_part_of_the_answer() {
+    let body = piece("ok", true) + "data: [DONE]\n\n" + &piece("extra", true);
+    let (url, _) = serve(SSE, vec![(0, body)], true).await;
+    let (out, _) = chat(&router(&url, None, "max_retries=0")).await;
+    assert_eq!(out.unwrap().text, "ok");
+}

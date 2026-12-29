@@ -255,7 +255,9 @@ impl Ops {
             ..Default::default()
         };
         let limit = std::time::Duration::from_secs(90);
-        let r = tokio::time::timeout(limit, self.rt.router.chat("report", req, &|_| {}, &self.stop)).await??;
+        let asked = self.rt.ask_model("reports", "report", req, &|_| {}, &self.stop);
+        let r = tokio::time::timeout(limit, asked).await??;
+        self.rt.sessions.count_answer("reports", &r.model, &r.usage, &self.stop).await;
         if r.text.trim().is_empty() {
             bail!(Said::new("e.empty_answer"));
         }

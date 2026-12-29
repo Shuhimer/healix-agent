@@ -19,7 +19,9 @@ use anyhow::{Context, Result};
 use healix_core::i18n::Said;
 use healix_core::{Config, Paths, new_id, now, redact::redact, sha256_hex, text};
 use healix_platform::{ExecSpec, ProcessManager, Shell, host::HostInfo, sys::with_deadline};
-use healix_providers::{ChatRequest, Message, ModelRouter, ProviderError, StopReason, StreamEvent, ToolCall};
+use healix_providers::{
+    ChatRequest, ChatResponse, Message, ModelRouter, ProviderError, Sink, StopReason, StreamEvent, ToolCall,
+};
 use healix_storage::{Db, rusqlite::params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -50,6 +52,8 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    /// Whoever starts work of a daemon goes in here first.
+    pub gate: Arc<crate::gate::Gate>,
     pub(crate) beside: crate::hooks::Beside,
     pub(crate) hashes: Arc<crate::project_hooks::Hashes>,
     pub(crate) me: std::sync::Weak<Runtime>,
@@ -218,6 +222,7 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            gate: Default::default(),
             beside: Default::default(),
             hashes: Default::default(),
             me: Default::default(),
@@ -227,6 +232,32 @@ impl Runtime {
         };
         tools::register(&rt.registry, &rt.config);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), ..rt }))
+    }
+
+    /// Ask a model on behalf of a session, or of `owner` where there is none.
+    /// Attempts that brought no answer are counted here if the service said
+    /// what they cost, each as soon as it is known: who asks may give up during
+    /// the pauses between them. The answer itself is counted by who asked.
+    pub async fn ask_model(
+        &self,
+        owner: &str,
+        task: &str,
+        req: ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
+        let billed = Mutex::new(vec![]);
+        // A sink must not block, so they are written beside it.
+        let own = |e: StreamEvent| match e {
+            StreamEvent::Billed { model, usage } => {
+                let work = self.sessions.keep_usage(owner, &model, &usage);
+                billed.lock().unwrap_or_else(|e| e.into_inner()).push(work);
+            }
+            e => sink(e),
+        };
+        let r = self.router.chat(task, req, &own, cancel).await;
+        Sessions::kept(billed.into_inner().unwrap_or_else(|e| e.into_inner()), cancel).await;
+        r
     }
 
     /// Apply the operator's execution limits to a command.
@@ -534,7 +565,7 @@ impl Runtime {
                     written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
                     sink_ui.event(AgentEvent::Text { delta });
                 }
-                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } => {}
+                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } | StreamEvent::Billed { .. } => {}
                 StreamEvent::Retry { reason, delay, attempt, max } => {
                     void();
                     sink_ui.event(AgentEvent::TextReset);
@@ -548,7 +579,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let mut resp = match self.router.chat(task, req, &sink, cancel).await {
+            let mut resp = match self.ask_model(&s.id, task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => {
                     // The person has seen it and may speak of it.

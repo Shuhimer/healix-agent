@@ -44,6 +44,24 @@ target/debug/healix dashboard
 With a real model, use a separate `HEALIX_HOME` too: a newer version changes the
 database, and an older one then refuses it.
 
+## With a real model
+
+CI has only scripted answers. `cargo xtask test-models` gives a real model four small pieces of work in temporary
+directories (look something up, write a package, mend a program, go on after a refusal) and judges the files that are
+there afterwards, not what the model says.
+
+```sh
+cargo xtask test-models --settings my-settings.json --runs 3 \
+  --compare .harness/evidence/models/0.1.6-deepseek-v4.1-flash-1214.json --out now.json
+```
+
+- Of the settings only `model` and `healix.providers` are used. Write the key as `env:NAME`. The settings are copied
+  into a temporary directory that is removed at the end, but not if the command is killed.
+- It costs money, and what the model writes runs on this machine with your rights. It is never part of `verify` or CI.
+- `--program` takes another executable, for example of an earlier release. Needs `python3`.
+- Models answer differently each time. Compare the same model with several runs, and look into a failure
+  before calling it one of the program. Results of releases are in `.harness/evidence/models`.
+
 ## Find an error
 
 - `-v` shows more on the terminal, `-vv` everything. The daemon writes to `$HEALIX_HOME/logs`;

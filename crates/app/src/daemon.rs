@@ -1,16 +1,19 @@
 //! The daemon process, its lifecycle commands and the bridge.
 use crate::cli::{DaemonCmd, ServiceCmd};
-use crate::connect::{App, Exit, exit};
+use crate::connect::{App, Conn, Exit, Kind, exit};
 use crate::view;
 use anyhow::{Context, Result, bail};
-use healix_client::Connector;
 use healix_client::transport::{BRIDGE_READY, Local};
-use healix_core::{brand, now, parse_time};
+use healix_client::{Connector, Link, LinkOptions};
+use healix_core::version::newer;
+use healix_core::{brand, now, parse_time, surroundings};
 use healix_platform::{ipc, service, sys};
 use healix_server::{Mode, Options, Server};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +38,40 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
         DaemonCmd::Restart => {
             let pid = restart(app).await?;
             app.say(&json!({"started": true, "pid": pid}), &view::tf("daemon.restarted", &[("pid", &pid.to_string())]));
+        }
+        DaemonCmd::Replace => {
+            if crate::update::by_agent() {
+                bail!(view::t("err.agent_update"));
+            }
+            being_replaced(app).await;
+            if !app.daemon_running().await {
+                return Ok(0);
+            }
+            // The program is installed by now. That it cannot be asked is no
+            // failure of that.
+            let version = async || {
+                let c = app.open_daemon(app.identity("update")).await.ok()?;
+                let version = c.link.hello().version;
+                Some((c, version))
+            };
+            if let Some((c, old)) = version().await
+                && replace(app, c).await?.is_some()
+            {
+                app.say(&json!({"replaced": true}), &replaced(&old));
+                return Ok(0);
+            }
+            // Somebody else may have done it.
+            being_replaced(app).await;
+            let stays = match version().await {
+                Some((c, v)) => {
+                    c.close().await;
+                    newer(brand::version(), &v)
+                }
+                None => app.daemon_running().await,
+            };
+            if stays {
+                app.say(&json!({"replaced": false}), &view::yellow(&old_daemon()));
+            }
         }
         DaemonCmd::Status { alive } => {
             if !app.daemon_running().await {
@@ -65,7 +102,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
             app.say(&v, &text);
             return Ok(status(&h));
         }
-        DaemonCmd::Run { foreground, safe_mode } => {
+        DaemonCmd::Run { foreground, safe_mode, detached } => {
             crate::logging(app, foreground || app.global.verbose > 0, true)?;
             let stop = CancellationToken::new();
             let on = stop.clone();
@@ -73,7 +110,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 sys::shutdown_signal().await;
                 on.cancel();
             });
-            return run(app, safe_mode, stop).await;
+            return run(app, safe_mode, detached, stop).await;
         }
     }
     Ok(0)
@@ -90,7 +127,7 @@ pub async fn start(app: &App, limit: Duration) -> Result<u32> {
     app.check()?;
     app.paths.ensure()?;
     let exe = sys::current_exe()?;
-    let mut args = vec!["daemon".to_string(), "run".into()];
+    let mut args = vec!["daemon".to_string(), "run".into(), "--detached".into()];
     if let Some(h) = &app.global.home {
         args.extend(["--home".into(), std::path::absolute(h)?.to_string_lossy().into_owned()]);
     }
@@ -120,6 +157,11 @@ pub async fn stop(app: &App) -> Result<()> {
     let c = app.open_daemon(app.identity("stop")).await?;
     c.link.act_now("daemon.stop", json!({})).await?;
     c.link.close();
+    gone(app).await
+}
+
+/// Wait for a daemon that was asked to stop.
+async fn gone(app: &App) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(app.config.daemon.shutdown_grace_secs + 15);
     // The lock is released last.
     while Instant::now() < end {
@@ -158,10 +200,13 @@ async fn own_database(app: &App, stop: &CancellationToken) -> Result<Option<heal
 }
 
 /// Serve until asked to stop. Returns the exit status.
-pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<i32> {
+pub async fn run(app: &App, safe_mode: bool, detached: bool, stop: CancellationToken) -> Result<i32> {
     let lock = own_database(app, &stop)
         .await?
         .with_context(|| view::tf("err.other_daemon", &[("dir", &app.paths.data_dir.display().to_string())]))?;
+    if let Some(secs) = brand::told("SLOW_START").and_then(|s| s.parse().ok()) {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
     let rt = app.runtime(Some(&lock))?;
     let d = &app.config.daemon;
     let bad = unclean_starts(app, &rt.db)?;
@@ -174,6 +219,9 @@ pub async fn run(app: &App, safe_mode: bool, stop: CancellationToken) -> Result<
     let others: Vec<u32> = d.operators.iter().chain(&d.observers).filter_map(|u| sys::uid_of(u)).collect();
     // Recovery comes first; clients are accepted when it is complete.
     let server = Server::start(rt.clone(), Options { mode: Mode::Daemon, safe_mode }).await?;
+    if let Ok(program) = program() {
+        let _ = server.started.set(healix_server::Started { program, detached });
+    }
     // Local clients use the IPC bind as the readiness signal. Publish the web outcome first.
     let _web = crate::web::daemon(app, server.clone()).await;
     let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
@@ -252,7 +300,11 @@ async fn daemon_pid(app: &App) -> Option<u32> {
 /// Whether a service runs the daemon that commands here talk to, and if so,
 /// whether that is the one of the machine.
 pub async fn supervised(app: &App) -> Option<bool> {
-    let pid = daemon_pid(app).await?;
+    service_of(daemon_pid(app).await?)
+}
+
+/// The same for a process.
+fn service_of(pid: u32) -> Option<bool> {
     let is = |system| service::status(system).is_ok_and(|s| s.pid == Some(pid));
     if is(false) {
         // Windows has only one kind.
@@ -292,9 +344,14 @@ async fn restart(app: &App) -> Result<u32> {
     if app.daemon_running().await {
         stop_of(app, by).await?;
     }
-    let Some(system) = by else { return start(app, Duration::from_secs(20)).await };
+    start_of(app, by, Duration::from_secs(20)).await
+}
+
+/// Start it as it was started before, and wait until it answers.
+async fn start_of(app: &App, supervised: Option<bool>, limit: Duration) -> Result<u32> {
+    let Some(system) = supervised else { return start(app, limit).await };
     tokio::task::spawn_blocking(move || service::start(system)).await??;
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + limit;
     while Instant::now() < end {
         if let Some(pid) = daemon_pid(app).await {
             return Ok(pid);
@@ -302,6 +359,267 @@ async fn restart(app: &App) -> Result<u32> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     bail!(view::tf("err.service_silent", &[("dir", &app.paths.log_dir.display().to_string())]))
+}
+
+/// The program file by one name, to compare it with that of another process.
+fn program() -> std::io::Result<PathBuf> {
+    let p = sys::current_exe()?;
+    Ok(p.canonicalize().unwrap_or(p))
+}
+
+/// Held by the one that replaces the daemon.
+fn replace_lock(app: &App) -> PathBuf {
+    app.paths.daemon_lock().with_file_name("daemon-replace.lock")
+}
+/// A new version may have to bring a large database up to date first.
+fn replace_limit() -> Duration {
+    let told = brand::told("REPLACE_SECS").and_then(|s| s.parse().ok());
+    Duration::from_secs(told.unwrap_or(120))
+}
+/// For the answer of the old daemon.
+const ANSWER: Duration = Duration::from_secs(10);
+/// After this a person is told what is waited for.
+const NOTICED: Duration = Duration::from_secs(4);
+
+fn takes_long() {
+    crate::chat::transcript::warn(view::dim(&view::t("update.daemon_being_replaced")));
+}
+
+/// Whether somebody replaced the daemon just now. Waits until that is over,
+/// because until then there may be none.
+pub async fn being_replaced(app: &App) -> bool {
+    let lock = replace_lock(app);
+    if !sys::FileLock::held(&lock) {
+        return false;
+    }
+    let (begun, mut told) = (Instant::now(), false);
+    while begun.elapsed() < replace_limit() + Duration::from_secs(60) {
+        if !sys::FileLock::held(&lock) {
+            return true;
+        }
+        if !told && begun.elapsed() > NOTICED {
+            told = true;
+            takes_long();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Variables that the settings refer to as they are now, whether they are set
+/// here or not. The daemon knows those of the settings that it has read.
+fn referred(app: &App) -> BTreeSet<String> {
+    let mut names = surroundings::referred(&app.config.text(), &surroundings::vars());
+    names.extend(app.config.secret_env_names());
+    names
+}
+
+/// Why the daemon stayed when it was asked, for people. Empty if it was not.
+static STAYS: Mutex<String> = Mutex::new(String::new());
+
+/// The hint that the daemon has an older version, with the reason if there is one.
+pub fn old_daemon() -> String {
+    let hint = view::tf("update.daemon_old", &[("program", brand::BIN_NAME)]);
+    let why = STAYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if why.is_empty() { hint } else { format!("{hint} {why}") }
+}
+
+/// Remember the first of the reasons that a daemon or this program gave.
+fn stays(because: &Value, names: &Value) {
+    let all: Vec<&str> = because.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    tracing::info!("the daemon stays: {all:?} {names}");
+    let why = match all.first().copied().unwrap_or("") {
+        "tasks" | "subagents" | "processes" | "commands" | "files" | "schedules" | "remediation" | "hooks"
+        | "changes" => "work",
+        "questions" | "approvals" => "asks",
+        "results" => "results",
+        "clients" | "control" | "logins" => "clients",
+        "other_process" => "other_process",
+        "environment" => "environment",
+        "projects" => "projects",
+        "start" | "program" | "account" | "data_dir" => "start",
+        "safe_mode" => "safe_mode",
+        // A newer one knows more words. The hint is enough then.
+        _ => return,
+    };
+    // Names of variables, never what they are set to.
+    let mut names: Vec<String> =
+        names.as_array().into_iter().flatten().filter_map(Value::as_str).map(view::clean).collect();
+    if names.len() > 5 {
+        names.truncate(5);
+        names.push("…".into());
+    }
+    let text = view::tf(&format!("stays.{why}"), &[("names", &names.join(", "))]);
+    *STAYS.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+/// Whether a daemon whose answer did not come ends all the same.
+async fn ended(app: &App) -> bool {
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(app.config.daemon.shutdown_grace_secs + 15) {
+        if !sys::FileLock::held(&app.paths.daemon_lock()) {
+            return true;
+        }
+        // It would refuse a client if it had agreed. It needs a moment to see
+        // that the one that asked is gone.
+        if begun.elapsed() > Duration::from_secs(1)
+            && let Ok(c) = app.open_daemon(app.identity("update")).await
+        {
+            c.close().await;
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Ask the daemon to make room. Without a clear yes it stays.
+async fn agrees(app: &App, c: Conn, by: Option<bool>) -> bool {
+    // Asked first: without a right to start it again it would stay off.
+    let may = start_again(by, sys::is_privileged()).is_some();
+    // One that works with another directory has another lock.
+    let here = sys::FileLock::held(&app.paths.daemon_lock());
+    let (Ok(program), Ok(dir), true) = (program(), app.paths.data_dir.canonicalize(), may && here) else {
+        c.close().await;
+        stays(&json!(["start"]), &Value::Null);
+        return false;
+    };
+    // It is told something about the variables here, so only one of this account
+    // may be at the other end. What a service gives is not asked for.
+    let c = if by.is_some() {
+        c
+    } else {
+        c.close().await;
+        let o = LinkOptions::new(app.identity("update"));
+        match Link::connect(Arc::new(Local::own(&app.paths)), o).await {
+            Ok(link) => Conn::borrowed(link, Kind::Daemon),
+            Err(e) => {
+                tracing::info!("the daemon was not asked: {}", e.message);
+                stays(&json!(["start"]), &Value::Null);
+                return false;
+            }
+        }
+    };
+    let mut p = json!({"version": brand::version(), "program": program, "data_dir": dir, "service": by.is_some()});
+    let ask = async |p: Value| {
+        let lost = |_| healix_client::proto::RpcError::new(healix_client::proto::code::LOST, "no answer");
+        tokio::time::timeout(ANSWER, c.link.act_now("daemon.retire", p)).await.map_err(lost).flatten()
+    };
+    let mut r = ask(p.clone()).await;
+    if let Ok(v) = &r
+        && let Some(key) = v["compare"]["key"].as_str()
+        && by.is_none()
+    {
+        let names: Vec<String> = serde_json::from_value(v["compare"]["names"].clone()).unwrap_or_default();
+        if let Some(told) = surroundings::tell(key, &names, &referred(app), &surroundings::vars()) {
+            p["told"] = json!(told);
+            r = ask(p).await;
+        }
+    }
+    c.close().await;
+    match r {
+        Ok(v) if v["stopping"] == true => true,
+        Ok(v) => {
+            stays(&v["because"], &v["names"]);
+            false
+        }
+        Err(e) if e.code == healix_client::proto::code::LOST => {
+            tracing::warn!("the daemon was asked to make room, and gave no answer");
+            ended(app).await
+        }
+        Err(e) => {
+            tracing::warn!("asking the daemon to make room: {e}");
+            false
+        }
+    }
+}
+
+/// What to say after [`replace`].
+pub fn replaced(old: &str) -> String {
+    view::tf("update.daemon_replaced", &[("old", &view::clean(old)), ("version", brand::version())])
+}
+
+/// Put this version in the place of an older daemon of this machine and
+/// account, if nothing is in progress in it: the daemon decides that. `None`
+/// if it stays, and an error only if it is gone and there is no new one.
+/// `c` is the connection to it, which ends in any case.
+pub async fn replace(app: &App, c: Conn) -> Result<Option<u32>> {
+    let hello = c.link.hello();
+    let able = hello.capabilities.iter().any(|c| c == "daemon.retire");
+    let ours = c.kind == Kind::Daemon && hello.user == sys::username();
+    let old = newer(brand::version(), &hello.version);
+    if !(able && ours && old && crate::update::replaces_daemon(app)) {
+        c.close().await;
+        return Ok(None);
+    }
+    // One at a time, and what comes meanwhile waits for it. If that cannot be
+    // arranged, for example without a right to write there, the old one stays.
+    let mut one = None;
+    for _ in 0..5 {
+        one = sys::FileLock::acquire(&replace_lock(app)).ok().flatten();
+        if one.is_some() {
+            break;
+        }
+        // Who only looks whether it is held has it for a moment.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = hello.pid;
+    let by = tokio::task::spawn_blocking(move || service_of(pid)).await;
+    let (Some(_one), Ok(by)) = (one, by) else {
+        c.close().await;
+        return Ok(None);
+    };
+    if !agrees(app, c, by).await {
+        return Ok(None);
+    }
+    // Until it is known to work, no other attempt with this version.
+    crate::update::replacing(app, true);
+    let work = exchange(app, by, &hello.version);
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => return r.map(Some),
+        _ = tokio::time::sleep(NOTICED) => takes_long(),
+    }
+    work.await.map(Some)
+}
+
+/// The old daemon has agreed to end. Wait for that and start this version.
+async fn exchange(app: &App, by: Option<bool>, old: &str) -> Result<u32> {
+    let failed = |key: &str, problem: String| {
+        let args = [("problem", problem.as_str()), ("old", &view::clean(old)), ("program", brand::BIN_NAME)];
+        Exit(exit::UNREACHABLE, view::tf(key, &args))
+    };
+    if let Err(e) = gone(app).await {
+        // That says nothing about the new version.
+        crate::update::replacing(app, false);
+        bail!(failed("err.daemon_ends_slowly", view::error(&e)));
+    }
+    let begun = Instant::now();
+    let work = async {
+        if let Some(system) = by {
+            tokio::task::spawn_blocking(move || service::stop(system)).await??;
+        }
+        let pid = start_of(app, by, replace_limit()).await?;
+        let c = app.open_daemon(app.identity("update")).await?;
+        let now = c.link.hello().version;
+        c.close().await;
+        if newer(brand::version(), &now) {
+            bail!(view::tf("err.daemon_still_old", &[("version", &view::clean(&now))]));
+        }
+        anyhow::Ok(pid)
+    };
+    match work.await {
+        Ok(pid) => {
+            crate::update::replacing(app, false);
+            Ok(pid)
+        }
+        // It lives and works on something, such as the database.
+        Err(e) if begun.elapsed() >= replace_limit() && sys::FileLock::held(&app.paths.daemon_lock()) => {
+            crate::update::replacing(app, false);
+            bail!(failed("err.daemon_starts_slowly", view::error(&e)))
+        }
+        Err(e) => bail!(failed("err.daemon_not_replaced", view::error(&e))),
+    }
 }
 
 /// A service cannot start while a daemon that it does not run uses the same
@@ -411,7 +729,7 @@ pub fn service(app: &App, cmd: ServiceCmd) -> Result<i32> {
                 let Some(app) = SERVICE_APP.get() else { return 1 };
                 let Ok(rt) = tokio::runtime::Runtime::new() else { return 1 };
                 let _ = crate::logging(app, false, true);
-                rt.block_on(run(app, false, stop)).unwrap_or_else(|e| {
+                rt.block_on(run(app, false, false, stop)).unwrap_or_else(|e| {
                     tracing::error!("{e:#}");
                     1
                 })

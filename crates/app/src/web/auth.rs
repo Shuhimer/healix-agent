@@ -106,6 +106,10 @@ impl Auth {
         }
         true
     }
+    /// Whether a browser is logged in. Unknown counts as yes.
+    pub fn anybody(&self) -> bool {
+        self.data.lock().map_or(true, |d| d.clients.values().any(|l| l.until > Instant::now()))
+    }
     pub fn sweep(&self) {
         if let Ok(mut d) = self.data.lock() {
             self.active(&mut d);

@@ -204,6 +204,17 @@ fn short(n: f64) -> String {
     }
 }
 
+/// The total only if every request has an amount, and which part of it was
+/// calculated from entered prices.
+fn cost_facts(v: &mut Value, cost: &Value) {
+    if let Ok(cost) = serde_json::from_value::<healix_core::cost::Cost>(cost.clone())
+        && let Some(usd) = cost.usd()
+    {
+        v["cost"]["total_cost_usd"] = json!(usd);
+        v["healix"]["estimated_cost_usd"] = json!(cost.estimate("USD").unwrap_or(0.0));
+    }
+}
+
 impl Chat<'_> {
     /// Look what changed since the program ran, before each drawing.
     pub(super) fn notice(&mut self) {
@@ -285,7 +296,7 @@ impl Chat<'_> {
     }
 
     /// What the program is told, in the form that Claude Code uses. What is
-    /// not known here is left out instead of invented, such as costs.
+    /// not known here is left out instead of invented, such as a cost without a price.
     fn facts(&self) -> Value {
         let i = &self.info;
         let n = |k: &str| i[k].as_u64();
@@ -334,11 +345,7 @@ impl Chat<'_> {
         if let Kind::Remote(r) = &self.kind {
             v["remote"] = json!({ "name": r });
         }
-        if let Ok(cost) = serde_json::from_value::<healix_core::cost::Cost>(i["cost"].clone())
-            && let Some(usd) = cost.usd()
-        {
-            v["cost"]["total_cost_usd"] = json!(usd);
-        }
+        cost_facts(&mut v, &i["cost"]);
         if let Some(p) = self.context_used() {
             let p = p.round().clamp(0.0, 100.0) as u64;
             v["context_window"]["used_percentage"] = json!(p);
@@ -568,6 +575,24 @@ mod tests {
         }
         std::fs::write(tree.join(".git"), "nonsense").unwrap();
         assert_eq!(branch(&tree), None);
+    }
+
+    #[test]
+    fn a_program_is_told_which_part_of_a_cost_is_estimated() {
+        let told = |cost: Value| {
+            let mut v = json!({"cost": {}, "healix": {}});
+            cost_facts(&mut v, &cost);
+            (v["cost"]["total_cost_usd"].clone(), v["healix"]["estimated_cost_usd"].clone())
+        };
+        let none = (Value::Null, Value::Null);
+        // A daemon before 0.1.7 had only estimates.
+        assert_eq!(told(json!({"amounts": {"USD": 2.0}, "unknown": 0, "unpriced": 0})), (json!(2.0), json!(2.0)));
+        let new = |unknown: u64| json!({"amounts": {"USD": 2.5}, "unknown": unknown, "unpriced": 0, "reported": 1, "estimated": {"USD": 2.0}});
+        assert_eq!(told(new(0)), (json!(2.5), json!(2.0)));
+        assert_eq!(told(new(1)), none);
+        let free = json!({"amounts": {"USD": 0.0}, "unknown": 0, "unpriced": 0, "reported": 3, "estimated": {}});
+        assert_eq!(told(free), (json!(0.0), json!(0.0)));
+        assert_eq!(told(Value::Null), none);
     }
 
     #[test]

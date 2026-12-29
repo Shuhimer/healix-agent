@@ -17,6 +17,8 @@ use tracing::instrument::WithSubscriber;
 
 const REDIRECT: &str = "http://127.0.0.1:8493/callback";
 const MAX: usize = 1024 * 1024;
+/// How long a person has to log in.
+const LOGIN: Duration = Duration::from_secs(300);
 
 pub(super) struct Pending {
     session: String,
@@ -232,7 +234,7 @@ impl Pending {
     }
 
     async fn finish(self, session: &str, callback: &str) -> Result<Grant> {
-        ensure!(session == self.session && self.started.elapsed() < Duration::from_secs(300), failed());
+        ensure!(session == self.session && self.started.elapsed() < LOGIN, failed());
         let u = Url::parse(callback)?;
         ensure!(
             u.fragment().is_none() && u.as_str().split_once('?').is_some_and(|(base, _)| base == REDIRECT),
@@ -252,6 +254,16 @@ impl Pending {
 }
 
 impl Mcp {
+    /// Whether somebody is logged in to a server, or about to be. This is
+    /// lost with the process. Unknown counts as yes.
+    pub fn logged_in(&self) -> bool {
+        self.slots().values().any(|slot| {
+            let (Ok(pending), Ok(server)) = (slot.pending.try_lock(), slot.server.try_lock()) else { return true };
+            pending.as_ref().is_some_and(|(_, p)| p.started.elapsed() < LOGIN)
+                || server.grant.as_ref().is_some_and(|g| !g.over())
+        })
+    }
+
     fn own(&self, rt: &Runtime, name: &str, session: &str) -> Result<Arc<Slot>> {
         let info = rt.sessions.get(session)?;
         ensure!(info.parent_id.is_none(), failed());

@@ -41,10 +41,8 @@ healix update --restart          # also restart the daemon, or the service that 
 npm uninstall -g @shuhimer/healix-agent    # keeps configuration and data
 ```
 
-A running daemon keeps the old version until it is restarted. On Windows it is
-in the way of the update: nothing is installed by itself while it runs, and
-`healix update` asks for `--restart`. Tasks that run then continue with the new
-daemon as after any restart. If nothing could be installed, the old version of the daemon is started again.
+With `--restart`, tasks that run continue with the new daemon as after any
+restart. If nothing could be installed, the old version of the daemon is started again.
 
 | To | Set |
 | --- | --- |
@@ -53,12 +51,45 @@ daemon as after any restart. If nothing could be installed, the old version of t
 | not look at all | `updates.mode` `off`, or the variable `DISABLE_AUTOUPDATER=1` |
 | forbid `healix update` as well | the variable `DISABLE_UPDATES=1` |
 | never get an older version | `minimumVersion` |
+| keep an old daemon until you restart it | `healix config set updates.replace_daemon false` |
 
 It does not look in scripts, in CI, or when the agent itself runs `healix`.
 Where this account may not write to npm's directory, for example after
 `sudo npm install -g`, it only tells you. `npx`, project installations and the
 packages below are not updated; upgrade those the way you installed them.
 `healix doctor` shows which case applies.
+
+### The daemon after an update
+
+A running daemon has the old version until it is replaced. That happens by itself
+at the end of `healix update`, or when you start a conversation or `healix run`
+in a terminal, but only if nothing is in progress: no task, question, approval,
+process, schedule that is due, result that a session has not heard yet or other connected client. One line tells you. If
+something is in progress nothing changes, the hint says why, and it is tried again the next time.
+`healix daemon restart` does it at once.
+
+It stays with the old version until you restart it if
+
+- it has version 0.1.6 or earlier, which cannot be asked,
+- it runs in a terminal, in a container or under a supervisor other than the
+  service of `healix service install`, or this account may not start that service,
+- it was started from another program file, by another account or for another data directory,
+- it was started in the background, and in your terminal a variable is missing or
+  different that the settings, hooks or MCP servers refer to, a project refers to
+  one that your settings do not name, a `HEALIX_*` or proxy
+  variable or `HOME` is different, or a directory of its `PATH` is missing,
+- it was started in the background on Windows,
+- a monitor of type `stream` runs, or a dashboard is always connected.
+
+`SSH_AUTH_SOCK`, the language and other variables, the umask and the working
+directory are not compared: the new daemon has those of the terminal in which it was
+replaced, as after `healix daemon restart`. For a service its unit decides.
+
+If the new daemon does not start, you are told, no daemon runs, and it is not
+tried again by itself with that version. See `healix logs`.
+
+On Windows a running daemon is in the way of the update: nothing is installed by
+itself while it runs, and `healix update` asks for `--restart`.
 
 A service registered from an npm installation points into the directory of that
 Node.js version. If a version manager such as nvm switches it, run

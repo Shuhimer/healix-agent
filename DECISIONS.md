@@ -84,4 +84,6 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0074 | [A check before the end of work that nobody follows](docs/adr/0074-a-check-before-the-end.md) |
 | 0075 | [Drawing again at a new width](docs/adr/0075-drawing-again-at-a-new-width.md) |
 | 0078 | [Making and removing files on Windows](docs/adr/0078-making-and-removing-files-on-windows.md) |
+| 0079 | [A new daemon after an update](docs/adr/0079-a-new-daemon-after-an-update.md) |
+| 0080 | [What a service says that a request cost](docs/adr/0080-what-a-service-says-a-request-cost.md) |
 | 0082 | [Find live sessions independently of recent history](docs/adr/0082-live-sessions.md) |

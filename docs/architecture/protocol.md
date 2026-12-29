@@ -23,7 +23,7 @@ client that expects another `server_id` must stop there. Clients look at
 
 | Group | Methods |
 | --- | --- |
-| daemon | `info`, `health`, `snapshot`, `logs`, `stop` |
+| daemon | `info`, `health`, `snapshot`, `logs`, `stop`, `retire` |
 | session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `points`, `rewind`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
@@ -61,6 +61,34 @@ While `tasks_next` is present and non-null, pass it unchanged as `cursor` to
 event replay, merge by task ID and restart the snapshot if the daemon restarts.
 Both methods allow observers. Calls without `task_summaries` keep the existing
 snapshot format. On older daemons the dashboard requests 500 ordinary tasks.
+
+### Making room for a newer version
+
+With capability `daemon.retire`, an operator of the account that the daemon runs as
+may ask it to end if nothing is in progress ([ADR 79](../adr/0079-a-new-daemon-after-an-update.md)):
+
+```json
+{"version":"0.1.8","program":"/path/to/healix","data_dir":"/home/me/.healix/data","service":false,"request_id":"..."}
+```
+
+`program` and `data_dir` are resolved paths of the program that would run next and of the
+directory it would work with. `service` says that a service manager runs the daemon. The answer is
+`{"stopping":true,"pid":1}`, after which every new connection and change is refused with code
+`-32004`, or `{"stopping":false,"because":["tasks"]}`, and nothing has changed. `because` is for
+logs; new words may be added.
+
+Without a service manager a first request that finds nothing in the way is answered with
+`because` `environment` and `compare`: `{"key":"...","names":["OPENAI_API_KEY"]}`. The client
+repeats the request on the same connection with `told`: `vars` has for each of these names, and for
+each variable of its own that has to be the same, the mark of its value or null, and `places` has the
+marks of the directories in its `PATH`. A client answers only a program of its own account, and gives null
+for names that it does not know itself. A mark is the hexadecimal SHA-256 of `key`, a zero byte and the
+hexadecimal SHA-256 of `key`, a zero byte, the name, a zero byte and the value
+(`crates/core/src/surroundings.rs`). A key is good for one answer. If something would be lost, the
+answer has the `names`, never a value.
+
+The request is not repeated for the same `request_id`: each one is decided anew. Whoever sends it starts the
+next daemon.
 
 ### Tasks and tools
 
@@ -296,14 +324,22 @@ New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
 
-### Cost estimates
+### Costs
 
 `session.context`, `session.get`, the session on attach and each row of
 `daemon.snapshot.usage` may include `cost`. Its `amounts` maps currency codes
-to numeric estimates. `unknown` counts responses missing complete metering
+to numbers: what services reported and what was estimated from entered prices
+together. `reported` counts the requests whose service named the amount, always in
+USD. `estimated` maps currency codes to the estimated part of `amounts`. If
+`estimated` is absent, the daemon is older than 0.1.7 and all of it is an
+estimate. `unknown` counts responses missing complete metering
 and `unpriced` counts metered responses missing a rate. Session totals include
-subagents. Daily model rows count each answer once. An absent field means
-that the daemon cannot provide this estimate. Active Markdown rules appear
+subagents. Daily model rows count each answer once, and an attempt that
+failed if the service named its price. They also have `reported` and `reported_picousd`,
+a whole number of 10⁻¹² dollars; `metered` counts only requests without such
+an amount. `step` in the event `usage` has `cost_picousd` if the service named
+one. An absent `cost` means
+that the daemon cannot provide costs. Active Markdown rules appear
 in the existing instruction list.
 
 ### Individual advance approvals

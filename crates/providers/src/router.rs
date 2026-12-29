@@ -81,7 +81,7 @@ impl Clock {
                 self.unknown.get_or_init(|| ());
                 return;
             }
-            StreamEvent::Retry { .. } | StreamEvent::Fallback { .. } => return,
+            StreamEvent::Retry { .. } | StreamEvent::Fallback { .. } | StreamEvent::Billed { .. } => return,
         }
         self.output.get_or_init(|| at);
     }

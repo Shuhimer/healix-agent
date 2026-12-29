@@ -138,6 +138,11 @@ pub struct Server {
     beat: Mutex<Instant>,
     pub(crate) checked: Mutex<crate::rpc::Checked>,
     pub(crate) ops: std::sync::OnceLock<Arc<healix_ops::Ops>>,
+    /// Told by the process, if it is one that can be replaced.
+    pub started: std::sync::OnceLock<crate::Started>,
+    /// Whether somebody is logged in to an interface of this process, who would
+    /// have to do that again.
+    pub guests: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -231,6 +236,8 @@ impl Server {
             beat: Mutex::new(Instant::now()),
             checked: Default::default(),
             ops: Default::default(),
+            started: Default::default(),
+            guests: Default::default(),
             rt,
         });
         crate::tools::register(&s);
@@ -272,6 +279,7 @@ impl Server {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             *lock(&self.beat) = Instant::now();
+            let Some(_pass) = self.rt.gate.enter().await else { return };
             let r = async {
                 self.dispatch().await?;
                 self.expire_control();

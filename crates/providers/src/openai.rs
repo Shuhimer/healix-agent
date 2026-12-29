@@ -1,5 +1,5 @@
 //! Chat Completions adapter for servers that are compatible with OpenAI's API.
-use crate::{sse, types::*};
+use crate::{billed, sse, types::*};
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
 use serde_json::{Map, Value, json};
@@ -126,16 +126,13 @@ struct Acc {
     /// Stream index of each entry in `calls`.
     index: Vec<u64>,
     usage: Usage,
+    /// Whether a cost in the usage means US dollars.
+    usd: bool,
     finish: Option<String>,
 }
 
 impl Acc {
     fn apply(&mut self, v: &Value, sink: Sink<'_>) -> Result<(), ProviderError> {
-        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
-            let msg = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
-            let msg = healix_core::redact::redact(&msg);
-            return Err(ProviderError::Unavailable(crate::reason::told(&msg, e).into()));
-        }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             self.usage = Usage {
@@ -144,11 +141,18 @@ impl Acc {
                 incomplete: !u["prompt_tokens"].is_u64() || !u["completion_tokens"].is_u64(),
                 output: n("completion_tokens"),
                 cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(n("prompt_cache_hit_tokens")),
+                cost_picousd: billed::take(u, self.usd, self.usage.cost_picousd),
             };
             let hidden = u["completion_tokens_details"]["reasoning_tokens"].as_u64().is_some_and(|n| n > 0);
             if hidden && !std::mem::replace(&mut self.thinks, true) {
                 sink(StreamEvent::Thinking { seen: false });
             }
+        }
+        // After the usage, which may say what the failure cost.
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = e["message"].as_str().map_or_else(|| e.to_string(), String::from);
+            let msg = healix_core::redact::redact(&msg);
+            return Err(ProviderError::Unavailable(crate::reason::told(&msg, e).into()));
         }
         let Some(choice) = v["choices"].get(0) else { return Ok(()) };
         if let Some(f) = choice["finish_reason"].as_str() {
@@ -258,28 +262,33 @@ impl Provider for OpenAi {
         let until = tokio::time::Instant::now() + limit;
         let send = self.request(reqwest::Method::POST, "/chat/completions", &req.owner).json(&self.body(req));
         let resp = sse::open(send, until, cancel).await?;
-        let mut acc = Acc::default();
+        let mut acc = Acc { usd: self.cfg.costs_in_usd(), ..Default::default() };
         let is_sse = resp
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
-        if is_sse {
+        let read = if is_sse {
             sse::read(resp, Duration::from_secs(self.cfg.idle_timeout_secs), limit, cancel, |data| {
                 if data.trim() == "[DONE]" {
-                    return Ok(true);
+                    return Ok(sse::Step::Done);
                 }
-                let v = serde_json::from_str(data).map_err(bad)?;
+                let v = billed::json(data).map_err(bad)?;
                 acc.apply(&v, sink)?;
-                Ok(sse::delivers(&v))
+                Ok(sse::step(&v))
             })
-            .await?;
+            .await
         } else {
-            let body = sse::whole(resp, until, cancel).await?;
-            acc.apply(&serde_json::from_str(&body).map_err(bad)?, sink)?;
+            let body = sse::whole(resp, until, cancel).await;
+            body.and_then(|b| acc.apply(&billed::json(&b).map_err(bad)?, sink))
+        };
+        let (model, usage) = (format!("{}/{}", self.name, req.model), acc.usage);
+        let r = read.and_then(|()| acc.finish(model.clone()));
+        if r.is_err() && usage.cost_picousd.is_some() {
+            sink(StreamEvent::Billed { model, usage });
         }
-        acc.finish(format!("{}/{}", self.name, req.model))
+        r
     }
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
