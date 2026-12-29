@@ -40,6 +40,9 @@ pub struct Global {
 /// Options of the session that starts when no command is given.
 #[derive(Debug, Args, Clone, Default)]
 pub struct Start {
+    /// Review auto-approval for this new chat
+    #[arg(long, conflicts_with_all = ["continue", "resume", "dashboard", "json"])]
+    pub auto_approve: bool,
     /// Open the dashboard instead of a session
     #[arg(long, conflicts_with_all = ["continue", "resume", "NewSession"])]
     pub dashboard: bool,
@@ -120,8 +123,13 @@ impl Cli {
     /// its name as it was written.
     pub fn settle(&mut self, command: &str) -> Result<(), Conflict> {
         let Some(cmd) = &mut self.cmd else { return Ok(()) };
-        let Start { dashboard, r#continue, resume, new } = std::mem::take(&mut self.start);
-        let starts = [("--dashboard", dashboard), ("--continue", r#continue), ("--resume", resume.is_some())];
+        let Start { auto_approve, dashboard, r#continue, resume, new } = std::mem::take(&mut self.start);
+        let starts = [
+            ("--auto-approve", auto_approve),
+            ("--dashboard", dashboard),
+            ("--continue", r#continue),
+            ("--resume", resume.is_some()),
+        ];
         if let Some(o) = starts.iter().find(|o| o.1) {
             return Err((o.0, command.into()));
         }
@@ -1661,6 +1669,16 @@ pub fn past(s: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn auto_approve_only_starts_a_new_chat() {
+        assert!(Cli::try_parse_from(["healix", "--auto-approve", "-m", "test"]).is_ok());
+        for opt in ["--continue", "--resume", "--dashboard", "--json"] {
+            assert!(Cli::try_parse_from(["healix", "--auto-approve", opt]).is_err(), "{opt}");
+        }
+        let mut c = Cli::try_parse_from(["healix", "--auto-approve", "run", "test"]).unwrap();
+        assert_eq!(c.settle("run"), Err(("--auto-approve", "run".into())));
+    }
 
     #[test]
     fn grammar_is_consistent() {

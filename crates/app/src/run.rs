@@ -31,6 +31,9 @@ async fn named(conn: &Conn, name: &str) -> Result<Option<String>> {
 
 pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     if !App::interactive() {
+        if s.auto_approve {
+            bail!(Exit(exit::USAGE, app.lang.tf("err.option_terminal", &[("option", "--auto-approve")])));
+        }
         if s.dashboard {
             bail!(Exit(exit::USAGE, app.lang.tf("err.option_terminal", &[("option", "--dashboard")])));
         }
@@ -64,7 +67,7 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
         .await;
     }
     // What was asked for goes before what is usual.
-    let plain = s.resume.is_none() && !s.r#continue && s.new.given().is_empty();
+    let plain = !s.auto_approve && s.resume.is_none() && !s.r#continue && s.new.given().is_empty();
     if s.dashboard
         || plain
             && app.config.dashboard.enabled
@@ -79,7 +82,7 @@ pub async fn interactive(app: &App, s: Start) -> Result<i32> {
     }
     let conn = app.open("terminal").await?;
     let mut session = None;
-    let mut entry = Entry { tail: 50, ..Default::default() };
+    let mut entry = Entry { auto_approve: s.auto_approve, tail: 50, ..Default::default() };
     let ask = plain && app.config.execution.on_start == OnStart::Ask;
     if s.r#continue || app.config.execution.auto_resume_session && ask {
         session = latest(&conn).await?;

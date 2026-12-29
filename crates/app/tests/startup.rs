@@ -195,3 +195,32 @@ fn a_configured_dashboard_wins_over_the_startup_preference() {
     assert_eq!(e.json(&["session", "list"]).as_array().unwrap().len(), 1);
     std::fs::write(e.dir.path().join("ready"), "").unwrap();
 }
+
+#[test]
+fn auto_approve_requires_a_person_and_defaults_to_cancel() {
+    let e = Env::new();
+    let out = e.run(&["--auto-approve"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs a terminal"));
+    e.daemon();
+    let owner = e.tui(&["--auto-approve"]);
+    owner.wait("Review auto-approval");
+    owner.send("\r").wait("/help lists commands");
+    let list = e.json(&["session", "list"]);
+    let id = list[0]["id"].as_str().unwrap();
+    assert!(list[0]["auto_approve"].is_null());
+    owner.line("/permissions auto-approve").wait("Review auto-approval");
+    owner.answer("\x1b[B").wait("[AUTO 0]");
+    let dash = e.tui(&["dashboard", "--view", "sessions"]);
+    dash.wait("[AUTO 0]");
+    let observer = e.tui(&["attach", id, "--readonly"]);
+    observer.wait("[AUTO 0]");
+    observer.line("/permissions normal").wait("You are only watching");
+    let scope = &e.json(&["session", "show", id])["auto_approve"];
+    assert_eq!(scope["minutes"], 0);
+    assert_eq!(scope["cargo"], false);
+    assert_eq!(scope["node"], false);
+    owner.line("/permissions normal").wait("Auto-approval off");
+    observer.wait_until("revocation", |s| !s.contains("[AUTO 0]"));
+    assert!(e.json(&["session", "show", id])["auto_approve"].is_null());
+}
