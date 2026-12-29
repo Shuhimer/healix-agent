@@ -13,6 +13,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 - On Windows, `mkdir` and `touch` run directly or in `bash` now ask when it is not certain which place a path means
   (`C:x`, `a:b`, `con`, a way over a junction), or when a directly run program is not the one of Git.
 
+### Fixed
+
+- On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
+  in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small
+  counterparts.
+
 ## [0.1.6] - 2026-12-28
 
 ### Added
