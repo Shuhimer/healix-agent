@@ -15,8 +15,9 @@ this setting nor prefix filtering edits transcripts or limits the current
 editor's in-memory drafts. Use off to prevent local recall file access.
 
 Avoid silently deleting old data by default. Explicit retention applies to
-the whole history file on each accepted write. Writers take a short, bounded
-lock on a private sibling before opening history.txt. The lock survives file
+the whole history file on each accepted write. Writers retry for up to one second
+so a burst of synchronous replacements can drain on slower disks. They
+take a lock on a private sibling before opening history.txt. The lock survives file
 replacement. Compact through a private temporary file in the same directory,
 sync and replace. Readers never need to wait for that lock. A competing
 writer that times out warns instead of preventing submission. Close older
