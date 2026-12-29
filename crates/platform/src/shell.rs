@@ -22,6 +22,21 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
+/// Where the program of a name comes from, if that is Git for Windows, whose
+/// programs are those of GNU with the paths of MSYS. Beside them is the library
+/// that all of them use. Only for a name that is started without `PATH` being
+/// changed for it.
+pub fn of_git(name: &str) -> Option<PathBuf> {
+    let p = which(name).filter(|_| cfg!(windows))?;
+    let exe = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    // Windows looks beside the program that starts another one first, and then
+    // in its own directories.
+    let root = PathBuf::from(std::env::var_os("SystemRoot")?);
+    let first = [std::env::current_exe().ok()?.parent()?.to_path_buf(), root.join("System32"), root];
+    let other = first.iter().any(|d| p.file_name().is_none_or(|n| d.join(n).exists()));
+    (exe && p.is_absolute() && p.with_file_name("msys-2.0.dll").is_file() && !other).then_some(p)
+}
+
 fn candidates(base: &Path) -> Vec<PathBuf> {
     if !cfg!(windows) || base.extension().is_some() {
         return vec![base.to_path_buf()];

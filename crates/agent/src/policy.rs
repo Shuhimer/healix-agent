@@ -69,6 +69,9 @@ pub struct Assessment {
     pub scope: Option<String>,
     /// The single commands of a program or script call, each with its risk.
     pub commands: Vec<(Risk, Vec<String>)>,
+    /// The same commands with the words as they were written, if `commands` has
+    /// them in small letters, as rules for `cmd` do. For finding files.
+    pub typed: Vec<Vec<String>>,
     pub script: Option<String>,
     /// Whether `commands` is certainly all that the call does.
     pub analyzed: bool,
@@ -94,6 +97,15 @@ impl Assessment {
     fn only_writes_files(&self) -> bool {
         !self.writes.is_empty() && !self.elsewhere
     }
+    /// The commands with words that name files as they do in the shell.
+    pub fn as_written(&self) -> impl Iterator<Item = (Risk, &[String])> {
+        let typed = |(i, c): (usize, &(Risk, Vec<String>))| (i, c.0);
+        self.commands
+            .iter()
+            .enumerate()
+            .map(typed)
+            .map(|(i, r)| (r, &**self.typed.get(i).unwrap_or(&self.commands[i].1)))
+    }
     pub fn new(risk: Risk, summary: impl Into<String>) -> Self {
         Self {
             risk,
@@ -106,6 +118,7 @@ impl Assessment {
             reason: String::new(),
             scope: None,
             commands: vec![],
+            typed: vec![],
             script: None,
             analyzed: false,
             cwd: None,
@@ -219,6 +232,10 @@ impl PolicyEngine {
             let p = expand_home(p);
             let mut g = GlobBuilder::new(&p);
             set.add(g.case_insensitive(CASE_INSENSITIVE_PATHS).build()?);
+            // This compares only English letters without their case.
+            if CASE_INSENSITIVE_PATHS && let Ok(small) = Glob::new(&p.to_lowercase()) {
+                set.add(small);
+            }
         }
         let mut protected = vec![
             normalize(&paths.config_dir),
@@ -298,7 +315,7 @@ impl PolicyEngine {
     /// Whether a file may go into the instructions, where nobody is asked.
     /// `own`: the person's own file names it.
     pub fn may_quote(&self, p: &Path, workspace: &Path, own: bool) -> bool {
-        let inside = || self.work_places(normalize(workspace)).iter().any(|d| is_under(&normalize(p), d));
+        let inside = || self.work_places(normalize(workspace)).iter().any(|d| is_inside(&normalize(p), d));
         !self.path_denied(p)
             && (own || !self.config.policy.restrict_reads || inside())
             && self.rules(workspace).as_ref().as_ref().is_ok_and(|r| quotable(r, p))
@@ -327,7 +344,7 @@ impl PolicyEngine {
         }
         let ws = normalize(workspace);
         let places = self.work_places(ws.clone());
-        if a.writes.iter().map(|p| normalize(p)).any(|p| !places.iter().any(|d| is_under(&p, d))) {
+        if a.writes.iter().map(|p| normalize(p)).any(|p| !places.iter().any(|d| is_inside(&p, d))) {
             return None;
         }
         // Where the commands of such a script run is not known from its words.
@@ -376,18 +393,25 @@ impl PolicyEngine {
     }
 
     pub fn path_denied(&self, p: &Path) -> bool {
-        let p = normalize(p);
+        rules::with_streams(p).iter().any(|p| {
+            self.is_listed(p)
+                || familiar_path(p).is_some_and(|p| self.is_listed(&p))
+                || self.is_secret_store(p)
+                || is_of_a_process(p)
+        })
+    }
+
+    /// Whether a pattern of the denied paths matches.
+    fn is_listed(&self, p: &Path) -> bool {
         let slashed = p.to_string_lossy().replace('\\', "/");
-        self.denied.is_match(&p)
+        self.denied.is_match(p)
             || self.denied.is_match(&slashed)
-            || familiar_path(&p).is_some_and(|p| self.denied.is_match(p))
-            || self.is_secret_store(&p)
-            || is_of_a_process(&p)
+            || CASE_INSENSITIVE_PATHS && self.denied.is_match(slashed.to_lowercase())
     }
 
     /// The same for one of many files that were found. `p` has no links.
     pub(crate) fn found_denied(&self, p: &Path, rules: &Rules) -> bool {
-        self.denied.is_match(p) || is_of_a_process(p) || rules.read_denied(p)
+        self.is_listed(p) || is_of_a_process(p) || rules.read_denied(p)
     }
 
     /// Configuration and state directories. Artifacts and logs may be read.
@@ -401,7 +425,7 @@ impl PolicyEngine {
     }
 
     fn is_protected(&self, p: &Path) -> bool {
-        !is_under(p, &self.worktrees) && self.protected.iter().any(|d| is_under(p, d))
+        !is_inside(p, &self.worktrees) && self.protected.iter().any(|d| is_under(p, d))
     }
 
     /// The decision while a session plans. Then even what `read_only` permits
@@ -449,7 +473,7 @@ impl PolicyEngine {
         let remote = |p: &&PathBuf| is_far(p, workspace);
         if let Some(p) = a.reads.iter().chain(&a.writes).find(remote) {
             let closed = self.rules(workspace).as_ref().as_ref().map_or(true, |r| r.closes(p));
-            if closed || self.denied.is_match(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
+            if closed || self.is_listed(p) || self.config.policy.restrict_reads || profile == Profile::ReadOnly {
                 return deny(format!("{} is on the denied path list", p.display()));
             }
             let reason = "a file on another computer".into();
@@ -470,11 +494,12 @@ impl PolicyEngine {
         }
         let allowed = self.work_places(ws);
         let mut outside = false;
-        for p in a.writes.iter().map(|p| normalize(p)) {
-            if self.is_protected(&p) {
+        for p in &a.writes {
+            if rules::with_streams(p).iter().any(|p| self.is_protected(p)) {
                 return deny(format!("{} belongs to {} itself", p.display(), brand::DISPLAY_NAME));
             }
-            if !allowed.iter().any(|d| is_under(&p, d)) {
+            let p = normalize(p);
+            if !allowed.iter().any(|d| is_inside(&p, d)) {
                 outside = true;
                 risk = risk.max(Risk::R3);
                 reason = format!("{} is outside the workspace", p.display());
@@ -482,7 +507,7 @@ impl PolicyEngine {
         }
         if self.config.policy.restrict_reads {
             for p in a.reads.iter().map(|p| normalize(p)) {
-                if !allowed.iter().chain([&self.artifacts]).any(|d| is_under(&p, d)) {
+                if !allowed.iter().chain([&self.artifacts]).any(|d| is_inside(&p, d)) {
                     return deny(format!("{} is outside the readable directories", p.display()));
                 }
             }
@@ -512,7 +537,8 @@ impl PolicyEngine {
         if profile == Profile::ReadOnly && !low {
             return deny(READ_ONLY.into());
         }
-        if a.writes.iter().any(|p| rules::is_project_file(&normalize(p)) || rules::is_project_file(p)) {
+        let written = || a.writes.iter().flat_map(|p| rules::with_streams(p).into_iter().chain([p.clone()]));
+        if written().any(|p| rules::is_project_file(&p)) {
             let reason = "changes the settings of an agent".into();
             return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
@@ -521,10 +547,16 @@ impl PolicyEngine {
             let mut dirs = rules::git_dirs(workspace);
             dirs.extend(rules::git_named(workspace));
             let own = |p: &Path| rules::is_git_file(p) || dirs.iter().any(|d| is_under(p, d));
-            if a.writes.iter().any(|p| own(&normalize(p)) || own(p)) {
+            if written().any(|p| own(&p)) {
                 let reason = "changes the settings, hooks or state of git".into();
                 return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
             }
+        }
+        // `.x::$INDEX_ALLOCATION` is the directory `.x`, and a stream of a file is
+        // seen by nobody who looks at the file.
+        if a.writes.iter().any(|p| rules::names_stream(p)) {
+            let reason = "a name with a colon can be another file or a hidden part of one".into();
+            return Decision::Ask { risk: risk.max(Risk::R3), reason, always: true };
         }
         if crate::project_hooks::touches(&self.db, workspace, a) {
             let reason = "changes what a hook runs".into();
@@ -605,11 +637,11 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option
     const MAX: usize = 24;
     let inside = |d: &PathBuf| {
         // To look for one on another computer would already tell it something.
-        !is_far(d, workspace) && places.iter().any(|p| is_under(&normalize(d), p))
+        !is_far(d, workspace) && places.iter().any(|p| is_inside(&normalize(d), p))
     };
     let mut at = vec![a.cwd.clone().unwrap_or_else(|| workspace.into())];
     let mut lost = !a.commands.is_empty() && !inside(&at[0]);
-    for (risk, words) in &a.commands {
+    for (risk, words) in a.as_written() {
         match leads_to(words) {
             Some(Some(to)) if !lost => {
                 for d in at.clone() {
@@ -625,7 +657,7 @@ fn strays(a: &Assessment, workspace: &Path, places: &[PathBuf], harmless: Option
             Some(_) => lost = true,
             None => {}
         }
-        if lost && harmless.is_none_or(|h| *risk > h) {
+        if lost && harmless.is_none_or(|h| risk > h) {
             return true;
         }
     }
@@ -720,6 +752,13 @@ pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether a path is in a directory where something is permitted.
+fn is_inside(p: &Path, dir: &Path) -> bool {
+    if CASE_INSENSITIVE_PATHS { healix_platform::paths::is_inside(p, dir) } else { p.starts_with(dir) }
+}
+
+/// Whether a path may be in a directory where something is refused or asked
+/// about. This finds too many rather than too few.
 fn is_under(p: &Path, dir: &Path) -> bool {
     if CASE_INSENSITIVE_PATHS {
         return Path::new(&fold(p)).starts_with(fold(dir));
@@ -804,6 +843,28 @@ mod tests {
         matches!(d, Decision::Deny { .. })
     }
 
+    /// Rules for `cmd` see small letters, but the directory is another one.
+    #[test]
+    fn a_line_strays_where_it_was_told_to_go() {
+        let d = tempfile::tempdir().unwrap();
+        let (ws, out) = (d.path().join("ws"), d.path().join("Out"));
+        std::fs::create_dir_all(ws.join("Docs")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let ws = normalize(&ws);
+        let words = |c: &[&str]| c.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let there = normalize(&out).join("\u{2126}").display().to_string();
+        let mut a = Assessment {
+            commands: vec![(Risk::R0, words(&["cd", "docs"])), (Risk::R3, words(&["npm", "run", "x"]))],
+            typed: vec![words(&["cd", "Docs"]), words(&["npm", "run", "x"])],
+            ..Assessment::new(Risk::R3, "x")
+        };
+        let strays = |a: &Assessment| strays(a, &ws, std::slice::from_ref(&ws), Some(Risk::R1));
+        assert!(!strays(&a));
+        a.typed[0][1] = there;
+        assert!(strays(&a));
+        assert_eq!(a.as_written().nth(1).unwrap().1[1], "run");
+    }
+
     #[test]
     fn another_spelling_of_a_name_opens_nothing() {
         let e = env(|_| {});
@@ -817,6 +878,62 @@ mod tests {
         assert_eq!(e.engine.path_denied(&e.dir.path().join("ws/.SSH/new")), CASE_INSENSITIVE_PATHS);
         let upper = db.with_file_name(db.file_name().unwrap().to_string_lossy().to_uppercase() + "-new");
         assert_eq!(e.engine.path_denied(&upper), CASE_INSENSITIVE_PATHS);
+    }
+
+    /// Letters of any language are compared where rules restrict.
+    #[test]
+    fn a_name_in_other_capitals_is_restricted_too() {
+        let e = env(|c| {
+            c.shared.deny = vec!["Edit(ä/**)".into()];
+            c.policy.deny_paths.push("**/Ünder/**".into());
+        });
+        let ws = e.dir.path().join("ws");
+        let write = |p: &str| e.engine.decide("write", &e.write(p), Profile::Autonomous, &ws);
+        assert!(denies(&write("ws/ä/x")));
+        assert!(e.engine.path_denied(&e.dir.path().join("ws/Ünder/x")));
+        for p in ["ws/Ä/x", "ws/ünder/x"] {
+            assert_eq!(denies(&write(p)), CASE_INSENSITIVE_PATHS, "{p}");
+        }
+    }
+
+    /// Permitted is only what the disk says is the workspace, whatever the
+    /// letters look like.
+    #[test]
+    fn a_twin_of_the_workspace_is_outside() {
+        let e = env(|c| c.policy.restrict_reads = true);
+        let ws = e.dir.path().join("work");
+        std::fs::create_dir(&ws).unwrap();
+        let decide = |a: Assessment| e.engine.decide("t", &a, Profile::Autonomous, &ws);
+        let write = |p: &Path| Assessment::new(Risk::R2, "w").writes(p.into()).scope("files");
+        let session = |a: &Assessment| e.engine.for_session(a, &ws).is_some();
+        for p in [ws.join("a"), ws.join("new/a")] {
+            assert_eq!(decide(write(&p)), Decision::Allow);
+            assert!(session(&write(&p)) && e.engine.may_quote(&p, &ws, false));
+        }
+        std::fs::write(ws.join("mark"), "").unwrap();
+        let twin = e.dir.path().join("wor\u{212a}");
+        // The disks of macOS take the sign for kelvin for a K, so it is no twin.
+        let one = twin.join("mark").exists();
+        assert!(!one || cfg!(target_os = "macos"));
+        if one {
+            assert_eq!(decide(write(&twin.join("a"))), Decision::Allow);
+        }
+        for made in [false, true].into_iter().filter(|_| !one) {
+            if made {
+                std::fs::create_dir(&twin).unwrap();
+            }
+            let p = twin.join("a");
+            assert!(asks(&decide(write(&p))), "{made}");
+            assert!(!session(&write(&p)) && !e.engine.may_quote(&p, &ws, false), "{made}");
+            assert!(denies(&decide(Assessment::new(Risk::R0, "r").reads(p))), "{made}");
+            let there = Assessment { cwd: Some(twin.clone()), ..Assessment::new(Risk::R2, "x").scope("x") };
+            let there = Assessment { commands: vec![(Risk::R2, vec!["x".into()])], ..there };
+            assert!(!session(&there), "{made}");
+        }
+        // Other capitals are the same place where the disk does not tell them apart.
+        let _ = std::fs::create_dir(e.dir.path().join("WORK"));
+        let same = e.dir.path().join("WORK/mark").exists();
+        assert_eq!(decide(write(&e.dir.path().join("WORK/new/a"))) == Decision::Allow, same);
     }
 
     #[test]

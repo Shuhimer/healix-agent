@@ -2680,5 +2680,85 @@
     "evidence": [
       "Linux x86_64: cargo xtask verify passes. crates/app/tests/replace.rs replaces real daemons, and 30 rounds of a client that hands in work at the moment of the decision leave no task in a daemon that ends. For Windows the code was only checked by the compiler"
     ]
+  },
+  {
+    "id": "A-44",
+    "title": "Autonomous work on Windows asks less about its own files",
+    "description": "On Windows autonomous work waited for approval of directories and empty files in the workspace, and of removing small files that the session itself had made. Linux and macOS do these without asking.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-41"
+    ],
+    "acceptance": [
+      "Listed forms in a direct call, PowerShell and cmd that make a directory or an empty file in the workspace do not ask in autonomous",
+      "Listed forms that remove an unchanged file of the session on NTFS do not ask, and undo brings the content back",
+      "Every other form, spelling of a path, link, junction, disk and place asks, and what was refused stays refused",
+      "What is judged low on Linux and macOS is unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/src/command/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/src/command/windows.rs::powershell_removes_named_files",
+      "crates/agent/src/command/windows.rs::cmd_makes_directories_and_deletes_files",
+      "crates/agent/src/command/windows.rs::programs_of_git_get_plain_names",
+      "crates/agent/src/command/windows.rs::other_directories_are_plain_too",
+      "crates/agent/tests/windows.rs::powershell_makes_directories_and_empty_files",
+      "crates/agent/tests/windows.rs::cmd_makes_directories",
+      "crates/agent/tests/windows.rs::a_directory_counts_as_an_edit",
+      "crates/agent/tests/windows.rs::places_that_are_not_certain_ask",
+      "crates/agent/tests/windows.rs::a_file_that_the_session_made_is_removed_and_can_be_taken_back",
+      "crates/agent/tests/windows.rs::so_is_one_that_a_file_tool_made",
+      "crates/agent/tests/windows.rs::what_the_session_did_not_make_still_asks",
+      "crates/agent/tests/windows.rs::a_file_that_somebody_changed_or_replaced_since_asks",
+      "crates/agent/tests/windows.rs::a_file_in_use_stays",
+      "crates/agent/tests/windows.rs::a_name_that_is_used_again_at_once_never_counts_as_older_work",
+      "crates/agent/tests/windows.rs::programs_of_git_are_judged_like_elsewhere",
+      "crates/agent/tests/windows.rs::what_comes_before_counts",
+      "crates/agent/tests/windows.rs::rules_hold",
+      "crates/agent/tests/windows.rs::a_line_goes_to_the_directory_that_it_names",
+      "crates/agent/tests/windows.rs::after_going_elsewhere_a_file_has_to_be_found",
+      "crates/agent/tests/windows.rs::another_name_is_not_the_workspace",
+      "crates/agent/tests/windows.rs::directories_can_tell_capitals_apart",
+      "crates/agent/tests/windows.rs::a_program_that_is_not_of_git_asks",
+      "crates/agent/src/tools/named.rs::cmd_goes_where_it_was_told",
+      "crates/agent/src/policy.rs::a_line_strays_where_it_was_told_to_go",
+      "crates/agent/tests/windows.rs::names_of_streams_open_nothing",
+      "crates/agent/tests/windows.rs::a_line_that_is_not_followed_strays_as_before",
+      "crates/agent/src/policy.rs::a_twin_of_the_workspace_is_outside",
+      "crates/agent/src/policy.rs::a_name_in_other_capitals_is_restricted_too",
+      "crates/platform/src/paths.rs::streams_are_taken_from_each_part",
+      "crates/platform/src/paths.rs::inside_is_what_the_disk_says",
+      "crates/platform/src/paths.rs::only_plain_names_are_plain_on_windows",
+      "crates/platform/src/paths.rs::a_direct_way_has_no_links_and_no_other_names",
+      "crates/platform/src/file.rs::a_file_is_known_again_until_somebody_changes_it"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/command/windows.rs",
+      "crates/agent/src/command/words.rs",
+      "crates/agent/src/tools/exec.rs",
+      "crates/agent/src/tools/named.rs",
+      "crates/agent/src/made.rs",
+      "crates/agent/src/policy.rs",
+      "crates/agent/src/rules.rs",
+      "crates/platform/src/file.rs",
+      "crates/platform/src/paths.rs",
+      "crates/platform/src/shell.rs",
+      "docs/adr/0078-making-and-removing-files-on-windows.md"
+    ],
+    "limitations": [
+      "Copying, moving and empty files in cmd still ask, as do all forms that ADR 78 does not list",
+      "A file that takes the name of one deleted a moment before asks, because Windows gives it the older time of creation"
+    ],
+    "evidence": [
+      "CI on windows-2025 at 9ad4c29: 17 of the 18 tests in crates/agent/tests/windows.rs passed, and those of the platform, with the real PowerShell 5.1 and 7, cmd, programs of Git, junctions, extra streams, hard links, names that differ only in capitals and a name used again. The other one failed because it used a name again that another shell had just removed, which asks by design; it has a name for each shell now",
+      "CI at 333a774: all tests in crates/agent/tests/windows.rs and those of the platform passed on windows-2025 and windows-11-arm, also names of streams for file tools, twins of the workspace and where a file is looked for after a cd; macos-15 passed too. Windows gives the plain path for the stream of a file that exists, but cannot find a new name below there::$INDEX_ALLOCATION, so that way in was open only for what did not exist yet",
+      "Linux x86_64: the meaning of words and paths passes as pure functions, and the code for Windows compiles for x86_64-pc-windows-gnu without warnings",
+      "Wine 9.0, which is no evidence for Windows: decisions for all callers and making, removing and undoing with cmd passed with a changed copy of the tests, as wine has no PowerShell, junctions made by mklink, or list of streams"
+    ]
   }
 ]

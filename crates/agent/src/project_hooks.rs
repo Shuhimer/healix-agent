@@ -377,7 +377,7 @@ pub(crate) fn decided_since(db: &Db, workspace: &Path, since: &str) -> bool {
 pub(crate) fn touches(db: &Db, workspace: &Path, a: &Assessment) -> bool {
     let command = !a.commands.is_empty() || a.script.is_some();
     let named = a.mentions.iter().filter(|_| command && a.risk > Risk::R1);
-    let mut changed = a.writes.iter().chain(named).map(|p| normalize(p)).peekable();
+    let mut changed = a.writes.iter().chain(named).flat_map(|p| crate::rules::with_streams(p)).peekable();
     if changed.peek().is_none() {
         return false;
     }

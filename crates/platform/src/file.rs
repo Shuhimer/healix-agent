@@ -12,21 +12,150 @@ pub struct Mark {
     pub state: String,
 }
 
-/// `None` where the system does not tell enough, as on Windows.
+/// A regular file under a name, no link, with its state. `None` where the
+/// system does not tell enough.
 #[cfg(unix)]
-pub fn mark(m: &Metadata) -> Option<Mark> {
+pub fn look(p: &Path) -> Option<(Mark, Metadata)> {
     use std::os::unix::fs::MetadataExt;
+    let m = p.symlink_metadata().ok().filter(Metadata::is_file)?;
     // The number of a file that is gone is given to another one.
     let born = m.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let state = format!("{} {}.{} {}.{}", m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-    Some(Mark { file: format!("{} {} {born}", m.dev(), m.ino()), state })
+    Some((Mark { file: format!("{} {} {born}", m.dev(), m.ino()), state }, m))
 }
-#[cfg(not(unix))]
-pub fn mark(_: &Metadata) -> Option<Mark> {
+/// On Windows only for files on a disk of this computer with NTFS. Other file
+/// systems there have coarse times or numbers that change (ADR 78).
+#[cfg(windows)]
+pub fn look(p: &Path) -> Option<(Mark, Metadata)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Who asks only for this hinders nobody and is hindered by nobody.
+    let share = FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE;
+    ntfs::of(&ntfs::open(p, FILE_READ_ATTRIBUTES, share)?)
+}
+#[cfg(not(any(unix, windows)))]
+pub fn look(_: &Path) -> Option<(Mark, Metadata)> {
     None
 }
-/// Whether [`mark`] tells anything here.
-pub const MARKS: bool = cfg!(unix);
+
+/// The state of a file that is about to go, if what is kept of it is all that
+/// there is, and nobody is writing to it.
+#[cfg(windows)]
+pub fn before_it_goes(p: &Path) -> Option<Mark> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    // This fails if another program has it open for writing. The times of a
+    // file are only certain when that one has closed it.
+    let f = ntfs::open(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE)?;
+    let (mark, _) = ntfs::of(&f)?;
+    ntfs::only_its_content(&f).then_some(mark)
+}
+#[cfg(not(windows))]
+pub fn before_it_goes(p: &Path) -> Option<Mark> {
+    look(p).map(|l| l.0)
+}
+
+/// The state of any file, to see whether it changed. Less certain where
+/// [`look`] knows nothing.
+pub fn state(p: &Path) -> Option<Mark> {
+    let rough = || {
+        let m = p.symlink_metadata().ok().filter(|m| cfg!(windows) && m.is_file())?;
+        Some(Mark { file: String::new(), state: format!("{} {:?} {:?}", m.len(), m.modified(), m.created()) })
+    };
+    look(p).map(|l| l.0).or_else(rough)
+}
+
+/// Whether [`look`] tells anything here.
+pub const MARKS: bool = cfg!(any(unix, windows));
+
+#[cfg(windows)]
+mod ntfs {
+    use super::*;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+
+    pub fn open(p: &Path, access: u32, share: u32) -> Option<File> {
+        // Of a link the link itself, and nothing is fetched from elsewhere.
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        OpenOptions::new().access_mode(access).share_mode(share).custom_flags(flags).open(p).ok()
+    }
+
+    fn info<T: Default>(f: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> Option<T> {
+        let mut out = T::default();
+        let size = std::mem::size_of::<T>() as u32;
+        // SAFETY: the file owns the handle, and `out` is writable for its size.
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), class, (&raw mut out).cast(), size) };
+        (ok != 0).then_some(out)
+    }
+
+    /// Whether a file is on a disk of this computer that has NTFS. A network
+    /// drive can say that of itself too, but its files have other paths.
+    fn is_here(f: &File) -> bool {
+        let mut path = [0u16; 1024];
+        // SAFETY: the buffer is as long as it is said to be.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(f.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_DOS)
+        };
+        let path = String::from_utf16_lossy(path.get(..n as usize).unwrap_or_default());
+        let drive = path.strip_prefix(r"\\?\").and_then(|p| p.split_once(r":\"));
+        let mut kind = [0u16; 32];
+        // SAFETY: as above, and what is not asked for may be null.
+        let known = unsafe {
+            GetVolumeInformationByHandleW(
+                f.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                kind.as_mut_ptr(),
+                kind.len() as u32,
+            )
+        };
+        let kind = String::from_utf16_lossy(kind.split(|c| *c == 0).next().unwrap_or_default());
+        drive.is_some_and(|d| d.0.len() == 1) && known != 0 && kind == "NTFS"
+    }
+
+    pub fn of(f: &File) -> Option<(Mark, Metadata)> {
+        let m = f.metadata().ok()?;
+        // Links, and files of which only the name is here.
+        if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !is_here(f) {
+            return None;
+        }
+        let id: FILE_ID_INFO = info(f, FileIdInfo)?;
+        let times: FILE_BASIC_INFO = info(f, FileBasicInfo)?;
+        let more: FILE_STANDARD_INFO = info(f, FileStandardInfo)?;
+        // Without one of these times nobody could see a change.
+        if more.NumberOfLinks != 1
+            || more.DeletePending
+            || [times.CreationTime, times.LastWriteTime, times.ChangeTime].iter().any(|t| *t <= 0)
+        {
+            return None;
+        }
+        let number = u128::from_le_bytes(id.FileId.Identifier);
+        // A number is given again, and so is the time of creation, but not both.
+        let file = format!("{:x} {number:x} {}", id.VolumeSerialNumber, times.CreationTime);
+        let state = format!("{} {} {}", more.EndOfFile, times.LastWriteTime, times.ChangeTime);
+        Some((Mark { file, state }, m))
+    }
+
+    /// Whether a file has nothing beside its content that would be lost: other
+    /// streams, or that only its owner can read it.
+    pub fn only_its_content(f: &File) -> bool {
+        const PRIVATE: u32 = FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SYSTEM;
+        // Aligned as the structure has to be. More does not fit and is an error.
+        let mut streams = [0u64; 128];
+        let size = std::mem::size_of_val(&streams) as u32;
+        // SAFETY: as above, and the buffer is long enough for one structure.
+        let one = unsafe {
+            GetFileInformationByHandleEx(f.as_raw_handle(), FileStreamInfo, streams.as_mut_ptr().cast(), size) != 0
+                && (*streams.as_ptr().cast::<FILE_STREAM_INFO>()).NextEntryOffset == 0
+        };
+        one && f.metadata().is_ok_and(|m| m.file_attributes() & PRIVATE == 0)
+    }
+}
 
 /// Write a whole file, through a temporary one so that nobody sees half of it.
 ///
@@ -133,6 +262,47 @@ fn names(_: &Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Windows the disk of these tests has to be NTFS.
+    #[test]
+    fn a_file_is_known_again_until_somebody_changes_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, q) = (d.path().join("a"), d.path().join("b"));
+        let mark = |p: &Path| look(p).map(|l| l.0);
+        std::fs::write(&p, "x").unwrap();
+        let was = mark(&p).unwrap();
+        std::fs::read(&p).unwrap();
+        assert_eq!(
+            (mark(&p), before_it_goes(&p), state(&p)),
+            (Some(was.clone()), Some(was.clone()), Some(was.clone()))
+        );
+        // Of the same length.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&p, "y").unwrap();
+        let now = mark(&p).unwrap();
+        assert!(now.file == was.file && now.state != was.state, "{was:?} {now:?}");
+        std::fs::write(&q, "y").unwrap();
+        assert_ne!(mark(&q).unwrap().file, now.file, "another file");
+        assert!(look(d.path()).is_none() && look(&d.path().join("none")).is_none());
+        // It has the name, but it is not that file.
+        std::fs::rename(&q, &p).unwrap();
+        assert_ne!(mark(&p).unwrap().file, now.file);
+        #[cfg(windows)]
+        {
+            let open = OpenOptions::new().append(true).open(&p).unwrap();
+            assert!(mark(&p).is_some() && before_it_goes(&p).is_none(), "somebody may be writing");
+            drop(open);
+            assert!(before_it_goes(&p).is_some());
+            // `join("a:more")` would be a file on the drive A.
+            let mut stream = p.clone().into_os_string();
+            stream.push(":more");
+            std::fs::write(stream, "z").unwrap();
+            assert!(mark(&p).is_some() && before_it_goes(&p).is_none(), "more than its content");
+            std::fs::write(&q, "y").unwrap();
+            std::fs::hard_link(&q, d.path().join("c")).unwrap();
+            assert!(mark(&q).is_none(), "a second name");
+        }
+    }
 
     #[test]
     fn new_files_and_changed_ones() {

@@ -66,7 +66,7 @@ Other keys are accepted, have no effect and are named by `config validate` and
 | `default` | `interactive`: asks before changes |
 | `acceptEdits` | the same, but edits in the workspace do not ask |
 | `plan` | new conversations begin with [planning](README.md): nothing is changed until you agree to a plan. After that `healix.policy.profile` applies, if `healix.policy.plan` is `true`; without that key it is `read_only`, so that a yes changes nothing. |
-| `auto` | `autonomous`: bounded changes in the workspace run, more asks. It also removes files that it made itself and that nobody changed since; `/undo` brings them back. Not on Windows. |
+| `auto` | `autonomous`: bounded changes in the workspace run, more asks. It also removes files that it made itself and that nobody changed since; `/undo` brings them back. On Windows only [some forms](../adr/0078-making-and-removing-files-on-windows.md) of these commands do not ask. |
 | `bypassPermissions` | like `auto`. What is risky still asks; nothing switches that off. |
 | `dontAsk` | what would ask is refused |
 

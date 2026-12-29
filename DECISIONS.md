@@ -85,6 +85,7 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0075 | [Drawing again at a new width](docs/adr/0075-drawing-again-at-a-new-width.md) |
 | 0076 | [Retention of active work](docs/adr/0076-retention-of-active-work.md) |
 | 0077 | [Saving a monitor notification with its event](docs/adr/0077-monitor-notifications.md) |
+| 0078 | [Making and removing files on Windows](docs/adr/0078-making-and-removing-files-on-windows.md) |
 | 0079 | [A new daemon after an update](docs/adr/0079-a-new-daemon-after-an-update.md) |
 | 0080 | [What a service says that a request cost](docs/adr/0080-what-a-service-says-a-request-cost.md) |
 | 0081 | [Recovering pending monitor events and scheduled runs](docs/adr/0081-unattended-recovery.md) |

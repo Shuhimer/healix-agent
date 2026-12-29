@@ -38,7 +38,8 @@ that run or assign something, control flow and redirection into files are at lea
 also behind an option: which files it means is looked up, and no value makes them do something else.
 A line that goes on in the middle of a word is R3 as well, because the reader would see two parts of what the shell sees
 as one. In PowerShell and `cmd` everything that is not plain text or a simple quoted text is R3,
-because no reader for them was written and tried. What a rule is compared with comes from the same reading as the class; if that
+because no reader for them was written and tried. Since [ADR 78](0078-making-and-removing-files-on-windows.md) that holds but for
+some forms that make directories and empty files or remove files of the session. What a rule is compared with comes from the same reading as the class; if that
 fails, no rule that allows matches.
 
 A test makes random lines out of quotes, expansions, options and redirections. No such line may make the program fail, and the words of each
