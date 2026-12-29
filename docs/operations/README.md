@@ -34,12 +34,20 @@ Steps 1 to 3, 5 and 6 work without a model.
 
 For `--on-event notify` without remediation, the daemon saves the messages
 for all matching channels and marks the event `notified` in one transaction.
-A write failure leaves the event `pending`. The monitor engine checks up to
-1,000 pending events at startup. If the monitor itself cannot run its check
+A write failure leaves the event `pending`. The monitor engine scans pending
+events in groups of up to 64 at startup and again three seconds after each
+pass. A failed event waits for the next pass while later events proceed.
+A removed monitor leaves only a record. A disabled monitor or a change
+dated after the event cannot start an investigation or repair on replay.
+If the monitor itself cannot run its check
 and saving its warning fails, the next failed check tries again.
 
 Schedules run a prompt, a report or a remediation action. After downtime they
 skip what was missed, or catch up once with `--misfire once`.
+If a schedule definition cannot be read at startup, check its interrupted
+run and repair the definition before trying again. Other schedules resume
+independently. A failed attempt write delays dispatch. The daemon retries
+the write after one second and doubles the delay up to a minute.
 
 Before starting work, the daemon saves the next time and the run record
 together. A skipped run also gets a record. If saving fails, the time stays

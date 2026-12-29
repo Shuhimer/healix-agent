@@ -84,3 +84,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0074 | [A check before the end of work that nobody follows](docs/adr/0074-a-check-before-the-end.md) |
 | 0075 | [Drawing again at a new width](docs/adr/0075-drawing-again-at-a-new-width.md) |
 | 0077 | [Saving a monitor notification with its event](docs/adr/0077-monitor-notifications.md) |
+| 0081 | [Recovering pending monitor events and scheduled runs](docs/adr/0081-unattended-recovery.md) |

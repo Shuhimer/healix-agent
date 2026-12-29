@@ -9,6 +9,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 - Monitors save notification queues and event acknowledgements together. Failed writes leave
   events pending and allow later events to proceed.
+- The daemon retries pending monitor events without a restart, including those beyond the first
+  1,000. An unreadable schedule no longer stops other schedules from resuming. Scheduled work
+  waits for its attempt number to be saved.
 
 ## [0.1.6] - 2026-12-28
 
