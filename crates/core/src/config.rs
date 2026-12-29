@@ -614,9 +614,28 @@ defaults!(AgentConfig {
     instructions: String::new(),
 });
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryScope {
+    #[default]
+    Shared,
+    Session,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputHistory {
+    pub scope: HistoryScope,
+    pub exclude_prefixes: Vec<String>,
+    /// Compact only when explicitly requested.
+    pub retain_entries: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionConfig {
+    pub input_history: InputHistory,
     /// `auto`, `standalone` or `daemon`; see the user guide.
     pub default_mode: String,
     pub auto_start_daemon: bool,
@@ -645,6 +664,7 @@ pub struct ExecutionConfig {
     pub sandbox_network: bool,
 }
 defaults!(ExecutionConfig {
+    input_history: InputHistory::default(),
     default_mode: "auto".into(),
     auto_start_daemon: false,
     auto_resume_session: false,
