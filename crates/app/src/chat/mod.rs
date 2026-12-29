@@ -8,6 +8,7 @@ pub(crate) mod copy;
 mod delivery;
 mod grants;
 pub mod history;
+pub(crate) mod input_history;
 pub(crate) mod list;
 mod menu;
 pub mod models;
@@ -125,6 +126,7 @@ struct Chat<'a> {
     /// What was being typed when a question or approval interrupted.
     stash: Option<Text>,
     editor: Editor,
+    history_loaded: bool,
     chord: bool,
     /// Asking for the session to go to, and what was being typed before.
     asking_switch: Option<Text>,
@@ -226,7 +228,6 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         .await?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let id = snap["session"]["id"].as_str().unwrap_or_default().to_string();
-    let history = copy::history(app, &id);
     // Control that was asked for before a look aside, and is there now.
     let given = entry.asked && snap["mode"] == "interactive";
     let mut c = Chat {
@@ -254,7 +255,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
-        editor: Editor::with_history(history.clone()),
+        editor: Editor::default(),
+        history_loaded: false,
         chord: false,
         asking_switch: None,
         last_interrupt: None,
@@ -298,12 +300,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         shown = b.seq;
         (c.streamed, c.partial, c.md, c.proposed) = (b.streamed, b.partial, b.md, b.proposed);
         c.steps.hidden = b.steps_hidden;
+        c.history_loaded = b.history_loaded;
         c.editor = Editor::with_history(b.history);
     } else {
         c.shown.close();
     }
     c.pick_up(draft);
-    c.pictures.begin(&snap["pictures"], &history);
+    c.pictures.begin(&snap["pictures"], &[]);
     c.set_list(&snap["approval_list"]);
     if shown < 0 {
         c.banner(&snap);
@@ -557,6 +560,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             proposed: c.proposed.clone(),
             steps_hidden: c.steps.hidden,
             history,
+            history_loaded: c.history_loaded,
         });
     }
     draft.watched = Some(Watched { readonly: c.readonly, follow: c.follow, asked: c.asking > 0 });
@@ -1236,6 +1240,7 @@ impl Chat<'_> {
             }
         }
         if copy::is_key(&k) && self.asking_switch.is_none() {
+            self.load_history();
             self.read_clipboard();
             return None;
         }
@@ -1306,6 +1311,9 @@ impl Chat<'_> {
         }
         if self.delete_word(k) {
             return None;
+        }
+        if matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) {
+            self.load_history();
         }
         let action = self.editor.key(k);
         match k.code {
@@ -1778,17 +1786,23 @@ impl Chat<'_> {
         });
     }
 
+    fn load_history(&mut self) {
+        if self.history_loaded {
+            return;
+        }
+        self.history_loaded = true;
+        let prior = copy::history(self.app, &self.id);
+        self.pictures.begin(&Value::Null, &prior);
+        let local = self.editor.take_history();
+        for item in prior.into_iter().chain(local) {
+            self.editor.remember(item);
+        }
+    }
+
     fn save_history(&mut self, s: &str, with: &[Attached]) {
-        use std::io::Write;
-        // Entered text may hold a secret; the file keeps what is left of it.
         self.done_with(s, with);
-        let line = copy::to_line(&healix_core::redact::redact(s), &self.id, with);
-        let mut o = std::fs::OpenOptions::new();
-        o.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        if let Ok(mut f) = o.open(self.app.paths.history()) {
-            let _ = writeln!(f, "{line}");
+        if input_history::save(self.app, &self.id, s, with).is_err() {
+            self.print(yellow(&self.t("chat.history_write")));
         }
     }
 }

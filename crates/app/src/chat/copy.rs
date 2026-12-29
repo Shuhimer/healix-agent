@@ -115,11 +115,14 @@ fn word(n: usize) -> String {
 /// Entered text of earlier times. For texts with pictures the file says where
 /// they were written and which ones they were.
 pub fn history(app: &App, session: &str) -> Vec<Text> {
-    let all = std::fs::read_to_string(app.paths.history()).unwrap_or_default();
-    all.lines().filter_map(|l| from_line(l, session)).collect()
+    super::input_history::load(app, session).unwrap_or_default().0
 }
+#[cfg(test)]
 fn from_line(l: &str, session: &str) -> Option<Text> {
-    let v = match serde_json::from_str(l).ok()? {
+    from_value(serde_json::from_str(l).ok()?, session)
+}
+pub(super) fn from_value(v: Value, session: &str) -> Option<Text> {
+    let v = match v {
         Value::String(s) => return Some(s.as_str().into()),
         v => v,
     };
@@ -540,6 +543,113 @@ async fn part(app: &App, answer: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn input_fixture() -> (tempfile::TempDir, App, std::fs::File) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App {
+            global: Default::default(),
+            config: Default::default(),
+            lang: Lang::En,
+            paths: healix_core::Paths::under(dir.path()),
+        };
+        let file = healix_platform::sys::private_log(&app.paths.data_dir, "history.txt".as_ref(), true).unwrap();
+        (dir, app, file)
+    }
+
+    #[test]
+    fn input_history_keeps_a_bounded_tail() {
+        use std::io::Write;
+        let (_dir, app, mut file) = input_fixture();
+        for i in 0..1020 {
+            writeln!(file, "{}", json!(i.to_string())).unwrap();
+        }
+        let got = history(&app, "a");
+        assert_eq!(got.len(), 1000);
+        assert_eq!(got[0].text, "20");
+    }
+
+    #[test]
+    fn input_history_bad_bytes_do_not_hide_neighbors_or_recall_an_unfinished_write() {
+        use std::io::Write;
+        let (_dir, app, mut file) = input_fixture();
+        file.write_all(
+            br#""before"
+"#,
+        )
+        .unwrap();
+        file.write_all(b"\xff\n{\n").unwrap();
+        file.write_all(
+            br#""after"
+"unfinished""#,
+        )
+        .unwrap();
+        let got = history(&app, "a");
+        assert_eq!(got.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["before", "after"]);
+    }
+
+    #[test]
+    fn input_history_scope_prefix_and_off_apply_to_reads_and_writes() {
+        use super::super::input_history::{load, save};
+        use healix_core::config::HistoryScope;
+        let (_dir, mut app, file) = input_fixture();
+        drop(file);
+        save(&app, "a", "shared", &[]).unwrap();
+        Arc::make_mut(&mut app.config).execution.input_history =
+            serde_json::from_value(json!({"scope":"session","exclude_prefixes":["private "]})).unwrap();
+        save(&app, "a", "private word", &[]).unwrap();
+        save(&app, "a", "one", &[]).unwrap();
+        assert_eq!(history(&app, "a"), ["one".into()]);
+        assert!(history(&app, "b").is_empty());
+        let c = &mut Arc::make_mut(&mut app.config).execution.input_history;
+        c.scope = HistoryScope::Shared;
+        c.exclude_prefixes.push("shared".into());
+        assert!(history(&app, "b").is_empty());
+        assert_eq!(load(&app, "a").unwrap().0, ["one".into()]);
+        Arc::make_mut(&mut app.config).execution.input_history.scope = HistoryScope::Off;
+        save(&app, "a", "never", &[]).unwrap();
+        assert!(history(&app, "a").is_empty());
+        let data = std::fs::read_to_string(app.paths.history()).unwrap();
+        assert!(!data.contains("private word") && !data.contains("never"));
+    }
+
+    #[test]
+    fn input_history_concurrent_appends_and_replacements_keep_complete_rows() {
+        use super::super::input_history::{load, save};
+        for retain in [None, Some(8)] {
+            let (_dir, mut app, file) = input_fixture();
+            drop(file);
+            Arc::make_mut(&mut app.config).execution.input_history.retain_entries = retain;
+            std::thread::scope(|scope| {
+                for i in 0..8 {
+                    let app = &app;
+                    scope.spawn(move || save(app, "a", &format!("row {i}"), &[]).unwrap());
+                }
+            });
+            let (rows, bad) = load(&app, "a").unwrap();
+            assert_eq!(bad, 0);
+            for i in 0..8 {
+                assert!(rows.iter().any(|t| t.text == format!("row {i}")));
+            }
+            save(&app, "a", "latest", &[]).unwrap();
+            let data = std::fs::read_to_string(app.paths.history()).unwrap();
+            assert_eq!(data.lines().count(), retain.unwrap_or(9));
+            assert_eq!(history(&app, "a").last().unwrap().text, "latest");
+        }
+    }
+
+    #[test]
+    fn input_history_byte_cap_and_torn_tail_are_independent() {
+        use super::super::input_history::{load, save};
+        use std::io::Write;
+        let (_dir, app, mut file) = input_fixture();
+        writeln!(file, "{}", json!("x".repeat(4 * 1024 * 1024))).unwrap();
+        file.write_all(b"\"recent\"\n\"partial\"").unwrap();
+        drop(file);
+        save(&app, "a", "latest", &[]).unwrap();
+        let (rows, bad) = load(&app, "a").unwrap();
+        assert_eq!(bad, 1);
+        assert_eq!(rows, ["recent".into(), "latest".into()]);
+    }
 
     #[test]
     fn blocks_are_found_as_they_were_written() {

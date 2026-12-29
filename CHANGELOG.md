@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Limit local prompt recall to a session, exclude prefixes or disable it.
+  Doctor reports damaged entries without showing their contents.
+
 - Review the current auto-approval scope and recent decisions with
   `/permissions` in chat or the web. Dashboard session details show the scope.
 

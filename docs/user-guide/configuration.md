@@ -922,3 +922,28 @@ requests with an amount from the service and `cost.estimated` the part from your
 prices. Only if every request has an amount in USD, `cost.total_cost_usd` is set.
 Recorded requests count, so a service bill can differ, for example after a
 request that was stopped or a failed connection.
+
+## Local input history
+
+To recall prompts only in their original session, omit prompts beginning
+with a space or a chosen prefix, and keep at most 500 entries, set this in
+your user settings.json.
+
+```json
+{"healix":{"execution":{"input_history":{
+  "scope":"session","exclude_prefixes":[" ","private "],"retain_entries":500
+}}}}
+```
+
+The default `shared` recalls text across sessions. Pictures stay in their
+original session. `session` also hides older text with no session ID.
+`off` or zero retention disables disk reads and writes without erasing the
+file. Prefixes match literally and case-sensitively on save and recall.
+These controls leave current editor memory and session transcripts alone.
+The local file is plaintext. Older versions ignore the privacy setting.
+
+Recall considers the latest 1,000 records within 4 MiB. Run `healix doctor`
+to check for unreadable or damaged input. By default the file only grows.
+Specifying positive retention replaces it on each saved prompt, keeping at
+most the requested count across **all** sessions, capped at 1,000 records
+and 4 MiB. Close older clients before enabling this.

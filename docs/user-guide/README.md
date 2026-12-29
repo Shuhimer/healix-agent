@@ -213,7 +213,7 @@ conversation, `/model` switches between models.
 | Shift+Tab | what happens without a question |
 | Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
 | Ctrl+T | shows or hides the steps of the work |
-| Ctrl+R | search earlier prompts |
+| Ctrl+R | search earlier prompts ([privacy and retention](configuration.md#local-input-history)) |
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
 | Ctrl+V, Alt+V | attach the picture that is in the clipboard |
 | Alt+Enter, Ctrl+J, `\` and Enter | a new line |
