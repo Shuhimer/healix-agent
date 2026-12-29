@@ -10,11 +10,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Review the current auto-approval scope and recent decisions with
   `/permissions` in chat or the web. Dashboard session details show the scope.
 
+- Choose how to send a browser prompt during work. The default follows
+  the session server's `execution.while_busy` setting.
 - Search sessions by ID, name or title and filter by directory or activity with
   `session list`. The CLI and SDK can list sessions beyond the first 5,000.
 
 ### Fixed
 
+- Recover rejected terminal prompts with their pictures. Check missing task
+  receipts in chat and web without automatically resending a prompt.
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
   when a task result exceeds the 4,000-byte preview.
 - Keep every line of `healix run --stream --json` valid JSON, including the final run summary.

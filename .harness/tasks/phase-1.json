@@ -2953,6 +2953,83 @@
     ]
   },
   {
+    "id": "A-52",
+    "title": "Recover a draft after a lost task receipt",
+    "description": "Let a person recover rejected input and reconcile uncertain delivery with a read.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-50"
+    ],
+    "acceptance": [
+      "Recover text and pictures without replacing newer input or entering a question",
+      "Require an exact receipt after reconnect and never resubmit automatically"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/person.rs::a_refused_prompt_returns_to_the_editor",
+      "crates/app/tests/person.rs::a_refused_picture_is_still_attached_on_retry",
+      "crates/app/tests/person.rs::a_late_refusal_never_replaces_new_input",
+      "crates/app/tests/person.rs::a_refused_command_keeps_its_original_mode"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "crates/app/src/chat/delivery.rs",
+      "crates/app/src/admission.rs",
+      "web/app.js",
+      "web/wire.js",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "In-memory drafts do not survive a restart or page reload. A late database write may remain uncertain."
+    ],
+    "evidence": [
+      "Before the change, rejected text and picture prompts left the editor empty and the browser never checked an accepted task after losing its response."
+    ]
+  },
+  {
+    "id": "A-53",
+    "title": "Choose how to send a browser prompt during work",
+    "description": "Use the daemon preference for busy prompts and bind targeted choices to the running task.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Use the server preference for join or queue by default",
+      "Offer one-shot join, queue, interrupt and copy to the controller",
+      "Refuse obsolete targets and discard stale choices on control loss"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/tasks.rs::attachment_carries_the_daemons_busy_preference",
+      "crates/server/tests/tasks.rs::a_busy_choice_cannot_interrupt_a_successor_or_branch_without_control"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/rpc.rs",
+      "crates/server/src/tasks.rs",
+      "web/app.js",
+      "web/index.html",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "A successful interrupt or branch may outlive an interrupted submission. Older servers do not support targeted actions."
+    ],
+    "evidence": [
+      "The old server returned no preference and accepted an interrupt for a different task. Chromium found no choice during a running task.",
+      "The two server regressions passed after the changes. Chromium exercised a real daemon and a scripted model with all four choices and a control transfer."
+    ]
+  },
+  {
     "id": "A-54",
     "title": "Review temporary approvals after work ends",
     "description": "Show whether consent is bound and explain recent uses and refusals without displaying sensitive inputs.",

@@ -74,6 +74,18 @@ impl Pictures {
             self.kept.remove(0);
         }
     }
+    /// Restore the exact bytes that were in flight even if later pastes
+    /// displaced them from the history cache.
+    pub(super) fn recover(&mut self, images: Given) -> Vec<Attached> {
+        images
+            .into_iter()
+            .map(|(word, b)| {
+                let id = healix_core::sha256_hex(b.as_slice())[..16].to_string();
+                self.keep(id.clone(), b);
+                Attached { word, id }
+            })
+            .collect()
+    }
     /// The pictures that words in this text stand for.
     fn of(&self, s: &str, with: &[Attached]) -> Given {
         let bytes = |a: &Attached| self.kept.iter().find(|k| k.0 == a.id).map(|k| (a.word.clone(), k.1.clone()));

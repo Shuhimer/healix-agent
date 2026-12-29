@@ -94,4 +94,6 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0084 | [Read a complete task result in pages](docs/adr/0084-task-result-pages.md) |
 | 0086 | [A receipt for a slow task submission](docs/adr/0086-task-submission-receipts.md) |
 | 0087 | [Read history in pages](docs/adr/0087-session-pages.md) |
+| 0088 | [Recover a prompt after a missing receipt](docs/adr/0088-recovering-prompts.md) |
+| 0089 | [Choose how to send a prompt during work](docs/adr/0089-choices-while-busy.md) |
 | 0090 | [Review temporary approval without replaying consent](docs/adr/0090-auto-approval-history.md) |

@@ -122,6 +122,7 @@ pub struct Draft {
     /// question. It is never taken for the prompt, nor the prompt for it.
     over: Option<(String, Text)>,
     pub(super) pictures: copy::Pictures,
+    returns: super::delivery::Returns,
     /// Set until the terminal shows something else.
     pub(super) back: Option<Back>,
     /// Kept for as long as the program runs.
@@ -233,11 +234,18 @@ impl Chat<'_> {
             Some(t) => (whole(self, t), Some((self.covered_by(), typed))),
             None => (typed, None),
         };
-        Draft { text, over, pictures: std::mem::take(&mut self.pictures), ..Default::default() }
+        Draft {
+            text,
+            over,
+            returns: std::mem::take(&mut self.returns),
+            pictures: std::mem::take(&mut self.pictures),
+            ..Default::default()
+        }
     }
     /// The same again. What is open by now decides where it goes.
     pub(super) fn pick_up(&mut self, d: Draft) {
         self.pictures = d.pictures;
+        self.returns = d.returns;
         self.write(d.text);
         if self.question.is_some() || !self.approvals.is_empty() && self.mode == "interactive" {
             self.stash();

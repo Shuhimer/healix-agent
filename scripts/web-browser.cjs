@@ -91,6 +91,7 @@ function setup() {
   );
   const healix = {
     web: { enabled: true, port: 0 },
+    execution: { while_busy: "queue" },
     model: { provider: "mock", name: "mock" },
     providers: { mock: { kind: "mock", models: ["mock"], script } },
     agent: { auto_title: false },
@@ -270,6 +271,7 @@ async function exercise() {
     // Observe the original browser's live socket so we can close it mid-approval.
     await page.addInitScript(() => {
       window.submits = 0;
+      window.receipts = [];
       window.streamed = 0;
       window.decisions = 0;
       window.subscriptions = 0;
@@ -279,7 +281,12 @@ async function exercise() {
           super(...args);
           window.connection = this;
           this.subscriptions = new Set();
-          this.addEventListener("message", ({ data }) => {
+          this.addEventListener("message", event => {
+            const { data } = event;
+            if (this.discard && JSON.parse(data).id === this.discard) {
+              event.stopImmediatePropagation();
+              this.close();
+            }
             if (JSON.parse(data).params?.event?.kind === "message.delta") window.streamed++;
           });
         }
@@ -287,8 +294,13 @@ async function exercise() {
           const { method, params } = JSON.parse(data);
           if (method === "task.submit") {
             window.submits++;
+            window.lastJoin = params.join;
             const fault = window.submitFault;
             window.submitFault = "";
+            if (fault === "accepted") {
+              this.discard = JSON.parse(data).id;
+              window.expectedReceipt = "tsk_" + params.request_id.replace(/^req_/, "");
+            }
             if (fault === "drop") return this.close();
             if (fault === "reject") {
               const { id } = JSON.parse(data);
@@ -298,6 +310,7 @@ async function exercise() {
               }));
             }
           }
+          if (method === "task.get") window.receipts.push(params.id);
           if (method === "approval.resolve") window.decisions++;
           if (method === "event.subscribe") {
             window.subscriptions++;
@@ -503,7 +516,13 @@ async function exercise() {
     assert.equal(await promptBox.inputValue(), "한글");
     assert.equal(await page.evaluate(() => window.submits), initial + 2);
     assert.ok(await page.locator("#notice").isVisible());
+    const prior = await page.evaluate(() => (window.submitFault = "accepted", window.subscriptions));
     await send(prompt);
+    await page.waitForFunction(n => window.subscriptions > n, prior);
+    await ready();
+    assert.ok(await page.evaluate(() => window.receipts.includes(window.expectedReceipt)), "missing read-only receipt check");
+    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+    assert.equal(await page.evaluate(() => window.submits), initial + 3);
     await show(answer);
     await state(active.id, prompt);
     await until(() => screen.includes(answer), "web reply in the terminal");
@@ -732,6 +751,43 @@ async function exercise() {
     await state(active.id, "hold", "running");
     await page.locator("#stop").click();
     await state(active.id, "hold", "cancelled");
+    await send("hold busy");
+    await state(active.id, "hold busy", "running");
+    const busy = page.locator("#busyChoice");
+    assert.equal(await busy.count(), 1, "Running work needs a choice of how to submit");
+    await busy.waitFor();
+    assert.equal(await busy.inputValue(), "queue", "The server default goes first");
+    await send("later");
+    await state(active.id, "later", "queued");
+    assert.equal(await page.evaluate(() => window.lastJoin), false);
+    await busy.selectOption("join");
+    await send("also");
+    await state(active.id, "also", "queued");
+    assert.equal(await page.evaluate(() => window.lastJoin), true);
+    await page.waitForFunction(() => document.querySelector("#busyChoice").value === "queue");
+    await busy.selectOption("fork");
+    await send("separate review");
+    await page.waitForFunction(id => document.querySelector("main:has(#prompt)").dataset.session !== id, active.id);
+    const copy = await page.locator("main:has(#prompt)").getAttribute("data-session");
+    await state(copy, "separate review");
+    await state(active.id, "hold busy", "running");
+    await page.locator('.layout-tab:has([aria-selected="true"]) [data-layout=close]').click();
+    await session("index-refresh").click();
+    await busy.waitFor();
+    await busy.selectOption("interrupt");
+    await rpc("session.control", { session: active.id, takeover: true });
+    await page.locator("#take").waitFor();
+    assert.ok(await busy.isHidden());
+    await page.locator("#take").click();
+    await busy.waitFor();
+    assert.equal(await busy.inputValue(), "queue", "A takeover clears any destructive choice");
+    await busy.selectOption("interrupt");
+    await send("new request");
+    await state(active.id, "hold busy", "cancelled");
+    await state(active.id, "later");
+    await state(active.id, "also");
+    await state(active.id, "new request");
+    console.log("Busy defaults, joining, waiting, branching, control loss and interrupting passed.");
     await session("migration-plan").click();
     await page.waitForFunction(() => document.querySelector("#title").textContent.includes("migration-plan"));
     await send("plan");

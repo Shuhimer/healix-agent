@@ -130,6 +130,13 @@ task takes it over between two steps, in one transaction with the message; if it
 ends earlier the prompt runs as an ordinary task. So it is neither lost nor used
 twice.
 
+`tasks.busy_actions` adds `while_busy` (`join` or `queue`) and `running_task`
+(ID or null) to `session.attach`. With that capability only, a controller
+can include `expected_task` in `session.interrupt` or `session.fork`. The
+server rejects a changed task or lost control. A targeted interrupt leaves
+other shells alone. Omit the argument for the existing session-wide actions.
+See [ADR 89](../adr/0089-choices-while-busy.md).
+
 `task.submit` takes `images` (capability `images`): a list of `name`, the word that
 stands for the picture in the prompt, and `data`, the file in Base64. The server
 checks them before it stores the task, and keeps the bytes with the session. A
