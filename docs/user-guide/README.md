@@ -938,6 +938,15 @@ code. Use a disposable checkout. If isolation is unavailable, file edits can
 still be selected. This feature gives no extra approval to pushes, publishing,
 shell strings, settings, hidden paths, MCP or hooks. Normal rules still apply.
 
+Use `/permissions` in chat or the web to check whether the scope is waiting
+for foreground work or applies now. Dashboard session details show the
+selected commands, time and refusal setting. Refresh the view to check again.
+Even after revocation, the command shows up to 20 recent uses and refusals
+for this session from the host’s last 4,096 audit entries, newest first in UTC.
+An allowed operation can still fail. Other permission rules and manual
+decisions have separate records. No command arguments or paths appear
+in this history. Older servers may show only the current scope in chat.
+
 Check the badge and `/permissions`. Use `/permissions normal` or the web
 off button to revoke. Disconnect, loss of control, planning, emergency pause
 and restart also end the scope. Interrupt running work separately. Never

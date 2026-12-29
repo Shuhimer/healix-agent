@@ -417,6 +417,13 @@ async function exercise() {
     await review.locator("[data-confirm]:enabled").click();
     await page.locator("#autoStatus").waitFor();
     assert.equal((await rpc("session.get", { session: demo.id })).auto_approve.minutes, 30);
+    const beforePermissions = await page.evaluate(() => window.submits);
+    await send("/permissions");
+    const report = page.locator(".cmd-result").filter({ hasText: "No recent decisions" });
+    await report.waitFor();
+    assert.ok((await report.textContent()).includes("Files"));
+    assert.ok((await report.textContent()).includes("Waiting for foreground work"));
+    assert.equal(await page.evaluate(() => window.submits), beforePermissions);
     await page.locator("#autoOff").click();
     await page.locator("#autoStatus").waitFor({ state: "hidden" });
     assert.ok(!(await rpc("session.get", { session: demo.id })).auto_approve);

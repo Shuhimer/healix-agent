@@ -6,7 +6,7 @@ use super::{Chat, place};
 use crate::view::{self, cyan, dim, red, yellow};
 use anyhow::{Result, ensure};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use healix_core::{Lang, redact::redact, text};
+use healix_core::{redact::redact, text};
 use healix_tui::input::Input;
 use serde_json::{Value, json};
 
@@ -33,25 +33,6 @@ impl Options {
     }
 }
 
-fn scope(lang: Lang, options: &Value) -> String {
-    let mut labels = vec![lang.t("auto.files")];
-    if options["cargo"] == true {
-        labels.push("cargo check / build / test / clippy".into());
-    }
-    if options["node"] == true {
-        labels.push("npm test / npm run build".into());
-    }
-    labels.push(match options["remaining_secs"].as_u64().filter(|_| options["minutes"] != 0) {
-        Some(s) => lang.tf("auto.remaining", &[("s", &s.to_string())]),
-        None if options["minutes"] == 30 || options["minutes"] == 60 => {
-            lang.tf("auto.minutes", &[("n", &options["minutes"].to_string())])
-        }
-        _ => lang.t("auto.next"),
-    });
-    labels.push(lang.t(if options["reject"] == true { "auto.reject" } else { "auto.ask" }));
-    labels.join(" · ")
-}
-
 fn identity(v: &str) -> String {
     redact(&view::clean(v)).replace(['\r', '\n', '\t'], " ")
 }
@@ -59,10 +40,37 @@ fn identity(v: &str) -> String {
 impl Chat<'_> {
     fn auto_status(&self, info: &Value) -> String {
         let active = &info["auto_approve"];
-        if !active.is_object() {
-            return self.t("auto.off");
+        let mut text = if active.is_object() {
+            // The live badge disappears on revocation. Keep its exact marker
+            // out of historical output, which remains visible afterwards.
+            format!(
+                "{} · {} {}\n{}",
+                self.app.lang.auto_scope(active),
+                self.t("browser.autoUses"),
+                active["uses"].as_u64().unwrap_or(0),
+                self.t("auto.stop")
+            )
+        } else {
+            self.t("auto.off")
+        };
+        if let Some(rows) = info["rows"].as_array() {
+            text.push('\n');
+            text.push_str(&self.t(if rows.is_empty() { "browser.autoEmpty" } else { "browser.autoRecent" }));
+            for row in rows.iter().take(20) {
+                let key = row["reason"]
+                    .as_str()
+                    .filter(|r| {
+                        matches!(*r, "write" | "edit" | "cargo" | "npm" | "outside_scope" | "scope_changed" | "used")
+                    })
+                    .unwrap_or("unknown");
+                text.push_str(&format!(
+                    "\n{} · {}",
+                    identity(row["at"].as_str().unwrap_or("—")),
+                    self.t(&format!("browser.autoReason_{key}"))
+                ));
+            }
         }
-        format!("{} · {}\n{}", self.auto_badge(active), scope(self.app.lang, active), self.t("auto.stop"))
+        text
     }
 
     pub(super) fn auto_badge(&self, active: &Value) -> String {
@@ -83,7 +91,8 @@ impl Chat<'_> {
         }
         let r = match action {
             Action::Inspect => {
-                self.link.get("session.get", json!({"session":self.id})).await.map(Some).map_err(Into::into)
+                let method = if self.can("session.auto_history") { "session.auto_history" } else { "session.get" };
+                self.link.get(method, json!({"session":self.id})).await.map(Some).map_err(Into::into)
             }
             Action::Off => self
                 .link
@@ -125,7 +134,7 @@ impl Chat<'_> {
                 identity(&place(&self.kind)),
                 identity(v["name"].as_str().unwrap_or_default()),
                 identity(v["workspace"].as_str().unwrap_or_default()),
-                scope(self.app.lang, &p),
+                self.app.lang.auto_scope(&p),
                 self.t(if commands { "auto.isolated" } else { "auto.files_only" }),
                 self.t("auto.limits")
             );

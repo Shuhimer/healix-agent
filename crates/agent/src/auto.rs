@@ -85,7 +85,7 @@ impl Auto {
         let Some(scope) = self.scope.as_ref().filter(|_| self.active()) else { return Value::Null };
         let left = self.until.map_or(0, |e| e.saturating_duration_since(Instant::now()).as_secs());
         json!({"cargo":scope.cargo(),"node":scope.node(),"minutes":self.minutes,
-            "remaining_secs":left,"reject":self.reject,"uses":self.uses()})
+            "remaining_secs":left,"reject":self.reject,"uses":self.uses(),"bound":self.task.is_some()})
     }
     pub(crate) fn bound(&self, task: &str) -> Option<(Arc<Scope>, bool)> {
         if self.active() && self.task.as_deref() == Some(task) {

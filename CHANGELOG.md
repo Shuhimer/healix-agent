@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Review the current auto-approval scope and recent decisions with
+  `/permissions` in chat or the web. Dashboard session details show the scope.
+
 - Choose how to send a browser prompt during work. The default follows
   the session server's `execution.while_busy` setting.
 - Search sessions by ID, name or title and filter by directory or activity with

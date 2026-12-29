@@ -216,3 +216,57 @@ async fn a_real_cargo_test_can_run_in_the_confirmed_sandbox() {
     assert!(root.join("target/inside").is_file());
     assert!(!root.join("../outside").exists());
 }
+
+#[tokio::test]
+async fn a_scope_shows_its_binding_and_never_covers_unreviewed_commands() {
+    let mut config = Config::default();
+    config.shared.sandbox.tighter.enabled = true;
+    let (_dir, rt, s) = setup(config);
+    rt.policy
+        .sandbox_support
+        .set(|| Ok(healix_platform::sandbox::Support { means: "mock", devices: true, signals: true }))
+        .unwrap();
+    std::fs::write(s.workspace.join("Cargo.toml"), "[workspace]").unwrap();
+    std::fs::write(s.workspace.join("package.json"), "{}").unwrap();
+    let scope = rt.auto_scope(&s, true, true);
+    assert!(scope.cargo());
+    s.live().auto.enable(scope, 30, false);
+    assert_eq!(s.live().auto.summary()["bound"], false);
+    s.live().auto.bind("tsk_1");
+    assert_eq!(s.live().auto.summary()["bound"], true);
+    for line in [
+        "cargo test --workspace",
+        "cargo build --release",
+        "cargo fmt",
+        "cargo clean",
+        "cargo install demo",
+        "cargo run",
+        "cargo check --all-targets",
+        "cargo clippy --fix",
+        "npm run test",
+        "npm ci",
+        "npm install",
+        "npm run lint",
+        "npm run dev",
+        "npm publish",
+        "npx tsc",
+        "pnpm test",
+        "yarn build",
+        "python -m pytest",
+        "go test ./...",
+        "make test",
+        "git add .",
+        "git commit -m x",
+        "git push",
+        "git reset --hard",
+        "git status",
+        "git diff",
+    ] {
+        let mut words = line.split_whitespace();
+        let args = json!({"program":words.next().unwrap(),"args":words.collect::<Vec<_>>()});
+        let p = prepare(&rt, &s, "exec", args).await;
+        assert!(!matches!(p.outcome, Prep::Run { automatic: Some(_), .. }), "{line}");
+    }
+    s.live().auto.finish("tsk_1");
+    assert_eq!(s.live().auto.summary()["bound"], false);
+}

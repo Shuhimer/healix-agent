@@ -183,6 +183,21 @@ fn asks_late(e: &Env) {
     );
 }
 
+fn start_draft(t: &Tui) {
+    // If Windows delivers both lines in one batch the embedded Enter is
+    // deliberately treated as part of a paste. Observe the editor boundary.
+    t.send("later");
+    t.wait_until("the first prompt", |s| input(s) == "later");
+    t.send("\r");
+    // An empty editor displays the placeholder. The conversation also
+    // contains a prompt mark, so match the full editor line.
+    t.wait_until("first request running and editor empty", |s| {
+        s.contains("Esc interrupts") && input(s) == "Ask for something · / commands · @ files"
+    });
+    t.send("my next prompt");
+    t.wait_until("the next draft before the question", |s| input(s) == "my next prompt");
+}
+
 #[test]
 fn an_answer_and_a_draft_stay_apart() {
     let e = Env::new();
@@ -191,8 +206,7 @@ fn an_answer_and_a_draft_stay_apart() {
     session(&e, "s");
     let t = high(&e, &["attach", "s"]);
     t.wait(BANNER);
-    t.line("later");
-    t.send("my next prompt");
+    start_draft(&t);
     t.wait("Which color?");
     t.wait_until("the draft is aside", |s| !s.contains("my next prompt"));
     t.send("green because");
@@ -216,8 +230,7 @@ fn a_draft_is_no_answer_to_a_question_that_came_meanwhile() {
     session(&e, "s");
     let t = high(&e, &["attach", "s"]);
     t.wait(BANNER);
-    t.line("later");
-    t.send("my next prompt");
+    start_draft(&t);
     t.send("\x12");
     t.wait("Earlier prompts");
     wait("the question", || Some(()).filter(|()| e.json(&["session", "show", "s"])["state"] == "waiting_for_input"));
@@ -245,8 +258,7 @@ fn the_editor_gets_the_answer_that_is_being_written() {
     std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
     let t = Tui::spawn_with(&e.home(), &e.work(), &["attach", "s"], 100, 60, |c| c.env("EDITOR", &editor));
     t.wait(BANNER);
-    t.line("later");
-    t.send("my next prompt");
+    start_draft(&t);
     t.wait("Which color?");
     t.wait_until("the draft is aside", |s| !s.contains("my next prompt"));
     t.send("green because");
