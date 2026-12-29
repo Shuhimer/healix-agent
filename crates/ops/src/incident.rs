@@ -248,18 +248,24 @@ impl Ops {
         }
         let note = redact(text(p, "note"));
         let cause = p["cause"].as_str().filter(|c| !c.trim().is_empty()).map(redact);
-        self.rt.db.exec(
-            "UPDATE incidents SET status='resolved', resolution=?2, root_cause=COALESCE(?3,root_cause), false_positive=?4, resolved_at=?5, updated_at=?5,
-             human_involved=max(human_involved,?6) WHERE id=?1",
-            params![id, note, cause, p["false_positive"] == true, now(), by.starts_with("operator:")],
-        )?;
-        self.timeline(
-            &id,
-            "resolved",
-            by,
-            if note.is_empty() { "resolved" } else { &note },
-            json!({"cause": cause, "false_positive": p["false_positive"]}),
-        )?;
+        self.rt.db.tx(|db| {
+            let changed = db.execute(
+                "UPDATE incidents SET status='resolved', resolution=?2, root_cause=COALESCE(?3,root_cause),
+                 false_positive=?4, resolved_at=?5, updated_at=?5, human_involved=max(human_involved,?6)
+                 WHERE id=?1 AND status<>'resolved'",
+                params![id, note, cause, p["false_positive"] == true, now(), by.starts_with("operator:")],
+            )?;
+            anyhow::ensure!(changed == 1, Said::new("e.the_incident_is_already_resolved"));
+            Self::append_timeline(
+                db,
+                &id,
+                "resolved",
+                by,
+                if note.is_empty() { "resolved" } else { &note },
+                json!({"cause": cause, "false_positive": p["false_positive"]}),
+            )?;
+            Ok(())
+        })?;
         self.rt.db.audit(by, "incident.resolve", &id, p)?;
         if let Err(e) = self.experience(&id) {
             tracing::warn!("learning from {id}: {e:#}");

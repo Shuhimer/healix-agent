@@ -590,7 +590,16 @@ impl Db {
             let sql = format!("DELETE FROM {table} WHERE {key} IN ({select} LIMIT ?2)");
             let mut total = 0;
             loop {
-                let n = self.with(|c| c.prepare_cached(&sql)?.execute(params![cutoff, limit as i64]))?;
+                let n = self.with(|c| {
+                    let mut statement = c.prepare_cached(&sql)?;
+                    // Use the same clock as approval, lease and task deadlines.
+                    // SQLite's wall clock can lag behind it on Windows.
+                    if statement.parameter_count() == 3 {
+                        statement.execute(params![cutoff, limit as i64, now()])
+                    } else {
+                        statement.execute(params![cutoff, limit as i64])
+                    }
+                })?;
                 total += n;
                 if n < limit {
                     break;

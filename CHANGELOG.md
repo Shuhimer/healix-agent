@@ -40,7 +40,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Resume SDK event subscriptions through brief daemon outages, recover dashboard
   history after disconnects and keep browser drafts until submission is confirmed.
 - A complete model stream no longer times out and repeats the request if the service leaves the HTTP body open.
+- Cleanup checks approval, lock and task deadlines with the same clock used to set them.
 - Retention keeps sessions with pending or resumable work and the records needed to recover them.
+- An incident and its resolution timeline entry now commit together.
+- Monitors save notification queues and event acknowledgements together. Failed writes leave
+  events pending and allow later events to proceed.
+- The daemon retries pending monitor events without a restart, including those beyond the first
+  1,000. An unreadable schedule no longer stops other schedules from resuming. Scheduled work
+  waits for its attempt number to be saved.
 - `healix usage` no longer cuts the cost when the terminal is narrow.
 - On Windows, a line for `cmd` is judged by the names as they were written, so files in directories whose names differ only
   in capitals or similar signs are found. `curl -K` and other options in capitals are no longer taken for their small

@@ -217,9 +217,6 @@ fn prune_waits_for_processes_approvals_and_recent_task_activity() -> Result<()> 
         std::time::Duration::from_secs(120),
     )?;
     db.request_approval("expired", None, "test", &Value::Null, "R2", "fp", "", std::time::Duration::ZERO)?;
-    // The clock of SQLite on Windows is up to 16 ms behind the one that sets the
-    // end, so an approval that ends right now may still look open to it.
-    db.exec("UPDATE approvals SET expires_at='2001' WHERE session_id='expired'", [])?;
     old_task(&db, "recent", "new", "completed")?;
     db.exec("UPDATE agent_tasks SET updated_at='2999',finished_at='2999' WHERE id='new'", [])?;
     assert_eq!(db.retention(30, 180, 365)?["sessions"], 1);
