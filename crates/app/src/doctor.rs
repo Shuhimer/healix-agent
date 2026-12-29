@@ -15,6 +15,10 @@ impl Report {
 }
 
 pub async fn check(app: &App, online: bool) -> Value {
+    check_for(app, online, None).await
+}
+
+pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value {
     // What a program reads stays English.
     let lang = if app.global.json { healix_core::Lang::En } else { app.lang };
     let say = |key: &str, args: &[(&str, &str)]| lang.tf(&format!("doctor.{key}"), args);
@@ -29,11 +33,13 @@ pub async fn check(app: &App, online: bool) -> Value {
 
     r.add("system", "updates", "ok", crate::update::status(app, lang));
 
-    if app.daemon_running().await {
-        let web = crate::web::status(app);
-        if web["state"] != "off" {
-            r.add("system", "web", if web["state"] == "failed" { "warn" } else { "ok" }, crate::web::describe(&web));
-        }
+    let running = app.daemon_running().await;
+    let web = if running { crate::web::status(app) } else { json!({"state":"off"}) };
+    if web["state"] != "off" {
+        r.add("system", "web", if web["state"] == "failed" { "warn" } else { "ok" }, crate::web::describe(&web));
+    }
+    if purpose == Some("web") && web["state"] != "on" {
+        r.add("system", "web", "fail", say("web_required", &program));
     }
     let tty = std::io::stdout().is_terminal();
     let (w, ht) = crossterm::terminal::size().unwrap_or((0, 0));
@@ -220,10 +226,21 @@ pub async fn check(app: &App, online: bool) -> Value {
         }
     }
 
-    if app.daemon_running().await {
+    if purpose == Some("coding") {
+        let router = healix_providers::ModelRouter::new((*app.config).clone());
+        let presets = app.config.session_presets();
+        let model = presets.get("coding").and_then(|p| p.model.as_deref());
+        if router.ready_for(model, "default") {
+            r.add("model", "coding", "ok", say("coding_ready", &[]));
+        } else {
+            r.add("model", "coding", "fail", say("coding_required", &program));
+        }
+    }
+    if running {
         r.add("daemon", "daemon", "ok", lang.word("dash.state", "running"));
     } else {
-        r.add("daemon", "daemon", "info", say("daemon_off", &program));
+        let required = matches!(purpose, Some("daemon" | "monitoring" | "web"));
+        r.add("daemon", "daemon", if required { "fail" } else { "info" }, say("daemon_off", &program));
     }
     match service::available() {
         Ok(m) => {
@@ -240,7 +257,11 @@ pub async fn check(app: &App, online: bool) -> Value {
         }
     }
     let ok = r.0.iter().all(|c| c["status"] != "fail");
-    json!({"ok": ok, "version": brand::VERSION, "checks": r.0})
+    let mut report = json!({"ok": ok, "version": brand::VERSION, "checks": r.0});
+    if let Some(purpose) = purpose {
+        report["for"] = json!(purpose);
+    }
+    report
 }
 
 /// Whether the agent can search the web. `online` spends one search.

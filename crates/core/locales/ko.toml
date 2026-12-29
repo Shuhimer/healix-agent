@@ -2745,3 +2745,8 @@
 "help.Match a session directory" = "지정한 폴더의 세션만 표시"
 "help.Only work in progress or waiting for input or approval" = "실행 중이거나 입력 또는 승인을 기다리는 작업만 표시"
 "e.session_cursor" = "세션 목록을 이어서 읽을 위치가 올바르지 않습니다."
+"help.Check readiness for a specific use" = "용도별 준비 상태를 확인합니다"
+"doctor.check.coding" = "코딩 모델"
+"doctor.coding_ready" = "설정한 코딩 모델을 이 컴퓨터에서 불러올 수 있습니다."
+"doctor.coding_required" = "이 세션에서 사용할 수 있는 모델이 없습니다. 이 호스트의 모델과 키를 확인하거나 `{program} init`을 실행하세요."
+"doctor.web_required" = "데몬의 웹 서버가 꺼져 있거나 시작에 실패했습니다. `{program} daemon status`와 웹 설정을 확인하세요."

@@ -163,6 +163,8 @@ pub(crate) type Gates = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CreateSession {
+    /// One-shot clients can require a usable route before allocating a workspace.
+    pub require_model: bool,
     pub request_id: Option<String>,
     pub name: Option<String>,
     pub description: String,
@@ -563,6 +565,9 @@ impl Server {
         if let Some(m) = &p.model {
             self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
             settings.model = Some(m.clone());
+        }
+        if p.require_model && !self.rt.router.ready_for(settings.model.as_deref(), crate::tasks::kind(preset)) {
+            bail!(Said::new("doctor.coding_required").with("program", brand::BIN_NAME));
         }
         settings.temperature = p.temperature.or(settings.temperature);
         settings.max_output_tokens = p.max_output_tokens.or(settings.max_output_tokens);

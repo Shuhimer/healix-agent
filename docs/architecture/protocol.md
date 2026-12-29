@@ -19,6 +19,12 @@ than the account may have), `capabilities`, host facts and `client_id`. A
 client that expects another `server_id` must stop there. Clients look at
 `capabilities`, not at `version`, before they use a newer feature.
 
+With `session.require_model`, a caller may set `require_model: true` on
+`session.create`. After checking for a previous receipt, the owner resolves the
+selected profile's model and checks adapter availability before allocating
+a workspace or session. The check makes no inference request. Omit the field
+on older servers and for sessions that do not need inference.
+
 ## Requests
 
 | Group | Methods |

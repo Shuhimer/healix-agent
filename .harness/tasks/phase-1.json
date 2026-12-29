@@ -3068,5 +3068,42 @@
       "The previous daemon rejected the history method, the binding field was absent and Chromium could not show a permissions report.",
       "The server tests, observer terminal session and Chromium report passed. The policy matrix covered 26 structured commands. The real Cargo sandbox test requires Landlock on Linux."
     ]
+  },
+  {
+    "id": "A-55",
+    "title": "Check readiness before a scripted conversation",
+    "description": "Distinguish coding, monitoring and daemon web prerequisites without changing the general diagnostic.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Report a missing coding route as a failure and let a model-free daemon monitor",
+      "Do not allocate a new run session on an unusable route",
+      "Use the owning server's model and preserve explicit session creation"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/readiness.rs::readiness_depends_on_the_requested_job",
+      "crates/app/tests/readiness.rs::missing_model_leaves_no_empty_sessions",
+      "crates/app/tests/readiness.rs::run_checks_the_servers_model_instead_of_the_callers_file",
+      "crates/app/tests/readiness.rs::web_readiness_reports_the_daemon_listener"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/doctor.rs",
+      "crates/server/src/server.rs",
+      "crates/providers/src/router.rs"
+    ],
+    "limitations": [
+      "Offline checks do not prove provider availability. Older servers omit preflight."
+    ],
+    "evidence": [
+      "An isolated 0.1.7 home retained three sessions after three failed runs without a provider. The old doctor rejected --for."
+    ]
   }
 ]
