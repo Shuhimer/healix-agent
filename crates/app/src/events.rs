@@ -240,6 +240,7 @@ impl Printer {
                 }
                 t
             }
+            "task.completed" if !self.all && p["background"] != true && p["pending_save"] == true => String::new(),
             "task.completed" if self.all || p["background"] == true => {
                 let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
                 let left = self.lang.left_over(p).map_or(String::new(), |l| format!("\n  {}", yellow(&l)));
@@ -283,6 +284,7 @@ impl Printer {
             "notice" => {
                 let left: Vec<String> = p["left"].as_array().into_iter().flatten().map(crate::view::cell).collect();
                 yellow(&match s("code").as_str() {
+                    "provider_retry" => self.lang.provider_retry(p),
                     "unsettled" => self.lang.tf("undo.unsettled", &[("why", &s("why"))]),
                     "hooks" => {
                         let why = self.lang.t(&format!("hooks.state.{}", s("state")));
@@ -349,6 +351,10 @@ impl Printer {
             }
             _ => return None,
         };
+        if e.kind.starts_with("task.") && p["pending_save"] == true {
+            let warning = yellow(&self.lang.t("progress.pending_save"));
+            return Some(if text.is_empty() { warning } else { format!("{text}\n  {warning}") }.into());
+        }
         Some(text.into())
     }
 }
@@ -357,6 +363,31 @@ impl Printer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retries_show_the_provider_delay_without_the_raw_reason() {
+        for (lang, word) in [(healix_core::Lang::En, "retry"), (healix_core::Lang::Ko, "재시도")] {
+            let mut p = Printer::new(false).speaking(lang);
+            let mut e = Event {
+                seq: 1,
+                at: String::new(),
+                kind: "notice".into(),
+                session: String::new(),
+                task: None,
+                payload: json!({"code":"provider_retry","attempt":2,"max":3,"delay_ms":350,"message":"sensitive"}),
+                v: 1,
+            };
+            let text = p.event(&e).unwrap();
+            assert!(
+                text.contains(word) && text.contains("2/3") && text.contains("350") && !text.contains("sensitive"),
+                "{text}"
+            );
+            e.kind = "task.completed".into();
+            e.seq = 0;
+            e.payload = json!({"id":"one","state":"completed","pending_save":true});
+            assert!(p.event(&e).unwrap().contains(&lang.t("progress.pending_save")));
+        }
+    }
 
     #[test]
     fn output_is_bounded_and_sanitized() {

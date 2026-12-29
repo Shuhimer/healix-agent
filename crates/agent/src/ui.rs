@@ -16,6 +16,12 @@ pub enum AgentEvent {
     },
     /// Text streamed since the last message boundary is void.
     TextReset,
+    /// The provider has explicitly scheduled another attempt.
+    ProviderRetry {
+        attempt: u32,
+        max: u32,
+        delay_ms: u64,
+    },
     ToolStarted {
         call_id: String,
         tool: String,

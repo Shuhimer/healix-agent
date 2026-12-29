@@ -3107,6 +3107,126 @@
     ]
   },
   {
+    "id": "A-56",
+    "title": "Bound local prompt recall",
+    "description": "Keep attaching independent of input file size and support private recall options.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Keep healthy records around broken bytes within a bounded suffix",
+      "Respect scope, filters and opt-in retention without sharing pictures",
+      "Serialize concurrent writers and report damaged records without content"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/chat/copy.rs::input_history_keeps_a_bounded_tail",
+      "crates/app/src/chat/copy.rs::input_history_bad_bytes_do_not_hide_neighbors_or_recall_an_unfinished_write",
+      "crates/app/src/chat/copy.rs::input_history_scope_prefix_and_off_apply_to_reads_and_writes",
+      "crates/app/src/chat/copy.rs::input_history_concurrent_appends_and_replacements_keep_complete_rows",
+      "crates/app/src/chat/copy.rs::input_history_byte_cap_and_torn_tail_are_independent"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/input_history.rs",
+      "crates/app/src/chat/mod.rs",
+      "crates/core/src/config.rs"
+    ],
+    "limitations": [
+      "Older clients ignore the scope marker and writer lock."
+    ],
+    "evidence": [
+      "Before the change, both bounded recall tests failed. Recall returned 1,020 records and lost both valid neighbors around one invalid byte."
+    ]
+  },
+  {
+    "id": "A-57",
+    "title": "Review four sessions on one browser page",
+    "description": "Keep layout and pins in page memory and distinguish session patches from Git status.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "D-04"
+    ],
+    "acceptance": [
+      "Show up to four independent panes with keyboard dividers and a small-screen fallback",
+      "Keep tabs pinned through reconnects without persisting browser content",
+      "Request Git status separately from the session patch"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public",
+      "crates/app/src/web/mod.rs::no_script_of_the_browser_makes_markup_or_code_of_text",
+      "crates/app/tests/web.rs::a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "web/layout.js",
+      "web/layout.css",
+      "web/app.js",
+      "web/app.css",
+      "web/index.html",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "Git status lists at most 200 entries. Only session changes have unified diffs."
+    ],
+    "evidence": [
+      "The previous Chromium run found no grid control and the Changes dialog omitted the session name.",
+      "Chromium 156 on Linux exercised a mock model, a real temporary Git repository, eight tabs and twenty reconnects. Four streams of 10,000 events held 560 visible rows."
+    ]
+  },
+  {
+    "id": "A-58",
+    "title": "Show observed session progress and storage delays",
+    "description": "Expose active calls, edited paths as counts, cost, provider delays and unsaved outcomes without polling storage.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "A parallel tool completion leaves the sibling visible",
+      "Report bounded edits and server-provided cost in the terminal",
+      "Label provider retries and unsaved task results without exposing provider error text"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/src/tasks.rs::a_sibling_tool_is_still_active_after_a_call_ends",
+      "crates/server/tests/sessions.rs::auto_approval_rejection_cannot_be_reported_as_success",
+      "crates/server/tests/tasks.rs::an_end_that_cannot_be_stored_is_told_and_stored_later",
+      "crates/app/src/events.rs::retries_show_the_provider_delay_without_the_raw_reason",
+      "crates/app/src/view.rs::progress_uses_observed_counts_and_cost_only",
+      "crates/tui/tests/dashboard.rs::activity_follows_parallel_tools_and_file_counts"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/tasks.rs",
+      "crates/tui/src/draw.rs",
+      "crates/app/src/events.rs",
+      "docs/adr/0093-observed-progress.md"
+    ],
+    "limitations": [
+      "Commands can change files without sending file events. The count stops at 1,000 paths and resets on restart."
+    ],
+    "evidence": [
+      "Before the fix, finishing glob hid the active read, session counts and pending_save were absent, and provider notices printed the supplied raw fallback."
+    ]
+  },
+  {
     "id": "A-59",
     "title": "Account for accepted work across daemon crashes",
     "description": "Verify receipt identity, long runs beyond list limits and committed transcript bytes after two interrupted appends.",

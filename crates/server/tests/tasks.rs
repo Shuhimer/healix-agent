@@ -735,6 +735,8 @@ async fn an_end_that_cannot_be_stored_is_told_and_stored_later() {
         // Everybody who asks hears the same, and nobody can change it.
         let t = get(&l, "task.get", json!({"id": one})).await;
         assert_eq!((&t["state"], &t["result"]), (&json!("completed"), &json!("the answer")));
+        assert_eq!(e.payload["pending_save"], true);
+        assert_eq!(t["pending_save"], true);
         let other = link(&s, "other", Role::Observer).await;
         let v = get(&other, "session.attach", json!({"session": ses, "mode": "read_only"})).await;
         assert_eq!(v["tasks"], json!([]));
@@ -748,6 +750,7 @@ async fn an_end_that_cannot_be_stored_is_told_and_stored_later() {
         let e = next().await;
         assert_eq!((e.kind.as_str(), &e.payload["id"], e.seq > 0), ("task.completed", &json!(one), true));
         assert_eq!(raw(), json!({"state": "completed", "attempt": 1}), "and not run again");
+        assert_ne!(e.payload["pending_save"], true);
         until(&l, &two, &["completed"]).await;
         assert_eq!(db.count("SELECT count(*) FROM messages WHERE role='assistant'", []).unwrap(), 2);
         s.shutdown().await;

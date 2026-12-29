@@ -11,6 +11,12 @@ watch without taking control. For a nested agent this opens its top-level
 conversation. On hosts supporting live sessions, even work outside the
 5,000 most recent sessions can be reached. Older daemons keep their limit.
 
+Session details show how many tools are active and the files edited this
+attempt. The most recent session update may also carry a cost. A usage
+event clears this figure until the next total arrives. For a fresh total,
+open the session and use `/session`. A task with a pending save can have a
+result even though the database has yet to accept it.
+
 The dashboard loads up to 5,000 tasks per host in pages of summaries. Open a
 task to see its details. Older daemons without paging return up to 500 tasks.
 

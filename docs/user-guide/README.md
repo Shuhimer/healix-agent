@@ -28,6 +28,17 @@ record a failed session. Explicit session creation works without a model.
 
 ## Sessions
 
+During work, chat shows active tools and how many distinct files the agent
+reported editing this attempt (up to 1,000). Parallel calls stay visible
+until the last one ends. Use `/session` for the session cost including
+subagents and `/changes` to inspect edits. Shell changes may escape the
+count. The count resets on a new attempt or server restart.
+
+If the provider schedules a retry, chat shows the attempt and delay.
+If a result is waiting for database storage, keep the server running,
+check disk space and use `healix task show ID` before repeating work.
+A successful command may already have changed files.
+
 Run `healix` in the directory where you want to work. The opening message
 says whether you are connected to the local daemon or running standalone.
 If the daemon has work running or waiting for an answer in this directory,
@@ -213,7 +224,7 @@ conversation, `/model` switches between models.
 | Shift+Tab | what happens without a question |
 | Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
 | Ctrl+T | shows or hides the steps of the work |
-| Ctrl+R | search earlier prompts |
+| Ctrl+R | search earlier prompts ([privacy and retention](configuration.md#local-input-history)) |
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
 | Ctrl+V, Alt+V | attach the picture that is in the clipboard |
 | Alt+Enter, Ctrl+J, `\` and Enter | a new line |
@@ -871,7 +882,20 @@ Choose the right or bottom split in the tab bar. With one session, pick
 another from the sidebar. With several, choose the pane to replace, then
 select a tab. Click a visible session to focus it. Drag the divider or use
 its arrow keys. Double-click or press Enter on it to reset. Collapse keeps
-both tabs. A small screen shows one pane until both fit again.
+all tabs. A small screen shows one pane until the layout fits again.
+
+With three or more tabs and enough room, choose the grid for up to four
+sessions. With three, the bottom pane spans both columns. Pin the focused
+tab to hide its close button until you unpin it. The grid prefers pinned
+tabs when filling free slots. Pins and layout survive a reconnect on this
+page and disappear on reload or sign-out.
+
+Open **Changes** in a pane to compare files with their contents before the
+session edited them. Expand a filename to see its patch. Check warnings
+about later edits. **Git status** requests the working tree's status on
+demand, including other sessions' changes, up to 200 entries. The patches
+show session edits, not a comparison against HEAD. Older servers may omit
+the Git button. A non-repository or blocked Git command shows no status.
 
 Type `/` at the beginning of a prompt. Use arrows and Tab or Enter to fill,
 then Enter to run. Escape closes suggestions. The **/** button also offers

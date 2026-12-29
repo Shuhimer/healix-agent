@@ -1054,3 +1054,25 @@ fn the_overview_keeps_owners_of_running_agents_and_processes_visible() {
     ids.sort_unstable();
     assert_eq!(ids, ["build", "owner"]);
 }
+
+#[test]
+fn activity_follows_parallel_tools_and_file_counts() {
+    let mut u = ui(&["local"]);
+    live(&mut u, "local", "srv", json!({"sessions":[session("s","backend","running")]}));
+    press(&mut u, "3");
+    u.update(
+        "local",
+        event(
+            1,
+            "tool.completed",
+            "s",
+            json!({"tool":"read","active_tool":"glob","activity":"reading","tools_running":1,"changed_files":42}),
+        ),
+    );
+    let s = shot(&mut u, 180, 45);
+    assert!(s.contains("glob") && s.contains("42"), "{s}");
+    u.update("local", event(2, "tool.completed", "s", json!({"tool":"glob"})));
+    let s = shot(&mut u, 180, 45);
+    assert_eq!(u.hosts[0].get(Kind::Session, "s").unwrap()["tool"], "", "{s}");
+    assert!(s.contains("Thinking"), "{s}");
+}

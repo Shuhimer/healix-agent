@@ -362,6 +362,20 @@ New fields, methods, kinds and capabilities may appear within a version.
 Anything that changes a meaning raises the version; a server supports the
 previous one for at least one minor release.
 
+### Attempt progress
+
+Session summaries may report `tools_running` and `changed_files`, the
+number of distinct edited paths reported this attempt, capped at 1,000.
+The last count stays until another attempt or a restart. Missing or null
+means unknown. A tool event (`started`, `completed`, `failed`) can include
+these counts, `activity` and `active_tool` for the remaining work. Its
+`tool` still names the call that caused the event.
+
+A `notice` with `code: "provider_retry"` includes `attempt`, `max` and
+`delay_ms`. A task with `pending_save: true` has an outcome in memory that
+could not be recorded. The stored update supersedes it. Neither condition
+authorizes a client to resubmit the prompt.
+
 ### Costs
 
 `session.context`, `session.get`, the session on attach and each row of

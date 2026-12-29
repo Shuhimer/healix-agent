@@ -576,11 +576,10 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Text { delta });
                 }
                 StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } | StreamEvent::Billed { .. } => {}
-                StreamEvent::Retry { reason, delay, attempt, max } => {
+                StreamEvent::Retry { delay, attempt, max, .. } => {
                     void();
                     sink_ui.event(AgentEvent::TextReset);
-                    let message = format!("{reason}; retry {attempt} of {max} in {:.1}s", delay.as_secs_f64());
-                    sink_ui.event(AgentEvent::Notice { message });
+                    sink_ui.event(AgentEvent::ProviderRetry { attempt, max, delay_ms: delay.as_millis() as u64 });
                 }
                 StreamEvent::Fallback { from, to } => {
                     sink_fell.store(true, Relaxed);

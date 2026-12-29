@@ -225,6 +225,11 @@ pub fn fields(v: &Value, keys: &[(&str, &str)]) -> String {
                 screen().word("cell", &cell(&v[*k]))
             } else if *k == "when" {
                 when(&cell(&v[*k]))
+            } else if matches!(*k, "activity" | "operation") {
+                match v["state"].as_str() {
+                    Some(wait @ ("waiting_for_approval" | "waiting_for_input")) => screen().activity(wait),
+                    _ => screen().activity(&cell(&v[*k])),
+                }
             } else if *k == "state" || *k == "status" {
                 screen().word("dash.state", &cell(&v[*k]))
             } else if k.ends_with("_at") || *k == "at" {
@@ -399,6 +404,9 @@ pub fn task(t: &Value) -> String {
             ("output_tokens", "Tokens out"),
         ],
     );
+    if t["pending_save"] == true {
+        s.push_str(&format!("\n\n{}", yellow(&screen().t("progress.pending_save"))));
+    }
     if let Some(left) = screen().left_over(t) {
         s.push_str(&format!("\n\n{}", yellow(&left)));
     }
@@ -458,6 +466,14 @@ pub fn session(s: &Value) -> String {
             ("objective", "Objective"),
         ],
     );
+    let lang = screen();
+    let counts = lang.attempt_counts(s);
+    if !counts.is_empty() {
+        out.push_str(&format!("\n{counts}"));
+    }
+    if s["cost"].is_object() {
+        out.push_str(&format!("\n{}  {}", dim(&lang.t("dash.col.cost")), healix_core::cost::display(&s["cost"], lang)));
+    }
     if let Some(t) = s["recent_tasks"].as_array().filter(|t| !t.is_empty()) {
         out.push_str(&format!(
             "\n\n{}\n{}",
@@ -846,6 +862,16 @@ pub fn usage(v: &Value, lang: Lang) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn progress_uses_observed_counts_and_cost_only() {
+        let old = session(&json!({"state":"running"}));
+        assert!(!old.contains("USD") && !old.contains("42"));
+        let now = session(&json!({"state":"running", "changed_files":42, "activity":"waiting_for_model",
+            "cost":{"amounts":{"USD":1.5}, "reported":1, "estimated":{}, "unknown":0, "unpriced":0}}));
+        assert!(now.contains("USD 1.50") && now.contains("42") && !now.contains("waiting_for_model"), "{now}");
+        assert!(task(&json!({"pending_save":true})).contains(&screen().t("progress.pending_save")));
+    }
 
     #[test]
     fn an_amount_is_never_cut() {

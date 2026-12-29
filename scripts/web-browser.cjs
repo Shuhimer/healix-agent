@@ -155,7 +155,10 @@ async function thief(context, url) {
 
 // Seed only the test daemon's private event log. Its real subscription delivers
 // the burst to the real page. No rendered rows or server responses are mocked.
-async function measure(page, db, id, other) {
+async function measure(page, db, ...ids) {
+  const labels = ids.length === 1 ? ["Batch event "]
+    : ids.length === 2 ? ["Left event ", "Right event "]
+    : ids.map((_, i) => "Grid event " + i + ".");
   const total = 10000;
   await page.evaluate(() => {
     const m = (window.meter = { frames: 0, worstMs: 0, start: performance.now() });
@@ -176,8 +179,7 @@ async function measure(page, db, id, other) {
   try {
     const at = new Date().toISOString();
     for (let i = 1; i <= total; i++) {
-      insert.run(at, id, JSON.stringify({ text: (other ? "Left event " : "Batch event ") + i }));
-      if (other) insert.run(at, other, JSON.stringify({ text: "Right event " + i }));
+      ids.forEach((id, index) => insert.run(at, id, JSON.stringify({ text: labels[index] + i })));
     }
     db.exec("COMMIT");
   } catch (error) {
@@ -185,14 +187,13 @@ async function measure(page, db, id, other) {
     throw error;
   }
   await page.waitForFunction(
-    ([n, other]) => {
-      const feed = document.querySelector("#feed").textContent;
-      if (!other) return feed.includes("Batch event " + n);
-      const second = document.querySelector('main[data-session="' + other + '"] [data-part="feed"]').textContent;
-      return feed.includes("Left event " + n) && second.includes("Right event " + n)
-        && !feed.includes("Right event ") && !second.includes("Left event ");
-    },
-    [total, other],
+    ([n, ids, labels]) => ids.every((id, index) => {
+      const feed = document.querySelector('main[data-session="' + id + '"] [data-part="feed"]');
+      if (!feed || !feed.checkVisibility() || (!index && feed.id !== "feed")) return false;
+      const text = feed.textContent;
+      return text.includes(labels[index] + n) && labels.every((label, i) => i === index || !text.includes(label));
+    }),
+    [total, ids, labels],
     { timeout: 60000 },
   );
   const metrics = await page.evaluate(async () => {
@@ -208,8 +209,8 @@ async function measure(page, db, id, other) {
       visibleRows: document.querySelectorAll('main:not([hidden]) .message').length,
     };
   });
-  console.log({ chromium: page.context().browser().version(), total: other ? total * 2 : total, ...metrics });
-  assert.ok(metrics.visibleRows <= (other ? 280 : 140));
+  console.log({ chromium: page.context().browser().version(), total: ids.length * total, ...metrics });
+  assert.ok(metrics.visibleRows <= ids.length * 140);
   assert.ok(metrics.frames > 1 && metrics.largestFrameGapMs < 2000, "UI stopped rendering during replay");
 }
 
@@ -274,6 +275,7 @@ async function exercise() {
       window.receipts = [];
       window.streamed = 0;
       window.decisions = 0;
+      window.gitRequests = [];
       window.subscriptions = 0;
       window.watches = new Map();
       window.WebSocket = class extends WebSocket {
@@ -292,6 +294,7 @@ async function exercise() {
         }
         send(data) {
           const { method, params } = JSON.parse(data);
+          if (method === "workspace.status") window.gitRequests.push(params.session);
           if (method === "task.submit") {
             window.submits++;
             window.lastJoin = params.join;
@@ -640,6 +643,29 @@ async function exercise() {
     await page.locator("#changes").click();
     await page.locator("#diff").getByText(fileName, { exact: false }).first().waitFor();
     assert.ok((await page.locator("#diff").textContent()).includes("approved text"));
+    const diff = page.getByRole("dialog", { name: "Changes" }).locator("#diff");
+    assert.match(await diff.textContent(), /index-refresh/);
+    const details = diff.locator("details").first();
+    assert.ok(await details.locator("pre").isVisible());
+    await details.locator("summary").click();
+    assert.ok(await details.locator("pre").isHidden());
+    await details.locator("summary").click();
+    assert.deepEqual(await page.evaluate(() => window.gitRequests), []);
+    const git = diff.getByRole("button", { name: "Git status" });
+    await git.click();
+    const gitReport = diff.getByRole("status");
+    await gitReport.getByText("Git status unavailable").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.gitRequests), [active.id]);
+    execFileSync("git", ["init", "--quiet"], options);
+    const repository = await rpc("workspace.status", { session: active.id });
+    if (repository.git) {
+      await git.click();
+      await gitReport.getByText(fileName, { exact: false }).waitFor();
+      assert.ok((await gitReport.textContent()).includes("??"));
+      console.log("Git status showed the new file from the session workspace.");
+    } else {
+      console.log("Git unavailable in the daemon sandbox. Only the unavailable state was verified.");
+    }
     assert.equal(await page.locator("#feed script,#feed img,#feed a,#diff img,#decision img").count(), 0);
     assert.equal(await page.evaluate(() => window.injected), undefined);
     await page.keyboard.press("Escape");
@@ -822,7 +848,37 @@ async function exercise() {
       await ready();
     }
     assert.equal(await page.getByRole("tab").count(), 8);
+    assert.equal(await layoutButton("grid").count(), 1);
+    await layoutButton("grid").click();
+    await until(async () => await visiblePanes.count() === 4, "four live feeds");
+    const geometry = await visiblePanes.evaluateAll(panes => panes.map(pane => {
+      const { x, y, width, height } = pane.getBoundingClientRect();
+      return { id: pane.dataset.session, x, y, width, height };
+    }));
+    for (const key of ["id", "x", "y"])
+      assert.equal(new Set(geometry.map(p => p[key])).size, key === "id" ? 4 : 2);
+    assert.ok(geometry.every(p => p.width >= 420 && p.height >= 320));
+    assert.equal(await divider.count(), 2);
+    for (const axis of ["horizontal", "vertical"]) {
+      const handle = page.locator('[role=separator][aria-orientation=' + axis + ']:visible');
+      await handle.press(axis === "horizontal" ? "ArrowUp" : "ArrowLeft");
+      assert.ok(Number(await handle.getAttribute("aria-valuenow")) < 50);
+    }
+    await layoutButton("equal").click();
+    await layoutButton("pin").click();
+    const pinnedClose = page.locator(".layout-tab.layout-current [data-layout=close]");
+    assert.ok(await pinnedClose.isHidden());
     await promptBox.fill("draft survives reconnect");
+    assert.ok(await page.locator("#feed .empty").evaluate(el =>
+      el.getBoundingClientRect().bottom <= document.getElementById("scroll").getBoundingClientRect().bottom
+    ), "grid welcome text fits above the composer");
+    if (captures) await page.screenshot({ path: join(captures, "grid.png") });
+    await page.setViewportSize({ width: 360, height: 780 });
+    await until(async () => await visiblePanes.count() === 1, "collapse grid");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 360));
+    assert.equal(await promptBox.inputValue(), "draft survives reconnect");
+    await page.setViewportSize({ width: 1340, height: 860 });
+    await until(async () => await visiblePanes.count() === 4, "restore grid");
     for (let i = 0; i < 20; i++) {
       const before = await page.evaluate(() => {
         window.connection.close();
@@ -835,7 +891,15 @@ async function exercise() {
     }
     assert.deepEqual(await page.evaluate(() => [window.submits, window.decisions]), baseline);
     await promptBox.fill("");
-    for (let i = 5; i > 0; i--) {
+    assert.equal(await layoutButton("pin").getAttribute("aria-pressed"), "true");
+    await layoutButton("pin").click();
+    assert.ok(await pinnedClose.isVisible());
+    await pinnedClose.click();
+    await until(async () => await visiblePanes.count() === 3, "keep three sessions on closing one");
+    const widths = await visiblePanes.evaluateAll(panes => panes.map(p => p.getBoundingClientRect().width));
+    assert.ok(Math.max(...widths) > 2 * Math.min(...widths));
+    await layoutButton("single").click();
+    for (let i = 4; i > 0; i--) {
       await page.locator(".layout-tab").filter({hasText:"slot-" + i}).locator("[data-layout=close]").click();
     }
     await page.waitForFunction(() => window.connection.subscriptions.size === 3);
@@ -851,6 +915,10 @@ async function exercise() {
     const second = page.locator('main[data-session="' + demo.id + '"]');
     assert.ok(await second.isVisible());
     await measure(page, db, series.id, demo.id);
+    await layoutButton("grid").click();
+    await until(async () => await visiblePanes.count() === 4, "four active feeds");
+    const ids = await visiblePanes.evaluateAll(panes => panes.map(pane => pane.dataset.session));
+    await measure(page, db, series.id, ...ids.filter(id => id !== series.id));
     await layoutButton("single").click();
     const opened = page.getByRole("tab");
     assert.equal(await opened.count(), 4);

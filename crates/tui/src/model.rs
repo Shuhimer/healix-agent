@@ -339,9 +339,7 @@ impl Host {
             ("incident", _) => self.put(Kind::Incident, p),
             ("tool", "started" | "completed" | "failed") => {
                 if let Some(s) = self.session(&sid) {
-                    let on = what == "started";
-                    s["tool"] = if on { p["tool"].clone() } else { json!("") };
-                    s["activity"] = if on { p["activity"].clone() } else { json!("waiting_for_model") };
+                    healix_client::proto::tool_progress(s, what == "started", &p);
                 }
             }
             ("steps", "changed") => {
@@ -352,6 +350,8 @@ impl Host {
             }
             ("usage", _) => {
                 if let Some(s) = self.session(&sid) {
+                    // The previous session total no longer includes all requests.
+                    s["cost"] = Value::Null;
                     let parts = [("input_tokens", "input"), ("output_tokens", "output"), ("cached_tokens", "cached")];
                     for (total, part) in parts {
                         s[total] = json!(s[total].as_u64().unwrap_or(0) + p["step"][part].as_u64().unwrap_or(0));
