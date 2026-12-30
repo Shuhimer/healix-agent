@@ -137,7 +137,11 @@ impl Chat<'_> {
         match r {
             Ok(Some(v)) => {
                 self.print(yellow(&self.auto_status(&v)));
-                self.info["auto_approve"] = v["auto_approve"].clone();
+                if v["session_seq"].is_number() {
+                    self.refresh_session(&v, None);
+                } else {
+                    self.info["auto_approve"] = v["auto_approve"].clone();
+                }
                 if matches!(action, Action::Inspect) {
                     self.offer_auto();
                 } else if matches!(action, Action::OffThenPlan) && v["auto_approve"].is_null() {
@@ -145,7 +149,7 @@ impl Chat<'_> {
                     let params = json!({"session": self.id, "planning": true});
                     match self.link.act_now("session.update", params).await {
                         Ok(info) => {
-                            self.info = info;
+                            self.refresh_session(&info, Some(info["session_seq"].as_i64().unwrap_or(0)));
                             self.print(dim(&self.t("chat.plan.begun")));
                         }
                         Err(e) => self.print(red(&view::clean(&e.text(view::screen())))),

@@ -210,6 +210,12 @@ policy checks still apply. Do not retry an uncertain edit or fall back to
 an unguarded update with an older server. This option does not enable
 automatic approval. See [ADR 96](../adr/0096-session-pickers.md).
 
+When `session.update` or `session.auto_approve` publishes a `session.updated`
+event, the reply may include its sequence as `session_seq`. Use positive values
+to order session summaries across replies and events. Keep the event replay
+cursor separate so that intervening events are still delivered. Older servers
+omit this field and clients can follow the ordered event stream.
+
 `session.update` with `planning` begins or ends planning (capability `plan`); a
 `permission` ends it as well. Of a subagent `permission` is never more than that of the
 session above it, and one that was started to only read (`read_only` in `agent.list`,

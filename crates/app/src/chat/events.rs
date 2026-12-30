@@ -5,7 +5,31 @@ use crate::view::{self, dim, yellow};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+// Replies can overtake events and vice versa. Never advance the feed cursor here,
+// since intervening messages and approval requests still need delivery.
+fn apply_summary(info: &mut Value, latest: &mut i64, p: &Value, event_seq: Option<i64>) {
+    match event_seq.or_else(|| p["session_seq"].as_i64()) {
+        Some(n) if n > 0 && n <= *latest => return,
+        Some(n) if n > 0 => *latest = n,
+        // Older daemons already publish updates in order for ordinary sessions.
+        None if p["kind"] != "subagent" => return,
+        _ => {}
+    }
+    let mut next = p.clone();
+    if next["context_tokens"].is_null() {
+        next["context_tokens"] = info["context_tokens"].clone();
+        next["context_window"] = info["context_window"].clone();
+    }
+    *info = next;
+}
+
 impl Chat<'_> {
+    pub(super) fn refresh_session(&mut self, p: &Value, event_seq: Option<i64>) {
+        if p["id"] == self.id.as_str() {
+            apply_summary(&mut self.info, &mut self.summary_seq, p, event_seq);
+        }
+    }
+
     /// Print what an event tells, apart from what came before.
     pub(super) fn show(&mut self, e: &healix_client::Event) {
         let was_small = self.small;
@@ -237,16 +261,7 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
             }
-            k if k.starts_with("session.") => {
-                if p["id"] == self.id.as_str() {
-                    let (u, w) = (self.info["context_tokens"].clone(), self.info["context_window"].clone());
-                    self.info = p.clone();
-                    if self.info["context_tokens"].is_null() {
-                        self.info["context_tokens"] = u;
-                        self.info["context_window"] = w;
-                    }
-                }
-            }
+            k if k.starts_with("session.") => self.refresh_session(p, Some(e.seq)),
             k if k.starts_with("task.") => {
                 let active =
                     matches!(p["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"));
@@ -296,4 +311,22 @@ impl Chat<'_> {
         }
         self.show(e);
     }
+}
+
+#[test]
+fn late_mode_replies_and_events_cannot_undo_a_newer_shift_tab() {
+    let mut info = json!({"context_tokens":42});
+    let mut latest = 1;
+    let edits = json!({"accept_edits":true, "session_seq":2});
+    let auto = json!({"auto_approve":{"uses":0}, "session_seq":3});
+    apply_summary(&mut info, &mut latest, &edits, Some(2));
+    apply_summary(&mut info, &mut latest, &auto, None);
+    apply_summary(&mut info, &mut latest, &edits, None);
+    apply_summary(&mut info, &mut latest, &edits, Some(2));
+    assert_eq!(info["auto_approve"]["uses"], 0);
+    apply_summary(&mut info, &mut latest, &json!({"planning":true}), Some(4));
+    apply_summary(&mut info, &mut latest, &auto, None);
+    assert_eq!(info["planning"], true);
+    assert_eq!(info["context_tokens"], 42);
+    assert!(info["auto_approve"].is_null());
 }
