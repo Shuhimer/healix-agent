@@ -369,7 +369,18 @@ pub fn request(a: &Value, width: usize, lang: Lang) -> (String, String) {
         }
         meta.push(dim(&lang.t(if c["rememberable"] == true { "approval.session" } else { "approval.once" })));
         if a["expires_at"].is_string() {
-            meta.push(dim(&format!("{} {}", lang.t("approval.field.expires_at"), cell(&a["expires_at"]))));
+            // The lifetime is stable across redraws. The exact deadline
+            // and remaining time are in the approval details (Ctrl+O).
+            let time = |name: &str| a[name].as_str().and_then(healix_core::parse_time);
+            let expiry = match (time("requested_at"), time("expires_at")) {
+                (Some(from), Some(to)) if to >= from => {
+                    // The store samples the two timestamps separately.
+                    let seconds = ((to - from).num_milliseconds() + 500) / 1000;
+                    format!("{} + {}", lang.t("approval.field.requested_at"), crate::view::secs(seconds))
+                }
+                _ => cell(&a["expires_at"]),
+            };
+            meta.push(dim(&format!("{}: {expiry}", lang.t("approval.field.expires_at"))));
         }
     }
     // Last, so that nothing in it looks like what we say after it.
@@ -486,6 +497,21 @@ mod tests {
         assert_eq!(request(&a, 80, Lang::En).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
         a["args"]["path"] = json!("elsewhere");
         assert!(request(&a, 80, Lang::En).0.contains("path: elsewhere"));
+    }
+
+    #[test]
+    fn preview_shows_the_request_lifetime_and_details_keep_the_deadline() {
+        let mut a = json!({"tool":"shell","risk":"R3","args":{"command":"x"},
+            "context":{"summary":"x","caller":{}},
+            "requested_at":"2030-01-01T12:00:00.101Z","expires_at":"2030-01-01T12:05:30.100Z"});
+        for lang in [Lang::En, Lang::Ko] {
+            let preview = request(&a, 50, lang).1;
+            assert!(preview.contains("5m30s"), "{preview}");
+            assert!(crate::view::approval(&a, lang).contains(a["expires_at"].as_str().unwrap()));
+            a["requested_at"] = json!("2030-01-01T12:02:03.006Z");
+            a["expires_at"] = json!("2030-01-01T12:07:33.006Z");
+            assert_eq!(preview, request(&a, 50, lang).1);
+        }
     }
 
     #[test]

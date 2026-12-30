@@ -129,6 +129,18 @@ fn clocks() -> Confirmation {
 }
 
 impl Running {
+    pub(crate) fn interrupt(&self, why: Stop) {
+        {
+            // What a person wants goes before a time limit or the end of the
+            // program, which may come while an outcome is being stored.
+            let mut said = lock(&self.reason);
+            if said.is_none() || !matches!(*said, Some(Stop::Operator(_))) && matches!(why, Stop::Operator(_)) {
+                *said = Some(why);
+            }
+        }
+        self.cancel.cancel();
+    }
+
     pub(crate) fn lose(&self) {
         self.lost.cancel();
         self.cancel.cancel();
@@ -641,15 +653,7 @@ impl Server {
     fn interrupt(&self, task: &str, why: Stop) -> bool {
         let running = lock(&self.running);
         let Some(r) = running.values().find(|r| r.task == task) else { return false };
-        {
-            // What a person wants goes before a time limit or the end of the
-            // program, which may come while an outcome is being stored.
-            let mut said = lock(&r.reason);
-            if said.is_none() || !matches!(*said, Some(Stop::Operator(_))) && matches!(why, Stop::Operator(_)) {
-                *said = Some(why);
-            }
-        }
-        r.cancel.cancel();
+        r.interrupt(why);
         true
     }
     pub(crate) fn interrupt_all(&self) {
