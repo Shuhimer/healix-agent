@@ -233,6 +233,19 @@ impl Runtime {
         sink: Sink<'_>,
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
+        let result = self.model_request(owner, task, req, sink, cancel).await;
+        tracing::debug!(category = "auxiliary", success = result.is_ok(), "model request");
+        result
+    }
+
+    async fn model_request(
+        &self,
+        owner: &str,
+        task: &str,
+        req: ChatRequest,
+        sink: Sink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChatResponse, ProviderError> {
         let billed = Mutex::new(vec![]);
         // A sink must not block, so they are written beside it.
         let own = |e: StreamEvent| match e {
@@ -240,7 +253,15 @@ impl Runtime {
                 let work = self.sessions.keep_usage(owner, &model, &usage);
                 billed.lock().unwrap_or_else(|e| e.into_inner()).push(work);
             }
-            e => sink(e),
+            e => {
+                if matches!(
+                    e,
+                    StreamEvent::Retry { .. } | StreamEvent::Fallback { .. } | StreamEvent::EffortLowered { .. }
+                ) {
+                    tracing::debug!(category = "retry", "model request");
+                }
+                sink(e);
+            }
         };
         let r = self.router.chat(task, req, &own, cancel).await;
         Sessions::kept(billed.into_inner().unwrap_or_else(|e| e.into_inner()), cancel).await;
@@ -528,6 +549,7 @@ impl Runtime {
             for (_, m) in active.iter_mut().filter(|(seq, _)| without.contains(seq)) {
                 m.refuse_images();
             }
+            s.restore_replay(&mut active);
             let messages = context::assemble(&self.sessions.get(&s.id)?, &active);
             // At a limit the list stays, for the same reason.
             let tools = if bare { vec![] } else { self.tool_specs(s) };
@@ -578,7 +600,7 @@ impl Runtime {
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let mut resp = match self.ask_model(&s.id, task, req, &sink, cancel).await {
+            let mut resp = match self.model_request(&s.id, task, req, &sink, cancel).await {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => {
                     // The person has seen it and may speak of it.
@@ -643,6 +665,13 @@ impl Runtime {
                     continue;
                 }
             };
+            tracing::debug!(
+                category = request_category(end.stands(), &resp.tool_calls),
+                input = resp.usage.input,
+                cached = resp.usage.cached,
+                output = resp.usage.output,
+                "model request"
+            );
             // A long piece of work may come to its limits again and again.
             overflow = 0;
             let whole = without.is_empty() && !fell.load(Relaxed);
@@ -699,7 +728,7 @@ impl Runtime {
             let calls =
                 if limit.is_none() && resp.stop == StopReason::ToolUse { resp.tool_calls.clone() } else { vec![] };
             if !(resp.text.is_empty() && calls.is_empty()) {
-                self.sessions.append(
+                let seq = self.sessions.append(
                     &s.id,
                     &Message::Assistant {
                         text: redact(&resp.text),
@@ -707,6 +736,9 @@ impl Runtime {
                         meta: resp.meta.clone(),
                     },
                 )?;
+                if resp.meta["parts"].as_array().is_some_and(|parts| parts.iter().any(|p| p.get("keep").is_some())) {
+                    s.live().replay.insert(seq, resp.meta);
+                }
             }
             ui.event(AgentEvent::Message { text: redact(&resp.text) });
             out.text = resp.text.clone();
@@ -927,8 +959,27 @@ fn suspects(active: &[(i64, Message)]) -> (Vec<i64>, Vec<i64>) {
     (of(&active[new..]), of(&active[..new]))
 }
 
+// Only observable purposes. A read may be research or verification, so
+// count verification only when the runtime explicitly requested a check.
+fn request_category(check: bool, calls: &[ToolCall]) -> &'static str {
+    if check {
+        "verification"
+    } else if !calls.is_empty() && calls.iter().all(|c| matches!(c.name.as_str(), "task_create" | "task_update")) {
+        "task_only"
+    } else {
+        "primary"
+    }
+}
+
 fn redact_calls(calls: &[ToolCall]) -> Vec<ToolCall> {
-    calls.iter().map(|c| ToolCall { arguments: healix_core::redact::redact_json(&c.arguments), ..c.clone() }).collect()
+    calls
+        .iter()
+        .map(|c| ToolCall {
+            arguments: healix_core::redact::redact_json(&c.arguments),
+            invalid: c.invalid.as_deref().map(redact),
+            ..c.clone()
+        })
+        .collect()
 }
 
 /// Identifies one exact action, for single-use approvals.
@@ -949,3 +1000,17 @@ pub fn fingerprint(tool: &str, args: &Value, workspace: &Path) -> String {
 
 #[cfg(test)]
 mod auto_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_categories_separate_bookkeeping_from_work_and_checks() {
+        let call = |name: &str| ToolCall::parse("c".into(), name.into(), "{}");
+        assert_eq!(request_category(false, &[]), "primary");
+        assert_eq!(request_category(false, &[call("task_create"), call("task_update")]), "task_only");
+        assert_eq!(request_category(false, &[call("task_update"), call("read")]), "primary");
+        assert_eq!(request_category(true, &[]), "verification");
+    }
+}

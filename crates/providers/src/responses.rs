@@ -38,7 +38,7 @@ impl Responses {
                 }
                 Message::Assistant { text, tool_calls, meta } => {
                     // Reasoning is encrypted for the model that wrote it.
-                    let keep = replay::same(meta, FORMAT, &req.model);
+                    let keep = replay::same(meta, FORMAT, &req.model, &self.0.name);
                     for p in replay::parts(text, tool_calls, meta, keep) {
                         input.push(match p {
                             Part::Keep(item) => item.clone(),
@@ -241,7 +241,7 @@ impl Acc {
             text,
             tool_calls,
             dropped,
-            meta: replay::record(FORMAT, model, None, parts),
+            meta: replay::from_provider(replay::record(FORMAT, model, None, parts), name),
             usage: self.usage,
             stop,
             model: format!("{name}/{model}"),

@@ -63,6 +63,8 @@ impl Extend<String> for Loaded {
 pub struct Live {
     /// Controller consent, never stored or copied to a child.
     pub auto: crate::auto::Auto,
+    /// Signed or encrypted reasoning by message sequence, never checkpointed.
+    pub(crate) replay: HashMap<i64, Value>,
     /// On-demand tools the model has loaded.
     pub activated: Loaded,
     /// The instructions this conversation began with.
@@ -185,6 +187,18 @@ impl Session {
     pub fn planning(&self) -> bool {
         self.live().planning.load(Ordering::SeqCst)
     }
+    pub(crate) fn restore_replay(&self, active: &mut [(i64, Message)]) {
+        let mut live = self.live();
+        live.replay.retain(|seq, _| active.binary_search_by_key(seq, |(n, _)| *n).is_ok());
+        for (seq, m) in active {
+            if let Message::Assistant { meta, .. } = m
+                && let Some(saved) = live.replay.get(seq)
+            {
+                meta.clone_from(saved);
+            }
+        }
+    }
+
     pub fn live(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -497,7 +511,15 @@ impl Sessions {
             Message::Tool { .. } => "tool",
         };
         let t = now();
-        self.db.message_tx(id, &serde_json::to_string(m)?, |c, put| {
+        let body = match m {
+            Message::Assistant { text, tool_calls, .. } => serde_json::to_string(&Message::Assistant {
+                text: text.clone(),
+                tool_calls: tool_calls.clone(),
+                meta: m.durable_meta(),
+            })?,
+            _ => serde_json::to_string(m)?,
+        };
+        self.db.message_tx(id, &body, |c, put| {
             let seq = put(role, &t)?;
             if now_at {
                 c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![id, t])?;
@@ -508,7 +530,15 @@ impl Sessions {
 
     /// Messages in model context, oldest first, with their sequence numbers.
     pub fn active(&self, id: &str) -> Result<Vec<(i64, Message)>> {
-        self.load(id, true)
+        let mut active = self.load(id, true)?;
+        // Also protect requests from legacy rows without rewriting history.
+        for (_, m) in &mut active {
+            let safe = m.durable_meta();
+            if let Message::Assistant { meta, .. } = m {
+                *meta = safe;
+            }
+        }
+        Ok(active)
     }
     /// The complete conversation, including compacted parts, but not what a
     /// person has gone back over.
@@ -1032,6 +1062,24 @@ mod tests {
 
     fn sessions() -> Sessions {
         Sessions { db: Db::memory().unwrap() }
+    }
+
+    #[test]
+    fn opaque_blocks_and_unknown_metadata_stay_off_disk() -> Result<()> {
+        let s = sessions();
+        let id = s.create("chat", Path::new("/"), Profile::Supervised, None)?.id;
+        for meta in [
+            json!({"format":"anthropic", "model":"claude", "parts":[{"keep":{"type":"thinking","thinking":"private","signature":"opaque"}}]}),
+            json!({"format":"openai", "model":"gpt", "parts":[{"keep":{"type":"reasoning","encrypted_content":"opaque"}}]}),
+            json!({"reasoning_content":"unused"}),
+            json!({"unknown":"not needed"}),
+        ] {
+            s.append(&id, &Message::Assistant { text: "done".into(), tool_calls: vec![], meta })?;
+        }
+        for (_, body) in s.db.messages(&id, true)? {
+            assert!(serde_json::from_str::<Value>(&body)?.get("meta").is_none());
+        }
+        Ok(())
     }
 
     #[tokio::test]

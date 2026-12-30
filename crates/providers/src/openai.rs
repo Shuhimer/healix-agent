@@ -232,7 +232,7 @@ impl Acc {
         let dropped = left_out(stop, &mut tool_calls);
         let mut meta = Map::new();
         if !self.reasoning.is_empty() && !tool_calls.is_empty() {
-            meta.insert("reasoning_content".into(), json!(self.reasoning));
+            meta.insert("reasoning_content".into(), json!(healix_core::redact::redact(&self.reasoning)));
         }
         let meta = if meta.is_empty() { Value::Null } else { Value::Object(meta) };
         Ok(ChatResponse { text: self.text, tool_calls, dropped, meta, usage: self.usage, stop, model })
