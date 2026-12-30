@@ -2,7 +2,7 @@
 //! preview to its controller and options. Never print or remember its token.
 use super::choice::Arm;
 use super::list::{List, Shown};
-use super::{Chat, place};
+use super::{Chat, Item, Menu, place};
 use crate::view::{self, cyan, dim, red, yellow};
 use anyhow::{Result, ensure};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 pub(super) enum Action {
     Inspect,
     Review,
+    Cycle,
     Off,
 }
 
@@ -77,6 +78,36 @@ impl Chat<'_> {
         self.app.lang.tf("auto.badge", &[("uses", &active["uses"].as_u64().unwrap_or(0).to_string())])
     }
 
+    // Visibility only. The server validates the live controller, workspace
+    // and policy again on preview and confirmation.
+    pub(super) fn may_review_auto(&self) -> bool {
+        self.mode == "interactive"
+            && self.link.state().is_live()
+            && !self.busy()
+            && !self.plans()
+            && self.info["permission"] != "read_only"
+            && self.approvals.is_empty()
+            && self.question.is_none()
+            && self.offer.is_none()
+            && self.asking_switch.is_none()
+    }
+
+    fn offer_auto(&mut self) {
+        if self.mode != "interactive" || !self.editor.buf.is_empty() || self.choosing() || self.asking_switch.is_some()
+        {
+            return;
+        }
+        let (option, label) = if self.info["auto_approve"].is_object() {
+            ("normal", "auto.revoke")
+        } else if self.may_review_auto() {
+            ("auto-approve", "auto.review")
+        } else {
+            return;
+        };
+        let item = Item { insert: format!("/permissions {option}"), detail: self.t(label), run: true };
+        self.menu = Menu::new(String::new(), vec![item]);
+    }
+
     pub(super) async fn auto_action(&mut self, keys: &mut Input, action: Action) {
         if !self.need(METHOD) {
             return;
@@ -100,24 +131,39 @@ impl Chat<'_> {
                 .await
                 .map(Some)
                 .map_err(Into::into),
-            Action::Review => self.review_auto(keys).await,
+            Action::Review | Action::Cycle => self.review_auto(keys, matches!(action, Action::Cycle)).await,
         };
         match r {
             Ok(Some(v)) => {
                 self.print(yellow(&self.auto_status(&v)));
                 self.info["auto_approve"] = v["auto_approve"].clone();
+                if matches!(action, Action::Inspect) {
+                    self.offer_auto();
+                }
             }
             Ok(None) => self.print(dim(&self.t("auto.cancelled"))),
             Err(e) => self.print(red(&identity(&view::error(&e)))),
         }
     }
 
-    async fn review_auto(&mut self, keys: &mut Input) -> Result<Option<Value>> {
+    async fn review_auto(&mut self, keys: &mut Input, cycle: bool) -> Result<Option<Value>> {
         let mut list = List::open()?;
         let mut options = Options::default();
+        let mut first = true;
         'preview: loop {
             let mut p = options.params(&self.id, "preview");
-            let v = self.link.act_now(METHOD, p.clone()).await?;
+            let v = match self.link.act_now(METHOD, p.clone()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // Keep the existing route into planning when this
+                    // workspace cannot offer the optional review step.
+                    if first && cycle && self.link.state().is_live() {
+                        self.plan("");
+                    }
+                    return Err(e.into());
+                }
+            };
+            first = false;
             let commands = v["commands"] == true;
             let cargo = commands && v["cargo"] == true;
             let node = commands && v["node"] == true;
@@ -138,12 +184,20 @@ impl Chat<'_> {
                 self.t(if commands { "auto.isolated" } else { "auto.files_only" }),
                 self.t("auto.limits")
             );
+            let about = if self.info["accept_edits"] == true {
+                format!("{about}\n{}", self.t("auto.separate_edits"))
+            } else {
+                about
+            };
             let mut hints = vec![];
             if cargo {
                 hints.push("c Cargo".to_owned());
             }
             if node {
                 hints.push("n Node".to_owned());
+            }
+            if cycle {
+                hints.push(self.t("auto.skip"));
             }
             hints.push(self.t("auto.keys"));
             let hints = hints.join(" · ");
@@ -187,6 +241,13 @@ impl Chat<'_> {
                 };
                 if k.kind != KeyEventKind::Press {
                     continue;
+                }
+                if cycle
+                    && (k.code == KeyCode::BackTab
+                        || k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT))
+                {
+                    self.plan("");
+                    return Ok(None);
                 }
                 match k.code {
                     KeyCode::Esc => return Ok(None),
