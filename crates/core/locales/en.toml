@@ -2451,6 +2451,7 @@
 "e.there_is_no_remediation_action_configured" = "there is no remediation action {name}; configured: {configured}"
 "e.the_transport_program_has_no_standard_streams" = "the transport program has no standard streams"
 "e.unexpected_kubectl_output" = "unexpected kubectl output: {error}"
+"e.process_closing" = "The background process manager is shutting down."
 "e.no_background_process" = "no background process {id}"
 "e.home_is_not_set" = "HOME is not set"
 "e.accounts_have_no_fixed_directory_here" = "accounts have no fixed directory here"

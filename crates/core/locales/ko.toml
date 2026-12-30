@@ -2451,6 +2451,7 @@
 "e.there_is_no_remediation_action_configured" = "조치 {name}이(가) 없습니다. 설정한 조치: {configured}"
 "e.the_transport_program_has_no_standard_streams" = "전송 프로그램에 표준 입출력이 없습니다"
 "e.unexpected_kubectl_output" = "kubectl 출력이 예상과 다릅니다: {error}"
+"e.process_closing" = "백그라운드 프로세스 관리자가 종료 중입니다."
 "e.no_background_process" = "백그라운드 프로세스 {id}이(가) 없습니다"
 "e.home_is_not_set" = "HOME이 설정되어 있지 않습니다"
 "e.accounts_have_no_fixed_directory_here" = "여기서는 계정의 디렉터리가 정해져 있지 않습니다"
