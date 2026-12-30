@@ -10,7 +10,32 @@ use std::io::IsTerminal;
 struct Report(Vec<Value>);
 impl Report {
     fn add(&mut self, area: &str, name: &str, status: &str, detail: impl Into<String>) {
+        self.row(area, name, status, detail);
+    }
+
+    fn row(&mut self, area: &str, name: &str, status: &str, detail: impl Into<String>) -> &mut Value {
         self.0.push(json!({"area": area, "check": name, "status": status, "detail": healix_core::redact::redact(&detail.into())}));
+        self.0.last_mut().unwrap()
+    }
+
+    // Probe even when off only on explicit request. On macOS this starts sandbox-exec.
+    fn sandbox_support(&mut self, lang: healix_core::Lang) {
+        match healix_platform::sandbox::support() {
+            Ok(s) => {
+                let detail = lang.tf("doctor.sandbox_available", &[("means", s.means)]);
+                let row = self.row("tools", "sandbox support", "ok", detail);
+                row["available"] = json!(true);
+                row["means"] = json!(s.means);
+                row["signals"] = json!(s.signals);
+                row["devices"] = json!(s.devices);
+            }
+            Err(why) => {
+                let detail = lang.tf("doctor.sandbox_unavailable", &[("why", &why.text(lang))]);
+                let row = self.row("tools", "sandbox support", "fail", detail);
+                row["available"] = json!(false);
+                row["reason"] = json!(why.key);
+            }
+        }
     }
 }
 
@@ -153,20 +178,32 @@ pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value 
         ),
         Err(e) => r.add("storage", "database", "fail", view::error(&e)),
     }
+    let require_sandbox = purpose == Some("sandbox");
+    if require_sandbox {
+        r.sandbox_support(lang);
+    }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
         match healix_agent::PolicyEngine::new(&app.config, &app.paths, db) {
             Ok(p) => {
                 let s = p.sandbox_status(Some(&dir));
-                let status = match s["state"].as_str() {
+                let state = s["state"].as_str();
+                let status = match state {
+                    _ if require_sandbox && state != Some("on") => "fail",
                     Some("off") => "info",
                     Some("on") if s["signals"] == true && s["devices"] == true => "ok",
                     Some("refused") => "fail",
                     _ => "warn",
                 };
-                r.add("tools", "sandbox", status, view::sandbox(&s, lang));
+                let mut detail = view::sandbox(&s, lang);
+                if state == Some("off") && !require_sandbox {
+                    detail.push_str(&say("sandbox_probe", &program));
+                }
+                r.row("tools", "sandbox", status, detail)["state"] = s["state"].clone();
             }
             Err(e) => r.add("tools", "sandbox", "fail", format!("{e:#}")),
         }
+    } else if require_sandbox {
+        r.add("tools", "sandbox", "fail", say("sandbox_unknown", &[]));
     }
     if let (Ok(db), Ok(dir)) = (app.db(), std::env::current_dir()) {
         use healix_agent::project_hooks::{Project, State, soon};

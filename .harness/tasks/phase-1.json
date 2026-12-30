@@ -3261,5 +3261,42 @@
     "evidence": [
       "The old count check accepted two copies of one receipt and missed a lost task."
     ]
+  },
+  {
+    "id": "A-60",
+    "title": "Check local support separately from sandbox enforcement",
+    "description": "Explain host limitations before enabling command isolation in the current workspace.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-24",
+      "A-55"
+    ],
+    "acceptance": [
+      "Probe the local backend on explicit request even when disabled",
+      "Require an active workspace sandbox without changing policy or ordinary doctor readiness",
+      "Keep probe paths out of shell code"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/readiness.rs::sandbox_readiness_distinguishes_local_support_from_enforcement",
+      "crates/app/tests/readiness.rs::ordinary_doctor_points_to_the_probe_without_requiring_a_sandbox",
+      "crates/platform/src/sandbox/seatbelt.rs::the_probe_path_is_a_separate_argument"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/doctor.rs",
+      "crates/app/src/cli.rs",
+      "crates/platform/src/sandbox/seatbelt.rs"
+    ],
+    "limitations": [
+      "Local status only. Windows and external helpers are not added as backends."
+    ],
+    "evidence": [
+      "The CLI rejected the sandbox purpose and the disabled check gave no probe instructions. A path containing an apostrophe was part of shell code."
+    ]
   }
 ]
