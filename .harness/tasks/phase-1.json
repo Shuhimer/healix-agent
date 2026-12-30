@@ -3424,6 +3424,84 @@
     ]
   },
   {
+    "id": "A-64",
+    "title": "Reach temporary approval with the mode key",
+    "description": "Use the existing server preview and a visible confirmation when cycling through permissions or inspecting their status.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-54"
+    ],
+    "acceptance": [
+      "Keep the draft and leave consent disabled until a person confirms",
+      "Let the same key skip the preview or revoke an active scope",
+      "Keep planning available during work and leave control checks on the server"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/startup.rs::shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope",
+      "crates/app/tests/startup.rs::permissions_offers_the_review_and_never_enables_on_enter_alone",
+      "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
+      "crates/app/tests/plan.rs::the_key_starts_and_ends_planning_and_a_plan_waits_for_its_reader"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/auto.rs",
+      "crates/app/src/chat/mod.rs"
+    ],
+    "limitations": [
+      "An older daemon without temporary approval skips this step. Independent permissions continue to apply."
+    ],
+    "evidence": [
+      "Two PTY checks failed on the original client. Shift+Tab entered planning immediately and /permissions offered no keyboard action."
+    ]
+  },
+  {
+    "id": "A-65",
+    "title": "Change the model and approval mode in a browser pane",
+    "description": "Give the controller a session picker without changing the policy or replaying decisions.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-57"
+    ],
+    "acceptance": [
+      "Choose a configured model and a permitted approval mode from a browser session",
+      "Reject changes without live control or with stale settings",
+      "Preserve drafts, slash history and the explicit temporary approval review"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::guarded_settings_require_a_live_controller_and_a_current_choice",
+      "crates/server/tests/sessions.rs::denied_choice_preserves_the_current_approval_scope",
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "web/settings.js",
+      "web/app.js",
+      "web/completion.js",
+      "crates/server/src/rpc.rs",
+      "scripts/web-browser.cjs",
+      "scripts/web-completion.mjs"
+    ],
+    "limitations": [
+      "Older servers only display values. Model selection uses configured models."
+    ],
+    "evidence": [
+      "The previous browser had no model button. The previous server ignored an expected mode when a non-controller requested read-only access.",
+      "Chromium with a local daemon and two mock models exercised control loss, split panes, mobile width, draft preservation and explicit approval review."
+    ]
+  },
+  {
     "id": "A-66",
     "title": "Negotiate model reasoning effort",
     "description": "Choose the effort field per provider and retry only a rejected level, within the original deadline.",

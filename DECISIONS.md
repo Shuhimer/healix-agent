@@ -101,4 +101,6 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0092 | [Show up to four sessions on one browser page](docs/adr/0092-web-workspace.md) |
 | 0093 | [Show what the current attempt has reported](docs/adr/0093-observed-progress.md) |
 | 0094 | [Check both local support and the workspace sandbox](docs/adr/0094-sandbox-readiness.md) |
+| 0095 | [Reach temporary approval with the mode key](docs/adr/0095-mode-key.md) |
+| 0096 | [Change one session setting from a browser pane](docs/adr/0096-session-pickers.md) |
 | 0097 | [Lower reasoning effort only after a value rejection](docs/adr/0097-provider-effort.md) |

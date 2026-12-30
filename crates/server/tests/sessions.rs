@@ -804,3 +804,60 @@ async fn auto_history_survives_revoke_without_exposing_actions_or_tokens() {
     assert!(!report.to_string().contains("private-text"));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn guarded_settings_require_a_live_controller_and_a_current_choice() {
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let a = link(&s, "a", Role::Operator).await;
+    let b = link(&s, "b", Role::Operator).await;
+    let sid = id(&act(&a, "session.create", json!({"cwd": h.a()})).await);
+    let row = get(&a, "session.attach", json!({"session": sid, "mode":"interactive"})).await;
+    let before = &row["session"];
+    let expected = json!({"model":before["model"],"permission":before["permission"],"accept_edits":before["accept_edits"],
+        "planning":before["planning"],"auto_approve":false});
+    let mut change = json!({"session":sid,"permission":"read_only","accept_edits":false,"expected_mode":expected});
+    assert!(b.act_now("session.update", change.clone()).await.is_err());
+    for (key, value) in [
+        ("instructions", json!("unexpected")),
+        ("title", json!("unrelated")),
+        ("model", before["model"].clone()),
+        ("expected_mode", Value::Null),
+    ] {
+        let mut bad = change.clone();
+        bad[key] = value;
+        assert!(a.act_now("session.update", bad).await.is_err());
+    }
+    assert_eq!(act(&a, "session.update", change.clone()).await["permission"], "read_only");
+    change["permission"] = json!("interactive");
+    assert!(a.act_now("session.update", change.clone()).await.is_err());
+    change["expected_mode"]["permission"] = json!("read_only");
+    assert_eq!(act(&a, "session.update", change.clone()).await["permission"], "interactive");
+    act(&b, "session.control", json!({"session":sid,"takeover":true})).await;
+    assert!(
+        a.act_now("session.update", json!({"session":sid,"model":before["model"],"expected_mode":expected}))
+            .await
+            .is_err()
+    );
+    assert_eq!(get(&b, "session.get", json!({"session":sid})).await["permission"], "interactive");
+}
+
+#[tokio::test]
+async fn denied_choice_preserves_the_current_approval_scope() {
+    let h = Host::new(json!([{"when": "", "text": "ok"}]), |c| c.policy.profile = Profile::Interactive);
+    let s = h.start(Mode::Standalone).await;
+    let a = link(&s, "a", Role::Operator).await;
+    let sid = id(&act(&a, "session.create", json!({"cwd":h.a()})).await);
+    get(&a, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let method = "session.auto_approve";
+    let preview = act(&a, method, json!({"session":sid,"action":"preview"})).await;
+    act(&a,method,json!({"session":sid,"action":"enable","token":preview["token"],"minutes":30,"cargo":false,"node":false,"reject":true})).await;
+    let row = get(&a, "session.get", json!({"session":sid})).await;
+    assert!(row["auto_approve"].is_object());
+    let expected = json!({"model":row["model"],"permission":row["permission"],"accept_edits":row["accept_edits"],
+        "planning":row["planning"],"auto_approve":true});
+    let change = json!({"session":sid,"permission":"autonomous","accept_edits":false,"expected_mode":expected});
+    assert!(a.act_now("session.update", change).await.is_err());
+    assert!(get(&a, "session.get", json!({"session":sid})).await["auto_approve"].is_object());
+    s.shutdown().await;
+}
