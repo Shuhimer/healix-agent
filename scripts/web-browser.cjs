@@ -847,6 +847,27 @@ async function exercise() {
     console.log("Typing while another request arrives passed.");
     await page.locator("#answer").press("Enter");
     await state(active.id, "ask");
+    // Feed a public summary and an untrusted child result through the
+    // real browser subscription without contacting a provider.
+    await arrive("thinking.started", {});
+    await arrive("thinking.summary", { text: "Visible public summary" });
+    await arrive("thinking.completed", { elapsed_ms: 420 });
+    await arrive("agent.updated", { id: "run-demo", role: "Review helper", state: "completed",
+      result: "<img src=x onerror=alert(1)> ending" });
+    const inspector = page.locator("#activityPanel");
+    await inspector.locator(":scope > summary").click();
+    const childRow = inspector.locator("section details").filter({ hasText: "Review helper" });
+    await childRow.locator("summary").click();
+    await childRow.getByText("<img src=x", { exact: false }).waitFor();
+    assert.equal(await inspector.locator("img,script").count(), 0);
+    const search = inspector.locator("input");
+    await search.fill("Visible public summary");
+    const thoughtRow = inspector.locator("section details").filter({ hasText: "420 ms" });
+    await thoughtRow.locator("summary").click();
+    await thoughtRow.getByText("Visible public summary").waitFor();
+    await search.fill("");
+    await inspector.locator(":scope > summary").click();
+    console.log("Inspecting a public summary and a hostile child result passed.");
     await send("hold");
     await state(active.id, "hold", "running");
     await page.locator("#stop").click();

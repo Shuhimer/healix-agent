@@ -193,7 +193,7 @@
 "chat.doing.compacting" = "대화를 줄이는 중"
 "chat.doing.running" = "작업 중"
 "chat.help.title" = "/title on으로 터미널 제목에 상태를 표시하고 /title off로 원래 제목을 복원합니다."
-"chat.help.theme" = "/theme auto, light, dark, mono 중 터미널 색상을 고릅니다."
+"chat.help.theme" = "터미널 색상을 자동, 밝게, 어둡게, 단색 중에서 고릅니다."
 "chat.title.on" = "터미널 제목 켬"
 "chat.title.off" = "터미널 제목 끔"
 "chat.theme" = "터미널 테마 · {theme}"
