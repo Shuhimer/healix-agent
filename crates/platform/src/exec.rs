@@ -227,17 +227,29 @@ impl ExecSpec {
         cancel: &CancellationToken,
         live: Option<mpsc::Sender<String>>,
     ) -> std::io::Result<ExecOutput> {
-        self.run_with_streams(cancel, live.clone(), live).await
+        self.observe(cancel, live.clone().map(Sink::Prefix), live.map(Sink::Prefix)).await
     }
 
-    /// Each pipe has its own decoder and optional observer. For display a
-    /// slow observer gets a contiguous prefix, never fragments across a gap.
+    /// An independently decoded stream for each pipe. Byte offsets allow
+    /// the observer to discard unfinished lines after any gaps.
     pub async fn run_with_streams(
         &self,
         cancel: &CancellationToken,
-        stdout: Option<mpsc::Sender<String>>,
-        stderr: Option<mpsc::Sender<String>>,
+        stdout: mpsc::Sender<Part>,
+        stderr: mpsc::Sender<Part>,
     ) -> std::io::Result<ExecOutput> {
+        self.observe(cancel, Some(Sink::Rolling(stdout)), Some(Sink::Rolling(stderr))).await
+    }
+
+    async fn observe(
+        &self,
+        cancel: &CancellationToken,
+        stdout: Option<Sink>,
+        stderr: Option<Sink>,
+    ) -> std::io::Result<ExecOutput> {
+        if cancel.is_cancelled() {
+            return Ok(ExecOutput { cancelled: true, ..Default::default() });
+        }
         let mut run = self.spawn()?;
         let fallback = crate::sys::legacy_encoding_label().and_then(encoding);
         let out = Reader::start(run.child.stdout.take(), self.max_output, stdout, &self.encoding);
@@ -283,6 +295,7 @@ impl ExecSpec {
             s
         };
         Ok(ExecOutput {
+            output_bytes: stdout.total + stderr.total,
             stdout: dec(stdout),
             stderr: dec(stderr),
             exit_code: status.and_then(|s| s.code()),
@@ -326,6 +339,7 @@ fn wildcard(pattern: &str, s: &str) -> bool {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecOutput {
     pub stdout: String,
+    pub output_bytes: usize,
     pub stderr: String,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
@@ -383,6 +397,27 @@ impl Capture {
     }
 }
 
+/// A decoded part of one pipe, with the range of original bytes it covers.
+pub struct Part {
+    pub offset: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+enum Sink {
+    Prefix(mpsc::Sender<String>),
+    Rolling(mpsc::Sender<Part>),
+}
+
+impl Sink {
+    fn send(&self, part: Part) -> bool {
+        match self {
+            Self::Prefix(tx) => tx.try_send(part.text).is_ok(),
+            Self::Rolling(tx) => !matches!(tx.try_send(part), Err(mpsc::error::TrySendError::Closed(_))),
+        }
+    }
+}
+
 struct Reader {
     task: tokio::task::JoinHandle<()>,
     cap: std::sync::Arc<std::sync::Mutex<Capture>>,
@@ -392,7 +427,7 @@ impl Reader {
     fn start(
         src: Option<impl AsyncRead + Unpin + Send + 'static>,
         max: usize,
-        live: Option<mpsc::Sender<String>>,
+        live: Option<Sink>,
         label: &str,
     ) -> Self {
         let label = label.to_string();
@@ -404,11 +439,12 @@ impl Reader {
             let mut buf = vec![0; 16 * 1024];
             // The beginning of a character whose rest has not come yet.
             let mut live = live;
+            let mut offset = 0;
             let mut open = vec![];
             while let Ok(n) = src.read(&mut buf).await {
                 if n == 0 {
                     if let Some(tx) = live.filter(|_| !open.is_empty()) {
-                        let _ = tx.try_send(text::decode(&open, &label, fallback));
+                        tx.send(Part { offset, end: offset + open.len(), text: text::decode(&open, &label, fallback) });
                     }
                     break;
                 }
@@ -416,9 +452,11 @@ impl Reader {
                 if let Some(tx) = &live {
                     open.extend_from_slice(&buf[..n]);
                     let done: Vec<u8> = open.drain(..whole(&open, fallback)).collect();
-                    if !done.is_empty() && tx.try_send(text::decode(&done, &label, fallback)).is_err() {
+                    let end = offset + done.len();
+                    if !done.is_empty() && !tx.send(Part { offset, end, text: text::decode(&done, &label, fallback) }) {
                         live = None;
                     }
+                    offset = end;
                 }
             }
         });
@@ -718,7 +756,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut w, r) = tokio::io::duplex(64);
         let (tx, mut rx) = mpsc::channel(9);
-        let reader = Reader::start(Some(r), 100, Some(tx), "auto");
+        let reader = Reader::start(Some(r), 100, Some(Sink::Prefix(tx)), "auto");
         let bytes = "가나".as_bytes();
         for part in [&bytes[..4], &bytes[4..]] {
             w.write_all(part).await.unwrap();

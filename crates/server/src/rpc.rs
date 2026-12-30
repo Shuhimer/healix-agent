@@ -57,6 +57,7 @@ pub const CAPABILITIES: &[&str] = &[
     "commands",
     "undo",
     "shell",
+    "command.stop",
     "mcp",
     "mcp.oauth",
     "hooks",
@@ -109,7 +110,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
-        "session.auto_history" => Read,
+        "session.auto_history" | "command.active" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -144,6 +145,7 @@ fn access(method: &str) -> Option<Access> {
         | "plan.answer"
         | "workspace.add"
         | "workspace.remove"
+        | "command.stop"
         | "process.stop"
         | "memory.save"
         | "memory.update"
@@ -1255,10 +1257,41 @@ impl Server {
                 json!({"files_kept": true})
             }
 
+            "command.active" => {
+                let i = session()?;
+                let mut v = lock(&self.commands).list(&i.id);
+                v["background"]=Value::Array(self.rt.procs.list().into_iter().filter(|p|p.owner==i.id).map(|p|{
+                    json!({"id":p.id,"session_id":p.owner,"host_id":self.server_id,"instance_id":self.instance_id,
+                           "summary":text::fit(&healix_core::redact::redact(&text::strip_ansi(&p.command)),500),
+                           "bytes":p.output_bytes,"runtime_secs":p.runtime_secs,"exit_code":p.exit_code,
+                           "running":p.running,"cancellable":false})
+                }).collect());
+                v
+            }
+            "command.stop" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                let leases = lock(&self.leases);
+                if !leases
+                    .get(&i.id)
+                    .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+                    || !lock(&self.commands).stop(&i.id, p)
+                {
+                    bail!(Said::new("e.busy_task_changed"));
+                }
+                json!({"requested":true})
+            }
             "process.list" => json!(self.processes()?),
             "process.output" => {
-                let (t, next) = self.rt.procs.output(s("id"), p["since"].as_u64().unwrap_or(0))?;
-                json!({"text": healix_core::redact::redact(&text::strip_ansi(&t)), "next": next})
+                let info = self.rt.procs.status(s("id"))?;
+                if p.get("session").is_some() && session()?.id != info.owner
+                    || p.get("instance_id").is_some() && p["instance_id"] != self.instance_id
+                {
+                    bail!(Said::new("e.no_background_process").with("id", s("id")));
+                }
+                let (t, next, partial) = self.rt.procs.display_output(s("id"), p["since"].as_u64().unwrap_or(0))?;
+                json!({"text": text::progress(&t), "next": next, "partial":partial,"running":info.running,
+                       "bytes":info.output_bytes,"exit_code":info.exit_code,"instance_id":self.instance_id})
             }
             "process.stop" => json!(self.rt.procs.stop(s("id")).await?),
             "model.list" => {
@@ -1440,7 +1473,16 @@ impl Server {
                 let open = self.session(&i, &Value::Null)?;
                 let stop = self.stop.child_token();
                 lock(&self.shells).push((i.id.clone(), stop.clone()));
-                let r = self.rt.operator_shell(&open, command, &conn.user, &stop).await;
+                let watch = crate::commands::CommandUi {
+                    server: self.me.clone(),
+                    session: i.id.clone(),
+                    task: healix_core::new_id("shell"),
+                    attempt: healix_core::new_id("cmd"),
+                    operator: true,
+                };
+                let task_id = watch.task.clone();
+                let attempt_id = watch.attempt.clone();
+                let r = self.rt.operator_shell_live(&open, command, &conn.user, &stop, Arc::new(watch)).await;
                 stop.cancel();
                 lock(&self.shells).retain(|(_, c)| !c.is_cancelled());
                 let out = r?;
@@ -1448,7 +1490,7 @@ impl Server {
                 let text = healix_core::text::progress(&out.program_preview(16 * 1024).0);
                 let body = healix_agent::prompt::untrusted("shell", &out.text);
                 self.tell(&i, &format!("the operator ran `{shown}` in the workspace. Its output:\n{body}\n"))?;
-                let v = json!({"command": shown, "text": text, "ok": !out.is_error, "by": conn.user});
+                let v = json!({"command": shown, "text": text, "ok": !out.is_error, "by": conn.user, "task_id":task_id,"attempt_id":attempt_id});
                 self.hub.emit(&i.id, None, "shell.completed", v.clone());
                 v
             }

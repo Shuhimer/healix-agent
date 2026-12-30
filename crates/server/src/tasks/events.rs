@@ -66,6 +66,7 @@ pub(super) struct HubUi {
     task: String,
     text: Arc<Mutex<Preview>>,
     output: Mutex<HashMap<String, usize>>,
+    attempts: Mutex<HashMap<String, Option<String>>>,
     tools: Mutex<Vec<(String, &'static str, String)>>,
     files: Mutex<HashSet<String>>,
     waiting: std::sync::atomic::AtomicBool,
@@ -79,6 +80,7 @@ impl HubUi {
             task: task.into(),
             text: Default::default(),
             output: Default::default(),
+            attempts: Default::default(),
             tools: Default::default(),
             files: Default::default(),
             waiting: Default::default(),
@@ -151,6 +153,25 @@ impl HubUi {
 
 #[async_trait]
 impl Ui for HubUi {
+    fn command(
+        &self,
+        call: &str,
+        tool: &str,
+        summary: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<std::sync::Arc<dyn healix_agent::ui::CommandWatch>> {
+        let attempt = new_id("cmd");
+        // Never correlate a final result by an ambiguous provider ID.
+        lock(&self.attempts).entry(call.to_owned()).and_modify(|a| *a = None).or_insert(Some(attempt.clone()));
+        crate::commands::CommandUi {
+            attempt,
+            server: self.server.clone(),
+            session: self.session.clone(),
+            task: self.task.clone(),
+            operator: false,
+        }
+        .command(call, tool, summary, cancel)
+    }
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
     }
@@ -250,8 +271,11 @@ impl Ui for HubUi {
                     self.emit(&s, "tool.output", json!({"call_id":call_id,"chunk":body,"replace":true}));
                 }
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
-                let payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
+                let mut payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
                     "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms, "program_output":program});
+                if let Some(Some(attempt)) = lock(&self.attempts).remove(&call_id) {
+                    payload["attempt_id"] = json!(attempt);
+                }
                 self.emit(&s, kind, self.tool_progress(&s, &call_id, None, payload));
             }
             AgentEvent::ApprovalPending { id, .. } => {

@@ -57,3 +57,90 @@ test("each pipe owns its progress line and the final snapshot replaces a partial
   push("tool.failed", { program_output: true, preview: "[exit 7]\n출력끝\n오류끝" });
   assert.equal(a.records[0].text, "[exit 7]\n출력끝\n오류끝");
 });
+
+test("activity isolates command lifetimes, recovers gaps and never revives stale controls", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  const first = { session_id: "s", host_id: "host", task_id: "t", call_id: "one", attempt_id: "a", cancellable: true };
+  const send = (kind, payload, seq = 0) => a.push({ session: "s", task: "t", kind, seq, payload });
+  a.reset("host");
+  send("command.started", { ...first, host_id:"foreign" },1);
+  send("command.started", { ...first, session_id:"other" },2);
+  assert.equal(a.rows().length,0);
+  send("command.started", first,3);
+  send("command.output", { ...first, offset:0,end:2,chunk:"가\r" });
+  send("command.output", { ...first, offset:2,end:4,chunk:"나\n" });
+  assert.equal(a.rows()[0].text,"나\n");
+  send("command.output", { ...first, offset:10,end:15,chunk:"뒤" });
+  assert.equal(a.rows()[0].partial,true);
+  send("command.finished",{...first,ok:false,cancelled:true},4);
+  send("command.output", { ...first,offset:15,end:20,chunk:"late" });
+  send("command.started", first,3);
+  assert.equal(a.rows()[0].state,"cancelled");
+  assert.equal(a.target(a.rows()[0]),null);
+  send("command.started",{ ...first,attempt_id:"b" },5);
+  assert.equal(a.target(a.rows().find(x=>x.state==="running")).params.attempt_id,"b");
+  a.reset("other");
+  assert.equal(a.rows().length,0);
+});
+
+test("replay cannot expose stale stops or retain private summaries after disconnect", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("h");
+  a.push({ session:"s",kind:"command.started",seq:1,payload:{host_id:"h",session_id:"s",task_id:"t",attempt_id:"gone",call_id:"x",cancellable:true}},true);
+  assert.equal(a.target(a.rows()[0]),null);
+  a.push({session:"s",task:"t",kind:"thinking.started",seq:2,payload:{}});
+  a.push({session:"s",task:"t",kind:"thinking.summary",seq:0,payload:{text:"volatile"}});
+  assert.ok(a.rows().some(row=>row.text==="volatile"));
+  a.offline();
+  assert.ok(!JSON.stringify(a.rows()).includes("volatile"));
+});
+
+test("activity controls follow the agent invocation, including same-role siblings", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const child = {role:"review",id:"one",state:"running",run_id:"first",approval_id:"approval"};
+  a.agents([child,{...child,id:"two",run_id:"second",approval_id:null}]);
+  const [waiting] = a.rows();
+  assert.equal(waiting.state,"waiting");
+  assert.deepEqual(a.target(waiting), {method:"agent.cancel_guarded",params:{
+    session:"s",id:"one",run_id:"first",server_id:"host"
+  }});
+  a.push({session:"s",seq:2,kind:"agent.updated",payload:{...child,state:"completed"}});
+  assert.equal(a.target(waiting),null);
+  assert.equal(a.target(a.rows()[0]).params.id,"two");
+  a.offline();
+  assert.ok(a.rows().every(row => !a.target(row)));
+});
+
+test("a terminal preview is authoritative for one attempt; activity history stays bounded", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const ids = {session_id:"s",host_id:"host",task_id:"t",call_id:"call",operator:true};
+  for (let i=0; i<5000; i++) {
+    const payload = {...ids,attempt_id:String(i),summary:"echo x"};
+    a.push({session:"s",seq:i*2+1,kind:"command.started",payload});
+    a.push({session:"s",seq:i*2+2,kind:"command.finished",payload:{...payload,ok:true,exit_code:0}});
+  }
+  assert.ok(a.rows().length<=100);
+  a.push({session:"s",seq:10001,kind:"shell.completed",payload:{...ids,attempt_id:"4998",text:"표식"}});
+  assert.equal(a.rows().find(r=>r.text==="표식").attempt,"4998");
+  assert.equal(a.rows().filter(r=>r.text==="표식").length,1);
+});
+
+test("extended refusals require a matching live request and never grant permission", async () => {
+  const { denial } = await import("../web/feed.js");
+  const request = {id:"a", fingerprint:"fp", deny_options:true, context:{caller:{task:"t"}}};
+  assert.equal(denial(request, "t", "approve"), null);
+  assert.equal(denial({...request,deny_options:false}, "t", "deny_stop"), null);
+  assert.equal(denial(request, "next", "deny_stop"), null);
+  assert.equal(denial(request, "t", "deny_stop").expected_task,"t");
+  for (const reason of ["", " ", "a\nb", "가".repeat(513), null])
+    assert.equal(denial(request, "t", "deny_explain", reason),null);
+  assert.deepEqual(denial(request, "t","deny_explain"," 보류 "),{
+    id:"a",fingerprint:"fp",decision:"deny_explain",expected_task:"t",reason:"보류"
+  });
+});

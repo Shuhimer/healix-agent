@@ -595,7 +595,10 @@ impl Runtime {
         let limit = tool.timeout.max(Duration::from_secs(own + 15));
         // A separate task contains panics to this one call.
         let mut job = match spec {
-            Some(cmd) => tokio::spawn(async move { tools::exec::run(&ctx, cmd).await }),
+            Some(cmd) => {
+                let (name, summary) = (tool.name.clone(), summary.to_string());
+                tokio::spawn(async move { tools::exec::run(&ctx, cmd, &name, &summary).await })
+            }
             None => tokio::spawn(tool.call(call.arguments.clone(), ctx)),
         };
         let r = tokio::select! {
@@ -722,6 +725,18 @@ impl Runtime {
         user: &str,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
+        self.operator_shell_live(s, command, user, cancel, Arc::new(crate::ui::QuietUi)).await
+    }
+
+    /// The same operator command with a local observer for its lifetime.
+    pub async fn operator_shell_live(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        command: &str,
+        user: &str,
+        cancel: &CancellationToken,
+        ui: Arc<dyn Ui>,
+    ) -> Result<ToolOutput> {
         let tool = self.registry.get("shell", &s.workspace).context("there is no shell tool")?;
         let call = ToolCall {
             id: new_id("call"),
@@ -729,7 +744,6 @@ impl Runtime {
             arguments: json!({"command": command, "timeout_secs": self.config.execution.max_timeout_secs}),
             invalid: None,
         };
-        let ui: Arc<dyn Ui> = Arc::new(crate::ui::QuietUi);
         let ctx = self.ctx(s, &ui, cancel, &call);
         let a = tool.assessment(&call.arguments, &ctx);
         let summary = redact(&a.summary);
