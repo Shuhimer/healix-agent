@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Follow live child output, inspect optional OpenRouter public summaries
+  and move supported commands to background jobs without restarting them.
+
 - Prepare one Shift+Tab approval with `/permissions shortcut`. Select
   isolated checks or refuse other prompts in chat and the browser.
   Starting work invalidates unused approval previews.

@@ -1109,3 +1109,21 @@ The web review and `/permissions auto-approve` offer the same presets for
 immediate confirmation. Presets reset duration to one task. Files alone
 remain the default. If checks are unavailable, refusing other prompts may
 leave tests undone. Check the task outcome before relying on it.
+
+### Follow child work and move a command
+
+Open Ctrl+O or the browser activity panel. Expand a child to follow recent
+output. The live preview can omit older text and disappears on completion.
+Use the final result to check success. Older servers may show status only.
+
+For a running command that offers it, press **b** or choose **Move to
+background**. Use `/jobs` to check the same execution and **x**, then **y**,
+to stop a supported job. Moving does not restart it or extend its deadline.
+A running job can still change files. Check completion before starting work
+that depends on it. Jobs end with the server. A child command, pending
+decision, temporary approval or command with explicit input can prevent a move.
+
+To display typed public summaries returned by OpenRouter Chat, set
+`openrouter_summaries` to true in its provider configuration. It defaults to
+false and applies only to `https://openrouter.ai/api/v1`. The provider may
+omit summaries. The setting does not request private reasoning.
