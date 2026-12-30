@@ -1372,6 +1372,7 @@ dependencies = [
  "chrono",
  "futures",
  "healix-core",
+ "rand 0.9.5",
  "reqwest",
  "rustls",
  "serde",

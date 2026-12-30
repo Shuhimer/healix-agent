@@ -1186,3 +1186,15 @@ async fn the_turn_outcome_masks_the_same_values_as_the_complete_message() {
     let (_, outcome) = e.go("test").await;
     assert_eq!(outcome.text, "answer [REDACTED]");
 }
+
+#[tokio::test]
+async fn efficiency_parallel_titles_charge_only_once_per_session() {
+    let usage = json!({"input": 10, "output": 5, "cached": 0, "cost_picousd": 7});
+    let e = env(json!([{"delay_ms": 150, "text":"A good title","usage": usage}]), Approval::Deny);
+    let s = e.rt.create_session("chat", &e.ws()).unwrap();
+    e.rt.sessions.append(&s.id, &Message::user("go")).unwrap();
+    let token = CancellationToken::new();
+    let (a, b) = tokio::join!(title::refresh(&e.rt, &s.id, &token), title::refresh(&e.rt, &s.id, &token),);
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert_eq!(paid(&e, &s.id), [("mock/m".to_string(), 1, 1, 7, 0)]);
+}
