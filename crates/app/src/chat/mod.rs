@@ -59,6 +59,7 @@ pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick,
 const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
+    Process(u64, String, Value),
     ActivityLog(String, Value),
     Snapshot(u64, Value),
     HistoryWarning,
@@ -503,6 +504,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
             }
             m = rx.recv() => match m {
+                Some(Msg::Process(g,k,v))=>c.background_result(g,k,v),
                 Some(Msg::ActivityLog(id,v))=>c.show_log(id,v),
                 Some(Msg::Snapshot(g,v))=>c.snapshot(g,v),
                 Some(Msg::Control(refusal)) => {
@@ -713,7 +715,9 @@ impl Chat<'_> {
                 out.push(self.md.unfinished(&self.partial));
             }
         }
-        out.extend(self.activity.live(self.app.lang, if height < 20 { 1 } else { 5 }, width));
+        let room =
+            if height < 20 || self.app.config.ui.density == healix_core::config::Density::Compact { 1 } else { 5 };
+        out.extend(self.activity.live(self.app.lang, room, width));
         let calls = &self.seen.calls;
         if !calls.is_empty() {
             if !self.blank || !out.is_empty() {

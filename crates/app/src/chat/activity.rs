@@ -137,6 +137,7 @@ pub(super) struct Window {
     confirm: Option<Value>,
     shortened: bool,
     pinned: Option<(String, usize)>,
+    requested: Option<(String, Instant)>,
 }
 
 fn field(p: &Value, k: &str) -> String {
@@ -219,6 +220,9 @@ impl Activity {
         let task = field(p, "task_id");
         let key = format!("c:{task}:{}:{}", field(p, "attempt_id"), field(p, "call_id"));
         let r = self.row(key, 2, task, field(p, "summary"));
+        if !matches!(r.status.as_str(), "running" | "unknown") {
+            return r;
+        }
         r.when(p);
         if r.status == "unknown" && p["tail"].is_string() {
             r.status = "running".into();
@@ -269,6 +273,9 @@ impl Activity {
                 if e.kind == "command.output" {
                     r.output(p);
                 } else if e.kind == "command.finished" {
+                    if p["bytes"].as_u64().is_some_and(|n| n > r.offsets.iter().sum::<u64>()) {
+                        r.partial = true;
+                    }
                     r.stop = None;
                     r.status = if p["cancelled"] == true {
                         "cancelled"
@@ -426,6 +433,7 @@ impl Chat<'_> {
             back: 0,
             confirm: None,
             pinned: None,
+            requested: None,
             shortened,
         });
         self.snapshot_activity();
@@ -433,7 +441,7 @@ impl Chat<'_> {
     pub(super) fn snapshot_activity(&mut self) {
         self.activity.generation += 1;
         let generation = self.activity.generation;
-        for (cap, method) in [("command.stop", "command.active"), ("agent.cancel_guarded", "agent.list")] {
+        for (cap, method) in [("command.stop", "command.active"), ("agent.list_scoped", "agent.list")] {
             if !self.can(cap) {
                 continue;
             }
@@ -459,6 +467,33 @@ impl Chat<'_> {
             let id = format!("a:{}", field(p, "id"));
             if !self.activity.rows.iter().any(|r| r.key == id && r.status != "unknown") {
                 self.activity.agent(p, &self.id, &self.link.hello().server_id);
+            }
+        }
+    }
+    pub(super) fn background_result(&mut self, generation: u64, key: String, value: Value) {
+        if self.activity.generation != generation {
+            return;
+        }
+        let exit = self.t("activity.exit");
+        if let Some(w) = &mut self.activity.window
+            && w.key == key
+            && let Some(r) = self.activity.rows.iter_mut().find(|r| r.key == key)
+        {
+            if value.is_null() {
+                r.status = "unknown".into();
+                r.partial = true;
+                return;
+            }
+            r.body.clear();
+            r.partial = value["partial"] == true;
+            r.append(&field(&value, "text"));
+            if value["running"] == false {
+                r.status = if value["exit_code"] == 0 { "completed" } else { "failed" }.into();
+                if let Some(code) = value["exit_code"].as_i64()
+                    && !r.title.contains(&format!(" · {exit} "))
+                {
+                    r.title += &format!(" · {exit} {code}");
+                }
             }
         }
     }
@@ -580,9 +615,19 @@ impl Chat<'_> {
         let mut key = String::new();
         let mut back = 0;
         let mut pinned = None;
+        let mut request = None;
         let mut keys = lang.t("activity.keys");
         if let Some(r) = rows.get(at) {
             key = r.key.clone();
+            if let Some((instance, id)) = r.key.strip_prefix("b:").and_then(|s| s.split_once(':'))
+                && w.expanded
+                && self.link.state().is_live()
+                && w.requested.as_ref().is_none_or(|(last, time)| {
+                    last != &r.key || (r.status == "background" && time.elapsed() >= Duration::from_secs(2))
+                })
+            {
+                request = Some(json!({"id":id,"session":self.id,"instance_id":instance,"since":0}));
+            }
             if r.stop.as_ref().is_some_and(|(cap, _)| self.controls() && self.can(cap)) {
                 keys = lang.t("activity.stop") + " " + &keys;
             }
@@ -629,6 +674,18 @@ impl Chat<'_> {
         }
         let w = self.activity.window.as_mut().unwrap();
         w.key = key;
+        if let Some(p) = request {
+            w.requested = Some((key.clone(), Instant::now()));
+            let (link, tx, g, k) = (self.link.clone(), self.tx.clone(), self.activity.generation, key.clone());
+            tokio::spawn(async move {
+                let v = tokio::time::timeout(Duration::from_secs(2), link.get("process.output", p))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let _ = tx.send(Msg::Process(g, k, v));
+            });
+        }
         w.pinned = pinned;
         w.back = back;
         w.screen.paint(
@@ -711,6 +768,9 @@ mod tests {
         emit(&mut a, "tool.completed", json!({"call_id":"c","attempt_id":"a","preview":"finished successfully"}));
         assert_eq!(a.rows.len(), 1);
         assert_eq!(a.rows[0].text(), "finished successfully");
+        a.command(&json!({"task_id":"t","call_id":"c","attempt_id":"a","summary":"stale","bytes":20,"tail":"obsolete","cancellable":true}),"s");
+        assert_eq!(a.rows[0].text(), "finished successfully");
+        assert!(a.rows[0].stop.is_none());
     }
 
     #[test]

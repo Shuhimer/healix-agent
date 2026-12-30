@@ -120,7 +120,7 @@ pub enum AgentEvent {
     StepsChanged,
     /// A subagent started, progressed or ended.
     Agent {
-        status: crate::subagent::AgentStatus,
+        status: Box<crate::subagent::AgentStatus>,
     },
 }
 

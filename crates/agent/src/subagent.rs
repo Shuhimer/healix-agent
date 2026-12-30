@@ -134,7 +134,7 @@ impl Ui for ChildUi {
                 c.status.updated_at = now();
                 c.status.clone()
             };
-            self.parent.event(AgentEvent::Agent { status });
+            self.parent.event(AgentEvent::Agent { status: Box::new(status) });
         };
         match e {
             AgentEvent::ToolStarted { tool, .. } => set(&|s| s.tool = tool.clone()),
@@ -240,7 +240,7 @@ impl Subagents {
             }
             map.insert(id.clone(), child);
         }
-        ui.event(AgentEvent::Agent { status: status.clone() });
+        ui.event(AgentEvent::Agent { status: Box::new(status.clone()) });
         self.drive(rt.clone(), id, session, ui.clone(), task.into(), cancel);
         // Once in a session.
         let fresh = |n: &String| parent.live().remarks.insert(n.clone());
@@ -362,7 +362,7 @@ impl Subagents {
                     c.status.updated_at = now();
                     let status = c.status.clone();
                     drop(map);
-                    parent.event(AgentEvent::Agent { status });
+                    parent.event(AgentEvent::Agent { status: Box::new(status) });
                     return;
                 }
                 input = c.queue.remove(0);
@@ -458,7 +458,7 @@ impl Subagents {
         let (session, cancel, status) = (c.session.clone(), c.cancel.clone(), c.status.clone());
         drop(map);
         session.live().turn = parent.live().turn.clone();
-        ui.event(AgentEvent::Agent { status: status.clone() });
+        ui.event(AgentEvent::Agent { status: Box::new(status.clone()) });
         self.drive(rt.clone(), id.into(), session, ui, text.into(), cancel);
         Ok(status)
     }

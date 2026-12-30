@@ -1,5 +1,4 @@
 //! Individual command control is bound to a running invocation and its controller.
-#![cfg(unix)]
 mod common;
 
 use common::*;
@@ -8,6 +7,7 @@ use healix_server::Mode;
 use serde_json::json;
 use std::time::Duration;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn operator_commands_stream_and_stop_independently() {
     let h = Host::new(json!([]), |_| {});
@@ -111,7 +111,13 @@ async fn stopping_an_exec_leaves_its_task_running_and_requires_current_control()
     })
     .await
     .unwrap();
-    assert!(target["tool"] == "exec" && target["operator"] == false && target["bytes"] == 0);
+    assert!(target["tool"] == "exec" && target["operator"] == false);
+    // The Windows sleeper writes ping output immediately.
+    if cfg!(windows) {
+        assert!(target["bytes"].is_u64());
+    } else {
+        assert_eq!(target["bytes"], 0);
+    }
     target["session"] = json!(sid);
     act(&other, "session.control", json!({"session":sid,"takeover":true})).await;
     assert!(l.act("command.stop", target.clone()).await.is_err());
