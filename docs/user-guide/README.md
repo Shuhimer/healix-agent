@@ -1094,3 +1094,18 @@ Use `/title off` to keep your terminal title. Restore it with `/title on`.
 The interface now follows the system locale. Set `healix.language.interface`
 to `en` or `ko` to keep a particular language. This does not change the
 language requested from the model.
+
+### Prepare the next approval shortcut
+
+In an idle terminal you control, switch to **accepts edits** and enter
+`/permissions shortcut`. Press **d** to select available isolated checks or
+**f** to also refuse requests outside that scope. Adjust with **c**, **n** or
+**r**. Check the exact list and select Prepare. Nothing is enabled until
+Shift+Tab. Use it once within two minutes of the preview and before any other
+task. An old daemon cannot prepare this shortcut. Use `/permissions normal`
+to cancel. Accept edits stays on until you change it.
+
+The web review and `/permissions auto-approve` offer the same presets for
+immediate confirmation. Presets reset duration to one task. Files alone
+remain the default. If checks are unavailable, refusing other prompts may
+leave tests undone. Check the task outcome before relying on it.

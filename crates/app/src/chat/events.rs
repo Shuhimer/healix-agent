@@ -26,7 +26,11 @@ fn apply_summary(info: &mut Value, latest: &mut i64, p: &Value, event_seq: Optio
 impl Chat<'_> {
     pub(super) fn refresh_session(&mut self, p: &Value, event_seq: Option<i64>) {
         if p["id"] == self.id.as_str() {
+            let previous = self.summary_seq;
             apply_summary(&mut self.info, &mut self.summary_seq, p, event_seq);
+            if self.summary_seq > previous {
+                self.scope_observed = Instant::now();
+            }
         }
     }
 

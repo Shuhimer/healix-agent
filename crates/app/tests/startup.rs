@@ -298,3 +298,23 @@ fn requested_review_can_still_be_cancelled_while_accepting_edits() {
     assert_eq!(info()["accept_edits"], true);
     assert!(info()["auto_approve"].is_null());
 }
+
+#[test]
+fn prepared_shortcut_is_not_consent_and_applies_once() {
+    let e = Env::new();
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_owned();
+    let scope = || e.json(&["session", "show", &id])["auto_approve"].clone();
+    t.send("\x1b[Z").wait("accepts edits");
+    t.line("/permissions shortcut").wait("Prepare Shift+Tab");
+    t.send("r").wait("Refuse requests that would ask");
+    t.answer("\x1b[B").wait("Shortcut ready");
+    assert!(scope().is_null());
+    t.send("\x1b[Z").wait("[AUTO 0]");
+    assert_eq!(scope()["reject"], true);
+    assert_eq!(scope()["minutes"], 0);
+    t.line("/permissions normal").wait("Auto-approval off");
+    t.send("\x1b[Z").wait_until("next activation", |s| s.contains("[AUTO 0]") && scope()["reject"] == false);
+}

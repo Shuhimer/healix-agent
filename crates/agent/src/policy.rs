@@ -936,6 +936,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_bundles_are_bounded_in_the_command_audit() {
+        let mut hits = Vec::new();
+        let mut total = 0;
+        for row in include_str!("../../../docs/development/command-audit.md").lines().filter(|s| s.starts_with("| ")) {
+            let command = row.split('|').nth(1).unwrap().trim();
+            let mut words = command.split_whitespace();
+            let argv = serde_json::json!({"program":words.next().unwrap(),"args":words.collect::<Vec<_>>()});
+            if exact_bundle(&argv).is_some() {
+                hits.push(command);
+            }
+            total += 1;
+        }
+        hits.sort_unstable();
+        assert!(total >= 179);
+        assert_eq!(hits, ["cargo build", "cargo check", "cargo clippy", "cargo test", "npm run build", "npm test"]);
+    }
+
+    #[test]
     fn automatic_node_calls_are_exact_argv() {
         let selected = |args| exact_bundle(&serde_json::json!({"program":"npm","args":args}));
         assert_eq!(selected(vec!["test"]), Some(false));

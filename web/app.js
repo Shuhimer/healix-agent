@@ -675,6 +675,8 @@ function pane(sid, summary, watch = false) {
     const confirm = dialog.querySelector("[data-confirm]");
     const field = (id) => dialog.querySelector("#" + id);
     const cargo = field("cargo"), npm = field("node"), reject = field("reject"), minutes = field("minutes");
+    const presets = ["autoFilesOnly", "autoDev", "autoStrict"].map(field);
+    for (const preset of presets) preset.disabled = true;
     cargo.checked = npm.checked = reject.checked = false;
     cargo.disabled = npm.disabled = confirm.disabled = true;
     minutes.value = "0";
@@ -696,6 +698,16 @@ function pane(sid, summary, watch = false) {
       field("isolation").textContent = t(preview.commands ? "autoIsolated" : "autoFilesOnly");
       cargo.disabled = !(preview.commands && preview.cargo);
       npm.disabled = !(preview.commands && preview.node);
+      for (const preset of presets) {
+        preset.disabled = preset.id === "autoDev" && cargo.disabled && npm.disabled;
+        preset.onclick = () => {
+          if (review !== ticket || !dialog.open || !canAct()) return;
+          cargo.checked = preset.id !== "autoFilesOnly" && !cargo.disabled;
+          npm.checked = preset.id !== "autoFilesOnly" && !npm.disabled;
+          reject.checked = preset.id === "autoStrict";
+          minutes.value = "0";
+        };
+      }
       confirm.disabled = false;
       confirm.onclick = guarded(async () => {
         if (review !== ticket || !dialog.open || !canAct()) return;

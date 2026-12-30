@@ -296,6 +296,7 @@ impl Chat<'_> {
             }
             "plan" => self.plan(rest),
             "permissions" | "permission" if rest == "plan" => self.plan(""),
+            "permissions" | "permission" if rest == "shortcut" => self.auto_request = Some(Action::Prepare),
             "permissions" | "permission" if rest == "auto-approve" => self.auto_request = Some(Action::Review),
             "permissions" | "permission" if rest == "normal" => self.auto_request = Some(Action::Off),
             "permissions" | "permission" if rest.is_empty() => {

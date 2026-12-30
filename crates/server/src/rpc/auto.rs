@@ -10,6 +10,10 @@ pub(crate) struct Consent {
 }
 
 impl Consent {
+    pub(crate) fn admitted(&mut self) {
+        self.preview = None;
+    }
+
     pub(super) fn belongs_to(&self, no: u64) -> bool {
         self.owner == Some(no) || self.preview.as_ref().is_some_and(|p| p.0 == no)
     }

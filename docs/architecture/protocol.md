@@ -474,6 +474,12 @@ Only the live interactive operator can change it. Never retry automatically.
   select available families. An active task prevents activation.
 - `off` revokes immediately. Both changes return a session summary.
 
+The optional `session.auto_shortcut` capability indicates that admission of
+another task invalidates an unused preview. It is not a method. Only offer
+deferred activation with this capability. The user must review and select
+the options first, then explicitly activate once before the preview expires.
+Do not refresh the token on their behalf.
+
 A normal SDK prompt never opts in. After disconnect, inspect state again
 and require a new confirmation. See [ADR 83](../adr/0083-session-auto-approval.md).
 

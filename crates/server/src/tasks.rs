@@ -360,12 +360,15 @@ impl Server {
                 p.max_attempts.unwrap_or(1).clamp(1, 20), now()
             ],
         )?;
-        if eligible
-            && let Some(l) = lock(&self.leases).get(&info.id)
-            && l.consent.owner == connection
-            && let Some(s) = self.opened(&info.id)
-        {
-            s.live().auto.bind(&id);
+        if let Some(l) = lock(&self.leases).get_mut(&info.id) {
+            // An unused review must never span a different task.
+            l.consent.admitted();
+            if eligible
+                && l.consent.owner == connection
+                && let Some(s) = self.opened(&info.id)
+            {
+                s.live().auto.bind(&id);
+            }
         }
         drop(admission);
         // So that nobody has to look for it in every prompt.

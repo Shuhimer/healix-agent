@@ -105,6 +105,8 @@ struct Chat<'a> {
     info: Value,
     mode: String,
     auto_request: Option<auto::Action>,
+    shortcut: Option<auto::Prepared>,
+    scope_observed: Instant,
     follow: bool,
     /// Only watching, because the person wants it so.
     readonly: bool,
@@ -283,6 +285,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         last_clear: None,
         last_back: None,
         decided: None,
+        shortcut: None,
+        scope_observed: Instant::now(),
         auto_request: entry.auto_approve.then_some(auto::Action::Review),
         link_state: conn.link.state(),
         tx,
@@ -366,6 +370,11 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let outcome = 'chat: loop {
         if let Some(action) = c.auto_request.take() {
             c.auto_action(&mut keys, action).await;
+        }
+        if c.shortcut.is_some()
+            && (!c.may_review_auto() || c.info["accept_edits"] != true || c.info["auto_approve"].is_object())
+        {
+            c.shortcut = None;
         }
         c.offer_choice();
         c.offer_grants();
@@ -603,7 +612,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 c.run_program();
             }
             () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()), if settle.due().is_some() => {}
-            _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some() || !c.link_state.is_live() => {}
+            _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some() || !c.link_state.is_live()
+                || c.shortcut.is_some() || c.info["auto_approve"]["minutes"].as_u64().unwrap_or(0) > 0 => {}
             // The terminal was closed or the program was asked to end.
             _ = &mut quit => break Outcome::Exit,
         }
@@ -1016,6 +1026,13 @@ impl Chat<'_> {
         let scope = &self.info["auto_approve"];
         if scope.is_object() {
             return format!("{} {}", yellow(&self.auto_badge(scope)), self.input_label());
+        }
+        if let Some(p) = &self.shortcut {
+            return format!(
+                "{} {}",
+                yellow(&self.t(if p.expired() { "auto.expired" } else { "auto.ready" })),
+                self.input_label()
+            );
         }
         self.input_label()
     }
