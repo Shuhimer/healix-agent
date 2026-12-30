@@ -122,6 +122,24 @@ impl Choice {
         };
         self.at = at.unwrap_or(self.at);
     }
+    /// Keep the selected action visible, including the full scope of
+    /// permission. A clipped "yes" could mean something very different.
+    pub fn visible(&self, keys: &str, width: usize, height: usize) -> String {
+        let list = self.text(keys, width);
+        if !self.is_approval() || list.lines().count() + 8 <= height {
+            return list;
+        }
+        let (label, reply) = &self.rows[self.at];
+        let mark = crate::view::symbol("›", ">");
+        let selected = format!("{mark} {}/{} {label}", self.at + 1, self.rows.len());
+        let paint = if matches!(reply, Reply::Deny | Reply::DenyStop | Reply::Explain) { red } else { cyan };
+        let mut rows: Vec<_> = crate::markdown::wrap(&selected, width, 0).lines().map(paint).collect();
+        let arrows = crate::view::symbol("↑↓", "^v");
+        let hint = if width >= 17 { "Enter · Ctrl+O" } else { "Ctrl+O" };
+        rows.push(dim(&format!("{arrows} {hint}")));
+        rows.join("\n")
+    }
+
     pub fn text(&self, keys: &str, width: usize) -> String {
         let mut lines: Vec<String> = vec![];
         for (n, (label, reply)) in self.rows.iter().enumerate() {
