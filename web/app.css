@@ -826,7 +826,7 @@ pre {
   flex-wrap: wrap;
   background: var(--side);
 }
-.activity-toolbar nav { overflow-x: auto; }
+.activity-toolbar nav { overflow-x: auto; flex: 1 1 auto; min-width: 0; }
 .activity-panel button, .activity-toolbar input {
   padding: 4px 8px;
   border-radius: 6px;
@@ -834,7 +834,7 @@ pre {
   white-space: nowrap;
   font-size: 12px;
 }
-.activity-toolbar button { border-color: transparent; }
+.activity-toolbar button { flex: none; border-color: transparent; }
 .activity-toolbar [aria-pressed="true"] {
   color: var(--green);
   background: var(--selected);

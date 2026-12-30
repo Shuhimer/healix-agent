@@ -865,6 +865,7 @@ async function exercise() {
     const thoughtRow = inspector.locator("section details").filter({ hasText: "420 ms" });
     await thoughtRow.locator("summary").click();
     await thoughtRow.getByText("Visible public summary").waitFor();
+    if (captures) await inspector.screenshot({ path: join(captures, "activity.png"), animations: "disabled" });
     await search.fill("");
     await inspector.locator(":scope > summary").click();
     console.log("Inspecting a public summary and a hostile child result passed.");
