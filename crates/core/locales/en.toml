@@ -2177,6 +2177,7 @@
 "e.a_session_cannot_hand_off_to_itself" = "a session cannot hand off to itself"
 "e.text_is_missing" = "text is missing"
 "e.the_summary_has_about_tokens_at_most" = "the summary has about {size} tokens; at most {most} leave room for work"
+"e.edit_requires_read" = "The target was not read in this session. Read it first."
 "e.no_such_subagent" = "no such subagent"
 "e.matches_several_subagents" = "{id} matches several subagents"
 "e.the_subagent_only_reads" = "this subagent was started only to read, so it gets no more permissions"

@@ -951,3 +951,29 @@ async fn activity_guarded_cancel_checks_lease_host_session_and_run() {
     until(&c.l, &task, &["completed"]).await;
     assert!(!c.wrote());
 }
+
+#[tokio::test]
+async fn unread_edits_never_prompt_or_disclose_existence() {
+    let c = Case::with(
+        json!([
+            {"step":0, "tool_calls":[call("edit", json!({"path":"f.txt","old":"before","new":"after"}))]},
+            {"text":"{{last}}"}
+        ]),
+        |_| {},
+    )
+    .await;
+    std::fs::write(c.h.a().join("f.txt"), "before").unwrap();
+    let other = id(&act(&c.l, "session.create", json!({"cwd":c.h.b()})).await);
+    for session in [&c.sid, &other] {
+        let task = id(&act(&c.l, "task.submit", json!({"session":session,"prompt":"edit it"})).await);
+        let result = until(&c.l, &task, &["completed", "waiting_for_approval"]).await;
+        assert_eq!(result["state"], "completed");
+        assert_eq!(
+            result["result"],
+            healix_core::i18n::Said::new("e.edit_requires_read").text(c.h.config.language.interface())
+        );
+    }
+    assert_eq!(c.s.rt.db.count("SELECT count(*) FROM approvals", []).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(c.h.a().join("f.txt")).unwrap(), "before");
+    assert!(!c.h.b().join("f.txt").exists());
+}
