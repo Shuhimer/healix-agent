@@ -395,9 +395,12 @@ fn a_tool_that_runs() {
 #[test]
 fn an_open_approval() {
     let e = env("");
-    let begin = |t: &mut Flow, _: &str| {
+    let begin = |t: &mut Flow, name: &str| {
         t.line("compare");
         t.wait("end of report");
+        // The last text delta can arrive before the task ends. Submitting
+        // then can join that task in only one of the two terminals.
+        quiet(t, &e, name);
         t.line("note it");
         t.wait("둘째 줄");
         t.wait("Approve");
