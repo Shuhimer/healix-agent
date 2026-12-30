@@ -304,6 +304,7 @@ fn what_leads_nowhere_shows_nothing_twice() {
     t.send("\x02n");
     once(&t, "the next session");
     t.line("/new s");
+    t.wait("a session named \"s\" already exists");
     settle();
     once(&t, "a name that is taken");
     t.line("/dashboard");
