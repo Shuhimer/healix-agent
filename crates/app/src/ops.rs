@@ -446,7 +446,8 @@ fn changed(v: &Value) -> String {
 
 /// Directories are resolved here for the local host and sent as they are to a
 /// remote one.
-pub fn new_session(n: &NewSession, local: bool) -> Result<Value> {
+pub fn new_session(n: &NewSession, local: bool, link: &Link) -> Result<Value> {
+    check_effort(n, link)?;
     let cwd = match (&n.cwd, &n.workspace) {
         (_, Some(_)) => None,
         (Some(d), _) if local => Some(std::path::absolute(d)?.to_string_lossy().into_owned()),
@@ -458,11 +459,19 @@ pub fn new_session(n: &NewSession, local: bool) -> Result<Value> {
     Ok(obj(&[
         ("profile", json!(n.profile)),
         ("model", json!(n.model)),
+        ("effort", json!(n.effort)),
         ("permission", json!(n.permission.as_ref().map(|p| p.replace('-', "_")))),
         ("cwd", json!(cwd)),
         ("workspace", json!(n.workspace)),
         ("worktree", json!(n.worktree)),
     ]))
+}
+
+pub fn check_effort(n: &NewSession, link: &Link) -> Result<()> {
+    if n.effort.is_some() && !link.hello().capabilities.iter().any(|s| s == "session.effort") {
+        bail!(view::tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]));
+    }
+    Ok(())
 }
 
 pub fn task_params(o: &TaskOpts) -> Value {
@@ -1313,7 +1322,7 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 ("tools", if tool.is_empty() { Value::Null } else { json!(tool) }),
                 ("token_budget", json!(token_budget)),
             ]);
-            let v = link.act("session.create", merge(p, new_session(&new, local)?)).await?;
+            let v = link.act("session.create", merge(p, new_session(&new, local, link)?)).await?;
             out.put(&v, |v| created(out.lang, v));
         }
         SessionCmd::Show { session } => {

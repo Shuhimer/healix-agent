@@ -262,6 +262,10 @@ impl Priority {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionPreset {
+    /// Per-session preference kept separately so old strict preset readers
+    /// never discard tool restrictions when opening a newer session.
+    #[serde(skip)]
+    pub effort: Option<String>,
     pub instructions: String,
     /// Tool name patterns; empty means every tool.
     pub tools: Vec<String>,

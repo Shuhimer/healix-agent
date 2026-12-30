@@ -3422,5 +3422,45 @@
     "evidence": [
       "The previous CLI rejected the option. A scripted provider completed 100 turns and an incorrect reply stopped a separate run at turn two."
     ]
+  },
+  {
+    "id": "A-67",
+    "title": "Choose reasoning effort for one session or task",
+    "description": "Expose the same preference to chat, scripts and the browser through the session protocol.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-65",
+      "A-66"
+    ],
+    "acceptance": [
+      "Validate levels and check control on the daemon",
+      "Preserve session preferences and legacy tool restrictions across restarts",
+      "Keep task overrides and negotiated downgrades local to their request"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/effort.rs::effort_is_scoped_and_survives_a_restart",
+      "crates/app/tests/effort.rs::picker_cancel_and_direct_choice_preserve_the_session",
+      "crates/server/tests/sessions.rs::effort_requires_control_and_valid_levels",
+      "crates/agent/src/session.rs::effort_preserves_legacy_presets_and_forks_independently"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/cli.rs",
+      "crates/server/src/server.rs",
+      "crates/server/src/tasks.rs",
+      "crates/app/src/chat/models.rs",
+      "web/settings.js"
+    ],
+    "limitations": [
+      "Only supported models receive effort. A live provider is not required to exercise the controls."
+    ],
+    "evidence": [
+      "The old CLI rejected --effort and session.create rejected the effort field."
+    ]
   }
 ]

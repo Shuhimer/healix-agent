@@ -197,6 +197,7 @@ pub struct Submit {
     pub max_attempts: Option<u32>,
     pub notify: Option<bool>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub max_steps: Option<u32>,
     /// Join the task that runs in the session at its next step. If there is
     /// none, or it ends first, this is an ordinary task.
@@ -273,6 +274,7 @@ impl Server {
                 RpcError::said(code::BUSY, Said::new("e.tasks_are_already_waiting").with("queued", queued)).into()
             );
         }
+        let effort = crate::server::effort(p.effort.as_deref())?;
         if let Some(m) = &p.model {
             self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
@@ -301,7 +303,10 @@ impl Server {
             "queued"
         };
         let mut overrides = json!({"model": p.model, "max_steps": p.max_steps});
-        if p.join && state == "queued" && p.model.is_none() {
+        if let Some(level) = &effort {
+            overrides["effort"] = json!(level);
+        }
+        if p.join && state == "queued" && p.model.is_none() && effort.is_none() {
             overrides["join"] = json!(true);
         }
         let mut images = p.kept;
@@ -779,6 +784,7 @@ impl Server {
             labels: serde_json::from_value(t["labels"].clone()).unwrap_or_default(),
             timeout_secs: t["timeout_secs"].as_u64(),
             notify: Some(t["notify"] != 0),
+            effort: t["overrides"]["effort"].as_str().map(String::from),
             model: t["overrides"]["model"].as_str().map(String::from),
             kept: serde_json::from_value(t["overrides"]["images"].clone()).unwrap_or_default(),
             ..Default::default()

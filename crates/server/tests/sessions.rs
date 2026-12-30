@@ -804,3 +804,25 @@ async fn auto_history_survives_revoke_without_exposing_actions_or_tokens() {
     assert!(!report.to_string().contains("private-text"));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn effort_requires_control_and_valid_levels() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let a = link(&s, "one", Role::Operator).await;
+    let b = link(&s, "two", Role::Operator).await;
+    let v = act(&a, "session.create", json!({"cwd":h.a(),"effort":"high"})).await;
+    assert_eq!(v["effort"], "high");
+    let sid = id(&v);
+    get(&a, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let update = |level: &str| json!({"session":sid,"effort":level});
+    assert!(b.act("session.update", update("low")).await.is_err());
+    assert!(a.act("session.update", update("invalid")).await.is_err());
+    assert_eq!(get(&a, "session.get", json!({"session":sid})).await["effort"], "high");
+    for level in ["low", "medium", "high", "xhigh"] {
+        assert_eq!(act(&a, "session.update", update(level)).await["effort"], level);
+    }
+    assert_eq!(act(&a, "session.update", update("default")).await["effort"], Value::Null);
+    assert!(a.act("session.create", json!({"cwd":h.a(),"effort":"invalid"})).await.is_err());
+    assert!(a.act("task.submit", json!({"session":sid,"prompt":"x","effort":"invalid"})).await.is_err());
+}

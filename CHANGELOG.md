@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Choose reasoning effort in the terminal or browser, or override it for one task.
+
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.
 

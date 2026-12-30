@@ -27,6 +27,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
     "session.require_model",
+    "session.effort",
     "session.auto_history",
     "tasks",
     "task.result",
@@ -1592,6 +1593,13 @@ impl Server {
         if self.permits_more(&i, p)? {
             self.check_control(conn, &i.id)?;
         }
+        let effort = if !p["effort"].is_null() {
+            self.check_control(conn, &i.id)?;
+            let level = p["effort"].as_str().context(Said::new("effort.invalid"))?;
+            Some(crate::server::effort(Some(level))?)
+        } else {
+            None
+        };
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
             self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
@@ -1607,6 +1615,9 @@ impl Server {
             db.exec("UPDATE sessions SET labels=?2 WHERE id=?1", [&i.id, &p["labels"].to_string()])?;
         }
         let mut st = i.settings.clone();
+        if let Some(effort) = effort {
+            st.effort = effort;
+        }
         if let Some(m) = p["model"].as_str() {
             if !m.is_empty() {
                 self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;

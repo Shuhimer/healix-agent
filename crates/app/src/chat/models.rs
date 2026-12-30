@@ -82,3 +82,28 @@ async fn add(app: &App, conn: &Conn, session: &str) -> Result<()> {
     say(dim(&app.lang.tf("model.changed", &[("model", &view::cell(&v["model"]))])));
     Ok(())
 }
+
+pub async fn effort(app: &App, conn: &Conn, session: &str) {
+    if let Err(e) = select_effort(app, conn, session).await {
+        warn(red(&view::clean(&view::error(&e))));
+    }
+}
+
+async fn select_effort(app: &App, conn: &Conn, session: &str) -> Result<()> {
+    const LEVELS: [&str; 5] = ["default", "low", "medium", "high", "xhigh"];
+    let now = conn.link.get("session.get", json!({"session":session})).await?;
+    let mut items: Vec<Item> = LEVELS.iter().map(|level| Item::new(*level, "")).collect();
+    let at = LEVELS.iter().position(|l| now["effort"] == *l).unwrap_or(0);
+    let title = app.lang.tf("effort.current", &[("level", LEVELS[at])]);
+    let keys = app.lang.t("effort.keys");
+    let about = app.lang.t("effort.about");
+    let r = tokio::task::spawn_blocking(move || pick(&about, &title, &keys, &mut items, at, false)).await??;
+    if let Picked::These(i) = r
+        && let Some(&n) = i.first()
+        && n != at
+    {
+        let v = conn.link.act("session.update", json!({"session":session,"effort":LEVELS[n]})).await?;
+        say(dim(&app.lang.tf("effort.current", &[("level", v["effort"].as_str().unwrap_or("default"))])));
+    }
+    Ok(())
+}

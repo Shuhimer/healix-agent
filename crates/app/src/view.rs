@@ -451,6 +451,7 @@ pub fn session(s: &Value) -> String {
             ("profile", "Profile"),
             ("permission", "Permission"),
             ("model", "Model"),
+            ("effort", "Effort"),
             ("workspace", "Workspace"),
             ("priority", "Priority"),
             ("labels", "Labels"),
