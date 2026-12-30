@@ -738,7 +738,9 @@ enum Answer {
 }
 
 async fn ask(rt: &Runtime, s: &Session, task: &str, req: ChatRequest, cancel: &CancellationToken) -> Result<Answer> {
-    match rt.ask_model(&s.id, task, req, &|_| {}, cancel).await {
+    let response = rt.model_request(&s.id, task, req, &|_| {}, cancel).await;
+    tracing::debug!(category = "summary", child = s.depth > 0, success = response.is_ok(), "model request");
+    match response {
         Ok(r) => {
             rt.sessions.count_answer(&s.id, &r.model, &r.usage, cancel).await;
             Ok(match r.stop {

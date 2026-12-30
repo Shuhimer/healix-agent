@@ -3734,5 +3734,43 @@
     "evidence": [
       "Test command markers, concurrent exit and cancellation, output continuity, session isolation and stale targets."
     ]
+  },
+  {
+    "id": "A-72",
+    "title": "Keep interactive work bounded across pauses and repeated requests",
+    "description": "Coalesce title requests, measure tool schedules and reduce duplicate work while preserving session identity.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-71"
+    ],
+    "acceptance": [
+      "Avoid simultaneous duplicate title requests",
+      "Keep live prompt prefixes unchanged",
+      "Keep provider affinity off by default",
+      "Keep raw input and terminal focus local to the foreground client"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/agent/tests/loop.rs::efficiency_parallel_titles_charge_only_once_per_session",
+      "crates/providers/src/openai.rs::efficiency_affinity_client_does_not_follow_redirects",
+      "crates/app/src/markdown/code.rs::tokens_preserve_quotes_comments_and_unicode"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/agent/src/made.rs",
+      "crates/providers/src/openai.rs",
+      "crates/platform/src/sys.rs",
+      "scripts/terminal-workflow.py"
+    ],
+    "limitations": [
+      "Suspend requires a Unix foreground daemon client under an interactive shell. Cache savings are unverified."
+    ],
+    "evidence": [
+      "Use a disposable shell and local scripts for twenty suspend and resume cycles, workload comparison and workspace scans."
+    ]
   }
 ]

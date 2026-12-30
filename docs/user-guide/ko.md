@@ -1293,3 +1293,20 @@ OpenRouter Chat 제공자 설정에서 `openrouter_summaries`를 true로 지정�
 제공자가 보내는 공개 요약을 표시합니다. 기본은 꺼짐이며 공식 주소
 `https://openrouter.ai/api/v1`에만 적용합니다. 요약이 없을 수 있으며 비공개
 추론을 요청하지 않습니다.
+
+### 터미널 일시 중단과 코드 표시, 요청 최적화
+
+Unix 대화형 셸에서 로컬 데몬에 연결한 전경 클라이언트는 Ctrl+Z로 중단하고
+`fg`로 돌아올 수 있습니다. 데몬의 작업은 계속될 수 있습니다. 대기 중인
+승인과 선택은 먼저 마치세요. 임시 자동 승인은 해제되며 초안과 활동 화면은
+메모리에 남습니다. 단독 실행과 Windows에서는 제공하지 않습니다.
+
+Rust, JavaScript, TypeScript, Python, 셸, JSON 코드 블록은 완성된 줄에
+키워드와 문자열 등 주요 구문을 표시합니다. 4KiB보다 긴 줄은 강조하지 않습니다.
+`/theme mono`로 색상을 끌 수 있습니다.
+
+OpenAI 호환 제공자 주소가 `https://openrouter.ai/api/v1`이면 제공자 설정의
+`openrouter_session_affinity`를 true로 지정해 임시 무작위 식별자로
+같은 세션의 요청을 묶을 수 있습니다. 기본은 꺼짐이며 기존 세션 헤더와 캐시 키가
+우선합니다. 제공자가 요청 간 관계를 알 수 있고 비용과 지연 감소는 보장되지
+않습니다. [로컬 비교 결과](../development/interactive-workload.md)를 참고하세요.
