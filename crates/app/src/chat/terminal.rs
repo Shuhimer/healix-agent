@@ -58,6 +58,14 @@ impl Terminal {
         }
     }
 
+    pub(super) fn pause(&mut self) {
+        self.restore();
+        if self.listen {
+            let _ = queue!(stdout(), DisableFocusChange);
+            let _ = stdout().flush();
+        }
+        self.unfocused = false;
+    }
     fn restore(&mut self) {
         if self.shown.take().is_some() {
             let _ = stdout().write_all(b"\x1b[23;0t").and_then(|()| stdout().flush());
@@ -66,11 +74,7 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.restore();
-        if self.listen {
-            let _ = queue!(stdout(), DisableFocusChange);
-            let _ = stdout().flush();
-        }
+        self.pause();
     }
 }
 

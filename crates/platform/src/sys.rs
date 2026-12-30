@@ -812,6 +812,44 @@ pub fn private_log(root: &Path, name: &std::ffi::OsStr, append: bool) -> anyhow:
     }
 }
 
+/// Only stop an independent foreground job. A session leader (for example
+/// the terminal's login shell) has no controlling parent to resume it.
+pub fn can_suspend() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: process and terminal queries use no pointers.
+        unsafe {
+            let me = libc::getpid();
+            me == libc::getpgrp() && libc::getsid(0) != me && libc::tcgetpgrp(0) == me
+        }
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// Called with the key reader stopped and the terminal restored. If the
+/// user runs bg, wait for fg before reading from the terminal again.
+pub fn suspend_job() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, raise};
+        if can_suspend() {
+            loop {
+                raise(Signal::SIGSTOP)?;
+                // SAFETY: queries the foreground group of standard input.
+                let group = unsafe { libc::tcgetpgrp(0) };
+                if group < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if group == nix::unistd::getpgrp().as_raw() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

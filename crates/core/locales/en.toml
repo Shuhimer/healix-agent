@@ -281,6 +281,7 @@
 "chat.start_left_out" = "… the start is left out here, the conversation still has it"
 "chat.background_needs_daemon" = "Without a daemon, background work stops when this program ends."
 "chat.permissions" = "/permissions shortcut · levels: plan, read_only, interactive, accept_edits, supervised, autonomous · Shift+Tab switches"
+"chat.suspend_pending" = "Finish the pending choice or revoke temporary approval before suspending."
 "chat.unknown_command" = "Unknown command /{command}. /help lists all commands."
 "chat.left" = "Detached from {session}. Return with: {command}"
 "chat.left_running" = "Detached from {session}. Work continues in the background. Return with: {command}"
