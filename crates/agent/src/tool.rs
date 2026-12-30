@@ -50,6 +50,8 @@ pub struct ToolOutput {
     /// Text for the model.
     pub text: String,
     pub is_error: bool,
+    /// Byte offset of the stderr section in a sanitized program result.
+    pub stderr_at: Option<usize>,
     /// Content came from outside: files, processes, networks, other systems.
     pub untrusted: bool,
     /// The result in a few words, for people. May be empty.
@@ -61,6 +63,19 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
+    /// Keep both ends of each pipe, even if the other pipe alone fills the budget.
+    pub fn program_preview(&self, max: usize) -> (String, Option<usize>) {
+        use healix_core::text::truncate_middle;
+        let Some((stdout, stderr)) = self.stderr_at.and_then(|at| self.text.split_at_checked(at)) else {
+            return (truncate_middle(&self.text, max).0, None);
+        };
+        let first = stdout.len().min((max / 2).max(max.saturating_sub(stderr.len())));
+        let mut preview = truncate_middle(stdout, first).0;
+        let at = preview.len();
+        preview.push_str(&truncate_middle(stderr, max - first).0);
+        (preview, Some(at))
+    }
+
     pub fn brief(mut self, s: impl Into<String>) -> Self {
         self.brief = s.into();
         self

@@ -191,7 +191,7 @@ impl Ui for HubUi {
                 let payload = json!({"call_id": call_id, "tool": tool, "summary": summary, "risk": risk});
                 self.emit(&s, "tool.started", self.tool_progress(&s, &call_id, Some((activity, &tool)), payload));
             }
-            AgentEvent::ToolOutput { call_id, chunk } => {
+            AgentEvent::ToolOutput { call_id, chunk, stderr } => {
                 let room = {
                     let mut m = lock(&self.output);
                     let used = m.entry(call_id.clone()).or_default();
@@ -200,15 +200,23 @@ impl Ui for HubUi {
                     room
                 };
                 if room > 0 {
-                    let chunk = text::truncate_middle(&chunk, room).0;
-                    self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk}));
+                    let chunk = &chunk[..text::floor_boundary(&chunk, room)];
+                    self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk, "stderr":stderr}));
                 }
             }
             AgentEvent::ToolFinished { call_id, tool, ok, preview, lines, brief, diff, duration_ms } => {
                 lock(&self.output).remove(&call_id);
+                // This snapshot comes from the capture, independent of gaps
+                // and limits in the live prefix. Keep it on completion too
+                // for replay and clients that skip transient events.
+                let program = matches!(tool.as_str(), "shell" | "exec");
+                let preview = if program { text::progress(&preview) } else { preview };
+                if program && let Some((_, body)) = preview.split_once('\n') {
+                    self.emit(&s, "tool.output", json!({"call_id":call_id,"chunk":body,"replace":true}));
+                }
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
                 let payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
-                    "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms});
+                    "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms, "program_output":program});
                 self.emit(&s, kind, self.tool_progress(&s, &call_id, None, payload));
             }
             AgentEvent::ApprovalPending { id, .. } => {

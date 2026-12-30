@@ -31,6 +31,8 @@ pub enum AgentEvent {
     ToolOutput {
         call_id: String,
         chunk: String,
+        #[serde(default)]
+        stderr: bool,
     },
     ToolFinished {
         call_id: String,

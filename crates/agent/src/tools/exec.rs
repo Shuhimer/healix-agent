@@ -425,13 +425,18 @@ fn shell_with(a: &Value, c: &ToolCtx, waits: bool) -> Assessment {
     Assessment { commands, typed, script: Some(script.into()), ..x }
 }
 
+fn sanitized(raw: &str) -> String {
+    healix_core::redact::redact(&healix_core::text::strip_ansi(raw))
+}
+
 fn render(o: &ExecOutput) -> ToolOutput {
     let mut t = format!("[{}]\n", o.status_line());
     if !o.stdout.is_empty() {
         t.push_str(healix_core::text::strip_ansi(&o.stdout).trim_end());
         t.push('\n');
     }
-    if !o.stderr.trim().is_empty() {
+    let stderr_at = (!o.stderr.trim().is_empty()).then_some(t.len());
+    if stderr_at.is_some() {
         let _ = writeln!(t, "[stderr]\n{}", healix_core::text::strip_ansi(&o.stderr).trim_end());
     }
     if o.truncated {
@@ -440,7 +445,7 @@ fn render(o: &ExecOutput) -> ToolOutput {
     if o.background_killed {
         t.push_str("[background children were still attached and have been stopped; use process_start for long-running programs]\n");
     }
-    ToolOutput::external(t).error(!o.success())
+    ToolOutput { stderr_at, ..ToolOutput::external(t).error(!o.success()) }
 }
 
 fn prepare(a: &Value, c: &ToolCtx, mut spec: ExecSpec) -> Result<ExecSpec> {
@@ -466,18 +471,56 @@ fn with_note(c: &ToolCtx, mut o: ToolOutput, failed: bool) -> ToolOutput {
     o
 }
 
+/// Never redact an arbitrary read in isolation. The reader stops forwarding
+/// on overflow, so bytes in this buffer are contiguous and from just one pipe.
+const LIVE_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Live {
+    pending: String,
+    bytes: usize,
+}
+
+impl Live {
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        self.bytes += chunk.len();
+        let offset = self.pending.len();
+        self.pending.push_str(chunk);
+        let end = offset + chunk.rfind(['\n', '\r'])? + 1;
+        let ready = sanitized(&self.pending.drain(..end).collect::<String>());
+        // A private key may span many lines. Leave it to final redaction.
+        if ready.contains("-----BEGIN ") {
+            self.bytes = LIVE_LIMIT;
+            return None;
+        }
+        Some(ready)
+    }
+}
+
 /// Run while forwarding output to the interface.
 pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-    let (ui, id) = (c.ui.clone(), c.call_id.clone());
-    let fwd = tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            let chunk = healix_core::redact::redact(&healix_core::text::strip_ansi(&chunk));
-            ui.event(crate::ui::AgentEvent::ToolOutput { call_id: id.clone(), chunk });
-        }
-    });
-    let out = spec.run_streaming(&c.cancel, Some(tx)).await?;
-    let _ = fwd.await;
+    let (stdout, out) = tokio::sync::mpsc::channel(64);
+    let (stderr, err) = tokio::sync::mpsc::channel(64);
+    let forward = |mut rx: tokio::sync::mpsc::Receiver<String>, stderr| {
+        let (ui, id) = (c.ui.clone(), c.call_id.clone());
+        tokio::spawn(async move {
+            let mut live = Live::default();
+            while let Some(chunk) = rx.recv().await {
+                if let Some(chunk) = live.push(&chunk) {
+                    ui.event(crate::ui::AgentEvent::ToolOutput { call_id: id.clone(), chunk, stderr });
+                }
+                if live.bytes >= LIVE_LIMIT {
+                    break;
+                }
+            }
+            // An unterminated line may be a partial secret if the receiver
+            // fell behind. Only the authoritative final capture can show it.
+        })
+    };
+    let (a, b) = (forward(out, false), forward(err, true));
+    let out = spec.run_with_streams(&c.cancel, Some(stdout), Some(stderr)).await;
+    let _ = tokio::join!(a, b);
+    let out = out?;
     Ok(with_note(c, render(&out), !out.success()))
 }
 
@@ -634,4 +677,40 @@ pub fn tools() -> Vec<Tool> {
             Ok(with_note(&c, ToolOutput::external(format!("[{status}]\n{}", o.text)).error(failed), failed))
         }),
     ]
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn pipe_boundaries_never_split_a_token() {
+        let token = "sk-testfakecredentials123456789";
+        for i in 0..=token.len() {
+            let mut live = Live::default();
+            assert!(live.push(&token[..i]).is_none());
+            assert_eq!(live.push(&format!("{}\n", &token[i..])).unwrap(), "[REDACTED]\n");
+        }
+    }
+
+    #[test]
+    fn both_streams_survive_preview_and_model_limits() {
+        for len in [65535, 65536, 65537, 2 * 1024 * 1024] {
+            let o = ExecOutput {
+                stdout: format!("{}출력끝", "x".repeat(len)),
+                stderr: format!("{}오류끝", "y".repeat(len)),
+                exit_code: Some(7),
+                ..Default::default()
+            };
+            let result = render(&o);
+            for max in [6000, 32000] {
+                let (text, _) = result.program_preview(max);
+                for marker in ["출력끝", "오류끝", "exit 7"] {
+                    assert_eq!(text.matches(marker).count(), 1);
+                }
+                assert_eq!(text.matches("bytes omitted").count(), 2);
+            }
+            assert!(result.text.len() > 2 * len);
+        }
+    }
 }
