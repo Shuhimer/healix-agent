@@ -116,6 +116,7 @@ struct Chat<'a> {
     seen: Printer,
     /// The latest event that was shown.
     seq: i64,
+    summary_seq: i64,
     /// Whether the last line that was printed is empty.
     blank: bool,
     /// The latest thing printed was a result of one line.
@@ -258,6 +259,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         running: None,
         seen: Printer::live(columns()).speaking(app.lang),
         seq: snap["seq"].as_i64().unwrap_or(0),
+        summary_seq: snap["seq"].as_i64().unwrap_or(0),
         blank: false,
         small: false,
         pastes: vec![],
@@ -541,7 +543,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 // An answer for what was typed before is of no use any more.
                 Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
                 Some(Msg::HistoryWarning) => c.print(yellow(&c.t("chat.history_write"))),
-                Some(Msg::Refresh(v)) => c.info = v,
+                Some(Msg::Refresh(v)) => c.refresh_session(&v, None),
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Clipboard(word, r)) => {
                     c.clipboard_read(word, r);

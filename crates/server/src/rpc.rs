@@ -1813,8 +1813,18 @@ impl Server {
             self.end_planning(&i.id, edits)?;
             self.close_plan(&i.id);
         }
-        self.changed(&i.id, "session.updated")?;
-        self.summary(&self.rt.sessions.get(&i.id)?)
+        self.updated_summary(&i.id)
+    }
+
+    /// Match the reply to the exact snapshot published on the independent event feed.
+    fn updated_summary(&self, id: &str) -> Result<Value> {
+        let info = self.rt.sessions.get(id)?;
+        let mut summary = self.summary(&info)?;
+        if info.kind != "subagent" {
+            let seq = self.hub.emit(id, None, "session.updated", summary.clone());
+            summary["session_seq"] = json!(seq);
+        }
+        Ok(summary)
     }
 
     fn clients(&self, session: &str) -> Vec<Value> {
