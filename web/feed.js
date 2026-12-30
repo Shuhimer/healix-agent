@@ -1,5 +1,15 @@
 // One pane's bounded event window. The caller handles sequence validation,
 // connection state and rendering. No DOM or socket is needed to replay rows.
+function appendPipe(pipe, chunk) {
+  let text = pipe.text;
+  for (const c of chunk) {
+    if (pipe.cr && c !== "\n" && c !== "\r") text = text.slice(0, text.lastIndexOf("\n") + 1);
+    pipe.cr = c === "\r";
+    if (!pipe.cr) text += c;
+  }
+  pipe.text = text.slice(-64000);
+}
+
 export function timeline({ t, budget, evict = () => {} }) {
   const records = [];
   const tools = new Map();
@@ -54,7 +64,17 @@ export function timeline({ t, budget, evict = () => {} }) {
       case "tool.completed":
       case "tool.failed": {
         const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, text: "" });
-        item.text = (item.text + (p.chunk || "")).slice(-64000) || p.preview || p.brief || "";
+        if (p.replace || p.program_output) {
+          item.text = p.replace ? p.chunk : p.preview;
+          delete item.pipes;
+        } else if (typeof p.stderr === "boolean") {
+          item.pipes ??= [{ text: "" }, { text: "" }];
+          appendPipe(item.pipes[Number(p.stderr)], p.chunk);
+          const [out, err] = item.pipes;
+          item.text = out.text + (out.text && err.text && !out.text.endsWith("\n") ? "\n" : "") + err.text;
+        } else {
+          item.text = (item.text + (p.chunk || "")).slice(-64000) || p.preview || p.brief || "";
+        }
         item.done = kind !== "tool.output";
         item.failed = kind === "tool.failed";
         item.diff = p.diff;

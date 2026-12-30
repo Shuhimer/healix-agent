@@ -37,7 +37,7 @@ pub struct Printer {
     /// The end of a task that was told before it could be stored. It comes
     /// again then.
     told: Option<(Value, Value)>,
-    output: HashMap<String, (String, usize)>,
+    output: HashMap<String, (text::Progress, usize)>,
 }
 /// Results that are kept to be shown on request.
 const FULL: usize = 30;
@@ -115,14 +115,26 @@ impl Printer {
             }
             "tool.output" => {
                 if let Some(c) = self.calls.iter_mut().find(|c| p["call_id"] == c.id.as_str()) {
-                    c.push(p["chunk"].as_str().unwrap_or(""));
+                    let chunk = p["chunk"].as_str().unwrap_or("");
+                    if p["replace"] == true {
+                        // The next completion carries this same snapshot.
+                        return None;
+                    }
+                    if p["stderr"] == true {
+                        c.push_pipe(chunk, true);
+                    } else {
+                        c.push(chunk);
+                    }
                 }
-                if self.live {
+                // A plain text transcript cannot overwrite a live prefix.
+                // Print the final program snapshot once on completion.
+                if self.live || p["stderr"].is_boolean() || p["replace"] == true {
                     return None;
                 }
                 let id = p["call_id"].as_str().unwrap_or("").to_string();
                 let (rest, shown) = self.output.entry(id).or_default();
-                rest.push_str(&s("chunk"));
+                rest.push(&text::strip_ansi(p["chunk"].as_str().unwrap_or("")));
+                let rest = &mut rest.text;
                 let mut out = vec![];
                 while let Some(i) = rest.find('\n') {
                     let l: String = rest.drain(..=i).collect();
@@ -156,7 +168,7 @@ impl Printer {
                         self.full.remove(whole.unwrap_or(0));
                     }
                 }
-                if self.live || p["diff"] == true {
+                if self.live || p["diff"] == true || p["program_output"] == true {
                     return Some(block.source());
                 }
                 let ms = p["duration_ms"].as_u64().unwrap_or(0);
@@ -301,12 +313,19 @@ impl Printer {
                 let (head, body) = t.split_once('\n').unwrap_or((&t, ""));
                 let l: Vec<&str> = body.trim_end().lines().collect();
                 let mut out = format!("{} {}", cyan("!"), bold(&s("command")));
-                for l in l.iter().take(SHELL_LINES) {
-                    out.push_str(&format!("\n{l}"));
-                }
-                if l.len() > SHELL_LINES {
-                    let more = [("n", &*(l.len() - SHELL_LINES).to_string())];
-                    out.push_str(&dim(&format!("\n{}", self.lang.tf("chat.note.more_output", &more))));
+                let split = l.iter().position(|line| *line == "[stderr]").unwrap_or(l.len());
+                let limit = if split == l.len() { SHELL_LINES } else { SHELL_LINES / 2 };
+                for pipe in [&l[..split], &l[split..]] {
+                    let omitted = pipe.len().saturating_sub(limit);
+                    for (i, line) in pipe.iter().enumerate() {
+                        if omitted > 0 && i == limit / 2 {
+                            let more = [("n", &*omitted.to_string())];
+                            out.push_str(&dim(&format!("\n{}", self.lang.tf("chat.note.more_output", &more))));
+                        }
+                        if !(limit / 2..limit / 2 + omitted).contains(&i) {
+                            out.push_str(&format!("\n{line}"));
+                        }
+                    }
                 }
                 if p["ok"] != true || l.is_empty() {
                     out.push_str(&format!("\n{}", dim(head)));
@@ -386,6 +405,38 @@ mod tests {
             e.seq = 0;
             e.payload = json!({"id":"one","state":"completed","pending_save":true});
             assert!(p.event(&e).unwrap().contains(&lang.t("progress.pending_save")));
+        }
+    }
+
+    #[test]
+    fn program_output_once_in_live_and_plain_transcripts() {
+        for mut printer in [Printer::live(80), Printer::default()] {
+            let mut shown = String::new();
+            let mut push = |kind: &str, mut payload: Value| {
+                payload["call_id"] = json!("p");
+                let e = Event {
+                    seq: 1,
+                    at: String::new(),
+                    kind: kind.into(),
+                    session: String::new(),
+                    task: None,
+                    payload,
+                    v: 1,
+                };
+                shown.push_str(&printer.event(&e).unwrap_or_default());
+            };
+            push("tool.started", json!({"tool":"shell","summary":"build"}));
+            push("tool.output", json!({"stderr":false,"chunk":"0%\r25%\r"}));
+            push("tool.output", json!({"stderr":true,"chunk":"오류\n"}));
+            push("tool.output", json!({"replace":true,"chunk":"50%\n[stderr]\n오류"}));
+            push(
+                "tool.failed",
+                json!({"tool":"shell","program_output":true,"preview":"[exit 7]\n50%\n[stderr]\n오류"}),
+            );
+            for marker in ["50%", "오류", "exit 7"] {
+                assert_eq!(shown.matches(marker).count(), 1, "{shown}");
+            }
+            assert!(!shown.contains("25%"));
         }
     }
 

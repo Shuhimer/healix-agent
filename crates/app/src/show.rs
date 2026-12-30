@@ -49,7 +49,8 @@ pub struct Call {
     pub id: String,
     tool: String,
     summary: String,
-    output: String,
+    output: text::Progress,
+    stderr: text::Progress,
 }
 impl Call {
     pub fn new(p: &Value) -> Self {
@@ -58,20 +59,26 @@ impl Call {
             id: p["call_id"].as_str().unwrap_or("").into(),
             tool: s("tool"),
             summary: s("summary"),
-            output: String::new(),
+            output: Default::default(),
+            stderr: Default::default(),
         }
     }
     pub fn push(&mut self, chunk: &str) {
-        self.output.push_str(&clean(chunk));
-        if self.output.len() > KEEP {
-            self.output = text::truncate_middle(&self.output, KEEP * 3 / 4).0;
+        self.push_pipe(chunk, false);
+    }
+    pub fn push_pipe(&mut self, chunk: &str, stderr: bool) {
+        let pipe = if stderr { &mut self.stderr } else { &mut self.output };
+        pipe.push(&text::strip_ansi(chunk));
+        if pipe.text.len() > KEEP {
+            pipe.text = text::truncate_middle(&pipe.text, KEEP * 3 / 4).0;
         }
     }
     /// While it runs: the call and the latest lines of its output.
     pub fn live(&self, width: usize) -> String {
         let mut out = text::fit(&text::strip_ansi(&head(&self.tool, &self.summary)), width.saturating_sub(2));
         out.insert_str(0, &format!("{} ", cyan("●")));
-        let lines: Vec<&str> = self.output.lines().filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<&str> =
+            self.output.text.lines().chain(self.stderr.text.lines()).filter(|l| !l.trim().is_empty()).collect();
         for l in &lines[lines.len().saturating_sub(3)..] {
             out.push_str(&format!("\n{}", dim(&text::fit(&format!("  │ {l}"), width))));
         }
@@ -158,7 +165,11 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     } else if program {
         // The first line tells how it ended.
         let (end, rest) = preview.split_once('\n').unwrap_or((&preview, ""));
-        let output = call.map(|c| c.output.trim_end()).filter(|o| !o.is_empty()).unwrap_or(rest.trim_end());
+        let output = if p["program_output"] == true {
+            rest.trim_end()
+        } else {
+            call.map(|c| c.output.text.trim_end()).filter(|o| !o.is_empty()).unwrap_or(rest.trim_end())
+        };
         let mut v: Vec<String> = output.lines().map(dim).collect();
         if !ok {
             v.push(red(end));
@@ -188,6 +199,20 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
         cut |= total > 0;
     } else if all.len() <= from + to + 1 && total <= all.len() {
         lines.extend(all.iter().map(fit));
+    } else if program && let Some(i) = all.iter().position(|line| text::strip_ansi(line) == "[stderr]") {
+        // A large stderr must not push the last stdout line out of the view.
+        for part in [&all[..i], &all[i..]] {
+            let (head, tail) = (2, 3);
+            if part.len() <= head + tail + 1 {
+                lines.extend(part.iter().map(fit));
+                continue;
+            }
+            lines.extend(part[..head].iter().map(fit));
+            let n = (part.len() - head - tail).to_string();
+            lines.push((dim(&lang.tf("chat.more_lines", &[("n", &n)])), false));
+            lines.extend(part[part.len() - tail..].iter().map(fit));
+            cut = true;
+        }
     } else {
         lines.extend(all.iter().take(from).map(fit));
         lines.push((dim(&lang.tf("chat.more_lines", &[("n", &total.saturating_sub(from + to).to_string())])), false));
@@ -329,6 +354,23 @@ mod tests {
         let b = super::finished(c, asked, p, ok, l);
         let full = b.full.shortened(w).then(|| b.full.text.clone());
         Seen { small: b.small, full, text: b.source().at(w) }
+    }
+
+    #[test]
+    fn program_output_keeps_both_ends_once() {
+        let mut c = call("shell", "build");
+        c.push("0%\r25%\r");
+        c.push_pipe("경고\r", true);
+        c.push("50%\r");
+        c.push("\n상태\r");
+        assert!(c.live(80).contains("경고"));
+        assert!(c.live(80).contains("50%") && !c.live(80).contains("25%"));
+        let preview = format!("[exit 7]\n50%\n{}결과\n[stderr]\n{}오류", "x\n".repeat(100), "y\n".repeat(100));
+        let p = json!({"tool":"shell","preview":preview,"program_output":true});
+        let b = finished(Some(&c), None, &p, false, 80, Lang::En);
+        for marker in ["결과", "오류", "exit 7"] {
+            assert_eq!(b.text.matches(marker).count(), 1, "{}", b.text);
+        }
     }
 
     #[test]
