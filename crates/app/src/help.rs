@@ -164,8 +164,13 @@ pub fn refusal(e: &clap::Error) -> Option<String> {
         out.push_str(&format!("\n  {}", view::tf("err.cli.similar", &[("name", &s)])));
     }
     if let Some(ContextValue::StyledStr(u)) = e.get(ContextKind::Usage) {
-        let u = u.to_string();
-        out.push_str(&format!("\n\n{}: {}", view::t("said.usage"), u.trim_start_matches("Usage:").trim()));
+        let u = u.to_string().replace("[OPTIONS]", &format!("[{}]", view::t("said.options")));
+        // Keep literal command names distinct from translated placeholders.
+        let usage = u.trim_start_matches("Usage:").trim();
+        let end = usage.find(['[', '<']).into_iter().chain(usage.find(" -")).min().unwrap_or(usage.len());
+        let command = usage[..end].trim_end();
+        let rest = &usage[command.len()..];
+        out.push_str(&format!("\n\n{}: `{command}`{rest}", view::t("said.usage")));
     }
     Some(out)
 }
