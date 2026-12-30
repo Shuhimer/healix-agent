@@ -1,0 +1,175 @@
+//! Session control, participation in ongoing work and approval resolution.
+use super::Conn;
+use crate::server::{AttachMode, Lease, Server, lock};
+use anyhow::{Context, Result, bail};
+use healix_client::proto::{RpcError, code};
+use healix_core::i18n::Said;
+use serde_json::{Value, json};
+
+impl Server {
+    /// Refuse input for a session that somebody else controls.
+    pub(super) fn check_control(&self, conn: &Conn, session: &str) -> Result<()> {
+        let mode = lock(&self.conns).get(&conn.no).and_then(|c| c.attached.get(session).copied());
+        if matches!(mode, Some(AttachMode::ReadOnly | AttachMode::Follow)) {
+            return Err(RpcError::said(code::DENIED, Said::new("e.this_client_only_watches_the_session_take")).into());
+        }
+        if let Some(l) = lock(&self.leases).get(session)
+            && l.client != conn.client
+        {
+            let mut e =
+                RpcError::said(code::CONTROLLED, Said::new("e.the_session_is_controlled_by").with("name", &l.name));
+            e.data["controller"] = json!(l.name);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    // An optional target binds a busy action to the task a controller saw.
+    // Existing callers that omit the field keep their session-wide behavior.
+    pub(super) fn busy_target(&self, conn: &Conn, session: &str, p: &Value) -> Result<()> {
+        self.check_control(conn, session)?;
+        let controls = lock(&self.leases)
+            .get(session)
+            .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none());
+        if !controls || !lock(&self.running).get(session).is_some_and(|r| p["expected_task"] == r.task) {
+            bail!(Said::new("e.busy_task_changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_control(&self, conn: &Conn, session: &str, force: bool) -> Result<bool> {
+        let previous = {
+            let mut l = lock(&self.leases);
+            match l.get(session) {
+                Some(x) if x.client == conn.client => return Ok(true),
+                // A client that vanished gets time to return, except when the
+                // same person continues elsewhere.
+                Some(x) if x.gone_since.is_some() && x.user == conn.user => {}
+                Some(_) if !force => return Ok(false),
+                _ => {}
+            }
+            if let Some(old) = l.get_mut(session) {
+                self.clear_auto(session, old);
+            }
+            let mine = Lease {
+                consent: Default::default(),
+                client: conn.client.clone(),
+                name: conn.name.clone(),
+                user: conn.user.clone(),
+                gone_since: None,
+            };
+            l.insert(session.into(), mine).map(|l| l.name)
+        };
+        let reason = previous.as_ref().map(|p| format!("taken over from {p}"));
+        self.hub.emit(
+            session,
+            None,
+            "client.control",
+            json!({"controller": conn.name, "client": conn.client, "reason": reason}),
+        );
+        Ok(true)
+    }
+
+    pub(super) fn release(&self, conn: &Conn, session: &str) {
+        let held = {
+            let mut l = lock(&self.leases);
+            let held = l.get(session).is_some_and(|l| l.client == conn.client);
+            if held && let Some(mut prev) = l.remove(session) {
+                self.clear_auto(session, &mut prev);
+            }
+            held
+        };
+        if held {
+            self.hub.emit(session, None, "client.control", json!({"controller": null, "reason": "released"}));
+        }
+    }
+
+    // ---- approvals ----
+
+    pub fn approval(&self, id: &str) -> Result<Value> {
+        let _ = self.rt.db.approval_status(id);
+        let r = self.rt.db.row("SELECT * FROM approvals WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)", [id])?;
+        Ok(self.approval_json(r.with_context(|| Said::new("e.no_approval").with("id", format!("{:?}", id)))?))
+    }
+    fn approval_json(&self, mut a: Value) -> Value {
+        // A subagent's request belongs to the session that started it.
+        let mut root = a["session_id"].as_str().unwrap_or("").to_string();
+        for _ in 0..8 {
+            match self.rt.sessions.get(&root) {
+                Ok(s) if s.kind == "subagent" => root = s.parent_id.unwrap_or_default(),
+                _ => break,
+            }
+        }
+        let s = self.rt.sessions.get(&root).ok();
+        a["session"] = json!(root);
+        a["session_name"] = json!(s.as_ref().map(|s| s.label()));
+        a["server_id"] = json!(self.server_id);
+        a["hostname"] = json!(self.rt.host.hostname);
+        a
+    }
+    pub fn approvals(&self, pending: bool) -> Result<Vec<Value>> {
+        let _ = self.rt.db.approval_status("");
+        let rows = self.rt.db.rows(
+            "SELECT * FROM approvals WHERE status='pending' OR NOT ?1 ORDER BY status='pending' DESC, requested_at DESC LIMIT 500",
+            [pending],
+        )?;
+        Ok(rows.into_iter().map(|a| self.approval_json(a)).collect())
+    }
+
+    pub(super) fn resolve_approval(&self, conn: &Conn, p: &Value) -> Result<Value> {
+        let a = self.approval(p["id"].as_str().unwrap_or(""))?;
+        let id = a["id"].as_str().unwrap_or_default();
+        // The decision is about the operation that was shown, not about an id.
+        if p["fingerprint"] != a["fingerprint"] {
+            bail!(Said::new("e.the_approval_does_not_describe_the_operation"));
+        }
+        if a["status"] != "pending" {
+            bail!(Said::new("e.this_request_is_already").with("state", a["status"].as_str().unwrap_or("closed")));
+        }
+        let yes = match p["decision"].as_str() {
+            Some("approve") => true,
+            Some("deny") => false,
+            _ => bail!(Said::new("e.decision_must_be_approve_or_deny")),
+        };
+        // A client without a person can only refuse.
+        let nobody = p["nobody"] == true;
+        if yes && nobody {
+            bail!(Said::new("e.nobody_is_there_to_approve"));
+        }
+        let done = if yes && p["grant"].is_object() {
+            self.grant_from_approval(&a, &p["grant"], &conn.user)?
+        } else if yes && p["remember"] == true {
+            if a["context"]["rememberable"] != true {
+                bail!(Said::new("e.this_action_can_only_be_approved_once"));
+            }
+            self.rt.db.approve_for_session(id, &conn.user)?
+        } else if nobody {
+            self.rt.db.tx(|c| {
+                let done = healix_storage::decide_in(c, id, "denied", &conn.user)?;
+                if done {
+                    let sql = "UPDATE approvals SET context=json_set(context,'$.nobody',json('true')) WHERE id=?1";
+                    c.execute(sql, [id])?;
+                }
+                Ok(done)
+            })?
+        } else {
+            self.rt.db.decide_approval(id, yes, &conn.user)?
+        };
+        if !done {
+            bail!(Said::new("e.this_request_is_no_longer_pending"));
+        }
+        let mut a = self.resolved_approval(id)?;
+        if yes
+            && p["suggest_rule"] == true
+            && p["remember"] != true
+            && !p["grant"].is_object()
+            && let Ok(Some(rule)) = self.offer_rule(&a, &conn.user)
+        {
+            a["suggestion"] = json!(rule);
+        }
+        if yes && p["grant"].is_object() {
+            self.settle_waiting(&conn.user)?;
+        }
+        Ok(a)
+    }
+}

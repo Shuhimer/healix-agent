@@ -51,12 +51,13 @@
 | 고치려는 것 | 시작할 곳 |
 | --- | --- |
 | 명령줄과 명령의 동작 | `crates/app/src/cli.rs`, `ops.rs`(세션), `local.rs`(이 컴퓨터의 설치) |
-| 터미널 대화 화면 | `crates/app/src/chat/mod.rs`, 기능별로 옆의 파일 하나씩 |
+| 터미널 대화 화면 | `crates/app/src/chat/mod.rs`, `events.rs`(실시간 이벤트, 재생, 놓친 작업 종료 확인) |
+| 웹 대화 기록 | `web/feed.js`(화면별 기록), `web/app.js`(표시와 연결) |
 | 첫 설정, 다른 에이전트의 설정 가져오기 | `crates/app/src/init.rs`, `import.rs`, `crates/core/src/foreign.rs` |
 | 대시보드 | `crates/tui/src/app.rs`(상태), `draw.rs`(그리기), `sync.rs`(호스트의 데이터) |
-| 프로토콜의 메서드와 호출 권한 | `crates/server/src/rpc.rs` |
-| 작업의 대기, 시작, 복구 | `crates/server/src/tasks.rs` |
-| 모델과 주고받는 루프 | `crates/agent/src/runtime.rs` |
+| 프로토콜의 메서드와 호출 권한 | `crates/server/src/rpc.rs`, `rpc/control.rs`(제어권과 승인), `rpc/subscribe.rs`(참여와 재생) |
+| 작업의 대기, 시작, 복구 | `crates/server/src/tasks.rs`, `tasks/events.rs`(작업 이벤트와 질문) |
+| 모델과 주고받는 루프 | `crates/agent/src/runtime.rs`, `runtime/calls.rs`(도구 일괄 실행과 사용자 셸 명령) |
 | 실행해도 되는지의 판단 | `crates/agent/src/policy.rs`, `command.rs`(명령 분석), `grants.rs`(사전 승인), `hooks.rs` |
 | 도구 | `crates/agent/src/tools`, `crates/ops/src/tools.rs` |
 | 모델에 보내는 내용 | `crates/agent/src/prompt.rs`, `context.rs` |

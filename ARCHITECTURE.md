@@ -53,12 +53,13 @@ Dependencies point downwards only: `app` → `tui`, `server` → `client`, `ops`
 | About | Start in |
 | --- | --- |
 | Command line, and what a command does | `crates/app/src/cli.rs`; `ops.rs` (sessions), `local.rs` (this installation) |
-| Conversation in the terminal | `crates/app/src/chat/mod.rs`, one file beside it for each part |
+| Conversation in the terminal | `crates/app/src/chat/mod.rs`, `events.rs` (live events, replay and missed task endings) |
+| Browser timeline | `web/feed.js` (rows per pane), `web/app.js` (rendering and connection) |
 | First setup, settings of other agents | `crates/app/src/init.rs`, `import.rs`; `crates/core/src/foreign.rs` |
 | Dashboard | `crates/tui/src/app.rs` (state), `draw.rs`, `sync.rs` (data of a host) |
-| Methods of the protocol, and who may call them | `crates/server/src/rpc.rs` |
-| Tasks: queue, start, recovery | `crates/server/src/tasks.rs` |
-| The loop with the model | `crates/agent/src/runtime.rs` |
+| Methods of the protocol, and who may call them | `crates/server/src/rpc.rs`, `rpc/control.rs` (control and approvals), `rpc/subscribe.rs` (attach and replay) |
+| Tasks: queue, start, recovery | `crates/server/src/tasks.rs`, `tasks/events.rs` (turn events and questions) |
+| The loop with the model | `crates/agent/src/runtime.rs`, `runtime/calls.rs` (tool batches and operator shell) |
 | Whether something may run | `crates/agent/src/policy.rs`, `command.rs` (what a command is), `grants.rs`, `hooks.rs` |
 | Tools | `crates/agent/src/tools`, `crates/ops/src/tools.rs` |
 | What the model is sent | `crates/agent/src/prompt.rs`, `context.rs` |
