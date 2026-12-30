@@ -272,7 +272,8 @@ impl Chat<'_> {
                         self.streamed.clear();
                         self.end_steps(p["state"] == "completed");
                         if p["state"] == "completed" {
-                            let mut summary = format!("─ {}", view::secs(elapsed.as_secs() as i64));
+                            let mut summary =
+                                format!("{} ({})", view::symbol("─", "-"), view::secs(elapsed.as_secs() as i64));
                             if let Some(n) = self.activity.count(id) {
                                 summary += &format!(" · {} {n}", self.t("activity.tools"));
                             }
