@@ -129,7 +129,7 @@ impl Chat<'_> {
                 self.partial.clear();
                 self.streamed.clear();
                 self.shown.close();
-                self.md = Markdown::new(self.seen.width);
+                self.md = Markdown::answer(self.seen.width);
             }
             "context.rewound" => {
                 let t = rewind::told(self.app, p);
@@ -155,6 +155,7 @@ impl Chat<'_> {
             "approval.requested" => {
                 self.off_list(&p["id"]);
                 if self.approvals.iter().all(|a| a["id"] != p["id"]) {
+                    self.terminal.notify(true, id);
                     self.approvals.push_back(p.clone());
                     if self.approvals.len() == 1 && self.mode == "interactive" {
                         self.stash();
@@ -226,6 +227,9 @@ impl Chat<'_> {
                 match (&self.running, active) {
                     (None, true) => self.running = Some((id.into(), Instant::now())),
                     (Some((r, _)), false) if r == id => {
+                        if p["state"] == "completed" {
+                            self.terminal.notify(false, id);
+                        }
                         self.running = None;
                         self.question = None;
                         if !self.partial.is_empty() {

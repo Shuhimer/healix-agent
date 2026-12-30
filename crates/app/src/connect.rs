@@ -104,6 +104,7 @@ impl App {
         };
         let lang = if global.json { healix_core::Lang::En } else { config.language.interface() };
         healix_core::i18n::set_screen(lang);
+        crate::view::appearance(config.ui.theme, config.ui.ascii);
         Ok(Self { global, paths, config: Arc::new(config), lang })
     }
 

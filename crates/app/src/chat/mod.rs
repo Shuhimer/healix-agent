@@ -21,6 +21,7 @@ mod slash;
 pub mod startup;
 pub mod statusline;
 mod steps;
+mod terminal;
 pub(crate) mod transcript;
 mod visit;
 
@@ -177,6 +178,7 @@ struct Chat<'a> {
     /// Servers of the project as they were shown, by name.
     proposed: Proposed,
     bar: StatusLine,
+    terminal: terminal::Terminal,
     steps: steps::Steps,
 }
 
@@ -257,7 +259,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         keys_shown: false,
         streamed: String::new(),
         partial: String::new(),
-        md: Markdown::new(columns()),
+        md: Markdown::answer(columns()),
         cancelling: None,
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
@@ -293,6 +295,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         shells: 0,
         proposed: Default::default(),
         bar: StatusLine::new(app),
+        terminal: terminal::Terminal::new(app, drafts.title),
         steps: Default::default(),
         id: id.clone(),
     };
@@ -337,6 +340,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let mut state = c.link.watch_state();
     let _raw = RawMode::enter()?;
     let mut keys = healix_tui::input::Input::default();
+    c.terminal.start();
     let mut screen = Screen::default();
     let mut settle = Settle::new(size());
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -349,12 +353,16 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         }
         c.offer_choice();
         c.offer_grants();
+        c.title();
         c.notice();
         let size = size();
         let (w, h) = size;
-        let label = c.label();
+        let width = screen::columns_for(w);
+        let mut label = c.label();
+        if text::width(&text::strip_ansi(&label)) + 2 > width {
+            label = if c.approvals.is_empty() { format!("{} ", view::prompt()) } else { "! ".into() };
+        }
         c.editor.indent = text::width(&text::strip_ansi(&label));
-        let width = usize::from(w.max(20)) - 1;
         c.set_width(width);
         c.editor.width = width;
         if settle.is_quiet(size, Instant::now()) {
@@ -435,6 +443,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     }
                     c.menu = None;
                 }
+                Some(Ok(Term::FocusGained)) => c.terminal.focus(true),
+                Some(Ok(Term::FocusLost)) => c.terminal.focus(false),
                 Some(Ok(Term::Resize(..))) => settle.changed(Instant::now()),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Outcome::Ended(e.to_string()),
@@ -556,6 +566,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     let (text, over) = c.output(size.0, settle.other);
     screen.paint(text.as_deref(), None, size, over)?;
     drafts.shown = std::mem::take(&mut c.shown);
+    drafts.title = Some(c.terminal.title);
     c.bar.stop().await;
     c.stop_reading();
     let mut draft = c.put_down();
@@ -588,16 +599,31 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
 
 /// Columns for text of this terminal.
 fn columns() -> usize {
-    view::width() - 1
+    screen::columns_for(size().0)
 }
 fn size() -> (u16, u16) {
     crossterm::terminal::size().unwrap_or((80, 24))
 }
 
 fn keys_text(lang: healix_core::Lang, width: usize) -> String {
-    const KEYS: [&str; 15] = [
-        "slash", "newline", "esc", "mode", "expand", "steps", "past", "history", "editor", "picture", "shell",
-        "cancel", "leave", "chord", "redraw",
+    const KEYS: [&str; 17] = [
+        "slash",
+        "newline",
+        "esc",
+        "mode",
+        "expand",
+        "steps",
+        "past",
+        "history",
+        "editor",
+        "picture",
+        "shell",
+        "cancel",
+        "leave",
+        "chord",
+        "revoke",
+        "shift_enter",
+        "redraw",
     ];
     let rows: Vec<String> = KEYS.iter().map(|k| lang.t(&format!("chat.key.{k}"))).collect();
     let rows: Vec<(&str, &str)> = rows.iter().map(|r| r.split_once('|').unwrap_or((r, ""))).collect();
@@ -638,7 +664,15 @@ impl Chat<'_> {
         }
         let mut out = vec![];
         if !self.partial.is_empty() {
-            out.push(self.md.unfinished(&self.partial));
+            // The full line remains in the stream for scrollback. Bound
+            // repeated work on a growing, unbroken line to the live area.
+            let visible = width.saturating_mul(height).saturating_mul(4).max(1024);
+            if self.partial.len() > visible {
+                let start = self.partial.ceil_char_boundary(self.partial.len() - visible);
+                out.push(format!("{}{}", view::symbol("…", "..."), &self.partial[start..]));
+            } else {
+                out.push(self.md.unfinished(&self.partial));
+            }
         }
         let calls = &self.seen.calls;
         if !calls.is_empty() {
@@ -705,7 +739,7 @@ impl Chat<'_> {
         if let Some(t) = self.md.finish() {
             self.put(t);
         }
-        self.md = Markdown::new(self.seen.width);
+        self.md = Markdown::answer(self.seen.width);
     }
     fn set_width(&mut self, width: usize) {
         (self.seen.width, self.md.width) = (width, width);
@@ -717,7 +751,7 @@ impl Chat<'_> {
         let before = self.shown.cols.replace(cols);
         let again = std::mem::take(&mut self.again);
         if !self.shown.off && (again || moved || before.is_some_and(|b| b != cols)) {
-            let width = usize::from(cols.max(20)) - 1;
+            let width = screen::columns_for(cols);
             self.set_width(width);
             return (self.shown.at(width, cols.into(), self.app.lang), Over::All);
         }
@@ -874,7 +908,18 @@ impl Chat<'_> {
             let key = format!("chat.doing.{doing}");
             // An activity that this version does not know has no text.
             let name = Some(self.t(&key)).filter(|t| *t != key).unwrap_or_else(|| view::clean(doing).replace('_', " "));
-            let mut out = cyan(&format!("{} {name}…", SPIN[frame]));
+            let ui = &self.app.config.ui;
+            if ui.screen_reader {
+                return name;
+            }
+            let marker = if ui.reduce_motion || !self.approvals.is_empty() || self.question.is_some() {
+                view::symbol("▸", ">")
+            } else if ui.ascii {
+                ["-", "/", "|", "\\"][frame]
+            } else {
+                SPIN[frame]
+            };
+            let mut out = cyan(&format!("{marker} {name}{}", view::symbol("…", "...")));
             let took = view::secs(since.elapsed().as_secs() as i64);
             out.push_str(&dim(&if self.mode == "interactive" {
                 format!(" ({took} · {})", self.t("chat.interrupt_hint"))
@@ -919,14 +964,14 @@ impl Chat<'_> {
             return dim("(ro) ");
         }
         if !self.approvals.is_empty() {
-            return yellow(&self.t("chat.approve_prompt"));
+            return bold(&format!("{} {}", view::symbol("▌", "!"), self.t("chat.approve_prompt")));
         }
         if self.question.is_some() {
             return yellow(&self.t("chat.answer_prompt"));
         }
         match environment(self.app, &self.kind) {
-            Some(e) if e == "PRODUCTION" => format!("{} {} ", red(&place(&self.kind)), cyan("›")),
-            _ => format!("{} ", cyan("›")),
+            Some(e) if e == "PRODUCTION" => format!("{} {} ", red(&place(&self.kind)), view::prompt()),
+            _ => format!("{} ", view::prompt()),
         }
     }
 
@@ -1243,7 +1288,7 @@ impl Chat<'_> {
         let (method, p) = match (&r, self.approvals.front(), &self.question) {
             (Reply::Answer(text), _, Some(q)) => {
                 let p = json!({"session": self.id, "question": q["id"], "text": text});
-                let line = format!("  {} {}", cyan("›"), view::clean(text));
+                let line = format!("  {} {}", view::prompt(), view::clean(text));
                 self.print(line);
                 ("question.answer", p)
             }
@@ -1488,7 +1533,7 @@ impl Chat<'_> {
             let picked =
                 s.parse::<usize>().ok().and_then(|n| q["options"].get(n.checked_sub(1)?)).and_then(Value::as_str);
             let text = picked.map_or(s.clone(), String::from);
-            self.print(format!("  {} {}", cyan("›"), text));
+            self.print(format!("  {} {}", view::prompt(), text));
             self.call("question.answer", json!({"session": self.id, "question": q["id"], "text": text}), |_| None);
             return None;
         }

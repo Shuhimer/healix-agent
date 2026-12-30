@@ -25,6 +25,9 @@ pub fn whole(t: &str, width: usize) -> String {
 pub struct Markdown {
     pub width: usize,
     whole: bool,
+    /// Only conversation answers receive a marker and a code gutter.
+    answer: bool,
+    first: bool,
     /// The marks that opened a block of code, and whether it is a diff.
     code: Option<(String, bool)>,
     /// Rows of a table whose end is not yet known.
@@ -35,6 +38,16 @@ impl Markdown {
     pub fn new(width: usize) -> Self {
         Self { width, ..Default::default() }
     }
+    pub fn answer(width: usize) -> Self {
+        Self { answer: true, first: true, ..Self::new(width) }
+    }
+    fn marked(&mut self, line: String) -> String {
+        if !self.first || line.is_empty() {
+            return line;
+        }
+        self.first = false;
+        format!("{} {line}", crate::view::symbol("●", "*"))
+    }
     /// `None` if there is nothing to show yet.
     pub fn line(&mut self, l: &str) -> Option<String> {
         let trimmed = l.trim_start();
@@ -43,7 +56,12 @@ impl Markdown {
             return None;
         }
         let before = self.finish();
-        let this = self.plain(l);
+        let width = self.width;
+        if self.first && width > 0 {
+            self.width = width.saturating_sub(2).max(1);
+        }
+        let this = self.plain(l).map(|s| self.marked(s));
+        self.width = width;
         match (before, this) {
             (Some(b), Some(t)) => Some(format!("{b}\n{t}")),
             (b, t) => b.or(t),
@@ -52,7 +70,10 @@ impl Markdown {
     /// What was held back.
     pub fn finish(&mut self) -> Option<String> {
         let rows = std::mem::take(&mut self.table);
-        (!rows.is_empty()).then(|| table(&rows, self.width, self.whole))
+        (!rows.is_empty()).then(|| {
+            let width = if self.first && self.width > 0 { self.width.saturating_sub(2).max(1) } else { self.width };
+            self.marked(table(&rows, width, self.whole))
+        })
     }
     /// Whether something is held back.
     pub fn waits(&self) -> bool {
@@ -61,7 +82,7 @@ impl Markdown {
     /// How a line that is still being written looks so far.
     pub fn unfinished(&self, l: &str) -> String {
         if self.code.is_none() && l.trim_start().starts_with(['|', '`']) {
-            return l.into();
+            return if self.first { format!("{} {l}", crate::view::symbol("●", "*")) } else { l.into() };
         }
         let mut m = Self { table: vec![], ..self.clone() };
         m.line(l).unwrap_or_default()
@@ -76,15 +97,24 @@ impl Markdown {
                 return None;
             }
             Some((_, diff)) => {
-                return Some(match l.as_bytes().first() {
+                let line = match l.as_bytes().first() {
                     Some(b'+') if *diff => green(l),
                     Some(b'-') if *diff => red(l),
                     _ => cyan(l),
+                };
+                return Some(if self.answer {
+                    format!("{} {line}", dim(crate::view::symbol("│", "|")))
+                } else {
+                    line
                 });
             }
             None if marks.len() >= 3 && !trimmed[marks.len()..].contains('`') => {
                 let info = trimmed[marks.len()..].trim();
                 self.code = Some((marks, matches!(info, "diff" | "patch")));
+                if self.answer && !info.is_empty() {
+                    let lang = info.split_whitespace().next().unwrap_or_default();
+                    return Some(format!("{} {}", dim(crate::view::symbol("╭", "+")), bold(&text::fit(lang, 32))));
+                }
                 return (self.whole && !info.is_empty()).then(|| wrap(&dim(trimmed.trim_end()), self.width, 0));
             }
             None => {}
@@ -373,6 +403,16 @@ pub fn wrap(s: &str, width: usize, hang: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_code_and_diff_keep_their_language_and_signs() {
+        let mut m = Markdown::answer(40);
+        assert_eq!(m.line("```diff").unwrap(), "● ╭ diff");
+        assert_eq!(m.line("- old").unwrap(), "│ - old");
+        assert_eq!(m.line("+ new").unwrap(), "│ + new");
+        assert!(m.line("```").is_none());
+        assert_eq!(m.line("done").unwrap(), "done");
+    }
 
     #[test]
     fn marks_become_text() {

@@ -97,6 +97,7 @@ pub enum Edit {
 pub struct Drafts {
     of: HashMap<String, Draft>,
     pub(super) shown: Transcript,
+    pub(super) title: Option<bool>,
 }
 impl Drafts {
     pub fn new() -> Self {

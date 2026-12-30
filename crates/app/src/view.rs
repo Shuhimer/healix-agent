@@ -1,22 +1,50 @@
 //! Text output: tables, details, relative times. Everything that came from a
 //! server is stripped of terminal control sequences first.
 use crate::markdown::cell_lines;
+use healix_core::config::Theme;
 use healix_core::i18n::Said;
 pub use healix_core::i18n::screen;
 use healix_core::{Lang, brand, parse_time, text};
 use serde_json::Value;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+static THEME: AtomicU8 = AtomicU8::new(Theme::Auto as u8);
+static ASCII: AtomicBool = AtomicBool::new(false);
+
+pub fn appearance(theme: Theme, ascii: bool) {
+    THEME.store(theme.resolved(&std::env::var("COLORFGBG").unwrap_or_default()) as u8, Ordering::Relaxed);
+    ASCII.store(ascii, Ordering::Relaxed);
+}
+
+/// Only interface decorations use this. Never rewrite a person's text.
+pub fn symbol(unicode: &'static str, ascii: &'static str) -> &'static str {
+    if ASCII.load(Ordering::Relaxed) { ascii } else { unicode }
+}
+
+pub fn prompt() -> String {
+    bold(symbol("›", ">"))
+}
 
 static COLOR: AtomicBool = AtomicBool::new(false);
 pub fn set_color(on: bool) {
     COLOR.store(on, Ordering::Relaxed);
 }
 pub fn color() -> bool {
-    COLOR.load(Ordering::Relaxed)
+    COLOR.load(Ordering::Relaxed) && THEME.load(Ordering::Relaxed) != Theme::Mono as u8
 }
 
 pub fn paint(code: &str, s: &str) -> String {
+    let theme = THEME.load(Ordering::Relaxed);
+    let code = match code {
+        "36" if theme == Theme::Light as u8 => "34",
+        "33" if theme == Theme::Light as u8 => "35",
+        "36" if theme == Theme::Dark as u8 => "96",
+        "33" if theme == Theme::Dark as u8 => "93",
+        "31" if theme == Theme::Dark as u8 => "91",
+        "32" if theme == Theme::Dark as u8 => "92",
+        _ => code,
+    };
     if color() && !s.is_empty() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.into() }
 }
 pub fn dim(s: &str) -> String {

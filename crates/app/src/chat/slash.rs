@@ -27,6 +27,8 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/permissions [LEVEL]", "chat.help.permissions"),
     ("/login", "chat.help.login"),
     ("/statusline", "chat.help.statusline"),
+    ("/title on|off", "chat.help.title"),
+    ("/theme auto|light|dark|mono", "chat.help.theme"),
     ("/init", "chat.help.init"),
     ("/review [WHAT]", "chat.help.review"),
     ("/export [FILE]", "chat.help.export"),
@@ -372,6 +374,7 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
             }
+            "title" | "theme" => self.appearance(cmd, rest),
             "statusline" | "footer" => return Some(Outcome::StatusLine(rest.into())),
             "export" => self.export(rest),
             "copy" => self.copy_answer(rest),
