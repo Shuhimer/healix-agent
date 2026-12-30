@@ -28,6 +28,7 @@ pub const CAPABILITIES: &[&str] = &[
     "session.auto_approve",
     "session.require_model",
     "session.auto_history",
+    "session.guarded_update",
     "tasks",
     "task.result",
     "tasks.join",
@@ -1575,6 +1576,62 @@ impl Server {
         })
     }
 
+    fn allowed_profile(&self, i: &healix_agent::SessionInfo, p: &Value) -> Result<Profile> {
+        let want: Profile = serde_json::from_value(p["permission"].clone()).context("permission")?;
+        let c = &self.rt.config.policy;
+        let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
+        if self.cap(want, ceiling) != want {
+            bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", name_of(ceiling)));
+        }
+        Ok(want)
+    }
+
+    // A picker changes one setting of an idle chat. Ordinary updates
+    // retain their existing behavior, including emergency restrictions.
+    fn check_picker(&self, conn: &Conn, i: &healix_agent::SessionInfo, p: &Value) -> Result<()> {
+        let stale = || Said::new("e.session_choice_changed");
+        let mut keys: Vec<_> = p
+            .as_object()
+            .context(stale())?
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "request_id" | "session" | "expected_mode"))
+            .collect();
+        keys.sort_unstable();
+        let valid = match keys.as_slice() {
+            ["model"] => p["model"].as_str().is_some_and(|m| !m.is_empty()),
+            ["planning"] => p["planning"] == true,
+            ["accept_edits", "permission"] => {
+                p["permission"].is_string()
+                    && p["accept_edits"].is_boolean()
+                    && (p["accept_edits"] == false || p["permission"] == "interactive")
+            }
+            _ => false,
+        };
+        if !valid || i.kind != "chat" || i.status != "active" || p["session"] != i.id {
+            bail!(stale());
+        }
+        self.require_quiet(&i.id)?;
+        let now = self.summary(i)?;
+        let expected = json!({
+            "model": now["model"], "permission": now["permission"],
+            "accept_edits": now["accept_edits"], "planning": now["planning"],
+            "auto_approve": now["auto_approve"].is_object()
+        });
+        if p["expected_mode"] != expected {
+            bail!(stale());
+        }
+        let conns = lock(&self.conns);
+        if conns.get(&conn.no).and_then(|c| c.attached.get(&i.id)) != Some(&AttachMode::Interactive)
+            || !lock(&self.leases)
+                .get(&i.id)
+                .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+        {
+            bail!(stale());
+        }
+        Ok(())
+    }
+
     fn update_session(&self, conn: &Conn, p: &Value) -> Result<Value> {
         let level = !p["permission"].is_null() || p["accept_edits"].is_boolean();
         if level && p["planning"] == true {
@@ -1584,6 +1641,13 @@ impl Server {
         // to a plan.
         let _one = lock(&self.modes);
         let i = self.rt.sessions.get(p["session"].as_str().unwrap_or(""))?;
+        if p.get("expected_mode").is_some() {
+            self.check_picker(conn, &i, p)?;
+            // Reject a disallowed choice before touching existing consent.
+            if !p["permission"].is_null() {
+                self.allowed_profile(&i, p)?;
+            }
+        }
         // Before anything of the request is done.
         let raises = !p["permission"].is_null() && p["permission"] != "read_only" || p["accept_edits"] == true;
         if raises && i.only_reads() {
@@ -1632,12 +1696,7 @@ impl Server {
             self.rt.sessions.update_settings(&i.id, &st)?;
         }
         if !p["permission"].is_null() {
-            let want: Profile = serde_json::from_value(p["permission"].clone()).context("permission")?;
-            let c = &self.rt.config.policy;
-            let ceiling = if i.kind == "chat" { c.profile } else { c.daemon_profile };
-            if self.cap(want, ceiling) != want {
-                bail!(Said::new("e.the_operator_s_policy_permits_at_most").with("ceiling", name_of(ceiling)));
-            }
+            let want = self.allowed_profile(&i, p)?;
             db.exec("UPDATE sessions SET profile=?2 WHERE id=?1", [&i.id, &name_of(want)])?;
         }
         if p["planning"] == true {

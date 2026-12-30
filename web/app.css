@@ -721,3 +721,62 @@ pre {
   font: inherit;
   margin-inline-start: 6px;
 }
+
+.bar .setting {
+  display: flex;
+  font-size: 12px;
+  padding: 4px 7px;
+  gap: 5px;
+  text-align: start;
+}
+.setting span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setting:not(:disabled)::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex: none;
+  transform: rotate(45deg);
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  margin: 0 2px 3px 0;
+}
+.settings {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.settings small {
+  white-space: normal;
+  color: var(--sub);
+}
+.settings select {
+  width: 100%;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 16px;
+  padding: 10px;
+}
+.settings [data-auto],
+.cmd-settings {
+  margin-top: 10px;
+  color: var(--green);
+}
+.settings strong {
+  display: block;
+  color: var(--red);
+}
+@container (max-width: 430px) {
+  .bar {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .bar .setting {
+    flex: 1 1 53px;
+  }
+}

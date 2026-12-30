@@ -242,3 +242,21 @@ test("permission history is read-only, bounded and requires server support", asy
   assert.equal(old.find("cmd-heading").textContent, "cmdUnavailable");
   assert.deepEqual(old.actions, []);
 });
+
+test("model choice needs guarded updates and never runs a project command", async () => {
+  for (const caps of [[], ["models"], ["session.guarded_update"]]) {
+    const p = pane(() => assert.fail(), caps);
+    p.type("/model");
+    await p.submit("/model");
+    assert.equal(p.find("cmd-heading").textContent, "cmdUnavailable");
+    assert.deepEqual(p.actions, []);
+  }
+  const p = pane(() => assert.fail(), ["models", "session.guarded_update"]);
+  p.type("/model");
+  await p.submit("/model");
+  assert.deepEqual(p.actions, [["model"]]);
+  p.ctx.canAct = false;
+  p.type("/model");
+  await p.submit("/model");
+  assert.deepEqual(p.actions, [["model"]]);
+});

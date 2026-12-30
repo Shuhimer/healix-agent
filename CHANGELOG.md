@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Choose a model and approval mode for an idle browser session from
+  the composer, `/model` or `/permissions`. The server checks control and
+  the settings you saw before applying a change.
 - Use Shift+Tab after accepting edits to review temporary auto-approval.
   Press it again to skip to planning, or revoke a scope while it is active.
   The `/permissions` command also offers the action under the input.
