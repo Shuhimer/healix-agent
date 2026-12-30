@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Pin browser tabs and view up to four sessions together. Review each
+  session's file changes and request Git status for its working tree.
 - Limit local prompt recall to a session, exclude prefixes or disable it.
   Doctor reports damaged entries without showing their contents.
 

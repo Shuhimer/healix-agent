@@ -871,7 +871,20 @@ Choose the right or bottom split in the tab bar. With one session, pick
 another from the sidebar. With several, choose the pane to replace, then
 select a tab. Click a visible session to focus it. Drag the divider or use
 its arrow keys. Double-click or press Enter on it to reset. Collapse keeps
-both tabs. A small screen shows one pane until both fit again.
+all tabs. A small screen shows one pane until the layout fits again.
+
+With three or more tabs and enough room, choose the grid for up to four
+sessions. With three, the bottom pane spans both columns. Pin the focused
+tab to hide its close button until you unpin it. The grid prefers pinned
+tabs when filling free slots. Pins and layout survive a reconnect on this
+page and disappear on reload or sign-out.
+
+Open **Changes** in a pane to compare files with their contents before the
+session edited them. Expand a filename to see its patch. Check warnings
+about later edits. **Git status** requests the working tree's status on
+demand, including other sessions' changes, up to 200 entries. The patches
+show session edits, not a comparison against HEAD. Older servers may omit
+the Git button. A non-repository or blocked Git command shows no status.
 
 Type `/` at the beginning of a prompt. Use arrows and Tab or Enter to fill,
 then Enter to run. Escape closes suggestions. The **/** button also offers

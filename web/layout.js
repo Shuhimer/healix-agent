@@ -6,6 +6,8 @@ const paths = {
   close: "M6 6l12 12M6 18 18 6",
   right: "M3 4h18v16H3zM12 4v16M15 12h3m-1.5-1.5v3",
   below: "M3 4h18v16H3zM3 12h18M10.5 16h3M12 14.5v3",
+  grid: "M3 4h18v16H3zM3 12h18M12 4v16",
+  pin: "M8 3h8l-1 8 4 4H5l4-4zM12 15v6",
   single: "M3 4h18v16H3z",
   swap: "M3 8h17l-4-4M21 16H4l4 4",
   equal: "M5 9h14M5 15h14",
@@ -42,7 +44,7 @@ function action(parent, key, run) {
   return button;
 }
 
-// Keep the tab order independent of the two pane slots. A narrow viewport
+// Keep the tab order independent of the pane slots. A narrow viewport
 // only hides a slot. Resizing never detaches a session or moves its editor.
 export function layout(root, t, callbacks) {
   const bar = add(root, "div", "layout-bar");
@@ -50,8 +52,9 @@ export function layout(root, t, callbacks) {
   const controls = add(bar, "div", "layout-controls");
   const status = add(root, "div", "layout-status", "status");
   const grid = add(root, "div", "layout-panes");
-  const divider = add(grid, "div", "layout-divider", "separator");
-  divider.tabIndex = 0;
+  const columns = separator(true);
+  const rows = separator(false);
+  const pins = new Set();
   const entries = new Map();
   let tabs = [],
     slots = [],
@@ -59,24 +62,37 @@ export function layout(root, t, callbacks) {
     active = "",
     pending = "",
     mode = "single",
-    serial = 0,
-    fraction = 0.5,
-    drag = null;
+    serial = 0;
   const buttons = {
     open: action(controls, "open", callbacks.open),
     new: action(controls, "new", callbacks.newSession),
+    pin: action(controls, "pin", () => {
+      if (!pins.delete(active)) pins.add(active);
+      update(tabs, active);
+    }),
+    grid: action(controls, "grid", () => {
+      slots = [...new Set([...slots, ...pins, ...tabs.map((tab) => tab.id)])].slice(0, 4);
+      pending = "";
+      mode = "grid";
+      equal();
+      draw();
+    }),
     right: action(controls, "right", () => split("right")),
     below: action(controls, "below", () => split("below")),
     swap: action(controls, "swap", () => {
       slots.reverse();
       draw();
     }),
-    equal: action(controls, "equal", () => resize(0.5)),
+    equal: action(controls, "equal", equal),
     single: action(controls, "single", () => {
       single();
       draw();
     }),
   };
+  function equal() {
+    columns.resize(0.5);
+    rows.resize(0.5);
+  }
   function single() {
     slots = [active];
     pending = "";
@@ -89,18 +105,19 @@ export function layout(root, t, callbacks) {
       callbacks.open();
       return;
     }
-    if (slots.length < 2) slots = [active, other];
+    if (slots.length !== 2) slots = [active, other];
     mode = direction;
-    fraction = 0.5;
+    equal();
     draw();
   }
   function select(id) {
     if (pending && id !== active && active) {
       slots = [active, id];
       mode = pending;
-      fraction = 0.5;
+      equal();
     } else if (!slots.includes(id)) {
-      slots[Math.max(0, slots.indexOf(active))] = id;
+      if (mode === "grid" && slots.length < 4) slots.push(id);
+      else slots[Math.max(0, slots.indexOf(active))] = id;
     }
     active = id;
     pending = "";
@@ -124,9 +141,10 @@ export function layout(root, t, callbacks) {
     const title = add(copy, "span", "layout-title");
     const state = add(copy, "small", "layout-state");
     const eye = icon("view");
-    tab.append(eye);
+    const pin = icon("pin");
+    tab.append(pin, eye);
     const badge = add(tab, "span", "layout-badge");
-    const entry = { panel, group, tab, title, state, eye, badge };
+    const entry = { panel, group, tab, title, state, eye, pin, badge };
     entry.close = action(group, "close", () => callbacks.close(entry.id));
     const focus = () => {
       if (entry.id !== active) callbacks.focus(entry.id);
@@ -157,16 +175,24 @@ export function layout(root, t, callbacks) {
         entry.group.contains(document.activeElement) || entry.panel.contains(document.activeElement);
       entry.group.remove();
       entry.panel.remove();
+      pins.delete(entry.id);
       entries.delete(element);
     }
     if (active !== focusedId || !slots.length) select(focusedId);
-    if (slots.some((id) => !tabs.some((tab) => tab.id === id))) single();
+    slots = slots.filter((id) => tabs.some((tab) => tab.id === id));
+    if (mode !== "single" && slots.length < 2) single();
+    else if (mode === "grid" && slots.length === 2) mode = "right";
 
     strip.setAttribute("aria-label", t("tabs"));
-    label(divider, t("splitResize"));
+    label(columns.handle, t("splitResize"));
+    label(rows.handle, t("splitResize"));
+    buttons.pin.hidden = !active;
+    buttons.pin.setAttribute("aria-pressed", String(pins.has(active)));
     for (const [key, word] of Object.entries({
       open: "tabOpen",
       new: "new",
+      pin: pins.has(active) ? "tabUnpin" : "tabPin",
+      grid: "splitGrid",
       right: "splitRight",
       below: "splitBelow",
       single: "splitSingle",
@@ -182,7 +208,11 @@ export function layout(root, t, callbacks) {
       entries.set(element, entry);
       const name = seen(item.name || t("select"));
       const attention = approvals ? t("tabAttention") + " " + Number(approvals) : "";
-      const summary = [name, state, readonly && t("readonly"), attention].filter(Boolean).join(" · ");
+      const pinned = pins.has(id);
+      entry.close.hidden = pinned;
+      entry.pin.style.display = pinned ? "" : "none";
+      const summary = [name, state, pinned && t("tabPinned"), readonly && t("readonly"), attention]
+        .filter(Boolean).join(" · ");
       if (entry.id === id && entry.summary !== summary && !shown.includes(id)) announcements.push(summary);
       entry.id = id;
       entry.summary = summary;
@@ -205,15 +235,18 @@ export function layout(root, t, callbacks) {
   function draw() {
     const canRight = grid.clientWidth >= 840 + gutter && grid.clientHeight >= 320;
     const canBelow = grid.clientWidth >= 420 && grid.clientHeight >= 640 + gutter;
-    const both = slots.length === 2 && (mode === "right" ? canRight : canBelow);
-    const visible = both ? slots : [active];
+    const canGrid = canRight && canBelow;
+    const split = { grid: canGrid, right: canRight, below: canBelow, single: false }[mode];
+    const visible = split ? slots : [active];
     buttons.right.hidden = !active || !canRight;
     buttons.below.hidden = !active || !canBelow;
-    buttons.swap.hidden = buttons.equal.hidden = !both;
+    buttons.grid.hidden = !canGrid || tabs.length < 3;
+    buttons.swap.hidden = buttons.equal.hidden = !split;
     buttons.single.hidden = slots.length < 2;
-    divider.hidden = !both;
-    grid.dataset.mode = both ? mode : "single";
-    if (both) resize(fraction);
+    grid.dataset.mode = split ? mode : "single";
+    grid.dataset.count = String(visible.length);
+    columns.show(split && mode !== "below");
+    rows.show(split && mode !== "right");
     const roving =
       strip.contains(document.activeElement) && document.activeElement.getAttribute("role") === "tab";
     const changed =
@@ -224,6 +257,7 @@ export function layout(root, t, callbacks) {
       const position = visible.indexOf(id);
       const focused = active === id;
       element.hidden = entry.panel.hidden = position < 0;
+      entry.panel.dataset.position = String(position);
       entry.panel.classList.toggle("layout-first", position === 0);
       entry.panel.classList.toggle("layout-current", focused);
       entry.group.classList.toggle("layout-visible", position >= 0);
@@ -239,45 +273,58 @@ export function layout(root, t, callbacks) {
     }
   }
 
-  const across = () => mode === "right";
-  const extent = () => (across() ? grid.clientWidth : grid.clientHeight) - gutter;
-  function resize(value) {
-    const size = extent(),
-      min = across() ? 420 : 320;
-    if (size < 2 * min) return;
-    fraction = Math.min(1 - min / size, Math.max(min / size, value));
-    grid.style.setProperty("--lead", fraction * size + "px");
-    divider.setAttribute("aria-orientation", across() ? "vertical" : "horizontal");
-    divider.setAttribute("aria-valuemin", String(Math.round((min / size) * 100)));
-    divider.setAttribute("aria-valuemax", String(Math.round((1 - min / size) * 100)));
-    divider.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+  function separator(across) {
+    const divider = add(grid, "div", "layout-divider", "separator");
+    divider.tabIndex = 0;
+    divider.hidden = true;
+    let fraction = 0.5, drag = null;
+    const extent = () => (across ? grid.clientWidth : grid.clientHeight) - gutter;
+    function resize(value = fraction) {
+      const size = extent(),
+        min = across ? 420 : 320;
+      if (size < 2 * min) return;
+      fraction = Math.min(1 - min / size, Math.max(min / size, value));
+      grid.style.setProperty(across ? "--width" : "--height", fraction * size + "px");
+      divider.setAttribute("aria-orientation", across ? "vertical" : "horizontal");
+      divider.setAttribute("aria-valuemin", String(Math.round((min / size) * 100)));
+      divider.setAttribute("aria-valuemax", String(Math.round((1 - min / size) * 100)));
+      divider.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+    }
+    divider.onkeydown = (e) => {
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+      const delta = 24 / extent();
+      const directions = across
+        ? { ArrowLeft: -delta, ArrowRight: delta }
+        : { ArrowUp: -delta, ArrowDown: delta };
+      if (e.key === "Home") resize(0);
+      else if (e.key === "End") resize(1);
+      else if (e.key === "Enter") resize(0.5);
+      else if (typeof directions[e.key] === "number") resize(fraction + directions[e.key]);
+      else return;
+      e.preventDefault();
+    };
+    divider.ondblclick = () => resize(0.5);
+    const coordinate = (e) => (across ? e.clientX : e.clientY);
+    divider.onpointerdown = (e) => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      divider.setPointerCapture(e.pointerId);
+      drag = coordinate(e) - fraction * extent();
+    };
+    divider.onpointermove = (e) => {
+      if (drag !== null && divider.hasPointerCapture(e.pointerId)) resize((coordinate(e) - drag) / extent());
+    };
+    divider.onlostpointercapture = () => {
+      drag = null;
+    };
+    return {
+      handle: divider,
+      resize,
+      show(visible) {
+        divider.hidden = !visible;
+        if (visible) resize();
+      },
+    };
   }
-  divider.onkeydown = (e) => {
-    if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
-    const delta = 24 / extent();
-    const directions = across()
-      ? { ArrowLeft: -delta, ArrowRight: delta }
-      : { ArrowUp: -delta, ArrowDown: delta };
-    if (e.key === "Home") resize(0);
-    else if (e.key === "End") resize(1);
-    else if (e.key === "Enter") resize(0.5);
-    else if (typeof directions[e.key] === "number") resize(fraction + directions[e.key]);
-    else return;
-    e.preventDefault();
-  };
-  divider.ondblclick = () => resize(0.5);
-  const coordinate = (e) => (across() ? e.clientX : e.clientY);
-  divider.onpointerdown = (e) => {
-    if (e.button !== 0 || !e.isPrimary) return;
-    divider.setPointerCapture(e.pointerId);
-    drag = coordinate(e) - fraction * extent();
-  };
-  divider.onpointermove = (e) => {
-    if (drag !== null && divider.hasPointerCapture(e.pointerId)) resize((coordinate(e) - drag) / extent());
-  };
-  divider.onlostpointercapture = () => {
-    drag = null;
-  };
   new ResizeObserver(() => {
     if (tabs.length) draw();
   }).observe(grid);
@@ -302,7 +349,9 @@ export function layout(root, t, callbacks) {
       for (const entry of entries.values()) entry.panel.remove();
       entries.clear();
       strip.replaceChildren();
-      divider.hidden = true;
+      pins.clear();
+      rows.show(false);
+      columns.show(false);
     },
   };
 }
