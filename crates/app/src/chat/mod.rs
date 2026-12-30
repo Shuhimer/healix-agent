@@ -368,7 +368,6 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         if settle.is_quiet(size, Instant::now()) {
             let (text, over) = c.output(w, std::mem::take(&mut settle.other));
             let status = c.status();
-            let partial = c.above(width, h.into());
             let placeholder = c.t("chat.placeholder");
             let free =
                 c.mode == "interactive" && c.question.is_none() && c.approvals.is_empty() && c.asking_switch.is_none();
@@ -383,13 +382,17 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         l if l.is_approval() => "chat.choice.keys",
                         _ => "chat.choice.answer_keys",
                     };
-                    Some(l.text(&c.t(keys), width))
+                    Some(l.visible(&c.t(keys), width, h.into()))
                 }
                 (_, Some(m)) => Some(m.text(&c.t("chat.menu"), width, h.into())),
                 _ if c.keys_shown => Some(keys_text(app.lang, width)),
                 _ => Some(c.footer(width)),
             };
             let below = below.unwrap_or_default();
+            // Reserve the prompt and a row to prevent scrolling. Count the
+            // actual wrapped choices before fitting the request above them.
+            let room = usize::from(h).saturating_sub(2 + below.lines().count() + usize::from(!status.is_empty()));
+            let partial = c.above(width, h.into(), room);
             let input = c.choice.as_ref().and_then(|l| l.reason.as_ref()).unwrap_or(&c.editor);
             let steps = |room| c.steps.rows(room, app.lang);
             let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
@@ -411,8 +414,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 over,
             )?;
             let seen = c.choosing() && c.menu.is_none();
+            let fits = c.approvals.is_empty() || room >= 3 && width >= 9;
             if let Some(a) = c.arm().filter(|_| seen) {
-                a.drawn();
+                if fits {
+                    a.drawn();
+                } else {
+                    a.hidden();
+                }
             }
         } else if let Some(a) = c.arm() {
             a.hidden();
@@ -649,21 +657,31 @@ impl Chat<'_> {
         }
     }
     /// What stands above the input: a request, calls that run, unfinished text.
-    fn above(&self, width: usize, height: usize) -> String {
+    fn above(&self, width: usize, height: usize, request_room: usize) -> String {
         if let Some(a) = self.approvals.front() {
             let (what, about) = crate::show::request(a, width, self.app.lang);
-            let about: Vec<&str> = about.lines().collect();
+            // Metadata starts with the risk. Never let long paths or
+            // explanations push the command and its risk off the screen.
+            let about = screen::wrap(&about, width);
             let rows = screen::wrap(&what, width);
-            let room = height.saturating_sub(about.len() + 9).max(3);
-            let mut out = vec![String::new()];
-            if rows.len() > room {
+            let mut out = vec![];
+            let budget = request_room.max(3);
+            if budget > 6 {
+                out.push(String::new());
+            }
+            let left = budget - out.len();
+            let details = about.len().min(left.saturating_sub(3).max(1));
+            let room = left - details;
+            if room < 3 {
+                out.extend(rows.into_iter().take(room));
+            } else if rows.len() > room {
                 out.extend(rows.iter().take(room - 1).cloned());
                 let more = format!("… +{} · {}", rows.len() + 1 - room, self.t("chat.expand_hint"));
-                out.push(format!("\u{1b}[0m{}", yellow(&more)));
+                out.push(yellow(&text::fit(&more, width)));
             } else {
                 out.extend(rows);
             }
-            out.extend(about.iter().map(|l| l.to_string()));
+            out.extend(about.into_iter().take(details));
             return if view::color() { out.join("\n") } else { text::strip_ansi(&out.join("\n")) };
         }
         let mut out = vec![];

@@ -146,3 +146,22 @@ fn denial_choices_never_approve_and_keep_the_draft() {
         assert!(!e.work().join("메모.txt").exists());
     }
 }
+
+#[test]
+fn approval_keeps_the_action_risk_and_selected_choice_on_a_small_screen() {
+    let e = Env::new();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 40, 12);
+    t.wait("Ask for something");
+    t.line("메모");
+    let s = t.wait("Approve?");
+    for part in ["메모.txt", "R2", "Yes", "Ctrl+O"] {
+        assert!(s.contains(part), "{part}: {s}");
+    }
+    // The preceding option wraps to several lines on a narrow display.
+    t.send("\x1b[A\x1b[A");
+    let s = t.wait("Deny and stop");
+    assert!(s.contains("메모.txt") && s.contains("R2"), "{s}");
+    t.answer("");
+    t.wait("cancelled by");
+    assert!(!e.work().join("메모.txt").exists());
+}
