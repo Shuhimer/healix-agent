@@ -153,7 +153,8 @@ fn approval_keeps_the_action_risk_and_selected_choice_on_a_small_screen() {
     let t = Tui::spawn(&e.home(), &e.work(), &[], 40, 12);
     t.wait("Ask for something");
     t.line("메모");
-    let s = t.wait("Approve?");
+    // ConPTY can deliver the prompt and the final shortcut row separately.
+    let s = t.wait_until("approval and its footer", |s| s.contains("Approve?") && s.contains("Ctrl+O"));
     for part in ["메모.txt", "R2", "Yes", "Ctrl+O"] {
         assert!(s.contains(part), "{part}: {s}");
     }
