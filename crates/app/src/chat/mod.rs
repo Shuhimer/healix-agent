@@ -78,6 +78,9 @@ enum Msg {
     Send(String, copy::Given, String),
     /// An answer to an approval or question did not arrive.
     Unsent,
+    /// The request was already closed when we checked after a disconnect or interrupt.
+    ClosedApproval(Value),
+    InterruptFailed(String),
     /// A command started with `!` has ended.
     Ran,
     /// The program of the status line has ended.
@@ -123,6 +126,8 @@ struct Chat<'a> {
     partial: String,
     md: Markdown,
     approvals: VecDeque<Value>,
+    /// No decisions while an interrupt for this task is still in flight.
+    cancelling: Option<String>,
     question: Option<Value>,
     /// What was being typed when a question or approval interrupted.
     stash: Option<Text>,
@@ -253,6 +258,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         streamed: String::new(),
         partial: String::new(),
         md: Markdown::new(columns()),
+        cancelling: None,
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
@@ -504,6 +510,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     let message = c.app.lang.tf("chat.rule_offer", &[("rule", &rule)]);
                     c.print(yellow(&message));
                     c.proposed_rule = Some(rule);
+                }
+                Some(Msg::ClosedApproval(id)) => c.close_approval(&id),
+                Some(Msg::InterruptFailed(task)) => {
+                    if c.cancelling.as_ref() == Some(&task) {
+                        c.cancelling = None;
+                        c.look_again();
+                    }
                 }
                 Some(Msg::Unsent) => {
                     if let Some(l) = &mut c.choice { l.sent = false }
@@ -1180,6 +1193,14 @@ impl Chat<'_> {
     }
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
+        if self.cancelling.is_some() && !self.approvals.is_empty() {
+            if let KeyCode::Char(ch) = k.code
+                && k.modifiers.is_empty()
+            {
+                self.keep(&ch.to_string());
+            }
+            return true;
+        }
         if self.offer.is_some() {
             return self.choose_grants(k);
         }
@@ -1310,9 +1331,23 @@ impl Chat<'_> {
         (self.running.is_some() || self.shells > 0) && self.mode == "interactive"
     }
     fn stop_turn(&mut self) {
+        if self.cancelling.is_some() {
+            return;
+        }
         let m = self.t("chat.cancelling");
         self.print(yellow(&m));
-        self.call("session.interrupt", json!({"session": self.id}), |_| None);
+        let Some((task, _)) = self.running.clone().filter(|_| !self.approvals.is_empty()) else {
+            return self.call("session.interrupt", json!({"session": self.id}), |_| None);
+        };
+        self.cancelling = Some(task.clone());
+        let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
+        let p = json!({"session": self.id, "expected_task": task});
+        tokio::spawn(async move {
+            if let Err(e) = link.act("session.interrupt", p).await {
+                let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
+                let _ = tx.send(Msg::InterruptFailed(task));
+            }
+        });
     }
 
     fn interrupt(&mut self) -> Option<Outcome> {
