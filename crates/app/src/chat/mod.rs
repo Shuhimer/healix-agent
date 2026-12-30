@@ -1266,9 +1266,19 @@ impl Chat<'_> {
             self.print(yellow(&m));
             return;
         }
+        if self.info["auto_approve"].is_object() && self.can(auto::METHOD) {
+            self.menu = None;
+            self.auto_request = Some(auto::Action::Off);
+            return;
+        }
         let edits = self.info["accept_edits"] == true;
         let asks = self.info["permission"] == "interactive" && !edits && self.can("accept_edits");
         if self.can("plan") && !asks && !self.plans() && self.info["permission"] != "read_only" {
+            if edits && self.can(auto::METHOD) && self.may_review_auto() {
+                self.menu = None;
+                self.auto_request = Some(auto::Action::Cycle);
+                return;
+            }
             return self.call_mode(json!({"session": self.id, "planning": true}));
         }
         let (permission, edits) = match self.info["permission"].as_str() {
