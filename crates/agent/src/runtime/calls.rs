@@ -199,6 +199,12 @@ impl Runtime {
                     if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                         break None;
                     }
+                    // An edit always needs a previous read. Consult only this
+                    // session's record so an unread path reveals no existence
+                    // information. The tool still checks the contents at use.
+                    if tool.name == "edit" && a.writes.first().is_some_and(|p| !s.live().seen.contains_key(p)) {
+                        break Some(Said::new("e.edit_requires_read").text(self.config.language.interface()));
+                    }
                     let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason).await;
                     // What a hook or a rule wants to be asked is not answered in advance.
                     if !always && self.granted(&ctx, &op, &call.arguments)?.is_some() {
