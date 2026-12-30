@@ -99,7 +99,7 @@ impl Printer {
                 };
                 let t = s("text");
                 let mut lines = t.lines();
-                let mut out = format!("{} {from}{}", cyan("›"), bold(lines.next().unwrap_or("")));
+                let mut out = format!("{} {from}{}", crate::view::prompt(), bold(lines.next().unwrap_or("")));
                 for l in lines {
                     out.push_str(&format!("\n  {}", bold(l)));
                 }
@@ -114,7 +114,7 @@ impl Printer {
                 if self.live {
                     return None;
                 }
-                format!("{} {}", cyan("●"), show::head(&s("tool"), &s("summary")))
+                format!("{} {}", cyan(crate::view::symbol("▸", ">")), show::head(&s("tool"), &s("summary")))
             }
             "tool.output" => {
                 if let Some(c) = self.calls.iter_mut().find(|c| p["call_id"] == c.id.as_str()) {
@@ -274,7 +274,9 @@ impl Printer {
             "task.failed" => {
                 format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), self.lang.reason(&s("error")))
             }
-            "task.progress" if p["state"] == "cancelled" => format!("{} {}", yellow("■"), s("error")),
+            "task.progress" if p["state"] == "cancelled" => {
+                format!("{} {}", yellow(crate::view::symbol("■", "[!]")), s("error"))
+            }
             "task.progress" if p["state"] == "retrying" => format!("{} {}", yellow("↻"), s("error")),
             "task.progress" if p["state"] == "paused" => yellow(&format!("‖ {}", self.lang.t("chat.note.paused"))),
             "context.compacted" => {

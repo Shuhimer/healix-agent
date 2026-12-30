@@ -451,9 +451,19 @@ impl Runtime {
                 }
                 "settled" => return Ok(Answer::Granted),
                 "denied" => {
-                    let nobody = "SELECT count(*) FROM approvals WHERE id=?1 AND json_extract(context,'$.nobody')=1";
-                    let nobody = self.db.count(nobody, [&id])? > 0;
-                    return Ok(Answer::No(if nobody { NOBODY } else { "DENIED by the operator." }.into()));
+                    let row = self.db.row("SELECT context FROM approvals WHERE id=?1", [&id])?.unwrap_or_default();
+                    let context = &row["context"];
+                    if context["stop_task"] == 1 {
+                        ctx.cancel.cancel();
+                    }
+                    if let Some(reason) = context["denial_reason"].as_str().filter(|r| !r.is_empty()) {
+                        return Ok(Answer::No(format!(
+                            "DENIED by the operator. Reason (not permission): {reason}\nDo not retry this action or work around this refusal. Continue independent work."
+                        )));
+                    }
+                    return Ok(Answer::No(
+                        if context["nobody"] == true { NOBODY } else { "DENIED by the operator." }.into(),
+                    ));
                 }
                 // The same call elsewhere has used the answer up.
                 "used" => return Ok(Answer::Again),

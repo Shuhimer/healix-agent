@@ -70,7 +70,11 @@ fn start() -> i32 {
             return exit::USAGE;
         }
     };
-    let color = !cli.global.no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal();
+    let color = !cli.global.json
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+        && !cli.global.no_color
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::io::stdout().is_terminal();
     view::set_color(color);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build();
     let code = match rt {

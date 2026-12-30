@@ -426,7 +426,7 @@ impl Chat<'_> {
                 if parts.is_empty() {
                     return None;
                 }
-                parts.join(&dim(" · "))
+                parts.join(&dim(view::symbol(" · ", " | ")))
             }
             "hints" if self.editor.buf.is_empty() => dim(&self.t("chat.hints")),
             _ => return None,
@@ -453,7 +453,10 @@ impl Chat<'_> {
         }
         let mut parts: Vec<(&str, String)> = items.into_iter().filter_map(|i| Some((i, self.item(i)?))).collect();
         let line = |parts: &[(&str, String)]| {
-            format!("  {}", parts.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(&dim(" · ")))
+            format!(
+                "  {}",
+                parts.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(&dim(view::symbol(" · ", " | ")))
+            )
         };
         for least in LEAST {
             if text::width(&text::strip_ansi(&line(&parts))) <= width || parts.len() < 2 {
