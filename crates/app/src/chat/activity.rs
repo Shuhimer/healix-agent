@@ -125,7 +125,7 @@ impl Row {
 }
 
 pub(super) struct Window {
-    _alt: screen::AltScreen,
+    _alt: Option<screen::AltScreen>,
     screen: Screen,
     tab: usize,
     key: String,
@@ -138,6 +138,18 @@ pub(super) struct Window {
     shortened: bool,
     pinned: Option<(String, usize)>,
     requested: Option<(String, Instant)>,
+}
+
+impl Window {
+    pub(super) fn leave_terminal(&mut self) {
+        self.confirm = None;
+        self._alt = None;
+    }
+    pub(super) fn reenter(&mut self) -> Result<()> {
+        self._alt = Some(screen::AltScreen::enter()?);
+        self.screen = Screen::default();
+        Ok(())
+    }
 }
 
 fn field(p: &Value, k: &str) -> String {
@@ -422,7 +434,7 @@ impl Chat<'_> {
             shortened = true;
         }
         a.window = Some(Window {
-            _alt: alt,
+            _alt: Some(alt),
             screen: Screen::default(),
             tab,
             key,

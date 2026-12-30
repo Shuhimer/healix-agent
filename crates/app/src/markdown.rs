@@ -1,4 +1,5 @@
 //! Simple Markdown for terminals. Keeps the text readable when copied.
+mod code;
 use crate::view::{bold, cyan, dim, green, red};
 use healix_core::text;
 use unicode_segmentation::UnicodeSegmentation;
@@ -30,6 +31,7 @@ pub struct Markdown {
     first: bool,
     /// The marks that opened a block of code, and whether it is a diff.
     code: Option<(String, bool)>,
+    language: Option<code::Language>,
     /// Rows of a table whose end is not yet known.
     table: Vec<String>,
 }
@@ -84,7 +86,7 @@ impl Markdown {
         if self.code.is_none() && l.trim_start().starts_with(['|', '`']) {
             return if self.first { format!("{} {l}", crate::view::symbol("●", "*")) } else { l.into() };
         }
-        let mut m = Self { table: vec![], ..self.clone() };
+        let mut m = Self { table: vec![], language: None, ..self.clone() };
         m.line(l).unwrap_or_default()
     }
 
@@ -94,13 +96,14 @@ impl Markdown {
         match &self.code {
             Some((open, _)) if marks.len() >= open.len() && trimmed.trim_end() == marks => {
                 self.code = None;
+                self.language = None;
                 return None;
             }
             Some((_, diff)) => {
                 let line = match l.as_bytes().first() {
                     Some(b'+') if *diff => green(l),
                     Some(b'-') if *diff => red(l),
-                    _ => cyan(l),
+                    _ => self.language.map_or_else(|| cyan(l), |lang| lang.paint(l)),
                 };
                 return Some(if self.answer {
                     format!("{} {line}", dim(crate::view::symbol("│", "|")))
@@ -113,6 +116,7 @@ impl Markdown {
                 self.code = Some((marks, matches!(info, "diff" | "patch")));
                 if self.answer && !info.is_empty() {
                     let lang = info.split_whitespace().next().unwrap_or_default();
+                    self.language = code::Language::parse(lang);
                     return Some(format!("{} {}", dim(crate::view::symbol("╭", "+")), bold(&text::fit(lang, 32))));
                 }
                 return (self.whole && !info.is_empty()).then(|| wrap(&dim(trimmed.trim_end()), self.width, 0));
