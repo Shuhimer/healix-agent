@@ -3583,5 +3583,45 @@
     "evidence": [
       "The old CLI rejected --effort and session.create rejected the effort field."
     ]
+  },
+  {
+    "id": "A-68",
+    "title": "Deliver reliable interactive responses",
+    "description": "Separate recall and preview delays from work and preserve the last useful evidence.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [
+      "A-67"
+    ],
+    "acceptance": [
+      "Send sparse answers promptly and preserve final output",
+      "Keep opaque provider blocks off disk and never reduce command risk",
+      "Recover drafts on interrupt and accept pasted server addresses"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/recall.rs::an_unavailable_history_writer_does_not_delay_the_prompt",
+      "crates/server/src/tasks.rs::sparse_text_reaches_the_screen_without_another_event",
+      "crates/app/tests/person.rs::interrupt_approval_restores_the_draft",
+      "crates/agent/tests/loop.rs::shell_stream_tails_survive_live_overflow_model_limits_and_artifact_storage",
+      "crates/agent/tests/replay.rs::signed_thinking_is_only_in_memory",
+      "crates/agent/src/command.rs::explicit_shell_never_lowers_the_risk"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/input_history.rs",
+      "crates/server/src/tasks/events.rs",
+      "crates/providers/src/replay.rs",
+      "crates/app/src/init.rs"
+    ],
+    "limitations": [
+      "Provider tests use local fixtures. Previous backups and transcripts remain unchanged."
+    ],
+    "evidence": [
+      "Before these changes the first fragment timed out, a held lock delayed admission, cancellation left an approval visible and a pasted URL had two schemes."
+    ]
   }
 ]

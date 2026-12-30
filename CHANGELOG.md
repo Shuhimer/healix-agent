@@ -48,6 +48,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Show the first reply promptly, even between sparse fragments or while
+  another terminal holds the recall lock. Keep the end of long shell output.
+- Close interrupted approvals, preserve styles on wrapped lines and accept
+  pasted provider addresses in setup.
+- Keep opaque reasoning off disk for new turns and mask editable replay.
+  Explicit shell invocations retain the higher risk of their command body.
+
 - Explain numeric options, IP addresses, settings errors and model selection
   in Korean. Provider tests show the error below the table so the column
   width cannot hide its detail.

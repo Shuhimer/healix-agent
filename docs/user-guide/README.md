@@ -1055,3 +1055,16 @@ Available preferences are low, medium, high and xhigh. A supported model
 defaults to medium unless configured otherwise. Higher effort can take
 longer and cost more. Unsupported models ignore the preference. An explicit
 value rejection can lower effort on that request without changing this session.
+
+### Streaming, history and interrupted requests
+
+The first answer fragment is sent immediately. A slow local prompt history
+write no longer holds up submission. If recall fails, check the task before
+sending anything again. Leaving chat waits for pending history writes.
+For long commands the final preview includes the ends of both output streams.
+Interrupting an approval closes the cancelled question and preserves a draft.
+
+Signed and encrypted reasoning blocks stay in live memory. After restart
+the conversation can resume without those blocks, subject to the provider's
+requirements. Cache reuse may differ. Older transcripts and backups are not
+rewritten. Keep them private.

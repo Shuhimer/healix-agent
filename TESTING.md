@@ -68,3 +68,12 @@ has its own home with a Korean name and a space, and cleans up its daemon. A
 test for a security rule asserts the refusal and that nothing changed.
 
 Results per platform are in [PROGRESS.md](PROGRESS.md).
+
+### Sparse replies and recall contention
+
+On Linux, install pexpect in a test environment, build the release executable
+and run `python3 scripts/interactive-latency.py target/release/healix`.
+The script creates an isolated home, starts a loopback SSE fixture and checks
+one request per turn. It reports median and p95 milliseconds after warm-up
+for Enter to HTTP receipt and first fragment to PTY output. Compare the same
+build profile and hardware. Neither interval measures inference.
