@@ -3388,5 +3388,39 @@
     "evidence": [
       "Four CLI regressions reproduced raw English validation errors, truncated provider details, a model parsing error and a settings version error in Korean mode."
     ]
+  },
+  {
+    "id": "A-63",
+    "title": "Measure recall over many turns in one session",
+    "description": "Offer an explicit, bounded endurance case in the live model harness with per-turn evidence.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-59"
+    ],
+    "acceptance": [
+      "Keep paid endurance work out of default model runs and CI",
+      "Compare the original marker and turn index in one session with distinct saved receipts",
+      "Stop on first failure and omit response content from reports"
+    ],
+    "status": "implemented",
+    "tests": [
+      "xtask/src/models.rs::endurance_is_explicit_and_bounded",
+      "xtask/src/models/endurance.rs::reject_replay_session_switch_and_incomplete_answers"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "xtask/src/models.rs",
+      "xtask/src/models/endurance.rs"
+    ],
+    "limitations": [
+      "Live model runs cost money and require explicit consent. Recall depends on the model."
+    ],
+    "evidence": [
+      "The previous CLI rejected the option. A scripted provider completed 100 turns and an incorrect reply stopped a separate run at turn two."
+    ]
   }
 ]
