@@ -2,6 +2,8 @@
 //! model. Known secret values are matched exactly; common credential shapes are
 //! matched by pattern as a second layer.
 mod assigned;
+mod preview;
+pub use preview::Preview;
 
 use regex::{Captures, Regex};
 use std::sync::{LazyLock, RwLock};

@@ -760,11 +760,12 @@ impl Runtime {
             }
             let calls =
                 if limit.is_none() && resp.stop == StopReason::ToolUse { resp.tool_calls.clone() } else { vec![] };
+            resp.text = redact(&resp.text);
             if !(resp.text.is_empty() && calls.is_empty()) {
                 let seq = self.sessions.append(
                     &s.id,
                     &Message::Assistant {
-                        text: redact(&resp.text),
+                        text: resp.text.clone(),
                         tool_calls: redact_calls(&calls),
                         meta: resp.meta.clone(),
                     },
@@ -773,7 +774,7 @@ impl Runtime {
                     s.live().replay.insert(seq, resp.meta);
                 }
             }
-            ui.event(AgentEvent::Message { text: redact(&resp.text) });
+            ui.event(AgentEvent::Message { text: resp.text.clone() });
             out.text = resp.text.clone();
             if let Some(l) = limit {
                 out.stop = l;
@@ -804,6 +805,7 @@ impl Runtime {
             }
             if calls.is_empty() {
                 end.answered(&mut out.text);
+                out.text = redact(&out.text);
                 continue;
             }
             end.works();
@@ -822,6 +824,7 @@ impl Runtime {
             let plan = s.live().plan.take();
             if let Some(plan) = plan {
                 // Nobody can decide on it here, so it is what this turn gives.
+                let plan = redact(&plan);
                 self.sessions.append(&s.id, &Message::assistant(&plan))?;
                 ui.event(AgentEvent::Text { delta: plan.clone() });
                 ui.event(AgentEvent::Message { text: plan.clone() });

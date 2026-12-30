@@ -43,6 +43,7 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
 
 #[derive(Default)]
 struct Preview {
+    public: healix_core::redact::Preview,
     started: bool,
     pending: String,
     generation: u64,
@@ -54,7 +55,13 @@ impl Preview {
     fn send(&mut self, server: &Server, session: &str, task: &str) {
         self.generation = self.generation.wrapping_add(1);
         if !self.pending.is_empty() {
-            server.hub.preview(session, task, std::mem::take(&mut self.pending));
+            // Redact across timer and size boundaries. A flush can occur on
+            // an unrelated event, so only a final answer or reset starts over.
+            let safe = self.public.push(&self.pending);
+            self.pending.clear();
+            if !safe.is_empty() {
+                server.hub.preview(session, task, safe);
+            }
         }
     }
 }
@@ -233,6 +240,7 @@ impl Ui for HubUi {
         match e {
             AgentEvent::Text { .. } => {}
             AgentEvent::Message { text } => {
+                lock(&self.text).public = Default::default();
                 s.hub.drop_deltas(&self.session);
                 if !text.is_empty() {
                     self.emit(&s, "message.assistant", json!({"text": text}));
@@ -260,6 +268,7 @@ impl Ui for HubUi {
             }
             AgentEvent::TextReset => {
                 lock(&s.activity).entry(self.session.clone()).or_default().activity = "waiting_for_model".into();
+                lock(&self.text).public = Default::default();
                 s.hub.drop_deltas(&self.session);
                 self.emit(&s, "message.reset", json!({}));
             }
