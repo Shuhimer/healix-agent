@@ -262,7 +262,7 @@ impl ProcessManager {
         self.starting.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let mut run = spawned?;
         if self.closing.load(std::sync::atomic::Ordering::Acquire) {
-            bail!("the process manager is shutting down");
+            bail!(Said::new("e.process_closing"));
         }
         let output = Arc::new(Mutex::new(Output::default()));
         let out = pump(run.child.stdout.take(), output.clone());
