@@ -613,7 +613,7 @@ impl Runtime {
         let mut job = match spec {
             Some(cmd) => {
                 let (name, summary) = (tool.name.clone(), summary.to_string());
-                tokio::spawn(async move { tools::exec::run(&ctx, cmd, &name, &summary).await })
+                tokio::spawn(async move { tools::exec::run(&ctx, cmd, &name, &summary, None).await })
             }
             None => tokio::spawn(tool.call(call.arguments.clone(), ctx)),
         };
@@ -814,17 +814,18 @@ async fn keep_files(c: &ToolCtx, files: BTreeMap<PathBuf, bool>) -> Result<Vec<(
     .await?
 }
 
-async fn look_before(c: &ToolCtx) -> Option<Before> {
+async fn look_before(c: &ToolCtx) -> Option<(u32, Before)> {
     if !healix_platform::file::MARKS {
         return None;
     }
+    let generation = c.rt.procs.quiet_generation()?;
     let (ws, made) = (c.session.workspace.clone(), c.session.live().made.clone());
-    with_deadline(LOOK, &c.cancel, move || Before::new(&ws, &made)).await.ok()
+    with_deadline(LOOK, &c.cancel, move || Before::new(&ws, &made)).await.ok().map(|b| (generation, b))
 }
 
 /// Whatever became of the command. If the disk does not answer, nothing counts
 /// as made by the session.
-async fn look_after(c: &ToolCtx, before: Option<Before>, kept: Vec<(i64, PathBuf)>) {
+async fn look_after(c: &ToolCtx, before: Option<(u32, Before)>, kept: Vec<(i64, PathBuf)>) {
     let on = CancellationToken::new();
     if !kept.is_empty() {
         let c2 = c.clone();
@@ -840,10 +841,14 @@ async fn look_after(c: &ToolCtx, before: Option<Before>, kept: Vec<(i64, PathBuf
         }
     }
     if healix_platform::file::MARKS {
-        let made = match before {
-            Some(b) => with_deadline(LOOK, &on, move || b.after()).await.unwrap_or_default(),
-            None => return,
-        };
-        c.session.live().made = made;
+        let Some((generation, b)) = before else { return };
+        // A promoted command or a concurrent job may still be changing
+        // the workspace. In doubt never infer ownership from the scan.
+        if c.rt.procs.quiet_generation() == Some(generation) {
+            let made = with_deadline(LOOK, &on, move || b.after()).await.unwrap_or_default();
+            if c.rt.procs.quiet_generation() == Some(generation) {
+                c.session.live().made = made;
+            }
+        }
     }
 }

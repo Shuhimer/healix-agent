@@ -115,6 +115,48 @@ impl OpenAi {
     }
 }
 
+// Only OpenRouter Chat documents this wire type. Text, signatures and
+// encrypted details are never inputs, even on an enabled connection.
+#[derive(Default)]
+struct Public {
+    text: String,
+    index: Option<u64>,
+    invalid: bool,
+}
+
+impl Public {
+    fn enabled(cfg: &ProviderConfig) -> bool {
+        cfg.openrouter_summaries && cfg.address().trim_end_matches('/') == "https://openrouter.ai/api/v1"
+    }
+    fn accept(&mut self, detail: &Value) {
+        if self.invalid || detail["type"] != "reasoning.summary" {
+            return;
+        }
+        let Some(part) = detail["summary"].as_str() else {
+            self.invalid = true;
+            return;
+        };
+        if !detail["index"].is_null() && !detail["index"].is_u64() {
+            self.invalid = true;
+            return;
+        }
+        let index = detail["index"].as_u64().unwrap_or_default();
+        if self.index.is_some_and(|seen| index < seen) || self.text.len() + part.len() > 16 * 1024 {
+            self.invalid = true;
+            return;
+        }
+        self.index = Some(index);
+        self.text.push_str(part);
+    }
+    fn publish(self, finish: Option<&str>, sink: Sink<'_>) {
+        if !self.invalid && matches!(finish, Some("stop" | "tool_calls")) && !self.text.trim().is_empty() {
+            // Redact after assembling every fragment, including across indexes.
+            let text = healix_core::text::strip_ansi(&self.text);
+            sink(StreamEvent::PublicSummary(healix_core::redact::redact(&text)));
+        }
+    }
+}
+
 /// Accumulates a response from streamed deltas or one complete message.
 #[derive(Default)]
 struct Acc {
@@ -122,6 +164,7 @@ struct Acc {
     reasoning: String,
     /// Thinking was announced.
     thinks: bool,
+    public: Option<Public>,
     calls: Vec<(String, String, String)>,
     /// Stream index of each entry in `calls`.
     index: Vec<u64>,
@@ -161,7 +204,17 @@ impl Acc {
         let d = choice.get("delta").or(choice.get("message")).unwrap_or(&Value::Null);
         // Services name it differently.
         let thought = |k: &str| d[k].as_str().is_some_and(|t| !t.is_empty());
-        if ["reasoning_content", "reasoning"].iter().any(|k| thought(k)) && !std::mem::replace(&mut self.thinks, true) {
+        let mut detail_seen = false;
+        for detail in d["reasoning_details"].as_array().into_iter().flatten() {
+            detail_seen |=
+                matches!(detail["type"].as_str(), Some("reasoning.summary" | "reasoning.text" | "reasoning.encrypted"));
+            if let Some(public) = self.public.as_mut() {
+                public.accept(detail);
+            }
+        }
+        if (detail_seen || ["reasoning_content", "reasoning"].iter().any(|k| thought(k)))
+            && !std::mem::replace(&mut self.thinks, true)
+        {
             sink(StreamEvent::Thinking { seen: choice.get("delta").is_some() });
         }
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
@@ -263,7 +316,11 @@ impl Provider for OpenAi {
         let mut effort = crate::effort::Effort::new(&self.cfg, req);
         let send = || self.request(reqwest::Method::POST, "/chat/completions", &req.owner);
         let resp = effort.open(send, self.body(req), until, cancel, sink).await?;
-        let mut acc = Acc { usd: self.cfg.costs_in_usd(), ..Default::default() };
+        let mut acc = Acc {
+            usd: self.cfg.costs_in_usd(),
+            public: Public::enabled(&self.cfg).then(Public::default),
+            ..Default::default()
+        };
         let is_sse = resp
             .headers()
             .get("content-type")
@@ -285,7 +342,14 @@ impl Provider for OpenAi {
             body.and_then(|b| acc.apply(&billed::json(&b).map_err(bad)?, sink))
         };
         let (model, usage) = (format!("{}/{}", self.name, req.model), acc.usage);
+        let public = acc.public.take().zip(acc.finish.clone());
         let r = read.and_then(|()| acc.finish(model.clone()));
+        if r.is_ok()
+            && !cancel.is_cancelled()
+            && let Some((summary, finish)) = public
+        {
+            summary.publish(Some(&finish), sink);
+        }
         if r.is_err() && usage.cost_picousd.is_some() {
             sink(StreamEvent::Billed { model, usage });
         }
@@ -296,5 +360,76 @@ impl Provider for OpenAi {
         let until = tokio::time::Instant::now() + Duration::from_secs(self.cfg.request_timeout_secs);
         let v = sse::json(self.request(reqwest::Method::GET, "/models", ""), until).await?;
         Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn only_opted_in_openrouter_summaries_after_success() {
+        let mut cfg = ProviderConfig { base_url: "https://openrouter.ai/api/v1/".into(), ..Default::default() };
+        assert!(!Public::enabled(&cfg));
+        cfg.openrouter_summaries = true;
+        assert!(Public::enabled(&cfg));
+        cfg.base_url = "https://openrouter.ai.example/api/v1".into();
+        assert!(!Public::enabled(&cfg));
+        for (indices, finish, want) in [
+            ([0, 0], Some("stop"), true),
+            ([1, 0], Some("stop"), false),
+            ([0, 1], None, false),
+            ([0, 0], Some("length"), false),
+        ] {
+            let got = std::sync::Mutex::new(vec![]);
+            let mut public = Public::default();
+            public.accept(&json!({"type":"reasoning.text","summary":"private","signature":"signed"}));
+            public.accept(&json!({"type":"reasoning.encrypted","data":"opaque"}));
+            for (index, summary) in indices.into_iter().zip(["safe sk-", "fakecredential1234567890123456"]) {
+                public.accept(&json!({"type":"reasoning.summary","summary":summary,"index":index,"text":"private"}));
+            }
+            public.publish(finish, &|e| got.lock().unwrap().push(e));
+            let got = got.into_inner().unwrap();
+            if want {
+                assert!(
+                    matches!(got.as_slice(), [StreamEvent::PublicSummary(s)] if s.starts_with("safe ") && !s.contains("fakecredential") && !s.contains("private") && !s.contains("opaque") && !s.contains("signed"))
+                );
+            } else {
+                assert!(got.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_details_signal_thinking_without_emitting_private_content() {
+        let mut acc = Acc::default();
+        let events = std::sync::Mutex::new(vec![]);
+        let sink = |e| events.lock().unwrap().push(e);
+        let response = json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.summary","summary":"public"},
+            {"type":"reasoning.text","text":"private"},
+            {"type":"reasoning.encrypted","data":"opaque"}
+        ]}}]});
+        acc.apply(&response, &sink).unwrap();
+        assert!(matches!(events.lock().unwrap().as_slice(), [StreamEvent::Thinking { seen: true }]));
+    }
+    #[test]
+    fn summary_and_raw_details_do_not_enter_agent_replay() {
+        let mut acc = Acc { public: Some(Public::default()), ..Default::default() };
+        acc.apply(
+            &json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"answer",
+            "tool_calls":[{"id":"a","function":{"name":"x","arguments":"{}"}}],
+            "reasoning_details":[{"type":"reasoning.text","text":"hidden","signature":"private"},
+            {"type":"reasoning.summary","summary":"public"}]}}]}),
+            &|_| {},
+        )
+        .unwrap();
+        let got = std::sync::Mutex::new(vec![]);
+        acc.public.take().unwrap().publish(acc.finish.as_deref(), &|e| got.lock().unwrap().push(e));
+        assert!(matches!(got.lock().unwrap().as_slice(),[StreamEvent::PublicSummary(s)] if s=="public"));
+        let answer = acc.finish("m".into()).unwrap();
+        assert_eq!(answer.text, "answer");
+        assert!(answer.meta.is_null());
+        assert_eq!(answer.tool_calls.len(), 1);
     }
 }

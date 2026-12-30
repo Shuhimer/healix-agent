@@ -157,3 +157,65 @@ test("output after eviction shares one row until the final replacement", () => {
   assert.equal(a.records.length, before + 1);
   assert.equal(a.records.at(-1).text, "final");
 });
+
+test("a background handoff retires the foreground controls and requires an instance", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("h");
+  const p = {session_id:"s",host_id:"h",task_id:"t",attempt_id:"a",call_id:"c",cancellable:true,movable:true};
+  a.push({session:"s",seq:1,kind:"command.started",payload:p});
+  assert.equal(a.move(a.rows()[0]),null);
+  p.instance_id = "run";
+  a.snapshot({items:[p]});
+  const [row] = a.rows();
+  assert.deepEqual(a.move(row), {method:"command.background",params:{
+    session:"s",session_id:"s",host_id:"h",task_id:"t",attempt_id:"a",call_id:"c",instance_id:"run"
+  }});
+  a.push({session:"s",seq:2,kind:"command.moved",payload:{...p,id:"proc_1",running:true}});
+  a.snapshot({items:[p]});
+  assert.equal(a.move(row),null);
+  assert.equal(a.target(row),null);
+  assert.equal(a.rows().filter(a.active).length,1);
+  const [job] = a.rows();
+  assert.equal(job.id,"proc_1");
+  assert.equal(a.target(job).method,"process.stop_guarded");
+  a.offline();
+  assert.equal(a.target(job),null);
+});
+
+test("child previews are per run, bounded and reconciled against live updates", async () => {
+  const {activity} = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const child = {role:"tester",id:"a",run_id:"r",state:"running",task:"question"};
+  a.agents([child]);
+  const piece = (revision, text, run_id="r") => ({id:"a",run_id,revision,text});
+  const send = p => a.push({session:"s",kind:"agent.output",payload:p});
+  assert.ok(send(piece(3,"progress")));
+  assert.ok(!send(piece(4,"wrong","old")));
+  assert.ok(!send(piece(2,"stale")));
+  a.agents([{...child,preview:piece(1,"stale")}]);
+  assert.equal(a.rows()[0].text,"question\nprogress");
+  for (let n=4;n<10004;n++) send(piece(n,String(n)));
+  assert.equal(a.rows()[0].text,"question\n10003");
+  a.push({session:"s",kind:"agent.updated",payload:{...child,state:"completed",result:"answer"}});
+  a.agents([{...child,preview:piece(99999,"stale")}]);
+  assert.ok(!send(piece(10005,"late")));
+  assert.equal(a.rows()[0].text,"question\nanswer");
+  assert.equal(a.target(a.rows()[0]),null);
+});
+
+test("a completion-only public summary has no invented interval or private fallback", async () => {
+  const {activity} = await import("../web/feed.js");
+  const a = activity("s");
+  const event = (kind, payload) => a.push({session:"s",task:"t",kind,payload});
+  event("thinking.completed",{});
+  event("thinking.summary",{text:"first"});
+  assert.equal(a.rows()[0].text,"first");
+  assert.equal(a.rows()[0].elapsed,undefined);
+  event("thinking.completed",{});
+  assert.equal(a.rows()[0].text,"");
+  event("thinking.summary",{text:"second",reasoning:"hidden"});
+  assert.equal(a.rows()[0].text,"second");
+  assert.ok(!JSON.stringify(a.rows()).includes("hidden"));
+});

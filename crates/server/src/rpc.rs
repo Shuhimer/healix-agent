@@ -44,6 +44,7 @@ pub const CAPABILITIES: &[&str] = &[
     "session_pages",
     "agents",
     "agent.list_scoped",
+    "agent.output",
     "agent.cancel_guarded",
     "approvals",
     "processes",
@@ -61,6 +62,8 @@ pub const CAPABILITIES: &[&str] = &[
     "undo",
     "shell",
     "command.stop",
+    "command.background",
+    "process.stop_guarded",
     "mcp",
     "mcp.oauth",
     "hooks",
@@ -150,6 +153,8 @@ fn access(method: &str) -> Option<Access> {
         | "workspace.add"
         | "workspace.remove"
         | "command.stop"
+        | "command.background"
+        | "process.stop_guarded"
         | "process.stop"
         | "memory.save"
         | "memory.update"
@@ -1296,6 +1301,44 @@ impl Server {
                 }).collect());
                 v
             }
+            "command.background" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                let unavailable = || Said::new("e.background_unavailable");
+                // Do not hold either a lease or the output map over a policy
+                // or database read. Check the exact attempt again at commit.
+                let ticket = lock(&self.commands).candidate(&i.id, p);
+                if let Some((tool, h)) = ticket {
+                    let open = self.opened(&i.id).ok_or_else(unavailable)?;
+                    if !self.rt.tool_allowed(&open, "process_start")
+                        || !self.rt.tool_allowed(&open, &tool)
+                        || open.planning()
+                        || open.live().auto.active()
+                        || !self.rt.policy.may_background(&tool, &h.assessment, open.permission(), &open.workspace)
+                        || self
+                            .rt
+                            .db
+                            .count("SELECT count(*) FROM approvals WHERE session_id=?1 AND status='pending'", [&i.id])?
+                            > 0
+                        || lock(&self.questions).contains_key(&i.id)
+                    {
+                        bail!(unavailable());
+                    }
+                } else if lock(&self.commands).receipt(&i.id, p).is_none() {
+                    bail!(unavailable());
+                }
+                let leases = lock(&self.leases);
+                if self.stop.is_cancelled()
+                    || self.under_pressure.load(std::sync::atomic::Ordering::Relaxed)
+                    || !leases
+                        .get(&i.id)
+                        .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+                {
+                    bail!(Said::new("e.busy_task_changed"));
+                }
+                let id = lock(&self.commands).promote(self, &i.id, p).ok_or_else(unavailable)?;
+                json!({"id":id, "instance_id": self.instance_id})
+            }
             "command.stop" => {
                 let i = session()?;
                 self.check_control(conn, &i.id)?;
@@ -1320,6 +1363,24 @@ impl Server {
                 let (t, next, partial) = self.rt.procs.display_output(s("id"), p["since"].as_u64().unwrap_or(0))?;
                 json!({"text": text::progress(&t), "next": next, "partial":partial,"running":info.running,
                        "bytes":info.output_bytes,"exit_code":info.exit_code,"instance_id":self.instance_id})
+            }
+            "process.stop_guarded" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                {
+                    let leases = lock(&self.leases);
+                    if p["host_id"] != self.server_id
+                        || p["instance_id"] != self.instance_id
+                        || !leases
+                            .get(&i.id)
+                            .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+                        || !self.rt.procs.request_stop(&i.id, s("id"))
+                    {
+                        bail!(Said::new("e.busy_task_changed"));
+                    }
+                }
+                let info = self.rt.procs.stop(s("id")).await?;
+                json!({"id":info.id, "running":info.running, "exit_code":info.exit_code})
             }
             "process.stop" => json!(self.rt.procs.stop(s("id")).await?),
             "model.list" => {
