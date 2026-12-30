@@ -218,8 +218,8 @@ fn is_frame(l: &str) -> bool {
 fn env(extra: &str) -> Env {
     let e = Env::with(extra);
     let long = "wide ".repeat(30);
-    // It ends within a row of the table. The daemon shows a text while it is
-    // written in pieces of 4000 bytes, so the last word is as long as that.
+    // Pause the provider mid-table. A correctly flushed preview shows every
+    // word it has already sent, even while it holds the stream open.
     let first = format!(
         "## 보고\n\n이 문단은 폭이 바뀔 때 다시 접히는지 보려고 일부러 길게 썼고 화면 폭보다 깁니다 그래서 여러 줄이 됩니다\n\n```\nlet a_line_of_code_that_is_long_enough_to_be_broken = \"in a narrow terminal\";\n```\n{}\n|항목|설명|\n|---|---|\n|세션복구|이어짐|\n|원격",
         "긴글".repeat(700)
@@ -233,7 +233,7 @@ fn env(extra: &str) -> Env {
         {"when": "note it", "step": 0, "tool_calls": [{"name": "write", "arguments": {"path": "메모.txt", "content": format!("{long}\n둘째 줄\n")}}]},
         {"when": "note it", "step": 1, "text": "Noted."},
         {"when": "slowly", "step": 0, "text": first, "linger_ms": 60_000},
-        {"when": "in parts", "step": 0, "text": format!("{first}|연결됨|\n\nend of report"), "linger_ms": 3000},
+        {"when": "in parts", "step": 0, "text": first, "after_linger": "|연결됨|\n\nend of report", "linger_ms": 3000},
         {"when": "", "text": "Hello! I heard you."}
     ]);
     std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
