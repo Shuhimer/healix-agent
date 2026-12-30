@@ -146,6 +146,8 @@ impl ModelRouter {
         let same = |n: &str| {
             let json = |p: Option<&ProviderConfig>| serde_json::to_value(p).ok();
             json(old.providers.get(n)) == json(new.providers.get(n))
+                && old.providers.get(n).and_then(|p| p.inherited_effort.as_ref())
+                    == new.providers.get(n).and_then(|p| p.inherited_effort.as_ref())
         };
         let changed: Vec<&String> =
             new.providers.keys().chain(old.providers.keys().filter(|k| !new.providers.contains_key(*k))).collect();
@@ -697,6 +699,10 @@ mod tests {
         assert!(p.len() == 1 && p[0].starts_with("b: "), "{p:?}");
         r.reload(&toml(one));
         assert!(r.client("b").is_err());
+        let mut updated = toml(one);
+        updated.providers.get_mut("a").unwrap().inherited_effort = Some("high".into());
+        assert!(r.reload(&updated).is_empty());
+        assert!(!Arc::ptr_eq(&before, &r.client("a").unwrap()), "apply inherited effort changes");
     }
 
     #[test]
