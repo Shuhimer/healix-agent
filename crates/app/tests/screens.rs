@@ -287,11 +287,13 @@ fn what_leads_nowhere_shows_nothing_twice() {
     t.send("a draft");
     t.send("\x03");
     t.line("/switch nosuch");
-    let s = t.wait("nosuch");
-    assert!(s.contains("no session") || s.contains("nosuch"), "{s}");
+    // An echoed command can already contain its argument before the error
+    // arrives. Wait for the actual response before typing the next command.
+    let s = t.wait_until("missing session", |s| s.contains("no session") && s.contains("nosuch"));
+    assert!(s.contains("no session") && s.contains("nosuch"), "{s}");
     once(&t, "a session that does not exist");
     t.line("/connect nowhere");
-    t.wait_until("an error", |s| s.matches("nowhere").count() >= 1);
+    t.wait_until("missing remote", |s| s.contains("no remote") && s.contains("nowhere"));
     once(&t, "a host that does not exist");
     t.line("/history");
     t.wait("Enter opens");

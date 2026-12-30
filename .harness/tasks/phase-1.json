@@ -3298,5 +3298,55 @@
     "evidence": [
       "The CLI rejected the sandbox purpose and the disabled check gave no probe instructions. A path containing an apostrophe was part of shell code."
     ]
+  },
+  {
+    "id": "A-61",
+    "title": "Separate tool execution and session events from orchestration",
+    "description": "Keep existing protocol, policy and screen behavior while separating the responsibilities of large modules.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-57",
+      "A-58"
+    ],
+    "acceptance": [
+      "Keep role checks, attachment, approval handling and the tool policy on their existing paths",
+      "Isolate browser row replay and eviction per pane without a DOM or a daemon",
+      "Embed and check the new asset without changing the protocol"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public",
+      "crates/app/src/web/mod.rs::no_script_of_the_browser_makes_markup_or_code_of_text",
+      "crates/server/tests/sessions.rs::one_controller_many_observers",
+      "crates/server/tests/sessions.rs::feed_survives_connection_loss_without_gaps",
+      "crates/server/tests/tasks.rs::approvals_are_bound_to_the_reviewed_operation",
+      "crates/app/tests/screens.rs::watching_stays_watching_after_a_look_aside",
+      "crates/agent/tests/reuse.rs::a_service_can_reuse_most_of_long_work",
+      "crates/app/tests/screens.rs::what_leads_nowhere_shows_nothing_twice"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-feed.mjs",
+      "node sdk/generate.mjs --check"
+    ],
+    "files": [
+      "crates/agent/src/runtime/calls.rs",
+      "crates/server/src/rpc/control.rs",
+      "crates/server/src/rpc/subscribe.rs",
+      "crates/server/src/tasks/events.rs",
+      "crates/app/src/chat/events.rs",
+      "web/feed.js",
+      "scripts/web-feed.mjs"
+    ],
+    "limitations": [
+      "The isolated browser tests cover row state. Layout and transport require browser checks."
+    ],
+    "evidence": [
+      "The asset test and isolated feed tests failed before extraction. Separate panes, parallel tool results, resets and eviction are covered.",
+      "The terminal test observed a pasted host name containing the next command. It now waits for both missing-target errors instead of matching the echoed input. All 19 screen tests passed.",
+      "A local source comparison matched 228 Rust function bodies before and after extraction, ignoring visibility. Chromium 156 with a scripted model passed the browser exercise, including four panes and 40,000 events."
+    ]
   }
 ]

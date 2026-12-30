@@ -28,6 +28,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Check local readiness with `doctor --for coding|daemon|monitoring|web`.
   A new `run` no longer leaves an empty session when no model is configured.
 
+### Changed
+
+- Separate session control, event handling and tool execution into smaller
+  modules. Browser timelines can now be tested without a connection or a DOM.
+
 ### Fixed
 
 - Recover rejected terminal prompts with their pictures. Check missing task
