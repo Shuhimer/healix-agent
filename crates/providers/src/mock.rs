@@ -43,6 +43,7 @@ struct Rule {
     error_times: Option<u32>,
     #[serde(default)]
     delay_ms: u64,
+    thinking_seen: Option<bool>,
     /// The answer ends at the output limit.
     #[serde(default)]
     cut: bool,
@@ -142,6 +143,9 @@ impl Provider for Mock {
             .iter()
             .find(|r| matches(&r.when, user) && matches(&r.system, &req.system) && r.step.is_none_or(|s| s == step));
         if let Some(r) = rule {
+            if let Some(seen) = r.thinking_seen {
+                sink(StreamEvent::Thinking { seen });
+            }
             let gate = r.until.as_ref().zip(self.cfg.script.as_ref()).map(|(name, s)| s.with_file_name(name));
             let answer = async {
                 tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;

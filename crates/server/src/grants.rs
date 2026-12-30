@@ -133,6 +133,7 @@ impl Server {
     pub(crate) fn resolved_approval(&self, id: &str) -> Result<Value> {
         let a = self.approval(id)?;
         let session = a["session"].as_str().unwrap_or("");
+        self.agent_approval(&a, false, None);
         self.hub.emit(session, None, "approval.resolved", a.clone());
         self.answered(session);
         if a["context"]["deferred"] == true {
@@ -158,6 +159,7 @@ impl Server {
             }
             let a = self.approval(id)?;
             let session = a["session"].as_str().unwrap_or("");
+            self.agent_approval(&a, false, None);
             self.hub.emit(session, None, "approval.resolved", a.clone());
             let what = a["context"]["summary"].as_str().unwrap_or("");
             self.tell_grants(

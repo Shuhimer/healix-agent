@@ -1528,6 +1528,34 @@ mod tests {
     use healix_storage::Db;
 
     #[tokio::test]
+    async fn activity_summary_is_transient_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        s.set_state(&session, "running").unwrap();
+        let filter = healix_client::Filter { session, kinds: vec!["thinking.".into()], ..Default::default() };
+        let mut feed = s.hub.lost(&filter);
+        let secret = "summary-secret-canary";
+        healix_core::redact::register(secret);
+        ui.public_summary(format!("visible text {secret}"));
+        feed.look();
+        let events = feed.among(vec![], false);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "thinking.summary");
+        let text = events[0].payload["text"].as_str().unwrap();
+        assert!(text.contains("visible text") && !text.contains(secret));
+        assert!(s.hub.after(&filter, 0, 10).unwrap().is_empty());
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_sibling_tool_is_still_active_after_a_call_ends() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(&dir.path().join("home"));

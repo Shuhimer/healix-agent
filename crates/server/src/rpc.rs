@@ -42,6 +42,8 @@ pub const CAPABILITIES: &[&str] = &[
     "live_sessions",
     "session_pages",
     "agents",
+    "agent.list_scoped",
+    "agent.cancel_guarded",
     "approvals",
     "processes",
     "workspaces",
@@ -136,6 +138,7 @@ fn access(method: &str) -> Option<Access> {
         | "task.retry"
         | "task.priority"
         | "agent.cancel"
+        | "agent.cancel_guarded"
         | "approval.resolve"
         | "grant.add"
         | "grant.withdraw"
@@ -259,6 +262,7 @@ fn repeatable(method: &str) -> bool {
             | "task.retry"
             | "task.priority"
             | "agent.cancel"
+            | "agent.cancel_guarded"
             | "process.stop"
             | "policy.pause"
             | "policy.resume"
@@ -1189,6 +1193,10 @@ impl Server {
                 self.set_priority(s("id"), serde_json::from_value::<Priority>(p["priority"].clone())?)?
             }
 
+            "agent.list" if p.get("session").is_some() => {
+                let root = self.rt.sessions.get(s("session"))?;
+                json!(self.attached_agents(&root.id, self.hub.tip()?)?)
+            }
             "agent.list" => json!(self.rt.subagents.list()),
             "agent.get" => {
                 let id = self.rt.subagents.find(s("id"))?;
@@ -1202,7 +1210,26 @@ impl Server {
                 v
             }
             "agent.cancel" => {
-                self.rt.subagents.cancel(&self.rt.subagents.find(s("id"))?)?;
+                let id = self.rt.subagents.find(s("id"))?;
+                let root = self.rt.subagents.owner(&id)?;
+                self.check_control(conn, &root)?;
+                self.rt.subagents.cancel_owned(&root, &id, None)?;
+                json!({})
+            }
+            "agent.cancel_guarded" => {
+                let root = s("session");
+                let id = s("id");
+                self.check_control(conn, root)?;
+                let leases = lock(&self.leases);
+                if s("server_id") != self.server_id
+                    || s("run_id").is_empty()
+                    || !leases
+                        .get(root)
+                        .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+                {
+                    bail!(Said::new("e.busy_task_changed"));
+                }
+                self.rt.subagents.cancel_owned(root, id, Some(s("run_id")))?;
                 json!({})
             }
 

@@ -100,6 +100,12 @@ impl Server {
                 _ => break,
             }
         }
+        if let Some(child) = a["session_id"].as_str().filter(|&id| id != root)
+            && let Some(status) = self.rt.subagents.for_session(child)
+        {
+            a["agent_id"] = json!(status.id);
+            a["agent_role"] = json!(healix_core::redact::redact(&status.role));
+        }
         let s = self.rt.sessions.get(&root).ok();
         a["session"] = json!(root);
         a["session_name"] = json!(s.as_ref().map(|s| s.label()));
@@ -107,6 +113,19 @@ impl Server {
         a["hostname"] = json!(self.rt.host.hostname);
         a
     }
+    pub(crate) fn agent_approval(&self, approval: &Value, pending: bool, task: Option<&str>) {
+        let (Some(child), Some(id), Some(root)) =
+            (approval["session_id"].as_str(), approval["id"].as_str(), approval["session"].as_str())
+        else {
+            return;
+        };
+        if child != root
+            && let Some(status) = self.rt.subagents.approval(child, id, pending)
+        {
+            self.hub.emit(root, task, "agent.updated", json!(status));
+        }
+    }
+
     pub fn approvals(&self, pending: bool) -> Result<Vec<Value>> {
         let _ = self.rt.db.approval_status("");
         let rows = self.rt.db.rows(

@@ -16,6 +16,11 @@ pub enum AgentEvent {
     },
     /// Text streamed since the last message boundary is void.
     TextReset,
+    ThinkingStarted,
+    ThinkingCompleted {
+        elapsed_ms: Option<u64>,
+    },
+    Responding,
     /// The provider has explicitly scheduled another attempt.
     ProviderRetry {
         attempt: u32,
@@ -162,6 +167,8 @@ pub trait Ui: Send + Sync {
     async fn propose(&self, _plan: &str) -> PlanAnswer {
         PlanAnswer::Unavailable
     }
+    /// Display only. Deliberately separate from serializable events.
+    fn public_summary(&self, _text: String) {}
     /// Whether anybody could type "go on" after an answer. If not, work of
     /// several steps is checked once more before it ends.
     fn somebody(&self) -> bool {

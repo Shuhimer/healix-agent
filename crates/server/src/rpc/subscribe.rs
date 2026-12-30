@@ -139,17 +139,88 @@ impl Server {
         let events = &events[left..];
         let (pictures, length) = self.pictures(&info.id)?;
         let running = lock(&self.running).get(&info.id).map(|r| r.task.clone());
+        let agents = self.attached_agents(&info.id, seq)?;
+        let mut approvals: Vec<_> =
+            self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect();
+        for a in &mut approvals {
+            if let Some(agent) = agents.iter().find(|status| status["session"] == a["session_id"]) {
+                a["agent_id"] = agent["id"].clone();
+                a["agent_role"] = agent["role"].clone();
+            }
+        }
         Ok(json!({
             "pictures": pictures,
             "while_busy": self.rt.config.execution.while_busy, "running_task": running,
             "session": self.summary(&info)?, "mode": mode, "seq": seq, "events": events, "events_left_out": left,
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
-            "approvals": self.approvals(true)?.into_iter().filter(|a| a["session"] == info.id.as_str()).collect::<Vec<_>>(),
+            "agents": agents, "approvals": approvals,
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
             "approval_list": self.approval_list(&info.id)?,
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
             "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": length,
         }))
+    }
+
+    /// Live children take precedence over the latest recorded status. A
+    /// daemon restart leaves no token that could control a prior execution.
+    pub(super) fn attached_agents(&self, root: &str, seq: i64) -> Result<Vec<Value>> {
+        let below = self.rt.sessions.below(root)?;
+        if below.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut current = self.rt.subagents.in_sessions(&below);
+        current.sort_by(|a, b| (b.state == "running", &b.updated_at).cmp(&(a.state == "running", &a.updated_at)));
+        let mut agents = vec![];
+        let mut recent = 0;
+        for status in current {
+            if status.state != "running" {
+                if recent >= 50 {
+                    break;
+                }
+                recent += 1;
+            }
+            agents.push(healix_core::redact::redact_json(&json!(status)));
+        }
+        if recent < 50 {
+            let rows = self.rt.db.rows(
+                "SELECT payload FROM session_events WHERE seq IN (
+                 SELECT max(seq) FROM session_events WHERE session_id=?1 AND seq<=?2 AND kind='agent.updated'
+                 GROUP BY json_extract(payload,'$.session') ORDER BY max(seq) DESC LIMIT 50)
+                 ORDER BY seq DESC",
+                params![root, seq],
+            )?;
+            for mut row in rows {
+                let mut status = row["payload"].take();
+                let Some(session) = status["session"].as_str() else { continue };
+                if !below.iter().any(|s| s == session) || agents.iter().any(|s| s["session"] == session) {
+                    continue;
+                }
+                if status["state"] == "running" {
+                    status["state"] = json!("unknown");
+                    status["tool"] = json!("");
+                    status["approval_id"] = Value::Null;
+                }
+                status["run_id"] = Value::Null;
+                agents.push(status);
+                recent += 1;
+                if recent >= 50 {
+                    break;
+                }
+            }
+        }
+        // The full result remains available separately, including when the
+        // ordinary event tail was omitted to fit the attachment.
+        for status in &mut agents {
+            for key in ["task", "role", "result", "tool", "model"] {
+                if let Some(text) = status[key].as_str()
+                    && text.len() > 4096
+                {
+                    status[key] = json!(healix_core::text::truncate_middle(text, 4096).0);
+                    status["truncated"] = json!(true);
+                }
+            }
+        }
+        Ok(agents)
     }
 
     /// The highest number of a picture in a conversation, and how many messages
