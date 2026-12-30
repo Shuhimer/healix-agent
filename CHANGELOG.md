@@ -7,6 +7,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Choose reasoning effort in the terminal or browser, or override it for one task.
 - Use medium reasoning effort on supported models and try lower levels
   when a provider explicitly rejects the requested level.
 - Choose a model and approval mode for an idle browser session from

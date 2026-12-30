@@ -1066,7 +1066,7 @@ function pane(sid, summary, watch = false) {
       if (name === "sessions") return picker();
       if (name === "changes") return $("changes").click();
       if (!canAct()) return false;
-      if (name === "model" || name === "permission") return pickerSettings.open(name);
+      if (name === "model" || name === "effort" || name === "permission") return pickerSettings.open(name);
       if (name === "new") return $("new").click();
       if (name === "stop") return link.call("session.interrupt", { session: sid }, true);
       if (name === "send" && text && !question && !waiting.length && !delivery.pending) return send(text);

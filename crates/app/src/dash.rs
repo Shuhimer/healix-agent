@@ -178,6 +178,7 @@ impl Shell for Host<'_> {
                 // Done beside the visit.
                 Outcome::Edit(_)
                 | Outcome::Model
+                | Outcome::Effort
                 | Outcome::Login
                 | Outcome::Copy(_)
                 | Outcome::StatusLine(_)

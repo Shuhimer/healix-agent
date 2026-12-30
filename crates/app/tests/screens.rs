@@ -162,7 +162,12 @@ fn control_that_was_refused_is_not_taken_later() {
     t.line("/switch nosuch");
     t.wait_until("again", |s| s.matches("no session").count() == 2);
     settle();
-    assert!(input_is_ro(&t.screen()), "{}", t.screen());
+    // A redraw may split the response and the input across PTY reads.
+    // Wait for either mode so an unexpected grant fails immediately.
+    let frame = t.wait_until("mode after both refusals", |s| {
+        s.matches("no session").count() == 2 && (s.contains("(ro)") || s.contains("asks before changes"))
+    });
+    assert!(input_is_ro(&frame), "{frame}");
 }
 
 fn input_is_ro(s: &str) -> bool {

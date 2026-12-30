@@ -305,14 +305,20 @@ impl Sessions {
                 bail!(Said::new("e.a_session_named_already_exists").with("name", format!("{:?}", name)));
             }
         }
-        self.db.exec(
-            "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,planning,title)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,?13,coalesce(?7,''))",
-            params![
-                id, n.parent, n.kind, n.workspace.to_string_lossy(), profile_name(n.profile), now(), n.name, n.description,
-                serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident, n.planning
-            ],
-        )?;
+        self.db.tx(|db| {
+            db.execute(
+                "INSERT INTO sessions(id,parent_id,kind,workspace,profile,created_at,updated_at,name,description,labels,preset,settings,incident_id,planning,title)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10,?11,?12,?13,coalesce(?7,''))",
+                params![
+                    id, n.parent, n.kind, n.workspace.to_string_lossy(), profile_name(n.profile), now(), n.name, n.description,
+                    serde_json::to_string(&n.labels)?, n.preset, serde_json::to_string(&n.settings)?, n.incident, n.planning
+                ],
+            )?;
+            if let Some(effort) = n.settings.effort.as_deref() {
+                db.execute("INSERT INTO kv VALUES(?1,?2,?3)",params![format!("session.effort.{id}"),effort,now()])?;
+            }
+            Ok(())
+        })?;
         self.get(id)
     }
 
@@ -332,7 +338,16 @@ impl Sessions {
     }
 
     pub fn update_settings(&self, id: &str, s: &SessionPreset) -> Result<()> {
-        self.db.exec("UPDATE sessions SET settings=?2 WHERE id=?1", params![id, serde_json::to_string(s)?])?;
+        self.db.tx(|db| {
+            db.execute("UPDATE sessions SET settings=?2 WHERE id=?1", params![id, serde_json::to_string(s)?])?;
+            let key = format!("session.effort.{id}");
+            if let Some(effort) = s.effort.as_deref() {
+                db.execute("INSERT OR REPLACE INTO kv VALUES(?1,?2,?3)", params![key, effort, now()])?;
+            } else {
+                db.execute("DELETE FROM kv WHERE key=?1", [key])?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -343,15 +358,21 @@ impl Sessions {
 
     /// Remove a session and its conversation. Audit and incident records stay.
     pub fn delete(&self, id: &str) -> Result<()> {
-        self.db.exec("DELETE FROM session_events WHERE session_id=?1", [id])?;
-        self.db.exec("DELETE FROM sessions WHERE id=?1", [id])?;
+        self.db.tx(|db| {
+            db.execute("DELETE FROM session_events WHERE session_id=?1", [id])?;
+            db.execute("DELETE FROM kv WHERE key=?1", [format!("session.effort.{id}")])?;
+            db.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+            Ok(())
+        })?;
         self.db.clean_transcripts()
     }
 
-    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning";
+    const COLS: &str = "id,parent_id,kind,title,workspace,profile,status,objective,summary,input_tokens,output_tokens,created_at,updated_at,name,description,labels,preset,state,settings,incident_id,cached_tokens,planning,(SELECT value FROM kv WHERE key='session.effort.'||sessions.id)";
 
     fn map(r: &healix_storage::rusqlite::Row) -> healix_storage::rusqlite::Result<SessionInfo> {
         let p: String = r.get(5)?;
+        let mut settings: SessionPreset = serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default();
+        settings.effort = r.get(22)?;
         Ok(SessionInfo {
             id: r.get(0)?,
             parent_id: r.get(1)?,
@@ -371,7 +392,7 @@ impl Sessions {
             labels: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
             preset: r.get(16)?,
             state: r.get(17)?,
-            settings: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
+            settings,
             incident_id: r.get(19)?,
             cached_tokens: r.get::<_, i64>(20)? as u64,
             planning: r.get(21)?,
@@ -1120,6 +1141,28 @@ mod tests {
         s.delete(&id)?;
         assert!(s.get(&id).is_err());
         assert_eq!(s.db.count("SELECT count(*) FROM transcript_cleanup", [])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn effort_preserves_legacy_presets_and_forks_independently() -> Result<()> {
+        let sessions = sessions();
+        let a = sessions.create("chat", Path::new("/work"), Profile::Supervised, None)?;
+        let mut prefs = a.settings;
+        prefs.deny_tools = vec!["exec".into()];
+        prefs.effort = Some("high".into());
+        sessions.update_settings(&a.id, &prefs)?;
+        let row = sessions.db.row("SELECT settings AS raw FROM sessions WHERE id=?1", [&a.id])?.unwrap();
+        let raw: Value = serde_json::from_str(row["raw"].as_str().unwrap())?;
+        assert!(raw.get("effort").is_none());
+        assert_eq!(raw["deny_tools"], json!(["exec"]));
+        let b = sessions.branch(&a.id, None, false, false)?;
+        assert_eq!(b.settings, prefs);
+        prefs.effort = None;
+        sessions.update_settings(&a.id, &prefs)?;
+        assert_eq!(sessions.get(&b.id)?.settings.effort.as_deref(), Some("high"));
+        sessions.delete(&b.id)?;
+        assert_eq!(sessions.db.count("SELECT count(*) FROM kv WHERE key LIKE 'session.effort.%'", [])?, 0);
         Ok(())
     }
 

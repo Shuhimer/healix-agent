@@ -104,3 +104,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0095 | [Reach temporary approval with the mode key](docs/adr/0095-mode-key.md) |
 | 0096 | [Change one session setting from a browser pane](docs/adr/0096-session-pickers.md) |
 | 0097 | [Lower reasoning effort only after a value rejection](docs/adr/0097-provider-effort.md) |
+| 0098 | [Choose reasoning effort at a session or task boundary](docs/adr/0098-session-effort.md) |

@@ -67,6 +67,7 @@ pub enum Outcome {
     History,
     /// The list of models.
     Model,
+    Effort,
     /// Set up another service.
     Login,
     /// Choose what of this answer to copy.
@@ -274,6 +275,7 @@ impl Chat<'_> {
 /// means something else.
 async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &mut Drafts) -> bool {
     match what {
+        Outcome::Effort => models::effort(app, conn, session).await,
         Outcome::Model => models::choose(app, conn, session).await,
         Outcome::Login => models::login(app, conn, session).await,
         Outcome::Copy(answer) => copy::choose_part(app, conn, answer).await,
@@ -333,7 +335,7 @@ fn past(app: &App, session: &str) -> Result<Option<Text>> {
 
 /// Parameters of a new session in the current directory.
 pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Result<String> {
-    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
+    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)), &conn.link)?;
     p["name"] = json!(name);
     let v = conn.link.act("session.create", p).await?;
     Ok(v["id"].as_str().unwrap_or_default().into())
@@ -342,7 +344,10 @@ pub async fn create(conn: &Conn, new: &NewSession, name: Option<String>) -> Resu
 /// An empty session for the same place and with the same model.
 async fn again(conn: &Conn, session: &str, new: &NewSession) -> Result<String> {
     let old = conn.link.get("session.get", json!({"session": session})).await?;
-    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)))?;
+    let mut p = ops::new_session(new, !matches!(conn.kind, Kind::Remote(_)), &conn.link)?;
+    if old["effort"].is_string() {
+        p["effort"] = old["effort"].clone();
+    }
     for k in ["model", "profile", "permission"] {
         p[k] = old[k].clone();
     }
@@ -439,6 +444,7 @@ pub async fn session_loop(
             },
             // Done beside the visit.
             Outcome::Edit(_)
+            | Outcome::Effort
             | Outcome::Model
             | Outcome::Login
             | Outcome::Copy(_)

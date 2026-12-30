@@ -247,6 +247,11 @@ impl ModelRouter {
         self.parse(&setup.model.name)
     }
 
+    /// The preference in the current (possibly reloaded) provider setup.
+    pub fn effort_default(&self, model: &ModelRef) -> Option<String> {
+        self.setup().providers.get(&model.provider)?.effort(&model.model).map(str::to_owned)
+    }
+
     pub fn client(&self, provider: &str) -> Result<Arc<dyn Provider>, ProviderError> {
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = clients.get(provider) {

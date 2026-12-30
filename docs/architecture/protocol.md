@@ -470,3 +470,14 @@ Only the live interactive operator can change it. Never retry automatically.
 
 A normal SDK prompt never opts in. After disconnect, inspect state again
 and require a new confirmation. See [ADR 83](../adr/0083-session-auto-approval.md).
+
+### Reasoning effort
+
+Check for `session.effort` before sending `effort` on `session.create`,
+`session.update` or `task.submit`. Values are `low`, `medium`, `high`,
+`xhigh`. Use `default` to clear the session preference. On a task it
+means no task override. A task override does not join a running turn.
+Session summaries expose the preference as `effort` (null if unset)
+and `effort_default` for the current model (null when unavailable).
+The provider can negotiate a lower value on one request. Neither field
+promises that the provider accepted a particular level.

@@ -816,6 +816,13 @@ async fn guarded_settings_require_a_live_controller_and_a_current_choice() {
     let before = &row["session"];
     let expected = json!({"model":before["model"],"permission":before["permission"],"accept_edits":before["accept_edits"],
         "planning":before["planning"],"auto_approve":false});
+    let mut effort = json!({"session":sid,"effort":"medium","expected_mode":expected});
+    assert!(a.act_now("session.update", effort.clone()).await.is_err());
+    effort["expected_mode"]["effort"] = Value::Null;
+    assert!(b.act_now("session.update", effort.clone()).await.is_err());
+    assert_eq!(act(&a, "session.update", effort.clone()).await["effort"], "medium");
+    effort["effort"] = json!("low");
+    assert!(a.act_now("session.update", effort).await.is_err());
     let mut change = json!({"session":sid,"permission":"read_only","accept_edits":false,"expected_mode":expected});
     assert!(b.act_now("session.update", change.clone()).await.is_err());
     for (key, value) in [
@@ -860,4 +867,26 @@ async fn denied_choice_preserves_the_current_approval_scope() {
     assert!(a.act_now("session.update", change).await.is_err());
     assert!(get(&a, "session.get", json!({"session":sid})).await["auto_approve"].is_object());
     s.shutdown().await;
+}
+
+#[tokio::test]
+async fn effort_requires_control_and_valid_levels() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let a = link(&s, "one", Role::Operator).await;
+    let b = link(&s, "two", Role::Operator).await;
+    let v = act(&a, "session.create", json!({"cwd":h.a(),"effort":"high"})).await;
+    assert_eq!(v["effort"], "high");
+    let sid = id(&v);
+    get(&a, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let update = |level: &str| json!({"session":sid,"effort":level});
+    assert!(b.act("session.update", update("low")).await.is_err());
+    assert!(a.act("session.update", update("invalid")).await.is_err());
+    assert_eq!(get(&a, "session.get", json!({"session":sid})).await["effort"], "high");
+    for level in ["low", "medium", "high", "xhigh"] {
+        assert_eq!(act(&a, "session.update", update(level)).await["effort"], level);
+    }
+    assert_eq!(act(&a, "session.update", update("default")).await["effort"], Value::Null);
+    assert!(a.act("session.create", json!({"cwd":h.a(),"effort":"invalid"})).await.is_err());
+    assert!(a.act("task.submit", json!({"session":sid,"prompt":"x","effort":"invalid"})).await.is_err());
 }

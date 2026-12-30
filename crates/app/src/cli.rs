@@ -64,6 +64,9 @@ pub struct NewSession {
     /// Model as PROVIDER/MODEL or MODEL
     #[arg(long, short)]
     pub model: Option<String>,
+    /// Reasoning effort for supported models
+    #[arg(long, value_parser = ["low", "medium", "high", "xhigh"])]
+    pub effort: Option<String>,
     /// Permission: read_only, interactive, supervised or autonomous (never more than the policy allows)
     #[arg(long)]
     pub permission: Option<String>,
@@ -84,6 +87,7 @@ impl NewSession {
         let all = [
             ("--profile", &self.profile),
             ("--model", &self.model),
+            ("--effort", &self.effort),
             ("--permission", &self.permission),
             ("--cwd", &self.cwd),
             ("--workspace", &self.workspace),
@@ -105,6 +109,7 @@ impl NewSession {
         *self = Self {
             profile: before.profile.or(self.profile.take()),
             model: before.model.or(self.model.take()),
+            effort: before.effort.or(self.effort.take()),
             permission: before.permission.or(self.permission.take()),
             cwd: before.cwd.or(self.cwd.take()),
             workspace: before.workspace.or(self.workspace.take()),
@@ -137,7 +142,7 @@ impl Cli {
             Cmd::Run(r) => {
                 r.new.take(new)?;
                 // A model can be chosen for one prompt. The rest the session has.
-                match r.new.given().into_iter().find(|o| r.session.is_some() && *o != "--model") {
+                match r.new.given().into_iter().find(|o| r.session.is_some() && !matches!(*o, "--model" | "--effort")) {
                     Some(o) => Err((o, "--session".into())),
                     None => Ok(()),
                 }

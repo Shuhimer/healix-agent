@@ -15,6 +15,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/help", "chat.help.help"),
     ("/status", "chat.help.status"),
     ("/model [NAME]", "chat.help.model"),
+    ("/effort [LEVEL]", "chat.help.effort"),
     ("/clear", "chat.help.clear"),
     ("/resume, /history", "chat.help.resume"),
     ("/compact [FOCUS]", "chat.help.compact"),
@@ -269,6 +270,23 @@ impl Chat<'_> {
                 self.print(format!("{}\n{}", bold(&view::cell(&self.info["model"])), dim(&all.join("\n"))));
             }
             "model" => self.update(json!({"session": me, "model": rest})),
+            "effort" => {
+                if !self.need("session.effort") {
+                    return None;
+                }
+                match rest {
+                    "" => return self.leave(Outcome::Effort),
+                    "low" | "medium" | "high" | "xhigh" | "default" => {
+                        self.call("session.update", json!({"session":me,"effort":rest}), |v| {
+                            Some(dim(&view::tf(
+                                "effort.current",
+                                &[("level", v["effort"].as_str().unwrap_or("default"))],
+                            )))
+                        })
+                    }
+                    _ => self.print(yellow(&self.t("effort.invalid"))),
+                }
+            }
             "plan" => self.plan(rest),
             "permissions" | "permission" if rest == "plan" => self.plan(""),
             "permissions" | "permission" if rest == "auto-approve" => self.auto_request = Some(Action::Review),

@@ -1041,3 +1041,17 @@ off button to revoke. Disconnect, loss of control, planning, emergency pause
 and restart also end the scope. Interrupt running work separately. Never
 assume that changing a permission reverses a write. Background tasks and
 subagents get no new permission.
+
+## Choose reasoning effort
+
+Start with `healix --effort high`, choose a level with `/effort` in chat,
+or type `/effort xhigh`. The browser offers the same session setting
+beside the model. Use `/effort default` to clear it. Changes apply to the
+next turn and survive a daemon restart. Changing a setting can revoke
+temporary approval, so review its scope again if needed.
+
+For one task only, use `healix run --session work --effort low "Summarize the tests"`.
+Available preferences are low, medium, high and xhigh. A supported model
+defaults to medium unless configured otherwise. Higher effort can take
+longer and cost more. Unsupported models ignore the preference. An explicit
+value rejection can lower effort on that request without changing this session.

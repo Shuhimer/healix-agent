@@ -293,7 +293,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
                 Ok(conn.link.get("session.get", json!({"session": s})).await?["id"].as_str().unwrap_or("").to_string())
             }
             None => {
-                let mut params = ops::new_session(&r.new, !matches!(conn.kind, Kind::Remote(_)))?;
+                let mut params = ops::new_session(&r.new, !matches!(conn.kind, Kind::Remote(_)), &conn.link)?;
                 if conn.link.hello().capabilities.iter().any(|cap| cap == "session.require_model") {
                     params["require_model"] = json!(true);
                 }
@@ -307,6 +307,10 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
     p["session"] = json!(id);
     p["prompt"] = json!(prompt);
     p["background"] = json!(r.background);
+    if r.session.is_some() && r.new.effort.is_some() {
+        ops::check_effort(&r.new, &conn.link)?;
+        p["effort"] = json!(r.new.effort);
+    }
     if r.session.is_some() && r.new.model.is_some() {
         p["model"] = json!(r.new.model);
     }

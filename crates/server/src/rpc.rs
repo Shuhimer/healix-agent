@@ -27,6 +27,7 @@ pub const CAPABILITIES: &[&str] = &[
     "sessions",
     "session.auto_approve",
     "session.require_model",
+    "session.effort",
     "session.auto_history",
     "session.guarded_update",
     "tasks",
@@ -1599,6 +1600,7 @@ impl Server {
             .collect();
         keys.sort_unstable();
         let valid = match keys.as_slice() {
+            ["effort"] => p["effort"].is_string() && p["expected_mode"].get("effort").is_some(),
             ["model"] => p["model"].as_str().is_some_and(|m| !m.is_empty()),
             ["planning"] => p["planning"] == true,
             ["accept_edits", "permission"] => {
@@ -1613,11 +1615,15 @@ impl Server {
         }
         self.require_quiet(&i.id)?;
         let now = self.summary(i)?;
-        let expected = json!({
+        let mut expected = json!({
             "model": now["model"], "permission": now["permission"],
             "accept_edits": now["accept_edits"], "planning": now["planning"],
             "auto_approve": now["auto_approve"].is_object()
         });
+        // A previous browser can still update a model or permission.
+        if p["expected_mode"].get("effort").is_some() {
+            expected["effort"] = now["effort"].clone();
+        }
         if p["expected_mode"] != expected {
             bail!(stale());
         }
@@ -1656,6 +1662,13 @@ impl Server {
         if self.permits_more(&i, p)? {
             self.check_control(conn, &i.id)?;
         }
+        let effort = if !p["effort"].is_null() {
+            self.check_control(conn, &i.id)?;
+            let level = p["effort"].as_str().context(Said::new("effort.invalid"))?;
+            Some(crate::server::effort(Some(level))?)
+        } else {
+            None
+        };
         let db = &self.rt.db;
         if let Some(n) = p["name"].as_str() {
             self.rt.sessions.rename(&i.id, (!n.is_empty()).then_some(n))?;
@@ -1671,6 +1684,9 @@ impl Server {
             db.exec("UPDATE sessions SET labels=?2 WHERE id=?1", [&i.id, &p["labels"].to_string()])?;
         }
         let mut st = i.settings.clone();
+        if let Some(effort) = effort {
+            st.effort = effort;
+        }
         if let Some(m) = p["model"].as_str() {
             if !m.is_empty() {
                 self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;

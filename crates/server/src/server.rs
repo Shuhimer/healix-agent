@@ -183,6 +183,7 @@ pub struct CreateSession {
     pub kind: String,
     pub incident: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
     pub instructions: Option<String>,
@@ -498,6 +499,7 @@ impl Server {
         let now = self.rt.sessions.get(&info.id)?;
         planning.store(now.planning, std::sync::atomic::Ordering::SeqCst);
         info.profile = now.profile;
+        info.settings.effort = overrides["effort"].as_str().map(String::from).or(now.settings.effort);
         if let Some(m) = overrides["model"].as_str() {
             info.settings.model = Some(m.into());
         }
@@ -565,6 +567,7 @@ impl Server {
                 .with("preset", format!("{:?}", preset))
                 .with("presets", keys(&presets))
         })?;
+        settings.effort = effort(p.effort.as_deref())?;
         if let Some(m) = &p.model {
             self.rt.router.parse(m).map_err(|e| anyhow::anyhow!("{e}"))?;
             settings.model = Some(m.clone());
@@ -791,6 +794,8 @@ impl Server {
         Ok(list
             .iter()
             .map(|s| {
+                let model = self.rt.router.resolve_for(s.settings.model.as_deref(), "default").ok();
+                let effort_default = model.as_ref().and_then(|m| self.rt.router.effort_default(m));
                 let [active, queued, approvals] = counts.get(&s.id).copied().unwrap_or_default();
                 let a = activity.get(&s.id).cloned().unwrap_or_default();
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
@@ -803,7 +808,8 @@ impl Server {
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
                     "changed_files": a.changed_files, "tools_running": if live { a.tools_running } else { 0 },
-                    "model": self.model_of(s), "priority": s.settings.priority,
+                    "model": model.map(|m| m.to_string()), "effort": s.settings.effort,
+                    "effort_default": effort_default, "priority": s.settings.priority,
                     "workspace": s.workspace, "parent_id": s.parent_id, "incident_id": s.incident_id,
                     "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,
                     "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
@@ -828,10 +834,6 @@ impl Server {
         s.profile != Profile::ReadOnly
             && !s.planning
             && (self.rt.config.policy.auto_accept_edits || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
-    }
-
-    fn model_of(&self, s: &SessionInfo) -> Option<String> {
-        self.rt.router.resolve_for(s.settings.model.as_deref(), "default").ok().map(|m| m.to_string())
     }
 
     pub fn sessions(&self, all: bool) -> Result<Vec<SessionInfo>> {
@@ -1033,4 +1035,12 @@ pub(crate) fn name_of(p: Profile) -> String {
 }
 pub(crate) fn keys<T>(m: &BTreeMap<String, T>) -> String {
     m.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+
+pub(crate) fn effort(level: Option<&str>) -> Result<Option<String>> {
+    match level {
+        None | Some("default") => Ok(None),
+        Some(value @ ("low" | "medium" | "high" | "xhigh")) => Ok(Some(value.to_owned())),
+        _ => bail!(Said::new("effort.invalid")),
+    }
 }

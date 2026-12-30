@@ -260,3 +260,12 @@ test("model choice needs guarded updates and never runs a project command", asyn
   await p.submit("/model");
   assert.deepEqual(p.actions, [["model"]]);
 });
+
+test("effort uses the guarded session picker only on capable servers", async () => {
+  for (const caps of [[], ["session.effort"], ["session.guarded_update"], ["session.effort", "session.guarded_update"]]) {
+    const p = pane(() => assert.fail(), caps);
+    p.type("/effort");
+    await p.submit("/effort");
+    assert.deepEqual(p.actions, caps.length === 2 ? [["effort"]] : []);
+  }
+});
