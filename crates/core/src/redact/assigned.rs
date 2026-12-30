@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-const SENSITIVE: &str = r"password|passwd|secret|secret[_\-]?key|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key";
+pub(super) const SENSITIVE: &str = r"password|passwd|secret|secret[_\-]?key|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key";
 /// Shorter values are left alone, as they are more often something else.
 const SHORTEST: usize = 4;
 /// How far an expression is followed.

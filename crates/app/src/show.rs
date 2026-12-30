@@ -1,7 +1,7 @@
 //! Tool calls, changes of files and requests for approval, for people.
 use crate::chat::transcript::Source;
 use crate::markdown::wrap;
-use crate::view::{bold, cell, clean, cyan, dim, green, red, yellow};
+use crate::view::{bold, cell, clean, cyan, dim, green, red, symbol, yellow};
 use healix_core::{Lang, text};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -77,16 +77,16 @@ impl Call {
     /// While it runs: the call and the latest lines of its output.
     pub fn live(&self, width: usize) -> String {
         let mut out = text::fit(&text::strip_ansi(&head(&self.tool, &self.summary)), width.saturating_sub(2));
-        out.insert_str(0, &format!("{} ", cyan("●")));
+        out.insert_str(0, &format!("{} ", cyan(symbol("▸", ">"))));
         let lines: Vec<&str> =
             self.output.text.lines().chain(self.stderr.text.lines()).filter(|l| !l.trim().is_empty()).collect();
         for l in &lines[lines.len().saturating_sub(3)..] {
-            out.push_str(&format!("\n{}", dim(&text::fit(&format!("  │ {l}"), width))));
+            out.push_str(&format!("\n{}", dim(&text::fit(&format!("  {} {l}", symbol("│", "|")), width))));
         }
         out
     }
     pub fn stopped(&self) -> String {
-        format!("{} {}", yellow("■"), head(&self.tool, &self.summary))
+        format!("{} {}", yellow(symbol("■", "[stopped]")), head(&self.tool, &self.summary))
     }
 }
 
@@ -156,7 +156,7 @@ fn narrow(l: &str, width: usize) -> String {
         head = i + g.len();
     }
     let preview = format!("{}…{}", &plain[..head], &plain[tail..]);
-    for style in ["\x1b[2m", "\x1b[31m", "\x1b[32m"] {
+    for style in ["\x1b[2m", "\x1b[31m", "\x1b[32m", "\x1b[91m", "\x1b[92m"] {
         if l.starts_with(style) && l.ends_with("\x1b[0m") {
             return format!("{style}{preview}\x1b[0m");
         }
@@ -168,7 +168,7 @@ fn join(top: &str, lines: &[(String, bool)], width: usize) -> String {
     let mut out = top.to_string();
     for (n, (l, cut)) in lines.iter().enumerate() {
         let l = narrow(l, if *cut { width } else { 0 });
-        out.push_str(&format!("\n  {} {l}", if n == 0 { dim("⎿") } else { " ".into() }));
+        out.push_str(&format!("\n  {} {l}", if n == 0 { dim(symbol("⎿", ">")) } else { " ".into() }));
     }
     out
 }
@@ -184,7 +184,11 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     };
     let ms = p["duration_ms"].as_u64().unwrap_or(0);
     let took = if ms >= 1000 { dim(&format!(" ({:.1}s)", ms as f64 / 1000.0)) } else { String::new() };
-    let top = format!("{} {}{took}", if ok { green("●") } else { red("●") }, head(&tool, &summary));
+    let top = format!(
+        "{} {}{took}",
+        if ok { green(symbol("✓", "[+]")) } else { red(symbol("✗", "[!]")) },
+        head(&tool, &summary)
+    );
     let preview = clean(p["preview"].as_str().unwrap_or(""));
     let brief = lang.result(&clean(p["brief"].as_str().unwrap_or("")));
     let program = is_program(&tool);
@@ -358,6 +362,27 @@ pub fn request(a: &Value, width: usize, lang: Lang) -> (String, String) {
     let about =
         [&why(&a["reason"]), &why(&c["reason_detail"]), &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
     meta.extend(about.iter().filter(|v| !v.is_null() && ***v != "").map(|v| dim(&cell(v))));
+    if c["caller"].is_object() || a["agent_id"].is_string() {
+        meta.push(dim(&crate::view::requester(a, lang)));
+        if a["session_name"].is_string() {
+            meta.push(dim(&cell(&a["session_name"])));
+        }
+        meta.push(dim(&lang.t(if c["rememberable"] == true { "approval.session" } else { "approval.once" })));
+        if a["expires_at"].is_string() {
+            // The lifetime is stable across redraws. The exact deadline
+            // and remaining time are in the approval details (Ctrl+O).
+            let time = |name: &str| a[name].as_str().and_then(healix_core::parse_time);
+            let expiry = match (time("requested_at"), time("expires_at")) {
+                (Some(from), Some(to)) if to >= from => {
+                    // The store samples the two timestamps separately.
+                    let seconds = ((to - from).num_milliseconds() + 500) / 1000;
+                    format!("{} + {}", lang.t("approval.field.requested_at"), crate::view::secs(seconds))
+                }
+                _ => cell(&a["expires_at"]),
+            };
+            meta.push(dim(&format!("{}: {expiry}", lang.t("approval.field.expires_at"))));
+        }
+    }
     // Last, so that nothing in it looks like what we say after it.
     if let Some(w) = c["why"].as_str().filter(|w| !w.is_empty()) {
         meta.push(dim(&lang.tf("grant.agent", &[("why", &cell(&Value::from(w)))])));
@@ -433,7 +458,7 @@ mod tests {
         c.push("한\u{1b}[2J");
         c.push(&(1..=30).map(|n| format!("{n}\n")).collect::<String>());
         let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80, Lang::En);
-        assert!(b.text.starts_with("● Run seq 30\n  ⎿ 한1\n") && b.text.contains("… +22 lines"), "{}", b.text);
+        assert!(b.text.starts_with("✓ Run seq 30\n  ⎿ 한1\n") && b.text.contains("… +22 lines"), "{}", b.text);
         assert!(b.text.ends_with("30") && !b.text.contains("exit") && !b.text.contains('\u{1b}'));
         let full = b.full.unwrap();
         assert!((1..=30).all(|n| full.contains(&n.to_string())));
@@ -442,11 +467,11 @@ mod tests {
         // Results of other tools in a few words.
         let p = json!({"tool": "read", "preview": "    1\ta\n    2\tb", "brief": "2 lines", "lines": 2});
         let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80, Lang::En);
-        assert_eq!(b.text, "● Read a.txt\n  ⎿ 2 lines");
+        assert_eq!(b.text, "✓ Read a.txt\n  ⎿ 2 lines");
         assert!(b.small && b.full.unwrap().contains("2\tb"));
         // From a daemon that says less.
         let b = finished(None, None, &json!({"tool": "x", "preview": "one"}), true, 80, Lang::En);
-        assert_eq!((b.text.as_str(), b.full.is_none()), ("● x\n  ⎿ one", true));
+        assert_eq!((b.text.as_str(), b.full.is_none()), ("✓ x\n  ⎿ one", true));
     }
 
     #[test]
@@ -475,6 +500,42 @@ mod tests {
     }
 
     #[test]
+    fn preview_shows_the_request_lifetime_and_details_keep_the_deadline() {
+        let mut a = json!({"tool":"shell","risk":"R3","args":{"command":"x"},
+            "context":{"summary":"x","caller":{}},
+            "requested_at":"2030-01-01T12:00:00.101Z","expires_at":"2030-01-01T12:05:30.100Z"});
+        for lang in [Lang::En, Lang::Ko] {
+            let preview = request(&a, 50, lang).1;
+            assert!(preview.contains("5m30s"), "{preview}");
+            assert!(crate::view::approval(&a, lang).contains(a["expires_at"].as_str().unwrap()));
+            a["requested_at"] = json!("2030-01-01T12:02:03.006Z");
+            a["expires_at"] = json!("2030-01-01T12:07:33.006Z");
+            assert_eq!(preview, request(&a, 50, lang).1);
+        }
+    }
+
+    #[test]
+    fn requester_and_scope_are_visible_and_safe() {
+        let a = json!({"tool":"shell","risk":"R3","args":{"command":"x"},
+        "agent_id":"agent-7","agent_role":"reviewer\u{1b}[2J","expires_at":"2030-01-01",
+        "context":{"summary":"x","rememberable":true}});
+        for lang in [Lang::En, Lang::Ko] {
+            for shown in [request(&a, 200, lang).1, crate::view::approval(&a, lang)] {
+                assert!(!shown.contains("\u{1b}[2J"));
+                for part in [
+                    lang.t("approval.child"),
+                    lang.t("approval.session"),
+                    "reviewer".into(),
+                    "agent-7".into(),
+                    "2030-01-01".into(),
+                ] {
+                    assert!(shown.contains(&part), "{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_words_of_the_agent_are_named_as_such() {
         let a = json!({"tool": "shell", "risk": "R4", "reason": "changes a file", "args": {"command": "x"},
             "context": {"summary": "x", "host": "h", "user": "u", "workspace": "/w", "why": "read-only"}});
@@ -497,7 +558,7 @@ mod tests {
         assert_eq!(request(&a, 80, Lang::En).1, "R2 · changes a file · u@h · /w");
         let p = json!({"tool": "read", "preview": "a", "brief": "10 lines", "lines": 10});
         let b = finished(Some(&call("read", "read a.txt")), None, &p, true, 80, Lang::Ko);
-        assert_eq!(b.text, "● Read a.txt\n  ⎿ 10줄");
+        assert_eq!(b.text, "✓ Read a.txt\n  ⎿ 10줄");
         assert!(b.full.unwrap().contains("… +9줄은 모델만"));
         let c = call("shell", "true");
         let b = finished(Some(&c), None, &json!({"tool": "shell", "preview": "[exit 0]"}), true, 80, Lang::Ko);

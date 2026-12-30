@@ -3623,5 +3623,44 @@
     "evidence": [
       "Before these changes the first fragment timed out, a held lock delayed admission, cancellation left an approval visible and a pasted URL had two schemes."
     ]
+  },
+  {
+    "id": "A-69",
+    "title": "Inspect session activity",
+    "description": "Explain running commands, model signals and child work while retaining terminal control.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-68"
+    ],
+    "acceptance": [
+      "Keep drafts and control while browsing bounded activity",
+      "Check the exact invocation and controller before an individual stop",
+      "Show only public reasoning summaries"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/activity.rs::inspect_and_return_to_an_unsent_draft",
+      "crates/server/tests/commands.rs::stopping_an_exec_leaves_its_task_running_and_requires_current_control",
+      "crates/server/tests/plan.rs::activity_guarded_cancel_checks_lease_host_session_and_run",
+      "crates/app/tests/appearance.rs::denial_choices_never_approve_and_keep_the_draft"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "node scripts/web-feed.mjs",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/activity.rs",
+      "crates/server/src/commands.rs",
+      "web/feed.js",
+      "crates/app/src/chat/terminal.rs"
+    ],
+    "limitations": [
+      "No transfer of foreground processes. Live previews and summaries can be unavailable after reconnect."
+    ],
+    "evidence": [
+      "A simulated stale controller, a mismatched run and a mixed-pipe replay exercise the boundaries."
+    ]
   }
 ]

@@ -210,6 +210,12 @@ policy checks still apply. Do not retry an uncertain edit or fall back to
 an unguarded update with an older server. This option does not enable
 automatic approval. See [ADR 96](../adr/0096-session-pickers.md).
 
+When `session.update` or `session.auto_approve` publishes a `session.updated`
+event, the reply may include its sequence as `session_seq`. Use positive values
+to order session summaries across replies and events. Keep the event replay
+cursor separate so that intervening events are still delivered. Older servers
+omit this field and clients can follow the ordered event stream.
+
 `session.update` with `planning` begins or ends planning (capability `plan`); a
 `permission` ends it as well. Of a subagent `permission` is never more than that of the
 session above it, and one that was started to only read (`read_only` in `agent.list`,
@@ -481,3 +487,28 @@ Session summaries expose the preference as `effort` (null if unset)
 and `effort_default` for the current model (null when unavailable).
 The provider can negotiate a lower value on one request. Neither field
 promises that the provider accepted a particular level.
+
+### Optional live activity
+
+Check hello capabilities. With `command.stop`, read `command.active` with
+`session`. The response has `items` and `background`. For a cancellable
+item echo its host_id, session_id, task_id, attempt_id and call_id together
+with session in `command.stop`. A successful request only acknowledges
+the interruption request. Observe `command.finished` for the outcome.
+Subscribe by session. Between `command.started` and `command.finished`,
+`command.output` is a transient, lossy preview with raw offset and end
+per pipe, stderr, bytes and partial. Do not advance the replay cursor
+with a zero sequence. Use the final tool or shell preview on completion.
+Read a background process with `process.output` including id, session
+and instance_id. Treat the returned next cursor as opaque.
+
+An attach snapshot may include agents. With `agent.list_scoped`, call
+`agent.list` with session to refresh. With `agent.cancel_guarded`, pass
+session, server_id, id and run_id to the method of the same name. Do not
+fall back to an unguarded stop. Pending approvals can identify a child
+via agent_id and agent_role. Only offer additional denial decisions when
+advertised by the request. Include expected_task and, for deny_explain,
+a single-line reason. Never replay decisions after transport loss.
+
+The optional thinking.started, thinking.summary and thinking.completed
+events are transient. Missing elapsed_ms means duration is unknown.

@@ -569,8 +569,8 @@ fn the_korean_interface_shows_no_words_of_the_protocol() {
     busy["activity"] = json!("waiting_for_model");
     let snapshot = json!({"sessions": [busy], "approvals": [approval]});
     for (lang, said, unsaid) in [
-        (Lang::Ko, ["생각 중", "▌승인", " 세션      "], ["waiting_for_model", "approval", "session"]),
-        (Lang::En, ["waiting_for_model", "▌approval", " session "], ["생각 중", "승인", "세션"]),
+        (Lang::Ko, ["모델 응답 대기 중", "▌승인", " 세션      "], ["waiting_for_model", "approval", "session"]),
+        (Lang::En, ["waiting_for_model", "▌approval", " session "], ["모델 응답 대기 중", "승인", "세션"]),
     ] {
         let mut ui = ui(&["local"]);
         ui.lang = lang;
@@ -1074,5 +1074,8 @@ fn activity_follows_parallel_tools_and_file_counts() {
     u.update("local", event(2, "tool.completed", "s", json!({"tool":"glob"})));
     let s = shot(&mut u, 180, 45);
     assert_eq!(u.hosts[0].get(Kind::Session, "s").unwrap()["tool"], "", "{s}");
+    assert!(s.contains("Waiting for model") && !s.contains("Thinking"), "{s}");
+    u.update("local", event(3, "thinking.started", "s", json!({})));
+    let s = shot(&mut u, 180, 45);
     assert!(s.contains("Thinking"), "{s}");
 }

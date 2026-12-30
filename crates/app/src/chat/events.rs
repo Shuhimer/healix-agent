@@ -5,7 +5,31 @@ use crate::view::{self, dim, yellow};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+// Replies can overtake events and vice versa. Never advance the feed cursor here,
+// since intervening messages and approval requests still need delivery.
+fn apply_summary(info: &mut Value, latest: &mut i64, p: &Value, event_seq: Option<i64>) {
+    match event_seq.or_else(|| p["session_seq"].as_i64()) {
+        Some(n) if n > 0 && n <= *latest => return,
+        Some(n) if n > 0 => *latest = n,
+        // Older daemons already publish updates in order for ordinary sessions.
+        None if p["kind"] != "subagent" => return,
+        _ => {}
+    }
+    let mut next = p.clone();
+    if next["context_tokens"].is_null() {
+        next["context_tokens"] = info["context_tokens"].clone();
+        next["context_window"] = info["context_window"].clone();
+    }
+    *info = next;
+}
+
 impl Chat<'_> {
+    pub(super) fn refresh_session(&mut self, p: &Value, event_seq: Option<i64>) {
+        if p["id"] == self.id.as_str() {
+            apply_summary(&mut self.info, &mut self.summary_seq, p, event_seq);
+        }
+    }
+
     /// Print what an event tells, apart from what came before.
     pub(super) fn show(&mut self, e: &healix_client::Event) {
         let was_small = self.small;
@@ -21,6 +45,7 @@ impl Chat<'_> {
     }
 
     pub(super) fn replay(&mut self, e: &healix_client::Event, shown: i64) {
+        self.observe(e);
         match e.kind.as_str() {
             // These are shown again from the current state if still open.
             "approval.requested" | "grants.proposed" | "usage" | "message.delta" => {}
@@ -89,7 +114,17 @@ impl Chat<'_> {
         }
     }
 
+    fn observe(&mut self, e: &healix_client::Event) {
+        if e.kind.starts_with("agent.")
+            || e.kind.starts_with("command.")
+            || e.kind.starts_with("thinking.")
+            || matches!(e.kind.as_str(), "tool.started" | "tool.completed" | "tool.failed" | "shell.completed")
+        {
+            self.activity.event(e, &self.link.hello().server_id, self.app.lang);
+        }
+    }
     pub(super) fn event(&mut self, e: &healix_client::Event) {
+        self.observe(e);
         let p = &e.payload;
         let id = p["id"].as_str().unwrap_or("");
         match e.kind.as_str() {
@@ -99,10 +134,14 @@ impl Chat<'_> {
                     self.gap();
                 }
                 self.streamed.push_str(&t);
-                self.partial.push_str(&t);
-                while let Some(i) = self.partial.find('\n') {
-                    let l: String = self.partial.drain(..=i).collect();
-                    self.answer_line(l.trim_end_matches('\n'));
+                for part in t.split_inclusive('\n') {
+                    if let Some(line) = part.strip_suffix('\n') {
+                        self.partial.push_str(line);
+                        let line = std::mem::take(&mut self.partial);
+                        self.answer_line(&line);
+                    } else {
+                        self.partial.push_str(part);
+                    }
                 }
                 return;
             }
@@ -129,7 +168,7 @@ impl Chat<'_> {
                 self.partial.clear();
                 self.streamed.clear();
                 self.shown.close();
-                self.md = Markdown::new(self.seen.width);
+                self.md = Markdown::answer(self.seen.width);
             }
             "context.rewound" => {
                 let t = rewind::told(self.app, p);
@@ -138,6 +177,17 @@ impl Chat<'_> {
                 if p["conversation"] == true {
                     // Not known before the next request.
                     self.info["context_tokens"] = Value::Null;
+                }
+                return;
+            }
+            "thinking.started" => {
+                self.info["activity"] = "thinking".into();
+                return;
+            }
+            "thinking.completed" => {
+                self.info["activity"] = "waiting_for_model".into();
+                if let Some(ms) = p["elapsed_ms"].as_u64() {
+                    self.print(dim(&format!("{} · {ms}ms · Ctrl+O", self.t("activity.thought"))));
                 }
                 return;
             }
@@ -155,6 +205,7 @@ impl Chat<'_> {
             "approval.requested" => {
                 self.off_list(&p["id"]);
                 if self.approvals.iter().all(|a| a["id"] != p["id"]) {
+                    self.terminal.notify(true, id);
                     self.approvals.push_back(p.clone());
                     if self.approvals.len() == 1 && self.mode == "interactive" {
                         self.stash();
@@ -210,22 +261,18 @@ impl Chat<'_> {
                     self.print(yellow(&m));
                 }
             }
-            k if k.starts_with("session.") => {
-                if p["id"] == self.id.as_str() {
-                    let (u, w) = (self.info["context_tokens"].clone(), self.info["context_window"].clone());
-                    self.info = p.clone();
-                    if self.info["context_tokens"].is_null() {
-                        self.info["context_tokens"] = u;
-                        self.info["context_window"] = w;
-                    }
-                }
-            }
+            k if k.starts_with("session.") => self.refresh_session(p, Some(e.seq)),
             k if k.starts_with("task.") => {
                 let active =
                     matches!(p["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"));
                 match (&self.running, active) {
                     (None, true) => self.running = Some((id.into(), Instant::now())),
-                    (Some((r, _)), false) if r == id => {
+                    (Some((r, since)), false) if r == id => {
+                        let elapsed = since.elapsed();
+                        self.activity.ended(id);
+                        if p["state"] == "completed" {
+                            self.terminal.notify(false, id);
+                        }
                         self.running = None;
                         self.question = None;
                         if !self.partial.is_empty() {
@@ -239,6 +286,17 @@ impl Chat<'_> {
                         }
                         self.streamed.clear();
                         self.end_steps(p["state"] == "completed");
+                        if p["state"] == "completed" {
+                            let mut summary =
+                                format!("{} ({})", view::symbol("─", "-"), view::secs(elapsed.as_secs() as i64));
+                            if let Some(n) = self.activity.count(id) {
+                                summary += &format!(" · {} {n}", self.t("activity.tools"));
+                            }
+                            if let Some(n) = self.info["changed_files"].as_u64().filter(|n| *n > 0) {
+                                summary += &format!(" · {} {n}", self.t("activity.changes"));
+                            }
+                            self.print(dim(&summary));
+                        }
                         self.cancelling = None;
                         if self.approvals.is_empty() {
                             self.unstash();
@@ -253,4 +311,22 @@ impl Chat<'_> {
         }
         self.show(e);
     }
+}
+
+#[test]
+fn late_mode_replies_and_events_cannot_undo_a_newer_shift_tab() {
+    let mut info = json!({"context_tokens":42});
+    let mut latest = 1;
+    let edits = json!({"accept_edits":true, "session_seq":2});
+    let auto = json!({"auto_approve":{"uses":0}, "session_seq":3});
+    apply_summary(&mut info, &mut latest, &edits, Some(2));
+    apply_summary(&mut info, &mut latest, &auto, None);
+    apply_summary(&mut info, &mut latest, &edits, None);
+    apply_summary(&mut info, &mut latest, &edits, Some(2));
+    assert_eq!(info["auto_approve"]["uses"], 0);
+    apply_summary(&mut info, &mut latest, &json!({"planning":true}), Some(4));
+    apply_summary(&mut info, &mut latest, &auto, None);
+    assert_eq!(info["planning"], true);
+    assert_eq!(info["context_tokens"], 42);
+    assert!(info["auto_approve"].is_null());
 }

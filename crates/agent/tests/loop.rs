@@ -1178,3 +1178,11 @@ async fn shell_stream_tails_survive_live_overflow_model_limits_and_artifact_stor
     assert!(full.contains("0%\r25%\r50%\r\n") && full.len() > len * 2);
     assert!(model.contains("Full output") && preview.contains("bytes omitted"));
 }
+
+#[tokio::test]
+async fn the_turn_outcome_masks_the_same_values_as_the_complete_message() {
+    let key = "sk-abcdefghijklmnopqrstuvwxyz";
+    let e = env(json!([{"text":format!("answer {key}")}]), Approval::Once);
+    let (_, outcome) = e.go("test").await;
+    assert_eq!(outcome.text, "answer [REDACTED]");
+}

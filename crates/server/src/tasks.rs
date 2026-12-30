@@ -129,6 +129,18 @@ fn clocks() -> Confirmation {
 }
 
 impl Running {
+    pub(crate) fn interrupt(&self, why: Stop) {
+        {
+            // What a person wants goes before a time limit or the end of the
+            // program, which may come while an outcome is being stored.
+            let mut said = lock(&self.reason);
+            if said.is_none() || !matches!(*said, Some(Stop::Operator(_))) && matches!(why, Stop::Operator(_)) {
+                *said = Some(why);
+            }
+        }
+        self.cancel.cancel();
+    }
+
     pub(crate) fn lose(&self) {
         self.lost.cancel();
         self.cancel.cancel();
@@ -641,15 +653,7 @@ impl Server {
     fn interrupt(&self, task: &str, why: Stop) -> bool {
         let running = lock(&self.running);
         let Some(r) = running.values().find(|r| r.task == task) else { return false };
-        {
-            // What a person wants goes before a time limit or the end of the
-            // program, which may come while an outcome is being stored.
-            let mut said = lock(&r.reason);
-            if said.is_none() || !matches!(*said, Some(Stop::Operator(_))) && matches!(why, Stop::Operator(_)) {
-                *said = Some(why);
-            }
-        }
-        r.cancel.cancel();
+        r.interrupt(why);
         true
     }
     pub(crate) fn interrupt_all(&self) {
@@ -1526,6 +1530,85 @@ mod tests {
     use healix_agent::AgentEvent;
     use healix_core::{Config, Paths};
     use healix_storage::Db;
+
+    #[tokio::test]
+    async fn activity_summary_is_transient_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        s.set_state(&session, "running").unwrap();
+        let filter = healix_client::Filter { session, kinds: vec!["thinking.".into()], ..Default::default() };
+        let mut feed = s.hub.lost(&filter);
+        let secret = "summary-secret-canary";
+        healix_core::redact::register(secret);
+        ui.public_summary(format!("visible text {secret}"));
+        feed.look();
+        let events = feed.among(vec![], false);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "thinking.summary");
+        let text = events[0].payload["text"].as_str().unwrap();
+        assert!(text.contains("visible text") && !text.contains(secret));
+        assert!(s.hub.after(&filter, 0, 10).unwrap().is_empty());
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn preview_never_broadcasts_split_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        let known = "fake-key-delta-canary";
+        healix_core::redact::register(known);
+        let filter = healix_client::Filter::default();
+        for (value, needle) in [
+            (known, known),
+            ("sk-abcdefghijklmnopqrstuvwxyz", "abcdefghijk"),
+            ("ghp_abcdefghijklmnopqrst", "abcdefghijk"),
+            ("AKIA0123456789ABCDEF", "012345678"),
+            ("xoxb-abcdefghijk", "abcdefghij"),
+            ("eyJabcdefghijk.abcdefghijk.abcdef", "abcdefghijk"),
+            ("Authorization: Bearer abcdefghijklmnop", "abcdefghijk"),
+            ("postgres://bob:fakepass123@host", "fakepass"),
+            ("DB_PASSWORD=letmein12", "letmein"),
+            ("-----BEGIN PRIVATE KEY-----\nconfidential\n-----END PRIVATE KEY-----", "confidential"),
+        ] {
+            for cut in 1..value.len() {
+                let mut live = s.hub.previews();
+                for piece in ["안전 ", &value[..cut], &value[cut..], " done"] {
+                    ui.event(AgentEvent::Text { delta: piece.into() });
+                    ui.flush();
+                }
+                // A sentinel lets the test drain precisely what was published.
+                s.hub.preview("stop", "other", "end".into());
+                let mut shown = String::new();
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(2), live.next(&filter)).await.unwrap();
+                    if event.session == "stop" {
+                        break;
+                    }
+                    shown.push_str(event.payload["text"].as_str().unwrap());
+                }
+                assert!(shown.starts_with("안전 ") && !shown.contains(needle), "{cut}: {shown}");
+                ui.event(AgentEvent::TextReset);
+                s.hub.invalidate_preview("stop");
+            }
+        }
+        s.shutdown().await;
+    }
 
     #[tokio::test]
     async fn sparse_text_reaches_the_screen_without_another_event() {

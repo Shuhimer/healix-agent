@@ -7,6 +7,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Inspect commands, child runs and public reasoning summaries from chat
+  and the browser. Stop individual supported runs with current control.
+- Choose a terminal theme, status title and optional focus alerts.
+  The interface now follows the locale unless configured explicitly.
+- See which child requested approval. Decline once, explain a refusal
+  or decline and interrupt the current task when supported.
+
 - Choose reasoning effort in the terminal or browser, or override it for one task.
 - Use medium reasoning effort on supported models and try lower levels
   when a provider explicitly rejects the requested level.

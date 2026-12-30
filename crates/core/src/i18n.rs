@@ -431,7 +431,9 @@ mod tests {
         }
         assert_eq!(Lang::En.result("10 lines"), "10 lines");
         assert_eq!(Lang::En.word("chat.doing", "waiting_for_model"), "waiting_for_model");
-        assert_eq!(Lang::Ko.word("chat.doing", "waiting_for_model"), "생각 중");
+        assert_eq!(Lang::Ko.word("chat.doing", "waiting_for_model"), "모델 응답 대기 중");
+        assert_eq!(Lang::Ko.word("chat.doing", "thinking"), "생각 중");
+        assert_eq!(Lang::Ko.word("chat.doing", "responding"), "응답 중");
         assert_eq!(Lang::Ko.word("chat.doing", "shell"), "shell");
     }
 

@@ -27,9 +27,112 @@ pub struct ProcessInfo {
     pub output_bytes: u64,
 }
 
+#[derive(Default)]
 struct Output {
     buf: VecDeque<u8>,
     total: u64,
+    // Public offsets count original bytes in publication order. Never expose
+    // a prefix while the rest of that record is pending on either pipe.
+    published: u64,
+    discarded: u64,
+    retained: usize,
+    records: VecDeque<(u64, String, bool)>,
+}
+
+impl Output {
+    fn append(&mut self, bytes: &[u8], batch: Option<(usize, String, bool)>) {
+        self.total += bytes.len() as u64;
+        self.buf.extend(bytes);
+        self.buf.drain(..self.buf.len().saturating_sub(BUFFER));
+        if let Some((size, text, partial)) = batch {
+            self.published += size as u64;
+            self.retained += text.len();
+            self.records.push_back((self.published, text, partial));
+            while self.retained > BUFFER || self.records.len() > 4096 {
+                let (end, old, _) = self.records.pop_front().unwrap();
+                self.discarded = end;
+                self.retained -= old.len();
+            }
+        }
+    }
+
+    fn display(&self, since: u64) -> (String, u64, bool) {
+        let mut text = String::new();
+        let mut partial = self.published < self.total;
+        if since < self.discarded {
+            text.push_str(&format!("[... {} earlier bytes discarded ...]\n", self.discarded - since));
+            partial = true;
+        }
+        let mut start = self.discarded;
+        for (end, batch, clipped) in &self.records {
+            if *end > since {
+                // An arbitrary cursor inside a batch can only replay its
+                // masked form. Cursors returned by this API always align.
+                partial |= *clipped || since > start;
+                text.push_str(batch);
+            }
+            start = *end;
+        }
+        (text, self.published, partial)
+    }
+}
+
+#[derive(Default)]
+struct Pipe {
+    pending: Vec<u8>,
+    skipped: usize,
+    private: bool,
+}
+
+impl Pipe {
+    // An empty read means EOF. Keep multiline key state independently of
+    // both the other pipe and the retention window.
+    fn read(&mut self, bytes: &[u8]) -> Option<(usize, String, bool)> {
+        self.pending.extend(bytes);
+        let cut = if bytes.is_empty() {
+            self.pending.len()
+        } else {
+            bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| self.pending.len() - bytes.len() + i + 1)
+        };
+        if cut == 0 && !bytes.is_empty() {
+            if self.pending.len() > BUFFER {
+                // Leave an overlap for a marker split by this discard.
+                // Escape sequences can obscure it, so err on the safe side.
+                self.private |= self.pending.contains(&0x1b) || self.pending.windows(11).any(|w| w == b"-----BEGIN ");
+                let discard = self.pending.len() - 11;
+                self.skipped += discard;
+                self.pending.drain(..discard);
+            }
+            return None;
+        }
+        let n = cut + std::mem::take(&mut self.skipped);
+        if n == 0 {
+            return None;
+        }
+        let fallback = crate::sys::legacy_encoding_label().and_then(text::encoding);
+        let clean = text::strip_ansi(&text::decode(&self.pending[..cut], "auto", fallback));
+        self.pending.drain(..cut);
+        let mut partial = n != cut;
+        let mut visible = String::new();
+        for (i, line) in clean.split_inclusive('\n').enumerate() {
+            if self.private || line.contains("-----BEGIN ") {
+                self.private = !line.rsplit("-----BEGIN ").next().unwrap().contains("-----END ");
+                visible.push_str(healix_core::redact::MASK);
+                visible.push('\n');
+                partial = true;
+            } else if i == 0 && n != cut {
+                visible.push_str("[... long line discarded ...]\n");
+            } else {
+                visible.push_str(line);
+            }
+        }
+        Some((n, healix_core::redact::redact(&visible), partial))
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, output: &mut Output, bytes: &[u8]) {
+        output.append(bytes, self.read(bytes));
+    }
 }
 
 struct Entry {
@@ -56,7 +159,7 @@ impl ProcessManager {
             bail!("the limit of {max} background processes is reached; stop one first");
         }
         let mut run = spec.spawn_with_stdin()?;
-        let output = Arc::new(Mutex::new(Output { buf: VecDeque::new(), total: 0 }));
+        let output = Arc::new(Mutex::new(Output::default()));
         let out = pump(run.child.stdout.take(), output.clone());
         let err = pump(run.child.stderr.take(), output.clone());
         let stdin = Arc::new(tokio::sync::Mutex::new(run.child.stdin.take()));
@@ -130,6 +233,19 @@ impl ProcessManager {
             s.insert_str(0, &format!("[... {} earlier bytes discarded ...]\n", start - since));
         }
         Ok((s, o.total - held as u64))
+    }
+
+    /// Public output starts and ends on complete records. A caller cannot
+    /// bypass masking by choosing an offset in the middle of a credential.
+    pub fn display_output(&self, id: &str, since: u64) -> Result<(String, u64, bool)> {
+        let output = {
+            let map = self.map();
+            let Some(e) = map.get(id) else {
+                bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id)))
+            };
+            e.output.clone()
+        };
+        Ok(output.lock().unwrap_or_else(|e| e.into_inner()).display(since))
     }
 
     pub async fn write_stdin(&self, id: &str, input: &str) -> Result<()> {
@@ -208,15 +324,14 @@ fn pump(src: Option<impl AsyncRead + Unpin + Send + 'static>, out: Arc<Mutex<Out
     tokio::spawn(async move {
         let Some(mut src) = src else { return };
         let mut buf = vec![0; 8192];
-        while let Ok(n) = src.read(&mut buf).await {
+        let mut pipe = Pipe::default();
+        loop {
+            let n = src.read(&mut buf).await.unwrap_or(0);
+            let batch = pipe.read(&buf[..n]);
+            out.lock().unwrap_or_else(|e| e.into_inner()).append(&buf[..n], batch);
             if n == 0 {
                 break;
             }
-            let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-            o.total += n as u64;
-            o.buf.extend(&buf[..n]);
-            let excess = o.buf.len().saturating_sub(BUFFER);
-            o.buf.drain(..excess);
         }
     })
 }
@@ -256,8 +371,48 @@ mod tests {
     }
 
     #[test]
+    fn display_masks_each_pipe_before_interleaving_or_eviction() {
+        let (mut out, mut stdout, mut stderr) = (Output::default(), Pipe::default(), Pipe::default());
+        stdout.push(&mut out, b"sk-testfake");
+        stderr.push(&mut out, b"warning\n");
+        let (s, cursor, partial) = out.display(0);
+        assert_eq!(s, "warning\n");
+        assert!(partial);
+        stdout.push(&mut out, b"credentials123456789\n");
+        let (s, next, partial) = out.display(cursor);
+        assert_eq!(s.trim(), healix_core::redact::MASK);
+        assert!(!partial);
+        assert_eq!(next, out.total);
+        stdout.push(&mut out, b"-----BEGIN PRIVATE KEY-----\n");
+        for _ in 0..130 {
+            stderr.push(&mut out, &[b"x".repeat(8192), vec![b'\n']].concat());
+        }
+        stdout.push(&mut out, b"sensitive material\n-----END PRIVATE KEY-----\nready\n");
+        let (s, next, partial) = out.display(0);
+        assert!(partial && s.ends_with("ready\n"));
+        assert!(!s.contains("sensitive"));
+        assert_eq!(next, out.total);
+    }
+
+    #[test]
+    fn oversized_unfinished_records_do_not_hide_later_lines() {
+        let mut out = Output::default();
+        let mut pipe = Pipe::default();
+        pipe.push(&mut out, &vec![b'x'; BUFFER + 1]);
+        pipe.push(&mut out, b"hidden fragment\nready");
+        let (s, cursor, partial) = out.display(0);
+        assert!(partial && !s.contains("fragment") && !s.contains("ready"));
+        pipe.push(&mut out, b"");
+        assert_eq!(out.display(cursor), ("ready".into(), out.total, false));
+    }
+
+    #[test]
     fn the_oldest_goes_first_and_characters_stay_whole() {
-        let out = |b: &[u8]| Output { buf: b.iter().copied().collect(), total: b.len() as u64 };
+        let out = |b: &[u8]| {
+            let mut out = Output::default();
+            Pipe::default().push(&mut out, b);
+            out
+        };
         let entry = |b: &[u8], running: bool| {
             let (tx, done) = watch::channel((!running).then_some(Some(0)));
             std::mem::forget(tx);
@@ -280,6 +435,15 @@ mod tests {
         }
         assert_eq!(oldest_finished(&pm.map(), 3).as_deref(), Some("proc_9"));
         assert_eq!(oldest_finished(&pm.map(), 4), None);
+        let token = b"sk-testfakecredentials123456789";
+        pm.map().insert("proc_5".into(), entry(token, true));
+        assert_eq!(pm.display_output("proc_5", 0).unwrap(), (String::new(), 0, true));
+        *pm.map()["proc_5"].output.lock().unwrap() = out(&[token.as_slice(), b"\nready\n"].concat());
+        for since in 0..token.len() {
+            let (s, _, _) = pm.display_output("proc_5", since as u64).unwrap();
+            assert!(s.contains("ready") && !s.contains("fakecredentials"), "{s}");
+        }
+        pm.map().remove("proc_5");
         let bytes = "가나".as_bytes();
         pm.map().insert("proc_3".into(), entry(&bytes[..4], true));
         let (s, at) = pm.output("proc_3", 0).unwrap();

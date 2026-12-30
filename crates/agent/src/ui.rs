@@ -16,6 +16,11 @@ pub enum AgentEvent {
     },
     /// Text streamed since the last message boundary is void.
     TextReset,
+    ThinkingStarted,
+    ThinkingCompleted {
+        elapsed_ms: Option<u64>,
+    },
+    Responding,
     /// The provider has explicitly scheduled another attempt.
     ProviderRetry {
         attempt: u32,
@@ -115,7 +120,7 @@ pub enum AgentEvent {
     StepsChanged,
     /// A subagent started, progressed or ended.
     Agent {
-        status: crate::subagent::AgentStatus,
+        status: Box<crate::subagent::AgentStatus>,
     },
 }
 
@@ -154,8 +159,24 @@ pub enum PlanAnswer {
     Unavailable,
 }
 
+/// A local handle for an authorized invocation. Cancellation tokens never
+/// enter serializable events or provider input.
+pub trait CommandWatch: Send + Sync {
+    fn output(&self, stderr: bool, end: usize, partial: bool, masked: &str);
+    fn finish(&self, output: Option<&healix_platform::ExecOutput>);
+}
+
 #[async_trait]
 pub trait Ui: Send + Sync {
+    fn command(
+        &self,
+        _call: &str,
+        _tool: &str,
+        _summary: &str,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<std::sync::Arc<dyn CommandWatch>> {
+        None
+    }
     fn event(&self, event: AgentEvent);
     async fn approve(&self, request: &ApprovalRequest) -> Approval;
     /// `None` when no operator is available.
@@ -164,6 +185,8 @@ pub trait Ui: Send + Sync {
     async fn propose(&self, _plan: &str) -> PlanAnswer {
         PlanAnswer::Unavailable
     }
+    /// Display only. Deliberately separate from serializable events.
+    fn public_summary(&self, _text: String) {}
     /// Whether anybody could type "go on" after an answer. If not, work of
     /// several steps is checked once more before it ends.
     fn somebody(&self) -> bool {

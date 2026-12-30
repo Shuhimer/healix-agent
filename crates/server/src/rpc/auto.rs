@@ -193,7 +193,6 @@ impl Server {
             self.revoke_auto(id);
             return Err(e);
         }
-        self.changed(id, "session.updated")?;
-        self.summary(&i)
+        self.updated_summary(id)
     }
 }

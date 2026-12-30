@@ -80,6 +80,7 @@ pub struct Options {
     pub offline: bool,
     pub refresh: Duration,
     pub color: bool,
+    pub theme: healix_core::config::Theme,
     pub store: prefs::Store,
     pub export_dir: std::path::PathBuf,
     /// Variables that programs for the clipboard do not get.
@@ -153,6 +154,7 @@ pub async fn run(shell: &dyn Shell, opts: Options) -> Result<()> {
     ui.readonly = opts.readonly;
     ui.offline = opts.offline;
     ui.color = opts.color;
+    ui.theme = opts.theme;
     ui.ascii |= opts.config.ascii;
     if let Some(s) = &opts.scope {
         ui.scope = s.clone();

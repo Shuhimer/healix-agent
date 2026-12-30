@@ -780,3 +780,90 @@ pre {
     flex: 1 1 53px;
   }
 }
+
+/* One compact activity row per pane. Detail scrolling is independent of chat. */
+.activity-panel {
+  background: var(--bg);
+  margin: 0 0 8px;
+  box-shadow: var(--shadow);
+  font-size: 13px;
+}
+.activity-panel > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px;
+  color: var(--green);
+  list-style: none;
+}
+.activity-panel > summary::before {
+  content: "›";
+  font: bold 18px/1 monospace;
+}
+.activity-panel[open] > summary::before { transform: rotate(90deg); }
+.activity-panel > summary small, .activity-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: plaintext;
+}
+.activity-panel > summary b {
+  background: var(--selected);
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+}
+.activity-toolbar, .activity-toolbar nav, .activity-list summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.activity-toolbar {
+  border-block: 1px solid var(--line);
+  padding: 6px 9px;
+  flex-wrap: wrap;
+  background: var(--side);
+}
+.activity-toolbar nav { overflow-x: auto; flex: 1 1 auto; min-width: 0; }
+.activity-panel button, .activity-toolbar input {
+  padding: 4px 8px;
+  border-radius: 6px;
+  min-height: 30px;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.activity-toolbar button { flex: none; border-color: transparent; }
+.activity-toolbar [aria-pressed="true"] {
+  color: var(--green);
+  background: var(--selected);
+  font-weight: 650;
+}
+.activity-toolbar input {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  flex: 1;
+  width: 120px;
+  min-width: 100px;
+}
+.activity-list {
+  max-height: min(32dvh, 340px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.activity-list details { margin: 0; border: 0; border-radius: 0; }
+.activity-list details + details { border-top: 1px solid var(--line); }
+.activity-list summary { padding: 8px 12px; list-style: none; }
+.activity-list summary::before { content: "▸"; font-size: 10px; color: var(--sub); }
+.activity-list [open] summary::before { content: "▾"; }
+.activity-state { color: var(--green); font-size: 12px; }
+.activity-list [data-state="failed"] .activity-state, .activity-panel .activity-stop { color: var(--red); }
+.activity-list [data-state="unknown"] .activity-state { color: var(--sub); }
+.activity-list p { margin: 8px 12px; overflow-wrap: anywhere; }
+.activity-list .actions { padding: 0 12px 8px; }
+.activity-list pre { max-height: 22dvh; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+@media (max-height: 580px) {
+  .activity-list { max-height: 20dvh; }
+  .activity-toolbar { flex-wrap: nowrap; }
+}

@@ -337,6 +337,13 @@ impl Host {
             ("monitor", "updated" | "created") => self.put(Kind::Monitor, p),
             ("schedule", "updated" | "created") => self.put(Kind::Schedule, p),
             ("incident", _) => self.put(Kind::Incident, p),
+            ("thinking", "started" | "completed") => {
+                if let Some(s) = self.session(&sid) {
+                    s["activity"] = json!(if what == "started" { "thinking" } else { "waiting_for_model" });
+                }
+                return;
+            }
+            ("thinking", "summary") | ("command", "output") => return,
             ("tool", "started" | "completed" | "failed") => {
                 if let Some(s) = self.session(&sid) {
                     healix_client::proto::tool_progress(s, what == "started", &p);

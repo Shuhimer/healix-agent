@@ -890,3 +890,21 @@ async fn effort_requires_control_and_valid_levels() {
     assert!(a.act("session.create", json!({"cwd":h.a(),"effort":"invalid"})).await.is_err());
     assert!(a.act("task.submit", json!({"session":sid,"prompt":"x","effort":"invalid"})).await.is_err());
 }
+
+#[tokio::test]
+async fn a_mode_reply_identifies_the_session_event_it_emitted() {
+    let h = Host::new(json!([]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "owner", Role::Operator).await;
+    let sid = id(&act(&l, "session.create", json!({"cwd": h.a()})).await);
+    let snap = get(&l, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    let after = snap["seq"].as_i64().unwrap();
+    let mut reply =
+        act(&l, "session.update", json!({"session":sid,"permission":"interactive","accept_edits":true})).await;
+    let received = events(&l.live().unwrap(), &sid, after, "session.updated").await;
+    let event = received.last().unwrap();
+    assert!(event.seq > after);
+    assert_eq!(reply.as_object_mut().unwrap().remove("session_seq"), Some(json!(event.seq)));
+    assert_eq!(healix_core::redact::redact_json(&reply), event.payload);
+    s.shutdown().await;
+}

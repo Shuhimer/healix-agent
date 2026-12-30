@@ -351,8 +351,8 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
     } else if !interactive {
         found.clear();
     }
-    let language = o.language.clone().unwrap_or_else(|| "en".into());
-    if Lang::parse(&language).is_none() {
+    let language = o.language.clone().unwrap_or_else(|| "auto".into());
+    if language != "auto" && Lang::parse(&language).is_none() {
         bail!(Exit(exit::USAGE, app.lang.tf("err.language", &[("value", &format!("{language:?}"))])));
     }
     let lang = Lang::resolve(&language, "en");

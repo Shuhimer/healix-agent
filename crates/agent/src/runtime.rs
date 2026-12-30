@@ -578,13 +578,42 @@ impl Runtime {
             let void = move || written.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let written = partial.clone();
             let lang = self.config.language.interface();
-            let sink = move |e: StreamEvent| match e {
+            // Measure only the interval between explicit provider signals.
+            // A retry, fallback, error or cancellation also ends the interval.
+            let thinking = Mutex::new(None::<Instant>);
+            let speaking = AtomicBool::new(false);
+            let finish = |late: bool| {
+                let since = thinking.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if late || since.is_some() {
+                    ui.event(AgentEvent::ThinkingCompleted {
+                        elapsed_ms: since.map(|t| t.elapsed().as_millis() as u64),
+                    });
+                }
+            };
+            let sink = |e: StreamEvent| match e {
                 StreamEvent::Text(delta) => {
+                    if !delta.is_empty() && !speaking.swap(true, Relaxed) {
+                        finish(false);
+                        sink_ui.event(AgentEvent::Responding);
+                    }
                     written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
                     sink_ui.event(AgentEvent::Text { delta });
                 }
-                StreamEvent::ToolCall(_) | StreamEvent::Thinking { .. } | StreamEvent::Billed { .. } => {}
+                StreamEvent::Thinking { seen: true } => {
+                    let mut start = thinking.lock().unwrap_or_else(|e| e.into_inner());
+                    if start.is_none() {
+                        *start = Some(Instant::now());
+                        speaking.store(false, Relaxed);
+                        sink_ui.event(AgentEvent::ThinkingStarted);
+                    }
+                }
+                StreamEvent::Thinking { seen: false } => finish(true),
+                StreamEvent::PublicSummary(text) => sink_ui.public_summary(text),
+                StreamEvent::ToolCall(_) => finish(false),
+                StreamEvent::Billed { .. } => {}
                 StreamEvent::Retry { delay, attempt, max, .. } => {
+                    finish(false);
+                    speaking.store(false, Relaxed);
                     void();
                     sink_ui.event(AgentEvent::TextReset);
                     sink_ui.event(AgentEvent::ProviderRetry { attempt, max, delay_ms: delay.as_millis() as u64 });
@@ -595,12 +624,16 @@ impl Runtime {
                 }
                 StreamEvent::Fallback { from, to } => {
                     sink_fell.store(true, Relaxed);
+                    finish(false);
+                    speaking.store(false, Relaxed);
                     void();
                     sink_ui.event(AgentEvent::TextReset);
                     sink_ui.event(AgentEvent::Notice { message: format!("{from} is unavailable; using {to}") });
                 }
             };
-            let mut resp = match self.model_request(&s.id, task, req, &sink, cancel).await {
+            let response = self.model_request(&s.id, task, req, &sink, cancel).await;
+            finish(false);
+            let mut resp = match response {
                 Ok(r) => r,
                 Err(ProviderError::Cancelled) => {
                     // The person has seen it and may speak of it.
@@ -727,11 +760,12 @@ impl Runtime {
             }
             let calls =
                 if limit.is_none() && resp.stop == StopReason::ToolUse { resp.tool_calls.clone() } else { vec![] };
+            resp.text = redact(&resp.text);
             if !(resp.text.is_empty() && calls.is_empty()) {
                 let seq = self.sessions.append(
                     &s.id,
                     &Message::Assistant {
-                        text: redact(&resp.text),
+                        text: resp.text.clone(),
                         tool_calls: redact_calls(&calls),
                         meta: resp.meta.clone(),
                     },
@@ -740,7 +774,7 @@ impl Runtime {
                     s.live().replay.insert(seq, resp.meta);
                 }
             }
-            ui.event(AgentEvent::Message { text: redact(&resp.text) });
+            ui.event(AgentEvent::Message { text: resp.text.clone() });
             out.text = resp.text.clone();
             if let Some(l) = limit {
                 out.stop = l;
@@ -771,6 +805,7 @@ impl Runtime {
             }
             if calls.is_empty() {
                 end.answered(&mut out.text);
+                out.text = redact(&out.text);
                 continue;
             }
             end.works();
@@ -789,6 +824,7 @@ impl Runtime {
             let plan = s.live().plan.take();
             if let Some(plan) = plan {
                 // Nobody can decide on it here, so it is what this turn gives.
+                let plan = redact(&plan);
                 self.sessions.append(&s.id, &Message::assistant(&plan))?;
                 ui.event(AgentEvent::Text { delta: plan.clone() });
                 ui.event(AgentEvent::Message { text: plan.clone() });
