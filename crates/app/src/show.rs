@@ -141,7 +141,8 @@ fn narrow(l: &str, width: usize) -> String {
     let plain = plain.replace(['\r', '\n', '\t'], " ");
     let mut room = room - 1;
     let mut tail = plain.len();
-    let mut remaining = room.div_ceil(2);
+    // Give the reason at the beginning more room than a repeated suffix.
+    let mut remaining = room.div_ceil(3);
     for (i, g) in plain.grapheme_indices(true).rev() {
         let Some(left) = remaining.checked_sub(text::width(g)) else { break };
         remaining = left;
