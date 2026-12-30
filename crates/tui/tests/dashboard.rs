@@ -569,8 +569,8 @@ fn the_korean_interface_shows_no_words_of_the_protocol() {
     busy["activity"] = json!("waiting_for_model");
     let snapshot = json!({"sessions": [busy], "approvals": [approval]});
     for (lang, said, unsaid) in [
-        (Lang::Ko, ["생각 중", "▌승인", " 세션      "], ["waiting_for_model", "approval", "session"]),
-        (Lang::En, ["waiting_for_model", "▌approval", " session "], ["생각 중", "승인", "세션"]),
+        (Lang::Ko, ["모델 응답 대기 중", "▌승인", " 세션      "], ["waiting_for_model", "approval", "session"]),
+        (Lang::En, ["waiting_for_model", "▌approval", " session "], ["모델 응답 대기 중", "승인", "세션"]),
     ] {
         let mut ui = ui(&["local"]);
         ui.lang = lang;
