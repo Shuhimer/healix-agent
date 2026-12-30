@@ -99,3 +99,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0090 | [Review temporary approval without replaying consent](docs/adr/0090-auto-approval-history.md) |
 | 0091 | [Bound input recall and make retention explicit](docs/adr/0091-input-history.md) |
 | 0092 | [Show up to four sessions on one browser page](docs/adr/0092-web-workspace.md) |
+| 0093 | [Show what the current attempt has reported](docs/adr/0093-observed-progress.md) |

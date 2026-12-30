@@ -867,6 +867,10 @@ impl Chat<'_> {
             } else {
                 format!(" ({took})")
             }));
+            let counts = self.app.lang.attempt_counts(i);
+            if !counts.is_empty() {
+                out.push_str(&dim(&format!(" · {counts}")));
+            }
             return out;
         }
         if self.clearing() {
@@ -1024,13 +1028,8 @@ impl Chat<'_> {
                 self.info["context_tokens"] = p["context_tokens"].clone();
                 self.info["context_window"] = p["context_window"].clone();
             }
-            "tool.started" => {
-                self.info["activity"] = p["activity"].clone();
-                self.info["tool"] = p["tool"].clone();
-            }
-            "tool.completed" | "tool.failed" => {
-                self.info["activity"] = json!("waiting_for_model");
-                self.info["tool"] = json!("");
+            "tool.started" | "tool.completed" | "tool.failed" => {
+                healix_client::proto::tool_progress(&mut self.info, e.kind == "tool.started", p);
             }
             "message.user" => self.others_wrote(p["text"].as_str().unwrap_or("")),
             "grants.proposed" => return self.set_list(p),

@@ -58,6 +58,9 @@ pub(crate) enum Reply {
 pub(crate) struct Activity {
     pub activity: String,
     pub tool: String,
+    pub tools_running: usize,
+    /// Current or last attempt observed in this process. None after a restart.
+    pub changed_files: Option<usize>,
     pub context_tokens: Option<usize>,
     /// Of these, what the service had in its cache.
     pub context_cached: u64,
@@ -799,6 +802,7 @@ impl Server {
                     "planning": s.planning, "permission_after": s.planning.then_some(s.profile), "labels": s.labels,
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
+                    "changed_files": a.changed_files, "tools_running": if live { a.tools_running } else { 0 },
                     "model": self.model_of(s), "priority": s.settings.priority,
                     "workspace": s.workspace, "parent_id": s.parent_id, "incident_id": s.incident_id,
                     "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,

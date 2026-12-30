@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- See active tools and the number of edited files in chat and the dashboard.
+  Check the session cost with `/session`. The terminal shows provider retry
+  delays and warns when a result has not reached the database.
 - Pin browser tabs and view up to four sessions together. Review each
   session's file changes and request Git status for its working tree.
 - Limit local prompt recall to a session, exclude prefixes or disable it.

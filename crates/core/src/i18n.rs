@@ -22,6 +22,33 @@ fn load(src: &str) -> Table {
 }
 
 impl Lang {
+    pub fn provider_retry(self, p: &serde_json::Value) -> String {
+        let number = |k: &str| p[k].as_u64().map_or_else(|| "?".into(), |n| n.to_string());
+        self.tf(
+            "progress.retry",
+            &[("attempt", &number("attempt")), ("max", &number("max")), ("ms", &number("delay_ms"))],
+        )
+    }
+
+    pub fn activity(self, name: &str) -> String {
+        let key = format!("chat.doing.{name}");
+        let label = self.t(&key);
+        if label == key { name.into() } else { label }
+    }
+
+    /// Local observations, independent of the lifetime session cost.
+    pub fn attempt_counts(self, s: &serde_json::Value) -> String {
+        let mut labels = Vec::new();
+        if let Some(n) = s["tools_running"].as_u64().filter(|n| *n > 0) {
+            labels.push(self.tf("progress.tools", &[("n", &n.to_string())]));
+        }
+        if let Some(n) = s["changed_files"].as_u64().filter(|n| *n > 0) {
+            let count = if n >= 1000 { "1000+".into() } else { n.to_string() };
+            labels.push(self.tf("progress.files", &[("n", &count)]));
+        }
+        labels.join(" · ")
+    }
+
     /// Summarize confirmed permissions and preview options without inferring
     /// that the current foreground task owns an older daemon's consent.
     pub fn auto_scope(self, options: &serde_json::Value) -> String {

@@ -687,8 +687,19 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
                 add("detail", ui.lang.auto_scope(&v["auto_approve"]), Tone::Warn);
                 add("detail", ui.t("auto.dashboard"), Tone::Warn);
             }
+            if h.live() {
+                match str(&v, "state") {
+                    "waiting_for_approval" => add("detail", ui.t("progress.approval"), Tone::Warn),
+                    "waiting_for_input" => add("detail", ui.t("progress.input"), Tone::Warn),
+                    _ => {}
+                }
+                add("activity", ui.lang.activity(&cell("activity").0), Tone::Plain);
+                add("detail", ui.lang.attempt_counts(&v), Tone::Plain);
+            }
+            if v["cost"].is_object() {
+                add("cost", healix_core::cost::display(&v["cost"], ui.lang), Tone::Plain);
+            }
             add("workspace", raw("workspace"), Tone::Plain);
-            add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
             add("step", crate::model::step(&v["step"]), Tone::Plain);
             for k in ["profile", "model"] {
                 add(k, cell(k).0, Tone::Plain);
@@ -744,8 +755,11 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             }
         }
         Kind::Task => {
+            if v["pending_save"] == true {
+                add("detail", ui.t("progress.pending_save"), Tone::Warn);
+            }
             add("session", cell("session").0, Tone::Plain);
-            add("activity", ui.lang.word("chat.doing", &cell("activity").0), Tone::Plain);
+            add("activity", ui.lang.activity(&cell("activity").0), Tone::Plain);
             for k in ["priority", "origin", "duration", "attempt"] {
                 add(k, cell(k).0, Tone::Plain);
             }

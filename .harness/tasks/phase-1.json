@@ -3185,5 +3185,45 @@
       "The previous Chromium run found no grid control and the Changes dialog omitted the session name.",
       "Chromium 156 on Linux exercised a mock model, a real temporary Git repository, eight tabs and twenty reconnects. Four streams of 10,000 events held 560 visible rows."
     ]
+  },
+  {
+    "id": "A-58",
+    "title": "Show observed session progress and storage delays",
+    "description": "Expose active calls, edited paths as counts, cost, provider delays and unsaved outcomes without polling storage.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "A parallel tool completion leaves the sibling visible",
+      "Report bounded edits and server-provided cost in the terminal",
+      "Label provider retries and unsaved task results without exposing provider error text"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/src/tasks.rs::a_sibling_tool_is_still_active_after_a_call_ends",
+      "crates/server/tests/sessions.rs::auto_approval_rejection_cannot_be_reported_as_success",
+      "crates/server/tests/tasks.rs::an_end_that_cannot_be_stored_is_told_and_stored_later",
+      "crates/app/src/events.rs::retries_show_the_provider_delay_without_the_raw_reason",
+      "crates/app/src/view.rs::progress_uses_observed_counts_and_cost_only",
+      "crates/tui/tests/dashboard.rs::activity_follows_parallel_tools_and_file_counts"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/tasks.rs",
+      "crates/tui/src/draw.rs",
+      "crates/app/src/events.rs",
+      "docs/adr/0093-observed-progress.md"
+    ],
+    "limitations": [
+      "Commands can change files without sending file events. The count stops at 1,000 paths and resets on restart."
+    ],
+    "evidence": [
+      "Before the fix, finishing glob hid the active read, session counts and pending_save were absent, and provider notices printed the supplied raw fallback."
+    ]
   }
 ]
