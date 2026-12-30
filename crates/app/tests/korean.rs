@@ -209,6 +209,17 @@ fn a_conversation_is_in_korean() {
         std::thread::sleep(std::time::Duration::from_millis(500));
         t.line(command);
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        // The next /clear can otherwise become part of the previous
+        // command under load. Require each lookup to have finished.
+        match command {
+            "/logs nothing" => {
+                t.wait("작업 \"nothing\"이(가) 없습니다");
+            }
+            "/grants withdraw nothing" => {
+                t.wait("사전 승인 \"nothing\"이(가) 없습니다");
+            }
+            _ => {}
+        }
         korean(command, &t.screen());
         if ["/model", "/permissions", "ask me"].contains(&command) {
             t.send("\x1b");
@@ -286,4 +297,92 @@ fn json_output_stays_in_english() {
         // It tells which language is set.
         assert!(!args.contains(&"doctor") || shown.contains("ko (configured)"), "{shown}");
     }
+}
+
+#[test]
+fn invalid_numbers_and_web_addresses_explain_the_expected_input() {
+    let e = Env::with(KOREAN);
+    for (args, hint) in [
+        (&["session", "list", "--limit", "many"][..], "정수"),
+        (&["task", "list", "--limit", "18446744073709551616"], "18446744073709551615"),
+        (&["run", "--max-steps", "4294967296", "hi"], "4294967295"),
+        (&["web", "--port", "65536"], "65535"),
+        (&["web", "--host", "localhost"], "127.0.0.1"),
+    ] {
+        let o = e.run(args);
+        let shown = String::from_utf8(o.stderr).unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?} {shown}");
+        assert!(o.stdout.is_empty());
+        assert!(shown.contains(hint), "{args:?} {shown}");
+        korean(&args.join(" "), &shown);
+
+        let o = e.cmd(&["--json"]).args(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        assert!(o.stderr.is_empty());
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["code"], 2);
+        let error = v["error"].as_str().unwrap();
+        assert!(error.contains("invalid value") && !error.chars().any(hangul), "{error}");
+    }
+}
+
+#[test]
+fn provider_diagnostics_keep_the_detail_and_json_contract() {
+    let e = Env::with(KOREAN);
+    std::fs::write(e.dir.path().join("script.json"), r#"[{"when":"","error":"auth"}]"#).unwrap();
+    for args in [&["provider", "test", "mock"][..], &["doctor", "--online"]] {
+        let shown = out(&e, args);
+        assert!(shown.contains("인증 실패") && shown.contains("simulated"), "{args:?} {shown}");
+        assert!(!shown.contains("authentication failed"), "{shown}");
+    }
+    let machine = e.run(&["--json", "provider", "test", "mock"]);
+    assert_eq!(machine.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
+    assert_eq!(v[0]["ok"], false);
+    assert_eq!(v[0]["error"], "authentication failed: simulated");
+}
+
+#[test]
+fn unknown_model_points_to_the_list_in_korean() {
+    let e = Env::with(KOREAN);
+    let shown = out(&e, &["model", "select", "mock/"]);
+    assert!(shown.contains("mock/") && shown.contains("model list") && shown.contains("모델"), "{shown}");
+    assert!(!shown.contains("unknown provider"), "{shown}");
+    let machine = e.run(&["--json", "model", "select", "mock/"]);
+    assert_eq!(machine.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
+    assert_eq!(v["error"], "not configured: unknown provider or model in \"mock/\"");
+}
+
+#[test]
+fn settings_errors_explain_the_problem_without_changing_the_file() {
+    let e = Env::with(KOREAN);
+    let path = e.home().join("config/settings.json");
+    let original = std::fs::read(&path).unwrap();
+    for (key, value, hint, english) in [
+        ("healix.version", "999", "999", "newer than this program supports"),
+        ("healix.model.provider.bad", "false", "객체", "is not an object"),
+        ("healix.model", "false", "설정", "invalid configuration"),
+    ] {
+        let args = ["config", "set", key, value];
+        let o = e.run(&args);
+        let shown = String::from_utf8(o.stderr).unwrap();
+        assert_eq!(o.status.code(), Some(1), "{shown}");
+        assert!(shown.contains(hint) && shown.contains("설정") && !shown.contains(english), "{shown}");
+        let o = e.cmd(&["--json"]).args(args).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["code"], 1);
+        assert!(v["error"].as_str().unwrap().contains(english), "{v}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn usage_after_an_extra_argument_labels_options_in_korean() {
+    let e = Env::with(KOREAN);
+    let o = e.run(&["task", "logs", "nothing", "/clear"]);
+    let shown = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(shown.contains("사용법") && shown.contains("[옵션]") && shown.contains("/clear"), "{shown}");
+    korean("task logs nothing /clear", &shown);
 }

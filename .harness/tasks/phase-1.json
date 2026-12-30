@@ -3348,5 +3348,45 @@
       "The terminal test observed a pasted host name containing the next command. It now waits for both missing-target errors instead of matching the echoed input. All 19 screen tests passed.",
       "A local source comparison matched 228 Rust function bodies before and after extraction, ignoring visibility. Chromium 156 with a scripted model passed the browser exercise, including four panes and 40,000 events."
     ]
+  },
+  {
+    "id": "A-62",
+    "title": "Explain common command and settings errors in Korean",
+    "description": "Localize CLI value diagnostics, invalid settings, provider checks and model selection errors while keeping machine-readable messages in English.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Report integer ranges and IP address examples in Korean for invalid CLI input",
+      "Keep external details visible below the provider test table and retain English JSON and exit codes",
+      "Explain rejected configuration edits without modifying settings"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/korean.rs::invalid_numbers_and_web_addresses_explain_the_expected_input",
+      "crates/app/tests/korean.rs::provider_diagnostics_keep_the_detail_and_json_contract",
+      "crates/app/tests/korean.rs::unknown_model_points_to_the_list_in_korean",
+      "crates/app/tests/korean.rs::settings_errors_explain_the_problem_without_changing_the_file"
+    ],
+    "verify": [
+      "cargo test -p healix --test korean --test untranslated",
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/help.rs",
+      "crates/app/src/local.rs",
+      "crates/app/src/view.rs",
+      "crates/core/src/config.rs",
+      "crates/core/src/settings.rs"
+    ],
+    "limitations": [
+      "The language of provider, system and parser details is unchanged. Offline tests use a scripted model."
+    ],
+    "evidence": [
+      "Four CLI regressions reproduced raw English validation errors, truncated provider details, a model parsing error and a settings version error in Korean mode."
+    ]
   }
 ]

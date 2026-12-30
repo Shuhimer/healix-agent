@@ -1,7 +1,7 @@
 //! What only this program can be told: the part `healix` of `settings.json`,
 //! with defaults, migration and validation.
 use crate::settings::{self, Shared};
-use crate::{Lang, secret};
+use crate::{Lang, i18n::Said, secret};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1049,21 +1049,39 @@ impl McpServerConfig {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ConfigError {
-    #[error("cannot read {0}: {1}")]
     Read(PathBuf, std::io::Error),
-    #[error("cannot write {0}: {1}")]
     Write(PathBuf, std::io::Error),
-    #[error("invalid configuration in {0}: {1}")]
     Parse(PathBuf, String),
-    #[error("configuration version {0} is newer than this program supports ({CONFIG_VERSION})")]
     TooNew(i64),
-    #[error("{0} is in the old format; take it over with `{program} config import {0}`", program = crate::brand::BIN_NAME)]
     Old(PathBuf),
-    #[error("{0}")]
-    Edit(String),
+    Edit(Said),
 }
+
+impl ConfigError {
+    pub fn text(&self, lang: Lang) -> String {
+        let said = match self {
+            Self::Read(path, e) => Said::new("err.settings.read").with("path", path.display()).with("detail", e),
+            Self::Write(path, e) => Said::new("err.settings.write").with("path", path.display()).with("detail", e),
+            Self::Parse(path, e) => Said::new("err.settings.parse").with("path", path.display()).with("detail", e),
+            Self::TooNew(v) => Said::new("err.settings.version").with("version", v).with("max", CONFIG_VERSION),
+            Self::Old(path) => {
+                Said::new("err.settings.old").with("path", path.display()).with("program", crate::brand::BIN_NAME)
+            }
+            Self::Edit(said) => return said.text(lang),
+        };
+        said.text(lang)
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+
+impl std::error::Error for ConfigError {}
 
 /// Upgrade an older document. Version 1 had `[agent] profile` and
 /// `[llm] provider/model`; version 2 has `[policy] profile` and `[model]`.

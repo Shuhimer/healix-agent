@@ -35,6 +35,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Explain numeric options, IP addresses, settings errors and model selection
+  in Korean. Provider tests show the error below the table so the column
+  width cannot hide its detail.
 - Recover rejected terminal prompts with their pictures. Check missing task
   receipts in chat and web without automatically resending a prompt.
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK
