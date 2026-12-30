@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Choose a model and approval mode for an idle browser session from
+  the composer, `/model` or `/permissions`. The server checks control and
+  the settings you saw before applying a change.
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.
 

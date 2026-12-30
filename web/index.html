@@ -100,7 +100,8 @@
                 <option value="fork" data-t="busyFork"></option>
               </select>
               <div class="bar">
-                <span id="model"></span><span id="permission"></span>
+                <button type="button" class="setting" id="model" aria-haspopup="dialog"><span></span></button>
+                <button type="button" class="setting" id="permission" aria-haspopup="dialog"><span></span></button>
                 <button type="button" id="auto" data-t="auto" hidden></button>
                 <button id="stop" type="button" data-label="stop" data-icon="stop" hidden></button>
                 <button id="send" class="primary" data-label="send" data-icon="up"></button>
@@ -108,6 +109,19 @@
             </form>
             <div class="meta"><span id="activity" role="status"></span><span id="usage"></span></div>
           </div>
+          <dialog id="settings" class="settings">
+            <h2 id="settingTitle"></h2>
+            <small id="settingTarget"></small>
+            <p id="settingBefore"></p>
+            <select id="settingChoice"></select>
+            <p id="settingHint" role="status"></p>
+            <strong id="settingWarning" data-t="settingRevokes" hidden></strong>
+            <button type="button" data-auto hidden></button>
+            <div class="actions">
+              <button type="button" id="settingCancel" data-t="cancel" autofocus></button>
+              <button type="button" id="settingApply" data-t="settingApply" class="primary" disabled></button>
+            </div>
+          </dialog>
         </main>
       </div>
     </div>

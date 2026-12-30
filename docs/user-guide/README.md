@@ -871,6 +871,16 @@ The browser shows sessions of this server. Choose **New session** or select
 a session. **Take control** needs confirmation when a terminal controls the
 session. Use Enter to send or Shift+Enter for a new line.
 
+In an idle chat you control, select the model or approval mode below the
+prompt. Choose a value and press **Apply**. A change affects this session
+only and ends temporary auto-approval. The model picker lists configured
+models without contacting providers. You can also use `/model` or choose
+**Approval mode** from `/permissions`, alongside recent decisions.
+**Auto-approve** opens a separate scope review. The server still enforces
+its policy. If control or settings change, reopen the picker. Older daemons
+without the guarded update feature display the values but cannot change
+them from the browser.
+
 During work, the selector follows the server's `healix.execution.while_busy`.
 Join the current task at its next step or queue a separate task. You can also
 confirm an interruption before queuing, or run in a copy in a new tab. The

@@ -1,3 +1,4 @@
+import { settings } from "./settings.js";
 import { timeline } from "./feed.js";
 import { layout } from "./layout.js";
 import { completion } from "./completion.js";
@@ -528,6 +529,20 @@ function pane(sid, summary, watch = false) {
       if (review === ticket) field("isolation").textContent = t("autoError");
     }
   });
+  const pickerSettings = settings({
+    $, t, notice,
+    context: () => ({
+      row: current, link, hello, epoch,
+      canEdit: canAct() && !active && !changing && !delivery.pending && !waiting.length && !question,
+    }),
+    review: () => $(current?.auto_approve ? "autoOff" : "auto").click(),
+    saved(row) {
+      current = row;
+      notice();
+      sync();
+      guarded(reload)();
+    },
+  });
   function updateTask(id) {
     if (running !== id) choice.value = preferred;
     running = id;
@@ -563,8 +578,7 @@ function pane(sid, summary, watch = false) {
     $("activity").textContent = t(
       view ? "readonly" : question || waiting.length ? "waiting" : active ? "busy" : "idle",
     );
-    $("model").textContent = current?.model || "";
-    $("permission").textContent = current?.permission || "";
+    pickerSettings.sync();
     $("title").textContent = current?.name || t("select");
     $("path").textContent = current?.workspace || "";
     $("usage").textContent = current
@@ -910,6 +924,7 @@ function pane(sid, summary, watch = false) {
       sync();
     }
     if (e.kind === "client.control") {
+      pickerSettings.close();
       cancelReview();
       commands.reset();
       control = p.client === hello.client_id;
@@ -1051,6 +1066,7 @@ function pane(sid, summary, watch = false) {
       if (name === "sessions") return picker();
       if (name === "changes") return $("changes").click();
       if (!canAct()) return false;
+      if (name === "model" || name === "permission") return pickerSettings.open(name);
       if (name === "new") return $("new").click();
       if (name === "stop") return link.call("session.interrupt", { session: sid }, true);
       if (name === "send" && text && !question && !waiting.length && !delivery.pending) return send(text);

@@ -3422,5 +3422,47 @@
     "evidence": [
       "The previous CLI rejected the option. A scripted provider completed 100 turns and an incorrect reply stopped a separate run at turn two."
     ]
+  },
+  {
+    "id": "A-65",
+    "title": "Change the model and approval mode in a browser pane",
+    "description": "Give the controller a session picker without changing the policy or replaying decisions.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-57"
+    ],
+    "acceptance": [
+      "Choose a configured model and a permitted approval mode from a browser session",
+      "Reject changes without live control or with stale settings",
+      "Preserve drafts, slash history and the explicit temporary approval review"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/sessions.rs::guarded_settings_require_a_live_controller_and_a_current_choice",
+      "crates/server/tests/sessions.rs::denied_choice_preserves_the_current_approval_scope",
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs PATH_TO_HEALIX"
+    ],
+    "files": [
+      "web/settings.js",
+      "web/app.js",
+      "web/completion.js",
+      "crates/server/src/rpc.rs",
+      "scripts/web-browser.cjs",
+      "scripts/web-completion.mjs"
+    ],
+    "limitations": [
+      "Older servers only display values. Model selection uses configured models."
+    ],
+    "evidence": [
+      "The previous browser had no model button. The previous server ignored an expected mode when a non-controller requested read-only access.",
+      "Chromium with a local daemon and two mock models exercised control loss, split panes, mobile width, draft preservation and explicit approval review."
+    ]
   }
 ]

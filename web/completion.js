@@ -3,7 +3,7 @@ import { seen } from "./text.js";
 
 /** @typedef {import('./proto').Hello} Hello */
 /** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
-const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions"];
+const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions", "model"];
 const builtins = [...views, "new", "stop"];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
 const commandName = /^[\p{L}\p{N}_.:-]+$/u;
@@ -401,12 +401,13 @@ export function completion({ draft, form, t, context, action }) {
       if (
         args ||
         (name === "permissions" && !capable(s, "session.auto_history")) ||
+        (name === "model" && (!capable(s, "session.guarded_update") || !capable(s, "models") || !editable(s))) ||
         (name === "mcp" && !capable(s, "mcp")) ||
         (name === "changes" && !capable(s, "undo"))
       ) {
         return open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
       }
-      if (["new", "changes", "sessions"].includes(name)) {
+      if (["new", "changes", "sessions", "model"].includes(name)) {
         if ((await action(name)) !== false && current(s)) done();
         return;
       }
@@ -437,7 +438,16 @@ export function completion({ draft, form, t, context, action }) {
       }
       const text = result(name, data);
       done();
-      open(t("cmd_" + name), node("pre", "cmd-result", text));
+      const edit = [];
+      if (name === "permissions" && capable(s, "session.guarded_update") && writable(context())) {
+        const after = snapshot();
+        edit.push(button("cmd-settings", t("settingMode"), () => {
+          if (!editable(after)) return;
+          dismiss();
+          return action("permission");
+        }));
+      }
+      open(t("cmd_" + name), ...edit, node("pre", "cmd-result", text));
     } catch {
       if (current(s)) open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
     }
