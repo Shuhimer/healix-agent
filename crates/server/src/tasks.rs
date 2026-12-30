@@ -1556,6 +1556,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preview_never_broadcasts_split_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        let known = "fake-key-delta-canary";
+        healix_core::redact::register(known);
+        let filter = healix_client::Filter::default();
+        for (value, needle) in [
+            (known, known),
+            ("sk-abcdefghijklmnopqrstuvwxyz", "abcdefghijk"),
+            ("ghp_abcdefghijklmnopqrst", "abcdefghijk"),
+            ("AKIA0123456789ABCDEF", "012345678"),
+            ("xoxb-abcdefghijk", "abcdefghij"),
+            ("eyJabcdefghijk.abcdefghijk.abcdef", "abcdefghijk"),
+            ("Authorization: Bearer abcdefghijklmnop", "abcdefghijk"),
+            ("postgres://bob:fakepass123@host", "fakepass"),
+            ("DB_PASSWORD=letmein12", "letmein"),
+            ("-----BEGIN PRIVATE KEY-----\nconfidential\n-----END PRIVATE KEY-----", "confidential"),
+        ] {
+            for cut in 1..value.len() {
+                let mut live = s.hub.previews();
+                for piece in ["안전 ", &value[..cut], &value[cut..], " done"] {
+                    ui.event(AgentEvent::Text { delta: piece.into() });
+                    ui.flush();
+                }
+                // A sentinel lets the test drain precisely what was published.
+                s.hub.preview("stop", "other", "end".into());
+                let mut shown = String::new();
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(2), live.next(&filter)).await.unwrap();
+                    if event.session == "stop" {
+                        break;
+                    }
+                    shown.push_str(event.payload["text"].as_str().unwrap());
+                }
+                assert!(shown.starts_with("안전 ") && !shown.contains(needle), "{cut}: {shown}");
+                ui.event(AgentEvent::TextReset);
+                s.hub.invalidate_preview("stop");
+            }
+        }
+        s.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn sparse_text_reaches_the_screen_without_another_event() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(&dir.path().join("home"));
