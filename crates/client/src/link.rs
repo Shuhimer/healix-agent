@@ -497,7 +497,8 @@ impl Link {
                         return;
                     }
                 };
-                match c.subscribe(&filter, after).await {
+                let batch = matches!(link.connector.transport(), "ssh" | "kubernetes" | "command");
+                match c.subscribe_with_batch(&filter, after, batch).await {
                     Ok(mut sub) => {
                         if std::mem::take(&mut interrupted) && tx.send(Feed::Resumed).await.is_err() {
                             return;

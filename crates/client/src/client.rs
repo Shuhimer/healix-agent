@@ -221,10 +221,23 @@ impl Client {
 
     /// Receive events after `after`, first stored ones, then live ones.
     pub async fn subscribe(&self, filter: &Filter, after: i64) -> Result<Subscription, RpcError> {
+        self.subscribe_with_batch(filter, after, false).await
+    }
+
+    pub(crate) async fn subscribe_with_batch(
+        &self,
+        filter: &Filter,
+        after: i64,
+        batch: bool,
+    ) -> Result<Subscription, RpcError> {
         let id = format!("s{}", self.next.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = mpsc::channel(SUB_BUFFER);
         lock(&self.subs).insert(id.clone(), tx);
-        let r = self.call("event.subscribe", json!({"sub": id, "filter": filter, "after": after})).await;
+        let mut params = json!({"sub": id, "filter": filter, "after": after});
+        if batch {
+            params["batch_previews"] = json!(true);
+        }
+        let r = self.call("event.subscribe", params).await;
         if let Err(e) = r {
             lock(&self.subs).remove(&id);
             return Err(e);

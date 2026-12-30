@@ -26,6 +26,10 @@ struct Piece {
 
 pub(crate) struct Previews {
     from: broadcast::Receiver<Piece>,
+    // Only single-session remote feeds opt in. Persist the batch across
+    // select cancellation when a durable event wins the race.
+    pub(crate) remote: bool,
+    batch: Option<(tokio::time::Instant, Piece)>,
     // A subscriber joining late or falling behind must not print a suffix
     // and then the whole answer. Only accept contiguous prefixes.
     seen: Vec<Weak<()>>,
@@ -34,12 +38,45 @@ pub(crate) struct Previews {
 impl Previews {
     pub(crate) async fn next(&mut self, filter: &Filter) -> Event {
         loop {
-            match self.from.recv().await {
+            let incoming = if let Some((at, _)) = &self.batch {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(*at) => {
+                        if let Some((_, piece)) = self.batch.take()
+                            && piece.answer.strong_count() != 0 {
+                            return (*piece.event).clone();
+                        }
+                        continue;
+                    }
+                    r = self.from.recv() => r,
+                }
+            } else {
+                self.from.recv().await
+            };
+            match incoming {
                 Ok(p) if p.answer.strong_count() != 0 && chosen(filter, &p.event) => {
                     if p.first {
+                        self.batch = None;
                         self.seen.retain(|a| a.strong_count() != 0);
                         self.seen.push(p.answer);
                     } else if !self.seen.iter().any(|a| a.ptr_eq(&p.answer)) {
+                        continue;
+                    } else if self.remote && !filter.session.is_empty() {
+                        if let Some((_, held)) = &mut self.batch {
+                            let event = Arc::make_mut(&mut held.event);
+                            let Value::String(text) = &mut event.payload["text"] else { unreachable!() };
+                            text.push_str(p.event.payload["text"].as_str().unwrap_or_default());
+                            let full = text.len() >= PREVIEW_BYTES;
+                            if full {
+                                let done = event.clone();
+                                self.batch = None;
+                                return done;
+                            }
+                        } else {
+                            // Local fragments are already batched for 30 ms.
+                            let at = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+                            self.batch = Some((at, p));
+                        }
                         continue;
                     }
                     return (*p.event).clone();
@@ -165,7 +202,7 @@ impl Hub {
     }
 
     pub(crate) fn previews(&self) -> Previews {
-        Previews { from: self.previews.subscribe(), seen: vec![] }
+        Previews { from: self.previews.subscribe(), seen: vec![], remote: false, batch: None }
     }
 
     /// Provider callbacks must never wait for a database write. The text of
@@ -306,6 +343,24 @@ impl Hub {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn remote_previews_group_followups_but_never_stale_text() {
+        let h = Hub::new(Db::memory().unwrap()).unwrap();
+        let f = Filter { session: "a".into(), ..Default::default() };
+        let mut live = h.previews();
+        live.remote = true;
+        h.preview("a", "t", "first".into());
+        h.preview("a", "t", "two".into());
+        h.preview("a", "t", "three".into());
+        assert_eq!(live.next(&f).await.payload["text"], "first");
+        assert_eq!(live.next(&f).await.payload["text"], "twothree");
+        h.preview("a", "t", "stale".into());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(5), live.next(&f)).await.is_err());
+        h.drop_deltas("a");
+        h.preview("a", "u", "new".into());
+        assert_eq!(live.next(&f).await.payload["text"], "new");
+    }
 
     #[tokio::test]
     async fn previews_need_no_database_and_never_replay_after_the_answer() {

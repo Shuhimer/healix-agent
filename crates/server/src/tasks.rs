@@ -1528,6 +1528,27 @@ mod tests {
     use healix_storage::Db;
 
     #[tokio::test]
+    async fn sparse_text_reaches_the_screen_without_another_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), Db::open(&paths.database()).unwrap()).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+        let ui = HubUi::new(&s, &session, "task");
+        let filter = healix_client::Filter { session: session.clone(), ..Default::default() };
+        let mut live = s.hub.previews();
+        for piece in ["first", "next"] {
+            ui.event(AgentEvent::Text { delta: piece.into() });
+            let event = tokio::time::timeout(Duration::from_secs(1), live.next(&filter)).await.unwrap();
+            assert_eq!(event.payload["text"], piece);
+        }
+    }
+
+    #[tokio::test]
     async fn a_sibling_tool_is_still_active_after_a_call_ends() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(&dir.path().join("home"));
