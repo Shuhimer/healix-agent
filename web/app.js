@@ -585,12 +585,17 @@ function pane(sid, summary, watch = false) {
     const key = ++generation, socket = link;
     detailSub = crypto.randomUUID();
     try {
-      await socket.call("event.subscribe",{sub:detailSub,filter:{session:sid,kinds:["command.output"]},after:last});
+      await socket.call("event.subscribe",{sub:detailSub,filter:{session:sid,kinds:["command.output","agent.output"]},after:last});
       if (key !== generation || !detailLive()) return;
       const known = activity.rows();
       const data = await socket.call("command.active",{session:sid});
       if (key !== generation || !detailLive()) return;
       activity.snapshot(data,known);
+      if (hello.capabilities.includes("agent.output")) {
+        const children = await socket.call("agent.list",{session:sid});
+        if (key !== generation || !detailLive()) return;
+        activity.agents(children);
+      }
       drawActivity();
     } catch (error) {
       if (key !== generation) return;
@@ -1225,7 +1230,7 @@ function pane(sid, summary, watch = false) {
     scroll.scrollTop = scroll.scrollHeight;
     sub = crypto.randomUUID();
     try {
-      await socket.call("event.subscribe", { sub, filter: { session: sid, exclude: ["command.output"] }, after: a.seq });
+      await socket.call("event.subscribe", { sub, filter: { session: sid, exclude: ["command.output","agent.output"] }, after: a.seq });
     } catch (error) {
       socket.socket.close();
       throw error;
@@ -1453,7 +1458,7 @@ function pane(sid, summary, watch = false) {
     },
     receive(id, e) {
       if (sub && sub === id) event(e);
-      if (detailSub && detailSub === id && detailLive() && e.kind === "command.output" && activity.push(e))
+      if (detailSub && detailSub === id && detailLive() && ["command.output","agent.output"].includes(e.kind) && activity.push(e))
         paintActivity();
     },
     setVisible(next) {

@@ -507,6 +507,9 @@ pub struct ProviderConfig {
     /// The imported top-level preference does not establish model support.
     #[serde(skip)]
     pub inherited_effort: Option<String>,
+    /// Display only typed summaries returned by OpenRouter Chat.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub openrouter_summaries: bool,
     /// Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`.
     pub reports_cost_usd: Option<bool>,
     /// Name of the output limit field for `openai_compatible`; some servers
@@ -541,6 +544,7 @@ defaults!(ProviderConfig {
     supports_images: None,
     supports_effort: None,
     inherited_effort: None,
+    openrouter_summaries: false,
     reports_cost_usd: None,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),

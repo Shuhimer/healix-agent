@@ -182,6 +182,13 @@ impl Ui for HubUi {
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
     }
+    fn child_preview(&self, id: &str, run: &str) {
+        if let Some(s) = self.server.upgrade()
+            && let Some((token, payload)) = s.rt.subagents.preview(&self.session, id, run)
+        {
+            s.hub.detail_preview(&self.session, &self.task, &token, "agent.output", &payload);
+        }
+    }
     fn public_summary(&self, text: String) {
         if let Some(s) = self.server.upgrade() {
             s.hub.tell(&self.session, Some(&self.task), "thinking.summary", json!({"text":text}));

@@ -150,6 +150,7 @@
 "activity.try" = "Try"
 "activity.timeout" = "Timed out"
 "activity.signal" = "Signal"
+"activity.summary" = "Reasoning summary"
 "activity.thought" = "Thinking time"
 "activity.title" = "Activity"
 "activity.all" = "All"

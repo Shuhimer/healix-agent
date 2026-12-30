@@ -157,3 +157,40 @@ test("output after eviction shares one row until the final replacement", () => {
   assert.equal(a.records.length, before + 1);
   assert.equal(a.records.at(-1).text, "final");
 });
+
+test("child previews are per run, bounded and reconciled against live updates", async () => {
+  const {activity} = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const child = {role:"tester",id:"a",run_id:"r",state:"running",task:"question"};
+  a.agents([child]);
+  const piece = (revision, text, run_id="r") => ({id:"a",run_id,revision,text});
+  const send = p => a.push({session:"s",kind:"agent.output",payload:p});
+  assert.ok(send(piece(3,"progress")));
+  assert.ok(!send(piece(4,"wrong","old")));
+  assert.ok(!send(piece(2,"stale")));
+  a.agents([{...child,preview:piece(1,"stale")}]);
+  assert.equal(a.rows()[0].text,"question\nprogress");
+  for (let n=4;n<10004;n++) send(piece(n,String(n)));
+  assert.equal(a.rows()[0].text,"question\n10003");
+  a.push({session:"s",kind:"agent.updated",payload:{...child,state:"completed",result:"answer"}});
+  a.agents([{...child,preview:piece(99999,"stale")}]);
+  assert.ok(!send(piece(10005,"late")));
+  assert.equal(a.rows()[0].text,"question\nanswer");
+  assert.equal(a.target(a.rows()[0]),null);
+});
+
+test("a completion-only public summary has no invented interval or private fallback", async () => {
+  const {activity} = await import("../web/feed.js");
+  const a = activity("s");
+  const event = (kind, payload) => a.push({session:"s",task:"t",kind,payload});
+  event("thinking.completed",{});
+  event("thinking.summary",{text:"first"});
+  assert.equal(a.rows()[0].text,"first");
+  assert.equal(a.rows()[0].elapsed,undefined);
+  event("thinking.completed",{});
+  assert.equal(a.rows()[0].text,"");
+  event("thinking.summary",{text:"second",reasoning:"hidden"});
+  assert.equal(a.rows()[0].text,"second");
+  assert.ok(!JSON.stringify(a.rows()).includes("hidden"));
+});

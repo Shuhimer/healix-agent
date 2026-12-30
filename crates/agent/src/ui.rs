@@ -187,6 +187,9 @@ pub trait Ui: Send + Sync {
     }
     /// Display only. Deliberately separate from serializable events.
     fn public_summary(&self, _text: String) {}
+    /// The receiver looks up masked output in the owning runtime. Never
+    /// include preview bytes in the serializable event or model context.
+    fn child_preview(&self, _id: &str, _run: &str) {}
     /// Whether anybody could type "go on" after an answer. If not, work of
     /// several steps is checked once more before it ends.
     fn somebody(&self) -> bool {

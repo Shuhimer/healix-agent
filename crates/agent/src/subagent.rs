@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+mod output;
+use output::Output;
+
 pub const MAX_DEPTH: u8 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ const KEEP_FINISHED: usize = 200;
 
 struct Child {
     status: AgentStatus,
+    output: Option<Arc<Output>>,
     session: Arc<Session>,
     cancel: CancellationToken,
     queue: Vec<String>,
@@ -117,6 +121,7 @@ impl Child {
 /// Passes approvals to the parent's operator but keeps the child's text out of
 /// the parent's output.
 struct ChildUi {
+    output: std::sync::Weak<Output>,
     parent: Arc<dyn Ui>,
     rt: std::sync::Weak<Runtime>,
     id: String,
@@ -124,6 +129,18 @@ struct ChildUi {
 
 #[async_trait]
 impl Ui for ChildUi {
+    fn child_preview(&self, id: &str, run: &str) {
+        self.parent.child_preview(id, run);
+    }
+    fn command(
+        &self,
+        _call: &str,
+        _tool: &str,
+        _summary: &str,
+        _cancel: CancellationToken,
+    ) -> Option<Arc<dyn crate::ui::CommandWatch>> {
+        self.output.upgrade().map(|o| o.command())
+    }
     fn event(&self, e: AgentEvent) {
         let set = |f: &dyn Fn(&mut AgentStatus)| {
             let Some(rt) = self.rt.upgrade() else { return };
@@ -137,6 +154,21 @@ impl Ui for ChildUi {
             self.parent.event(AgentEvent::Agent { status: Box::new(status) });
         };
         match e {
+            AgentEvent::Text { delta } => {
+                if let Some(o) = self.output.upgrade() {
+                    o.text(&delta, false);
+                }
+            }
+            AgentEvent::Message { text } => {
+                if let Some(o) = self.output.upgrade() {
+                    o.text(&text, true);
+                }
+            }
+            AgentEvent::TextReset => {
+                if let Some(o) = self.output.upgrade() {
+                    o.reset();
+                }
+            }
             AgentEvent::ToolStarted { tool, .. } => set(&|s| s.tool = tool.clone()),
             AgentEvent::ToolFinished { .. } => set(&|s| s.tool.clear()),
             AgentEvent::Usage { model, input, output, .. } => set(&|s| {
@@ -222,6 +254,7 @@ impl Subagents {
         };
         let child = Child {
             status: status.clone(),
+            output: None,
             session: session.clone(),
             cancel: cancel.clone(),
             queue: vec![],
@@ -330,7 +363,17 @@ impl Subagents {
         cancel: CancellationToken,
     ) {
         let parent = ui.clone();
-        let ui = Arc::new(ChildUi { parent: ui, rt: Arc::downgrade(&rt), id: id.clone() });
+        let output = {
+            let mut children = self.map();
+            let Some(child) = children.get_mut(&id) else {
+                return;
+            };
+            let live = Output::new(ui.clone(), id.clone(), child.status.run_id.clone());
+            let output = Arc::downgrade(&live);
+            child.output = Some(live);
+            output
+        };
+        let ui = Arc::new(ChildUi { parent: ui, rt: Arc::downgrade(&rt), id: id.clone(), output });
         // Whoever starts it is inside, so there is always one.
         let pass = rt.gate.try_enter();
         tokio::spawn(async move {
@@ -355,6 +398,7 @@ impl Subagents {
                     Err(e) => ("failed", format!("{e:#}")),
                 };
                 if c.status.limit_kind.is_some() || c.queue.is_empty() || cancel.is_cancelled() {
+                    c.output = None;
                     c.status.state = state.into();
                     c.status.result = result;
                     c.status.approval_id = None;
@@ -477,6 +521,20 @@ impl Subagents {
             *roots.entry(child.root.clone()).or_default() += 1;
         }
         roots
+    }
+
+    /// Scope a volatile preview to one live run at its verified root. The
+    /// weak lifetime in the preview feed expires when that run finishes.
+    pub fn preview(&self, root: &str, id: &str, run: &str) -> Option<(Arc<()>, serde_json::Value)> {
+        let output = {
+            let children = self.map();
+            children
+                .get(id)
+                .filter(|c| c.root == root && c.status.state == "running" && c.status.run_id == run)?
+                .output
+                .clone()?
+        };
+        Some((output.token.clone(), output.snapshot()?))
     }
 
     pub fn list(&self) -> Vec<AgentStatus> {
