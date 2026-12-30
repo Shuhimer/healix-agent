@@ -641,6 +641,14 @@ pub struct SearchConfig {
     pub api_key: Option<String>,
 }
 
+/// An HTTP address that can be shown without sharing credentials or a query.
+pub fn plain_http_address(address: &str) -> bool {
+    url::Url::parse(address).is_ok_and(|u| {
+        let bare = u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none();
+        matches!(u.scheme(), "http" | "https") && u.has_host() && bare
+    })
+}
+
 impl SearchConfig {
     pub fn address(&self) -> &str {
         match self.kind {
@@ -660,12 +668,7 @@ impl SearchConfig {
             return out;
         };
         // The address is shown, so nothing secret may be in it.
-        let plain = url::Url::parse(self.address()).is_ok_and(|u| {
-            let bare =
-                u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none();
-            matches!(u.scheme(), "http" | "https") && u.has_host() && bare
-        });
-        if !plain {
+        if !plain_http_address(self.address()) {
             out.push("base_url must be an http(s) URL without a name, a password or a query".into());
         }
         match (&self.api_key, kind) {
