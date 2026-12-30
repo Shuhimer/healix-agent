@@ -520,8 +520,9 @@ function pane(sid, summary, watch = false) {
       summary.children[1].textContent = seen([title(row),row.tool].filter(Boolean).join(" · "));
       summary.children[2].textContent = metric[0] || "";
       if (!el.open) continue;
-      info.textContent = seen([row.instance && t("activityBackground"),row.id,...metric,
+      info.textContent = seen([row.instance && t("activityBackground"),row.id,...metric.slice(1),
         row.partial && t("activityPartial")].filter(Boolean).join(" · "));
+      info.hidden = !info.textContent;
       const next = seen(row.text);
       if (output.textContent !== next) {
         const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 32;

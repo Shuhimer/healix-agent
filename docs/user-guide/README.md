@@ -1081,6 +1081,8 @@ In a browser use the activity panel. Live previews can have gaps.
 Only explicitly supported public summaries can appear. A waiting model
 may provide no thinking signal or duration.
 
+![Filtering activity to a public summary in the browser](../images/web/activity.png)
+
 For a controllable running item press x and confirm with y. This does
 not interrupt the whole session. Existing background processes are
 inspectable. A running command cannot be moved to the background.
