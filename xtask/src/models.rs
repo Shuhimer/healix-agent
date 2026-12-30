@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+mod endurance;
+
 /// A model that has not finished by then is stopped, and the case failed.
 const LIMIT: Duration = Duration::from_secs(600);
 /// The same command is not asked for more often (`MAX_UNDECIDED` in the agent).
@@ -27,6 +29,9 @@ pub struct Args {
     /// How often each piece of work is done. Models do not answer the same twice
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=20))]
     runs: u32,
+    /// Instead of the usual cases, check recall across this many turns in a single read-only session
+    #[arg(long, conflicts_with_all = ["runs", "only"], value_parser = clap::value_parser!(u32).range(2..=100))]
+    endurance_turns: Option<u32>,
     /// Only the work with this name
     #[arg(long)]
     only: Option<String>,
@@ -228,6 +233,27 @@ impl Drop for Program {
     }
 }
 
+fn turn(p: &Program, args: &[&str]) -> Result<(Option<std::process::ExitStatus>, f64, Value)> {
+    let start = Instant::now();
+    let said = p.home.join("said.json");
+    let mut c = p.start(args);
+    let mut child = c.stdout(std::fs::File::create(&said)?).stderr(Stdio::null()).spawn()?;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break Some(s),
+            None if start.elapsed() > LIMIT => {
+                child.kill()?;
+                child.wait()?;
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let seconds = start.elapsed().as_secs_f64();
+    let v: Value = serde_json::from_slice(&std::fs::read(&said)?).unwrap_or_default();
+    Ok((status, seconds, v))
+}
+
 fn one(exe: &Path, case: &Case, config: &Value) -> Result<Run> {
     let tmp = tempfile::Builder::new().prefix("healix-model-").tempdir()?;
     // Dropped before the directory is removed.
@@ -244,23 +270,7 @@ fn one(exe: &Path, case: &Case, config: &Value) -> Result<Run> {
     let o = p.start(&["daemon", "start"]).output()?;
     ensure!(o.status.success(), "the daemon did not start: {}", String::from_utf8_lossy(&o.stderr));
 
-    let start = Instant::now();
-    let said = tmp.path().join("said.json");
-    let mut c = p.start(&["--json", "run", case.prompt]);
-    let mut child = c.stdout(std::fs::File::create(&said)?).stderr(Stdio::null()).spawn()?;
-    let status = loop {
-        match child.try_wait()? {
-            Some(s) => break Some(s),
-            None if start.elapsed() > LIMIT => {
-                child.kill()?;
-                child.wait()?;
-                break None;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    };
-    let seconds = start.elapsed().as_secs_f64();
-    let v: Value = serde_json::from_slice(&std::fs::read(&said)?).unwrap_or_default();
+    let (status, seconds, v) = turn(&p, &["--json", "run", case.prompt])?;
     let asked = p.json(&["approval", "list", "--all"])?;
     let asked = asked.as_array().into_iter().flatten();
     let out = Outcome {
@@ -375,13 +385,20 @@ pub fn test(a: &Args) -> Result<()> {
         runs: vec![],
     };
     println!("{} with {}", report.program, report.model);
-    for case in cases {
-        let config = settings(&from, a.model.as_deref(), case.allow)?;
-        for n in 1..=a.runs {
-            let run = one(&exe, case, &config)?;
-            let how = run.problem.as_ref().map_or("passed", |_| "FAILED");
-            println!("{how} {} {n}/{} in {:.0}s", case.name, a.runs, run.seconds);
-            report.runs.push(run);
+    if let Some(count) = a.endurance_turns {
+        let mut config = settings(&from, a.model.as_deref(), &[])?;
+        config["healix"]["policy"]["profile"] = json!("read_only");
+        config["healix"]["agent"] = json!({"auto_title":false,"max_steps":1});
+        endurance::run(&exe, &config, count, &mut report)?;
+    } else {
+        for case in cases {
+            let config = settings(&from, a.model.as_deref(), case.allow)?;
+            for n in 1..=a.runs {
+                let run = one(&exe, case, &config)?;
+                let how = run.problem.as_ref().map_or("passed", |_| "FAILED");
+                println!("{how} {} {n}/{} in {:.0}s", case.name, a.runs, run.seconds);
+                report.runs.push(run);
+            }
         }
     }
     if let Some(b) = &before {
@@ -402,6 +419,23 @@ pub fn test(a: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endurance_is_explicit_and_bounded() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["xtask", "test-models", "--settings", "unused"].into_iter().chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&["--endurance-turns", "12"]).is_ok());
+        for count in ["0", "1", "101"] {
+            assert!(parse(&["--endurance-turns", count]).is_err());
+        }
+        for option in [["--only", "read"], ["--runs", "2"]] {
+            assert!(parse(&["--endurance-turns", "3", option[0], option[1]]).is_err());
+        }
+    }
 
     #[test]
     fn only_what_leads_to_the_model_is_taken_over() {

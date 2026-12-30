@@ -62,6 +62,23 @@ cargo xtask test-models --settings my-settings.json --runs 3 \
 - Models answer differently each time. Compare the same model with several runs, and look into a failure
   before calling it one of the program. Results of releases are in `.harness/evidence/models`.
 
+### Check recall in one session
+
+`cargo xtask test-models --settings my-settings.json --endurance-turns 20 --out recall.json`
+runs only a paid recall check. Choose 2 to 100 turns. Leave out `--runs` and
+`--only`. A new read-only test daemon allows one model step per turn and
+disables automatic titles. A marker appears only in the first prompt. Each
+answer must repeat it with the current turn number. The first wrong answer,
+changed session, repeated task ID, incomplete save or failed command stops
+the run. No turn is resubmitted. Each command has a ten-minute timeout.
+
+Compare turn latency and reported usage in the JSON rows. The test excludes
+the time spent collecting metrics from turn latency. Zero usage can mean
+the provider did not report it. The report omits answer text. Use environment
+references for keys and run only with a budget for the growing context.
+A failed recall can reflect the model itself. This check does not measure
+tool accuracy or prove uptime over multiple days.
+
 ## Find an error
 
 - `-v` shows more on the terminal, `-vv` everything. The daemon writes to `$HEALIX_HOME/logs`;
