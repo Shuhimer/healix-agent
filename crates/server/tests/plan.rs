@@ -977,3 +977,56 @@ async fn unread_edits_never_prompt_or_disclose_existence() {
     assert_eq!(std::fs::read_to_string(c.h.a().join("f.txt")).unwrap(), "before");
     assert!(!c.h.b().join("f.txt").exists());
 }
+
+#[tokio::test]
+async fn scoped_child_output_is_ephemeral_and_repaired_at_attach() {
+    use std::time::Duration;
+    let c = Case::with(json!([
+        {"when":"parent","step":0,"tool_calls":[call("agent_spawn",json!({"task":"CHILD","role":"tester","wait":true}))]},
+        {"when":"CHILD","step":0,"text":"visible progress sk-thisisafakecredential1234567 ",
+          "tool_calls":[call("exec",json!({"program":"git","args":["--version"]}))]},
+        {"when":"CHILD","step":1,"tool_calls":[call("write",json!({"path":"f.txt","content":"x"}))]},
+        {"text":"done"}
+    ]), |_| {}).await;
+    let attach = json!({"session":c.sid,"mode":"interactive","tail":0});
+    get(&c.l, "session.attach", attach.clone()).await;
+    let other = id(&act(&c.l, "session.create", json!({"cwd":c.h.b()})).await);
+    let client = c.l.live().unwrap();
+    let stream =
+        |session: String| healix_client::Filter { session, kinds: vec!["agent.output".into()], ..Default::default() };
+    let mut feed = client.subscribe(&stream(c.sid.clone()), 0).await.unwrap();
+    let mut global = client.subscribe(&stream(String::new()), 0).await.unwrap();
+    let mut unrelated = client.subscribe(&stream(other.clone()), 0).await.unwrap();
+    let task = c.submit("parent").await;
+    until(&c.l, &task, &["waiting_for_approval"]).await;
+    let snap = get(&c.l, "session.attach", attach).await;
+    let child = &snap["agents"][0];
+    assert_eq!(child["state"], "running");
+    let preview = &child["preview"];
+    assert!(preview["text"].as_str().unwrap_or_default().contains("visible progress"), "{snap}");
+    assert!(!preview.to_string().contains("thisisafakecredential"));
+    assert!(preview["text"].as_str().unwrap().contains("git version"), "{preview}");
+    assert!(
+        preview["streams"].as_array().unwrap().iter().any(|s| s["stream"] == "stdout"
+            && s["end"].as_u64().is_some_and(|n| n > 0)
+            && s["attempt_id"].is_string())
+    );
+    assert_eq!(preview["run_id"], child["run_id"]);
+    assert_eq!(get(&c.l, "agent.list", json!({"session":other})).await, json!([]));
+    let event = tokio::time::timeout(Duration::from_secs(5), feed.next()).await.unwrap().unwrap();
+    assert_eq!(event.seq, 0);
+    assert_eq!(event.payload["run_id"], child["run_id"]);
+    assert!(!event.payload.to_string().contains("thisisafakecredential"));
+    for sub in [&mut global, &mut unrelated] {
+        assert!(tokio::time::timeout(Duration::from_millis(100), sub.next()).await.is_err());
+    }
+    assert_eq!(c.s.rt.db.count("SELECT count(*) FROM session_events WHERE kind='agent.output'", []).unwrap(), 0);
+    act(
+        &c.l,
+        "agent.cancel_guarded",
+        json!({"server_id":c.s.server_id,"session":c.sid,"id":child["id"],"run_id":child["run_id"]}),
+    )
+    .await;
+    until(&c.l, &task, &["completed"]).await;
+    assert!(get(&c.l, "agent.list", json!({"session":c.sid})).await[0].get("preview").is_none());
+}

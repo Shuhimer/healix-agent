@@ -44,6 +44,7 @@ pub const CAPABILITIES: &[&str] = &[
     "session_pages",
     "agents",
     "agent.list_scoped",
+    "agent.output",
     "agent.cancel_guarded",
     "approvals",
     "processes",

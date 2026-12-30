@@ -105,19 +105,39 @@ export function activity(session) {
   function put(key, data) {
     const row = { key, ...data };
     map.set(key, row);
-    if (map.size > 100) {
+    if (map.size > 96) {
       const gone = [...map.values()].find(r => !active(r)) || map.values().next().value;
       map.delete(gone.key);
     }
     return row;
   }
-  function agent(p, replay) {
+  // Each preview replaces the bounded tail. It never grants control or
+  // resurrects a finished run, even when agent.list races the feed.
+  function childOutput(p) {
+    const row = map.get("a:" + p?.run_id);
+    if (!p?.run_id || !active(row) || p.id !== row.id ||
+        !Number.isSafeInteger(p.revision) || p.revision <= (row.revision || 0)) return false;
+    row.revision = p.revision;
+    row.partial = !!p.partial;
+    row.text = [row.taskText, (p.text || "").slice(-16384)].filter(Boolean).join("\n");
+    return true;
+  }
+  function agent(p, replay, snapshot = false) {
     if (!p?.id) return;
     const key = "a:" + (p.run_id || p.id);
     const state = p.state === "running" ? replay ? "unknown" : p.approval_id ? "waiting" : "running"
       : p.state === "completed" ? "completed" : p.state === "cancelled" ? "cancelled" : "failed";
-    put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool,
-      text: [p.task, p.result].filter(Boolean).join("\n").slice(0, 8192), start: p.started_at });
+    const prior = map.get(key);
+    if (prior && prior.state !== "unknown" && p.run_id && p.state === "running" && (snapshot || !active(prior))) {
+      if (snapshot && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
+      return;
+    }
+    const taskText = (p.task || "").slice(0, 8192);
+    const keep = p.state === "running" && active(prior) && prior.revision;
+    put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool, taskText,
+      text: keep ? prior.text : [taskText, p.result].filter(Boolean).join("\n").slice(0, 8192),
+      revision: keep || 0, partial: !!keep && prior.partial, start: p.started_at });
+    if (!replay && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
   }
   function command(p, replay) {
     if (p.host_id !== host || p.session_id !== session || !p.attempt_id) return;
@@ -165,12 +185,15 @@ export function activity(session) {
         row.text = (out.text + separator + err.text).slice(-64000);
         row.bytes = p.bytes;
       } else return false;
+    } else if (kind === "agent.output") {
+      return !replay && childOutput(p);
     } else if (kind === "agent.updated") {
       agent(p, replay);
     } else if (kind.startsWith("thinking.")) {
       const key = "t:" + e.task;
-      if (kind === "thinking.started") {
-        put(key, { group: "thought", state: replay ? "unknown" : "running", task:e.task, text: "" });
+      if (kind === "thinking.started" ||
+          (kind === "thinking.completed" && !active(map.get(key)) && p.elapsed_ms == null)) {
+        put(key, { group: "thought", state: kind === "thinking.completed" ? "completed" : replay ? "unknown" : "running", task:e.task, text: "" });
       } else {
         const row = map.get(key);
         if (!row) return false;
@@ -224,9 +247,13 @@ export function activity(session) {
       for (const row of map.values()) {
         if (active(row)) row.state = "unknown";
         if (row.group === "thought") row.text = "";
+        if (row.group === "agents" && row.revision) {
+          row.text = row.taskText;
+          row.revision = 0;
+        }
       }
     },
-    agents(items) { if (Array.isArray(items)) for (const a of items) agent(a, false); },
+    agents(items) { if (Array.isArray(items)) for (const a of items) agent(a, false, true); },
     snapshot(data, known = []) {
       const live = new Set((data.items || []).map(p => p.attempt_id));
       for (const row of known) {

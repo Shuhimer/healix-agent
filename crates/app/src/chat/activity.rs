@@ -10,6 +10,7 @@ pub(super) struct Activity {
     pub window: Option<Window>,
     generation: u64,
     thoughts: u64,
+    untimed: Option<String>,
     observed: Option<(String, u64)>,
 }
 
@@ -144,7 +145,32 @@ pub(super) struct Window {
 fn field(p: &Value, k: &str) -> String {
     view::clean(p[k].as_str().unwrap_or_default())
 }
+fn agent_key(p: &Value) -> String {
+    let run = field(p, "run_id");
+    format!("a:{}", if run.is_empty() { field(p, "id") } else { run })
+}
+
 impl Activity {
+    fn child_output(&mut self, p: &Value) {
+        let key = agent_key(p);
+        if let Some(r) = self.rows.iter_mut().find(|r| r.key == key)
+            && let Some((_, target)) = &r.stop
+            && target["run_id"] == p["run_id"]
+            && target["id"] == p["id"]
+            && let Some(revision) = p["revision"].as_u64()
+            && revision > r.offsets[0]
+        {
+            // Every revision replaces the complete retained tail. It is
+            // safe to miss intermediate revisions on a slow connection.
+            let t = field(p, "text");
+            r.pipes[0].text = t[t.ceil_char_boundary(t.len().saturating_sub(16384))..].into();
+            r.offsets[0] = revision;
+            r.partial |= p["partial"] == true || t.len() > 16384;
+        }
+    }
+    pub(super) fn hint_for_summary(&mut self, task: Option<&str>) -> bool {
+        task.is_some() && self.untimed.take().as_deref() == task
+    }
     pub fn count(&self, id: &str) -> Option<u64> {
         self.observed.as_ref().filter(|(task, _)| task == id).map(|(_, n)| *n)
     }
@@ -158,6 +184,7 @@ impl Activity {
     }
     pub fn interrupted(&mut self) {
         self.generation += 1;
+        self.untimed = None;
         if let Some(w) = &mut self.window {
             w.confirm = None;
         }
@@ -165,6 +192,10 @@ impl Activity {
             if matches!(r.status.as_str(), "running" | "approval" | "background") {
                 r.status = "unknown".into();
                 r.stop = None;
+                if r.tab == 1 {
+                    r.pipes = Default::default();
+                    r.offsets = [0; 2];
+                }
                 r.partial = true;
             }
         }
@@ -184,11 +215,23 @@ impl Activity {
         self.rows.iter().any(|r| r.tab == tab)
     }
     pub fn agent(&mut self, p: &Value, session: &str, server: &str) {
-        let key = format!("a:{}", field(p, "id"));
+        let key = agent_key(p);
+        if p["run_id"].is_string()
+            && p["state"] == "running"
+            && self
+                .rows
+                .iter()
+                .any(|r| r.key == key && !matches!(r.status.as_str(), "unknown" | "running" | "approval"))
+        {
+            return;
+        }
         let r = self.row(key, 1, String::new(), field(p, "role"));
         r.title = format!("{} {} {}", field(p, "role"), view::short(&p["id"]), field(p, "tool"));
         r.body.clear();
-        r.append(&format!("{}\n{}", field(p, "task"), field(p, "result")));
+        let task = field(p, "task");
+        let (task, shortened) = text::truncate_middle(&task, 8192);
+        r.partial |= shortened;
+        r.append(&[task, field(p, "result")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"));
         r.when(p);
         r.status = match p["state"].as_str() {
             Some("completed" | "running" | "failed" | "cancelled") => field(p, "state"),
@@ -200,6 +243,12 @@ impl Activity {
         r.stop = (matches!(r.status.as_str(), "running" | "approval") && p["run_id"].is_string()).then(|| {
             ("agent.cancel_guarded", json!({"session":session,"id":p["id"],"run_id":p["run_id"],"server_id":server}))
         });
+        if r.stop.is_none() {
+            r.pipes = Default::default();
+            r.partial |= p["truncated"] == true;
+        } else if p["preview"].is_object() {
+            self.child_output(&p["preview"]);
+        }
     }
     fn background(&mut self, p: &Value, lang: Lang) {
         let key = format!("b:{}:{}", field(p, "instance_id"), field(p, "id"));
@@ -290,6 +339,7 @@ impl Activity {
                     w.back = 0;
                 }
             }
+            "agent.output" => self.child_output(p),
             "command.started" | "command.output" | "command.finished" => {
                 let tool = format!("u:{}:{}", field(p, "task_id"), field(p, "call_id"));
                 self.rows.retain(|r| r.key != tool);
@@ -320,7 +370,18 @@ impl Activity {
                 }
             }
             "thinking.started" | "thinking.summary" | "thinking.completed" => {
-                if e.kind == "thinking.started" {
+                if e.kind == "thinking.started" || e.kind == "thinking.completed" {
+                    self.untimed =
+                        if e.kind == "thinking.completed" && !p["elapsed_ms"].is_u64() { e.task.clone() } else { None };
+                }
+                let current = format!("t:{}", self.thoughts);
+                let row = self.rows.iter().find(|r| r.key == current && Some(&r.task) == e.task.as_ref());
+                if e.kind == "thinking.summary" && row.is_none() {
+                    return;
+                }
+                if e.kind == "thinking.started"
+                    || (e.kind == "thinking.completed" && row.is_none_or(|r| r.status != "running"))
+                {
                     self.thoughts += 1;
                 }
                 let r = self.row(
@@ -489,8 +550,10 @@ impl Chat<'_> {
             self.activity.command(p, &self.id);
         }
         for p in v.as_array().into_iter().flatten() {
-            let id = format!("a:{}", field(p, "id"));
-            if !self.activity.rows.iter().any(|r| r.key == id && r.status != "unknown") {
+            let id = agent_key(p);
+            if self.activity.rows.iter().any(|r| r.key == id && r.status != "unknown") && p["state"] == "running" {
+                self.activity.child_output(&p["preview"]);
+            } else {
                 self.activity.agent(p, &self.id, &self.link.hello().server_id);
             }
         }
@@ -837,5 +900,34 @@ mod tests {
         assert!(a.rows[0].body.len() <= 65536 && a.rows[0].partial && a.rows[0].body.ends_with("end"));
         emit(&mut a, "thinking.completed", json!({"elapsed_ms":12}));
         assert!(a.rows[0].title.contains("12ms"));
+    }
+    #[test]
+    fn child_details_accept_only_newer_snapshots_of_the_same_running_attempt() {
+        let mut a = Activity::default();
+        let child = json!({"id":"a","run_id":"first","state":"running","task":"scope"});
+        emit(&mut a, "agent.updated", child.clone());
+        let p = |run: &str, n: usize, text: &str| json!({"id":"a","run_id":run,"revision":n,"text":text});
+        emit(&mut a, "agent.output", p("first", 2, "visible"));
+        emit(&mut a, "agent.output", p("first", 1, "stale"));
+        emit(&mut a, "agent.output", p("wrong", 10, "wrong"));
+        emit(&mut a, "agent.updated", child);
+        assert_eq!(a.rows[0].text(), "scope\nvisible");
+        emit(&mut a, "agent.updated", json!({"id":"a","run_id":"first","state":"completed","result":"done"}));
+        emit(&mut a, "agent.output", p("first", 99, "late"));
+        assert_eq!(a.rows[0].text().trim(), "done");
+        assert!(a.rows[0].stop.is_none());
+    }
+    #[test]
+    fn two_completion_only_summaries_do_not_share_a_timer_or_text() {
+        let mut a = Activity::default();
+        for value in ["first", "second"] {
+            emit(&mut a, "thinking.completed", json!({}));
+            emit(&mut a, "thinking.summary", json!({"text":value}));
+            assert!(a.hint_for_summary(Some("t")));
+            assert!(!a.hint_for_summary(Some("t")));
+            assert_eq!(a.rows[0].text(), value);
+            assert!(!a.rows[0].title.contains("ms"));
+        }
+        assert_eq!(a.rows.len(), 2);
     }
 }

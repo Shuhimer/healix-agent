@@ -184,12 +184,21 @@ impl Chat<'_> {
                 }
                 return;
             }
+            "agent.output" => return,
             "thinking.started" => {
                 self.info["activity"] = "thinking".into();
                 return;
             }
+            "thinking.summary" => {
+                if self.activity.hint_for_summary(e.task.as_deref()) {
+                    self.print(dim(&format!("{} · Ctrl+O", self.t("activity.summary"))));
+                }
+                return;
+            }
             "thinking.completed" => {
-                self.info["activity"] = "waiting_for_model".into();
+                if self.info["activity"] == "thinking" {
+                    self.info["activity"] = "waiting_for_model".into();
+                }
                 if let Some(ms) = p["elapsed_ms"].as_u64() {
                     self.print(dim(&format!("{} · {ms}ms · Ctrl+O", self.t("activity.thought"))));
                 }

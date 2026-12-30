@@ -166,6 +166,9 @@ pub fn delivers(v: &Value) -> bool {
     let waits = |t: &str| ["ping", "keepalive", "queued", "response.in_progress"].iter().any(|w| t.ends_with(w));
     match v {
         Value::Object(o) if o.get("type").and_then(Value::as_str).is_some_and(waits) => false,
+        Value::Object(o) if o.get("type").is_some_and(|t| t == "reasoning.summary") => {
+            o.get("summary").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        }
         Value::Object(o) => o.iter().any(|(k, v)| match v {
             Value::String(s) => !s.is_empty() && PARTS.contains(&k.as_str()),
             v => delivers(v),
@@ -192,6 +195,7 @@ mod tests {
             assert!(!delivers(&v), "{v}");
         }
         for v in [
+            json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"a"}]}}]}),
             json!({"choices": [{"delta": {"content": "a"}, "finish_reason": null}]}),
             json!({"choices": [{"delta": {"reasoning_content": "a"}}]}),
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]}}]}),

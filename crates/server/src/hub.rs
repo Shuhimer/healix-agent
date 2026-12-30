@@ -55,7 +55,7 @@ impl Previews {
             };
             match incoming {
                 Ok(p) if p.answer.strong_count() != 0 && chosen(filter, &p.event) => {
-                    if p.event.kind == "command.output" {
+                    if matches!(p.event.kind.as_str(), "command.output" | "agent.output") {
                         // A global dashboard only needs lifecycle metadata.
                         if !filter.session.is_empty() {
                             return (*p.event).clone();
@@ -215,12 +215,16 @@ impl Hub {
     /// Masked, bounded, non-durable. Byte ranges tell the reader where a
     /// dropped update left a gap. The command owns the lifetime of its pieces.
     pub(crate) fn command_preview(&self, session: &str, task: &str, token: &Arc<()>, payload: &Value) {
+        self.detail_preview(session, task, token, "command.output", payload);
+    }
+
+    pub(crate) fn detail_preview(&self, session: &str, task: &str, token: &Arc<()>, kind: &str, payload: &Value) {
         let event = Event {
             seq: 0,
             at: now(),
             session: session.to_owned(),
             task: Some(task.to_owned()),
-            kind: "command.output".into(),
+            kind: kind.into(),
             payload: redact_json(payload),
             v: 1,
         };

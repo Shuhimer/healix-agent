@@ -278,6 +278,7 @@ async function exercise() {
       window.gitRequests = [];
       window.subscriptions = 0;
       window.watches = new Map();
+      window.childWatches = new Map();
       window.WebSocket = class extends WebSocket {
         constructor(...args) {
           super(...args);
@@ -319,7 +320,8 @@ async function exercise() {
           if (method === "event.subscribe") {
             window.subscriptions++;
             this.subscriptions.add(params.sub);
-            window.watches.set(params.filter.session, params.sub);
+            if (params.filter.kinds?.includes("agent.output")) window.childWatches.set(params.filter.session,params.sub);
+            else window.watches.set(params.filter.session, params.sub);
           }
           if (method === "event.unsubscribe") this.subscriptions.delete(params.sub);
           super.send(data);
@@ -829,7 +831,7 @@ async function exercise() {
     const arrive = (kind, payload) =>
       page.evaluate(
         ([kind, payload, session]) => {
-          const sub = window.watches.get(session);
+          const sub = (kind === "agent.output" ? window.childWatches : window.watches).get(session);
           const data = { method: "event", params: { sub, event: { kind, payload, session } } };
           window.connection.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(data) }));
         },
@@ -866,6 +868,18 @@ async function exercise() {
       result: "<img src=x onerror=alert(1)> ending" });
     const inspector = page.locator("#activityPanel");
     await inspector.locator(":scope > summary").click();
+    const childRun = {id:"child-detail",run_id:"trial",role:"Test helper",state:"running"};
+    await page.waitForFunction(sid => window.childWatches.has(sid),active.id);
+    await arrive("agent.updated",childRun);
+    const liveChild = inspector.locator("section details").filter({ hasText: "Test helper" });
+    await liveChild.locator("summary").click();
+    await arrive("agent.output",{...childRun,revision:2,text:"<script>trial()</script> live"});
+    await arrive("agent.output",{...childRun,revision:1,text:"stale"});
+    await liveChild.getByText("<script>trial()</script> live").waitFor();
+    assert.equal(await liveChild.locator("script").count(),0);
+    await arrive("agent.updated",{...childRun,state:"completed",result:"trial done"});
+    await arrive("agent.output",{...childRun,revision:3,text:"late"});
+    await liveChild.getByText("trial done").waitFor();
     const childRow = inspector.locator("section details").filter({ hasText: "Review helper" });
     await childRow.locator("summary").click();
     await childRow.getByText("<img src=x", { exact: false }).waitFor();

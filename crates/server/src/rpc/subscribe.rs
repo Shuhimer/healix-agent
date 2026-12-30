@@ -180,7 +180,11 @@ impl Server {
                 }
                 recent += 1;
             }
-            agents.push(healix_core::redact::redact_json(&json!(status)));
+            let mut row = json!(status);
+            if let Some((_, preview)) = self.rt.subagents.preview(root, &status.id, &status.run_id) {
+                row["preview"] = preview;
+            }
+            agents.push(healix_core::redact::redact_json(&row));
         }
         if recent < 50 {
             let rows = self.rt.db.rows(

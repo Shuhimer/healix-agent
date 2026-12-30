@@ -150,6 +150,7 @@
 "activity.try" = "추천"
 "activity.timeout" = "시간 초과"
 "activity.signal" = "종료 신호"
+"activity.summary" = "추론 요약"
 "activity.thought" = "생각한 시간"
 "activity.title" = "활동 상세"
 "activity.all" = "전체"
