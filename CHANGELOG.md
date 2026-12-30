@@ -8,6 +8,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Choose reasoning effort in the terminal or browser, or override it for one task.
+- Use medium reasoning effort on supported models and try lower levels
+  when a provider explicitly rejects the requested level.
+- Choose a model and approval mode for an idle browser session from
+  the composer, `/model` or `/permissions`. The server checks control and
+  the settings you saw before applying a change.
+- Use Shift+Tab after accepting edits to review temporary auto-approval.
+  Press it again to skip to planning, or revoke a scope while it is active.
+  The `/permissions` command also offers the action under the input.
 
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.

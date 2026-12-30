@@ -260,8 +260,9 @@ impl Provider for OpenAi {
     ) -> Result<ChatResponse, ProviderError> {
         let limit = Duration::from_secs(self.cfg.request_timeout_secs);
         let until = tokio::time::Instant::now() + limit;
-        let send = self.request(reqwest::Method::POST, "/chat/completions", &req.owner).json(&self.body(req));
-        let resp = sse::open(send, until, cancel).await?;
+        let mut effort = crate::effort::Effort::new(&self.cfg, req);
+        let send = || self.request(reqwest::Method::POST, "/chat/completions", &req.owner);
+        let resp = effort.open(send, self.body(req), until, cancel, sink).await?;
         let mut acc = Acc { usd: self.cfg.costs_in_usd(), ..Default::default() };
         let is_sse = resp
             .headers()

@@ -80,7 +80,15 @@ only. The line above the input shows it:
 | --- | --- |
 | asks before changes | the default |
 | accepts edits | edits of files inside the workspace need no approval, everything else asks |
+| Review auto-approval | in an idle chat you control, check the proposed temporary scope before deciding |
 | planning | nothing is changed until you agree to a plan |
+
+From **accepts edits**, press Shift+Tab to review temporary approval. Press
+Shift+Tab again to skip to planning. Esc or Enter on Cancel returns to
+accepting edits. A running task or an older daemon skips the review. If an
+[AUTO] badge is already visible, Shift+Tab revokes the temporary scope.
+The underlying mode still applies. Use `/permissions interactive` to ask
+before edits again.
 
 `/plan`, or `/plan` with what you want, starts planning too. The agent looks around,
 shows the whole plan and a list: yes, and edits are accepted; yes, and it asks before
@@ -359,6 +367,14 @@ HEALIX explains the failure category in Korean and preserves the service
 message after redaction. System and parser details can also be in their
 original language. A rejected `config set` leaves the file unchanged.
 Use `--json` for the existing English diagnostics in scripts.
+
+HEALIX requests `medium` reasoning effort on recognized models. Set
+`"effortLevel": "high"` in settings.json to change the default. The usual
+levels are `low`, `medium`, `high` and `xhigh`. If the provider explicitly
+rejects a level, HEALIX tries the next lower one for that request and shows
+a notice. At `low` it stops. An unknown model gets no automatic effort
+setting. For a compatible provider, set `supports_effort` to `true` in
+that provider's configuration. Set it to `false` to omit effort entirely.
 
 ### Long conversations
 
@@ -871,6 +887,16 @@ The browser shows sessions of this server. Choose **New session** or select
 a session. **Take control** needs confirmation when a terminal controls the
 session. Use Enter to send or Shift+Enter for a new line.
 
+In an idle chat you control, select the model or approval mode below the
+prompt. Choose a value and press **Apply**. A change affects this session
+only and ends temporary auto-approval. The model picker lists configured
+models without contacting providers. You can also use `/model` or choose
+**Approval mode** from `/permissions`, alongside recent decisions.
+**Auto-approve** opens a separate scope review. The server still enforces
+its policy. If control or settings change, reopen the picker. Older daemons
+without the guarded update feature display the values but cannot change
+them from the browser.
+
 During work, the selector follows the server's `healix.execution.while_busy`.
 Join the current task at its next step or queue a separate task. You can also
 confirm an interruption before queuing, or run in a copy in a new tab. The
@@ -984,7 +1010,9 @@ For images, model selection, single approvals and an MCP tool, see the
 
 For a trusted project, start `healix --auto-approve` in a terminal, enter
 `/permissions auto-approve` in an idle chat you control or choose Auto-approve
-in the web pane. Check the host, session and path. Cancel is selected first.
+in the web pane. In a chat, `/permissions` also offers the review under
+the input. Press Enter on the suggestion to open it. This route lets
+you keep asking before edits outside the scope. Check the host, session and path. Cancel is selected first.
 The default covers ordinary source edits for the next foreground task. In the
 terminal use **t** for 30 or 60 minutes, **c** for Cargo, **n** for npm and
 **r** to refuse remaining requests. Select the confirmation and press Enter.

@@ -198,6 +198,18 @@ any. `session.redo` brings back what was discarded. With `data.reason` =
 yet (`data.why`); no task starts in the session until then. `session.leave_files`
 ends that and leaves the files as they are.
 
+With capability `session.guarded_update`, a session picker sends `session.update`
+with the full session ID and an `expected_mode` object. Copy `model`, `permission`,
+`accept_edits` and `planning` from the displayed session summary. Include
+`auto_approve` as a boolean indicating whether there is an active scope.
+Change one setting per request. Send a nonempty `model`, `planning: true`,
+or `permission` with a boolean `accept_edits` (true only for `interactive`).
+The server requires an idle active chat, interactive attachment, current
+control and matching values. Additional fields are rejected. The usual
+policy checks still apply. Do not retry an uncertain edit or fall back to
+an unguarded update with an older server. This option does not enable
+automatic approval. See [ADR 96](../adr/0096-session-pickers.md).
+
 `session.update` with `planning` begins or ends planning (capability `plan`); a
 `permission` ends it as well. Of a subagent `permission` is never more than that of the
 session above it, and one that was started to only read (`read_only` in `agent.list`,

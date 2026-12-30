@@ -382,11 +382,20 @@ fn apply(f: File) -> Config {
             let key = match p.kind {
                 ProviderKind::Anthropic => "output_config",
                 ProviderKind::Openai => "reasoning",
-                _ => continue,
+                ProviderKind::OpenaiCompatible => {
+                    if !p.extra_body.contains_key("reasoning_effort") {
+                        p.inherited_effort = Some(e.clone());
+                    }
+                    continue;
+                }
+                ProviderKind::Mock => continue,
             };
             let o = p.extra_body.entry(key).or_insert_with(|| json!({}));
-            if let Some(o) = o.as_object_mut() {
-                o.entry("effort").or_insert(json!(e));
+            if let Some(o) = o.as_object_mut()
+                && !o.contains_key("effort")
+            {
+                p.inherited_effort = Some(e.clone());
+                o.insert("effort".into(), json!(e));
             }
         }
     }
@@ -660,6 +669,27 @@ mod tests {
 
     fn read(v: Value) -> Config {
         parse(&v.to_string(), Path::new("/c/settings.json")).unwrap()
+    }
+
+    #[test]
+    fn imported_effort_is_a_preference_and_does_not_imply_support() {
+        let c = read(json!({"effortLevel":"high","healix":{"providers":{
+            "chat":{"kind":"openai_compatible","base_url":"https://example.invalid"},
+            "responses":{"kind":"openai"},
+            "proxy":{"kind":"openai_compatible","supports_effort":true,"base_url":"https://example.invalid"},
+            "claude":{"kind":"anthropic"},
+            "explicit":{"kind":"anthropic","extra_body":{"output_config":{"effort":"max"}}}
+        }}}));
+        for name in ["chat", "responses"] {
+            let p = &c.providers[name];
+            assert_eq!(p.effort("gpt-5.2-2025-12-11"), Some("high"));
+            assert_eq!(p.effort("gpt-5-incompatible"), None);
+            assert_eq!(p.effort("gpt-4o"), None);
+        }
+        assert_eq!(c.providers["claude"].effort("claude-opus-4-5-20251101"), Some("high"));
+        assert_eq!(c.providers["claude"].effort("claude-haiku-4-5"), None);
+        assert_eq!(c.providers["proxy"].effort("custom"), Some("high"));
+        assert_eq!(c.providers["explicit"].effort("claude-opus-4-6"), Some("max"));
     }
 
     #[test]

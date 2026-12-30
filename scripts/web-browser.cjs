@@ -93,7 +93,7 @@ function setup() {
     web: { enabled: true, port: 0 },
     execution: { while_busy: "queue" },
     model: { provider: "mock", name: "mock" },
-    providers: { mock: { kind: "mock", models: ["mock"], script } },
+    providers: { mock: { kind: "mock", models: ["mock", "second"], script } },
     agent: { auto_title: false },
     policy: { approval_timeout_secs: 90 },
   };
@@ -394,12 +394,55 @@ async function exercise() {
     await show("Review the changelog.");
     await page.locator("#take").waitFor();
     assert.ok(await promptBox.isDisabled());
+    const model = page.locator("button#model"), permission = page.locator("button#permission");
+    assert.equal(await model.count(), 1, "The model label should open the session picker");
+    assert.ok(await model.isDisabled() && await permission.isDisabled());
     await page.locator("#take").click();
     await ready();
+    const settings = page.locator("dialog.settings[open]");
+    const selectSetting = settings.locator("select");
+    const applySetting = settings.locator(".primary");
+    const modelOf = async () => (await rpc("session.get", { session: demo.id })).model;
+    const beforeSettings = await page.evaluate(() => window.submits);
+    await promptBox.fill("draft before settings");
+    await model.click();
+    await selectSetting.selectOption("mock/second");
+    assert.equal(await modelOf(), "mock/mock");
+    await page.keyboard.press("Escape");
+    assert.equal(await promptBox.inputValue(), "draft before settings");
+    await send("/model");
+    await selectSetting.selectOption("mock/second");
+    await applySetting.click();
+    await until(async () => (await modelOf()) === "mock/second", "new model");
+    await model.getByText("mock/second").first().waitFor();
+    await permission.click();
+    await selectSetting.selectOption("read_only");
+    await applySetting.click();
+    await until(async () => (await rpc("session.get", {session:demo.id})).permission === "read_only", "read-only profile");
+    await send("/permissions");
+    await page.locator(".cmd-settings").click();
+    await selectSetting.selectOption("interactive");
+    await applySetting.click();
+    await until(async () => (await rpc("session.get", {session:demo.id})).permission === "interactive", "ask before edits");
+    await model.click();
+    await selectSetting.selectOption("mock/mock");
+    await rpc("session.control", {session:demo.id, takeover:true});
+    await page.locator("#take").waitFor();
+    assert.equal(await settings.count(), 0);
+    assert.equal(await modelOf(), "mock/second");
+    await page.locator("#take").click();
+    await ready();
+    await model.click();
+    await selectSetting.selectOption("mock/mock");
+    await applySetting.click();
+    await until(async () => (await modelOf()) === "mock/mock", "original model");
+    assert.equal(await page.evaluate(() => window.submits), beforeSettings);
+    console.log("Model and permission changes, observer guard, drafts and takeover passed.");
     const auto = page.locator("#auto");
     const review = page.locator("#autoDialog");
     assert.equal(await auto.count(), 1, "Session auto-approval control is missing");
-    await auto.click();
+    await permission.click();
+    await settings.locator("[data-auto]").click();
     await review.locator("[data-confirm]:enabled").waitFor();
     assert.ok(await review.locator("[data-cancel]").evaluate(el => document.activeElement === el));
     assert.equal(await review.locator("select").inputValue(), "0");
@@ -449,6 +492,13 @@ async function exercise() {
     const visiblePanes = page.locator("main:visible");
     await layoutButton("right").click();
     await until(async () => await visiblePanes.count() === 2, "side by side");
+    const planPane = visiblePanes.filter({hasText:"migration-plan"});
+    await planPane.locator('[data-part="model"]').click();
+    await selectSetting.selectOption("mock/second");
+    await applySetting.click();
+    await until(async () => (await rpc("session.get", {session:"migration-plan"})).model === "mock/second", "second pane only");
+    assert.equal(await modelOf(), "mock/mock");
+    await visiblePanes.filter({hasText:"release-notes"}).locator('[data-part="prompt"]').click();
     await auto.click();
     await review.locator("[data-confirm]:enabled").click();
     await page.locator("#autoStatus").waitFor();
@@ -572,6 +622,10 @@ async function exercise() {
     await page.locator("#scroll").evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
+    await model.click();
+    await settings.waitFor();
+    assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientWidth <= 360));
+    await page.keyboard.press("Escape");
     if (captures) await page.screenshot({ path: join(captures, "mobile.png"), animations: "disabled" });
     await page.locator("#theme").click();
     await page.locator("#language").click();
@@ -612,13 +666,14 @@ async function exercise() {
         resolve({
           stale: !notice.hidden && notice.textContent.includes("Connection lost"),
           input: document.querySelector("#prompt").disabled,
+          settings: document.querySelector("#model").disabled && document.querySelector("#permission").disabled,
           send: document.querySelector("#send").disabled,
           approval: !approval || approval.disabled || !approval.checkVisibility(),
         });
       }, { once: true });
       ws.close();
     }));
-    assert.deepEqual(disconnected, { stale: true, input: true, send: true, approval: true });
+    assert.deepEqual(disconnected, { stale: true, input: true, settings: true, send: true, approval: true });
     await page.waitForFunction(n => window.connection.readyState === WebSocket.OPEN && window.subscriptions > n, beforeReconnect);
     await until(
       async () => (await page.locator("#take").isVisible()) || (await deny.isVisible()),
