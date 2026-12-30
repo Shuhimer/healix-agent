@@ -167,3 +167,52 @@ pub(super) fn save(app: &App, session: &str, s: &str, with: &[Attached]) -> Resu
     }
     Ok(())
 }
+
+// Recall is optional. Admit work without waiting for another terminal's
+// history lock. One bounded FIFO per chat preserves order across replacements.
+pub(super) struct Recall {
+    prior: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<Text>>>,
+    queue: std::sync::mpsc::SyncSender<(String, Vec<Attached>)>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Recall {
+    pub(super) fn start(
+        app: &App,
+        session: &str,
+        tx: tokio::sync::mpsc::UnboundedSender<super::Msg>,
+        load_prior: bool,
+    ) -> Self {
+        let (send, prior) = std::sync::mpsc::channel();
+        let (queue, rx) = std::sync::mpsc::sync_channel::<(String, Vec<Attached>)>(8);
+        let app = app.clone();
+        let session = session.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            if load_prior {
+                let _ = send.send(copy::history(&app, &session));
+            }
+            drop(send);
+            let mut warned = false;
+            for (s, with) in rx {
+                if save(&app, &session, &s, &with).is_err() && !warned {
+                    let _ = tx.send(super::Msg::HistoryWarning);
+                    warned = true;
+                }
+            }
+        });
+        Self { prior: std::sync::Mutex::new(prior), queue, worker }
+    }
+
+    pub(super) fn load(&mut self) -> Vec<Text> {
+        self.prior.get_mut().unwrap_or_else(|e| e.into_inner()).recv().unwrap_or_default()
+    }
+
+    pub(super) fn enqueue(&self, s: &str, with: &[Attached]) -> bool {
+        s.len() <= BYTES && self.queue.try_send((s.to_owned(), with.to_vec())).is_ok()
+    }
+
+    pub(super) async fn finish(self) {
+        drop(self.queue);
+        let _ = self.worker.await;
+    }
+}

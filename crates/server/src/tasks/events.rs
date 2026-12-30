@@ -6,9 +6,10 @@ use healix_core::{new_id, text};
 use healix_providers::Image;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Output of one tool call kept as events.
 const MAX_LIVE_OUTPUT: usize = 64 * 1024;
@@ -40,12 +41,30 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct Preview {
+    started: bool,
+    pending: String,
+    generation: u64,
+}
+
+impl Preview {
+    // Serialize publication with reset and completion so a timer cannot
+    // resurrect a fragment of an old answer.
+    fn send(&mut self, server: &Server, session: &str, task: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        if !self.pending.is_empty() {
+            server.hub.preview(session, task, std::mem::take(&mut self.pending));
+        }
+    }
+}
+
 /// Turns what the runtime reports into stored events.
 pub(super) struct HubUi {
     server: std::sync::Weak<Server>,
     session: String,
     task: String,
-    text: Mutex<(String, Instant)>,
+    text: Arc<Mutex<Preview>>,
     output: Mutex<HashMap<String, usize>>,
     tools: Mutex<Vec<(String, &'static str, String)>>,
     files: Mutex<HashSet<String>>,
@@ -58,7 +77,7 @@ impl HubUi {
             server: s.me.clone(),
             session: session.into(),
             task: task.into(),
-            text: Mutex::new((String::new(), Instant::now())),
+            text: Default::default(),
             output: Default::default(),
             tools: Default::default(),
             files: Default::default(),
@@ -89,13 +108,36 @@ impl HubUi {
         payload
     }
     pub(super) fn flush(&self) {
-        let t = {
+        if let Some(s) = self.server.upgrade() {
             let mut b = lock(&self.text);
-            b.1 = Instant::now();
-            std::mem::take(&mut b.0)
-        };
-        if let (false, Some(s)) = (t.is_empty(), self.server.upgrade()) {
-            s.hub.preview(&self.session, &self.task, t);
+            b.send(&s, &self.session, &self.task);
+            b.started = false;
+        }
+    }
+
+    fn piece(&self, server: &Server, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut b = lock(&self.text);
+        let schedule = b.pending.is_empty();
+        b.pending.push_str(delta);
+        if !b.started || b.pending.len() >= 4000 {
+            b.started = true;
+            b.send(server, &self.session, &self.task);
+        } else if schedule {
+            let generation = b.generation;
+            let pending = Arc::downgrade(&self.text);
+            let (weak, session, task) = (self.server.clone(), self.session.clone(), self.task.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                if let (Some(s), Some(p)) = (weak.upgrade(), pending.upgrade()) {
+                    let mut b = lock(&p);
+                    if b.generation == generation {
+                        b.send(&s, &session, &task);
+                    }
+                }
+            });
         }
     }
     fn wait(&self, s: &Server, state: &str) {
@@ -151,14 +193,7 @@ impl Ui for HubUi {
     fn event(&self, e: AgentEvent) {
         let Some(s) = self.server.upgrade() else { return };
         if let AgentEvent::Text { delta } = &e {
-            let due = {
-                let mut b = lock(&self.text);
-                b.0.push_str(delta);
-                b.1.elapsed() > Duration::from_millis(80) || b.0.len() > 4000
-            };
-            if due {
-                self.flush();
-            }
+            self.piece(&s, delta);
             return;
         }
         if !matches!(e, AgentEvent::Agent { .. } | AgentEvent::FileChanged { .. }) {
@@ -191,7 +226,7 @@ impl Ui for HubUi {
                 let payload = json!({"call_id": call_id, "tool": tool, "summary": summary, "risk": risk});
                 self.emit(&s, "tool.started", self.tool_progress(&s, &call_id, Some((activity, &tool)), payload));
             }
-            AgentEvent::ToolOutput { call_id, chunk } => {
+            AgentEvent::ToolOutput { call_id, chunk, stderr } => {
                 let room = {
                     let mut m = lock(&self.output);
                     let used = m.entry(call_id.clone()).or_default();
@@ -200,15 +235,23 @@ impl Ui for HubUi {
                     room
                 };
                 if room > 0 {
-                    let chunk = text::truncate_middle(&chunk, room).0;
-                    self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk}));
+                    let chunk = &chunk[..text::floor_boundary(&chunk, room)];
+                    self.emit(&s, "tool.output", json!({"call_id": call_id, "chunk": chunk, "stderr":stderr}));
                 }
             }
             AgentEvent::ToolFinished { call_id, tool, ok, preview, lines, brief, diff, duration_ms } => {
                 lock(&self.output).remove(&call_id);
+                // This snapshot comes from the capture, independent of gaps
+                // and limits in the live prefix. Keep it on completion too
+                // for replay and clients that skip transient events.
+                let program = matches!(tool.as_str(), "shell" | "exec");
+                let preview = if program { text::progress(&preview) } else { preview };
+                if program && let Some((_, body)) = preview.split_once('\n') {
+                    self.emit(&s, "tool.output", json!({"call_id":call_id,"chunk":body,"replace":true}));
+                }
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
                 let payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
-                    "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms});
+                    "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms, "program_output":program});
                 self.emit(&s, kind, self.tool_progress(&s, &call_id, None, payload));
             }
             AgentEvent::ApprovalPending { id, .. } => {

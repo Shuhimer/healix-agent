@@ -499,6 +499,7 @@
 "init.compatible_detail" = "Ollama, LM Studio, vLLM, OpenRouter 또는 직접 입력"
 "init.where" = "서버를 고르세요"
 "init.url" = "주소"
+"init.invalid_url" = "인증 정보, 쿼리, 프래그먼트 없이 HTTP 또는 HTTPS 주소를 입력하세요. Esc 뒤로"
 "init.url_help" = "/v1까지 입력 (예: http://localhost:8000/v1) · Esc 뒤로"
 "init.key" = "{service} API 키"
 "init.key_help" = "붙여넣고 Enter를 누르세요. 본인만 읽을 수 있는 settings.json에 저장합니다. · Esc 뒤로"

@@ -51,6 +51,9 @@ struct Rule {
     until: Option<String>,
     #[serde(default)]
     linger_ms: u64,
+    /// A second fragment the provider has not sent yet during the pause.
+    #[serde(default)]
+    after_linger: String,
     #[serde(default)]
     late: bool,
     usage: Option<Usage>,
@@ -157,7 +160,7 @@ impl Provider for Mock {
                 r.fail(&req.model, sink)?;
             }
         }
-        let text = match rule {
+        let mut text = match rule {
             Some(r) => {
                 let shown = req.messages.iter().map(|m| match m {
                     Message::User { images, .. } => images.iter().filter(|i| req.shows(i)).count(),
@@ -178,6 +181,10 @@ impl Provider for Mock {
             }
             if r.late {
                 r.fail(&req.model, sink)?;
+            }
+            if !r.after_linger.is_empty() {
+                sink(StreamEvent::Text(r.after_linger.clone()));
+                text.push_str(&r.after_linger);
             }
         }
         let ids: Vec<String> = req

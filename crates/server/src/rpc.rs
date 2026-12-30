@@ -1445,7 +1445,7 @@ impl Server {
                 lock(&self.shells).retain(|(_, c)| !c.is_cancelled());
                 let out = r?;
                 let shown = healix_core::redact::redact(command);
-                let text = healix_core::text::truncate_middle(&out.text, 16 * 1024).0;
+                let text = healix_core::text::progress(&out.program_preview(16 * 1024).0);
                 let body = healix_agent::prompt::untrusted("shell", &out.text);
                 self.tell(&i, &format!("the operator ran `{shown}` in the workspace. Its output:\n{body}\n"))?;
                 let v = json!({"command": shown, "text": text, "ok": !out.is_error, "by": conn.user});

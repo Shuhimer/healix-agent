@@ -68,6 +68,22 @@ fn set(var: &str) -> bool {
     !var.is_empty() && std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
 }
 
+fn valid_address(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && !s.contains(['\\', '@', '?', '#'])
+        && !s.contains(char::is_whitespace)
+        && !s.split_once("://").is_some_and(|(_, rest)| rest.starts_with('/') || rest.contains("://"))
+        && healix_core::config::plain_http_address(s)
+}
+
+fn hide_address(s: &str) -> bool {
+    // A password can be typed before the @. Hide a non-port value
+    // immediately, even while the authority is incomplete.
+    s.contains(['@', '?', '#'])
+        || s.split_once("://")
+            .is_some_and(|(_, rest)| rest.split('/').next().is_some_and(|host| host.contains(':') && !valid_address(s)))
+}
+
 /// Let the person choose everything from lists. Escape goes back one step,
 /// and at the first one out of here.
 async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
@@ -91,7 +107,14 @@ async fn choose(lang: &Lang, o: &Init) -> Result<Option<Chosen>> {
             url = preset.url.into();
             if url.is_empty() {
                 let hint = t("init.url_help");
-                let Some(u) = wait(|| input(&t("init.url"), &hint, "http://", false))? else { continue };
+                let Some(u) = wait(|| {
+                    crate::pick::checked_input(&t("init.url"), &hint, "", hide_address, |s| {
+                        (!valid_address(s)).then(|| t("init.invalid_url"))
+                    })
+                })?
+                else {
+                    continue;
+                };
                 url = u.trim_end_matches('/').into();
             }
         }
@@ -333,6 +356,9 @@ pub async fn run(app: &App, o: Init) -> Result<i32> {
         bail!(Exit(exit::USAGE, app.lang.tf("err.language", &[("value", &format!("{language:?}"))])));
     }
     let lang = Lang::resolve(&language, "en");
+    if interactive && o.base_url.as_deref().is_some_and(|s| !valid_address(s)) {
+        bail!(Exit(exit::USAGE, lang.t("init.invalid_url")));
+    }
     if interactive && o.import.is_empty() && !found.is_empty() {
         found = wait(|| import::choose(&lang, found))?.unwrap_or_default();
     }

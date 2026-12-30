@@ -1144,3 +1144,37 @@ async fn attempts_that_were_paid_use_up_the_budget_of_a_session() {
         assert_eq!(e.turn(&s, "again").await.stop, want);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_stream_tails_survive_live_overflow_model_limits_and_artifact_storage() {
+    let cmd = "cat out; cat err >&2; exit 7";
+    let e = env(
+        json!([{"step": 0, "tool_calls": [call("shell", json!({"command": cmd}))]}, {"step": 1, "text": "ok"}]),
+        Approval::Once,
+    );
+    let len = 2 * 1024 * 1024;
+    let token = "sk-testfakecredentials123456789";
+    std::fs::write(e.ws().join("out"), format!("0%\r25%\r50%\r\n{token}\n{}출력끝", "x".repeat(len))).unwrap();
+    std::fs::write(e.ws().join("err"), format!("{}오류끝", "y".repeat(len))).unwrap();
+    let (s, _) = e.go("run").await;
+    let model = &e.results(&s)[0];
+    let file = std::fs::read_dir(e.rt.paths.artifacts()).unwrap().next().unwrap().unwrap().path();
+    let full = std::fs::read_to_string(file).unwrap();
+    let events = e.ui.events.lock().unwrap();
+    let preview = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolFinished { preview, .. } => Some(preview),
+            _ => None,
+        })
+        .unwrap();
+    for text in [model, preview, &full] {
+        for marker in ["출력끝", "오류끝", "exit 7", "[REDACTED]"] {
+            assert_eq!(text.matches(marker).count(), 1, "{marker}");
+        }
+        assert!(!text.contains(token));
+    }
+    assert!(full.contains("0%\r25%\r50%\r\n") && full.len() > len * 2);
+    assert!(model.contains("Full output") && preview.contains("bytes omitted"));
+}

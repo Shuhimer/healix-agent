@@ -237,7 +237,23 @@ impl Classifier<'_> {
     pub fn argv(&self, program: &str, args: &[String]) -> Verdict {
         let words: Vec<Word> =
             std::iter::once(program).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
-        self.judge(&words)
+        let outer = self.judge(&words);
+        // A structured invocation remains a program call, including its
+        // rules, scope and risk floor. Parse only a literal -c operand to
+        // catch greater risk. Nested shells are never recursively unwrapped.
+        if matches!(program, "bash" | "/bin/bash" | "/usr/bin/bash" | "sh" | "/bin/sh")
+            && let [flag, line] = args
+            && flag == "-c"
+        {
+            let inner = self.script(ShellKind::Posix, line);
+            if inner.0 > outer.0 {
+                return inner;
+            }
+            if outer.0 == Risk::R3 && !self.has_rule(&words) {
+                return (outer.0, format!("{program} -c: not known to be read-only"));
+            }
+        }
+        outer
     }
 
     fn judge(&self, words: &[Word]) -> Verdict {
@@ -1069,6 +1085,21 @@ mod tests {
 
     fn cl() -> Classifier<'static> {
         Classifier { rules: &[], restricted_network: false }
+    }
+
+    #[test]
+    fn explicit_shell_never_lowers_the_risk() {
+        let c = cl();
+        let pipe = "ls | wc -l";
+        assert_eq!(c.script(ShellKind::Posix, pipe).0, Risk::R0);
+        for line in [pipe, "cargo build", "cargo test", "ls > out", "sh -c ls"] {
+            let (risk, why) = c.argv("bash", &["-c".into(), line.into()]);
+            assert!(risk >= Risk::R3 && why.starts_with("bash -c:"), "{line}: {why}");
+        }
+        assert_eq!(c.argv("bash", &["-c".into(), "rm -rf /".into()]).0, Risk::R5);
+        for (prog, flag) in [("cmd.exe", "/c"), ("powershell", "-Command"), ("bash", "-lc")] {
+            assert!(c.argv(prog, &[flag.into(), pipe.into()]).0 >= Risk::R3);
+        }
     }
 
     #[test]

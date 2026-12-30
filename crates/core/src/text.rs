@@ -40,6 +40,34 @@ pub fn pad(s: &str, cols: usize) -> String {
     s + &" ".repeat(cols.saturating_sub(w))
 }
 
+/// Apply carriage returns only to the unfinished line of one pipe. A
+/// trailing return is undecided until the next chunk (it may be CRLF).
+#[derive(Default)]
+pub struct Progress {
+    pub text: String,
+    returned: bool,
+}
+
+impl Progress {
+    pub fn push(&mut self, chunk: &str) {
+        for c in chunk.chars() {
+            if self.returned && !matches!(c, '\r' | '\n') {
+                self.text.truncate(self.text.rfind('\n').map_or(0, |i| i + 1));
+            }
+            self.returned = c == '\r';
+            if !self.returned {
+                self.text.push(c);
+            }
+        }
+    }
+}
+
+pub fn progress(s: &str) -> String {
+    let mut pipe = Progress::default();
+    pipe.push(s);
+    pipe.text
+}
+
 /// Keep the head and tail of long text, on character boundaries.
 pub fn truncate_middle(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {

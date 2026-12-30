@@ -227,10 +227,21 @@ impl ExecSpec {
         cancel: &CancellationToken,
         live: Option<mpsc::Sender<String>>,
     ) -> std::io::Result<ExecOutput> {
+        self.run_with_streams(cancel, live.clone(), live).await
+    }
+
+    /// Each pipe has its own decoder and optional observer. For display a
+    /// slow observer gets a contiguous prefix, never fragments across a gap.
+    pub async fn run_with_streams(
+        &self,
+        cancel: &CancellationToken,
+        stdout: Option<mpsc::Sender<String>>,
+        stderr: Option<mpsc::Sender<String>>,
+    ) -> std::io::Result<ExecOutput> {
         let mut run = self.spawn()?;
         let fallback = crate::sys::legacy_encoding_label().and_then(encoding);
-        let out = Reader::start(run.child.stdout.take(), self.max_output, live.clone(), &self.encoding);
-        let err = Reader::start(run.child.stderr.take(), self.max_output, live, &self.encoding);
+        let out = Reader::start(run.child.stdout.take(), self.max_output, stdout, &self.encoding);
+        let err = Reader::start(run.child.stderr.take(), self.max_output, stderr, &self.encoding);
         let (mut timed_out, mut cancelled) = (false, false);
         let status = tokio::select! {
             s = run.child.wait() => Some(s?),
@@ -259,16 +270,16 @@ impl ExecSpec {
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
         let truncated = stdout.truncated() || stderr.truncated();
-        let dec = |c: Capture| {
+        let dec = |mut c: Capture| {
             let omitted = c.omitted();
-            let mut s = text::decode(&c.head, &self.encoding, fallback);
-            if omitted > 0 || !c.tail.is_empty() {
-                let tail: Vec<u8> = c.tail.into();
-                if omitted > 0 {
-                    s.push_str(&format!("\n[... {omitted} bytes not captured ...]\n"));
-                }
-                s.push_str(&text::decode(&tail, &self.encoding, fallback));
+            if omitted == 0 {
+                // The split between the two buffers can be inside a character.
+                c.head.extend(c.tail);
+                return text::decode(&c.head, &self.encoding, fallback);
             }
+            let mut s = text::decode(&c.head, &self.encoding, fallback);
+            s.push_str(&format!("\n[... {omitted} bytes not captured ...]\n"));
+            s.push_str(&text::decode(c.tail.make_contiguous(), &self.encoding, fallback));
             s
         };
         Ok(ExecOutput {
@@ -392,6 +403,7 @@ impl Reader {
             let Some(mut src) = src else { return };
             let mut buf = vec![0; 16 * 1024];
             // The beginning of a character whose rest has not come yet.
+            let mut live = live;
             let mut open = vec![];
             while let Ok(n) = src.read(&mut buf).await {
                 if n == 0 {
@@ -404,8 +416,8 @@ impl Reader {
                 if let Some(tx) = &live {
                     open.extend_from_slice(&buf[..n]);
                     let done: Vec<u8> = open.drain(..whole(&open, fallback)).collect();
-                    if !done.is_empty() {
-                        let _ = tx.try_send(text::decode(&done, &label, fallback));
+                    if !done.is_empty() && tx.try_send(text::decode(&done, &label, fallback)).is_err() {
+                        live = None;
                     }
                 }
             }
@@ -574,6 +586,14 @@ mod tests {
         ] {
             assert_eq!(wildcard(p, s), want, "{p} {s}");
         }
+    }
+
+    #[tokio::test]
+    async fn capture_split_is_not_a_character_boundary() {
+        let mut spec = sh("echo 한글", "Write-Output '한글'");
+        spec.max_output = 10;
+        let o = spec.run(&CancellationToken::new()).await.unwrap();
+        assert_eq!(o.stdout.trim(), "한글");
     }
 
     #[tokio::test]

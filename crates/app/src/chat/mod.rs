@@ -57,6 +57,7 @@ pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick,
 const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
+    HistoryWarning,
     Rule(String),
     Print(String),
     /// Something that is laid out for the width, such as a table.
@@ -78,6 +79,9 @@ enum Msg {
     Send(String, copy::Given, String),
     /// An answer to an approval or question did not arrive.
     Unsent,
+    /// The request was already closed when we checked after a disconnect or interrupt.
+    ClosedApproval(Value),
+    InterruptFailed(String),
     /// A command started with `!` has ended.
     Ran,
     /// The program of the status line has ended.
@@ -123,11 +127,14 @@ struct Chat<'a> {
     partial: String,
     md: Markdown,
     approvals: VecDeque<Value>,
+    /// No decisions while an interrupt for this task is still in flight.
+    cancelling: Option<String>,
     question: Option<Value>,
     /// What was being typed when a question or approval interrupted.
     stash: Option<Text>,
     editor: Editor,
     history_loaded: bool,
+    recall: Option<input_history::Recall>,
     chord: bool,
     /// Asking for the session to go to, and what was being typed before.
     asking_switch: Option<Text>,
@@ -253,11 +260,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         streamed: String::new(),
         partial: String::new(),
         md: Markdown::new(columns()),
+        cancelling: None,
         approvals: snap["approvals"].as_array().cloned().unwrap_or_default().into(),
         question: (!snap["question"].is_null()).then(|| snap["question"].clone()),
         stash: None,
         editor: Editor::default(),
         history_loaded: false,
+        recall: None,
         chord: false,
         asking_switch: None,
         last_interrupt: None,
@@ -306,6 +315,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     } else {
         c.shown.close();
     }
+    c.recall = Some(input_history::Recall::start(app, &id, c.tx.clone(), !c.history_loaded));
     c.pick_up(draft);
     c.pictures.begin(&snap["pictures"], &[]);
     c.set_list(&snap["approval_list"]);
@@ -482,6 +492,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 Some(Msg::Complete(word, v)) => c.offer(word, v),
                 // An answer for what was typed before is of no use any more.
                 Some(Msg::Menu(word, v)) => if word == c.editor.word() && !c.quiet { c.menu = Menu::new(word, v) },
+                Some(Msg::HistoryWarning) => c.print(yellow(&c.t("chat.history_write"))),
                 Some(Msg::Refresh(v)) => c.info = v,
                 Some(Msg::Commands(v)) => c.commands = v,
                 Some(Msg::Clipboard(word, r)) => {
@@ -504,6 +515,13 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     let message = c.app.lang.tf("chat.rule_offer", &[("rule", &rule)]);
                     c.print(yellow(&message));
                     c.proposed_rule = Some(rule);
+                }
+                Some(Msg::ClosedApproval(id)) => c.close_approval(&id),
+                Some(Msg::InterruptFailed(task)) => {
+                    if c.cancelling.as_ref() == Some(&task) {
+                        c.cancelling = None;
+                        c.look_again();
+                    }
                 }
                 Some(Msg::Unsent) => {
                     if let Some(l) = &mut c.choice { l.sent = false }
@@ -545,6 +563,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     drafts.shown = std::mem::take(&mut c.shown);
     c.bar.stop().await;
     c.stop_reading();
+    c.load_history();
+    if let Some(recall) = c.recall.take() {
+        recall.finish().await;
+    }
     let mut draft = c.put_down();
     if !matches!(outcome, Outcome::Ended(_)) {
         let mut history = c.editor.take_history();
@@ -1103,7 +1125,7 @@ impl Chat<'_> {
         if self.delete_word(k) {
             return None;
         }
-        if matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) {
+        if matches!(k.code, KeyCode::Up | KeyCode::Down) {
             self.load_history();
         }
         let action = self.editor.key(k);
@@ -1180,6 +1202,14 @@ impl Chat<'_> {
     }
     /// Whether the list took the key.
     fn choose(&mut self, k: KeyEvent) -> bool {
+        if self.cancelling.is_some() && !self.approvals.is_empty() {
+            if let KeyCode::Char(ch) = k.code
+                && k.modifiers.is_empty()
+            {
+                self.keep(&ch.to_string());
+            }
+            return true;
+        }
         if self.offer.is_some() {
             return self.choose_grants(k);
         }
@@ -1310,9 +1340,23 @@ impl Chat<'_> {
         (self.running.is_some() || self.shells > 0) && self.mode == "interactive"
     }
     fn stop_turn(&mut self) {
+        if self.cancelling.is_some() {
+            return;
+        }
         let m = self.t("chat.cancelling");
         self.print(yellow(&m));
-        self.call("session.interrupt", json!({"session": self.id}), |_| None);
+        let Some((task, _)) = self.running.clone().filter(|_| !self.approvals.is_empty()) else {
+            return self.call("session.interrupt", json!({"session": self.id}), |_| None);
+        };
+        self.cancelling = Some(task.clone());
+        let (link, tx, lang) = (self.link.clone(), self.tx.clone(), self.app.lang);
+        let p = json!({"session": self.id, "expected_task": task});
+        tokio::spawn(async move {
+            if let Err(e) = link.act("session.interrupt", p).await {
+                let _ = tx.send(Msg::Print(red(&copy::why(lang, &e))));
+                let _ = tx.send(Msg::InterruptFailed(task));
+            }
+        });
     }
 
     fn interrupt(&mut self) -> Option<Outcome> {
@@ -1596,7 +1640,7 @@ impl Chat<'_> {
             return;
         }
         self.history_loaded = true;
-        let prior = copy::history(self.app, &self.id);
+        let prior = self.recall.as_mut().map(input_history::Recall::load).unwrap_or_default();
         self.pictures.begin(&Value::Null, &prior);
         let local = self.editor.take_history();
         for item in prior.into_iter().chain(local) {
@@ -1606,7 +1650,7 @@ impl Chat<'_> {
 
     fn save_history(&mut self, s: &str, with: &[Attached]) {
         self.done_with(s, with);
-        if input_history::save(self.app, &self.id, s, with).is_err() {
+        if !self.recall.as_ref().is_some_and(|r| r.enqueue(s, with)) {
             self.print(yellow(&self.t("chat.history_write")));
         }
     }

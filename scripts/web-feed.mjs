@@ -42,3 +42,18 @@ test("eviction releases stream and tool rows even when tab count changes", () =>
   assert.equal(removed[0].text, "old");
   assert.equal(removed[1].text, "");
 });
+
+test("each pipe owns its progress line and the final snapshot replaces a partial prefix", () => {
+  const a = timeline({ t: title, budget: () => 100 });
+  const push = (kind, payload) => a.push(kind, { call_id: "p", ...payload });
+  push("tool.started", { tool: "shell" });
+  push("tool.output", { stderr: false, chunk: "0%\r25%\r" });
+  push("tool.output", { stderr: true, chunk: "경고\r" });
+  push("tool.output", { stderr: false, chunk: "50%\r" });
+  push("tool.output", { stderr: true, chunk: "\n다음" });
+  assert.equal(a.records[0].text, "50%\n경고\n다음");
+  push("tool.output", { replace: true, chunk: "출력끝\n오류끝" });
+  assert.equal(a.records[0].text, "출력끝\n오류끝");
+  push("tool.failed", { program_output: true, preview: "[exit 7]\n출력끝\n오류끝" });
+  assert.equal(a.records[0].text, "[exit 7]\n출력끝\n오류끝");
+});

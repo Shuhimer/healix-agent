@@ -38,6 +38,7 @@ impl Server {
         // From the moment of the answer on; these cannot be read later.
         let mut lost = hub.lost(&filter);
         let mut previews = hub.previews();
+        previews.remote = p["batch_previews"] == true;
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {

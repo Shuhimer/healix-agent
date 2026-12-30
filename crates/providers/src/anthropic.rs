@@ -46,10 +46,10 @@ impl Anthropic {
     /// it: instructions, tools and messages. Compaction and newly loaded tools
     /// change that. Returns from which message on it may still be returned;
     /// the service allows leaving out the oldest, but none in between.
-    fn valid_from(req: &ChatRequest, prefixes: &[String]) -> usize {
+    fn valid_from(&self, req: &ChatRequest, prefixes: &[String]) -> usize {
         let stale = req.messages.iter().zip(prefixes).rposition(|(m, p)| match m {
             Message::Assistant { meta, .. } if !meta.is_null() => {
-                !replay::same(meta, FORMAT, &req.model) || meta["prefix"] != p.as_str()
+                !replay::same(meta, FORMAT, &req.model, &self.name) || meta["prefix"] != p.as_str()
             }
             _ => false,
         });
@@ -287,7 +287,7 @@ impl Acc {
         };
         // Calls of an answer that ended for another reason may be incomplete.
         let dropped = left_out(stop, &mut tool_calls);
-        let meta = replay::record(FORMAT, model, Some(prefix), parts);
+        let meta = replay::from_provider(replay::record(FORMAT, model, Some(prefix), parts), name);
         Ok(ChatResponse { text, tool_calls, dropped, meta, usage: self.usage, stop, model: format!("{name}/{model}") })
     }
 }
@@ -312,7 +312,7 @@ impl Provider for Anthropic {
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
         let prefixes = replay::prefixes(req);
-        let mut from = Self::valid_from(req, &prefixes);
+        let mut from = self.valid_from(req, &prefixes);
         let limit = Duration::from_secs(self.cfg.request_timeout_secs);
         let until = tokio::time::Instant::now() + limit;
         let mut effort = crate::effort::Effort::new(&self.cfg, req);
@@ -324,7 +324,7 @@ impl Provider for Anthropic {
                 Err(ProviderError::Invalid(m))
                     if from < req.messages.len() && m.contains("signature") && m.contains("thinking") =>
                 {
-                    tracing::warn!("earlier thinking was not accepted and is left out: {m}");
+                    tracing::warn!("earlier thinking was not accepted and is left out");
                     from = req.messages.len();
                 }
                 Err(e) => return Err(e),

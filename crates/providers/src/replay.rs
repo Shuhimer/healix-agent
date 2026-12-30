@@ -1,10 +1,39 @@
 //! Returning an earlier answer to the service that wrote it.
 //!
 //! Services attach reasoning that only they can read and want it back in its
-//! original place. Only that reasoning is stored, with the order of the parts
-//! around it; text and calls come from the message, which has been redacted.
+//! original place. Keep those blocks in live memory only. Text and calls
+//! come from the message, which has been redacted.
 use crate::types::*;
 use serde_json::{Value, json};
+
+impl Message {
+    /// Keep only editable reasoning required by compatible tool-call turns
+    /// and the order and phase of Responses text. Never rewrite a signature
+    /// or an encrypted item. After restart, send the visible conversation alone.
+    pub fn durable_meta(&self) -> Value {
+        let Message::Assistant { meta, tool_calls, .. } = self else { return Value::Null };
+        if !tool_calls.is_empty()
+            && let Some(text) = meta["reasoning_content"].as_str()
+        {
+            return json!({"reasoning_content": healix_core::redact::redact(text)});
+        }
+        if meta["format"] == "openai"
+            && let Some(model) = meta["model"].as_str()
+        {
+            let mut parts = vec![];
+            for p in meta["parts"].as_array().into_iter().flatten() {
+                if let Some(bytes) = p["text"].as_u64() {
+                    let phase = p["phase"].as_str().filter(|s| matches!(*s, "commentary" | "final_answer"));
+                    parts.push(json!({"text":bytes,"phase":phase}));
+                } else if let Some(c) = tool_calls.iter().find(|c| p["call"] == c.id) {
+                    parts.push(json!({"call":c.id}));
+                }
+            }
+            return record("openai", &healix_core::redact::redact(model), None, parts);
+        }
+        Value::Null
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Part<'a> {
@@ -26,8 +55,18 @@ pub fn record(format: &str, model: &str, prefix: Option<&str>, parts: Vec<Value>
 }
 
 /// Whether `meta` was written by this kind of service and this model.
-pub fn same(meta: &Value, format: &str, model: &str) -> bool {
-    meta["format"] == format && meta["model"] == model
+pub fn same(meta: &Value, format: &str, model: &str, provider: &str) -> bool {
+    meta["format"] == format
+        && meta["model"] == model
+        && meta["provider"].as_str().is_none_or(|source| source == provider)
+}
+
+/// A fallback may serve a model with the same name under another account.
+pub fn from_provider(mut meta: Value, name: &str) -> Value {
+    if !meta.is_null() {
+        meta["provider"] = json!(name);
+    }
+    meta
 }
 
 /// The parts of an answer in their order, with the reasoning if `keep`.

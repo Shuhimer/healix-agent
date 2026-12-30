@@ -163,30 +163,55 @@ pub fn choose(about: &str, title: &str, keys: &str, items: &mut [Item]) -> Resul
 /// One line from the person, or nothing after Escape. With `hidden` only its
 /// length is shown.
 pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Option<String>> {
+    checked_input(title, keys, initial, |_| hidden, |_| None)
+}
+
+/// Validate before echoing the accepted value or adding it to the transcript.
+pub fn checked_input(
+    title: &str,
+    keys: &str,
+    initial: &str,
+    hidden: impl Fn(&str) -> bool,
+    problem: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>> {
     let mut editor = Editor::default();
     editor.set(initial);
+    let mut error = None;
     let mut screen = Screen::default();
     let _end = healix_platform::sys::HoldEnd::new();
     let _raw = RawMode::enter()?;
     let typed = Keys::default();
     let r = loop {
         let width = usize::from(crossterm::terminal::size().map_or(80, |s| s.0).max(20)) - 1;
-        let head = format!("{}\n{}", bold(&text::fit(title, width)), dim(&text::fit(keys, width)));
+        let head =
+            format!("{}\n{}", bold(&text::fit(title, width)), dim(&text::fit(error.as_deref().unwrap_or(keys), width)));
         let dots = |s: &str| "•".repeat(s.chars().count());
-        let (shown, pos) = if hidden {
+        let (shown, pos) = if hidden(&editor.buf) {
             (dots(&editor.buf), dots(&editor.buf[..editor.pos]).len())
         } else {
             (editor.buf.clone(), editor.pos)
         };
         screen.draw("", Some(&Live { partial: &head, label: "› ", input: &shown, pos, ..Default::default() }))?;
+        // A key release can follow Enter immediately on Windows. Keep the
+        // validation message through releases, focus changes and redraws.
         match typed.read()? {
-            Event::Paste(s) => editor.insert(s.trim()),
+            Event::Paste(s) => {
+                error = None;
+                editor.insert(s.trim());
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => match (k.code, k.modifiers) {
                 (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break None,
-                (KeyCode::Enter, _) if !editor.buf.trim().is_empty() => break Some(editor.buf.trim().to_string()),
+                (KeyCode::Enter, _) if !editor.buf.trim().is_empty() => {
+                    let value = editor.buf.trim();
+                    error = problem(value);
+                    if error.is_none() {
+                        break Some(value.to_owned());
+                    }
+                }
                 (KeyCode::Enter | KeyCode::Tab | KeyCode::Up | KeyCode::Down, _)
                 | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {}
                 _ => {
+                    error = None;
                     editor.key(k);
                 }
             },
@@ -194,7 +219,7 @@ pub fn input(title: &str, keys: &str, initial: &str, hidden: bool) -> Result<Opt
         }
     };
     let done = match &r {
-        Some(v) => format!("{} {}", dim(title), if hidden { "••••".into() } else { crate::view::clean(v) }),
+        Some(v) => format!("{} {}", dim(title), if hidden(v) { "••••".into() } else { crate::view::clean(v) }),
         None => String::new(),
     };
     screen.draw(&done, None)?;

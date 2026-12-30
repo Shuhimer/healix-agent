@@ -375,7 +375,11 @@ impl Runtime {
                     "UPDATE approvals SET reason=?2, context=?3 WHERE id=?1 AND status='pending'",
                     params![id, b["reason"].as_str(), b["context"].to_string()],
                 )?),
-                None => drop(self.db.decide_approval(&id, false, "cancelled")?),
+                None => {
+                    if self.db.decide_approval(&id, false, "cancelled")? {
+                        ctx.ui.event(AgentEvent::ApprovalWithdrawn { id: id.clone() });
+                    }
+                }
             }
             Ok(Answer::No("NOT EXECUTED: cancelled while waiting for approval.".into()))
         };
@@ -603,13 +607,24 @@ impl Runtime {
             }
         };
         let mut out = r.unwrap_or_else(|e| ToolOutput::text(format!("Error: {e:#}")).error(true));
-        out.text = redact(&out.text);
+        let program = matches!(tool.name.as_str(), "shell" | "exec");
+        if let Some((stdout, stderr)) = out.stderr_at.and_then(|at| out.text.split_at_checked(at)) {
+            let stdout = redact(stdout);
+            out.stderr_at = Some(stdout.len());
+            out.text = stdout + &redact(stderr);
+        } else {
+            out.text = redact(&out.text);
+        }
         let is_diff = !out.diff.is_empty();
         let whole = if is_diff { redact(&out.diff) } else { out.text.clone() };
         // A change is what people look at; of other results a part will do.
         let (lines, bytes) = if is_diff { (400, 32_000) } else { (60, 6000) };
-        let preview: String = whole.lines().take(lines).collect::<Vec<_>>().join("\n");
-        let preview = text::truncate_middle(&preview, bytes).0;
+        let preview = if program {
+            out.program_preview(32_000).0
+        } else {
+            let preview = whole.lines().take(lines).collect::<Vec<_>>().join("\n");
+            text::truncate_middle(&preview, bytes).0
+        };
         let mut max = self.config.agent.max_result_bytes;
         let (task, calls) = {
             let l = s.live();
@@ -624,6 +639,11 @@ impl Runtime {
             std::fs::write(&file, &out.text).with_context(|| format!("saving {}", file.display()))?;
             let short = match &page {
                 Some(p) => p.fit(&out.text, max),
+                None if program => {
+                    let (short, at) = out.program_preview(max);
+                    out.stderr_at = at;
+                    short + "\n"
+                }
                 None => text::truncate_middle(&out.text, max).0 + "\n",
             };
             out.text = format!(

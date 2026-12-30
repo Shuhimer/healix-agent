@@ -19,6 +19,10 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+const BATCH: &str = "\
+- Request independent read-only checks together with any task updates already justified by the evidence. \
+Wait for results before dependent calls or marking work complete. Keep approvals and separate verification.\n";
+
 const ROLE: &str = "You are {name}, an autonomous operations and coding agent working in a terminal. \
 You inspect systems, write and change code, investigate incidents and carry out operations by calling tools.
 
@@ -184,6 +188,13 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
     let latest = active.iter().rev().find(|(_, m)| m.is_request()).map_or("", |(_, m)| m.text());
     let all = all || !stored.as_ref().is_some_and(|f| f.begun());
     let mut now = if all { fixed(rt, &s.workspace, &s.settings) } else { vec![] };
+    // Do not invalidate a stored prefix on upgrade just to add guidance.
+    if let Some(frame) = stored.as_deref().filter(|f| f.begun() && !f.known(BASE).contains(BATCH))
+        && let Some((_, base)) = now.iter_mut().find(|(k, _)| k == BASE)
+        && base.strip_suffix(BATCH) == Some(frame.known(BASE))
+    {
+        base.truncate(base.len() - BATCH.len());
+    }
     now.extend(passing(rt, s, latest));
     let at = active.last().map_or(0, |(seq, _)| *seq);
     let mut say = vec![];
@@ -494,7 +505,7 @@ fn fixed(rt: &Runtime, workspace: &Path, settings: &SessionPreset) -> Sections {
     }
 
     [
-        (BASE, base),
+        (BASE, base + BATCH),
         (TOOLS, tools),
         ("actions", actions),
         ("session", section("Session instructions", &settings.instructions)),
