@@ -84,36 +84,51 @@ pub struct Before {
     at: SystemTime,
 }
 
-fn names(workspace: &Path) -> Option<HashSet<PathBuf>> {
-    let mut out = HashSet::new();
+/// Visit every name once and collect repository markers as we go. Do not
+/// keep a second set of all paths just to find new names after the command.
+fn names(workspace: &Path, mut visit: impl FnMut(PathBuf)) -> Option<Vec<PathBuf>> {
+    let mut repos = Vec::new();
+    let mut count = 0;
     let mut dirs = vec![workspace.to_path_buf()];
     while let Some(d) = dirs.pop() {
         // What cannot be looked at now might seem to be new later.
         for e in std::fs::read_dir(&d).ok()? {
             let e = e.ok()?;
-            if out.len() >= MAX_NAMES {
+            if count >= MAX_NAMES {
                 return None;
             }
-            if e.file_type().ok()?.is_dir() && !SKIPPED.iter().any(|s| e.file_name() == *s) {
-                dirs.push(e.path());
+            count += 1;
+            let path = e.path();
+            let name = path.file_name()?;
+            if name == ".git" || cfg!(windows) && name.eq_ignore_ascii_case(".git") {
+                repos.push(path.clone());
             }
-            out.insert(e.path());
+            if e.file_type().ok()?.is_dir() && !SKIPPED.iter().any(|s| name == *s) {
+                dirs.push(path.clone());
+            }
+            visit(path);
         }
     }
-    Some(out)
+    Some(repos)
 }
 
 /// The state of the repositories in and around a workspace. When `git` puts
 /// files of a person back, from a stash or a commit, this changes too.
-fn git(workspace: &Path, names: Option<&HashSet<PathBuf>>) -> BTreeMap<PathBuf, Mark> {
-    let is_git = |n: &std::ffi::OsStr| n == ".git" || cfg!(windows) && n.eq_ignore_ascii_case(".git");
+fn git(workspace: &Path, repos: &[PathBuf]) -> BTreeMap<PathBuf, Mark> {
     let above = workspace.ancestors().map(|a| a.join(".git")).find(|g| g.exists());
-    let below = names.into_iter().flatten().filter(|n| n.file_name().is_some_and(is_git)).cloned();
     let mut out = BTreeMap::new();
-    for g in above.into_iter().chain(below) {
+    let mut visited = HashSet::new();
+    for g in above.iter().chain(repos.iter().filter(|p| Some(*p) != above.as_ref())) {
         let mut dirs = g.parent().map(crate::rules::git_dirs).unwrap_or_default();
-        dirs.push(g);
+        dirs.push(g.clone());
         for d in dirs {
+            // The root .git is also an ancestor. Worktrees can refer to
+            // the same common directory in this observation.
+            if !visited.insert(d.clone()) {
+                continue;
+            }
+            #[cfg(test)]
+            REPO_VISITS.with(|v| v.borrow_mut().push(d.clone()));
             let files = std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path());
             for f in files.chain([d.join("refs/stash"), d.join("logs/refs/stash")]) {
                 if let Some(mark) = state(&f) {
@@ -129,16 +144,28 @@ impl Before {
     pub fn new(workspace: &Path, made: &Made) -> Self {
         let workspace = normalize(workspace);
         let ours = made.0.iter().filter(|(p, _)| made.now(p) == Now::Ours).map(|(p, m)| (p.clone(), m.clone()));
-        let names = names(&workspace);
-        let git = git(&workspace, names.as_ref());
+        let mut before = HashSet::new();
+        let repos = names(&workspace, |p| {
+            before.insert(p);
+        });
+        let git = git(&workspace, repos.as_deref().unwrap_or_default());
+        let names = repos.map(|_| before);
         Self { ours: ours.collect(), names, git, workspace, at: SystemTime::now() }
     }
 
     /// What is the session's after the command.
     pub fn after(self) -> Made {
         let since = self.at - TICK;
-        let all = self.names.as_ref().and_then(|_| names(&self.workspace));
-        let same_git = git(&self.workspace, all.as_ref()) == self.git;
+        let mut fresh = Vec::new();
+        let repos = self.names.as_ref().and_then(|before| {
+            names(&self.workspace, |p| {
+                if !before.contains(&p) {
+                    fresh.push(p);
+                }
+            })
+        });
+        let after = git(&self.workspace, repos.as_deref().unwrap_or_default());
+        let same_git = repos.is_some() && after == self.git;
         // A file that was moved here is older than its name. One from another
         // disk is new, but keeps the time of its content.
         let late = |t: std::io::Result<SystemTime>| t.is_ok_and(|t| t >= since);
@@ -151,11 +178,8 @@ impl Before {
                 out.insert(p.clone(), now);
             }
         }
-        if let Some(before) = self.names
-            && let Some(all) = all
-        {
-            let fresh = all.into_iter().filter(|p| !before.contains(p));
-            let fresh = fresh.filter_map(|p| look(&p).filter(|l| new(&l.1)).map(|l| (p, l.0)));
+        if repos.is_some() {
+            let fresh = fresh.into_iter().filter_map(|p| look(&p).filter(|l| new(&l.1)).map(|l| (p, l.0)));
             let fresh: Vec<_> = fresh.take(MAX_MADE + 1).collect();
             if out.len() + fresh.len() <= MAX_MADE {
                 out.extend(fresh);
@@ -163,4 +187,42 @@ impl Before {
         }
         Made(out)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPO_VISITS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn efficiency_observe_each_repository_once_per_snapshot() {
+    let t = tempfile::tempdir().unwrap();
+    let root = normalize(t.path());
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    // A linked worktree can also point back at the root's common directory.
+    std::fs::create_dir_all(git.join("worktrees/linked")).unwrap();
+    std::fs::write(git.join("worktrees/linked/commondir"), "../..").unwrap();
+    std::fs::create_dir(root.join("linked")).unwrap();
+    std::fs::write(root.join("linked/.git"), "gitdir: ../.git/worktrees/linked").unwrap();
+    let count = || REPO_VISITS.with(|v| v.borrow().iter().filter(|p| **p == git).count());
+    let before = Before::new(&root, &Made::default());
+    assert_eq!(count(), 1);
+    std::fs::write(git.join("HEAD"), b"new").unwrap();
+    let new = root.join("restored");
+    std::fs::write(&new, b"from a checkout").unwrap();
+    assert_eq!(before.after().now(&new), Now::Other);
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn efficiency_an_incomplete_scan_cannot_claim_a_replacement() {
+    let t = tempfile::tempdir().unwrap();
+    let root = normalize(t.path());
+    let path = root.join("previous");
+    let mut snapshot = Before::new(&root, &Made::default());
+    snapshot.names = None;
+    snapshot.ours.insert(path.clone(), Mark { file: "not the same file".into(), state: String::new() });
+    std::fs::write(&path, b"other").unwrap();
+    assert_eq!(snapshot.after().now(&path), Now::Other);
 }
