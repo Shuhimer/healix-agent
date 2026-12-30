@@ -20,8 +20,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 const BATCH: &str = "\
+- Request independent read-only checks in the same response. Include task_create calls together in order before the first \
+independent reads. Include a justified task_update with the next independent reads instead of spending a turn on it \
+alone. Wait for evidence before dependent calls or completion. Keep approvals and separate verification.\n";
+
+const PREVIOUS_BATCH: &str = "\
 - Request independent read-only checks together with any task updates already justified by the evidence. \
 Wait for results before dependent calls or marking work complete. Keep approvals and separate verification.\n";
+
+fn keep_batch_guidance(base: &mut String, previous: &str) {
+    if let Some(prefix) = base.strip_suffix(BATCH)
+        && (previous == prefix || previous.strip_suffix(PREVIOUS_BATCH) == Some(prefix))
+    {
+        previous.clone_into(base);
+    }
+}
 
 const ROLE: &str = "You are {name}, an autonomous operations and coding agent working in a terminal. \
 You inspect systems, write and change code, investigate incidents and carry out operations by calling tools.
@@ -189,11 +202,10 @@ pub async fn prepare(rt: &Arc<Runtime>, s: &Session, active: &mut Vec<(i64, Mess
     let all = all || !stored.as_ref().is_some_and(|f| f.begun());
     let mut now = if all { fixed(rt, &s.workspace, &s.settings) } else { vec![] };
     // Do not invalidate a stored prefix on upgrade just to add guidance.
-    if let Some(frame) = stored.as_deref().filter(|f| f.begun() && !f.known(BASE).contains(BATCH))
+    if let Some(frame) = stored.as_deref().filter(|f| f.begun())
         && let Some((_, base)) = now.iter_mut().find(|(k, _)| k == BASE)
-        && base.strip_suffix(BATCH) == Some(frame.known(BASE))
     {
-        base.truncate(base.len() - BATCH.len());
+        keep_batch_guidance(base, frame.known(BASE));
     }
     now.extend(passing(rt, s, latest));
     let at = active.last().map_or(0, |(seq, _)| *seq);
@@ -648,6 +660,24 @@ pub fn untrusted(source: &str, content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn efficiency_updates_should_not_consume_an_extra_turn() {
+        assert!(BATCH.contains("task_update") && BATCH.contains("same response"));
+        assert!(BATCH.contains("separate verification"));
+    }
+
+    #[test]
+    fn efficiency_batch_guidance_preserves_both_earlier_prefixes() {
+        for suffix in ["", PREVIOUS_BATCH, BATCH] {
+            let mut base = format!("base{BATCH}");
+            let previous = format!("base{suffix}");
+            keep_batch_guidance(&mut base, &previous);
+            assert_eq!(base, previous);
+            keep_batch_guidance(&mut base, "different environment");
+            assert_eq!(base, previous);
+        }
+    }
 
     #[test]
     fn going_back_forgets_what_was_told_later() {

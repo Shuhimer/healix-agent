@@ -76,7 +76,12 @@ pub async fn open(
     cancel: &CancellationToken,
     inspect: impl FnOnce(&Value),
 ) -> Result<reqwest::Response, ProviderError> {
-    let resp = within(until, cancel, request.send()).await?.map_err(ProviderError::from_reqwest)?;
+    let send = async {
+        // Count transport attempts separately from logical model requests.
+        tracing::debug!("model HTTP attempt");
+        request.send().await
+    };
+    let resp = within(until, cancel, send).await?.map_err(ProviderError::from_reqwest)?;
     if resp.status().is_success() {
         return Ok(resp);
     }
