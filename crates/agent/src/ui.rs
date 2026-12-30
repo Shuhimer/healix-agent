@@ -154,8 +154,24 @@ pub enum PlanAnswer {
     Unavailable,
 }
 
+/// A local handle for an authorized invocation. Cancellation tokens never
+/// enter serializable events or provider input.
+pub trait CommandWatch: Send + Sync {
+    fn output(&self, stderr: bool, end: usize, partial: bool, masked: &str);
+    fn finish(&self, output: Option<&healix_platform::ExecOutput>);
+}
+
 #[async_trait]
 pub trait Ui: Send + Sync {
+    fn command(
+        &self,
+        _call: &str,
+        _tool: &str,
+        _summary: &str,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<std::sync::Arc<dyn CommandWatch>> {
+        None
+    }
     fn event(&self, event: AgentEvent);
     async fn approve(&self, request: &ApprovalRequest) -> Approval;
     /// `None` when no operator is available.

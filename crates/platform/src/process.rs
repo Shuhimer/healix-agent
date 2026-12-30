@@ -132,6 +132,45 @@ impl ProcessManager {
         Ok((s, o.total - held as u64))
     }
 
+    /// Public output starts and ends on complete records. A caller cannot
+    /// bypass masking by choosing an offset in the middle of a credential.
+    pub fn display_output(&self, id: &str, since: u64) -> Result<(String, u64, bool)> {
+        let (bytes, base, running) = {
+            let map = self.map();
+            let Some(e) = map.get(id) else {
+                bail!(Said::new("e.no_background_process").with("id", format!("{:?}", id)))
+            };
+            let o = e.output.lock().unwrap_or_else(|e| e.into_inner());
+            let running = e.done.borrow().is_none();
+            (o.buf.iter().copied().collect::<Vec<_>>(), o.total - o.buf.len() as u64, running)
+        };
+        let end = if running { bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1) } else { bytes.len() };
+        let mut begin = (since.saturating_sub(base).min(end as u64)) as usize;
+        let mut partial = since < base || end < bytes.len();
+        if begin < end && (begin == 0 && base > 0 || begin > 0 && bytes[begin - 1] != b'\n') {
+            begin += bytes[begin..end].iter().position(|b| *b == b'\n').map_or(end - begin, |n| n + 1);
+            partial = true;
+        }
+        let fallback = crate::sys::legacy_encoding_label().and_then(text::encoding);
+        let clean = text::strip_ansi(&text::decode(&bytes[begin..end], "auto", fallback));
+        let mut masked = healix_core::redact::redact(&clean);
+        // Never publish an open private key block or its interior via a
+        // user-supplied byte offset. The process can be read again at zero.
+        if let Some(at) = masked.find("-----BEGIN ") {
+            masked.truncate(at);
+            masked.push_str(healix_core::redact::MASK);
+            partial = true;
+        }
+        if begin > 0 && bytes[..begin].windows(11).any(|w| w == b"-----BEGIN ") {
+            masked = healix_core::redact::MASK.into();
+            partial = true;
+        }
+        if since < base {
+            masked.insert_str(0, &format!("[... {} earlier bytes discarded ...]\n", base - since));
+        }
+        Ok((masked, base + end as u64, partial))
+    }
+
     pub async fn write_stdin(&self, id: &str, input: &str) -> Result<()> {
         let stdin = match self.map().get(id) {
             Some(e) => e.stdin.clone(),
@@ -280,6 +319,15 @@ mod tests {
         }
         assert_eq!(oldest_finished(&pm.map(), 3).as_deref(), Some("proc_9"));
         assert_eq!(oldest_finished(&pm.map(), 4), None);
+        let token = b"sk-testfakecredentials123456789";
+        pm.map().insert("proc_5".into(), entry(token, true));
+        assert_eq!(pm.display_output("proc_5", 0).unwrap(), (String::new(), 0, true));
+        *pm.map()["proc_5"].output.lock().unwrap() = out(&[token.as_slice(), b"\nready\n"].concat());
+        for since in 0..token.len() {
+            let (s, _, _) = pm.display_output("proc_5", since as u64).unwrap();
+            assert!(s.contains("ready") && !s.contains("fakecredentials"), "{s}");
+        }
+        pm.map().remove("proc_5");
         let bytes = "가나".as_bytes();
         pm.map().insert("proc_3".into(), entry(&bytes[..4], true));
         let (s, at) = pm.output("proc_3", 0).unwrap();

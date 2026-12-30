@@ -442,6 +442,11 @@ fn render(o: &ExecOutput) -> ToolOutput {
     if o.truncated {
         t.push_str("[output exceeded the capture limit; the middle was dropped]\n");
     }
+    if o.cancelled {
+        t.push_str(
+            "[Stopped by request. Side effects may be incomplete. Check the resulting state before retrying.]\n",
+        );
+    }
     if o.background_killed {
         t.push_str("[background children were still attached and have been stopped; use process_start for long-running programs]\n");
     }
@@ -471,26 +476,53 @@ fn with_note(c: &ToolCtx, mut o: ToolOutput, failed: bool) -> ToolOutput {
     o
 }
 
-/// Never redact an arbitrary read in isolation. The reader stops forwarding
-/// on overflow, so bytes in this buffer are contiguous and from just one pipe.
+/// Keep unfinished lines private. After a gap we cannot tell whether a
+/// fragment starts inside a credential. Resume only at a complete line.
 const LIVE_LIMIT: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Live {
     pending: String,
     bytes: usize,
+    skip_line: bool,
+    private: bool,
+    partial: bool,
 }
 
 impl Live {
-    fn push(&mut self, chunk: &str) -> Option<String> {
-        self.bytes += chunk.len();
+    fn part(&mut self, part: &healix_platform::exec::Part) -> Option<String> {
+        if part.offset != self.bytes {
+            self.partial = true;
+            self.skip_line = true;
+            self.pending.clear();
+        }
+        self.bytes = part.end;
+        self.push(&part.text)
+    }
+
+    fn push(&mut self, mut chunk: &str) -> Option<String> {
+        if self.private {
+            return None;
+        }
+        if self.skip_line {
+            let end = chunk.find(['\n', '\r'])? + 1;
+            chunk = &chunk[end..];
+            self.skip_line = false;
+        }
         let offset = self.pending.len();
         self.pending.push_str(chunk);
-        let end = offset + chunk.rfind(['\n', '\r'])? + 1;
-        let ready = sanitized(&self.pending.drain(..end).collect::<String>());
-        // A private key may span many lines. Leave it to final redaction.
+        let Some(last) = chunk.rfind(['\n', '\r']) else {
+            if self.pending.len() > LIVE_LIMIT {
+                self.pending.clear();
+                self.skip_line = true;
+                self.partial = true;
+            }
+            return None;
+        };
+        let ready = sanitized(&self.pending.drain(..offset + last + 1).collect::<String>());
         if ready.contains("-----BEGIN ") {
-            self.bytes = LIVE_LIMIT;
+            self.private = true;
+            self.partial = true;
             return None;
         }
         Some(ready)
@@ -498,28 +530,37 @@ impl Live {
 }
 
 /// Run while forwarding output to the interface.
-pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec) -> Result<ToolOutput> {
+pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec, tool: &str, summary: &str) -> Result<ToolOutput> {
+    let watch = c.ui.command(&c.call_id, tool, summary, c.cancel.clone());
     let (stdout, out) = tokio::sync::mpsc::channel(64);
     let (stderr, err) = tokio::sync::mpsc::channel(64);
-    let forward = |mut rx: tokio::sync::mpsc::Receiver<String>, stderr| {
-        let (ui, id) = (c.ui.clone(), c.call_id.clone());
+    let forward = |mut rx: tokio::sync::mpsc::Receiver<healix_platform::exec::Part>, stderr| {
+        let (ui, id, watch) = (c.ui.clone(), c.call_id.clone(), watch.clone());
         tokio::spawn(async move {
             let mut live = Live::default();
-            while let Some(chunk) = rx.recv().await {
-                if let Some(chunk) = live.push(&chunk) {
+            while let Some(part) = rx.recv().await {
+                let chunk = live.part(&part);
+                if let Some(watch) = &watch {
+                    watch.output(stderr, part.end, live.partial, chunk.as_deref().unwrap_or(""));
+                }
+                if part.offset < LIVE_LIMIT
+                    && let Some(chunk) = chunk
+                {
                     ui.event(crate::ui::AgentEvent::ToolOutput { call_id: id.clone(), chunk, stderr });
                 }
-                if live.bytes >= LIVE_LIMIT {
+                if watch.is_none() && live.bytes >= LIVE_LIMIT {
                     break;
                 }
             }
-            // An unterminated line may be a partial secret if the receiver
-            // fell behind. Only the authoritative final capture can show it.
+            // The final capture alone can safely publish unterminated lines.
         })
     };
     let (a, b) = (forward(out, false), forward(err, true));
-    let out = spec.run_with_streams(&c.cancel, Some(stdout), Some(stderr)).await;
+    let out = spec.run_with_streams(&c.cancel, stdout, stderr).await;
     let _ = tokio::join!(a, b);
+    if let Some(watch) = watch {
+        watch.finish(out.as_ref().ok());
+    }
     let out = out?;
     Ok(with_note(c, render(&out), !out.success()))
 }
@@ -570,7 +611,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| exec_with(a, c, true, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
-            run(&c, spec).await
+            run(&c, spec, "exec", s(&a, "program")).await
         }),
         Tool::new(
             "execution", "shell", "Run a command line in a shell, for pipes and other shell features.",
@@ -582,7 +623,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| shell_with(a, c, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, pick_shell(&c, &a)?.command(s(&a, "command")))?;
-            run(&c, spec).await
+            run(&c, spec, "shell", s(&a, "command")).await
         }),
         Tool::new(
             "execution", "process_start", "Start a long-running program in the background and return its id.",
@@ -628,7 +669,7 @@ pub fn tools() -> Vec<Tool> {
             super::agent::no_process(&c, id)?;
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(a["wait_secs"].as_u64().unwrap_or(0));
             loop {
-                let (t, next) = c.rt.procs.output(id, since)?;
+                let (t, next, _) = c.rt.procs.display_output(id, since)?;
                 let st = c.rt.procs.status(id)?;
                 if !t.is_empty() || !st.running || tokio::time::Instant::now() >= end || c.cancel.is_cancelled() {
                     let state = if st.running { "running".into() } else { format!("exited with {:?}", st.exit_code) };

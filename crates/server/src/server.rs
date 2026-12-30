@@ -124,6 +124,7 @@ pub struct Server {
     pub(crate) activity: Mutex<HashMap<String, Activity>>,
     pub(crate) leases: Mutex<HashMap<String, Lease>>,
     /// Commands that people run in a session with `!`.
+    pub(crate) commands: Mutex<crate::commands::Commands>,
     pub(crate) shells: Mutex<Vec<(String, CancellationToken)>>,
     pub(crate) conns: Mutex<BTreeMap<u64, ConnInfo>>,
     /// Sessions this standalone process holds.
@@ -230,6 +231,7 @@ impl Server {
             slots: Default::default(),
             activity: Default::default(),
             leases: Default::default(),
+            commands: Default::default(),
             shells: Default::default(),
             conns: Default::default(),
             owned: Default::default(),
