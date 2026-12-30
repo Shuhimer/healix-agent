@@ -209,6 +209,17 @@ fn a_conversation_is_in_korean() {
         std::thread::sleep(std::time::Duration::from_millis(500));
         t.line(command);
         std::thread::sleep(std::time::Duration::from_millis(1500));
+        // The next /clear can otherwise become part of the previous
+        // command under load. Require each lookup to have finished.
+        match command {
+            "/logs nothing" => {
+                t.wait("작업 \"nothing\"이(가) 없습니다");
+            }
+            "/grants withdraw nothing" => {
+                t.wait("사전 승인 \"nothing\"이(가) 없습니다");
+            }
+            _ => {}
+        }
         korean(command, &t.screen());
         if ["/model", "/permissions", "ask me"].contains(&command) {
             t.send("\x1b");
@@ -364,4 +375,14 @@ fn settings_errors_explain_the_problem_without_changing_the_file() {
         assert!(v["error"].as_str().unwrap().contains(english), "{v}");
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
+}
+
+#[test]
+fn usage_after_an_extra_argument_labels_options_in_korean() {
+    let e = Env::with(KOREAN);
+    let o = e.run(&["task", "logs", "nothing", "/clear"]);
+    let shown = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(shown.contains("사용법") && shown.contains("[옵션]") && shown.contains("/clear"), "{shown}");
+    korean("task logs nothing /clear", &shown);
 }
