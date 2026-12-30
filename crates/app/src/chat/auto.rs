@@ -15,6 +15,7 @@ pub(super) enum Action {
     Review,
     Cycle,
     Off,
+    OffThenPlan,
 }
 
 pub(super) const METHOD: &str = "session.auto_approve";
@@ -125,7 +126,7 @@ impl Chat<'_> {
                 let method = if self.can("session.auto_history") { "session.auto_history" } else { "session.get" };
                 self.link.get(method, json!({"session":self.id})).await.map(Some).map_err(Into::into)
             }
-            Action::Off => self
+            Action::Off | Action::OffThenPlan => self
                 .link
                 .act_now(METHOD, Options::default().params(&self.id, "off"))
                 .await
@@ -139,6 +140,16 @@ impl Chat<'_> {
                 self.info["auto_approve"] = v["auto_approve"].clone();
                 if matches!(action, Action::Inspect) {
                     self.offer_auto();
+                } else if matches!(action, Action::OffThenPlan) && v["auto_approve"].is_null() {
+                    // Finish restricting edits before reading the next prompt.
+                    let params = json!({"session": self.id, "planning": true});
+                    match self.link.act_now("session.update", params).await {
+                        Ok(info) => {
+                            self.info = info;
+                            self.print(dim(&self.t("chat.plan.begun")));
+                        }
+                        Err(e) => self.print(red(&view::clean(&e.text(view::screen())))),
+                    }
                 }
             }
             Ok(None) => self.print(dim(&self.t("auto.cancelled"))),
@@ -147,23 +158,21 @@ impl Chat<'_> {
     }
 
     async fn review_auto(&mut self, keys: &mut Input, cycle: bool) -> Result<Option<Value>> {
-        let mut list = List::open()?;
         let mut options = Options::default();
-        let mut first = true;
+
         'preview: loop {
             let mut p = options.params(&self.id, "preview");
             let v = match self.link.act_now(METHOD, p.clone()).await {
                 Ok(v) => v,
                 Err(e) => {
                     // Keep the existing route into planning when this
-                    // workspace cannot offer the optional review step.
-                    if first && cycle && self.link.state().is_live() {
+                    // workspace cannot offer temporary approval.
+                    if cycle && self.link.state().is_live() {
                         self.plan("");
                     }
                     return Err(e.into());
                 }
             };
-            first = false;
             let commands = v["commands"] == true;
             let cargo = commands && v["cargo"] == true;
             let node = commands && v["node"] == true;
@@ -175,6 +184,15 @@ impl Chat<'_> {
                     && (node || !options.node),
                 self.t("auto.preview_failed")
             );
+            if cycle {
+                // The mode key selects the one-task file scope only.
+                // Reuse the daemon challenge without opening the options UI.
+                ensure!(self.link.state().is_live(), self.t("chat.connection_lost"));
+                p["action"] = json!("enable");
+                p["token"] = v["token"].clone();
+                return Ok(Some(self.link.act_now(METHOD, p).await?));
+            }
+            let mut list = List::open()?;
             let about = format!(
                 "{}/{}\n{}\n{}\n{}\n{}",
                 identity(&place(&self.kind)),
@@ -195,9 +213,6 @@ impl Chat<'_> {
             }
             if node {
                 hints.push("n Node".to_owned());
-            }
-            if cycle {
-                hints.push(self.t("auto.skip"));
             }
             hints.push(self.t("auto.keys"));
             let hints = hints.join(" · ");
@@ -241,13 +256,6 @@ impl Chat<'_> {
                 };
                 if k.kind != KeyEventKind::Press {
                     continue;
-                }
-                if cycle
-                    && (k.code == KeyCode::BackTab
-                        || k.code == KeyCode::Tab && k.modifiers.contains(KeyModifiers::SHIFT))
-                {
-                    self.plan("");
-                    return Ok(None);
                 }
                 match k.code {
                     KeyCode::Esc => return Ok(None),

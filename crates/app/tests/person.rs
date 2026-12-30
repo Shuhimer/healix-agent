@@ -870,7 +870,7 @@ fn modes_change_with_a_key_and_escape_stops() {
     assert!(s[0]["accept_edits"] == true && s[0]["permission"] == "interactive", "{s}");
     t.wait_until("the file task ended", |s| !s.contains("Esc interrupts"));
     t.send("\x1b[Z");
-    t.wait("Review auto-approval");
+    t.wait("[AUTO 0]");
     t.send("\x1b[Z");
     t.wait("planning (Shift+Tab)");
     assert!(e.json(&["session", "list"])[0]["auto_approve"].is_null());
@@ -1390,7 +1390,7 @@ fn a_program_can_write_the_status_line() {
     t.wait("\"permission_mode\":\"acceptEdits\"");
     write("echo broken >&2; exit 3".into());
     t.send("\x1b[Z");
-    t.wait("Review auto-approval");
+    t.wait("[AUTO 0]");
     t.send("\x1b[Z");
     t.wait("The program of the status line does not work");
     t.line("/statusline off");
