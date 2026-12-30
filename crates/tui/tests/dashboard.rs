@@ -1074,5 +1074,8 @@ fn activity_follows_parallel_tools_and_file_counts() {
     u.update("local", event(2, "tool.completed", "s", json!({"tool":"glob"})));
     let s = shot(&mut u, 180, 45);
     assert_eq!(u.hosts[0].get(Kind::Session, "s").unwrap()["tool"], "", "{s}");
+    assert!(s.contains("Waiting for model") && !s.contains("Thinking"), "{s}");
+    u.update("local", event(3, "thinking.started", "s", json!({})));
+    let s = shot(&mut u, 180, 45);
     assert!(s.contains("Thinking"), "{s}");
 }
