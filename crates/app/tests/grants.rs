@@ -43,7 +43,12 @@ fn by_hand(t: &Tui, s: &str) {
         let part: String = part.iter().collect();
         t.send(&part);
         all.push_str(&part);
-        t.wait(all.trim_end());
+        // The same words occur earlier in scrollback. Waiting on them lets
+        // several chunks arrive together, correctly classified as a paste.
+        let current = format!("› {}", all.trim_end());
+        t.wait_until(&current, |s| {
+            s.lines().rev().find(|line| line.starts_with("› ")).is_some_and(|line| line.trim_end() == current)
+        });
         std::thread::sleep(Duration::from_millis(20));
     }
     t.send("\r");
