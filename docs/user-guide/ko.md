@@ -750,6 +750,10 @@ npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작�
 
 ## 스크립트에서 한 번만 요청하기
 
+`head` 등이 파이프를 먼저 닫아도 `healix daemon status`와
+`healix run --stream`은 명령 자체의 종료 코드를 유지합니다.
+출력 수신을 끝내도 실행 중인 작업은 취소되지 않습니다.
+
 ```sh
 git diff | healix run "이 변경을 검토해줘"
 healix --json run "실패하는 테스트를 알려줘" | jq -r .result

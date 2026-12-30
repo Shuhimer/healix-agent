@@ -445,6 +445,10 @@ A prompt ends after 200 steps, two million new tokens or an hour
 service does not count. Nothing is lost: write "continue" to go on. It also ends if
 the model makes the same calls again and again and nothing changes.
 
+When a reader such as `head` closes the pipe early, `healix daemon status`
+and `healix run --stream` keep their own exit status. Closing the reader
+does not cancel the task.
+
 One request without a conversation, for scripts:
 
 ```sh

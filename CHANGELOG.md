@@ -66,6 +66,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Keep the command exit status when a reader such as `head` closes a status report or run stream early.
+
 - Show the first reply promptly, even between sparse fragments or while
   another terminal holds the recall lock. Keep the end of long shell output.
 - Close interrupted approvals, preserve styles on wrapped lines and accept

@@ -21,9 +21,9 @@ impl App {
     /// Print a result as JSON or text, depending on `--json`.
     pub fn say(&self, v: &Value, text: &str) {
         if self.global.json {
-            println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+            crate::report(serde_json::to_string_pretty(v).unwrap_or_default());
         } else {
-            println!("{text}");
+            crate::report(text);
         }
     }
     /// The directory that holds everything, if it is not split by OS rules.
@@ -146,8 +146,8 @@ fn import(app: &App, o: cli::Import) -> Result<i32> {
 
 pub fn config(app: &App, cmd: ConfigCmd) -> Result<i32> {
     match cmd {
-        ConfigCmd::Path => println!("{}", app.paths.config_file().display()),
-        ConfigCmd::Show => println!("{}", serde_json::to_string_pretty(&app.effective())?),
+        ConfigCmd::Path => crate::report(app.paths.config_file().display()),
+        ConfigCmd::Show => crate::report(serde_json::to_string_pretty(&app.effective())?),
         ConfigCmd::Validate => {
             let p = app.config.validate();
             let f = app.paths.config_file();
