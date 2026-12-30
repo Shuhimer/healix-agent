@@ -475,6 +475,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                                 _ => {c.print(yellow(&c.t("chat.suspend_pending")));continue;}
                             }
                         }
+                        c.shortcut = None;
                         if let Some(w) = &mut c.activity.window { w.leave_terminal(); }
                         screen.draw("",None)?;
                         c.terminal.pause();
