@@ -794,6 +794,8 @@ impl Server {
         Ok(list
             .iter()
             .map(|s| {
+                let model = self.rt.router.resolve_for(s.settings.model.as_deref(), "default").ok();
+                let effort_default = model.as_ref().and_then(|m| self.rt.router.effort_default(m));
                 let [active, queued, approvals] = counts.get(&s.id).copied().unwrap_or_default();
                 let a = activity.get(&s.id).cloned().unwrap_or_default();
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
@@ -806,7 +808,8 @@ impl Server {
                     "state": if s.status == "archived" { "archived" } else { &s.state },
                     "activity": if live { a.activity.as_str() } else { "" }, "tool": if live { a.tool.as_str() } else { "" },
                     "changed_files": a.changed_files, "tools_running": if live { a.tools_running } else { 0 },
-                    "model": self.model_of(s), "effort": s.settings.effort, "priority": s.settings.priority,
+                    "model": model.map(|m| m.to_string()), "effort": s.settings.effort,
+                    "effort_default": effort_default, "priority": s.settings.priority,
                     "workspace": s.workspace, "parent_id": s.parent_id, "incident_id": s.incident_id,
                     "tasks": active + queued, "tasks_queued": queued, "approvals": approvals,
                     "processes": procs.get(&s.id).copied().unwrap_or(0), "clients": clients.get(&s.id).copied().unwrap_or(0),
@@ -831,10 +834,6 @@ impl Server {
         s.profile != Profile::ReadOnly
             && !s.planning
             && (self.rt.config.policy.auto_accept_edits || self.opened(&s.id).is_some_and(|o| o.live().accept_edits))
-    }
-
-    fn model_of(&self, s: &SessionInfo) -> Option<String> {
-        self.rt.router.resolve_for(s.settings.model.as_deref(), "default").ok().map(|m| m.to_string())
     }
 
     pub fn sessions(&self, all: bool) -> Result<Vec<SessionInfo>> {

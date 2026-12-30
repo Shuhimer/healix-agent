@@ -2834,3 +2834,8 @@
 "effort.keys" = "↑↓ 선택 · Enter 적용 · Esc 취소"
 "effort.about" = "지원 모델에서 다음 턴부터 적용됩니다. default는 설정한 값이나 medium을 사용합니다."
 "provider.effort_lowered" = "모델이 {from} 단계를 지원하지 않아 이번 요청은 {to} 단계로 시도합니다."
+"browser.cmd_effort" = "추론 수준 선택"
+"browser.settingEffort" = "추론 수준"
+"browser.effortDefault" = "기본값"
+"browser.effortHint" = "높은 단계일수록 비용과 시간이 늘어날 수 있습니다."
+"browser.effortDormant" = "현재 모델은 지원 여부를 알 수 없거나 지원하지 않습니다. 선택한 값은 지원 모델에 적용됩니다."

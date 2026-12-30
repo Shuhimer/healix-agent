@@ -3,7 +3,7 @@ import { seen } from "./text.js";
 
 /** @typedef {import('./proto').Hello} Hello */
 /** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
-const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions", "model"];
+const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions", "model", "effort"];
 const builtins = [...views, "new", "stop"];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
 const commandName = /^[\p{L}\p{N}_.:-]+$/u;
@@ -401,13 +401,14 @@ export function completion({ draft, form, t, context, action }) {
       if (
         args ||
         (name === "permissions" && !capable(s, "session.auto_history")) ||
+        (name === "effort" && (!capable(s, "session.guarded_update") || !capable(s, "session.effort") || !editable(s))) ||
         (name === "model" && (!capable(s, "session.guarded_update") || !capable(s, "models") || !editable(s))) ||
         (name === "mcp" && !capable(s, "mcp")) ||
         (name === "changes" && !capable(s, "undo"))
       ) {
         return open(t("cmdUnavailable"), ...(fromMenu ? [] : [literal(s)]));
       }
-      if (["new", "changes", "sessions", "model"].includes(name)) {
+      if (["new", "changes", "sessions", "model", "effort"].includes(name)) {
         if ((await action(name)) !== false && current(s)) done();
         return;
       }

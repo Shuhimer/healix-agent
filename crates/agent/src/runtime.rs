@@ -544,6 +544,7 @@ impl Runtime {
                 max_output_tokens: room.output.or(s.settings.max_output_tokens),
                 temperature: s.settings.temperature,
                 model_override: s.settings.model.clone(),
+                effort: s.settings.effort.clone(),
                 priority: s.settings.priority,
                 owner: s.id.clone(),
                 ..Default::default()

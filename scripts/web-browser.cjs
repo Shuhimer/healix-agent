@@ -395,6 +395,9 @@ async function exercise() {
     await page.locator("#take").waitFor();
     assert.ok(await promptBox.isDisabled());
     const model = page.locator("button#model"), permission = page.locator("button#permission");
+    const effort = page.locator("button#effort");
+    assert.equal(await effort.count(), 1);
+    assert.ok(await effort.isDisabled());
     assert.equal(await model.count(), 1, "The model label should open the session picker");
     assert.ok(await model.isDisabled() && await permission.isDisabled());
     await page.locator("#take").click();
@@ -415,6 +418,14 @@ async function exercise() {
     await applySetting.click();
     await until(async () => (await modelOf()) === "mock/second", "new model");
     await model.getByText("mock/second").first().waitFor();
+    await send("/effort");
+    await selectSetting.selectOption("xhigh");
+    await applySetting.click();
+    await until(async () => (await rpc("session.get", {session:demo.id})).effort === "xhigh", "session effort");
+    await effort.click();
+    await selectSetting.selectOption("default");
+    await applySetting.click();
+    await until(async () => (await rpc("session.get", {session:demo.id})).effort === null, "default effort");
     await permission.click();
     await selectSetting.selectOption("read_only");
     await applySetting.click();

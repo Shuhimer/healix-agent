@@ -6,6 +6,7 @@ function snapshot(row) {
   return {
     model: row.model,
     permission: row.permission,
+    ...(row.effort !== undefined ? { effort: row.effort } : {}),
     accept_edits: row.accept_edits,
     planning: row.planning,
     auto_approve: !!row.auto_approve,
@@ -24,11 +25,15 @@ export function settings({ $, t, context, review, saved, notice }) {
   let ticket;
   const capable = (s, name) => s.hello?.capabilities.includes(name);
   const available = (s, field) => s.canEdit && s.row?.kind === "chat" &&
-    capable(s, "session.guarded_update") && (field !== "model" || capable(s, "models"));
-  const label = (field) => t(field === "model" ? "cmdModel" : "settingMode");
-  const value = (field, row) => field === "model" ? row.model : mode(row);
-  const display = (field, v) => field === "model" ? seen(v) || t("cmdModel") : t("mode_" + v);
+    capable(s, "session.guarded_update") && (field !== "effort" || capable(s, "session.effort")) && (field !== "model" || capable(s, "models"));
+  const label = (field) => t({model: "cmdModel", permission: "settingMode", effort: "settingEffort"}[field]);
+  const value = (field, row) => field === "effort" ? row.effort || "default" : field === "model" ? row.model : mode(row);
+  function display(field, v) {
+    if (field === "effort") return v === "default" ? t("effortDefault") : seen(v);
+    return field === "model" ? seen(v) || t("cmdModel") : t("mode_" + v);
+  }
   const payload = (field, v) => {
+    if (field === "effort") return { effort: v };
     if (field === "model") return { model: v };
     if (v === "plan") return { planning: true };
     return { permission: v === "accept_edits" ? "interactive" : v, accept_edits: v === "accept_edits" };
@@ -46,11 +51,15 @@ export function settings({ $, t, context, review, saved, notice }) {
   function sync() {
     const s = context();
     if (ticket && !current(ticket, s)) close();
-    for (const field of ["model", "permission"]) {
+    for (const field of ["model", "effort", "permission"]) {
       const b = $(field);
       b.disabled = !available(s, field);
       const name = s.row ? display(field, value(field, s.row)) : label(field);
-      b.firstElementChild.textContent = name;
+      if (field === "effort") {
+        b.hidden = !capable(s, "session.effort");
+        const initial = s.row?.effort_default;
+        b.firstElementChild.textContent = s.row?.effort || initial || label(field);
+      } else b.firstElementChild.textContent = name;
       b.title = label(field) + " · " + name + (b.disabled ? " · " + t("settingUnavailable") : "");
       b.setAttribute("aria-label", b.title);
     }
@@ -60,6 +69,11 @@ export function settings({ $, t, context, review, saved, notice }) {
     if (!current(key)) return;
     const next = select.value;
     apply.disabled = !key.choices.has(next) || next === key.before;
+    if (key.field === "effort") {
+      const initial = context().row.effort_default;
+      $("settingHint").textContent = initial ? t("effortHint") + " · " + t("effortDefault") + " " + seen(initial) : t("effortDormant");
+      return;
+    }
     $("settingHint").textContent = key.field === "model"
       ? (next || t("settingNoModels")) : t("hint_" + next);
   }
@@ -93,6 +107,8 @@ export function settings({ $, t, context, review, saved, notice }) {
           if (typeof model === "string" && model && seen(model) === model && !/[\r\n\t]/u.test(model))
             key.choices.add(model);
         }
+      } else if (field === "effort") {
+        for (const level of ["default", "low", "medium", "high", "xhigh"]) key.choices.add(level);
       } else {
         key.choices.add("interactive");
         if (capable(s, "accept_edits")) key.choices.add("accept_edits");
@@ -140,6 +156,7 @@ export function settings({ $, t, context, review, saved, notice }) {
       notice(e.refused ? t("settingRefused") : t("unknown"));
     }
   };
+  $("effort").onclick = () => open("effort");
   $("model").onclick = () => open("model");
   $("permission").onclick = () => open("permission");
   return { sync, close, open };

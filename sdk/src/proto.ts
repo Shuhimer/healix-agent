@@ -93,6 +93,7 @@ export interface CreateSession {
   kind?: string;
   incident?: string | null;
   model?: string | null;
+  effort?: string | null;
   temperature?: number | null;
   max_output_tokens?: number | null;
   instructions?: string | null;
@@ -127,6 +128,7 @@ export interface Submit {
   max_attempts?: number | null;
   notify?: boolean | null;
   model?: string | null;
+  effort?: string | null;
   max_steps?: number | null;
   join?: boolean;
   images?: Array<SentImage>;

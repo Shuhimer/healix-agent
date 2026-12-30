@@ -816,6 +816,13 @@ async fn guarded_settings_require_a_live_controller_and_a_current_choice() {
     let before = &row["session"];
     let expected = json!({"model":before["model"],"permission":before["permission"],"accept_edits":before["accept_edits"],
         "planning":before["planning"],"auto_approve":false});
+    let mut effort = json!({"session":sid,"effort":"medium","expected_mode":expected});
+    assert!(a.act_now("session.update", effort.clone()).await.is_err());
+    effort["expected_mode"]["effort"] = Value::Null;
+    assert!(b.act_now("session.update", effort.clone()).await.is_err());
+    assert_eq!(act(&a, "session.update", effort.clone()).await["effort"], "medium");
+    effort["effort"] = json!("low");
+    assert!(a.act_now("session.update", effort).await.is_err());
     let mut change = json!({"session":sid,"permission":"read_only","accept_edits":false,"expected_mode":expected});
     assert!(b.act_now("session.update", change.clone()).await.is_err());
     for (key, value) in [

@@ -2834,3 +2834,8 @@
 "effort.keys" = "↑↓ select · Enter apply · Esc cancel"
 "effort.about" = "Applies to supported models on the next turn. Default uses your configured level or medium."
 "provider.effort_lowered" = "The model rejected {from} effort. Trying {to} for this request."
+"browser.cmd_effort" = "Choose reasoning effort"
+"browser.settingEffort" = "Effort"
+"browser.effortDefault" = "Default"
+"browser.effortHint" = "Higher levels can cost more and take longer."
+"browser.effortDormant" = "This model does not advertise effort. Your choice will apply on supported models."
