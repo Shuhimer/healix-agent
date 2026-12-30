@@ -61,12 +61,12 @@ impl Row {
     fn header(&self, lang: Lang) -> String {
         let mut s = format!("{} · {}", self.title, lang.t(&format!("activity.{}", self.status)));
         if self.status == "running" || self.status == "approval" {
-            s += &format!(" · {}s", self.start.elapsed().as_secs());
+            s += &format!(" · ({}s)", self.start.elapsed().as_secs());
             if let Some(b) = self.bytes {
                 s += &format!(" · {b} B");
             }
             if let Some(last) = self.last {
-                s += &format!(" · {} {}s", lang.t("activity.silent"), last.elapsed().as_secs());
+                s += &format!(" · {} ({}s)", lang.t("activity.silent"), last.elapsed().as_secs());
             }
         }
         s.replace(['\r', '\n'], " ")
