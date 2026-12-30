@@ -1143,3 +1143,25 @@ fn unattended_work_has_the_same_limit_for_rules() {
     assert_eq!(decide(ws), Decision::Allow);
     assert!(matches!(decide(elsewhere.path()), Decision::Ask { .. }));
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_bash_preserves_the_program_boundary() {
+    if healix_platform::Shell::select("bash").is_err() {
+        return;
+    }
+    let e = env(|_| {});
+    let pair = |line: &str, vars: Value| {
+        let exec = json!({"program":"bash","args":["-c",line],"cwd":".","env":vars});
+        let shell = json!({"shell":"bash","command":line,"cwd":".","env":vars});
+        (e.decide("exec", exec), e.decide("shell", shell))
+    };
+    assert_eq!(pair("ls | wc -l", json!({})), (Asks, Runs));
+    assert_eq!(pair("ls | wc -l", json!({"X":"1"})), (Asks, Asks));
+    for cmd in ["cargo test", "cargo build", "ls > out", "bash -c 'ls | wc -l'"] {
+        let (a, b) = pair(cmd, json!({}));
+        assert_ne!(a, Runs, "{cmd}");
+        assert_ne!(b, Runs, "{cmd}");
+    }
+    assert_eq!(pair("rm -rf /", json!({})), (Refused, Refused));
+}

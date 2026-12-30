@@ -485,6 +485,7 @@ pub(crate) async fn compact_for(
 ) -> Result<Option<(usize, usize)>> {
     let info = rt.sessions.get(&s.id)?;
     let mut msgs = rt.sessions.active(&s.id)?;
+    s.restore_replay(&mut msgs);
     let model = s.settings.model.as_deref();
     if !rt.router.capabilities(model, task).is_ok_and(|c| c.images) {
         // They are not sent to this model and take no room.
