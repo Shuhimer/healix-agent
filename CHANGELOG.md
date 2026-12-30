@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Check local sandbox support separately from the current workspace with
+  `healix doctor --for sandbox`. It fails if commands would run unprotected.
 - See active tools and the number of edited files in chat and the dashboard.
   Check the session cost with `/session`. The terminal shows provider retry
   delays and warns when a result has not reached the database.
