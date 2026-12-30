@@ -1577,6 +1577,10 @@ async fn explicit_denial_binds_the_task_and_never_grants() {
                 assert!(c.l.act("approval.resolve", invalid).await.is_err());
             }
         }
+        act(&outsider, "session.control", json!({"session": c.sid, "takeover": true})).await;
+        assert!(c.l.act("approval.resolve", p.clone()).await.is_err());
+        assert_eq!(c.pending().await.len(), 1);
+        act(&c.l, "session.control", json!({"session": c.sid, "takeover": true})).await;
         let resolved = act(&c.l, "approval.resolve", p.clone()).await;
         assert_eq!(resolved["status"], "denied");
         assert!(!resolved.to_string().contains("secret_for_test"));

@@ -143,7 +143,7 @@ impl Server {
         };
         // A pending id can be reused for another turn. Check the current
         // binding in the same transaction that records the refusal.
-        self.rt.db.tx(|c| {
+        let (running, connections, leases) = self.rt.db.tx(|c| {
             let changed = c.execute(
                 "UPDATE approvals SET context=json_set(context,'$.denial_reason',?1,'$.stop_task',?2)
                  WHERE id=?3 AND status='pending' AND json_extract(context,'$.caller.task')=?4
@@ -153,11 +153,28 @@ impl Server {
             if changed != 1 || !healix_storage::decide_in(c, id, "denied", &conn.user)? {
                 bail!(Said::new("e.this_request_is_no_longer_pending"));
             }
-            Ok(())
+            // Do not wait for a mutex while owning the database writer:
+            // recording a task's end takes those locks in the opposite order.
+            // Revalidate after all queries and retain the guards through
+            // commit and cancellation. A conflict rolls both writes back.
+            let stale = || Said::new("e.busy_task_changed");
+            let running = self.running.try_lock().map_err(|_| stale())?;
+            let connections = self.conns.try_lock().map_err(|_| stale())?;
+            let leases = self.leases.try_lock().map_err(|_| stale())?;
+            if connections.get(&conn.no).and_then(|c| c.attached.get(session)) != Some(&AttachMode::Interactive)
+                || !leases
+                    .get(session)
+                    .is_some_and(|l| l.client == conn.client && l.user == conn.user && l.gone_since.is_none())
+                || !running.get(session).is_some_and(|r| r.task == task && !r.cancel.is_cancelled())
+            {
+                bail!(stale());
+            }
+            Ok((running, connections, leases))
         })?;
         if stop {
-            self.interrupt_session(session, &conn.user, Some(task));
+            running[session].interrupt(crate::tasks::Stop::Operator(conn.user.clone()));
         }
+        drop((running, connections, leases));
         self.resolved_approval(id)
     }
 
