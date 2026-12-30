@@ -1,5 +1,5 @@
 //! A local, deliberate choice for the attached session. The daemon binds each
-//! preview to its controller and options. Never print or remember its token.
+//! preview to its controller and options. Never print or persist its token.
 use super::choice::Arm;
 use super::list::{List, Shown};
 use super::{Chat, Item, Menu, place};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 pub(super) enum Action {
     Inspect,
+    Prepare,
     Review,
     Cycle,
     Off,
@@ -19,6 +20,17 @@ pub(super) enum Action {
 }
 
 pub(super) const METHOD: &str = "session.auto_approve";
+
+// A single in-memory challenge, never renewed on activation.
+pub(super) struct Prepared {
+    request: Value,
+    since: std::time::Instant,
+}
+impl Prepared {
+    pub(super) fn expired(&self) -> bool {
+        self.since.elapsed().as_secs() >= 120
+    }
+}
 
 #[derive(Default)]
 struct Options {
@@ -76,7 +88,23 @@ impl Chat<'_> {
     }
 
     pub(super) fn auto_badge(&self, active: &Value) -> String {
-        self.app.lang.tf("auto.badge", &[("uses", &active["uses"].as_u64().unwrap_or(0).to_string())])
+        let mut badge = self.app.lang.tf("auto.badge", &[("uses", &active["uses"].as_u64().unwrap_or(0).to_string())]);
+        if active["cargo"] == true {
+            badge.push_str(" Cargo");
+        }
+        if active["node"] == true {
+            badge.push_str(" npm");
+        }
+        if active["reject"] == true {
+            badge.push_str(&format!(" {}", self.t("auto.strict")));
+        }
+        if active["minutes"].as_u64().unwrap_or_default() > 0
+            && let Some(s) = active["remaining_secs"].as_u64()
+        {
+            let s = s.saturating_sub(self.scope_observed.elapsed().as_secs());
+            badge.push_str(&format!(" {}", self.app.lang.tf("auto.remaining", &[("s", &s.to_string())])));
+        }
+        badge
     }
 
     // Visibility only. The server validates the live controller, workspace
@@ -106,7 +134,11 @@ impl Chat<'_> {
             return;
         };
         let item = Item { insert: format!("/permissions {option}"), detail: self.t(label), run: true };
-        self.menu = Menu::new(String::new(), vec![item]);
+        let mut items = vec![item];
+        if option == "auto-approve" && self.info["accept_edits"] == true && self.can("session.auto_shortcut") {
+            items.push(Item { insert: "/permissions shortcut".into(), detail: self.t("auto.prepare"), run: true });
+        }
+        self.menu = Menu::new(String::new(), items);
     }
 
     pub(super) async fn auto_action(&mut self, keys: &mut Input, action: Action) {
@@ -121,6 +153,9 @@ impl Chat<'_> {
             self.print(yellow(&self.t("chat.need_control")));
             return;
         }
+        if !matches!(action, Action::Cycle | Action::Inspect) {
+            self.shortcut = None;
+        }
         let r = match action {
             Action::Inspect => {
                 let method = if self.can("session.auto_history") { "session.auto_history" } else { "session.get" };
@@ -132,7 +167,26 @@ impl Chat<'_> {
                 .await
                 .map(Some)
                 .map_err(Into::into),
-            Action::Review | Action::Cycle => self.review_auto(keys, matches!(action, Action::Cycle)).await,
+            Action::Prepare
+                if !self.can("session.auto_shortcut")
+                    || !self.may_review_auto()
+                    || self.info["accept_edits"] != true
+                    || self.info["auto_approve"].is_object() =>
+            {
+                self.print(yellow(&self.t("auto.prepare_requires")));
+                return;
+            }
+            Action::Cycle if self.shortcut.is_some() => {
+                let Some(prepared) = self.shortcut.take() else { return };
+                if prepared.expired() || prepared.request["session"] != self.id {
+                    self.print(yellow(&self.t("auto.stale")));
+                    return;
+                }
+                self.link.act_now(METHOD, prepared.request).await.map(Some).map_err(Into::into)
+            }
+            Action::Review | Action::Cycle | Action::Prepare => {
+                self.review_auto(keys, matches!(action, Action::Cycle), matches!(action, Action::Prepare)).await
+            }
         };
         match r {
             Ok(Some(v)) => {
@@ -140,6 +194,7 @@ impl Chat<'_> {
                 if v["session_seq"].is_number() {
                     self.refresh_session(&v, None);
                 } else {
+                    self.scope_observed = std::time::Instant::now();
                     self.info["auto_approve"] = v["auto_approve"].clone();
                 }
                 if matches!(action, Action::Inspect) {
@@ -156,15 +211,19 @@ impl Chat<'_> {
                     }
                 }
             }
+            Ok(None) if self.shortcut.is_some() && matches!(action, Action::Prepare) => {
+                self.print(dim(&self.t("auto.prepared")))
+            }
             Ok(None) => self.print(dim(&self.t("auto.cancelled"))),
             Err(e) => self.print(red(&identity(&view::error(&e)))),
         }
     }
 
-    async fn review_auto(&mut self, keys: &mut Input, cycle: bool) -> Result<Option<Value>> {
+    async fn review_auto(&mut self, keys: &mut Input, cycle: bool, prepare: bool) -> Result<Option<Value>> {
         let mut options = Options::default();
 
         'preview: loop {
+            let since = std::time::Instant::now();
             let mut p = options.params(&self.id, "preview");
             let v = match self.link.act_now(METHOD, p.clone()).await {
                 Ok(v) => v,
@@ -218,20 +277,26 @@ impl Chat<'_> {
             if node {
                 hints.push("n Node".to_owned());
             }
-            hints.push(self.t("auto.keys"));
+            hints.push(self.t(if prepare { "auto.prepare_keys" } else { "auto.keys" }));
             let hints = hints.join(" · ");
             let mut at = 0;
             let mut arm = Arm::default();
             let mut state = self.link.watch_state();
             loop {
                 let entry = |i: usize, width: usize| {
-                    let label = self.t(if i == 0 { "auto.cancel" } else { "auto.enable" });
+                    let label = self.t(if i == 0 {
+                        "auto.cancel"
+                    } else if prepare {
+                        "auto.prepare"
+                    } else {
+                        "auto.enable"
+                    });
                     let s = text::fit(&label, width.saturating_sub(2));
                     vec![if i == at { cyan(&format!("› {s}")) } else { format!("  {s}") }]
                 };
                 list.draw(&Shown {
                     about: &about,
-                    title: &self.t("auto.review"),
+                    title: &self.t(if prepare { "auto.prepare" } else { "auto.review" }),
                     count: 2,
                     at,
                     entry: &entry,
@@ -273,6 +338,10 @@ impl Chat<'_> {
                     KeyCode::Enter if arm.meant(None) && self.link.state().is_live() => {
                         p["action"] = json!("enable");
                         p["token"] = v["token"].clone();
+                        if prepare {
+                            self.shortcut = Some(Prepared { request: p, since });
+                            return Ok(None);
+                        }
                         return Ok(Some(self.link.act_now(METHOD, p).await?));
                     }
                     KeyCode::Char('c') if cargo => {
@@ -283,7 +352,14 @@ impl Chat<'_> {
                         options.node = !options.node;
                         continue 'preview;
                     }
-                    KeyCode::Char('t') => {
+                    KeyCode::Char(ch @ ('d' | 'f')) if k.modifiers.is_empty() => {
+                        options.cargo = cargo;
+                        options.node = node;
+                        options.minutes = 0;
+                        options.reject = ch == 'f';
+                        continue 'preview;
+                    }
+                    KeyCode::Char('t') if !prepare => {
                         options.minutes = match options.minutes {
                             0 => 30,
                             30 => 60,

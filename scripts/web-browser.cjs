@@ -463,6 +463,16 @@ async function exercise() {
     assert.ok(!(await rpc("session.get", { session: demo.id })).auto_approve);
     await auto.click();
     await review.locator("[data-confirm]:enabled").waitFor();
+    assert.equal(await review.locator("#autoStrict").count(), 1);
+    await review.locator("#autoStrict").click();
+    assert.ok(await review.locator("#reject").isChecked());
+    for (const id of ["cargo", "node"]) {
+      const box = review.locator("#" + id);
+      assert.equal(await box.isChecked(), await box.isEnabled());
+    }
+    assert.ok(!(await rpc("session.get", { session: demo.id })).auto_approve);
+    await review.locator("#autoFilesOnly").click();
+    for (const id of ["cargo", "node", "reject"]) assert.ok(!(await review.locator("#" + id).isChecked()));
     await rpc("session.control", { session: demo.id, takeover: true });
     await page.locator("#take").waitFor();
     assert.ok(!(await review.isVisible()));

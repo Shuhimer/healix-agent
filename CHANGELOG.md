@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Prepare one Shift+Tab approval with `/permissions shortcut`. Select
+  isolated checks or refuse other prompts in chat and the browser.
+  Starting work invalidates unused approval previews.
+
 - Inspect commands, child runs and public reasoning summaries from chat
   and the browser. Stop individual supported runs with current control.
 - Choose a terminal theme, status title and optional focus alerts.

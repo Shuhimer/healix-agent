@@ -908,3 +908,20 @@ async fn a_mode_reply_identifies_the_session_event_it_emitted() {
     assert_eq!(healix_core::redact::redact_json(&reply), event.payload);
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn admitting_work_invalidates_an_unused_approval_preview() {
+    let h = Host::new(json!([{"when":"before","text":"done"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let owner = link(&s, "owner", Role::Operator).await;
+    let sid = id(&act(&owner, "session.create", json!({"cwd":h.a()})).await);
+    get(&owner, "session.attach", json!({"session":sid,"mode":"interactive"})).await;
+    let method = "session.auto_approve";
+    let preview = act(&owner, method, json!({"session":sid,"action":"preview"})).await;
+    let task = act(&owner, "task.submit", json!({"session":sid,"prompt":"before"})).await;
+    until(&owner, &id(&task), &["completed"]).await;
+    let p = json!({"session":sid,"action":"enable","token":preview["token"],"cargo":false,"node":false,"minutes":0,"reject":true});
+    assert!(owner.act(method, p).await.is_err());
+    assert!(get(&owner, "session.get", json!({"session":sid})).await["auto_approve"].is_null());
+    s.shutdown().await;
+}

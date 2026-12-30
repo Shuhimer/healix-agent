@@ -3662,5 +3662,40 @@
     "evidence": [
       "A simulated stale controller, a mismatched run and a mixed-pipe replay exercise the boundaries."
     ]
+  },
+  {
+    "id": "A-70",
+    "title": "Prepare a one-use approval shortcut",
+    "description": "Separate the choice of eligible checks from actual activation.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-69"
+    ],
+    "acceptance": [
+      "Keep the default file scope and exact command checks",
+      "Reject a preview from before another task",
+      "Presets never grant approval by themselves"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/startup.rs::prepared_shortcut_is_not_consent_and_applies_once",
+      "crates/server/tests/sessions.rs::admitting_work_invalidates_an_unused_approval_preview"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/rpc/auto.rs",
+      "crates/app/src/chat/auto.rs",
+      "web/app.js"
+    ],
+    "limitations": [
+      "No command presets without a supported isolated workspace."
+    ],
+    "evidence": [
+      "The server test reproduced activation after intervening work. The terminal and browser tests require a separate activation."
+    ]
   }
 ]
