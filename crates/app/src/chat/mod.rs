@@ -1,5 +1,6 @@
 //! Interactive client of one session.
 
+mod activity;
 mod auto;
 mod choice;
 mod complete;
@@ -57,6 +58,8 @@ pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick,
 const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
+    ActivityLog(String, Value),
+    Snapshot(u64, Value),
     HistoryWarning,
     Rule(String),
     Print(String),
@@ -179,6 +182,7 @@ struct Chat<'a> {
     /// Servers of the project as they were shown, by name.
     proposed: Proposed,
     bar: StatusLine,
+    activity: activity::Activity,
     steps: steps::Steps,
 }
 
@@ -296,6 +300,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         shells: 0,
         proposed: Default::default(),
         bar: StatusLine::new(app),
+        activity: Default::default(),
         steps: Default::default(),
         id: id.clone(),
     };
@@ -328,6 +333,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             c.replay(&e, shown);
         }
     }
+    for a in snap["agents"].as_array().into_iter().flatten() {
+        c.activity.agent(a, &id, &c.link.hello().server_id);
+    }
+    c.snapshot_activity();
     c.show_open_plan(&snap["events"]);
     if snap["tasks"].as_array().is_none_or(|t| t.iter().all(|t| !t["finished_at"].is_null())) {
         c.seen.calls.clear();
@@ -347,7 +356,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut version = crate::update::found();
     let mut quit = std::pin::pin!(healix_platform::sys::shutdown_signal());
-    let outcome = loop {
+    let outcome = 'chat: loop {
         if let Some(action) = c.auto_request.take() {
             c.auto_action(&mut keys, action).await;
         }
@@ -361,7 +370,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         let width = usize::from(w.max(20)) - 1;
         c.set_width(width);
         c.editor.width = width;
-        if settle.is_quiet(size, Instant::now()) {
+        if c.activity.window.is_some() {
+            if let Some(a) = c.arm() {
+                a.hidden();
+            }
+            c.draw_activity(size)?;
+        } else if settle.is_quiet(size, Instant::now()) {
             let (text, over) = c.output(w, std::mem::take(&mut settle.other));
             let status = c.status();
             let partial = c.above(width, h.into());
@@ -415,6 +429,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         tokio::select! {
             k = keys.next() => match k {
                 Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => {
+                    if c.activity.window.is_some(){c.inspector_key(k);continue;}
                     // Whether the key was there before anybody waited for it.
                     let (waited, from) = (asked.elapsed() < Duration::from_millis(1), c.editor.pos);
                     c.keys_shown = k.code == KeyCode::Char('?') && c.editor.buf.is_empty() && !c.choosing()
@@ -431,6 +446,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     c.last_text = c.last_key.filter(|_| k.code != KeyCode::Enter);
                 }
                 Some(Ok(Term::Paste(s))) => {
+                    if c.activity.window.is_some(){continue;}
                     c.pictures.send = false;
                     if c.choosing() && (!c.approvals.is_empty() || c.offer.is_some()) {
                         c.keep(&s);
@@ -451,14 +467,20 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         c.seq = c.seq.max(e.seq);
                         c.event(&e);
                         // Draw a burst once.
-                        while let Ok(Feed::Event(e)) = feed.try_recv() {
+                        while let Ok(next) = feed.try_recv() {
+                            let e=match next{
+                                Feed::Event(e)=>e,
+                                Feed::Resumed=>{c.look_again();c.snapshot_activity();break;}
+                                Feed::Interrupted(_)=>{c.activity.interrupted();break;}
+                                Feed::Ended(m)=>break 'chat Outcome::Ended(m),
+                            };
                             c.seq = c.seq.max(e.seq);
                             c.event(&e);
                             if c.finished.len() > 200 { break; }
                         }
                     }
-                    Some(Feed::Interrupted(_)) => {}
-                    Some(Feed::Resumed) => c.look_again(),
+                    Some(Feed::Interrupted(_)) => c.activity.interrupted(),
+                    Some(Feed::Resumed) => {c.look_again();c.snapshot_activity();},
                     Some(Feed::Ended(m)) => break Outcome::Ended(m),
                     None => break Outcome::Ended(view::t("chat.connection_closed")),
                 }
@@ -467,6 +489,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
             }
             m = rx.recv() => match m {
+                Some(Msg::ActivityLog(id,v))=>c.show_log(id,v),
+                Some(Msg::Snapshot(g,v))=>c.snapshot(g,v),
                 Some(Msg::Control(refusal)) => {
                     // After `/release-control` the answer is of no use any more.
                     if refusal.is_none() && c.asking > 0 {
@@ -540,6 +564,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     c.print(m);
                     for n in c.link.take_notices() { c.print(yellow(&n)); }
                 }
+                if !s.is_live(){ c.activity.interrupted(); } else if !c.link_state.is_live(){ c.snapshot_activity(); }
                 c.link_state = s;
             }
             Ok(()) = version.changed() => {
@@ -552,11 +577,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 c.run_program();
             }
             () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()), if settle.due().is_some() => {}
-            _ = tick.tick(), if c.running.is_some() || !c.link_state.is_live() => {}
+            _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some() || !c.link_state.is_live() => {}
             // The terminal was closed or the program was asked to end.
             _ = &mut quit => break Outcome::Exit,
         }
     };
+    c.activity.window = None;
     let size = size();
     let (text, over) = c.output(size.0, settle.other);
     screen.paint(text.as_deref(), None, size, over)?;
@@ -647,8 +673,10 @@ impl Chat<'_> {
         }
         let mut out = vec![];
         if !self.partial.is_empty() {
-            out.push(self.md.unfinished(&self.partial));
+            let start = text::floor_boundary(&self.partial, self.partial.len().saturating_sub(16384));
+            out.push(self.md.unfinished(&self.partial[start..]));
         }
+        out.extend(self.activity.live(self.app.lang, if height < 20 { 1 } else { 5 }, width));
         let calls = &self.seen.calls;
         if !calls.is_empty() {
             if !self.blank || !out.is_empty() {
@@ -1039,7 +1067,11 @@ impl Chat<'_> {
         if k.modifiers == KeyModifiers::CONTROL && self.asking_switch.is_none() {
             match k.code {
                 KeyCode::Char('o') => {
-                    self.expand();
+                    if self.approvals.is_empty() {
+                        self.inspect(0, "");
+                    } else {
+                        self.expand();
+                    }
                     return None;
                 }
                 KeyCode::Char('t') => {
@@ -1531,6 +1563,11 @@ impl Chat<'_> {
         }
         let note = self.t(if join { "chat.will_join" } else { "chat.was_queued" });
         let busy = self.running.is_some();
+        if busy {
+            let excerpt =
+                text::fit(&view::clean(&healix_core::redact::redact(original.trim())).replace(['\n', '\r'], " "), 80);
+            let _ = self.tx.send(Msg::Print(dim(&format!("{} · {excerpt}", self.t("activity.sending")))));
+        }
         let (link, tx, delivery) = (self.link.clone(), self.tx.clone(), self.submission(original));
         tokio::spawn(async move {
             if let Some(v) = delivery.deliver(&link, p).await
@@ -1560,7 +1597,10 @@ impl Chat<'_> {
         }
         let (link, tx) = (self.link.clone(), self.tx.clone());
         let p = json!({"session": self.id, "name": name, "arguments": args});
-        let unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
+        let mut unknown = self.app.lang.tf("chat.unknown_command", &[("command", name)]);
+        if let Some(hint) = slash::suggest(name) {
+            unknown += &format!(" · {} /{hint}", self.t("activity.try"));
+        }
         let known = self.commands.iter().any(|c| c.0 == name);
         let given = self.given();
         let original = format!("/{name} {args}").trim_end().to_owned();

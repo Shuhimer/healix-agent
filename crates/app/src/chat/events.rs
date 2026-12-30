@@ -21,6 +21,7 @@ impl Chat<'_> {
     }
 
     pub(super) fn replay(&mut self, e: &healix_client::Event, shown: i64) {
+        self.observe(e);
         match e.kind.as_str() {
             // These are shown again from the current state if still open.
             "approval.requested" | "grants.proposed" | "usage" | "message.delta" => {}
@@ -89,7 +90,17 @@ impl Chat<'_> {
         }
     }
 
+    fn observe(&mut self, e: &healix_client::Event) {
+        if e.kind.starts_with("agent.")
+            || e.kind.starts_with("command.")
+            || e.kind.starts_with("thinking.")
+            || matches!(e.kind.as_str(), "tool.started" | "tool.completed" | "tool.failed" | "shell.completed")
+        {
+            self.activity.event(e, &self.link.hello().server_id, self.app.lang);
+        }
+    }
     pub(super) fn event(&mut self, e: &healix_client::Event) {
+        self.observe(e);
         let p = &e.payload;
         let id = p["id"].as_str().unwrap_or("");
         match e.kind.as_str() {
@@ -99,10 +110,14 @@ impl Chat<'_> {
                     self.gap();
                 }
                 self.streamed.push_str(&t);
-                self.partial.push_str(&t);
-                while let Some(i) = self.partial.find('\n') {
-                    let l: String = self.partial.drain(..=i).collect();
-                    self.answer_line(l.trim_end_matches('\n'));
+                for part in t.split_inclusive('\n') {
+                    if let Some(line) = part.strip_suffix('\n') {
+                        self.partial.push_str(line);
+                        let line = std::mem::take(&mut self.partial);
+                        self.answer_line(&line);
+                    } else {
+                        self.partial.push_str(part);
+                    }
                 }
                 return;
             }
@@ -138,6 +153,17 @@ impl Chat<'_> {
                 if p["conversation"] == true {
                     // Not known before the next request.
                     self.info["context_tokens"] = Value::Null;
+                }
+                return;
+            }
+            "thinking.started" => {
+                self.info["activity"] = "thinking".into();
+                return;
+            }
+            "thinking.completed" => {
+                self.info["activity"] = "waiting_for_model".into();
+                if let Some(ms) = p["elapsed_ms"].as_u64() {
+                    self.print(dim(&format!("{} · {ms}ms · Ctrl+O", self.t("activity.thought"))));
                 }
                 return;
             }
@@ -225,7 +251,9 @@ impl Chat<'_> {
                     matches!(p["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"));
                 match (&self.running, active) {
                     (None, true) => self.running = Some((id.into(), Instant::now())),
-                    (Some((r, _)), false) if r == id => {
+                    (Some((r, since)), false) if r == id => {
+                        let elapsed = since.elapsed();
+                        self.activity.ended(id);
                         self.running = None;
                         self.question = None;
                         if !self.partial.is_empty() {
@@ -239,6 +267,16 @@ impl Chat<'_> {
                         }
                         self.streamed.clear();
                         self.end_steps(p["state"] == "completed");
+                        if p["state"] == "completed" {
+                            let mut summary = format!("─ {}", view::secs(elapsed.as_secs() as i64));
+                            if let Some(n) = self.activity.count(id) {
+                                summary += &format!(" · {} {n}", self.t("activity.tools"));
+                            }
+                            if let Some(n) = self.info["changed_files"].as_u64().filter(|n| *n > 0) {
+                                summary += &format!(" · {} {n}", self.t("activity.changes"));
+                            }
+                            self.print(dim(&summary));
+                        }
                         self.cancelling = None;
                         if self.approvals.is_empty() {
                             self.unstash();

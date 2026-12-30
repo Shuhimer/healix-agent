@@ -846,6 +846,9 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             let (s, t) = cell("risk");
             add("risk", s, t);
             add("session", cell("session").0, Tone::Plain);
+            if v["agent_role"].is_string() {
+                add("agent", format!("{} · {}", raw("agent_role"), raw("agent_id")), Tone::Strong);
+            }
             add("tool", raw("tool"), Tone::Plain);
             add("reason", ui.lang.reason(&raw("reason")), Tone::Plain);
             add("agent_says", clean(str(&v["context"], "why")), Tone::Plain);
@@ -1296,6 +1299,9 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
         if c["privileged"] == true { Tone::Bad } else { Tone::Plain },
     );
     add("tool", s(v, "tool"), Tone::Plain);
+    if v["agent_role"].is_string() {
+        add("agent", format!("{} · {}", s(v, "agent_role"), s(v, "agent_id")), Tone::Strong);
+    }
     add("operation", s(c, "summary"), Tone::Strong);
     add("risk", s(v, "risk"), rows::cell(h, Kind::Approval, v, "risk").1);
     for k in ["reason", "impact", "validation", "rollback", "kubernetes_context"] {

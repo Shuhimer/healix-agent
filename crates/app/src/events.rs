@@ -65,6 +65,9 @@ impl Printer {
         self.source(e).map(|s| s.at(width))
     }
     /// The latest result that is shown shortened, then the one before.
+    pub fn has_more(&self) -> bool {
+        self.full.iter().any(|f| f.shortened(self.width))
+    }
     pub fn expand(&mut self) -> Option<String> {
         while let Some(f) = self.full.pop() {
             if f.shortened(self.width) {

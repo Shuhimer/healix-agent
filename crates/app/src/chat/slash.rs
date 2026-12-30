@@ -52,6 +52,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/foreground [TASK]", "chat.help.foreground"),
     ("/cancel", "chat.help.cancel"),
     ("/pause", "chat.help.pause"),
+    ("/activity", "chat.help.activity"),
     ("/jobs", "chat.help.jobs"),
     ("/logs TASK", "chat.help.logs"),
     ("/clients", "chat.help.clients"),
@@ -229,8 +230,12 @@ impl Chat<'_> {
                 self.call("session.resume", json!({"session": me}), state)
             }
             "resume" => return self.leave(Outcome::Switch(rest.into())),
+            "activity" => self.inspect(0, rest),
+            "jobs" if self.can("command.stop") && self.activity.has(2) => self.inspect(2, ""),
+            "agents" if rest.is_empty() && self.activity.has(1) => self.inspect(1, ""),
+            "agents" if rest == "definitions" => return self.slash("agents-list"),
             "jobs" => return self.slash("process list"),
-            "logs" if !rest.is_empty() => return self.slash(&format!("task logs {rest}")),
+            "logs" if !rest.is_empty() => self.activity_log(rest),
             "clients" => self.op(Op::Clients { session: Some(me) }),
             "control" => {
                 self.asking += 1;
@@ -329,7 +334,7 @@ impl Chat<'_> {
             "monitor" | "monitors" if rest.is_empty() => return self.slash("monitor list"),
             "schedule" | "schedules" if rest.is_empty() => return self.slash("schedule list"),
             "report" if rest.is_empty() => return self.slash("report list"),
-            "agents" if rest.is_empty() => {
+            "agents" | "agents-list" if rest.is_empty() => {
                 if self.need("instructions") {
                     let lang = self.app.lang;
                     self.query("agent.definitions", json!({"session": me}), move |v, _| ops::definitions(lang, v));
@@ -513,7 +518,11 @@ impl Chat<'_> {
                     return;
                 }
                 let t = if unknown {
-                    self.app.lang.tf("chat.unknown_command", &[("command", cmd)])
+                    let mut msg = self.app.lang.tf("chat.unknown_command", &[("command", cmd)]);
+                    if let Some(hint) = suggest(cmd) {
+                        msg += &format!(" · {} /{hint}", self.t("activity.try"));
+                    }
+                    msg
                 } else {
                     crate::help::refusal(&e).unwrap_or_else(|| e.to_string())
                 };
@@ -538,4 +547,36 @@ impl Chat<'_> {
             };
         });
     }
+}
+
+pub(super) fn suggest(cmd: &str) -> Option<&'static str> {
+    if cmd == "cost" {
+        return Some("usage");
+    }
+    if !cmd.is_ascii() || cmd.len() < 3 || cmd.len() > 40 {
+        return None;
+    }
+    HELP.iter().filter_map(|(name, _)| name.trim_start_matches('/').split([' ', ',']).next()).find(|name| {
+        let a = cmd.as_bytes();
+        let b = name.as_bytes();
+        if a.len().abs_diff(b.len()) > 1 {
+            return false;
+        }
+        let i = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        match a.len().cmp(&b.len()) {
+            std::cmp::Ordering::Equal => {
+                i < a.len()
+                    && (a[i + 1..] == b[i + 1..]
+                        || i + 1 < a.len() && a[i] == b[i + 1] && b[i] == a[i + 1] && a[i + 2..] == b[i + 2..])
+            }
+            std::cmp::Ordering::Greater => a[i + 1..] == b[i..],
+            std::cmp::Ordering::Less => a[i..] == b[i + 1..],
+        }
+    })
+}
+#[test]
+fn suggestions_are_not_aliases() {
+    assert_eq!(suggest("cost"), Some("usage"));
+    assert_eq!(suggest("modle"), Some("model"));
+    assert_eq!(suggest("nosuch"), None);
 }
