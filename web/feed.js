@@ -28,7 +28,7 @@ export function timeline({ t, budget, evict = () => {} }) {
     const cap = budget();
     if (records.length <= cap) return;
     for (const gone of records.splice(0, records.length - cap + 100)) {
-      if (gone.call) tools.delete(gone.call);
+      if (tools.get(gone.call) === gone) tools.delete(gone.call);
       if (gone === stream) stream = null;
       evict(gone);
     }
@@ -63,7 +63,7 @@ export function timeline({ t, budget, evict = () => {} }) {
       case "tool.output":
       case "tool.completed":
       case "tool.failed": {
-        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, text: "" });
+        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, call: p.call_id, text: "" });
         if (p.replace || p.program_output) {
           item.text = p.replace ? p.chunk : p.preview;
           delete item.pipes;
@@ -80,6 +80,7 @@ export function timeline({ t, budget, evict = () => {} }) {
         item.diff = p.diff;
         item.changed = true;
         if (item.done) tools.delete(p.call_id);
+        else if (p.call_id) tools.set(p.call_id, item);
         break;
       }
       case "shell.completed":

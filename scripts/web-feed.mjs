@@ -144,3 +144,16 @@ test("extended refusals require a matching live request and never grant permissi
     id:"a",fingerprint:"fp",decision:"deny_explain",expected_task:"t",reason:"보류"
   });
 });
+
+test("output after eviction shares one row until the final replacement", () => {
+  const a = timeline({ t: title, budget: () => 120 });
+  a.push("tool.started", { call_id: "old", tool: "shell" });
+  for (let i = 0; i < 120; i++) a.push("task.failed", {});
+  const before = a.records.length;
+  a.push("tool.output", { call_id: "old", chunk: "first" });
+  a.push("tool.output", { call_id: "old", chunk: " next" });
+  assert.equal(a.records.at(-1).text, "first next");
+  a.push("tool.completed", { call_id: "old", program_output: true, preview: "final" });
+  assert.equal(a.records.length, before + 1);
+  assert.equal(a.records.at(-1).text, "final");
+});
