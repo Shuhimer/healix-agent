@@ -3225,5 +3225,41 @@
     "evidence": [
       "Before the fix, finishing glob hid the active read, session counts and pending_save were absent, and provider notices printed the supplied raw fallback."
     ]
+  },
+  {
+    "id": "A-59",
+    "title": "Account for accepted work across daemon crashes",
+    "description": "Verify receipt identity, long runs beyond list limits and committed transcript bytes after two interrupted appends.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-48"
+    ],
+    "acceptance": [
+      "Detect duplicate, missing and misrouted work even when totals agree",
+      "Read every earlier result and export after each recovery sequence",
+      "Preserve the original memory and monitor checks"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/soak.rs::soak",
+      "crates/app/tests/soak.rs::bounded_cli_views_can_be_checked_against_the_whole_run",
+      "crates/app/tests/soak.rs::a_lost_receipt_cannot_hide_behind_an_equal_count",
+      "crates/app/tests/operations.rs::repeated_crashes_preserve_receipts_and_committed_transcript_bytes"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/tests/operations.rs",
+      "crates/app/tests/soak.rs"
+    ],
+    "limitations": [
+      "A torn append is simulated in an isolated home. No physical power loss."
+    ],
+    "evidence": [
+      "The old count check accepted two copies of one receipt and missed a lost task."
+    ]
   }
 ]
