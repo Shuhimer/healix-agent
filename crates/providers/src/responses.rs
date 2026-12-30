@@ -100,6 +100,7 @@ impl Responses {
 
 #[derive(Default)]
 struct Acc {
+    observed: bool,
     /// Finished output items by their place.
     items: Vec<(u64, Value)>,
     /// Names of the tools whose calls began.
@@ -123,7 +124,42 @@ fn failure(e: &Value) -> ProviderError {
     }
 }
 
+// See https://developers.openai.com/api/docs/guides/reasoning/#reasoning-summaries.
+// An existing opt-in is required. Never request extra work on the user's behalf.
+fn public_summaries(cfg: &healix_core::config::ProviderConfig) -> bool {
+    cfg.address().trim_end_matches('/') == "https://api.openai.com/v1"
+        && matches!(
+            cfg.extra_body.get("reasoning").and_then(|v| v["summary"].as_str()),
+            Some("auto" | "concise" | "detailed")
+        )
+}
+
 impl Acc {
+    fn signals(&self, enabled: bool, sink: Sink<'_>) {
+        let Some(end) = &self.end else { return };
+        let output = end["output"].as_array().into_iter().flatten();
+        let items = self.items.iter().map(|(_, item)| item).chain(output.filter(|_| self.items.is_empty()));
+        let reasoning = items.filter(|item| item["type"] == "reasoning");
+        if !self.observed
+            && (reasoning.clone().next().is_some()
+                || end["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0) > 0)
+        {
+            sink(StreamEvent::Thinking { seen: false });
+        }
+        if !enabled || end["status"] != "completed" {
+            return;
+        }
+        let parts = reasoning
+            .flat_map(|item| item["summary"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "summary_text")
+            .filter_map(|part| part["text"].as_str());
+        let text = parts.collect::<Vec<_>>().join("\n");
+        if !text.trim().is_empty() {
+            let safe = healix_core::redact::redact(&text);
+            sink(StreamEvent::PublicSummary(healix_core::text::truncate_middle(&safe, 16 * 1024).0));
+        }
+    }
+
     /// Of the closing response object, also of one that failed.
     fn count(&mut self, u: &Value) {
         let n = |v: &Value| v.as_u64().unwrap_or(0);
@@ -148,6 +184,7 @@ impl Acc {
                 sink(StreamEvent::ToolCall(name));
             }
             "response.output_item.added" if v["item"]["type"] == "reasoning" => {
+                self.observed = true;
                 sink(StreamEvent::Thinking { seen: true });
             }
             "response.output_item.done" => {
@@ -290,7 +327,10 @@ impl Provider for Responses {
             body.and_then(|b| acc.whole(billed::json(&b).map_err(bad)?, sink))
         };
         let usage = acc.usage;
-        let r = read.and_then(|()| acc.finish(&self.0.name, &req.model));
+        let r = read.and_then(|()| {
+            acc.signals(public_summaries(&self.0.cfg), sink);
+            acc.finish(&self.0.name, &req.model)
+        });
         if r.is_err() && usage.cost_picousd.is_some() {
             sink(StreamEvent::Billed { model: format!("{}/{}", self.0.name, req.model), usage });
         }
@@ -299,5 +339,38 @@ impl Provider for Responses {
 
     async fn models(&self) -> Result<Vec<String>, ProviderError> {
         self.0.models().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn only_the_opted_in_public_summary_is_displayed() {
+        let output = json!({"type":"reasoning","summary":[{"type":"summary_text","text":"public"},
+            {"type":"reasoning_text","text":"private"}],"encrypted_content":"sealed"});
+        let mut cfg = healix_core::config::ProviderConfig {
+            kind: healix_core::config::ProviderKind::Openai,
+            ..Default::default()
+        };
+        assert!(!public_summaries(&cfg));
+        cfg.extra_body.insert("reasoning".into(), json!({"summary":"auto"}));
+        assert!(public_summaries(&cfg));
+        cfg.base_url = "https://example.test".into();
+        assert!(!public_summaries(&cfg));
+        for enabled in [false, true] {
+            let mut acc = Acc::default();
+            acc.whole(json!({"status":"completed", "output":[output]}), &|_| {}).unwrap();
+            let got = Mutex::new(vec![]);
+            acc.signals(enabled, &|e| got.lock().unwrap().push(e));
+            let signals = got.into_inner().unwrap();
+            assert!(matches!(signals[0], StreamEvent::Thinking { seen: false }));
+            assert_eq!(signals.len(), if enabled { 2 } else { 1 });
+            if enabled {
+                assert!(matches!(&signals[1],StreamEvent::PublicSummary(t) if t=="public"));
+            }
+        }
     }
 }

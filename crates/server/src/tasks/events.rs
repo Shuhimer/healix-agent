@@ -175,6 +175,11 @@ impl Ui for HubUi {
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
     }
+    fn public_summary(&self, text: String) {
+        if let Some(s) = self.server.upgrade() {
+            s.hub.tell(&self.session, Some(&self.task), "thinking.summary", json!({"text":text}));
+        }
+    }
     fn additions(&self) -> Vec<(String, String)> {
         let Some(s) = self.server.upgrade() else { return vec![] };
         let rows = s.rt.db.rows(
@@ -233,12 +238,28 @@ impl Ui for HubUi {
                     self.emit(&s, "message.assistant", json!({"text": text}));
                 }
             }
+            AgentEvent::ThinkingStarted => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "thinking".into();
+                s.hub.tell(&self.session, Some(&self.task), "thinking.started", json!({}));
+            }
+            AgentEvent::ThinkingCompleted { elapsed_ms } => {
+                let mut payload = json!({});
+                if let Some(ms) = elapsed_ms {
+                    payload["elapsed_ms"] = json!(ms);
+                    lock(&s.activity).entry(self.session.clone()).or_default().activity = "waiting_for_model".into();
+                }
+                s.hub.tell(&self.session, Some(&self.task), "thinking.completed", payload);
+            }
+            AgentEvent::Responding => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "responding".into();
+            }
             AgentEvent::ProviderRetry { attempt, max, delay_ms } => {
                 let mut p = json!({"code":"provider_retry","attempt":attempt,"max":max,"delay_ms":delay_ms});
                 p["message"] = json!(healix_core::Lang::En.provider_retry(&p));
                 self.emit(&s, "notice", p);
             }
             AgentEvent::TextReset => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "waiting_for_model".into();
                 s.hub.drop_deltas(&self.session);
                 self.emit(&s, "message.reset", json!({}));
             }
@@ -280,6 +301,7 @@ impl Ui for HubUi {
             }
             AgentEvent::ApprovalPending { id, .. } => {
                 if let Ok(a) = s.approval(&id) {
+                    s.agent_approval(&a, true, Some(&self.task));
                     self.emit(&s, "approval.requested", a.clone());
                     // The same call again is no other request.
                     if a["context"]["known"] != true {
@@ -325,6 +347,7 @@ impl Ui for HubUi {
             }
             AgentEvent::ApprovalWithdrawn { id } => {
                 if let Ok(a) = s.approval(&id) {
+                    s.agent_approval(&a, false, Some(&self.task));
                     self.emit(&s, "approval.resolved", a);
                 }
                 self.wait(&s, "running");
