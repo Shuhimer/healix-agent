@@ -918,7 +918,7 @@ function pane(sid, summary, watch = false) {
       try {
         await link.call(method, params, true);
         if (key !== epoch) return;
-        if (a) waiting = waiting.filter((x) => x.id !== a.id);
+        if (a) waiting = waiting.filter((x) => x !== a);
         else if (q === question) question = null;
       } finally {
         sending = false;

@@ -673,7 +673,7 @@ impl Chat<'_> {
             keys = lang.t("activity.stale");
         }
         let w = self.activity.window.as_mut().unwrap();
-        w.key = key;
+        w.key = key.clone();
         if let Some(p) = request {
             w.requested = Some((key.clone(), Instant::now()));
             let (link, tx, g, k) = (self.link.clone(), self.tx.clone(), self.activity.generation, key.clone());
