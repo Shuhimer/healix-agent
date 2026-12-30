@@ -105,6 +105,10 @@ impl Server {
         a["session_name"] = json!(s.as_ref().map(|s| s.label()));
         a["server_id"] = json!(self.server_id);
         a["hostname"] = json!(self.rt.host.hostname);
+        // Older daemons and deferred requests only offer the original choices.
+        a["deny_options"] = json!(
+            a["status"] == "pending" && a["context"]["deferred"] != true && a["context"]["caller"]["task"].is_string()
+        );
         a
     }
     pub fn approvals(&self, pending: bool) -> Result<Vec<Value>> {
@@ -116,6 +120,47 @@ impl Server {
         Ok(rows.into_iter().map(|a| self.approval_json(a)).collect())
     }
 
+    /// A refusal with instructions for the active task requires control of
+    /// that task. Nothing here grants permission, including the reason.
+    fn deny_current(&self, conn: &Conn, a: &Value, p: &Value) -> Result<Value> {
+        let session = a["session"].as_str().unwrap_or_default();
+        let id = a["id"].as_str().unwrap_or_default();
+        let task = p["expected_task"].as_str().unwrap_or_default();
+        if a["deny_options"] != true || task.is_empty() || a["context"]["caller"]["task"] != task || p["nobody"] == true
+        {
+            bail!(Said::new("e.busy_task_changed"));
+        }
+        self.busy_target(conn, session, p)?;
+        let stop = p["decision"] == "deny_stop";
+        let reason = if stop {
+            String::new()
+        } else {
+            let reason = p["reason"].as_str().unwrap_or_default().trim();
+            if reason.is_empty() || reason.chars().count() > 512 || reason.contains(char::is_control) {
+                bail!(Said::new("e.invalid_denial_reason"));
+            }
+            healix_core::redact::redact(reason)
+        };
+        // A pending id can be reused for another turn. Check the current
+        // binding in the same transaction that records the refusal.
+        self.rt.db.tx(|c| {
+            let changed = c.execute(
+                "UPDATE approvals SET context=json_set(context,'$.denial_reason',?1,'$.stop_task',?2)
+                 WHERE id=?3 AND status='pending' AND json_extract(context,'$.caller.task')=?4
+                 AND COALESCE(json_extract(context,'$.deferred'),0)=0",
+                healix_storage::rusqlite::params![reason, stop, id, task],
+            )?;
+            if changed != 1 || !healix_storage::decide_in(c, id, "denied", &conn.user)? {
+                bail!(Said::new("e.this_request_is_no_longer_pending"));
+            }
+            Ok(())
+        })?;
+        if stop {
+            self.interrupt_session(session, &conn.user, Some(task));
+        }
+        self.resolved_approval(id)
+    }
+
     pub(super) fn resolve_approval(&self, conn: &Conn, p: &Value) -> Result<Value> {
         let a = self.approval(p["id"].as_str().unwrap_or(""))?;
         let id = a["id"].as_str().unwrap_or_default();
@@ -125,6 +170,9 @@ impl Server {
         }
         if a["status"] != "pending" {
             bail!(Said::new("e.this_request_is_already").with("state", a["status"].as_str().unwrap_or("closed")));
+        }
+        if matches!(p["decision"].as_str(), Some("deny_stop" | "deny_explain")) {
+            return self.deny_current(conn, &a, p);
         }
         let yes = match p["decision"].as_str() {
             Some("approve") => true,

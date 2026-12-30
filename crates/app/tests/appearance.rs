@@ -122,3 +122,27 @@ fn appearance_palettes_use_only_reported_backgrounds() {
     assert_eq!(Theme::Mono.resolved("15;0"), Theme::Mono);
     assert_eq!(Theme::Dark.resolved("0;15"), Theme::Dark);
 }
+
+#[test]
+fn denial_choices_never_approve_and_keep_the_draft() {
+    for key in ["r", "s"] {
+        let e = Env::new();
+        let t = e.tui(&[]);
+        t.wait("Ask for something");
+        t.line("메모");
+        let screen = t.wait("Approve?");
+        assert!(screen.contains("Deny and stop") && screen.contains("Deny with a reason"), "{screen}");
+        t.send("\x1b[200~untouched draft\x1b[201~");
+        t.answer(key);
+        if key == "r" {
+            t.wait("Reason for denial");
+            t.line("keep this file unchanged");
+            t.wait("keep this file unchanged");
+            t.wait("DENIED by the operator");
+        } else {
+            t.wait("cancelled by");
+        }
+        t.wait("› untouched draft");
+        assert!(!e.work().join("메모.txt").exists());
+    }
+}

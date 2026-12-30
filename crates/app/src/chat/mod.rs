@@ -376,6 +376,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 (_, None) if c.choosing() && c.offer.is_some() => {
                     c.offer.as_ref().map(|o| o.text(app.lang, width, h.into()))
                 }
+                (Some(l), None) if l.reason.is_some() => Some(dim(&c.t("chat.choice.reason_keys"))),
                 (Some(l), None) if c.choosing() => {
                     let keys = match l {
                         l if l.is_plan() => "chat.plan.keys",
@@ -389,6 +390,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 _ => Some(c.footer(width)),
             };
             let below = below.unwrap_or_default();
+            let input = c.choice.as_ref().and_then(|l| l.reason.as_ref()).unwrap_or(&c.editor);
             let steps = |room| c.steps.rows(room, app.lang);
             let bar = !c.choosing() && c.menu.is_none() && !c.keys_shown;
             screen.paint(
@@ -398,8 +400,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     steps: c.steps_shown().then_some(&steps),
                     status: &status,
                     label: &label,
-                    input: &c.editor.buf,
-                    pos: c.editor.pos,
+                    input: &input.buf,
+                    pos: input.pos,
                     below: &below,
                     keep_last: bar,
                     placeholder: if free { &placeholder } else { "" },
@@ -436,7 +438,9 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                 }
                 Some(Ok(Term::Paste(s))) => {
                     c.pictures.send = false;
-                    if c.choosing() && (!c.approvals.is_empty() || c.offer.is_some()) {
+                    if let Some(reason) = c.choice.as_mut().and_then(|l| l.reason.as_mut()) {
+                        reason.insert(&s.replace(char::is_control, " "));
+                    } else if c.choosing() && (!c.approvals.is_empty() || c.offer.is_some()) {
                         c.keep(&s);
                     } else {
                         c.paste(&s);
@@ -957,6 +961,9 @@ impl Chat<'_> {
     }
 
     fn input_label(&self) -> String {
+        if self.choice.as_ref().is_some_and(|c| c.reason.is_some()) {
+            return format!("{} ", bold(&self.t("chat.choice.reason")));
+        }
         if self.asking_switch.is_some() {
             return yellow(&self.t("chat.switch_to"));
         }
@@ -1087,6 +1094,24 @@ impl Chat<'_> {
                 KeyCode::Char('g') if self.approvals.is_empty() => return Some(Outcome::Edit(Edit::Prompt)),
                 _ => {}
             }
+        }
+        if let Some(choice) = self.choice.as_mut()
+            && let Some(reason) = &mut choice.reason
+        {
+            if !choice.sent {
+                match k.code {
+                    KeyCode::Esc => choice.reason = None,
+                    KeyCode::Enter => {
+                        self.reply(Reply::Explain);
+                    }
+                    _ => {
+                        if matches!(reason.key(k), Action::Interrupt | Action::Eof) {
+                            choice.reason = None;
+                        }
+                    }
+                }
+            }
+            return None;
         }
         if copy::is_key(&k) && self.asking_switch.is_none() {
             self.load_history();
@@ -1284,6 +1309,19 @@ impl Chat<'_> {
             return true;
         }
         let Some(c) = self.choice.as_mut().filter(|c| !c.sent) else { return true };
+        let mut reason = None;
+        if r == Reply::Explain {
+            let Some(editor) = &c.reason else {
+                c.reason = Some(Editor::default());
+                return true;
+            };
+            let text = editor.buf.trim();
+            if text.is_empty() || text.chars().count() > 512 || text.contains(char::is_control) {
+                self.print(yellow(&self.t("e.invalid_denial_reason")));
+                return true;
+            }
+            reason = Some(healix_core::redact::redact(text));
+        }
         c.sent = true;
         let (method, p) = match (&r, self.approvals.front(), &self.question) {
             (Reply::Answer(text), _, Some(q)) => {
@@ -1296,10 +1334,20 @@ impl Chat<'_> {
             // Bound to the request that was shown.
             (_, Some(a), _) => {
                 self.decided = a["id"].as_str().map(String::from);
-                let decision = if r == Reply::Deny { "deny" } else { "approve" };
-                let p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision,
+                let decision = match r {
+                    Reply::Approve | Reply::Always => "approve",
+                    Reply::Deny => "deny",
+                    Reply::DenyStop => "deny_stop",
+                    Reply::Explain => "deny_explain",
+                    _ => return true,
+                };
+                let mut p = json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision,
                     "remember": r == Reply::Always,
                     "suggest_rule": r==Reply::Approve && self.mode=="interactive" && !matches!(self.kind,Kind::Remote(_))});
+                if matches!(r, Reply::DenyStop | Reply::Explain) {
+                    p["expected_task"] = a["context"]["caller"]["task"].clone();
+                    p["reason"] = json!(reason);
+                }
                 ("approval.resolve", p)
             }
             _ => return true,

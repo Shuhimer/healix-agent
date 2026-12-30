@@ -16,6 +16,8 @@ pub enum Reply {
     /// Choose for how long, and what else like it.
     Longer,
     Deny,
+    DenyStop,
+    Explain,
     Answer(String),
     /// About a plan: `accept_edits`, `yes` or `no`.
     Plan(&'static str),
@@ -52,12 +54,14 @@ pub struct Choice {
     arm: Arm,
     /// An answer is on its way.
     pub sent: bool,
+    /// Kept apart from the stashed draft and command history.
+    pub reason: Option<healix_tui::editor::Editor>,
 }
 
 impl Choice {
     pub(super) fn of(id: &Value, rows: Vec<(String, Reply)>) -> Self {
         let id = id.as_str().unwrap_or("").to_string();
-        Self { id, rows, at: 0, arm: Arm::default(), sent: false }
+        Self { id, rows, at: 0, arm: Arm::default(), sent: false, reason: None }
     }
     pub fn approval(a: &Value, t: impl Fn(&str) -> String) -> Self {
         let mut rows = vec![(t("chat.choice.once"), Reply::Approve)];
@@ -66,9 +70,13 @@ impl Choice {
         }
         rows.push((t("chat.choice.deny"), Reply::Deny));
         let no = rows.len() - 1;
-        // Last, so that the others keep their numbers.
+        // Keep all existing numbers including the longer-lived grant.
         if a["context"]["grantable"] == true || a["context"]["similar"].is_string() {
             rows.push((t("chat.choice.longer"), Reply::Longer));
+        }
+        if a["deny_options"] == true {
+            rows.push((t("chat.choice.stop"), Reply::DenyStop));
+            rows.push((t("chat.choice.explain"), Reply::Explain));
         }
         let mut c = Self::of(&a["id"], rows);
         // Enter alone must not start what is dangerous.
@@ -107,6 +115,8 @@ impl Choice {
             'y' | '예' | '네' => to(Reply::Approve),
             'a' => to(Reply::Always),
             'l' => to(Reply::Longer),
+            's' => to(Reply::DenyStop),
+            'r' => to(Reply::Explain),
             'n' => to(Reply::Deny).or(to(Reply::Plan("no"))),
             c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
         };
@@ -117,10 +127,12 @@ impl Choice {
         for (n, (label, reply)) in self.rows.iter().enumerate() {
             let here = n == self.at;
             // Never cut, the end may be what matters.
-            let l = format!("{} {}. {label}", if here { "›" } else { " " }, n + 1);
+            let l = format!("{} {}. {label}", if here { crate::view::symbol("›", ">") } else { " " }, n + 1);
             let l = crate::markdown::wrap(&l, width, 5);
             lines.push(match (here, reply) {
-                (true, Reply::Deny | Reply::Plan("no")) => l.lines().map(red).collect::<Vec<_>>().join("\n"),
+                (true, Reply::Deny | Reply::DenyStop | Reply::Explain | Reply::Plan("no")) => {
+                    l.lines().map(red).collect::<Vec<_>>().join("\n")
+                }
                 (true, _) => l.lines().map(cyan).collect::<Vec<_>>().join("\n"),
                 _ => l,
             });

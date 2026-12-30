@@ -708,10 +708,24 @@ pub fn grant_report(v: &Value) -> String {
     .join("\n\n")
 }
 
+pub fn requester(a: &Value, lang: Lang) -> String {
+    let child = a["context"]["caller"]["subagent"] == true || a["agent_id"].is_string();
+    let name = lang.t(if child { "approval.child" } else { "approval.main" });
+    if child {
+        let mut parts = vec![name];
+        parts.extend([&a["agent_role"], &a["agent_id"]].into_iter().filter(|v| v.is_string()).map(cell));
+        parts.join(" ")
+    } else {
+        name
+    }
+}
+
 /// Everything a person needs to decide.
 pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
     let c = &a["context"];
     let mut flat = a.clone();
+    flat["requester"] = requester(a, lang).into();
+    flat["scope"] = lang.t(if c["rememberable"] == true { "approval.session" } else { "approval.once" }).into();
     for k in ["summary", "workspace", "user", "why", "reason_detail", "kubernetes_context", "impact"] {
         if !c[k].is_null() {
             flat[k] = c[k].clone();
@@ -729,6 +743,8 @@ pub fn approval(a: &Value, lang: healix_core::Lang) -> String {
         "hostname",
         "server_id",
         "session_name",
+        "requester",
+        "scope",
         "workspace",
         "user",
         "kubernetes_context",

@@ -336,6 +336,16 @@ pub fn request(a: &Value, width: usize, lang: Lang) -> (String, String) {
     let about =
         [&why(&a["reason"]), &why(&c["reason_detail"]), &c["impact"], &c["kubernetes_context"], &who, &c["workspace"]];
     meta.extend(about.iter().filter(|v| !v.is_null() && ***v != "").map(|v| dim(&cell(v))));
+    if c["caller"].is_object() || a["agent_id"].is_string() {
+        meta.push(dim(&crate::view::requester(a, lang)));
+        if a["session_name"].is_string() {
+            meta.push(dim(&cell(&a["session_name"])));
+        }
+        meta.push(dim(&lang.t(if c["rememberable"] == true { "approval.session" } else { "approval.once" })));
+        if a["expires_at"].is_string() {
+            meta.push(dim(&format!("{} {}", lang.t("approval.field.expires_at"), cell(&a["expires_at"]))));
+        }
+    }
     // Last, so that nothing in it looks like what we say after it.
     if let Some(w) = c["why"].as_str().filter(|w| !w.is_empty()) {
         meta.push(dim(&lang.tf("grant.agent", &[("why", &cell(&Value::from(w)))])));
@@ -433,6 +443,27 @@ mod tests {
         assert_eq!(request(&a, 80, Lang::En).0, "Edit f\n    1 - 1\n    1 + 2\n  all: true");
         a["args"]["path"] = json!("elsewhere");
         assert!(request(&a, 80, Lang::En).0.contains("path: elsewhere"));
+    }
+
+    #[test]
+    fn requester_and_scope_are_visible_and_safe() {
+        let a = json!({"tool":"shell","risk":"R3","args":{"command":"x"},
+        "agent_id":"agent-7","agent_role":"reviewer\u{1b}[2J","expires_at":"2030-01-01",
+        "context":{"summary":"x","rememberable":true}});
+        for lang in [Lang::En, Lang::Ko] {
+            for shown in [request(&a, 200, lang).1, crate::view::approval(&a, lang)] {
+                assert!(!shown.contains("\u{1b}[2J"));
+                for part in [
+                    lang.t("approval.child"),
+                    lang.t("approval.session"),
+                    "reviewer".into(),
+                    "agent-7".into(),
+                    "2030-01-01".into(),
+                ] {
+                    assert!(shown.contains(&part), "{shown}");
+                }
+            }
+        }
     }
 
     #[test]
