@@ -447,6 +447,11 @@ pub struct ProviderConfig {
     /// Whether the models take images. Unless set: yes for `openai` and
     /// `anthropic`, no for `openai_compatible`, where nobody can know.
     pub supports_images: Option<bool>,
+    /// Override automatic recognition for this provider's models.
+    pub supports_effort: Option<bool>,
+    /// The imported top-level preference does not establish model support.
+    #[serde(skip)]
+    pub inherited_effort: Option<String>,
     /// Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`.
     pub reports_cost_usd: Option<bool>,
     /// Name of the output limit field for `openai_compatible`; some servers
@@ -479,6 +484,8 @@ defaults!(ProviderConfig {
     supports_tools: true,
     supports_streaming: true,
     supports_images: None,
+    supports_effort: None,
+    inherited_effort: None,
     reports_cost_usd: None,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),
@@ -489,6 +496,104 @@ defaults!(ProviderConfig {
     max_concurrency: 4,
 });
 impl ProviderConfig {
+    fn configured_effort(&self) -> Option<&str> {
+        let value = match self.kind {
+            ProviderKind::OpenaiCompatible => self.extra_body.get("reasoning_effort")?,
+            ProviderKind::Openai => self.extra_body.get("reasoning")?.get("effort")?,
+            ProviderKind::Anthropic => self.extra_body.get("output_config")?.get("effort")?,
+            ProviderKind::Mock => return None,
+        };
+        value.as_str()
+    }
+
+    /// Restrict inference to known model IDs and their dated snapshots.
+    /// A compatibility endpoint can explicitly opt in or out.
+    pub fn supports_effort(&self, model: &str) -> bool {
+        if self.kind == ProviderKind::Mock {
+            return false;
+        }
+        if let Some(force) = self.supports_effort {
+            return force;
+        }
+        if self.inherited_effort.is_none() && self.configured_effort().is_some() {
+            return true;
+        }
+        let models: &[&str] = match self.kind {
+            ProviderKind::Openai | ProviderKind::OpenaiCompatible => &[
+                "o1",
+                "o3",
+                "o3-mini",
+                "o4-mini",
+                "gpt-5",
+                "gpt-5-mini",
+                "gpt-5-nano",
+                "gpt-5-codex",
+                "gpt-5.1",
+                "gpt-5.1-codex",
+                "gpt-5.1-codex-mini",
+                "gpt-5.1-codex-max",
+                "gpt-5.2",
+                "gpt-5.2-codex",
+                "gpt-5.3-codex",
+                "gpt-5.4",
+                "gpt-5.4-mini",
+                "gpt-5.4-nano",
+                "gpt-5.5",
+                "gpt-5.6",
+                "gpt-6-astra",
+                "gpt-6-luna",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6.3-astra",
+            ],
+            ProviderKind::Anthropic => &[
+                "claude-opus-4-5",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-opus-4-7",
+                "claude-opus-4-8",
+                "claude-sonnet-4-8",
+                "claude-mythos-preview",
+                "claude-fable-5",
+                "claude-fable-5-2",
+                "claude-opus-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "claude-haiku-5-5",
+            ],
+            ProviderKind::Mock => return false,
+        };
+        models.iter().any(|id| {
+            if model == *id {
+                return true;
+            }
+            let Some(date) = model.strip_prefix(id).and_then(|s| s.strip_prefix('-')) else { return false };
+            match self.kind {
+                ProviderKind::Anthropic => date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
+                _ => {
+                    date.len() == 10
+                        && date
+                            .bytes()
+                            .enumerate()
+                            .all(|(i, b)| if matches!(i, 4 | 7) { b == b'-' } else { b.is_ascii_digit() })
+                }
+            }
+        })
+    }
+
+    /// The preferred level before a session override. Raw custom values
+    /// remain in extra_body but must never be displayed in a session.
+    pub fn effort(&self, model: &str) -> Option<&str> {
+        if !self.supports_effort(model) {
+            return None;
+        }
+        match self.configured_effort().or(self.inherited_effort.as_deref()) {
+            Some(e @ ("minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none")) => Some(e),
+            Some(_) => None,
+            None => Some("medium"),
+        }
+    }
+
     pub fn images(&self) -> bool {
         self.supports_images.unwrap_or(self.kind != ProviderKind::OpenaiCompatible)
     }

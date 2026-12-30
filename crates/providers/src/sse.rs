@@ -74,12 +74,13 @@ pub async fn open(
     request: reqwest::RequestBuilder,
     until: Instant,
     cancel: &CancellationToken,
+    inspect: impl FnOnce(&Value),
 ) -> Result<reqwest::Response, ProviderError> {
     let resp = within(until, cancel, request.send()).await?.map_err(ProviderError::from_reqwest)?;
     if resp.status().is_success() {
         return Ok(resp);
     }
-    Err(within(until, cancel, ProviderError::from_response(resp)).await?)
+    Err(within(until, cancel, ProviderError::from_response(resp, inspect)).await?)
 }
 
 /// The whole of an answer that is not streamed.
@@ -94,7 +95,7 @@ pub async fn whole(
 /// What a question without a body is answered with.
 pub async fn json(request: reqwest::RequestBuilder, until: Instant) -> Result<serde_json::Value, ProviderError> {
     let cancel = CancellationToken::new();
-    let body = whole(open(request, until, &cancel).await?, until, &cancel).await?;
+    let body = whole(open(request, until, &cancel, |_| {}).await?, until, &cancel).await?;
     serde_json::from_str(&body).map_err(|e| ProviderError::Malformed(e.to_string()))
 }
 

@@ -315,9 +315,10 @@ impl Provider for Anthropic {
         let mut from = Self::valid_from(req, &prefixes);
         let limit = Duration::from_secs(self.cfg.request_timeout_secs);
         let until = tokio::time::Instant::now() + limit;
+        let mut effort = crate::effort::Effort::new(&self.cfg, req);
+        let send = || self.request(reqwest::Method::POST, "/v1/messages", &req.owner);
         let resp = loop {
-            let send = self.request(reqwest::Method::POST, "/v1/messages", &req.owner).json(&self.body(req, from));
-            match sse::open(send, until, cancel).await {
+            match effort.open(send, self.body(req, from), until, cancel, sink).await {
                 Ok(resp) => break resp,
                 // For example written with a key of another account.
                 Err(ProviderError::Invalid(m))

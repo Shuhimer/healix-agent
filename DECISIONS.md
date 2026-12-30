@@ -101,3 +101,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0092 | [Show up to four sessions on one browser page](docs/adr/0092-web-workspace.md) |
 | 0093 | [Show what the current attempt has reported](docs/adr/0093-observed-progress.md) |
 | 0094 | [Check both local support and the workspace sandbox](docs/adr/0094-sandbox-readiness.md) |
+| 0097 | [Lower reasoning effort only after a value rejection](docs/adr/0097-provider-effort.md) |

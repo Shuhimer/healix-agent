@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use medium reasoning effort on supported models and try lower levels
+  when a provider explicitly rejects the requested level.
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.
 

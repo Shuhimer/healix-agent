@@ -2800,3 +2800,4 @@
 "progress.pending_save" = "결과가 데이터베이스에 저장되지 않았습니다. 재시도 전에 저장소와 작업 상태를 확인하세요."
 "progress.approval" = "세션을 열어 승인 요청을 검토하세요."
 "progress.input" = "세션을 열어 답변하세요."
+"provider.effort_lowered" = "모델이 {from} 단계를 지원하지 않아 이번 요청은 {to} 단계로 시도합니다."

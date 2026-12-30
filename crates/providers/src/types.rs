@@ -157,6 +157,8 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     /// `provider/model` that replaces the configured choice.
     pub model_override: Option<String>,
+    /// A session choice. Model-specific support is checked at dispatch.
+    pub effort: Option<String>,
     /// Order in the queue when providers are busy.
     pub priority: healix_core::config::Priority,
     /// Whose request this is; the queue alternates between owners.
@@ -249,6 +251,11 @@ pub enum StreamEvent {
         delay: Duration,
         attempt: u32,
         max: u32,
+    },
+    /// A provider rejected an effort value before output began.
+    EffortLowered {
+        from: String,
+        to: String,
     },
     Fallback {
         from: String,
@@ -422,11 +429,16 @@ impl ProviderError {
     }
 
     /// Classify an HTTP error response.
-    pub(crate) async fn from_response(r: reqwest::Response) -> Self {
+    pub(crate) async fn from_response(r: reqwest::Response, inspect: impl FnOnce(&Value)) -> Self {
         let status = r.status().as_u16();
         let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(wait_asked);
         let body = r.text().await.unwrap_or_default();
         let error = serde_json::from_str::<Value>(&body).ok().map(|v| v.get("error").cloned().unwrap_or(v));
+        if matches!(status, 400 | 422)
+            && let Some(e) = &error
+        {
+            inspect(e);
+        }
         let said = error.as_ref().map(|e| e.get("message").unwrap_or(e));
         let detail = said.map(|m| m.as_str().map_or_else(|| m.to_string(), String::from)).unwrap_or(body);
         let detail = healix_core::redact::redact(&healix_core::text::truncate_middle(&detail, 600).0);

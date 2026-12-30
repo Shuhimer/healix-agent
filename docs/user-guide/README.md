@@ -360,6 +360,14 @@ message after redaction. System and parser details can also be in their
 original language. A rejected `config set` leaves the file unchanged.
 Use `--json` for the existing English diagnostics in scripts.
 
+HEALIX requests `medium` reasoning effort on recognized models. Set
+`"effortLevel": "high"` in settings.json to change the default. The usual
+levels are `low`, `medium`, `high` and `xhigh`. If the provider explicitly
+rejects a level, HEALIX tries the next lower one for that request and shows
+a notice. At `low` it stops. An unknown model gets no automatic effort
+setting. For a compatible provider, set `supports_effort` to `true` in
+that provider's configuration. Set it to `false` to omit effort entirely.
+
 ### Long conversations
 
 The model has limited room. When it fills up, older parts are replaced by a
