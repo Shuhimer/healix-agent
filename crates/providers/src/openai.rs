@@ -3,23 +3,60 @@ use crate::{billed, sse, types::*};
 use async_trait::async_trait;
 use healix_core::config::ProviderConfig;
 use serde_json::{Map, Value, json};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+/// Replaced with the adapter when account or provider settings change.
+/// Eviction only misses a cache hit. No identifiers go into the session store.
+#[derive(Default)]
+struct Affinity(Mutex<VecDeque<(String, String)>>);
+
+impl Affinity {
+    fn key(&self, owner: &str) -> String {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = entries
+            .iter()
+            .position(|(id, _)| id == owner)
+            .and_then(|i| entries.remove(i))
+            .unwrap_or_else(|| (owner.to_owned(), format!("{:032x}", rand::random::<u128>())));
+        let key = entry.1.clone();
+        entries.push_front(entry);
+        entries.truncate(512);
+        key
+    }
+}
 
 pub struct OpenAi {
     http: reqwest::Client,
     base: String,
     pub(crate) cfg: ProviderConfig,
     key: Option<String>,
+    affinity: Option<Affinity>,
     pub(crate) name: String,
 }
 
 impl OpenAi {
     pub fn new(name: &str, cfg: &ProviderConfig, key: Option<String>) -> Result<Self, ProviderError> {
+        let base = cfg.address().trim_end_matches('/');
+        let mut http = crate::http_client();
+        // https://openrouter.ai/docs/guides/best-practices/prompt-caching
+        // Explicit routing in the user's settings takes precedence.
+        let affinity = cfg.openrouter_session_affinity
+            && cfg.kind == healix_core::config::ProviderKind::OpenaiCompatible
+            && base == "https://openrouter.ai/api/v1"
+            && !cfg.headers.keys().any(|k| k.eq_ignore_ascii_case("x-session-id"))
+            && !cfg.extra_body.contains_key("session_id")
+            && !cfg.extra_body.contains_key("prompt_cache_key");
+        if affinity {
+            http = http.redirect(reqwest::redirect::Policy::none());
+        }
         Ok(Self {
+            affinity: affinity.then(Affinity::default),
             // No limit here: it would also end an answer that is still coming.
-            http: crate::http_client().build().map_err(ProviderError::from_reqwest)?,
-            base: cfg.address().trim_end_matches('/').to_string(),
+            http: http.build().map_err(ProviderError::from_reqwest)?,
+            base: base.to_string(),
             cfg: cfg.clone(),
             key,
             name: name.into(),
@@ -33,6 +70,12 @@ impl OpenAi {
         }
         for (k, v) in &self.cfg.headers {
             r = r.header(k, v.replace(SESSION, owner));
+        }
+        if let Some(affinity) = &self.affinity
+            && path == "/chat/completions"
+            && !owner.is_empty()
+        {
+            r = r.header("x-session-id", affinity.key(owner));
         }
         r
     }
@@ -296,5 +339,95 @@ impl Provider for OpenAi {
         let until = tokio::time::Instant::now() + Duration::from_secs(self.cfg.request_timeout_secs);
         let v = sse::json(self.request(reqwest::Method::GET, "/models", ""), until).await?;
         Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+
+    const ROUTER: &str = "https://openrouter.ai/api/v1";
+
+    fn provider(base: &str, affinity: bool) -> OpenAi {
+        let cfg = serde_json::from_value(json!({
+            "base_url": base, "openrouter_session_affinity": affinity
+        }))
+        .unwrap();
+        OpenAi::new("router", &cfg, None).unwrap()
+    }
+
+    fn session(p: &OpenAi, owner: &str) -> Option<String> {
+        let r = p.request(reqwest::Method::POST, "/chat/completions", owner).build().unwrap();
+        r.headers().get("x-session-id").map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn efficiency_openrouter_uses_ephemeral_identifiers_only_when_selected() {
+        let owner = "a-private-session";
+        let default = ProviderConfig { base_url: ROUTER.into(), ..Default::default() };
+        assert!(session(&OpenAi::new("router", &default, None).unwrap(), owner).is_none());
+        let p = provider(ROUTER, true);
+        let id = session(&p, owner).unwrap();
+        assert!(!id.contains(owner) && !id.is_empty() && id.len() <= 256);
+        assert_eq!(id, session(&p, owner).unwrap());
+        assert_ne!(id, session(&p, "other").unwrap());
+        assert_ne!(id, session(&provider(ROUTER, true), owner).unwrap());
+        assert!(session(&p, "").is_none());
+        assert!(session(&provider(ROUTER, false), owner).is_none());
+        for url in [
+            "https://other.example/api/v1",
+            "https://openrouter.ai.example/api/v1",
+            "http://openrouter.ai/api/v1",
+            "https://openrouter.ai@other.example/api/v1",
+            "https://openrouter.ai:8443/api/v1",
+            "https://openrouter.ai/proxy",
+        ] {
+            assert!(session(&provider(url, true), owner).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn efficiency_affinity_is_bounded_and_respects_explicit_routing() {
+        let p = provider(ROUTER, true);
+        let first = session(&p, "old").unwrap();
+        for i in 0..512 {
+            assert!(session(&p, &i.to_string()).is_some());
+        }
+        assert_ne!(session(&p, "old").unwrap(), first);
+        let mut cfg = p.cfg.clone();
+        cfg.extra_body.insert("session_id".into(), json!("manual"));
+        assert!(session(&OpenAi::new("router", &cfg, None).unwrap(), "old").is_none());
+        cfg.extra_body.clear();
+        cfg.headers.insert("X-Session-ID".into(), "manual".into());
+        let explicit = OpenAi::new("router", &cfg, None).unwrap();
+        let r = explicit.request(reqwest::Method::POST, "/chat/completions", "old").build().unwrap();
+        assert_eq!(r.headers().get_all("x-session-id").iter().count(), 1);
+        assert_eq!(r.headers()["x-session-id"], "manual");
+    }
+
+    #[tokio::test]
+    async fn efficiency_affinity_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let router = provider(ROUTER, true);
+        let test = tokio::spawn(async move {
+            let (mut tcp, _) = server.accept().await.unwrap();
+            let mut data = [0; 1024];
+            let mut used = 0;
+            while !data[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tcp.read(&mut data[used..]).await.unwrap();
+                assert!(n != 0);
+                used += n;
+            }
+            tcp.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let mut r = router.request(reqwest::Method::POST, "/chat/completions", "local").build().unwrap();
+        assert!(r.headers().contains_key("x-session-id"));
+        // Exercise the very same client and request, but contact only our test listener.
+        *r.url_mut() = url.parse().unwrap();
+        let response = router.http.execute(r).await.unwrap();
+        assert_eq!(response.status(), 307);
+        test.await.unwrap();
     }
 }
