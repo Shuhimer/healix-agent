@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 const BUFFER: usize = 1024 * 1024;
 const KEEP_FINISHED: usize = 32;
@@ -146,19 +147,123 @@ struct Entry {
     stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
 }
 
+/// One owner waits for the child throughout. This ticket can publish its
+/// already-open output, stop handle and exit receiver as a background job.
+/// No PID or handle received over RPC is used to select a child.
+pub struct Foreground {
+    phase: Mutex<Phase>,
+    moved: CancellationToken,
+    stop: CancellationToken,
+    done: watch::Sender<Option<Option<i32>>>,
+    output: Arc<Mutex<Output>>,
+    pid: u32,
+    started: Instant,
+    timeout: std::time::Duration,
+}
+
+enum Phase {
+    Running,
+    Moved(String),
+    Ended,
+}
+
+impl Foreground {
+    pub fn new(run: &crate::exec::Running, spec: &ExecSpec) -> Option<Arc<Self>> {
+        if spec.stdin.is_some() || !run.tree.managed() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            phase: Mutex::new(Phase::Running),
+            moved: CancellationToken::new(),
+            stop: CancellationToken::new(),
+            done: watch::channel(None).0,
+            output: Arc::default(),
+            pid: run.pid,
+            started: run.started,
+            timeout: spec.timeout,
+        }))
+    }
+
+    fn phase(&self) -> std::sync::MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn id(&self) -> Option<String> {
+        match &*self.phase() {
+            Phase::Moved(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    pub async fn moved(&self) {
+        self.moved.cancelled().await;
+    }
+
+    pub(crate) async fn cancelled(&self, parent: &CancellationToken) {
+        tokio::select! {
+            _ = self.moved() => {}
+            _ = parent.cancelled() => {
+                if self.id().is_none() {
+                    return;
+                }
+            }
+        }
+        self.stop.cancelled().await;
+    }
+
+    /// Serialize exit with promotion, before waiting for the output pipes.
+    pub(crate) fn ended(&self) {
+        let mut phase = self.phase();
+        if matches!(*phase, Phase::Running) {
+            *phase = Phase::Ended;
+        }
+    }
+
+    pub(crate) fn finish(&self, status: Option<i32>) {
+        self.ended();
+        self.done.send_replace(Some(status));
+    }
+
+    pub(crate) fn tap(&self) -> Tap {
+        Tap(Pipe::default(), self.output.clone())
+    }
+}
+
+pub(crate) struct Tap(Pipe, Arc<Mutex<Output>>);
+impl Tap {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        let batch = self.0.read(bytes);
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).append(bytes, batch);
+    }
+}
+
 /// Owns every background process; dropping it stops them all.
 #[derive(Default)]
 pub struct ProcessManager {
     entries: Mutex<BTreeMap<String, Entry>>,
     next: std::sync::atomic::AtomicU32,
+    closing: std::sync::atomic::AtomicBool,
+    starting: std::sync::atomic::AtomicUsize,
 }
 
 impl ProcessManager {
     pub fn start(&self, spec: ExecSpec, label: &str, owner: &str, max: usize) -> Result<ProcessInfo> {
-        if self.list().iter().filter(|p| p.running).count() >= max {
-            bail!("the limit of {max} background processes is reached; stop one first");
+        {
+            let map = self.map();
+            if !self.room(&map, max) {
+                bail!("the limit of {max} background processes is reached; stop one first");
+            }
+            self.starting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let mut run = spec.spawn_with_stdin()?;
+        // Reserve the slot under the same lock as a foreground promotion,
+        // but do not hold that lock during a potentially slow spawn.
+        let spawned = spec.spawn_with_stdin();
+        let mut map = self.map();
+        self.starting.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let mut run = spawned?;
+        if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            bail!(Said::new("e.process_closing"));
+        }
         let output = Arc::new(Mutex::new(Output::default()));
         let out = pump(run.child.stdout.take(), output.clone());
         let err = pump(run.child.stderr.take(), output.clone());
@@ -193,12 +298,67 @@ impl ProcessManager {
             stdin,
         };
         let info = entry.info(&id);
-        let mut map = self.map();
         if let Some(old) = oldest_finished(&map, KEEP_FINISHED) {
             map.remove(&old);
         }
         map.insert(id, entry);
         Ok(info)
+    }
+
+    fn room(&self, map: &BTreeMap<String, Entry>, max: usize) -> bool {
+        !self.closing.load(std::sync::atomic::Ordering::Acquire)
+            && map.values().filter(|e| e.done.borrow().is_none()).count()
+                + self.starting.load(std::sync::atomic::Ordering::Relaxed)
+                < max
+    }
+
+    /// Commands observed across any background start cannot safely claim
+    /// new files in a shared working tree.
+    pub fn quiet_generation(&self) -> Option<u32> {
+        let map = self.map();
+        (self.starting.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && map.values().all(|e| e.done.borrow().is_some()))
+        .then(|| self.next.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Insert and notify the foreground waiter in one transition. If stop
+    /// or exit got here first, leave the attempt in the foreground.
+    pub fn promote(
+        &self,
+        command: &Foreground,
+        label: &str,
+        owner: &str,
+        max: usize,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let mut phase = command.phase();
+        match &*phase {
+            Phase::Moved(id) => return Some(id.clone()),
+            Phase::Ended => return None,
+            Phase::Running => {}
+        }
+        let mut map = self.map();
+        if !self.room(&map, max) || command.started.elapsed() >= command.timeout || cancel.is_cancelled() {
+            return None;
+        }
+        let id = format!("proc_{}", self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let entry = Entry {
+            command: label.into(),
+            owner: owner.into(),
+            pid: command.pid,
+            started: command.started,
+            output: command.output.clone(),
+            done: command.done.subscribe(),
+            stop: command.stop.clone(),
+            stdin: Arc::default(),
+        };
+        if let Some(old) = oldest_finished(&map, KEEP_FINISHED) {
+            map.remove(&old);
+        }
+        map.insert(id.clone(), entry);
+        *phase = Phase::Moved(id.clone());
+        command.moved.cancel();
+        Some(id)
     }
 
     fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -259,6 +419,17 @@ impl ProcessManager {
         }
     }
 
+    /// Request the stop while the caller still holds the controller lease.
+    pub fn request_stop(&self, owner: &str, id: &str) -> bool {
+        let map = self.map();
+        let Some(entry) = map.get(id) else { return false };
+        if entry.owner != owner || entry.done.borrow().is_some() {
+            return false;
+        }
+        entry.stop.cancel();
+        true
+    }
+
     pub async fn stop(&self, id: &str) -> Result<ProcessInfo> {
         let mut done = match self.map().get(id) {
             Some(e) => {
@@ -272,6 +443,7 @@ impl ProcessManager {
     }
 
     pub async fn stop_all(&self) {
+        self.closing.store(true, std::sync::atomic::Ordering::Release);
         let ids: Vec<String> = self.list().into_iter().filter(|p| p.running).map(|p| p.id).collect();
         for id in &ids {
             if let Some(e) = self.map().get(id) {
@@ -355,6 +527,65 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("no {needle:?} in {:?}", pm.output(id, 0));
+    }
+
+    #[tokio::test]
+    async fn promotion_preserves_the_original_process_output_and_deadline() {
+        let pm = ProcessManager::default();
+        let mut spec = sh("echo ready; sleep 60", "'ready'; Start-Sleep 60");
+        spec.timeout = Duration::from_secs(5);
+        let parent = CancellationToken::new();
+        let run = spec.spawn().unwrap();
+        let pid = run.pid;
+        let ticket = Foreground::new(&run, &spec).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (t, c) = (ticket.clone(), parent.clone());
+        let task = tokio::spawn(async move { spec.run_started(run, &c, tx.clone(), tx, Some(&t)).await.unwrap() });
+        let mut line = String::new();
+        while !line.contains("ready") {
+            line += &rx.recv().await.unwrap().text;
+        }
+        assert!(pm.promote(&ticket, "svc", "session", 0, &parent).is_none());
+        let id = pm.promote(&ticket, "svc", "session", 1, &parent).unwrap();
+        assert_eq!(pm.status(&id).unwrap().pid, pid);
+        assert!(pm.quiet_generation().is_none());
+        assert_eq!(pm.promote(&ticket, "svc", "session", 1, &parent).unwrap(), id);
+        assert_eq!(pm.list().len(), 1);
+        parent.cancel();
+        let out = task.await.unwrap();
+        assert!(out.timed_out && !out.cancelled);
+        assert_eq!(pm.output(&id, 0).unwrap().0.matches("ready").count(), 1);
+        assert!(!pm.status(&id).unwrap().running);
+        assert!(pm.quiet_generation().is_some());
+    }
+
+    #[test]
+    fn promotion_races_with_exit_and_cancellation_without_a_second_owner() {
+        for i in 0..100 {
+            let pm = ProcessManager::default();
+            let parent = CancellationToken::new();
+            let command = Foreground {
+                phase: Mutex::new(Phase::Running),
+                moved: CancellationToken::new(),
+                stop: CancellationToken::new(),
+                done: watch::channel(None).0,
+                output: Arc::default(),
+                pid: 0,
+                started: Instant::now(),
+                timeout: Duration::from_secs(30),
+            };
+            let id = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| pm.promote(&command, "test", "s", 1, &parent));
+                if i % 2 == 0 {
+                    parent.cancel();
+                }
+                command.finish(Some(0));
+                waiter.join().unwrap()
+            });
+            assert_eq!(pm.promote(&command, "test", "s", 1, &parent), id);
+            assert_eq!(pm.list().len(), usize::from(id.is_some()));
+            assert!(pm.list().iter().all(|p| !p.running && p.exit_code == Some(0)));
+        }
     }
 
     #[tokio::test]

@@ -99,34 +99,54 @@ export function timeline({ t, budget, evict = () => {} }) {
 export function activity(session) {
   const map = new Map();
   let host, last = 0;
-  const rank = { waiting: 0, failed: 1, running: 2, cancelled: 3, unknown: 4, completed: 5 };
+  const rank = { waiting: 0, failed: 1, running: 2, cancelled: 3, unknown: 4, moved: 5, completed: 5 };
   const rows = () => [...map.values()].reverse().sort((a, b) => rank[a.state] - rank[b.state]);
   const active = row => row?.state === "running" || row?.state === "waiting";
   function put(key, data) {
     const row = { key, ...data };
     map.set(key, row);
-    if (map.size > 100) {
+    if (map.size > 96) {
       const gone = [...map.values()].find(r => !active(r)) || map.values().next().value;
       map.delete(gone.key);
     }
     return row;
   }
-  function agent(p, replay) {
+  // Each preview replaces the bounded tail. It never grants control or
+  // resurrects a finished run, even when agent.list races the feed.
+  function childOutput(p) {
+    const row = map.get("a:" + p?.run_id);
+    if (!p?.run_id || !active(row) || p.id !== row.id ||
+        !Number.isSafeInteger(p.revision) || p.revision <= (row.revision || 0)) return false;
+    row.revision = p.revision;
+    row.partial = !!p.partial;
+    row.text = [row.taskText, (p.text || "").slice(-16384)].filter(Boolean).join("\n");
+    return true;
+  }
+  function agent(p, replay, snapshot = false) {
     if (!p?.id) return;
     const key = "a:" + (p.run_id || p.id);
     const state = p.state === "running" ? replay ? "unknown" : p.approval_id ? "waiting" : "running"
       : p.state === "completed" ? "completed" : p.state === "cancelled" ? "cancelled" : "failed";
-    put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool,
-      text: [p.task, p.result].filter(Boolean).join("\n").slice(0, 8192), start: p.started_at });
+    const prior = map.get(key);
+    if (prior && prior.state !== "unknown" && p.run_id && p.state === "running" && (snapshot || !active(prior))) {
+      if (snapshot && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
+      return;
+    }
+    const taskText = (p.task || "").slice(0, 8192);
+    const keep = p.state === "running" && active(prior) && prior.revision;
+    put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool, taskText,
+      text: keep ? prior.text : [taskText, p.result].filter(Boolean).join("\n").slice(0, 8192),
+      revision: keep || 0, partial: !!keep && prior.partial, start: p.started_at });
+    if (!replay && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
   }
   function command(p, replay) {
     if (p.host_id !== host || p.session_id !== session || !p.attempt_id) return;
     const key = "c:" + p.attempt_id;
     const previous = map.get(key);
-    if (previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
+    if (previous?.moved || previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
     put(key, { group: "jobs", state: replay ? "unknown" : "running", title: p.summary || p.tool,
       id: p.call_id, attempt: p.attempt_id, task: p.task_id, start: p.started_at, bytes: p.bytes,
-      cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
+      movable: p.movable === true && p.instance_id, cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
       pipes: p.offsets ? [{text:p.tail.slice(0,p.stdout_chars),end:p.offsets[0]},
         {text:p.tail.slice(p.stdout_chars+p.separator),end:p.offsets[1]}] : undefined });
   }
@@ -140,6 +160,14 @@ export function activity(session) {
       const row = map.get(key);
       if (kind === "command.started") {
         command(p, replay);
+      } else if (kind === "command.moved" && p.id && p.instance_id) {
+        // Keep a terminal record for the old attempt. A late snapshot
+        // cannot turn it back into a live foreground command.
+        put(key,{...row, group:"jobs", moved:true, state:"moved", cancellable:false,
+          task:p.task_id, id:p.call_id, text:p.id, pipes:undefined});
+        const job = "b:" + p.instance_id + ":" + p.id;
+        if (!map.has(job)) put(job,{group:"jobs",title:p.summary,id:p.id,instance:p.instance_id,
+          bytes:p.bytes,state:replay ? "unknown" : "running"});
       } else if (kind === "command.finished") {
         put(key, { ...row, group: "jobs", title: row?.title || p.tool, id: p.call_id, task: p.task_id,
           state: p.cancelled ? "cancelled" : p.ok ? "completed" : "failed", bytes: p.bytes,
@@ -157,12 +185,15 @@ export function activity(session) {
         row.text = (out.text + separator + err.text).slice(-64000);
         row.bytes = p.bytes;
       } else return false;
+    } else if (kind === "agent.output") {
+      return !replay && childOutput(p);
     } else if (kind === "agent.updated") {
       agent(p, replay);
     } else if (kind.startsWith("thinking.")) {
       const key = "t:" + e.task;
-      if (kind === "thinking.started") {
-        put(key, { group: "thought", state: replay ? "unknown" : "running", task:e.task, text: "" });
+      if (kind === "thinking.started" ||
+          (kind === "thinking.completed" && !active(map.get(key)) && p.elapsed_ms == null)) {
+        put(key, { group: "thought", state: kind === "thinking.completed" ? "completed" : replay ? "unknown" : "running", task:e.task, text: "" });
       } else {
         const row = map.get(key);
         if (!row) return false;
@@ -181,12 +212,12 @@ export function activity(session) {
           elapsed: p.duration_ms, text: (p.preview || p.brief || "").slice(0, 32768) });
         if (["exec","shell"].includes(p.tool)) {
           const job = map.get("c:" + p.attempt_id);
-          if (job && job.task === e.task && job.id === p.call_id) job.text = p.preview;
+          if (job && !job.moved && job.task === e.task && job.id === p.call_id) job.text = p.preview;
         }
       }
     } else if (kind === "shell.completed") {
       const job = map.get("c:" + p.attempt_id);
-      if (job && job.task === p.task_id) job.text = p.text;
+      if (job && !job.moved && job.task === p.task_id) job.text = p.text;
     } else if (kind.startsWith("task.") && ["completed","failed","cancelled","interrupted"].includes(p.state)) {
       const row = map.get("t:" + e.task);
       if (active(row)) row.state = "unknown";
@@ -197,21 +228,32 @@ export function activity(session) {
     if (!row || map.get(row.key) !== row || !active(row) || !host) return null;
     if (row.group === "agents" && row.id && row.run)
       return {method:"agent.cancel_guarded",params:{session,id:row.id,run_id:row.run,server_id:host}};
+    if (row.group === "jobs" && row.instance && row.id)
+      return {method:"process.stop_guarded",params:{session,host_id:host,id:row.id,instance_id:row.instance}};
     if (row.group === "jobs" && row.cancellable && row.task && row.attempt && row.id)
       return {method:"command.stop",params:{session,session_id:session,host_id:host,task_id:row.task,
         attempt_id:row.attempt,call_id:row.id}};
     return null;
   }
+  function move(row) {
+    const stop = target(row);
+    if (stop?.method !== "command.stop" || !row.movable) return null;
+    return {method:"command.background",params:{...stop.params,instance_id:row.movable}};
+  }
   return {
-    rows, push, target, active,
+    rows, push, target, active, move,
     reset(server) { host = server; last = 0; map.clear(); },
     offline() {
       for (const row of map.values()) {
         if (active(row)) row.state = "unknown";
         if (row.group === "thought") row.text = "";
+        if (row.group === "agents" && row.revision) {
+          row.text = row.taskText;
+          row.revision = 0;
+        }
       }
     },
-    agents(items) { if (Array.isArray(items)) for (const a of items) agent(a, false); },
+    agents(items) { if (Array.isArray(items)) for (const a of items) agent(a, false, true); },
     snapshot(data, known = []) {
       const live = new Set((data.items || []).map(p => p.attempt_id));
       for (const row of known) {

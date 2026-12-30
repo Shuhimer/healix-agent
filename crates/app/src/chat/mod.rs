@@ -60,6 +60,7 @@ const PASTE: (usize, usize) = (8, 1000);
 
 enum Msg {
     Process(u64, String, Value),
+    CommandError(String),
     ActivityLog(String, Value),
     Snapshot(u64, Value),
     HistoryWarning,
@@ -524,6 +525,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             }
             m = rx.recv() => match m {
                 Some(Msg::Process(g,k,v))=>c.background_result(g,k,v),
+                Some(Msg::CommandError(message)) => {
+                    if let Some(w) = &mut c.activity.window {
+                        w.command_error = Some(message.clone());
+                    }
+                    c.print(red(&message));
+                }
                 Some(Msg::ActivityLog(id,v))=>c.show_log(id,v),
                 Some(Msg::Snapshot(g,v))=>c.snapshot(g,v),
                 Some(Msg::Control(refusal)) => {

@@ -6,6 +6,7 @@ use crate::policy::{Assessment, Risk, normalize};
 use crate::tool::{Tool, ToolCtx, ToolOutput, opt, s, strings};
 use anyhow::{Context, Result};
 use healix_platform::paths::{is_direct, is_plain_on_windows};
+use healix_platform::process::Foreground;
 use healix_platform::shell::{ShellKind, of_git};
 use healix_platform::{ExecOutput, ExecSpec, Shell, file};
 use serde_json::{Value, json};
@@ -530,8 +531,35 @@ impl Live {
 }
 
 /// Run while forwarding output to the interface.
-pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec, tool: &str, summary: &str) -> Result<ToolOutput> {
-    let watch = c.ui.command(&c.call_id, tool, summary, c.cancel.clone());
+pub(crate) async fn run(
+    c: &ToolCtx,
+    spec: ExecSpec,
+    tool: &str,
+    summary: &str,
+    args: Option<&Value>,
+) -> Result<ToolOutput> {
+    // A bundled command uses its own temporary authorization. It may not
+    // leave its task, even when the scope expires before the user asks.
+    let assessment = args
+        .filter(|_| {
+            spec.stdin.is_none()
+                && c.ui.somebody()
+                && c.session.depth == 0
+                && !c.session.planning()
+                && !c.session.live().auto.active()
+                && c.rt.tool_allowed(&c.session, "process_start")
+        })
+        .and_then(|a| c.rt.registry.get(tool, &c.session.workspace).map(|t| t.assessment(a, c)))
+        .filter(|a| a.alters.is_empty());
+    if c.cancel.is_cancelled() {
+        return Ok(with_note(c, render(&ExecOutput { cancelled: true, ..Default::default() }), true));
+    }
+    let run = spec.spawn()?;
+    let handoff = assessment.and_then(|a| {
+        Some(crate::ui::Handoff { foreground: Foreground::new(&run, &spec)?, assessment: std::sync::Arc::new(a) })
+    });
+    let ticket = handoff.as_ref().map(|h| h.foreground.clone());
+    let watch = c.ui.command(&c.call_id, tool, summary, c.cancel.clone(), handoff);
     let (stdout, out) = tokio::sync::mpsc::channel(64);
     let (stderr, err) = tokio::sync::mpsc::channel(64);
     let forward = |mut rx: tokio::sync::mpsc::Receiver<healix_platform::exec::Part>, stderr| {
@@ -556,7 +584,35 @@ pub(crate) async fn run(c: &ToolCtx, spec: ExecSpec, tool: &str, summary: &str) 
         })
     };
     let (a, b) = (forward(out, false), forward(err, true));
-    let out = spec.run_with_streams(&c.cancel, stdout, stderr).await;
+    let cancel = c.cancel.clone();
+    let observing = ticket.clone();
+    let mut owner = Box::pin(async move { spec.run_started(run, &cancel, stdout, stderr, observing.as_deref()).await });
+    let out = match &ticket {
+        Some(t) => tokio::select! {
+            biased;
+            _ = t.moved() => {
+                // Keep polling the very same wait future. Only the session's
+                // background job can stop the tree from this point onward.
+                tokio::spawn(owner);
+                None
+            }
+            result = &mut owner => Some(result)
+        },
+        None => Some(owner.await),
+    };
+    if let Some(id) = ticket.and_then(|t| t.id()) {
+        // The platform readers keep the complete bounded job log. Foreground
+        // listeners must not attribute later bytes to the next model turn.
+        a.abort();
+        b.abort();
+        if let Some(watch) = watch {
+            watch.finish(None);
+        }
+        return Ok(ToolOutput::text(
+            healix_core::i18n::Said::new("activity.move_result").with("id", id).text(c.rt.config.language.interface()),
+        ));
+    }
+    let out = out.expect("a moved command always has a job id");
     let _ = tokio::join!(a, b);
     if let Some(watch) = watch {
         watch.finish(out.as_ref().ok());
@@ -611,7 +667,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| exec_with(a, c, true, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
-            run(&c, spec, "exec", s(&a, "program")).await
+            run(&c, spec, "exec", s(&a, "program"), Some(&a)).await
         }),
         Tool::new(
             "execution", "shell", "Run a command line in a shell, for pipes and other shell features.",
@@ -623,7 +679,7 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| shell_with(a, c, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, pick_shell(&c, &a)?.command(s(&a, "command")))?;
-            run(&c, spec, "shell", s(&a, "command")).await
+            run(&c, spec, "shell", s(&a, "command"), Some(&a)).await
         }),
         Tool::new(
             "execution", "process_start", "Start a long-running program in the background and return its id.",

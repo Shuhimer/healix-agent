@@ -3697,5 +3697,42 @@
     "evidence": [
       "The server test reproduced activation after intervening work. The terminal and browser tests require a separate activation."
     ]
+  },
+  {
+    "id": "A-71",
+    "title": "Keep live work under its original session",
+    "description": "Scope child output and move eligible commands without starting them again.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-70"
+    ],
+    "acceptance": [
+      "Never start the same process twice or extend its deadline",
+      "Isolate child previews by session and run",
+      "Limit provider summaries to typed public output"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/server/tests/commands.rs::move_a_running_command_once_under_its_current_lease",
+      "crates/server/tests/plan.rs::scoped_child_output_is_ephemeral_and_repaired_at_attach",
+      "crates/app/tests/activity.rs::move_an_operator_command_from_the_inspector_and_stop_the_job"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/platform/src/process.rs",
+      "crates/server/src/commands.rs",
+      "crates/agent/src/subagent.rs",
+      "web/feed.js"
+    ],
+    "limitations": [
+      "Output previews are bounded and ephemeral. Background jobs end with the server."
+    ],
+    "evidence": [
+      "Test command markers, concurrent exit and cancellation, output continuity, session isolation and stale targets."
+    ]
   }
 ]

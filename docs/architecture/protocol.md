@@ -508,6 +508,18 @@ with a zero sequence. Use the final tool or shell preview on completion.
 Read a background process with `process.output` including id, session
 and instance_id. Treat the returned next cursor as opaque.
 
+With `command.background`, a controller can move a live `movable` attempt
+using the same command.stop fields plus `instance_id`. The reply carries
+the existing process's job `id` and `instance_id`. A `command.moved` event
+ends the foreground attempt in place of `command.finished`; this does
+not signal a successful exit. Check `command.active` and `process.output`
+for the actual result. Never resend after a lost reply. The server retains
+the last 96 handoff receipts for exact duplicate requests. The original
+deadline and sandbox still apply. Commands using temporary authorization
+or stdin cannot be moved. For `process.stop_guarded`, echo the background
+job's id, host_id, instance_id and session while controlling that session.
+A stale target must not fall back to process.stop.
+
 An attach snapshot may include agents. With `agent.list_scoped`, call
 `agent.list` with session to refresh. With `agent.cancel_guarded`, pass
 session, server_id, id and run_id to the method of the same name. Do not
@@ -516,5 +528,24 @@ via agent_id and agent_role. Only offer additional denial decisions when
 advertised by the request. Include expected_task and, for deny_explain,
 a single-line reason. Never replay decisions after transport loss.
 
+With `agent.output`, subscribe with a specific root session, then read
+`agent.list` with the same session. A live child's optional `preview` in
+the list or attach response has the same shape as an `agent.output`
+payload. These transient events have sequence zero. Match both `id` and
+`run_id` to a running child, discard older or equal `revision` values
+and replace the whole tail with `text`. Never append snapshots. The
+`streams` array names each `attempt_id` and `stream` (assistant, stdout
+or stderr) with its last observed byte position `end` before redaction.
+Up to four streams and 2 KiB per stream are kept. `partial` indicates
+known omissions. Delivery is best effort and coalesced. A terminal
+`agent.updated` supersedes all previews. Never use a preview as approval
+or as evidence that the job succeeded.
+
 The optional thinking.started, thinking.summary and thinking.completed
 events are transient. Missing elapsed_ms means duration is unknown.
+A response with no streamed interval can send completion followed by
+a display summary. A summary is optional even when requested. Do not
+interpret arbitrary reasoning fields as display text. In addition to
+OpenAI Responses summaries, the opt-in `openrouter_summaries` setting
+reads the [OpenRouter Chat summary type](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+at the official endpoint. This setting adds no request parameter.
