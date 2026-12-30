@@ -134,7 +134,11 @@ impl Chat<'_> {
             return;
         };
         let item = Item { insert: format!("/permissions {option}"), detail: self.t(label), run: true };
-        self.menu = Menu::new(String::new(), vec![item]);
+        let mut items = vec![item];
+        if option == "auto-approve" && self.info["accept_edits"] == true && self.can("session.auto_shortcut") {
+            items.push(Item { insert: "/permissions shortcut".into(), detail: self.t("auto.prepare"), run: true });
+        }
+        self.menu = Menu::new(String::new(), items);
     }
 
     pub(super) async fn auto_action(&mut self, keys: &mut Input, action: Action) {
