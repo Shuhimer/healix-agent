@@ -192,9 +192,13 @@ pub fn checked_input(
             (editor.buf.clone(), editor.pos)
         };
         screen.draw("", Some(&Live { partial: &head, label: "› ", input: &shown, pos, ..Default::default() }))?;
-        error = None;
+        // A key release can follow Enter immediately on Windows. Keep the
+        // validation message through releases, focus changes and redraws.
         match typed.read()? {
-            Event::Paste(s) => editor.insert(s.trim()),
+            Event::Paste(s) => {
+                error = None;
+                editor.insert(s.trim());
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => match (k.code, k.modifiers) {
                 (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break None,
                 (KeyCode::Enter, _) if !editor.buf.trim().is_empty() => {
@@ -207,6 +211,7 @@ pub fn checked_input(
                 (KeyCode::Enter | KeyCode::Tab | KeyCode::Up | KeyCode::Down, _)
                 | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {}
                 _ => {
+                    error = None;
                     editor.key(k);
                 }
             },
