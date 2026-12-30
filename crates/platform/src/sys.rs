@@ -819,8 +819,8 @@ pub fn can_suspend() -> bool {
     {
         // SAFETY: process and terminal queries use no pointers.
         unsafe {
-            let me = libc::getpid();
-            me == libc::getpgrp() && libc::getsid(0) != me && libc::tcgetpgrp(0) == me
+            let me = nix::libc::getpid();
+            me == nix::libc::getpgrp() && nix::libc::getsid(0) != me && nix::libc::tcgetpgrp(0) == me
         }
     }
     #[cfg(not(unix))]
@@ -837,7 +837,7 @@ pub fn suspend_job() -> std::io::Result<()> {
             loop {
                 raise(Signal::SIGSTOP)?;
                 // SAFETY: queries the foreground group of standard input.
-                let group = unsafe { libc::tcgetpgrp(0) };
+                let group = unsafe { nix::libc::tcgetpgrp(0) };
                 if group < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
