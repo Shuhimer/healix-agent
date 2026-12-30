@@ -1127,3 +1127,22 @@ To display typed public summaries returned by OpenRouter Chat, set
 `openrouter_summaries` to true in its provider configuration. It defaults to
 false and applies only to `https://openrouter.ai/api/v1`. The provider may
 omit summaries. The setting does not request private reasoning.
+
+### Terminal job control, code and request overhead
+
+In an interactive Unix shell, Ctrl+Z suspends the foreground client of a
+local daemon. Use `fg` to return. Work on the server can continue. Finish
+pending decisions first. Temporary approval ends on suspension. The draft
+and the activity view stay in memory. Standalone mode and Windows do not
+offer this operation.
+
+In color themes, completed fenced lines in Rust, JavaScript, TypeScript,
+Python, shell and JSON have lexical hints. These are not full parsers.
+Lines above 4 KiB stay plain. Use `/theme mono` to turn colors off.
+
+The optional provider key `openrouter_session_affinity` defaults to false.
+For an OpenAI-compatible provider at `https://openrouter.ai/api/v1`, enabling
+it can route repeated requests with a temporary random alias. Explicit
+session headers and cache keys take precedence. This shares a link between
+requests with the provider. It does not guarantee lower cost or latency.
+See [local comparisons](../development/interactive-workload.md).

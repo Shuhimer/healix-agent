@@ -512,6 +512,9 @@ pub struct ProviderConfig {
     pub openrouter_summaries: bool,
     /// Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`.
     pub reports_cost_usd: Option<bool>,
+    /// Opt in to a per-adapter, random routing identifier for OpenRouter Chat Completions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub openrouter_session_affinity: bool,
     /// Name of the output limit field for `openai_compatible`; some servers
     /// want `max_completion_tokens`.
     pub max_tokens_field: String,
@@ -546,6 +549,7 @@ defaults!(ProviderConfig {
     inherited_effort: None,
     openrouter_summaries: false,
     reports_cost_usd: None,
+    openrouter_session_affinity: false,
     max_tokens_field: "max_tokens".into(),
     extra_body: Default::default(),
     request_timeout_secs: 600,

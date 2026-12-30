@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Highlight common code fences and suspend a foreground Unix daemon
+  client with Ctrl+Z. Reduce duplicate title requests and workspace
+  observations. Optionally use temporary OpenRouter session affinity.
+
 - Follow live child output, inspect optional OpenRouter public summaries
   and move supported commands to background jobs without restarting them.
 

@@ -359,7 +359,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
     }
     let mut feed = c.link.feed(Filter { session: id.clone(), ..Default::default() }, snap["seq"].as_i64().unwrap_or(0));
     let mut state = c.link.watch_state();
-    let _raw = RawMode::enter()?;
+    let mut raw = RawMode::enter()?;
     let mut keys = healix_tui::input::Input::default();
     c.terminal.start();
     let mut screen = Screen::default();
@@ -460,6 +460,39 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         tokio::select! {
             k = keys.next() => match k {
                 Some(Ok(Term::Key(k))) if k.kind != KeyEventKind::Release => {
+                    if k.code == KeyCode::Char('z') && k.modifiers == KeyModifiers::CONTROL
+                        && matches!(c.kind,Kind::Daemon) && healix_platform::sys::can_suspend()
+                    {
+                        // Do not carry a decision or temporary authority across a stop.
+                        if c.choosing() || !c.approvals.is_empty() || c.question.is_some() || c.asking_switch.is_some() {
+                            c.print(yellow(&c.t("chat.suspend_pending")));
+                            continue;
+                        }
+                        if c.mode == "interactive" && c.can(auto::METHOD) {
+                            let params = json!({"session":c.id,"action":"off"});
+                            match c.link.act_now(auto::METHOD,params).await {
+                                Ok(v) if v["auto_approve"].is_null() => c.refresh_session(&v,None),
+                                _ => {c.print(yellow(&c.t("chat.suspend_pending")));continue;}
+                            }
+                        }
+                        c.shortcut = None;
+                        if let Some(w) = &mut c.activity.window { w.leave_terminal(); }
+                        screen.draw("",None)?;
+                        c.terminal.pause();
+                        drop(keys);
+                        drop(raw);
+                        healix_platform::sys::suspend_job()?;
+                        raw = RawMode::enter()?;
+                        keys = healix_tui::input::Input::default();
+                        c.terminal.start();
+                        if let Some(w) = &mut c.activity.window { w.reenter()?; }
+                        screen = Screen::default();
+                        settle = Settle::new(self::size());
+                        c.again = true;
+                        c.look_again();
+                        c.snapshot_activity();
+                        continue;
+                    }
                     if c.activity.window.is_some(){c.inspector_key(k);continue;}
                     // Whether the key was there before anybody waited for it.
                     let (waited, from) = (asked.elapsed() < Duration::from_millis(1), c.editor.pos);

@@ -109,3 +109,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0100 | [Inspect work through the session that owns it](docs/adr/0100-live-activity.md) |
 | 0101 | [Prepare a one-use approval shortcut](docs/adr/0101-prepared-approval.md) |
 | 0102 | [Keep live work under its original session](docs/adr/0102-live-owner.md) |
+| 0103 | [Keep interactive work bounded across pauses and repeated requests](docs/adr/0103-bounded-interaction.md) |

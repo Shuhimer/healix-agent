@@ -54,6 +54,7 @@ pub struct Runtime {
     /// Held while a file is compared and replaced, so that sessions editing
     /// the same file cannot overwrite each other unseen.
     pub files: tokio::sync::Mutex<()>,
+    pub(crate) titles: crate::title::Titles,
     /// Whoever starts work of a daemon goes in here first.
     pub gate: Arc<crate::gate::Gate>,
     pub(crate) beside: crate::hooks::Beside,
@@ -209,6 +210,7 @@ impl Runtime {
             shell: Shell::select(&config.execution.shell).ok(),
             programs: PROGRAMS.iter().filter(|p| healix_platform::which(p).is_some()).map(|p| p.to_string()).collect(),
             files: Default::default(),
+            titles: Default::default(),
             gate: Default::default(),
             beside: Default::default(),
             hashes: Default::default(),
@@ -234,11 +236,16 @@ impl Runtime {
         cancel: &CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
         let result = self.model_request(owner, task, req, sink, cancel).await;
-        tracing::debug!(category = "auxiliary", success = result.is_ok(), "model request");
+        let category = match task {
+            "title" => "title",
+            "report" => "report",
+            _ => "auxiliary",
+        };
+        tracing::debug!(category, success = result.is_ok(), "model request");
         result
     }
 
-    async fn model_request(
+    pub(crate) async fn model_request(
         &self,
         owner: &str,
         task: &str,
@@ -254,11 +261,14 @@ impl Runtime {
                 billed.lock().unwrap_or_else(|e| e.into_inner()).push(work);
             }
             e => {
-                if matches!(
-                    e,
-                    StreamEvent::Retry { .. } | StreamEvent::Fallback { .. } | StreamEvent::EffortLowered { .. }
-                ) {
-                    tracing::debug!(category = "retry", "model request");
+                let reason = match &e {
+                    StreamEvent::Retry { .. } => Some("retry"),
+                    StreamEvent::Fallback { .. } => Some("fallback"),
+                    StreamEvent::EffortLowered { .. } => Some("effort"),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    tracing::debug!(reason, "model reroute");
                 }
                 sink(e);
             }
@@ -632,6 +642,14 @@ impl Runtime {
                 }
             };
             let response = self.model_request(&s.id, task, req, &sink, cancel).await;
+            if response.is_err() {
+                tracing::debug!(
+                    category = request_category(end.stands(), &[]),
+                    child = s.depth > 0,
+                    success = false,
+                    "model request"
+                );
+            }
             finish(false);
             let mut resp = match response {
                 Ok(r) => r,
@@ -700,6 +718,8 @@ impl Runtime {
             };
             tracing::debug!(
                 category = request_category(end.stands(), &resp.tool_calls),
+                child = s.depth > 0,
+                success = true,
                 input = resp.usage.input,
                 cached = resp.usage.cached,
                 output = resp.usage.output,

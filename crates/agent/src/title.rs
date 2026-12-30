@@ -5,7 +5,29 @@ use healix_core::config::Priority;
 use healix_core::redact::redact;
 use healix_core::text::{fit, truncate_middle};
 use healix_providers::{ChatRequest, Message};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use tokio_util::sync::CancellationToken;
+
+type Writer = tokio::sync::Mutex<()>;
+
+/// A fast next turn can finish before a slow title request does. Recheck
+/// eligibility after it finishes, without holding a turn or the database.
+#[derive(Default)]
+pub(crate) struct Titles(Mutex<HashMap<String, Weak<Writer>>>);
+
+impl Titles {
+    fn writer(&self, id: &str) -> Arc<Writer> {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|_, w| w.strong_count() != 0);
+        if let Some(current) = active.get(id).and_then(Weak::upgrade) {
+            return current;
+        }
+        let writer = Arc::<Writer>::default();
+        active.insert(id.to_owned(), Arc::downgrade(&writer));
+        writer
+    }
+}
 
 /// Exchanges the title is made from, and prompts until it is made again.
 const EXCHANGES: usize = 5;
@@ -45,6 +67,11 @@ pub async fn refresh(rt: &Runtime, id: &str, cancel: &CancellationToken) -> Resu
     if !rt.config.agent.auto_title {
         return Ok(false);
     }
+    let writer = rt.titles.writer(id);
+    let _guard = tokio::select! {
+        g = writer.lock() => g,
+        _ = cancel.cancelled() => return Ok(false),
+    };
     let last = rt.db.count("SELECT titled FROM sessions WHERE id=?1", [id])?;
     let info = rt.sessions.get(id)?;
     let (seqs, msgs): (Vec<i64>, Vec<Message>) = rt.sessions.history(id)?.into_iter().unzip();
