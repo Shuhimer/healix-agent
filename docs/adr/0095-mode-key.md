@@ -1,21 +1,19 @@
-# 95. Reach temporary approval with the mode key
+# 95. Select one-task auto-approval with the mode key
 
-Adding a permanent profile to the permission cycle would outlive the
-operator who reviewed the task. Keep [ADR 83](0083-session-auto-approval.md)
-and its connection-bound confirmation. A shortcut can only request a
-preview. Activation still needs the displayed scope, an explicit selection
-and the live controller on the server. Enter alone cancels.
+In idle chat Shift+Tab cycles through asking, accepting edits, temporary
+auto-approval and planning. The next press returns to asking. Opening a
+review at every transition interrupted the cycle. The key itself now
+selects the fixed one-task file scope. Keep the draft and show the active
+badge and scope. No startup setting, model output or pasted prompt can
+request this transition.
 
-In an idle chat insert the preview between accepting edits and planning.
-Keep the draft in the editor. Shift+Tab in that preview skips to planning.
-The former direct path into planning remains available during work, with
-older daemons and if the server cannot offer the initial preview. Esc
-leaves the existing mode in place.
+The terminal still exchanges the challenge from [ADR 83](0083-session-auto-approval.md)
+with the daemon. Only the live controller can activate it. Never replay
+a failed activation. Command bundles, timed approval and automatic refusal
+remain off. The options dialog for explicit commands and the web still
+requires review with cancel selected first.
 
-A visible temporary scope takes priority over cycling. Shift+Tab revokes
-it, even during work. Independently accepted edits remain in force and
-the review says so. To avoid changing the underlying mode at all,
-`/permissions` offers a command suggestion after the status and
-[recent decisions](0090-auto-approval-history.md). Observers can inspect
-the same status without receiving an action. The shortcut and suggestion
-need no new protocol method, policy rule or saved preference.
+Revoke before entering planning. During work the key can revoke an
+active scope without starting planning. A busy session or an older
+daemon without support skips activation. Accepting edits remains an
+independent permission if the scope expires before the next key press.

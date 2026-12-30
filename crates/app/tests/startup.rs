@@ -232,7 +232,7 @@ fn auto_approve_requires_a_person_and_defaults_to_cancel() {
 }
 
 #[test]
-fn shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope() {
+fn shift_tab_activates_without_submitting_a_draft_and_revokes_the_scope() {
     let e = Env::new();
     e.daemon();
     let t = e.tui(&[]);
@@ -241,15 +241,12 @@ fn shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope() {
     let info = || e.json(&["session", "show", &id]);
     t.send("unfinished prompt").wait("unfinished prompt");
     t.send("\x1b[Z").wait("accepts edits");
-    t.send("\x1b[Z").wait("Review auto-approval");
-    t.wait("› Cancel");
-    t.wait("Accept edits stays on");
-    assert!(info()["auto_approve"].is_null());
-    t.send("\x1b").wait("› unfinished prompt");
+    let screen =
+        t.send("\x1b[Z").wait_until("automatic mode", |s| s.contains("[AUTO 0]") || s.contains("Review auto-approval"));
     assert_eq!(info()["accept_edits"], true);
-    assert!(info()["auto_approve"].is_null());
-    t.send("\x1b[Z").wait("Review auto-approval");
-    t.answer("\x1b[B").wait("[AUTO 0]");
+    assert_eq!(info()["planning"], false);
+    assert!(screen.contains("[AUTO 0]"), "{screen}");
+    assert!(!screen.contains("Review auto-approval"));
     t.wait("› unfinished prompt");
     let scope = info()["auto_approve"].clone();
     assert_eq!(scope["minutes"], 0);
@@ -258,7 +255,11 @@ fn shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope() {
     t.send("\x1b[Z")
         .wait_until("revoked with draft intact", |s| s.contains("› unfinished prompt") && !s.contains("[AUTO 0]"));
     assert!(info()["auto_approve"].is_null());
-    assert_eq!(info()["accept_edits"], true);
+    t.wait("planning (Shift+Tab)");
+    assert_eq!(info()["planning"], true);
+    t.send("\x1b[Z").wait("asks before changes");
+    assert_eq!(info()["permission"], "interactive");
+    assert_eq!(info()["accept_edits"], false);
     assert!(e.json(&["task", "list"]).as_array().unwrap().is_empty());
 }
 
@@ -278,4 +279,22 @@ fn permissions_offers_the_review_and_never_enables_on_enter_alone() {
     t.line("/permissions").wait("› /permissions normal");
     t.send("\r").wait_until("revoked", |s| !s.contains("[AUTO 0]") && s.contains("asks before changes"));
     assert!(e.json(&["session", "list"])[0]["auto_approve"].is_null());
+}
+
+#[test]
+fn requested_review_can_still_be_cancelled_while_accepting_edits() {
+    let e = Env::new();
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_owned();
+    let info = || e.json(&["session", "show", &id]);
+    t.send("\x1b[Z").wait("accepts edits");
+    t.line("/permissions auto-approve").wait("Review auto-approval");
+    t.wait("› Cancel");
+    t.wait("Accept edits stays on");
+    assert!(info()["auto_approve"].is_null());
+    t.send("\x1b").wait("Auto-approval unchanged.");
+    assert_eq!(info()["accept_edits"], true);
+    assert!(info()["auto_approve"].is_null());
 }

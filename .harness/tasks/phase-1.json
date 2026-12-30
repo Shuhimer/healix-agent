@@ -3426,20 +3426,21 @@
   {
     "id": "A-64",
     "title": "Reach temporary approval with the mode key",
-    "description": "Use the existing server preview and a visible confirmation when cycling through permissions or inspecting their status.",
+    "description": "Let the mode key select the default scope directly and keep the options dialog for custom scopes.",
     "phase": 1,
     "priority": "P1",
     "dependencies": [
       "A-54"
     ],
     "acceptance": [
-      "Keep the draft and leave consent disabled until a person confirms",
-      "Let the same key skip the preview or revoke an active scope",
+      "Keep the draft and require a direct key press for a one-task scope without command bundles",
+      "Revoke before planning and return to asking with the next key press",
       "Keep planning available during work and leave control checks on the server"
     ],
     "status": "implemented",
     "tests": [
-      "crates/app/tests/startup.rs::shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope",
+      "crates/app/tests/startup.rs::shift_tab_activates_without_submitting_a_draft_and_revokes_the_scope",
+      "crates/app/tests/startup.rs::requested_review_can_still_be_cancelled_while_accepting_edits",
       "crates/app/tests/startup.rs::permissions_offers_the_review_and_never_enables_on_enter_alone",
       "crates/app/tests/person.rs::modes_change_with_a_key_and_escape_stops",
       "crates/app/tests/plan.rs::the_key_starts_and_ends_planning_and_a_plan_waits_for_its_reader"
@@ -3456,7 +3457,7 @@
       "An older daemon without temporary approval skips this step. Independent permissions continue to apply."
     ],
     "evidence": [
-      "Two PTY checks failed on the original client. Shift+Tab entered planning immediately and /permissions offered no keyboard action."
+      "The direct activation test failed on the review screen before the shortcut change."
     ]
   },
   {

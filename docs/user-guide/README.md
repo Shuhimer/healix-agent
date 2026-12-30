@@ -80,15 +80,15 @@ only. The line above the input shows it:
 | --- | --- |
 | asks before changes | the default |
 | accepts edits | edits of files inside the workspace need no approval, everything else asks |
-| Review auto-approval | in an idle chat you control, check the proposed temporary scope before deciding |
+| [AUTO] | immediately approve ordinary source edits for the next foreground task |
 | planning | nothing is changed until you agree to a plan |
 
-From **accepts edits**, press Shift+Tab to review temporary approval. Press
-Shift+Tab again to skip to planning. Esc or Enter on Cancel returns to
-accepting edits. A running task or an older daemon skips the review. If an
-[AUTO] badge is already visible, Shift+Tab revokes the temporary scope.
-The underlying mode still applies. Use `/permissions interactive` to ask
-before edits again.
+From **accepts edits**, Shift+Tab immediately enables temporary approval
+in an idle chat you control. Press again to revoke and enter planning,
+then once more to ask before changes. During work the key only revokes
+an active scope. Unsupported daemons skip activation. If the scope
+expires, accepting edits still applies. Use `/permissions interactive`
+to ask before edits again. Command bundles require separate review.
 
 `/plan`, or `/plan` with what you want, starts planning too. The agent looks around,
 shows the whole plan and a list: yes, and edits are accepted; yes, and it asks before

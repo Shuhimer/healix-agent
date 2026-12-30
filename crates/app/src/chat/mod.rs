@@ -1259,7 +1259,7 @@ impl Chat<'_> {
         true
     }
 
-    /// Ask, accept edits, plan, and from the start.
+    /// Ask, accept edits, temporary auto-approval, plan, then ask again.
     fn next_mode(&mut self) {
         if self.mode != "interactive" {
             let m = self.t("chat.need_control");
@@ -1268,7 +1268,11 @@ impl Chat<'_> {
         }
         if self.info["auto_approve"].is_object() && self.can(auto::METHOD) {
             self.menu = None;
-            self.auto_request = Some(auto::Action::Off);
+            self.auto_request = Some(if self.can("plan") && self.may_review_auto() {
+                auto::Action::OffThenPlan
+            } else {
+                auto::Action::Off
+            });
             return;
         }
         let edits = self.info["accept_edits"] == true;
