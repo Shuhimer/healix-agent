@@ -11,7 +11,7 @@ use healix_client::transport::{Local, Remote};
 use healix_core::config::A2aConfig;
 use healix_core::i18n::Problem;
 use healix_core::{Config, brand, mcp_json, settings};
-use healix_providers::{ChatRequest, Message, ToolSpec};
+use healix_providers::{ChatRequest, Message, ProviderError, ToolSpec};
 use healix_storage::LockedDatabase;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -222,27 +222,49 @@ pub async fn provider(app: &App, cmd: ProviderCmd) -> Result<i32> {
                 out.push(test_provider(app, &n).await);
             }
             let ok = out.iter().all(|r| r["ok"] == true);
-            let v = json!(out);
-            app.say(
+            let v = Value::Array(out);
+            let mut text = view::list(
                 &v,
-                &view::list(
-                    &v,
-                    &[
-                        ("provider", "PROVIDER"),
-                        ("model", "MODEL"),
-                        ("ok", "ANSWERS"),
-                        ("streaming", "STREAMS"),
-                        ("tools", "TOOLS"),
-                        ("first_token_ms", "FIRST TOKEN MS"),
-                        ("total_ms", "TOTAL MS"),
-                        ("error", "ERROR"),
-                    ],
-                ),
+                &[
+                    ("provider", "PROVIDER"),
+                    ("model", "MODEL"),
+                    ("ok", "ANSWERS"),
+                    ("streaming", "STREAMS"),
+                    ("tools", "TOOLS"),
+                    ("first_token_ms", "FIRST TOKEN MS"),
+                    ("total_ms", "TOTAL MS"),
+                ],
             );
+            // The error column used to cut off the provider's explanation.
+            for row in v.as_array().into_iter().flatten().filter(|r| r["ok"] == false) {
+                text.push_str(&format!("\n{}: {}", view::cell(&row["provider"]), view::cell(&row["error"])));
+            }
+            app.say(&v, &text);
             return Ok(if ok { 0 } else { exit::FAILED });
         }
     }
     Ok(0)
+}
+
+// Translate the known category only. Keep provider detail as data and
+// preserve the original English Display representation for JSON consumers.
+fn provider_failure(app: &App, error: &ProviderError) -> String {
+    if app.global.json {
+        return error.to_string();
+    }
+    let (key, detail) = match error {
+        ProviderError::Auth(s) => ("err.provider.auth", s),
+        ProviderError::RateLimited { message, .. } => ("err.provider.rate", message),
+        ProviderError::Unavailable(o) => ("err.provider.unavailable", &o.message),
+        ProviderError::Timeout(s) => ("err.provider.timeout", s),
+        ProviderError::Network(s) => ("err.provider.network", s),
+        ProviderError::Invalid(s) => ("err.provider.invalid", s),
+        ProviderError::ContextTooLong(s) => ("err.provider.context", s),
+        ProviderError::Malformed(s) => ("err.provider.malformed", s),
+        ProviderError::NotConfigured(s) => ("err.provider.config", s),
+        ProviderError::Cancelled => return app.lang.t("err.provider.cancelled"),
+    };
+    app.lang.tf(key, &[("detail", detail)])
 }
 
 /// One small streamed request with one tool.
@@ -279,7 +301,10 @@ pub async fn test_provider(app: &App, name: &str) -> Value {
         let mark = |_| {
             first.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(start.elapsed().as_millis() as u64);
         };
-        let a = router.chat("default", req, &mark, &Default::default()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let a = router
+            .chat("default", req, &mark, &Default::default())
+            .await
+            .map_err(|e| anyhow::Error::msg(provider_failure(app, &e)))?;
         let first = *first.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::Ok(
             json!({"provider": name, "model": model, "ok": true, "streaming": cfg.supports_streaming && first.is_some(),
@@ -309,9 +334,14 @@ pub fn model(app: &App, cmd: ModelCmd) -> Result<i32> {
             app.say(&v, &view::list(&v, &[("model", "MODEL"), ("context_window", "CONTEXT"), ("default", "DEFAULT")]));
         }
         ModelCmd::Select { model } => {
-            let m = healix_providers::ModelRouter::new((*app.config).clone())
-                .parse(&model)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let m = healix_providers::ModelRouter::new((*app.config).clone()).parse(&model).map_err(|e| {
+                let message = if !app.global.json && matches!(e, ProviderError::NotConfigured(_)) {
+                    view::tf("err.provider.model", &[("model", &format!("{model:?}")), ("program", brand::BIN_NAME)])
+                } else {
+                    provider_failure(app, &e)
+                };
+                anyhow::Error::msg(message)
+            })?;
             app.edit_config(|d| {
                 // The shorter form wins over the one below our own key.
                 Ok(settings::set(d, &["model".into()], json!(m.to_string()))?)

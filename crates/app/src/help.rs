@@ -103,6 +103,19 @@ pub fn hint(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
     Some(view::tf("err.cli.prompt", &[("program", healix_core::brand::BIN_NAME)]))
 }
 
+// Keep validation in clap. A range violation can have a string source
+// instead of ParseIntError, so use the option that failed, not English text.
+fn value_reason(arg: &str, source: &(dyn std::error::Error + 'static)) -> String {
+    let max = match arg.split_whitespace().next() {
+        Some("--host") => return view::t("err.cli.ip"),
+        Some("--port" | "--status") => u64::from(u16::MAX),
+        Some("--attempts" | "--max-steps" | "--failures" | "--retries") => u64::from(u32::MAX),
+        _ if source.is::<std::num::ParseIntError>() => u64::MAX,
+        _ => return source.to_string(),
+    };
+    view::tf("err.cli.integer", &[("max", &max.to_string())])
+}
+
 /// What was wrong with a command line, or nothing for what clap says well
 /// enough by itself (help and version).
 pub fn refusal(e: &clap::Error) -> Option<String> {
@@ -131,7 +144,12 @@ pub fn refusal(e: &clap::Error) -> Option<String> {
     };
     let command = get(ContextKind::InvalidSubcommand);
     let other = get(ContextKind::PriorArg);
-    let why = std::error::Error::source(e).map(|s| format!(": {s}")).unwrap_or_default();
+    let why = std::error::Error::source(e)
+        .map(|s| {
+            let why = if e.kind() == ErrorKind::ValueValidation { value_reason(&arg, s) } else { s.to_string() };
+            format!(": {why}")
+        })
+        .unwrap_or_default();
     let mut out =
         view::tf(key, &[("arg", &arg), ("value", &value), ("command", &command), ("other", &other), ("why", &why)]);
     let valid = get(ContextKind::ValidValue);

@@ -2,6 +2,7 @@
 //! there have the same name and form here; everything that only this program
 //! knows is under one key, `healix`.
 use crate::config::{CONFIG_VERSION, Config, ConfigError, Profile, ProviderKind};
+use crate::i18n::Said;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -567,14 +568,17 @@ pub fn full_key(key: &str) -> Vec<String> {
 
 /// Set one value; `null` removes it.
 pub fn set(doc: &mut Value, key: &[String], v: Value) -> Result<(), ConfigError> {
-    let (last, parents) = key.split_last().ok_or_else(|| ConfigError::Edit("empty key".into()))?;
+    let (last, parents) = key.split_last().ok_or_else(|| ConfigError::Edit(Said::new("err.settings.empty")))?;
     let mut at = doc;
     for (i, p) in parents.iter().enumerate() {
-        let o =
-            at.as_object_mut().ok_or_else(|| ConfigError::Edit(format!("{} is not an object", key[..i].join("."))))?;
+        let o = at
+            .as_object_mut()
+            .ok_or_else(|| ConfigError::Edit(Said::new("err.settings.object").with("key", key[..i].join("."))))?;
         at = o.entry(p.as_str()).or_insert_with(|| json!({}));
     }
-    let o = at.as_object_mut().ok_or_else(|| ConfigError::Edit(format!("{} is not an object", parents.join("."))))?;
+    let o = at
+        .as_object_mut()
+        .ok_or_else(|| ConfigError::Edit(Said::new("err.settings.object").with("key", parents.join("."))))?;
     if v.is_null() {
         o.shift_remove(last);
     } else if parents == ["env"] && (v.is_number() || v.is_boolean()) {

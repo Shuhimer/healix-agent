@@ -339,6 +339,14 @@ Several providers and models can be registered (`models` of a provider).
 services for everything they offer. `/model openai/NAME` changes it directly,
 `healix model select` the default for new sessions.
 
+Use `healix model list` to check provider and model names. To send a small
+request to one service, run `healix provider test NAME`. This may incur a
+charge. Check the error below the table if a request fails. In Korean mode,
+HEALIX explains the failure category in Korean and preserves the service
+message after redaction. System and parser details can also be in their
+original language. A rejected `config set` leaves the file unchanged.
+Use `--json` for the existing English diagnostics in scripts.
+
 ### Long conversations
 
 The model has limited room. When it fills up, older parts are replaced by a
