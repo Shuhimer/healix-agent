@@ -120,32 +120,55 @@ pub struct Live<'a> {
 
 /// Split into rows of at most `width` columns. Color sequences take no space.
 pub fn wrap(s: &str, width: usize) -> Vec<String> {
-    let mut rows = vec![String::new()];
+    let mut rows = vec![];
+    let (mut row, mut style) = (String::new(), String::new());
     let mut w = 0;
-    let mut esc = false;
-    for g in s.graphemes(true) {
-        if g == "\n" {
-            rows.push(String::new());
-            w = 0;
-            continue;
+    let end = |row: &mut String, style: &str| {
+        if !style.is_empty() {
+            row.push_str("\x1b[0m");
         }
-        let gw = if g == "\u{1b}" || esc {
-            esc = !(esc && g.starts_with(|c: char| c.is_ascii_alphabetic()));
-            0
-        } else if g == "\t" {
-            4
+        std::mem::take(row)
+    };
+    for (n, part) in s.split('\x1b').enumerate() {
+        // External text is cleaned before painting. Only replay the limited
+        // set of attributes used by view::paint on continuation rows.
+        let cleaned;
+        let content = if n == 0 {
+            part
+        } else if let Some((code, rest)) = part.strip_prefix('[').and_then(|s| s.split_once('m'))
+            && ["", "0", "1", "2", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "95", "96"]
+                .contains(&code)
+        {
+            let attr = &part[..part.len() - rest.len()];
+            if matches!(code, "" | "0") {
+                style.clear();
+            } else if !style.contains(attr) {
+                style.push('\x1b');
+                style.push_str(attr);
+            }
+            row.push('\x1b');
+            row.push_str(attr);
+            rest
         } else {
-            text::width(g)
+            cleaned = text::strip_ansi(&format!("\x1b{part}"));
+            &cleaned
         };
-        if w + gw > width {
-            rows.push(String::new());
-            w = 0;
+        for g in content.graphemes(true) {
+            let g = if g == "\t" { "    " } else { g };
+            let gw = text::width(g);
+            let newline = matches!(g, "\n" | "\r\n");
+            if newline || w > 0 && w + gw > width {
+                rows.push(end(&mut row, &style));
+                row.push_str(&style);
+                w = 0;
+            }
+            if !newline && !g.starts_with(char::is_control) {
+                row.push_str(g);
+                w += gw;
+            }
         }
-        if let Some(r) = rows.last_mut() {
-            r.push_str(if g == "\t" { "    " } else { g });
-        }
-        w += gw;
     }
+    rows.push(end(&mut row, &style));
     rows
 }
 
@@ -287,6 +310,25 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_styles_are_independent_rows() {
+        assert_eq!(wrap("a\x1b[2Jb\x1b]0;title\x07c", 40), ["abc"]);
+        for width in [40, 80, 40] {
+            for (code, tag) in [("31", "error "), ("32", "+ ")] {
+                let raw = format!("{tag}{}", "한e\u{301}👩‍💻".repeat(60));
+                let start = format!("\x1b[{code}m");
+                let lines = wrap(&format!("{start}{raw}\x1b[0m\nplain"), width);
+                let (plain, styled) = lines.split_last().unwrap();
+                assert_eq!(plain, "plain");
+                assert_eq!(text::strip_ansi(&styled.concat()), raw);
+                assert!(styled.iter().all(|l| l.starts_with(&start)
+                    && l.ends_with("\x1b[0m")
+                    && text::width(&text::strip_ansi(l)) <= width));
+                assert_eq!(wrap(&raw, width).concat(), raw);
+            }
+        }
+    }
 
     #[test]
     fn layout_places_the_cursor_in_wide_text() {
