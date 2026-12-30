@@ -53,6 +53,9 @@ pub fn screen_word(label: &str) -> String {
 pub fn error(e: &anyhow::Error) -> String {
     let all = format!("{e:#}");
     let lang = screen();
+    if let Some(config) = e.downcast_ref::<healix_core::config::ConfigError>() {
+        return all.replace(&config.to_string(), &config.text(lang));
+    }
     if let Some(said) = e.downcast_ref::<Said>() {
         return all.replace(&said.to_string(), &said.text(lang));
     }

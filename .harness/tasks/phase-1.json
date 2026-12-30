@@ -3263,6 +3263,133 @@
     ]
   },
   {
+    "id": "A-60",
+    "title": "Check local support separately from sandbox enforcement",
+    "description": "Explain host limitations before enabling command isolation in the current workspace.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-24",
+      "A-55"
+    ],
+    "acceptance": [
+      "Probe the local backend on explicit request even when disabled",
+      "Require an active workspace sandbox without changing policy or ordinary doctor readiness",
+      "Keep probe paths out of shell code"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/readiness.rs::sandbox_readiness_distinguishes_local_support_from_enforcement",
+      "crates/app/tests/readiness.rs::ordinary_doctor_points_to_the_probe_without_requiring_a_sandbox",
+      "crates/platform/src/sandbox/seatbelt.rs::the_probe_path_is_a_separate_argument"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/doctor.rs",
+      "crates/app/src/cli.rs",
+      "crates/platform/src/sandbox/seatbelt.rs"
+    ],
+    "limitations": [
+      "Local status only. Windows and external helpers are not added as backends."
+    ],
+    "evidence": [
+      "The CLI rejected the sandbox purpose and the disabled check gave no probe instructions. A path containing an apostrophe was part of shell code."
+    ]
+  },
+  {
+    "id": "A-61",
+    "title": "Separate tool execution and session events from orchestration",
+    "description": "Keep existing protocol, policy and screen behavior while separating the responsibilities of large modules.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-57",
+      "A-58"
+    ],
+    "acceptance": [
+      "Keep role checks, attachment, approval handling and the tool policy on their existing paths",
+      "Isolate browser row replay and eviction per pane without a DOM or a daemon",
+      "Embed and check the new asset without changing the protocol"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/src/web/mod.rs::the_browser_is_embedded_and_only_named_assets_are_public",
+      "crates/app/src/web/mod.rs::no_script_of_the_browser_makes_markup_or_code_of_text",
+      "crates/server/tests/sessions.rs::one_controller_many_observers",
+      "crates/server/tests/sessions.rs::feed_survives_connection_loss_without_gaps",
+      "crates/server/tests/tasks.rs::approvals_are_bound_to_the_reviewed_operation",
+      "crates/app/tests/screens.rs::watching_stays_watching_after_a_look_aside",
+      "crates/agent/tests/reuse.rs::a_service_can_reuse_most_of_long_work",
+      "crates/app/tests/screens.rs::what_leads_nowhere_shows_nothing_twice"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-feed.mjs",
+      "node sdk/generate.mjs --check"
+    ],
+    "files": [
+      "crates/agent/src/runtime/calls.rs",
+      "crates/server/src/rpc/control.rs",
+      "crates/server/src/rpc/subscribe.rs",
+      "crates/server/src/tasks/events.rs",
+      "crates/app/src/chat/events.rs",
+      "web/feed.js",
+      "scripts/web-feed.mjs"
+    ],
+    "limitations": [
+      "The isolated browser tests cover row state. Layout and transport require browser checks."
+    ],
+    "evidence": [
+      "The asset test and isolated feed tests failed before extraction. Separate panes, parallel tool results, resets and eviction are covered.",
+      "The terminal test observed a pasted host name containing the next command. It now waits for both missing-target errors instead of matching the echoed input. All 19 screen tests passed.",
+      "A local source comparison matched 228 Rust function bodies before and after extraction, ignoring visibility. Chromium 156 with a scripted model passed the browser exercise, including four panes and 40,000 events."
+    ]
+  },
+  {
+    "id": "A-62",
+    "title": "Explain common command and settings errors in Korean",
+    "description": "Localize CLI value diagnostics, invalid settings, provider checks and model selection errors while keeping machine-readable messages in English.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Report integer ranges and IP address examples in Korean for invalid CLI input",
+      "Keep external details visible below the provider test table and retain English JSON and exit codes",
+      "Explain rejected configuration edits without modifying settings"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/korean.rs::invalid_numbers_and_web_addresses_explain_the_expected_input",
+      "crates/app/tests/korean.rs::provider_diagnostics_keep_the_detail_and_json_contract",
+      "crates/app/tests/korean.rs::unknown_model_points_to_the_list_in_korean",
+      "crates/app/tests/korean.rs::settings_errors_explain_the_problem_without_changing_the_file"
+    ],
+    "verify": [
+      "cargo test -p healix --test korean --test untranslated",
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/help.rs",
+      "crates/app/src/local.rs",
+      "crates/app/src/view.rs",
+      "crates/core/src/config.rs",
+      "crates/core/src/settings.rs"
+    ],
+    "limitations": [
+      "The language of provider, system and parser details is unchanged. Offline tests use a scripted model."
+    ],
+    "evidence": [
+      "Four CLI regressions reproduced raw English validation errors, truncated provider details, a model parsing error and a settings version error in Korean mode."
+    ]
+  },
+  {
     "id": "A-63",
     "title": "Measure recall over many turns in one session",
     "description": "Offer an explicit, bounded endurance case in the live model harness with per-turn evidence.",

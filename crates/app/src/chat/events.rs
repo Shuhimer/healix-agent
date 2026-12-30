@@ -1,0 +1,217 @@
+//! Interpret live session events, replay after attachment and reconcile missed task endings.
+use super::{Chat, Msg, rewind};
+use crate::markdown::Markdown;
+use crate::view::{self, dim, yellow};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+impl Chat<'_> {
+    /// Print what an event tells, apart from what came before.
+    pub(super) fn show(&mut self, e: &healix_client::Event) {
+        let was_small = self.small;
+        let Some(t) = self.seen.source(e) else { return };
+        let result = matches!(e.kind.as_str(), "tool.completed" | "tool.failed");
+        let block = result || matches!(e.kind.as_str(), "message.user" | "message.assistant" | "input.requested");
+        // Short results in a row stay together.
+        if block && !(result && was_small && self.seen.small) {
+            self.gap();
+        }
+        self.print(t);
+        self.small = result && self.seen.small;
+    }
+
+    pub(super) fn replay(&mut self, e: &healix_client::Event, shown: i64) {
+        match e.kind.as_str() {
+            // These are shown again from the current state if still open.
+            "approval.requested" | "grants.proposed" | "usage" | "message.delta" => {}
+            k if k.starts_with("client.") => {}
+            // It is already there, but calls that began then may still run.
+            _ if e.seq <= shown => {
+                self.seen.event(e);
+            }
+            "message.assistant" | "context.rewound" => self.event(e),
+            _ => self.show(e),
+        }
+    }
+
+    /// The end of the work may have been told while nobody was connected, and
+    /// not be stored. Everything stored comes by itself, and gets a moment to.
+    pub(super) fn look_again(&self) {
+        let Some((id, _)) = self.running.clone() else { return };
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Ok(t) = link.get("task.get", json!({"id": id})).await {
+                let _ = tx.send(Msg::Task(t));
+            }
+        });
+    }
+    pub(super) fn task_is(&mut self, t: Value) {
+        let kind = match t["state"].as_str() {
+            Some("completed") => "task.completed",
+            Some("failed" | "interrupted") => "task.failed",
+            Some("cancelled") => "task.progress",
+            _ => return,
+        };
+        if self.running.as_ref().is_some_and(|(id, _)| t["id"] == id.as_str()) {
+            let (at, session) = (healix_core::now(), self.id.clone());
+            self.event(&healix_client::Event { seq: 0, at, kind: kind.into(), session, task: None, payload: t, v: 1 });
+        }
+    }
+
+    pub(super) fn event(&mut self, e: &healix_client::Event) {
+        let p = &e.payload;
+        let id = p["id"].as_str().unwrap_or("");
+        match e.kind.as_str() {
+            "message.delta" => {
+                let t = view::clean(p["text"].as_str().unwrap_or(""));
+                if self.streamed.is_empty() && !t.is_empty() {
+                    self.gap();
+                }
+                self.streamed.push_str(&t);
+                self.partial.push_str(&t);
+                while let Some(i) = self.partial.find('\n') {
+                    let l: String = self.partial.drain(..=i).collect();
+                    self.answer_line(l.trim_end_matches('\n'));
+                }
+                return;
+            }
+            "message.assistant" => {
+                let full = view::clean(p["text"].as_str().unwrap_or(""));
+                // Anything lost during a reconnect is completed from the full text.
+                let rest = match full.strip_prefix(self.streamed.as_str()) {
+                    Some(r) => format!("{}{r}", self.partial),
+                    None if self.streamed.starts_with(full.as_str()) => self.partial.clone(),
+                    None => full,
+                };
+                if self.streamed.is_empty() {
+                    self.gap();
+                }
+                self.partial.clear();
+                for l in rest.lines() {
+                    self.answer_line(l);
+                }
+                self.answer_ends();
+                self.streamed.clear();
+                return;
+            }
+            "message.reset" => {
+                self.partial.clear();
+                self.streamed.clear();
+                self.shown.close();
+                self.md = Markdown::new(self.seen.width);
+            }
+            "context.rewound" => {
+                let t = rewind::told(self.app, p);
+                self.gap();
+                self.print(t);
+                if p["conversation"] == true {
+                    // Not known before the next request.
+                    self.info["context_tokens"] = Value::Null;
+                }
+                return;
+            }
+            "steps.changed" => self.steps.set(p),
+            "usage" => {
+                self.info["context_tokens"] = p["context_tokens"].clone();
+                self.info["context_window"] = p["context_window"].clone();
+            }
+            "tool.started" | "tool.completed" | "tool.failed" => {
+                healix_client::proto::tool_progress(&mut self.info, e.kind == "tool.started", p);
+            }
+            "message.user" => self.others_wrote(p["text"].as_str().unwrap_or("")),
+            "grants.proposed" => return self.set_list(p),
+            "grants.answered" if self.list["id"] == p["id"] => self.list = Value::Null,
+            "approval.requested" => {
+                self.off_list(&p["id"]);
+                if self.approvals.iter().all(|a| a["id"] != p["id"]) {
+                    self.approvals.push_back(p.clone());
+                    if self.approvals.len() == 1 && self.mode == "interactive" {
+                        self.stash();
+                    }
+                }
+                return;
+            }
+            "approval.resolved" => {
+                self.off_list(&p["id"]);
+                let first = self.approvals.front().is_some_and(|a| a["id"] == p["id"]);
+                self.approvals.retain(|a| a["id"] != p["id"]);
+                if first {
+                    self.unstash();
+                    if !self.approvals.is_empty() && self.mode == "interactive" {
+                        self.stash();
+                    }
+                }
+                // The person who just decided knows; the call follows.
+                let mine = self.decided.as_deref() == p["id"].as_str();
+                if p["status"] == "approved" || p["status"] == "settled" {
+                    if !mine {
+                        let what = view::cell(&p["context"]["summary"]);
+                        let who = view::cell(&p["decided_by"]);
+                        let t = self.app.lang.tf("chat.approved_by", &[("who", &who), ("what", &what)]);
+                        self.print(dim(&t));
+                    }
+                    return;
+                }
+            }
+            "input.requested" => {
+                self.question = Some(p.clone());
+                self.stash();
+            }
+            "input.resolved" => {
+                self.question = None;
+                self.unstash();
+            }
+            "approval.scope_ended" => self.info["auto_approve"] = Value::Null,
+            "client.control" => {
+                let mine = p["client"] == self.link.client_id();
+                if mine {
+                    self.mode = "interactive".into();
+                    if self.asking > 0 {
+                        (self.readonly, self.follow) = (false, false);
+                    }
+                } else if !p["controller"].is_null() && self.mode == "interactive" {
+                    self.mode = "read_only".into();
+                    let m = self.t("chat.lost_control");
+                    self.print(yellow(&m));
+                }
+            }
+            k if k.starts_with("session.") => {
+                if p["id"] == self.id.as_str() {
+                    let (u, w) = (self.info["context_tokens"].clone(), self.info["context_window"].clone());
+                    self.info = p.clone();
+                    if self.info["context_tokens"].is_null() {
+                        self.info["context_tokens"] = u;
+                        self.info["context_window"] = w;
+                    }
+                }
+            }
+            k if k.starts_with("task.") => {
+                let active =
+                    matches!(p["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"));
+                match (&self.running, active) {
+                    (None, true) => self.running = Some((id.into(), Instant::now())),
+                    (Some((r, _)), false) if r == id => {
+                        self.running = None;
+                        self.question = None;
+                        if !self.partial.is_empty() {
+                            let l = std::mem::take(&mut self.partial);
+                            self.answer_line(&l);
+                        }
+                        self.answer_ends();
+                        for t in self.seen.abandon() {
+                            self.gap();
+                            self.print(t);
+                        }
+                        self.streamed.clear();
+                        self.end_steps(p["state"] == "completed");
+                        self.unstash();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        self.show(e);
+    }
+}

@@ -153,6 +153,19 @@ in advance survive a restart of the daemon. The emergency pause, reading only, p
 A [sandbox](configuration.md#sandbox) limits what a command can do after you said yes. It is off until
 you set `sandbox.enabled`.
 
+Run `healix doctor --for sandbox --json` in the workspace on the host that
+will run commands. The `sandbox support` check probes this system even when
+the setting is off. Look for `available` and, if true, `means`, `signals`
+and `devices`. The separate `sandbox` check reports the effective `state`.
+Only `on` meets this requirement. `off`, `refused` and `without` (explicit
+permission to run unprotected when unavailable) exit with code 1. Missing
+signal or device controls are warnings. Ordinary doctor still allows `off`.
+
+On Linux check Landlock and seccomp. On macOS check Seatbelt. Native Windows
+has no supported backend. If isolation is required, run HEALIX inside a
+supported Linux VM and check again there. The check does not inspect a
+running daemon or prove that a VM isolates shared files or networking.
+
 Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
 
 `@src/main.rs` in a prompt gives the model that file along with it, up to a size
@@ -338,6 +351,14 @@ Several providers and models can be registered (`models` of a provider).
 `/model` shows them and you choose one for this conversation; Tab asks the
 services for everything they offer. `/model openai/NAME` changes it directly,
 `healix model select` the default for new sessions.
+
+Use `healix model list` to check provider and model names. To send a small
+request to one service, run `healix provider test NAME`. This may incur a
+charge. Check the error below the table if a request fails. In Korean mode,
+HEALIX explains the failure category in Korean and preserves the service
+message after redaction. System and parser details can also be in their
+original language. A rejected `config set` leaves the file unchanged.
+Use `--json` for the existing English diagnostics in scripts.
 
 ### Long conversations
 

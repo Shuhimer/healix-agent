@@ -10,6 +10,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.
 
+- Check local sandbox support separately from the current workspace with
+  `healix doctor --for sandbox`. It fails if commands would run unprotected.
 - See active tools and the number of edited files in chat and the dashboard.
   Check the session cost with `/session`. The terminal shows provider retry
   delays and warns when a result has not reached the database.
@@ -29,8 +31,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Check local readiness with `doctor --for coding|daemon|monitoring|web`.
   A new `run` no longer leaves an empty session when no model is configured.
 
+### Changed
+
+- Separate session control, event handling and tool execution into smaller
+  modules. Browser timelines can now be tested without a connection or a DOM.
+
 ### Fixed
 
+- Explain numeric options, IP addresses, settings errors and model selection
+  in Korean. Provider tests show the error below the table so the column
+  width cannot hide its detail.
 - Recover rejected terminal prompts with their pictures. Check missing task
   receipts in chat and web without automatically resending a prompt.
 - Return the full answer from `run`, `task show`, `task wait` and the TypeScript SDK

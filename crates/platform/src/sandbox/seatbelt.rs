@@ -163,23 +163,35 @@ pub fn wrap(l: &Resolved, network: bool, tty: Option<&Path>, argv: &[String]) ->
     Ok(v)
 }
 
+fn write_probe(path: &Path) -> Vec<&std::ffi::OsStr> {
+    ["/bin/sh", "-c", r#"(echo x > "$1") || exit 73"#, "probe"]
+        .into_iter()
+        .map(std::ffi::OsStr::new)
+        .chain([path.as_os_str()])
+        .collect()
+}
+
 /// It cannot be used within another sandbox, so it is tried.
 pub fn probe() -> Result<Support, Said> {
     let none = Resolved { write: vec![], no_read: vec![], read: vec![] };
-    let try_out = |script: &str| {
-        let argv = wrap(&none, false, None, &["/bin/sh".into(), "-c".into(), script.into()])?;
-        std::process::Command::new(&argv[0]).args(&argv[1..]).stdin(std::process::Stdio::null()).output()
+    let try_out = |args: &[&std::ffi::OsStr]| {
+        let argv = wrap(&none, false, None, &[])?;
+        std::process::Command::new(&argv[0]).args(&argv[1..]).args(args).stdin(std::process::Stdio::null()).output()
     };
     let fails = |why: String| Err(Said::new("e.sandbox_does_not_hold").with("why", why));
-    match try_out("exit 0") {
+    match try_out(&["/bin/sh", "-c", "exit 0"].map(std::ffi::OsStr::new)) {
         Err(e) => return fails(format!("{PROGRAM}: {e}")),
         Ok(o) if !o.status.success() => return fails(String::from_utf8_lossy(&o.stderr).trim().to_string()),
         Ok(_) => {}
     }
-    // Writing must fail where nothing may be written.
-    let f = std::env::temp_dir().join(format!("healix-sandbox-{}", std::process::id()));
-    let held = try_out(&format!("echo x > '{}'", f.display())).is_ok_and(|o| !o.status.success()) && !f.exists();
-    let _ = std::fs::remove_file(&f);
+    // Pass the private probe path as data. Only the expected failed write counts.
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(e) => return fails(e.to_string()),
+    };
+    let f = dir.path().join("check");
+    let held =
+        try_out(&write_probe(&f)).is_ok_and(|o| o.status.code() == Some(73)) && matches!(f.try_exists(), Ok(false));
     if !held {
         return fails("it was accepted without effect".into());
     }
@@ -189,6 +201,14 @@ pub fn probe() -> Result<Support, Said> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_path_is_a_separate_argument() {
+        let path = Path::new("/tmp/someone's 작업/check");
+        let argv = write_probe(path);
+        assert_eq!(argv.last().copied(), Some(path.as_os_str()));
+        assert_eq!(argv[2], write_probe(Path::new("/other"))[2]);
+    }
 
     #[test]
     fn the_last_rule_forbids() {
