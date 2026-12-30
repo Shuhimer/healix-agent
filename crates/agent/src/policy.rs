@@ -439,6 +439,20 @@ impl PolicyEngine {
         }
     }
 
+    /// Detaching is an explicit operator action on an already approved
+    /// command. Never detach a file operation whose assessment required
+    /// observing its completion, or a command requiring mandatory review.
+    pub fn may_background(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> bool {
+        if profile == Profile::ReadOnly || !a.alters.is_empty() || a.risk >= Risk::R4 || self.paused() {
+            return false;
+        }
+        [tool, "process_start"].iter().all(|name| match self.decide(name, a, profile, workspace) {
+            Decision::Allow => true,
+            Decision::Ask { risk, always, .. } => risk < Risk::R4 && !always,
+            Decision::Deny { .. } => false,
+        })
+    }
+
     pub fn decide(&self, tool: &str, a: &Assessment, profile: Profile, workspace: &Path) -> Decision {
         let d = self.decide_one(tool, a, profile, workspace);
         let Some(inner) = &a.inner else { return d };

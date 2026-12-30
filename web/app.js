@@ -443,7 +443,7 @@ function pane(sid, summary, watch = false) {
   const labels = { all:"activityAll", agents:"agents", jobs:"activityJobs", thought:"activityThinking",
     tools:"activityTools", changes:"changes" };
   const states = { waiting:"waiting", running:"activityRunning", failed:"activityFailed",
-    completed:"activityDone", cancelled:"activityStopped", unknown:"activityUnknown" };
+    moved:"activityMoved", completed:"activityDone", cancelled:"activityStopped", unknown:"activityUnknown" };
   const detailRows = new Map(), stopping = new Set();
   let filter = "all", detailSub = "", activityFrame = 0, generation = 0;
   for (const group of Object.keys(labels)) {
@@ -532,11 +532,30 @@ function pane(sid, summary, watch = false) {
       output.hidden = !next;
       const target = activity.target(row);
       const allowed = target && canAct() && hello.capabilities.includes(target.method);
-      const signature = JSON.stringify([epoch,lang,!!allowed,!!row.instance,detailLive(),stopping.has(row.key)]);
+      const movable = allowed && activity.move(row) && row.movable === hello.instance_id &&
+        hello.capabilities.includes("command.background");
+      const signature = JSON.stringify([epoch,lang,!!allowed,!!movable,!!row.instance,detailLive(),stopping.has(row.key)]);
       if (actions.dataset.key !== signature) {
         actions.dataset.key = signature;
         actions.replaceChildren();
         if (row.instance && detailLive()) actions.append(button(t("activityRefresh"), () => readBackground(el.row)));
+        if (movable) {
+          const move = button(t("activityMove"), guarded(async () => {
+            const item = el.row, target = activity.move(item);
+            if (!target || !detailLive() || !canAct() || !hello.capabilities.includes(target.method) ||
+                item.movable !== hello.instance_id || stopping.has(item.key) || !el.open || !el.isConnected) return;
+            stopping.add(item.key);
+            drawActivity();
+            try {
+              await link.call(target.method, target.params, true);
+            } finally {
+              stopping.delete(item.key);
+              paintActivity();
+            }
+          }));
+          move.disabled = stopping.has(row.key);
+          actions.append(move);
+        }
         if (allowed) {
           const label = row.group === "agents" ? "activityCancel" : "activityStop";
           const stop = button(t(stopping.has(row.key) ? "activityLoading" : label), guarded(async () => {
@@ -548,6 +567,11 @@ function pane(sid, summary, watch = false) {
             drawActivity();
             try {
               await link.call(target.method, target.params, true);
+              if (item.instance) {
+                await readBackground(item);
+                stopping.delete(item.key);
+                paintActivity();
+              }
             } catch (error) {
               stopping.delete(item.key);
               paintActivity();
