@@ -157,3 +157,28 @@ test("output after eviction shares one row until the final replacement", () => {
   assert.equal(a.records.length, before + 1);
   assert.equal(a.records.at(-1).text, "final");
 });
+
+test("a background handoff retires the foreground controls and requires an instance", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("h");
+  const p = {session_id:"s",host_id:"h",task_id:"t",attempt_id:"a",call_id:"c",cancellable:true,movable:true};
+  a.push({session:"s",seq:1,kind:"command.started",payload:p});
+  assert.equal(a.move(a.rows()[0]),null);
+  p.instance_id = "run";
+  a.snapshot({items:[p]});
+  const [row] = a.rows();
+  assert.deepEqual(a.move(row), {method:"command.background",params:{
+    session:"s",session_id:"s",host_id:"h",task_id:"t",attempt_id:"a",call_id:"c",instance_id:"run"
+  }});
+  a.push({session:"s",seq:2,kind:"command.moved",payload:{...p,id:"proc_1",running:true}});
+  a.snapshot({items:[p]});
+  assert.equal(a.move(row),null);
+  assert.equal(a.target(row),null);
+  assert.equal(a.rows().filter(a.active).length,1);
+  const [job] = a.rows();
+  assert.equal(job.id,"proc_1");
+  assert.equal(a.target(job).method,"process.stop_guarded");
+  a.offline();
+  assert.equal(a.target(job),null);
+});

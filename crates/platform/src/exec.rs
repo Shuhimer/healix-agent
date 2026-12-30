@@ -1,5 +1,6 @@
 //! Running child processes with deadlines, output limits, cancellation and
 //! whole-tree termination.
+use crate::process::{Foreground, Tap};
 use crate::sandbox::Limits;
 use healix_core::{brand, text};
 use serde::Serialize;
@@ -250,16 +251,65 @@ impl ExecSpec {
         if cancel.is_cancelled() {
             return Ok(ExecOutput { cancelled: true, ..Default::default() });
         }
-        let mut run = self.spawn()?;
+        self.observe_started(self.spawn()?, cancel, stdout, stderr, None).await
+    }
+
+    /// Keep the original process and both readers even if the foreground
+    /// caller stops waiting. A timeout still counts from the original spawn.
+    pub async fn run_started(
+        &self,
+        run: Running,
+        cancel: &CancellationToken,
+        stdout: mpsc::Sender<Part>,
+        stderr: mpsc::Sender<Part>,
+        ticket: Option<&Foreground>,
+    ) -> std::io::Result<ExecOutput> {
+        let out =
+            self.observe_started(run, cancel, Some(Sink::Rolling(stdout)), Some(Sink::Rolling(stderr)), ticket).await;
+        if let Some(t) = ticket {
+            t.finish(out.as_ref().ok().and_then(|o| o.exit_code));
+        }
+        out
+    }
+
+    async fn observe_started(
+        &self,
+        mut run: Running,
+        cancel: &CancellationToken,
+        stdout: Option<Sink>,
+        stderr: Option<Sink>,
+        ticket: Option<&Foreground>,
+    ) -> std::io::Result<ExecOutput> {
         let fallback = crate::sys::legacy_encoding_label().and_then(encoding);
-        let out = Reader::start(run.child.stdout.take(), self.max_output, stdout, &self.encoding);
-        let err = Reader::start(run.child.stderr.take(), self.max_output, stderr, &self.encoding);
+        let out = Reader::start(
+            run.child.stdout.take(),
+            self.max_output,
+            stdout,
+            &self.encoding,
+            ticket.map(Foreground::tap),
+        );
+        let err = Reader::start(
+            run.child.stderr.take(),
+            self.max_output,
+            stderr,
+            &self.encoding,
+            ticket.map(Foreground::tap),
+        );
         let (mut timed_out, mut cancelled) = (false, false);
+        let stop = async {
+            match ticket {
+                Some(t) => t.cancelled(cancel).await,
+                None => cancel.cancelled().await,
+            }
+        };
         let status = tokio::select! {
             s = run.child.wait() => Some(s?),
-            _ = tokio::time::sleep(self.timeout) => { timed_out = true; None }
-            _ = cancel.cancelled() => { cancelled = true; None }
+            _ = tokio::time::sleep(self.timeout.saturating_sub(run.started.elapsed())) => { timed_out = true; None }
+            _ = stop => { cancelled = true; None }
         };
+        if let Some(t) = ticket {
+            t.ended();
+        }
         let status = match status {
             Some(s) => Some(s),
             None => {
@@ -271,7 +321,7 @@ impl ExecSpec {
         let (stdout, open1) = out.finish(deadline).await;
         let (stderr, open2) = err.finish(deadline).await;
         let leaked = open1 || open2;
-        if leaked {
+        if leaked || ticket.is_some_and(|t| t.id().is_some()) {
             // A background child still holds our pipes; do not leave it orphaned.
             run.tree.kill();
         } else {
@@ -429,6 +479,7 @@ impl Reader {
         max: usize,
         live: Option<Sink>,
         label: &str,
+        mut tap: Option<Tap>,
     ) -> Self {
         let label = label.to_string();
         let fallback = encoding(&label).or_else(|| crate::sys::legacy_encoding_label().and_then(encoding));
@@ -442,6 +493,9 @@ impl Reader {
             let mut offset = 0;
             let mut open = vec![];
             while let Ok(n) = src.read(&mut buf).await {
+                if let Some(tap) = &mut tap {
+                    tap.write(&buf[..n]);
+                }
                 if n == 0 {
                     if let Some(tx) = live.filter(|_| !open.is_empty()) {
                         tx.send(Part { offset, end: offset + open.len(), text: text::decode(&open, &label, fallback) });
@@ -505,6 +559,9 @@ impl Tree {
     pub fn attach(child: &Child) -> Self {
         Self { pgid: AtomicI32::new(child.id().unwrap_or(0) as i32) }
     }
+    pub(crate) fn managed(&self) -> bool {
+        self.pgid.load(Ordering::SeqCst) > 1
+    }
     pub fn from_pid(pid: u32) -> Self {
         Self { pgid: AtomicI32::new(pid as i32) }
     }
@@ -536,6 +593,7 @@ impl Drop for Tree {
 #[cfg(windows)]
 pub struct Tree {
     job: windows_sys::Win32::Foundation::HANDLE,
+    managed: bool,
 }
 
 // SAFETY: a job handle may be used from any thread.
@@ -558,16 +616,19 @@ impl Tree {
         // SAFETY: null attributes and name are allowed; `process` is a live handle.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            let t = Self { job };
-            t.kill_on_close(true);
+            let mut t = Self { job, managed: false };
+            let protected = t.kill_on_close(true);
             if let Some(h) = process {
-                AssignProcessToJobObject(job, h as _);
+                t.managed = AssignProcessToJobObject(job, h as _) != 0 && protected;
             }
             t
         }
     }
 
-    fn kill_on_close(&self, on: bool) {
+    pub(crate) fn managed(&self) -> bool {
+        self.managed
+    }
+    fn kill_on_close(&self, on: bool) -> bool {
         use windows_sys::Win32::System::JobObjects::*;
         // SAFETY: the struct is plain data and the size matches the class.
         unsafe {
@@ -580,7 +641,7 @@ impl Tree {
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
+            ) != 0
         }
     }
 
@@ -756,7 +817,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut w, r) = tokio::io::duplex(64);
         let (tx, mut rx) = mpsc::channel(9);
-        let reader = Reader::start(Some(r), 100, Some(Sink::Prefix(tx)), "auto");
+        let reader = Reader::start(Some(r), 100, Some(Sink::Prefix(tx)), "auto", None);
         let bytes = "가나".as_bytes();
         for part in [&bytes[..4], &bytes[4..]] {
             w.write_all(part).await.unwrap();

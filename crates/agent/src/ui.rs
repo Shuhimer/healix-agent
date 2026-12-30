@@ -159,6 +159,13 @@ pub enum PlanAnswer {
     Unavailable,
 }
 
+/// Local, one-attempt handoff. The assessment never enters the wire protocol.
+#[derive(Clone)]
+pub struct Handoff {
+    pub foreground: std::sync::Arc<healix_platform::process::Foreground>,
+    pub assessment: std::sync::Arc<crate::policy::Assessment>,
+}
+
 /// A local handle for an authorized invocation. Cancellation tokens never
 /// enter serializable events or provider input.
 pub trait CommandWatch: Send + Sync {
@@ -174,6 +181,7 @@ pub trait Ui: Send + Sync {
         _tool: &str,
         _summary: &str,
         _cancel: tokio_util::sync::CancellationToken,
+        _handoff: Option<Handoff>,
     ) -> Option<std::sync::Arc<dyn CommandWatch>> {
         None
     }

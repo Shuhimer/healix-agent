@@ -135,6 +135,7 @@ pub(super) struct Window {
     expanded: bool,
     back: usize,
     confirm: Option<Value>,
+    pub(super) command_error: Option<String>,
     shortened: bool,
     pinned: Option<(String, usize)>,
     requested: Option<(String, Instant)>,
@@ -161,7 +162,7 @@ impl Activity {
             w.confirm = None;
         }
         for r in &mut self.rows {
-            if matches!(r.status.as_str(), "running" | "approval") {
+            if matches!(r.status.as_str(), "running" | "approval" | "background") {
                 r.status = "unknown".into();
                 r.stop = None;
                 r.partial = true;
@@ -203,7 +204,13 @@ impl Activity {
     fn background(&mut self, p: &Value, lang: Lang) {
         let key = format!("b:{}:{}", field(p, "instance_id"), field(p, "id"));
         let r = self.row(key, 2, String::new(), String::new());
-        r.title = format!("{} · {}s · {} B", field(p, "summary"), p["runtime_secs"], p["bytes"]);
+        r.title = format!("{} · {} · {}s · {} B", field(p, "id"), field(p, "summary"), p["runtime_secs"], p["bytes"]);
+        r.stop = (p["running"] == true && p["instance_id"].is_string()).then(|| {
+            (
+                "process.stop_guarded",
+                json!({"session":p["session_id"],"instance_id":p["instance_id"],"host_id":p["host_id"],"id":p["id"]}),
+            )
+        });
         r.status = if p["running"] == true {
             "background"
         } else if p["exit_code"] == 0 {
@@ -236,7 +243,7 @@ impl Activity {
         if p["cancellable"] == true && r.status == "running" {
             r.stop = Some((
                 "command.stop",
-                json!({"session":session,"host_id":p["host_id"],"session_id":p["session_id"],"task_id":p["task_id"],"attempt_id":p["attempt_id"],"call_id":p["call_id"]}),
+                json!({"session":session,"instance_id":if p["movable"]==true {p["instance_id"].clone()} else {Value::Null},"host_id":p["host_id"],"session_id":p["session_id"],"task_id":p["task_id"],"attempt_id":p["attempt_id"],"call_id":p["call_id"]}),
             ));
         }
         if let Some(bytes) = p["bytes"].as_u64().filter(|n| *n >= r.bytes.unwrap_or(0)) {
@@ -266,6 +273,23 @@ impl Activity {
         let p = &e.payload;
         match e.kind.as_str() {
             "agent.updated" => self.agent(p, &e.session, server),
+            "command.moved" => {
+                let r = self.command(p, &e.session);
+                r.stop = None;
+                r.status = "moved".into();
+                let previous = r.key.clone();
+                let job = format!("b:{}:{}", field(p, "instance_id"), field(p, "id"));
+                if !self.rows.iter().any(|r| r.key == job) {
+                    self.background(p, lang);
+                }
+                if let Some(w) = &mut self.window
+                    && w.key == previous
+                {
+                    w.key = job;
+                    w.confirm = None;
+                    w.back = 0;
+                }
+            }
             "command.started" | "command.output" | "command.finished" => {
                 let tool = format!("u:{}:{}", field(p, "task_id"), field(p, "call_id"));
                 self.rows.retain(|r| r.key != tool);
@@ -432,6 +456,7 @@ impl Chat<'_> {
             expanded: true,
             back: 0,
             confirm: None,
+            command_error: None,
             pinned: None,
             requested: None,
             shortened,
@@ -480,6 +505,7 @@ impl Chat<'_> {
             && let Some(r) = self.activity.rows.iter_mut().find(|r| r.key == key)
         {
             if value.is_null() {
+                r.stop = None;
                 r.status = "unknown".into();
                 r.partial = true;
                 return;
@@ -488,6 +514,7 @@ impl Chat<'_> {
             r.partial = value["partial"] == true;
             r.append(&field(&value, "text"));
             if value["running"] == false {
+                r.stop = None;
                 r.status = if value["exit_code"] == 0 { "completed" } else { "failed" }.into();
                 if let Some(code) = value["exit_code"].as_i64()
                     && !r.title.contains(&format!(" · {exit} "))
@@ -533,9 +560,13 @@ impl Chat<'_> {
         let old = self.activity.window.as_ref().unwrap();
         let i = rows.iter().position(|r| r.key == old.key).unwrap_or(0);
         let stop = rows.get(i).and_then(|r| r.stop.clone()).filter(|(cap, _)| self.controls() && self.can(cap));
+        let movable = self.can("command.background")
+            && rows.get(i).is_some_and(|r| old.key == r.key)
+            && stop.as_ref().is_some_and(|(method, p)| *method == "command.stop" && p["instance_id"].is_string());
         let at = |n: usize| rows.get(n).map(|r| r.key.clone()).unwrap_or_default();
         let (up, down) = (at(i.saturating_sub(1)), at((i + 1).min(rows.len().saturating_sub(1))));
         let w = self.activity.window.as_mut().unwrap();
+        w.command_error = None;
         if w.search {
             match k.code {
                 KeyCode::Esc => {
@@ -579,6 +610,16 @@ impl Chat<'_> {
                 w.search = true;
                 w.query.clear();
             }
+            KeyCode::Char('b') if movable && k.modifiers.is_empty() => {
+                if let Some((_, p)) = stop {
+                    let (link, tx) = (self.link.clone(), self.tx.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = link.act_now("command.background", p).await {
+                            let _ = tx.send(Msg::CommandError(view::clean(&e.text(view::screen()))));
+                        }
+                    });
+                }
+            }
             KeyCode::Char('x') => w.confirm = stop.map(|(_, v)| v),
             KeyCode::Char('y') => {
                 if let Some((method, p)) = stop
@@ -587,7 +628,7 @@ impl Chat<'_> {
                     let (link, tx) = (self.link.clone(), self.tx.clone());
                     tokio::spawn(async move {
                         if let Err(e) = link.act_now(method, p).await {
-                            let _ = tx.send(Msg::Print(red(&view::clean(&e.to_string()))));
+                            let _ = tx.send(Msg::CommandError(view::clean(&e.text(view::screen()))));
                         }
                     });
                 }
@@ -630,6 +671,13 @@ impl Chat<'_> {
             }
             if r.stop.as_ref().is_some_and(|(cap, _)| self.controls() && self.can(cap)) {
                 keys = lang.t("activity.stop") + " " + &keys;
+                if self.can("command.background")
+                    && r.stop
+                        .as_ref()
+                        .is_some_and(|(method, p)| *method == "command.stop" && p["instance_id"].is_string())
+                {
+                    keys = lang.t("activity.move") + " " + &keys;
+                }
             }
             if w.expanded {
                 out.push(cyan(&text::fit(&r.header(lang), width)));
@@ -659,6 +707,9 @@ impl Chat<'_> {
             }
         } else {
             out.push(lang.t("activity.empty"));
+        }
+        if let Some(error) = &w.command_error {
+            keys = error.clone();
         }
         if w.search {
             keys = format!("/{}", w.query);

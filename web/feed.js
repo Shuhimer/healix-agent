@@ -99,7 +99,7 @@ export function timeline({ t, budget, evict = () => {} }) {
 export function activity(session) {
   const map = new Map();
   let host, last = 0;
-  const rank = { waiting: 0, failed: 1, running: 2, cancelled: 3, unknown: 4, completed: 5 };
+  const rank = { waiting: 0, failed: 1, running: 2, cancelled: 3, unknown: 4, moved: 5, completed: 5 };
   const rows = () => [...map.values()].reverse().sort((a, b) => rank[a.state] - rank[b.state]);
   const active = row => row?.state === "running" || row?.state === "waiting";
   function put(key, data) {
@@ -123,10 +123,10 @@ export function activity(session) {
     if (p.host_id !== host || p.session_id !== session || !p.attempt_id) return;
     const key = "c:" + p.attempt_id;
     const previous = map.get(key);
-    if (previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
+    if (previous?.moved || previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
     put(key, { group: "jobs", state: replay ? "unknown" : "running", title: p.summary || p.tool,
       id: p.call_id, attempt: p.attempt_id, task: p.task_id, start: p.started_at, bytes: p.bytes,
-      cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
+      movable: p.movable === true && p.instance_id, cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
       pipes: p.offsets ? [{text:p.tail.slice(0,p.stdout_chars),end:p.offsets[0]},
         {text:p.tail.slice(p.stdout_chars+p.separator),end:p.offsets[1]}] : undefined });
   }
@@ -140,6 +140,14 @@ export function activity(session) {
       const row = map.get(key);
       if (kind === "command.started") {
         command(p, replay);
+      } else if (kind === "command.moved" && p.id && p.instance_id) {
+        // Keep a terminal record for the old attempt. A late snapshot
+        // cannot turn it back into a live foreground command.
+        put(key,{...row, group:"jobs", moved:true, state:"moved", cancellable:false,
+          task:p.task_id, id:p.call_id, text:p.id, pipes:undefined});
+        const job = "b:" + p.instance_id + ":" + p.id;
+        if (!map.has(job)) put(job,{group:"jobs",title:p.summary,id:p.id,instance:p.instance_id,
+          bytes:p.bytes,state:replay ? "unknown" : "running"});
       } else if (kind === "command.finished") {
         put(key, { ...row, group: "jobs", title: row?.title || p.tool, id: p.call_id, task: p.task_id,
           state: p.cancelled ? "cancelled" : p.ok ? "completed" : "failed", bytes: p.bytes,
@@ -181,12 +189,12 @@ export function activity(session) {
           elapsed: p.duration_ms, text: (p.preview || p.brief || "").slice(0, 32768) });
         if (["exec","shell"].includes(p.tool)) {
           const job = map.get("c:" + p.attempt_id);
-          if (job && job.task === e.task && job.id === p.call_id) job.text = p.preview;
+          if (job && !job.moved && job.task === e.task && job.id === p.call_id) job.text = p.preview;
         }
       }
     } else if (kind === "shell.completed") {
       const job = map.get("c:" + p.attempt_id);
-      if (job && job.task === p.task_id) job.text = p.text;
+      if (job && !job.moved && job.task === p.task_id) job.text = p.text;
     } else if (kind.startsWith("task.") && ["completed","failed","cancelled","interrupted"].includes(p.state)) {
       const row = map.get("t:" + e.task);
       if (active(row)) row.state = "unknown";
@@ -197,13 +205,20 @@ export function activity(session) {
     if (!row || map.get(row.key) !== row || !active(row) || !host) return null;
     if (row.group === "agents" && row.id && row.run)
       return {method:"agent.cancel_guarded",params:{session,id:row.id,run_id:row.run,server_id:host}};
+    if (row.group === "jobs" && row.instance && row.id)
+      return {method:"process.stop_guarded",params:{session,host_id:host,id:row.id,instance_id:row.instance}};
     if (row.group === "jobs" && row.cancellable && row.task && row.attempt && row.id)
       return {method:"command.stop",params:{session,session_id:session,host_id:host,task_id:row.task,
         attempt_id:row.attempt,call_id:row.id}};
     return null;
   }
+  function move(row) {
+    const stop = target(row);
+    if (stop?.method !== "command.stop" || !row.movable) return null;
+    return {method:"command.background",params:{...stop.params,instance_id:row.movable}};
+  }
   return {
-    rows, push, target, active,
+    rows, push, target, active, move,
     reset(server) { host = server; last = 0; map.clear(); },
     offline() {
       for (const row of map.values()) {

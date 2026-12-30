@@ -508,6 +508,18 @@ with a zero sequence. Use the final tool or shell preview on completion.
 Read a background process with `process.output` including id, session
 and instance_id. Treat the returned next cursor as opaque.
 
+With `command.background`, a controller can move a live `movable` attempt
+using the same command.stop fields plus `instance_id`. The reply carries
+the existing process's job `id` and `instance_id`. A `command.moved` event
+ends the foreground attempt in place of `command.finished`; this does
+not signal a successful exit. Check `command.active` and `process.output`
+for the actual result. Never resend after a lost reply. The server retains
+the last 96 handoff receipts for exact duplicate requests. The original
+deadline and sandbox still apply. Commands using temporary authorization
+or stdin cannot be moved. For `process.stop_guarded`, echo the background
+job's id, host_id, instance_id and session while controlling that session.
+A stale target must not fall back to process.stop.
+
 An attach snapshot may include agents. With `agent.list_scoped`, call
 `agent.list` with session to refresh. With `agent.cancel_guarded`, pass
 session, server_id, id and run_id to the method of the same name. Do not

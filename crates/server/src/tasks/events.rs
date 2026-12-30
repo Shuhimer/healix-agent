@@ -166,6 +166,7 @@ impl Ui for HubUi {
         tool: &str,
         summary: &str,
         cancel: tokio_util::sync::CancellationToken,
+        handoff: Option<healix_agent::ui::Handoff>,
     ) -> Option<std::sync::Arc<dyn healix_agent::ui::CommandWatch>> {
         let attempt = new_id("cmd");
         // Never correlate a final result by an ambiguous provider ID.
@@ -177,7 +178,7 @@ impl Ui for HubUi {
             task: self.task.clone(),
             operator: false,
         }
-        .command(call, tool, summary, cancel)
+        .command(call, tool, summary, cancel, handoff)
     }
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
