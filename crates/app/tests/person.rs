@@ -868,8 +868,12 @@ fn modes_change_with_a_key_and_escape_stops() {
     wait("the file", || file.exists().then_some(()));
     let s = e.json(&["session", "list"]);
     assert!(s[0]["accept_edits"] == true && s[0]["permission"] == "interactive", "{s}");
+    t.wait_until("the file task ended", |s| !s.contains("Esc interrupts"));
+    t.send("\x1b[Z");
+    t.wait("Review auto-approval");
     t.send("\x1b[Z");
     t.wait("planning (Shift+Tab)");
+    assert!(e.json(&["session", "list"])[0]["auto_approve"].is_null());
     t.wait_until("idle", |s| !s.contains("Esc interrupts"));
     std::fs::remove_file(&file).unwrap();
     t.line("메모 three");
@@ -1385,6 +1389,8 @@ fn a_program_can_write_the_status_line() {
     t.send("\x1b[Z");
     t.wait("\"permission_mode\":\"acceptEdits\"");
     write("echo broken >&2; exit 3".into());
+    t.send("\x1b[Z");
+    t.wait("Review auto-approval");
     t.send("\x1b[Z");
     t.wait("The program of the status line does not work");
     t.line("/statusline off");

@@ -216,8 +216,12 @@ fn auto_approve_requires_a_person_and_defaults_to_cancel() {
     let observer = e.tui(&["attach", id, "--readonly"]);
     observer.wait("[AUTO 0]");
     observer.line("/permissions").wait("No recent decisions");
-    observer.wait("Waiting for foreground work");
-    observer.line("/permissions normal").wait("You are only watching");
+    let status = observer.wait("Waiting for foreground work");
+    assert!(!status.contains("› /permissions normal"), "{status}");
+    observer.send("\x1b[Z").wait("You are only watching");
+    observer
+        .line("/permissions normal")
+        .wait_until("both changes refused", |s| s.matches("You are only watching").count() == 2);
     let scope = &e.json(&["session", "show", id])["auto_approve"];
     assert_eq!(scope["minutes"], 0);
     assert_eq!(scope["cargo"], false);
@@ -225,4 +229,53 @@ fn auto_approve_requires_a_person_and_defaults_to_cancel() {
     owner.line("/permissions normal").wait("Auto-approval off");
     observer.wait_until("revocation", |s| !s.contains("[AUTO 0]"));
     assert!(e.json(&["session", "show", id])["auto_approve"].is_null());
+}
+
+#[test]
+fn shift_tab_reviews_without_submitting_a_draft_and_revokes_the_scope() {
+    let e = Env::new();
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_owned();
+    let info = || e.json(&["session", "show", &id]);
+    t.send("unfinished prompt").wait("unfinished prompt");
+    t.send("\x1b[Z").wait("accepts edits");
+    t.send("\x1b[Z").wait("Review auto-approval");
+    t.wait("› Cancel");
+    t.wait("Accept edits stays on");
+    assert!(info()["auto_approve"].is_null());
+    t.send("\x1b").wait("› unfinished prompt");
+    assert_eq!(info()["accept_edits"], true);
+    assert!(info()["auto_approve"].is_null());
+    t.send("\x1b[Z").wait("Review auto-approval");
+    t.answer("\x1b[B").wait("[AUTO 0]");
+    t.wait("› unfinished prompt");
+    let scope = info()["auto_approve"].clone();
+    assert_eq!(scope["minutes"], 0);
+    assert_eq!(scope["cargo"], false);
+    assert_eq!(scope["node"], false);
+    t.send("\x1b[Z")
+        .wait_until("revoked with draft intact", |s| s.contains("› unfinished prompt") && !s.contains("[AUTO 0]"));
+    assert!(info()["auto_approve"].is_null());
+    assert_eq!(info()["accept_edits"], true);
+    assert!(e.json(&["task", "list"]).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn permissions_offers_the_review_and_never_enables_on_enter_alone() {
+    let e = Env::new();
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    t.line("/permissions").wait("› /permissions auto-approve");
+    t.send("\r").wait("› Cancel");
+    t.send("\r").wait("Auto-approval unchanged.");
+    assert!(e.json(&["session", "list"])[0]["auto_approve"].is_null());
+    t.line("/permissions").wait("› /permissions auto-approve");
+    t.send("\r").wait("› Cancel");
+    t.answer("\x1b[B").wait("[AUTO 0]");
+    t.line("/permissions").wait("› /permissions normal");
+    t.send("\r").wait_until("revoked", |s| !s.contains("[AUTO 0]") && s.contains("asks before changes"));
+    assert!(e.json(&["session", "list"])[0]["auto_approve"].is_null());
 }

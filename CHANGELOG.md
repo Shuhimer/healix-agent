@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use Shift+Tab after accepting edits to review temporary auto-approval.
+  Press it again to skip to planning, or revoke a scope while it is active.
+  The `/permissions` command also offers the action under the input.
+
 - Check recall across 2 to 100 turns in one session with the optional
   developer command `cargo xtask test-models --endurance-turns`.
 
