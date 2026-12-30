@@ -1527,3 +1527,27 @@ async fn a_request_of_the_agent_has_its_words_apart() {
     assert_eq!((&a["reason"], &a["risk"]), (&ours["reason"], &json!("R4")), "{a}");
     assert_eq!(a["context"]["why"], "read-only R0, password=[REDACTED]", "{a}");
 }
+
+#[tokio::test]
+async fn interrupt_resolves_only_the_new_approval() {
+    let c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+    let old =
+        c.s.rt
+            .db
+            .request_approval(&c.sid, None, "shell", &json!({}), "high", "other", "why", Duration::from_secs(60))
+            .unwrap();
+    let task = c.typed("go").await;
+    until(&c.l, &task, &["waiting_for_approval"]).await;
+    let open = c.pending().await;
+    assert_eq!(open.len(), 2);
+    let current = open.iter().find(|a| a["id"] != old).unwrap();
+    act(&c.l, "session.interrupt", json!({"session": c.sid})).await;
+    until(&c.l, &task, &["cancelled"]).await;
+    assert!(!c.there("a.txt"));
+    let snap = get(&c.l, "session.attach", json!({"session":c.sid,"tail":0})).await;
+    assert_eq!(snap["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["approvals"][0]["id"], old);
+    let events = get(&c.l, "event.query", json!({"filter":{"session":c.sid,"kinds":["approval.resolved"]}})).await;
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["payload"]["id"], current["id"], "{events}");
+}

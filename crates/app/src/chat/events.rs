@@ -34,9 +34,39 @@ impl Chat<'_> {
         }
     }
 
+    // A task ending is not evidence that all of its approvals ended. A
+    // deferred request can outlive the call, even across an interrupt.
+    fn check_approvals(&self) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        let ids: Vec<_> = self.approvals.iter().map(|a| a["id"].clone()).collect();
+        let (link, tx) = (self.link.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            for id in ids {
+                if let Ok(a) = link.get("approval.get", json!({"id": id})).await
+                    && a["id"] == id
+                    && a["status"].as_str().is_some_and(|s| s != "pending")
+                {
+                    let _ = tx.send(Msg::ClosedApproval(id));
+                }
+            }
+        });
+    }
+
+    pub(super) fn close_approval(&mut self, id: &Value) {
+        self.off_list(id);
+        let first = self.approvals.front().is_some_and(|a| a["id"] == *id);
+        self.approvals.retain(|a| a["id"] != *id);
+        if first && self.approvals.is_empty() && self.question.is_none() {
+            self.unstash();
+        }
+    }
+
     /// The end of the work may have been told while nobody was connected, and
     /// not be stored. Everything stored comes by itself, and gets a moment to.
     pub(super) fn look_again(&self) {
+        self.check_approvals();
         let Some((id, _)) = self.running.clone() else { return };
         let (link, tx) = (self.link.clone(), self.tx.clone());
         tokio::spawn(async move {
@@ -133,14 +163,9 @@ impl Chat<'_> {
                 return;
             }
             "approval.resolved" => {
-                self.off_list(&p["id"]);
-                let first = self.approvals.front().is_some_and(|a| a["id"] == p["id"]);
-                self.approvals.retain(|a| a["id"] != p["id"]);
-                if first {
-                    self.unstash();
-                    if !self.approvals.is_empty() && self.mode == "interactive" {
-                        self.stash();
-                    }
+                self.close_approval(&p["id"]);
+                if p["decided_by"] == "cancelled" {
+                    return;
                 }
                 // The person who just decided knows; the call follows.
                 let mine = self.decided.as_deref() == p["id"].as_str();
@@ -160,18 +185,27 @@ impl Chat<'_> {
             }
             "input.resolved" => {
                 self.question = None;
-                self.unstash();
+                if self.approvals.is_empty() {
+                    self.unstash();
+                }
             }
             "approval.scope_ended" => self.info["auto_approve"] = Value::Null,
             "client.control" => {
                 let mine = p["client"] == self.link.client_id();
                 if mine {
                     self.mode = "interactive".into();
+                    if !self.approvals.is_empty() {
+                        self.stash();
+                        self.check_approvals();
+                    }
                     if self.asking > 0 {
                         (self.readonly, self.follow) = (false, false);
                     }
                 } else if !p["controller"].is_null() && self.mode == "interactive" {
                     self.mode = "read_only".into();
+                    if !self.approvals.is_empty() {
+                        self.unstash();
+                    }
                     let m = self.t("chat.lost_control");
                     self.print(yellow(&m));
                 }
@@ -205,7 +239,12 @@ impl Chat<'_> {
                         }
                         self.streamed.clear();
                         self.end_steps(p["state"] == "completed");
-                        self.unstash();
+                        self.cancelling = None;
+                        if self.approvals.is_empty() {
+                            self.unstash();
+                        } else {
+                            self.check_approvals();
+                        }
                     }
                     _ => {}
                 }

@@ -375,7 +375,11 @@ impl Runtime {
                     "UPDATE approvals SET reason=?2, context=?3 WHERE id=?1 AND status='pending'",
                     params![id, b["reason"].as_str(), b["context"].to_string()],
                 )?),
-                None => drop(self.db.decide_approval(&id, false, "cancelled")?),
+                None => {
+                    if self.db.decide_approval(&id, false, "cancelled")? {
+                        ctx.ui.event(AgentEvent::ApprovalWithdrawn { id: id.clone() });
+                    }
+                }
             }
             Ok(Answer::No("NOT EXECUTED: cancelled while waiting for approval.".into()))
         };

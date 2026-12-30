@@ -663,9 +663,25 @@ fn the_first_start_sets_up_from_lists() {
     t.send("another");
     t.wait("› Another address");
     t.send("\r");
-    t.wait("Up to and with /v1");
+    assert!(!t.wait("Up to and with /v1").contains("› http://"));
+    t.line("\x1b[200~https://demo:secret-for-test@example.org/v1\x1b[201~");
+    t.wait("without credentials");
+    assert!(!t.has_written("secret-for-test"));
     t.send("\x15");
-    t.line(&service());
+    t.line("\x1b[200~https://example.org/v1\x1b[201~");
+    let service_screen = t.wait("No key");
+    assert!(service_screen.contains("https://example.org/v1"), "{service_screen}");
+    t.send("\x1b");
+    t.wait("Which service answers?");
+    t.send("compat");
+    t.wait("› OpenAI-compatible");
+    t.send("\r");
+    t.wait("Where is it?");
+    t.send("another");
+    t.wait("› Another address");
+    t.send("\r");
+    t.wait("Up to and with /v1");
+    t.line(&format!("\x1b[200~{}\x1b[201~", service()));
     t.wait("No key");
     t.send("paste");
     t.wait("› Paste an API key");
@@ -969,8 +985,7 @@ fn a_service_is_added_in_the_conversation() {
     t.send("another");
     t.wait("› Another address");
     t.send("\r");
-    t.wait("Up to and with /v1");
-    t.send("\x15");
+    assert!(!t.wait("Up to and with /v1").contains("› http://"));
     t.line(&at);
     t.wait("No key");
     t.send("paste");
@@ -2257,4 +2272,40 @@ fn a_refused_command_keeps_its_original_mode() {
     }
     t.line("/exit");
     t.exit_code();
+}
+
+#[test]
+fn interrupt_approval_restores_the_draft() {
+    let e = Env::new();
+    e.daemon();
+    let t = Tui::spawn(&e.home(), &e.work(), &[], 110, 60);
+    t.wait("asks before changes");
+    t.line("메모 one");
+    t.wait("› 1. Yes");
+    t.send("\x1b[200~half a thought\x1b[201~\x03");
+    t.wait_until("the draft without the choice", |s| s.contains("› half a thought") && !s.contains("1. Yes"));
+    assert!(!e.work().join("메모.txt").exists());
+}
+
+#[test]
+fn interrupt_approval_after_taking_control() {
+    let e = Env::new();
+    e.daemon();
+    e.ok(&["session", "create", "s"]);
+    let first = e.tui(&["attach", "s"]);
+    first.wait("asks before changes");
+    first.line("메모 one");
+    first.wait("› 1. Yes");
+    first.send("\x1b[200~first draft\x1b[201~");
+    let second = e.tui(&["attach", "s"]);
+    second.wait("Read-only");
+    second.line("/control takeover");
+    second.wait("› 1. Yes");
+    first.wait("Another client took control");
+    first.wait("(ro) first draft");
+    second.send("\x03");
+    second.wait_until("approval cancelled", |s| s.contains("cancelled by") && !s.contains("Approve?"));
+    first.wait_until("draft after cancellation", |s| s.contains("cancelled by") && s.contains("(ro) first draft"));
+    assert!(e.json(&["approval", "list"]).as_array().unwrap().is_empty());
+    assert!(!e.work().join("메모.txt").exists());
 }

@@ -499,6 +499,7 @@
 "init.compatible_detail" = "Ollama, LM Studio, vLLM, OpenRouter and any other address"
 "init.where" = "Where is it?"
 "init.url" = "Address"
+"init.invalid_url" = "Enter an HTTP or HTTPS address without credentials, a query or a fragment. Esc goes back."
 "init.url_help" = "Up to and with /v1, such as http://localhost:8000/v1 · Esc goes back"
 "init.key" = "API key of {service}"
 "init.key_help" = "Paste it and press Enter. It is saved in your settings.json, readable only by you. · Esc goes back"
