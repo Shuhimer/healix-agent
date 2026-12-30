@@ -389,7 +389,13 @@ pub fn fuzzy(needle: &str, hay: &str) -> Option<usize> {
 pub fn title(kind: Kind, v: &Value) -> String {
     let s = match kind {
         Kind::Agent => [str(v, "role"), str(v, "task")].join(": "),
-        Kind::Approval => str(&v["context"], "summary").into(),
+        Kind::Approval => {
+            let summary = str(&v["context"], "summary");
+            match str(v, "agent_role") {
+                "" => summary.into(),
+                role => format!("{role} · {summary}"),
+            }
+        }
         _ => [str(v, "name"), str(v, "title"), str(v, "text"), str(v, "path")]
             .iter()
             .find(|s| !s.is_empty())
@@ -403,6 +409,7 @@ pub fn title(kind: Kind, v: &Value) -> String {
 pub fn state(h: &Host, kind: Kind, v: &Value) -> String {
     let s = match kind {
         Kind::Host => return if h.profile.enabled { h.state.label().into() } else { "disabled".into() },
+        Kind::Agent if v["state"] == "running" && v["approval_id"].is_string() => "waiting_for_approval",
         Kind::Task if v["state"] == "failed" && v["limit_kind"].is_string() => "limited",
         Kind::Monitor if !h.live() => return "unknown".into(),
         Kind::Monitor => str(v, "health"),

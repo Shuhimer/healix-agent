@@ -63,14 +63,15 @@ pub async fn look(app: &App, o: &Dashboard, watching: bool, drafts: &mut Drafts)
         visited: AtomicBool::new(false),
     };
     let opts = Options {
-        config: c.clone(),
+        config: healix_core::config::DashboardConfig { ascii: c.ascii || app.config.ui.ascii, ..c.clone() },
+        theme: app.config.ui.theme.resolved(&std::env::var("COLORFGBG").unwrap_or_default()),
         lang: app.lang,
         view,
         scope: o.group.clone().map(Scope::Group),
         readonly: o.readonly,
         offline: o.offline,
         refresh: Duration::from_secs(o.refresh.unwrap_or(c.refresh_interval_seconds).clamp(1, 3600)),
-        color: !app.global.no_color && std::env::var_os("NO_COLOR").is_none(),
+        color: crate::view::color(),
         store: prefs::Store {
             prefs_file: Some(app.paths.data_dir.join("dashboard.json")),
             cache_file: Some(app.paths.cache_dir.join("dashboard.json")),

@@ -17,6 +17,11 @@ pub const MAX_DEPTH: u8 = 2;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub id: String,
+    /// New when a completed child starts again, even in the same session.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     /// The subagent's own conversation, for looking at what it did.
     pub session: String,
     /// Session that started it, which may itself belong to a subagent.
@@ -129,7 +134,7 @@ impl Ui for ChildUi {
                 c.status.updated_at = now();
                 c.status.clone()
             };
-            self.parent.event(AgentEvent::Agent { status });
+            self.parent.event(AgentEvent::Agent { status: Box::new(status) });
         };
         match e {
             AgentEvent::ToolStarted { tool, .. } => set(&|s| s.tool = tool.clone()),
@@ -203,6 +208,7 @@ impl Subagents {
         let cancel = parent_cancel.child_token();
         let status = AgentStatus {
             id: id.clone(),
+            run_id: healix_core::new_id("run"),
             session: info.id.clone(),
             parent: parent.id.clone(),
             depth: session.depth,
@@ -214,7 +220,6 @@ impl Subagents {
             updated_at: now(),
             ..Default::default()
         };
-        ui.event(AgentEvent::Agent { status: status.clone() });
         let child = Child {
             status: status.clone(),
             session: session.clone(),
@@ -235,6 +240,7 @@ impl Subagents {
             }
             map.insert(id.clone(), child);
         }
+        ui.event(AgentEvent::Agent { status: Box::new(status.clone()) });
         self.drive(rt.clone(), id, session, ui.clone(), task.into(), cancel);
         // Once in a session.
         let fresh = |n: &String| parent.live().remarks.insert(n.clone());
@@ -351,11 +357,12 @@ impl Subagents {
                 if c.status.limit_kind.is_some() || c.queue.is_empty() || cancel.is_cancelled() {
                     c.status.state = state.into();
                     c.status.result = result;
+                    c.status.approval_id = None;
                     c.status.tool.clear();
                     c.status.updated_at = now();
                     let status = c.status.clone();
                     drop(map);
-                    parent.event(AgentEvent::Agent { status });
+                    parent.event(AgentEvent::Agent { status: Box::new(status) });
                     return;
                 }
                 input = c.queue.remove(0);
@@ -375,7 +382,11 @@ impl Subagents {
     /// Those that work for a session, also indirectly.
     pub fn below(&self, rt: &Runtime, caller: &Session) -> Result<Vec<AgentStatus>> {
         let below = rt.sessions.below(&caller.id)?;
-        Ok(self.list().into_iter().filter(|a| below.contains(&a.session)).collect())
+        Ok(self.in_sessions(&below))
+    }
+
+    pub fn in_sessions(&self, sessions: &[String]) -> Vec<AgentStatus> {
+        self.map().values().filter(|c| sessions.contains(&c.status.session)).map(|c| c.status.clone()).collect()
     }
 
     /// `parent` was opened anew: what it started before follows it from now on.
@@ -441,9 +452,13 @@ impl Subagents {
         c.told = false;
         c.status.state = "running".into();
         c.status.result.clear();
+        c.status.run_id = healix_core::new_id("run");
+        c.status.started_at = now();
+        c.status.updated_at = c.status.started_at.clone();
         let (session, cancel, status) = (c.session.clone(), c.cancel.clone(), c.status.clone());
         drop(map);
         session.live().turn = parent.live().turn.clone();
+        ui.event(AgentEvent::Agent { status: Box::new(status.clone()) });
         self.drive(rt.clone(), id.into(), session, ui, text.into(), cancel);
         Ok(status)
     }
@@ -471,6 +486,41 @@ impl Subagents {
     /// The whole id of the one that a person means, who may give the end of it.
     pub fn find(&self, id: &str) -> Result<String> {
         pick(self.map().keys(), id)
+    }
+
+    pub fn for_session(&self, session: &str) -> Option<AgentStatus> {
+        self.map().values().find(|c| c.status.session == session).map(|c| c.status.clone())
+    }
+
+    /// The request belongs to the actual caller, even for a nested agent.
+    pub fn approval(&self, session: &str, id: &str, pending: bool) -> Option<AgentStatus> {
+        let mut children = self.map();
+        let status = &mut children.values_mut().find(|c| c.status.session == session)?.status;
+        if status.state != "running" || !pending && status.approval_id.as_deref() != Some(id) {
+            return None;
+        }
+        status.approval_id = pending.then(|| id.to_owned());
+        status.updated_at = now();
+        Some(status.clone())
+    }
+
+    pub fn owner(&self, id: &str) -> Result<String> {
+        self.map().get(id).map(|c| c.root.clone()).ok_or_else(|| Said::new("e.no_such_subagent").into())
+    }
+
+    /// Validate the full identity while holding the lock that fences restarts.
+    pub fn cancel_owned(&self, root: &str, id: &str, run: Option<&str>) -> Result<()> {
+        let children = self.map();
+        let Some(child) = children.get(id).filter(|c| c.root == root) else {
+            bail!(Said::new("e.no_such_subagent"));
+        };
+        if let Some(run) = run
+            && (child.status.run_id != run || child.status.state != "running" || child.cancel.is_cancelled())
+        {
+            bail!(Said::new("e.busy_task_changed"));
+        }
+        child.cancel.cancel();
+        Ok(())
     }
 
     pub fn cancel(&self, id: &str) -> Result<()> {

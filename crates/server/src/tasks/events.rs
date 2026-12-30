@@ -43,6 +43,7 @@ fn activity_of(tool: &str, summary: &str) -> &'static str {
 
 #[derive(Default)]
 struct Preview {
+    public: healix_core::redact::Preview,
     started: bool,
     pending: String,
     generation: u64,
@@ -54,7 +55,13 @@ impl Preview {
     fn send(&mut self, server: &Server, session: &str, task: &str) {
         self.generation = self.generation.wrapping_add(1);
         if !self.pending.is_empty() {
-            server.hub.preview(session, task, std::mem::take(&mut self.pending));
+            // Redact across timer and size boundaries. A flush can occur on
+            // an unrelated event, so only a final answer or reset starts over.
+            let safe = self.public.push(&self.pending);
+            self.pending.clear();
+            if !safe.is_empty() {
+                server.hub.preview(session, task, safe);
+            }
         }
     }
 }
@@ -66,6 +73,7 @@ pub(super) struct HubUi {
     task: String,
     text: Arc<Mutex<Preview>>,
     output: Mutex<HashMap<String, usize>>,
+    attempts: Mutex<HashMap<String, Option<String>>>,
     tools: Mutex<Vec<(String, &'static str, String)>>,
     files: Mutex<HashSet<String>>,
     waiting: std::sync::atomic::AtomicBool,
@@ -79,6 +87,7 @@ impl HubUi {
             task: task.into(),
             text: Default::default(),
             output: Default::default(),
+            attempts: Default::default(),
             tools: Default::default(),
             files: Default::default(),
             waiting: Default::default(),
@@ -151,8 +160,32 @@ impl HubUi {
 
 #[async_trait]
 impl Ui for HubUi {
+    fn command(
+        &self,
+        call: &str,
+        tool: &str,
+        summary: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<std::sync::Arc<dyn healix_agent::ui::CommandWatch>> {
+        let attempt = new_id("cmd");
+        // Never correlate a final result by an ambiguous provider ID.
+        lock(&self.attempts).entry(call.to_owned()).and_modify(|a| *a = None).or_insert(Some(attempt.clone()));
+        crate::commands::CommandUi {
+            attempt,
+            server: self.server.clone(),
+            session: self.session.clone(),
+            task: self.task.clone(),
+            operator: false,
+        }
+        .command(call, tool, summary, cancel)
+    }
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))
+    }
+    fn public_summary(&self, text: String) {
+        if let Some(s) = self.server.upgrade() {
+            s.hub.tell(&self.session, Some(&self.task), "thinking.summary", json!({"text":text}));
+        }
     }
     fn additions(&self) -> Vec<(String, String)> {
         let Some(s) = self.server.upgrade() else { return vec![] };
@@ -207,10 +240,26 @@ impl Ui for HubUi {
         match e {
             AgentEvent::Text { .. } => {}
             AgentEvent::Message { text } => {
+                lock(&self.text).public = Default::default();
                 s.hub.drop_deltas(&self.session);
                 if !text.is_empty() {
                     self.emit(&s, "message.assistant", json!({"text": text}));
                 }
+            }
+            AgentEvent::ThinkingStarted => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "thinking".into();
+                s.hub.tell(&self.session, Some(&self.task), "thinking.started", json!({}));
+            }
+            AgentEvent::ThinkingCompleted { elapsed_ms } => {
+                let mut payload = json!({});
+                if let Some(ms) = elapsed_ms {
+                    payload["elapsed_ms"] = json!(ms);
+                    lock(&s.activity).entry(self.session.clone()).or_default().activity = "waiting_for_model".into();
+                }
+                s.hub.tell(&self.session, Some(&self.task), "thinking.completed", payload);
+            }
+            AgentEvent::Responding => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "responding".into();
             }
             AgentEvent::ProviderRetry { attempt, max, delay_ms } => {
                 let mut p = json!({"code":"provider_retry","attempt":attempt,"max":max,"delay_ms":delay_ms});
@@ -218,6 +267,8 @@ impl Ui for HubUi {
                 self.emit(&s, "notice", p);
             }
             AgentEvent::TextReset => {
+                lock(&s.activity).entry(self.session.clone()).or_default().activity = "waiting_for_model".into();
+                lock(&self.text).public = Default::default();
                 s.hub.drop_deltas(&self.session);
                 self.emit(&s, "message.reset", json!({}));
             }
@@ -250,12 +301,16 @@ impl Ui for HubUi {
                     self.emit(&s, "tool.output", json!({"call_id":call_id,"chunk":body,"replace":true}));
                 }
                 let kind = if ok { "tool.completed" } else { "tool.failed" };
-                let payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
+                let mut payload = json!({"call_id": call_id, "tool": tool, "ok": ok, "preview": preview,
                     "lines": lines, "brief": brief, "diff": diff, "duration_ms": duration_ms, "program_output":program});
+                if let Some(Some(attempt)) = lock(&self.attempts).remove(&call_id) {
+                    payload["attempt_id"] = json!(attempt);
+                }
                 self.emit(&s, kind, self.tool_progress(&s, &call_id, None, payload));
             }
             AgentEvent::ApprovalPending { id, .. } => {
                 if let Ok(a) = s.approval(&id) {
+                    s.agent_approval(&a, true, Some(&self.task));
                     self.emit(&s, "approval.requested", a.clone());
                     // The same call again is no other request.
                     if a["context"]["known"] != true {
@@ -301,6 +356,7 @@ impl Ui for HubUi {
             }
             AgentEvent::ApprovalWithdrawn { id } => {
                 if let Ok(a) = s.approval(&id) {
+                    s.agent_approval(&a, false, Some(&self.task));
                     self.emit(&s, "approval.resolved", a);
                 }
                 self.wait(&s, "running");

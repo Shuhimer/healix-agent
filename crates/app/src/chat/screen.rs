@@ -95,6 +95,13 @@ pub struct Screen {
     above: Vec<usize>,
     /// Width of the terminal when they were drawn.
     width: usize,
+    height: u16,
+    last: Vec<String>,
+}
+
+/// Reserve the last cell to prevent the terminal wrapping the cursor.
+pub(super) fn columns_for(cols: u16) -> usize {
+    usize::from(cols.saturating_sub(1).max(1))
 }
 
 #[derive(Default)]
@@ -155,7 +162,7 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
         };
         for g in content.graphemes(true) {
             let g = if g == "\t" { "    " } else { g };
-            let gw = text::width(g);
+            let gw = columns(g);
             let newline = matches!(g, "\n" | "\r\n");
             if newline || w > 0 && w + gw > width {
                 rows.push(end(&mut row, &style));
@@ -186,7 +193,7 @@ fn layout(l: &Live, width: usize, height: usize) -> (Vec<String>, u16, u16) {
     if !l.status.is_empty() {
         rows.push(text_row(l.status, width));
     }
-    let rule = crate::view::dim(&"─".repeat(width));
+    let rule = crate::view::dim(&crate::view::symbol("─", "-").repeat(width));
     if framed {
         rows.push(rule.clone());
     }
@@ -244,6 +251,15 @@ fn text_row(s: &str, width: usize) -> String {
     format!("{first}…{}", if first.contains('\u{1b}') { "\u{1b}[0m" } else { "" })
 }
 
+fn move_row(out: &mut impl Write, from: u16, to: u16) -> Result<()> {
+    if to > from {
+        queue!(out, cursor::MoveDown(to - from))?;
+    } else if to < from {
+        queue!(out, cursor::MoveUp(from - to))?;
+    }
+    Ok(())
+}
+
 impl Screen {
     fn erase(&mut self, out: &mut impl Write, cols: u16) -> Result<()> {
         // A terminal that became narrower has broken long rows into several.
@@ -274,33 +290,63 @@ impl Screen {
     /// The same for a terminal of that size, over what it shows. Even an empty
     /// text is a row.
     pub fn paint(&mut self, finished: Option<&str>, live: Option<&Live>, (w, h): (u16, u16), over: Over) -> Result<()> {
+        let next = live.map(|l| layout(l, columns_for(w), usize::from(h.max(3))));
+        // An unchanged footprint has a known position relative to the
+        // cursor. Scrollback, resizes and Ctrl+L always take the full path.
+        let incremental = over == Over::Live
+            && finished.is_none()
+            && self.width == usize::from(w)
+            && self.height == h
+            && next.as_ref().is_some_and(|(rows, _, _)| rows.len() == self.last.len());
         let mut out = std::io::BufWriter::new(stdout().lock());
+        if incremental
+            && let Some((rows, row, col)) = &next
+            && *rows == self.last
+            && self.above.len() == usize::from(*row) + 1
+            && self.above.last() == Some(&usize::from(*col))
+        {
+            return Ok(());
+        }
         queue!(out, BeginSynchronizedUpdate, cursor::Hide)?;
-        if over == Over::Live {
-            self.erase(&mut out, w)?;
-        } else {
-            queue!(out, Clear(ClearType::All))?;
-            if over == Over::All {
-                // Afterwards, as some terminals move what they clear there.
-                queue!(out, Clear(ClearType::Purge))?;
+        if !incremental {
+            if over == Over::Live {
+                self.erase(&mut out, w)?;
+            } else {
+                queue!(out, Clear(ClearType::All))?;
+                if over == Over::All {
+                    queue!(out, Clear(ClearType::Purge))?;
+                }
+                queue!(out, cursor::MoveTo(0, 0))?;
+                self.above.clear();
             }
-            queue!(out, cursor::MoveTo(0, 0))?;
-            self.above.clear();
-        }
-        if let Some(t) = finished {
-            write!(out, "{}\r\n", t.replace('\n', "\r\n"))?;
-        }
-        if let Some(l) = live {
-            let (rows, cur, col) = layout(l, usize::from(w.max(10)) - 1, usize::from(h.max(3)));
-            write!(out, "{}", rows.join("\r\n"))?;
-            let below = rows.len() as u16 - 1 - cur;
-            if below > 0 {
-                queue!(out, cursor::MoveUp(below))?;
+            if let Some(t) = finished {
+                write!(out, "{}\r\n", t.replace('\n', "\r\n"))?;
             }
+        }
+        if let Some((rows, cur, col)) = next {
+            let mut at = self.above.len().saturating_sub(1) as u16;
+            if incremental {
+                for (n, (old, new)) in self.last.iter().zip(&rows).enumerate() {
+                    if old != new {
+                        move_row(&mut out, at, n as u16)?;
+                        at = n as u16;
+                        queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+                        write!(out, "{new}")?;
+                    }
+                }
+            } else {
+                write!(out, "{}", rows.join("\r\n"))?;
+                at = rows.len() as u16 - 1;
+            }
+            move_row(&mut out, at, cur)?;
             queue!(out, cursor::MoveToColumn(col))?;
             self.above = rows[..usize::from(cur)].iter().map(|r| text::width(&text::strip_ansi(r))).collect();
             self.above.push(usize::from(col));
             self.width = usize::from(w);
+            self.height = h;
+            self.last = rows;
+        } else {
+            self.last.clear();
         }
         queue!(out, cursor::Show, EndSynchronizedUpdate)?;
         out.flush()

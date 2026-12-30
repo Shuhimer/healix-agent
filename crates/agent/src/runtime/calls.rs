@@ -199,6 +199,12 @@ impl Runtime {
                     if edits || scope.as_ref().is_some_and(|sc| s.live().allowed.contains(sc)) {
                         break None;
                     }
+                    // An edit always needs a previous read. Consult only this
+                    // session's record so an unread path reveals no existence
+                    // information. The tool still checks the contents at use.
+                    if tool.name == "edit" && a.writes.first().is_some_and(|p| !s.live().seen.contains_key(p)) {
+                        break Some(Said::new("e.edit_requires_read").text(self.config.language.interface()));
+                    }
                     let op = Op::of(&ctx, &tool, &call.arguments, &a, risk, &reason).await;
                     // What a hook or a rule wants to be asked is not answered in advance.
                     if !always && self.granted(&ctx, &op, &call.arguments)?.is_some() {
@@ -451,9 +457,19 @@ impl Runtime {
                 }
                 "settled" => return Ok(Answer::Granted),
                 "denied" => {
-                    let nobody = "SELECT count(*) FROM approvals WHERE id=?1 AND json_extract(context,'$.nobody')=1";
-                    let nobody = self.db.count(nobody, [&id])? > 0;
-                    return Ok(Answer::No(if nobody { NOBODY } else { "DENIED by the operator." }.into()));
+                    let row = self.db.row("SELECT context FROM approvals WHERE id=?1", [&id])?.unwrap_or_default();
+                    let context = &row["context"];
+                    if context["stop_task"] == 1 {
+                        ctx.cancel.cancel();
+                    }
+                    if let Some(reason) = context["denial_reason"].as_str().filter(|r| !r.is_empty()) {
+                        return Ok(Answer::No(format!(
+                            "DENIED by the operator. Reason (not permission): {reason}\nDo not retry this action or work around this refusal. Continue independent work."
+                        )));
+                    }
+                    return Ok(Answer::No(
+                        if context["nobody"] == true { NOBODY } else { "DENIED by the operator." }.into(),
+                    ));
                 }
                 // The same call elsewhere has used the answer up.
                 "used" => return Ok(Answer::Again),
@@ -595,7 +611,10 @@ impl Runtime {
         let limit = tool.timeout.max(Duration::from_secs(own + 15));
         // A separate task contains panics to this one call.
         let mut job = match spec {
-            Some(cmd) => tokio::spawn(async move { tools::exec::run(&ctx, cmd).await }),
+            Some(cmd) => {
+                let (name, summary) = (tool.name.clone(), summary.to_string());
+                tokio::spawn(async move { tools::exec::run(&ctx, cmd, &name, &summary).await })
+            }
             None => tokio::spawn(tool.call(call.arguments.clone(), ctx)),
         };
         let r = tokio::select! {
@@ -722,6 +741,18 @@ impl Runtime {
         user: &str,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput> {
+        self.operator_shell_live(s, command, user, cancel, Arc::new(crate::ui::QuietUi)).await
+    }
+
+    /// The same operator command with a local observer for its lifetime.
+    pub async fn operator_shell_live(
+        self: &Arc<Self>,
+        s: &Arc<Session>,
+        command: &str,
+        user: &str,
+        cancel: &CancellationToken,
+        ui: Arc<dyn Ui>,
+    ) -> Result<ToolOutput> {
         let tool = self.registry.get("shell", &s.workspace).context("there is no shell tool")?;
         let call = ToolCall {
             id: new_id("call"),
@@ -729,7 +760,6 @@ impl Runtime {
             arguments: json!({"command": command, "timeout_secs": self.config.execution.max_timeout_secs}),
             invalid: None,
         };
-        let ui: Arc<dyn Ui> = Arc::new(crate::ui::QuietUi);
         let ctx = self.ctx(s, &ui, cancel, &call);
         let a = tool.assessment(&call.arguments, &ctx);
         let summary = redact(&a.summary);

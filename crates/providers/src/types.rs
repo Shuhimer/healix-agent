@@ -244,6 +244,8 @@ pub enum StreamEvent {
     Thinking {
         seen: bool,
     },
+    /// Provider-designated public text for a transient display only.
+    PublicSummary(String),
     /// An attempt failed; text streamed so far is void. `attempt` of `max`
     /// follows after `delay`.
     Retry {

@@ -122,15 +122,66 @@ defaults!(StatusLineConfig {
     items: ["mode", "state", "model", "branch", "context", "work", "hints"].map(String::from).to_vec(),
 });
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    Compact,
+    #[default]
+    Normal,
+    Detailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+    Mono,
+}
+
+impl Theme {
+    /// COLORFGBG ends in the background palette index when available.
+    /// Otherwise use the terminal's normal ANSI palette without probing it.
+    pub fn resolved(self, colors: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        match colors.rsplit(';').next().and_then(|v| v.parse::<u8>().ok()) {
+            Some(7 | 15) => Self::Light,
+            Some(0 | 8) => Self::Dark,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// How a conversation uses the terminal.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     /// When the width of the terminal changes: `redraw` clears it with its
     /// scrollback and shows the conversation at the new width, `keep` leaves
     /// what was printed to the terminal.
     pub on_resize: OnResize,
+    pub theme: Theme,
+    pub ascii: bool,
+    pub reduce_motion: bool,
+    pub screen_reader: bool,
+    pub density: Density,
+    pub title: bool,
+    pub notify_unfocused: bool,
 }
+defaults!(UiConfig {
+    on_resize: OnResize::default(),
+    theme: Theme::Auto,
+    ascii: false,
+    reduce_motion: false,
+    screen_reader: false,
+    density: Density::Normal,
+    title: true,
+    notify_unfocused: false,
+});
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnResize {
@@ -382,7 +433,7 @@ pub struct Language {
     pub fallback: String,
 }
 defaults!(Language {
-    interface: "en".into(),
+    interface: "auto".into(),
     conversation: "auto".into(),
     notification: "auto".into(),
     report: "auto".into(),

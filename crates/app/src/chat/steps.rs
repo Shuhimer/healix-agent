@@ -28,13 +28,13 @@ fn over(status: &str) -> bool {
 /// One step in one row, however long or odd its title is.
 fn row(title: &str, status: &str) -> String {
     match status {
-        "completed" => format!("  {} {}", green("✓"), dim(title)),
-        "in_progress" => format!("  {} {}", cyan("▸"), bold(title)),
-        "failed" => format!("  {} {title}", red("✗")),
-        "blocked" => format!("  {} {title}", yellow("‖")),
-        "cancelled" => format!("  {}", dim(&format!("– {title}"))),
+        "completed" => format!("  {} {}", green(crate::view::symbol("✓", "+")), dim(title)),
+        "in_progress" => format!("  {} {}", cyan(crate::view::symbol("▸", ">")), bold(title)),
+        "failed" => format!("  {} {title}", red(crate::view::symbol("✗", "!"))),
+        "blocked" => format!("  {} {title}", yellow(crate::view::symbol("‖", "|"))),
+        "cancelled" => format!("  {}", dim(&format!("{} {title}", crate::view::symbol("–", "-")))),
         // Also what a newer daemon may know.
-        _ => format!("  {} {title}", dim("·")),
+        _ => format!("  {} {title}", dim(crate::view::symbol("·", "."))),
     }
 }
 
@@ -117,7 +117,7 @@ impl Chat<'_> {
         if completed && !self.steps.hidden && self.steps.total > 0 {
             let (done, total) = (self.steps.done, self.steps.total);
             let n = [("done", &*done.to_string()), ("total", &*total.to_string())];
-            let mark = if done == total { green("✓") } else { yellow("■") };
+            let mark = if done == total { green(crate::view::symbol("✓", "+")) } else { yellow("■") };
             let t = format!("{mark} {}", dim(&self.app.lang.tf("chat.steps.ended", &n)));
             self.gap();
             self.print(t);

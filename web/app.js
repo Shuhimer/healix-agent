@@ -1,5 +1,5 @@
 import { settings } from "./settings.js";
-import { timeline } from "./feed.js";
+import { activity as sessionActivity, denial, timeline } from "./feed.js";
 import { layout } from "./layout.js";
 import { completion } from "./completion.js";
 import { Wire } from "./wire.js";
@@ -438,6 +438,189 @@ function pane(sid, summary, watch = false) {
   function canAct() {
     return !disposed && visible && online && attached && control && !!sid && hello?.role === "operator";
   }
+  const activity = sessionActivity(sid);
+  const panel = $("activityPanel"), listBox = panel.querySelector("section"), find = panel.querySelector("input");
+  const labels = { all:"activityAll", agents:"agents", jobs:"activityJobs", thought:"activityThinking",
+    tools:"activityTools", changes:"changes" };
+  const states = { waiting:"waiting", running:"activityRunning", failed:"activityFailed",
+    completed:"activityDone", cancelled:"activityStopped", unknown:"activityUnknown" };
+  const detailRows = new Map(), stopping = new Set();
+  let filter = "all", detailSub = "", activityFrame = 0, generation = 0;
+  for (const group of Object.keys(labels)) {
+    const tab = button("", () => { filter = group; drawActivity(); });
+    tab.dataset.group = group;
+    panel.querySelector("nav").append(tab);
+  }
+  const detailLive = () => panel.open && visible && online && attached && !disposed && !!sid;
+  function paintActivity() {
+    if (!activityFrame && visible && !disposed) activityFrame = requestAnimationFrame(drawActivity);
+  }
+  function drawActivity() {
+    cancelAnimationFrame(activityFrame);
+    activityFrame = 0;
+    const rows = activity.rows();
+    const commands = new Set(rows.filter(r => r.group === "jobs" && !r.instance).map(r => JSON.stringify([r.task,r.id])));
+    const once = r => r.group !== "tools" || !commands.has(JSON.stringify([r.task,r.id]));
+    const running = rows.filter(r => activity.active(r) && once(r));
+    const pending = waiting[0];
+    panel.hidden = !sid || (!panel.open && !rows.length && !pending) || (canAct() && !!(pending || question));
+    const title = row => row.title || t(row.group === "thought" && activity.active(row)
+      ? "activityThinkingLive" : labels[row.group]);
+    const lead = running[0] || rows[0];
+    panel.querySelector("summary small").textContent = seen(pending
+      ? [t("approval"), pending.agent_role, pending.tool].filter(Boolean).join(" · ")
+      : lead ? [t(states[lead.state]),title(lead)].join(" · ") : "");
+    panel.querySelector("summary b").textContent = !attached ? t("activityUnknown")
+      : running.length ? String(running.length) : String(rows.filter(once).length);
+    if (!panel.open || !visible || panel.hidden) return;
+    for (const tab of panel.querySelectorAll("nav button")) {
+      tab.textContent = t(labels[tab.dataset.group]);
+      tab.setAttribute("aria-pressed", String(filter === tab.dataset.group));
+    }
+    const query = find.value.trim().toLowerCase();
+    const visibleRows = rows.filter(row => (filter === "all" ? once(row) : row.group === filter) &&
+      (!query || [title(row),row.id,row.task,row.text].some(v=>v?.toString().toLowerCase().includes(query))));
+    const keep = new Set(visibleRows.map(row => row.key));
+    for (const [key, el] of detailRows) if (!keep.has(key)) {
+      el.remove();
+      detailRows.delete(key);
+    }
+    listBox.querySelector(".activity-empty")?.remove();
+    if (!visibleRows.length) listBox.append(node("p","activity-empty",t("activityEmpty")));
+    let at = 0;
+    for (const row of visibleRows) {
+      let el = detailRows.get(row.key);
+      if (!el) {
+        el = node("details");
+        const summary = node("summary");
+        summary.append(node("span","activity-state"),node("span","activity-name"),node("small"));
+        el.append(summary,node("p","meta"),node("div","actions"),node("pre"));
+        el.ontoggle = () => {
+          if (el.open && el.row.instance) readBackground(el.row);
+          paintActivity();
+        };
+        detailRows.set(row.key, el);
+      }
+      if (listBox.children[at] !== el) listBox.insertBefore(el,listBox.children[at] || null);
+      at++;
+      el.row = row;
+      el.dataset.state = row.state;
+      const [summary, info, actions, output] = el.children;
+      const since = Date.parse(row.start);
+      const metric = [
+        activity.active(row) && Number.isFinite(since) && Date.now() >= since &&
+          Math.floor((Date.now() - since) / 1000) + " s",
+        row.timedOut && t("activityTimeout"),
+        row.signal != null && t("activitySignal")+" "+row.signal,
+        row.code != null && t("activityExit")+" "+row.code,
+        row.bytes != null && row.bytes.toLocaleString(lang)+" B",
+        row.elapsed != null && row.elapsed.toLocaleString(lang)+" ms",
+      ].filter(Boolean);
+      summary.children[0].textContent = t(states[row.state]);
+      summary.children[1].textContent = seen([title(row),row.tool].filter(Boolean).join(" · "));
+      summary.children[2].textContent = metric[0] || "";
+      if (!el.open) continue;
+      info.textContent = seen([row.instance && t("activityBackground"),row.id,...metric.slice(1),
+        row.partial && t("activityPartial")].filter(Boolean).join(" · "));
+      info.hidden = !info.textContent;
+      const next = seen(row.text);
+      if (output.textContent !== next) {
+        const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 32;
+        output.textContent = next;
+        if (follow) output.scrollTop = output.scrollHeight;
+      }
+      output.hidden = !next;
+      const target = activity.target(row);
+      const allowed = target && canAct() && hello.capabilities.includes(target.method);
+      const signature = JSON.stringify([epoch,lang,!!allowed,!!row.instance,detailLive(),stopping.has(row.key)]);
+      if (actions.dataset.key !== signature) {
+        actions.dataset.key = signature;
+        actions.replaceChildren();
+        if (row.instance && detailLive()) actions.append(button(t("activityRefresh"), () => readBackground(el.row)));
+        if (allowed) {
+          const label = row.group === "agents" ? "activityCancel" : "activityStop";
+          const stop = button(t(stopping.has(row.key) ? "activityLoading" : label), guarded(async () => {
+            const item = el.row, target = activity.target(item);
+            if (!target || !detailLive() || !canAct() || !hello.capabilities.includes(target.method) ||
+                stopping.has(item.key) || !el.open || !el.isConnected) return;
+            if (!confirm([t("activityConfirm"), seen(hello.hostname),seen(title(item)),seen(item.id)].join("\n"))) return;
+            stopping.add(item.key);
+            drawActivity();
+            try {
+              await link.call(target.method, target.params, true);
+            } catch (error) {
+              stopping.delete(item.key);
+              paintActivity();
+              throw error;
+            }
+          }),"activity-stop");
+          stop.disabled = stopping.has(row.key);
+          actions.append(stop);
+        }
+      }
+      actions.hidden = !actions.childElementCount;
+    }
+  }
+  const readBackground = guarded(async row => {
+    if (!detailLive() || !hello.capabilities.includes("command.stop") || row.instance !== hello.instance_id) return;
+    const key = epoch;
+    const p = await link.call("process.output",{id:row.id,session:sid,instance_id:row.instance});
+    if (key !== epoch || !detailLive() || p.instance_id !== row.instance) return;
+    row.partial = p.partial || p.text.length > 64000;
+    row.text = p.text.slice(-64000);
+    row.bytes = p.bytes;
+    row.code = p.exit_code;
+    row.state = p.running ? "running" : p.exit_code === 0 ? "completed" : "failed";
+    paintActivity();
+  });
+  const subscribeActivity = guarded(async () => {
+    if (!detailLive() || panel.hidden || !hello.capabilities.includes("command.stop")) {
+      const old = detailSub;
+      detailSub = "";
+      generation++;
+      if (old && online && attached) await link.call("event.unsubscribe",{sub:old});
+      return;
+    }
+    if (detailSub) return;
+    const key = ++generation, socket = link;
+    detailSub = crypto.randomUUID();
+    try {
+      await socket.call("event.subscribe",{sub:detailSub,filter:{session:sid,kinds:["command.output"]},after:last});
+      if (key !== generation || !detailLive()) return;
+      const known = activity.rows();
+      const data = await socket.call("command.active",{session:sid});
+      if (key !== generation || !detailLive()) return;
+      activity.snapshot(data,known);
+      drawActivity();
+    } catch (error) {
+      if (key !== generation) return;
+      const old = detailSub;
+      detailSub = "";
+      if (old) socket.call("event.unsubscribe",{sub:old}).catch(()=>{});
+      throw error;
+    }
+  });
+  function openActivity(group = "all", query = "") {
+    filter = group;
+    find.value = query;
+    panel.hidden = false;
+    panel.open = true;
+    drawActivity();
+    find.focus();
+  }
+  panel.ontoggle = () => { drawActivity(); subscribeActivity(); };
+  find.oninput = paintActivity;
+  element.addEventListener("keydown", e => {
+    if (e.isComposing || disposed || !visible || !sid) return;
+    if (e.key === "Escape" && panel.open) {
+      panel.open = false;
+      draft.focus();
+    } else if (e.ctrlKey && e.key.toLowerCase() === "o" && !waiting.length && !question) {
+      e.preventDefault();
+      if (!panel.open) openActivity();
+      else { panel.open = false; draft.focus(); }
+    }
+  });
   const dialog = document.getElementById("autoDialog");
   const method = "session.auto_approve";
   let review, changing = false;
@@ -551,6 +734,8 @@ function pane(sid, summary, watch = false) {
   choice.onchange = () => sync();
   function sync() {
     syncAuto();
+    paintActivity();
+    if (canAct() && (waiting.length || question)) panel.open = false;
     const view = !canAct();
     $("release").hidden = view;
     if (!visible || !attached || waiting.length || question) commands.reset();
@@ -708,7 +893,7 @@ function pane(sid, summary, watch = false) {
       plan = q?.plan,
       acts = canAct() && !!(a || q);
     // Nothing about it changed. Drawing it again would interrupt who is typing.
-    const parts = [acts, epoch, lang, a, a ? null : q];
+    const parts = [acts, epoch, lang, a, a ? null : q, a?.deny_options ? running : null];
     if (acts && parts.every((x, i) => x === drawn[i])) return arm();
     drawn = parts;
     decision.replaceChildren();
@@ -734,7 +919,7 @@ function pane(sid, summary, watch = false) {
       try {
         await link.call(method, params, true);
         if (key !== epoch) return;
-        if (a) waiting = waiting.filter((x) => x.id !== a.id);
+        if (a) waiting = waiting.filter((x) => x !== a);
         else if (q === question) question = null;
       } finally {
         sending = false;
@@ -746,6 +931,9 @@ function pane(sid, summary, watch = false) {
     decision.append(node("b", "", t(a ? "approval" : plan ? "plan" : "question")));
     if (a) {
       const host = hello.hostname;
+      if (a.agent_role || a.agent_id) decision.append(
+        said("p", [t("activityRequester"), a.agent_role, a.agent_id].filter(Boolean).join(" · ")),
+      );
       decision.append(
         said(
           "p",
@@ -786,10 +974,29 @@ function pane(sid, summary, watch = false) {
       allow = () => {
         yes.disabled = !meant() || !whole || !named() || !a.fingerprint || !a.args;
       };
-      actions.append(
-        button(t("deny"), () => decide("deny")),
-        yes,
-      );
+      actions.append(button(t("deny"), () => decide("deny")));
+      const task = running;
+      if (denial(a, task, "deny_stop")) {
+        const refuse = explain => {
+          if (!meant() || !canAct() || task !== running || a !== waiting[0] || key !== epoch) return;
+          const target = [seen(host), seen(sid), seen(a.tool), seen(task)].join(" · ");
+          if (!explain && !confirm(t("activityDenyStop") + "\n" + target)) return;
+          const reason = explain ? window.prompt(t("activityReason") + "\n" + target) : undefined;
+          if (reason === null || task !== running) return;
+          const params = denial(a, task, explain ? "deny_explain" : "deny_stop", reason);
+          if (!params) return notice(t("activityReason"));
+          return resolve("approval.resolve",params);
+        };
+        const stop = button(t("activityDenyStop"), () => refuse(false));
+        const explain = button(t("activityDenyExplain"), () => refuse(true));
+        const approve = allow;
+        allow = () => {
+          approve();
+          stop.disabled = explain.disabled = !meant();
+        };
+        actions.append(stop, explain);
+      }
+      actions.append(yes);
     } else if (plan) {
       decision.append(said("pre", plan.text), said("p", plan.permission_after));
       const decide = (answer) =>
@@ -917,6 +1124,11 @@ function pane(sid, summary, watch = false) {
     if (e.session !== sid || (e.seq && e.seq <= last)) return;
     if (e.seq) last = e.seq;
     const p = e.payload || {};
+    if (activity.push(e, snapshot) && !snapshot) {
+      paintActivity();
+      if (e.kind === "command.finished") stopping.delete("c:" + p.attempt_id);
+      if (e.kind === "agent.updated" && p.state !== "running") stopping.delete("a:" + p.run_id);
+    }
     push(e.kind, p);
     if (snapshot) return;
     if (e.kind === "approval.scope_ended") {
@@ -964,6 +1176,7 @@ function pane(sid, summary, watch = false) {
           updateTask("");
         }
       }
+      if (waiting[0]?.deny_options) drawChoice();
       sync();
       clearTimeout(refresh);
       refresh = setTimeout(guarded(reload), 180);
@@ -997,8 +1210,13 @@ function pane(sid, summary, watch = false) {
     waiting = a.approvals || [];
     question = a.question;
     resetFeed();
+    activity.reset(hello.server_id);
+    stopping.clear();
+    detailRows.clear();
+    listBox.replaceChildren();
     trimmed = !!a.events_left_out || a.events.length >= 5000;
     for (const item of a.events) event(item, true);
+    activity.agents(a.agents || []);
     last = a.seq;
     list();
     if (visible) render();
@@ -1007,7 +1225,7 @@ function pane(sid, summary, watch = false) {
     scroll.scrollTop = scroll.scrollHeight;
     sub = crypto.randomUUID();
     try {
-      await socket.call("event.subscribe", { sub, filter: { session: sid }, after: a.seq });
+      await socket.call("event.subscribe", { sub, filter: { session: sid, exclude: ["command.output"] }, after: a.seq });
     } catch (error) {
       socket.socket.close();
       throw error;
@@ -1016,6 +1234,7 @@ function pane(sid, summary, watch = false) {
     if (delivery.uncertain) await checkReceipt(socket, delivery);
     if (key !== epoch) return;
     attached = true;
+    subscribeActivity();
     drawChoice();
     sync();
   }
@@ -1063,6 +1282,7 @@ function pane(sid, summary, watch = false) {
         : null,
     async action(name, text) {
       if (!visible || disposed || !online || !attached) return false;
+      if (["activity", "jobs", "agents"].includes(name)) return openActivity(name === "activity" ? "all" : name, text);
       if (name === "sessions") return picker();
       if (name === "changes") return $("changes").click();
       if (!canAct()) return false;
@@ -1180,6 +1400,12 @@ function pane(sid, summary, watch = false) {
     for (const view of tabs.values()) view.translate();
   };
   function disconnect() {
+    if (detailSub && online && attached) link.call("event.unsubscribe",{sub:detailSub}).catch(()=>{});
+    detailSub = "";
+    generation++;
+    activity.offline();
+    detailRows.clear();
+    listBox.replaceChildren();
     attached = control = false;
     epoch++;
     sub = "";
@@ -1227,11 +1453,14 @@ function pane(sid, summary, watch = false) {
     },
     receive(id, e) {
       if (sub && sub === id) event(e);
+      if (detailSub && detailSub === id && detailLive() && e.kind === "command.output" && activity.push(e))
+        paintActivity();
     },
     setVisible(next) {
       feed.setAttribute("aria-live", sid === focused ? "polite" : "off");
       if (visible === next) return;
       visible = next;
+      subscribeActivity();
       if (next) {
         unread = false;
         render();
@@ -1250,6 +1479,7 @@ function pane(sid, summary, watch = false) {
       disposed = true;
       disconnect();
       clearTimeout(arming);
+      cancelAnimationFrame(activityFrame);
       resetFeed();
       element.remove();
       return previous;

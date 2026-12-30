@@ -1551,3 +1551,51 @@ async fn interrupt_resolves_only_the_new_approval() {
     assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
     assert_eq!(events[0]["payload"]["id"], current["id"], "{events}");
 }
+
+#[tokio::test]
+async fn explicit_denial_binds_the_task_and_never_grants() {
+    for decision in ["deny_stop", "deny_explain"] {
+        let c = Case::new(script(&[says("go", &[sh("touch a.txt")])])).await;
+        get(&c.l, "session.attach", json!({"session": c.sid, "mode": "interactive"})).await;
+        let task = c.typed("go").await;
+        until(&c.l, &task, &["waiting_for_approval"]).await;
+        let a = &c.pending().await[0];
+        let mut p =
+            json!({"id": a["id"], "fingerprint": a["fingerprint"], "decision": decision, "expected_task":"different"});
+        if decision == "deny_explain" {
+            p["reason"] = json!("leave it alone password=secret_for_test");
+        }
+        assert!(c.l.act("approval.resolve", p.clone()).await.is_err());
+        assert_eq!(c.pending().await.len(), 1);
+        p["expected_task"] = json!(task);
+        let outsider = link(&c.s, "other", Role::Operator).await;
+        assert!(outsider.act("approval.resolve", p.clone()).await.is_err());
+        if decision == "deny_explain" {
+            for value in [" ", "a\nb", &"x".repeat(513)] {
+                let mut invalid = p.clone();
+                invalid["reason"] = json!(value);
+                assert!(c.l.act("approval.resolve", invalid).await.is_err());
+            }
+        }
+        act(&outsider, "session.control", json!({"session": c.sid, "takeover": true})).await;
+        assert!(c.l.act("approval.resolve", p.clone()).await.is_err());
+        assert_eq!(c.pending().await.len(), 1);
+        act(&c.l, "session.control", json!({"session": c.sid, "takeover": true})).await;
+        let resolved = act(&c.l, "approval.resolve", p.clone()).await;
+        assert_eq!(resolved["status"], "denied");
+        assert!(!resolved.to_string().contains("secret_for_test"));
+        assert!(c.l.act("approval.resolve", p).await.is_err());
+        if decision == "deny_stop" {
+            until(&c.l, &task, &["cancelled"]).await;
+        } else {
+            let answer = c.done(&task).await;
+            assert!(
+                answer.contains("DENIED") && answer.contains("leave it alone") && !answer.contains("secret_for_test"),
+                "{answer}"
+            );
+        }
+        assert!(!c.there("a.txt"));
+        assert_eq!(c.states("approved"), 0);
+        assert!(c.grants().await.is_empty());
+    }
+}

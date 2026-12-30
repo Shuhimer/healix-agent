@@ -858,3 +858,122 @@ async fn a_subagent_is_found_by_the_end_of_its_id() {
         }
     }
 }
+
+#[tokio::test]
+async fn activity_thinking_times_only_observed_intervals() {
+    let c = Case::with(
+        json!([
+            {"when":"stream","thinking_seen":true,"text":"done"},
+            {"when":"late","thinking_seen":false,"text":"done"},
+            {"text":"done"}
+        ]),
+        |_| {},
+    )
+    .await;
+    for (input, expected) in [("stream", 2), ("late", 1), ("plain", 0)] {
+        let mut feed = c.s.hub.lost(&healix_client::Filter {
+            session: c.sid.clone(),
+            kinds: vec!["thinking.".into()],
+            ..Default::default()
+        });
+        let task = c.submit(input).await;
+        until(&c.l, &task, &["completed"]).await;
+        feed.look();
+        let signals = feed.among(vec![], false);
+        assert_eq!(signals.len(), expected, "{signals:?}");
+        if expected == 2 {
+            assert_eq!(signals[0].kind, "thinking.started");
+            assert_eq!(signals[1].kind, "thinking.completed");
+            assert!(signals[1].payload["elapsed_ms"].is_u64());
+        } else if expected == 1 {
+            assert_eq!(signals[0].kind, "thinking.completed");
+            assert!(signals[0].payload.get("elapsed_ms").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn activity_agents_stay_scoped_and_survive_restart() {
+    let (c, child) = with_subagent().await;
+    let other = id(&act(&c.l, "session.create", json!({"cwd":c.h.b()})).await);
+    let snap = get(&c.l, "session.attach", json!({"session":other,"tail":0})).await;
+    assert_eq!(snap["agents"], json!([]));
+    assert_eq!(get(&c.l, "agent.list", json!({"session": other})).await, json!([]));
+    let snap = get(&c.l, "session.attach", json!({"session":c.sid,"tail":0})).await;
+    assert!(snap["agents"].as_array().unwrap().iter().any(|a| a["session"] == child));
+    c.s.shutdown().await;
+    drop(c.l);
+    let s = c.h.start(Mode::Daemon).await;
+    let l = link(&s, "b", Role::Operator).await;
+    let restored = get(&l, "session.attach", json!({"session":c.sid,"tail":0})).await;
+    assert!(restored["agents"].as_array().unwrap().iter().any(|a| a["session"] == child));
+    assert_eq!(restored["agents"][0]["state"], "completed");
+    assert_eq!(get(&l, "agent.list", json!({"session": c.sid})).await, restored["agents"]);
+    let mut last = snap["agents"][0].clone();
+    last["state"] = json!("running");
+    s.hub.emit(&c.sid, None, "agent.updated", last);
+    let unknown = get(&l, "agent.list", json!({"session": c.sid})).await;
+    assert_eq!(unknown[0]["state"], "unknown");
+    assert!(unknown[0]["run_id"].is_null());
+}
+
+#[tokio::test]
+async fn activity_guarded_cancel_checks_lease_host_session_and_run() {
+    let c = Case::with(json!([
+        {"when":"parent","step":0,"tool_calls":[call("agent_spawn",json!({"task":"CHILD","role":"tester","wait":true}))]},
+        {"when":"CHILD","step":0,"tool_calls":[call("write",json!({"path":"f.txt","content":"x"}))]},
+        {"text":"done"}
+    ]), |_| {}).await;
+    let attach = json!({"session":c.sid,"mode":"interactive","tail":0});
+    get(&c.l, "session.attach", attach.clone()).await;
+    let task = c.submit("parent").await;
+    until(&c.l, &task, &["waiting_for_approval"]).await;
+    let snap = get(&c.l, "session.attach", attach).await;
+    let child = &snap["agents"][0];
+    let approval = &snap["approvals"][0];
+    assert_eq!(approval["agent_role"], "tester", "{snap}");
+    assert_eq!(approval["agent_id"], child["id"]);
+    assert_eq!(child["approval_id"], approval["id"]);
+    let method = "agent.cancel_guarded";
+    assert!(c.l.hello().capabilities.iter().any(|cap| cap == method));
+    let target = json!({"server_id":c.s.server_id,"session":c.sid,"id":child["id"],"run_id":child["run_id"]});
+    let observer = link(&c.s, "other", Role::Operator).await;
+    assert!(observer.act(method, target.clone()).await.is_err());
+    let other = id(&act(&c.l, "session.create", json!({"cwd":c.h.b()})).await);
+    get(&c.l, "session.attach", json!({"session":other,"mode":"interactive"})).await;
+    for field in ["id", "session", "run_id", "server_id"] {
+        let mut wrong = target.clone();
+        wrong[field] = json!(other);
+        assert!(c.l.act(method, wrong).await.is_err(), "{field}");
+    }
+    act(&c.l, method, target.clone()).await;
+    assert!(c.l.act(method, target).await.is_err());
+    until(&c.l, &task, &["completed"]).await;
+    assert!(!c.wrote());
+}
+
+#[tokio::test]
+async fn unread_edits_never_prompt_or_disclose_existence() {
+    let c = Case::with(
+        json!([
+            {"step":0, "tool_calls":[call("edit", json!({"path":"f.txt","old":"before","new":"after"}))]},
+            {"text":"{{last}}"}
+        ]),
+        |_| {},
+    )
+    .await;
+    std::fs::write(c.h.a().join("f.txt"), "before").unwrap();
+    let other = id(&act(&c.l, "session.create", json!({"cwd":c.h.b()})).await);
+    for session in [&c.sid, &other] {
+        let task = id(&act(&c.l, "task.submit", json!({"session":session,"prompt":"edit it"})).await);
+        let result = until(&c.l, &task, &["completed", "waiting_for_approval"]).await;
+        assert_eq!(result["state"], "completed");
+        assert_eq!(
+            result["result"],
+            healix_core::i18n::Said::new("e.edit_requires_read").text(c.h.config.language.interface())
+        );
+    }
+    assert_eq!(c.s.rt.db.count("SELECT count(*) FROM approvals", []).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(c.h.a().join("f.txt")).unwrap(), "before");
+    assert!(!c.h.b().join("f.txt").exists());
+}

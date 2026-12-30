@@ -28,7 +28,7 @@ export function timeline({ t, budget, evict = () => {} }) {
     const cap = budget();
     if (records.length <= cap) return;
     for (const gone of records.splice(0, records.length - cap + 100)) {
-      if (gone.call) tools.delete(gone.call);
+      if (tools.get(gone.call) === gone) tools.delete(gone.call);
       if (gone === stream) stream = null;
       evict(gone);
     }
@@ -63,7 +63,7 @@ export function timeline({ t, budget, evict = () => {} }) {
       case "tool.output":
       case "tool.completed":
       case "tool.failed": {
-        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, text: "" });
+        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, call: p.call_id, text: "" });
         if (p.replace || p.program_output) {
           item.text = p.replace ? p.chunk : p.preview;
           delete item.pipes;
@@ -80,12 +80,164 @@ export function timeline({ t, budget, evict = () => {} }) {
         item.diff = p.diff;
         item.changed = true;
         if (item.done) tools.delete(p.call_id);
+        else if (p.call_id) tools.set(p.call_id, item);
         break;
       }
+      case "shell.completed":
+        add({kind:"tool",title:"! "+p.command,text:p.text,done:true,failed:!p.ok});
+        break;
       case "task.failed":
         add({ kind: "failure", text: p.error || t("failed") });
         break;
     }
   }
   return { records, push, reset, trim };
+}
+
+// Per-pane detail history. Durable lifecycle events have a sequence number.
+// A command preview is volatile and can only update its existing invocation.
+export function activity(session) {
+  const map = new Map();
+  let host, last = 0;
+  const rank = { waiting: 0, failed: 1, running: 2, cancelled: 3, unknown: 4, completed: 5 };
+  const rows = () => [...map.values()].reverse().sort((a, b) => rank[a.state] - rank[b.state]);
+  const active = row => row?.state === "running" || row?.state === "waiting";
+  function put(key, data) {
+    const row = { key, ...data };
+    map.set(key, row);
+    if (map.size > 100) {
+      const gone = [...map.values()].find(r => !active(r)) || map.values().next().value;
+      map.delete(gone.key);
+    }
+    return row;
+  }
+  function agent(p, replay) {
+    if (!p?.id) return;
+    const key = "a:" + (p.run_id || p.id);
+    const state = p.state === "running" ? replay ? "unknown" : p.approval_id ? "waiting" : "running"
+      : p.state === "completed" ? "completed" : p.state === "cancelled" ? "cancelled" : "failed";
+    put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool,
+      text: [p.task, p.result].filter(Boolean).join("\n").slice(0, 8192), start: p.started_at });
+  }
+  function command(p, replay) {
+    if (p.host_id !== host || p.session_id !== session || !p.attempt_id) return;
+    const key = "c:" + p.attempt_id;
+    const previous = map.get(key);
+    if (previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
+    put(key, { group: "jobs", state: replay ? "unknown" : "running", title: p.summary || p.tool,
+      id: p.call_id, attempt: p.attempt_id, task: p.task_id, start: p.started_at, bytes: p.bytes,
+      cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
+      pipes: p.offsets ? [{text:p.tail.slice(0,p.stdout_chars),end:p.offsets[0]},
+        {text:p.tail.slice(p.stdout_chars+p.separator),end:p.offsets[1]}] : undefined });
+  }
+  function push(e, replay = false) {
+    if (e.session !== session || (e.seq && e.seq <= last)) return false;
+    if (e.seq) last = e.seq;
+    const p = e.payload || {}, kind = e.kind;
+    if (kind.startsWith("command.")) {
+      if (p.host_id !== host || p.session_id !== session || !p.attempt_id) return false;
+      const key = "c:" + p.attempt_id;
+      const row = map.get(key);
+      if (kind === "command.started") {
+        command(p, replay);
+      } else if (kind === "command.finished") {
+        put(key, { ...row, group: "jobs", title: row?.title || p.tool, id: p.call_id, task: p.task_id,
+          state: p.cancelled ? "cancelled" : p.ok ? "completed" : "failed", bytes: p.bytes,
+          code: p.exit_code, signal: p.signal, timedOut: p.timed_out, partial:p.partial, pipes:undefined, cancellable: false });
+      } else if (kind === "command.output" && active(row) && row.id === p.call_id && row.task === p.task_id) {
+        const i = Number(!!p.stderr);
+        row.pipes ??= [{text: row.text, end: 0}, {text: "", end: 0}];
+        const pipe = row.pipes[i];
+        if (p.end <= pipe.end) return false;
+        row.partial ||= p.partial || pipe.end !== p.offset;
+        pipe.end = p.end;
+        appendPipe(pipe, p.chunk || "");
+        const [out, err] = row.pipes;
+        const separator = out.text && err.text && !out.text.endsWith("\n") ? "\n" : "";
+        row.text = (out.text + separator + err.text).slice(-64000);
+        row.bytes = p.bytes;
+      } else return false;
+    } else if (kind === "agent.updated") {
+      agent(p, replay);
+    } else if (kind.startsWith("thinking.")) {
+      const key = "t:" + e.task;
+      if (kind === "thinking.started") {
+        put(key, { group: "thought", state: replay ? "unknown" : "running", task:e.task, text: "" });
+      } else {
+        const row = map.get(key);
+        if (!row) return false;
+        if (kind === "thinking.completed") {
+          row.state = "completed";
+          row.elapsed = p.elapsed_ms;
+        } else if (kind === "thinking.summary" && !replay) row.text = (p.text || "").slice(0, 4096);
+      }
+    } else if (kind.startsWith("tool.") && kind !== "tool.output") {
+      const key = "u:" + e.task + ":" + p.call_id;
+      if (kind === "tool.started") {
+        put(key, { group: "tools", task:e.task, id:p.call_id, title: p.summary, tool: p.tool, state: replay ? "unknown" : "running" });
+      } else if (kind === "tool.failed" || kind === "tool.completed") {
+        const group = p.diff ? "changes" : "tools";
+        put(key, { group, task:e.task, id:p.call_id, tool: p.tool, title: map.get(key)?.title || p.tool, state: kind === "tool.completed" ? "completed" : "failed",
+          elapsed: p.duration_ms, text: (p.preview || p.brief || "").slice(0, 32768) });
+        if (["exec","shell"].includes(p.tool)) {
+          const job = map.get("c:" + p.attempt_id);
+          if (job && job.task === e.task && job.id === p.call_id) job.text = p.preview;
+        }
+      }
+    } else if (kind === "shell.completed") {
+      const job = map.get("c:" + p.attempt_id);
+      if (job && job.task === p.task_id) job.text = p.text;
+    } else if (kind.startsWith("task.") && ["completed","failed","cancelled","interrupted"].includes(p.state)) {
+      const row = map.get("t:" + e.task);
+      if (active(row)) row.state = "unknown";
+    } else return false;
+    return true;
+  }
+  function target(row) {
+    if (!row || map.get(row.key) !== row || !active(row) || !host) return null;
+    if (row.group === "agents" && row.id && row.run)
+      return {method:"agent.cancel_guarded",params:{session,id:row.id,run_id:row.run,server_id:host}};
+    if (row.group === "jobs" && row.cancellable && row.task && row.attempt && row.id)
+      return {method:"command.stop",params:{session,session_id:session,host_id:host,task_id:row.task,
+        attempt_id:row.attempt,call_id:row.id}};
+    return null;
+  }
+  return {
+    rows, push, target, active,
+    reset(server) { host = server; last = 0; map.clear(); },
+    offline() {
+      for (const row of map.values()) {
+        if (active(row)) row.state = "unknown";
+        if (row.group === "thought") row.text = "";
+      }
+    },
+    agents(items) { if (Array.isArray(items)) for (const a of items) agent(a, false); },
+    snapshot(data, known = []) {
+      const live = new Set((data.items || []).map(p => p.attempt_id));
+      for (const row of known) {
+        if (row.attempt && active(row) && !live.has(row.attempt) && map.get(row.key) === row) row.state = "unknown";
+      }
+      for (const p of data.items || []) command(p, false);
+      for (const p of data.background || []) {
+        if (p.host_id !== host || p.session_id !== session) continue;
+        const key = "b:" + p.instance_id + ":" + p.id;
+        put(key, {group:"jobs",title:p.summary,id:p.id,instance:p.instance_id,bytes:p.bytes,
+          state:p.running ? "running" : p.exit_code === 0 ? "completed" : "failed", code:p.exit_code});
+      }
+    },
+  };
+}
+
+// These two responses are bound to the current task, even when a daemon
+// reuses an approval id. The original one-time refusal remains unchanged.
+export function denial(a, task, decision, reason) {
+  if (a?.deny_options !== true || !task || a.context?.caller?.task !== task ||
+      !a.id || !a.fingerprint || !["deny_stop", "deny_explain"].includes(decision)) return null;
+  const params = { id: a.id, fingerprint: a.fingerprint, decision, expected_task: task };
+  if (decision === "deny_explain") {
+    if (typeof reason !== "string" || !reason.trim() || [...reason.trim()].length > 512 ||
+        /[\p{Cc}\u2028\u2029]/u.test(reason)) return null;
+    params.reason = reason.trim();
+  }
+  return params;
 }

@@ -3,7 +3,7 @@ import { seen } from "./text.js";
 
 /** @typedef {import('./proto').Hello} Hello */
 /** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
-const views = ["help", "sessions", "status", "context", "changes", "mcp", "permissions", "model", "effort"];
+const views = ["help", "sessions", "activity", "agents", "jobs", "status", "context", "changes", "mcp", "permissions", "model", "effort"];
 const builtins = [...views, "new", "stop"];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
 const commandName = /^[\p{L}\p{N}_.:-]+$/u;
@@ -396,6 +396,10 @@ export function completion({ draft, form, t, context, action }) {
           confirm(s, t("cmdSubmit"), () => action("send", prompt)),
           literal(s),
         );
+        return;
+      }
+      if (["activity", "jobs", "agents"].includes(name)) {
+        if ((await action(name, args)) !== false && current(s)) done();
         return;
       }
       if (

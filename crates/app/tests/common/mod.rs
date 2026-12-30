@@ -173,6 +173,9 @@ impl Tui {
     pub fn screen(&self) -> String {
         self.parser.lock().unwrap().screen().contents()
     }
+    pub fn written_count(&self, bytes: &str) -> usize {
+        self.raw.lock().unwrap().windows(bytes.len()).filter(|w| *w == bytes.as_bytes()).count()
+    }
     pub fn has_written(&self, bytes: &str) -> bool {
         self.raw.lock().unwrap().windows(bytes.len()).any(|w| w == bytes.as_bytes())
     }

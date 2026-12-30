@@ -55,6 +55,13 @@ impl Previews {
             };
             match incoming {
                 Ok(p) if p.answer.strong_count() != 0 && chosen(filter, &p.event) => {
+                    if p.event.kind == "command.output" {
+                        // A global dashboard only needs lifecycle metadata.
+                        if !filter.session.is_empty() {
+                            return (*p.event).clone();
+                        }
+                        continue;
+                    }
                     if p.first {
                         self.batch = None;
                         self.seen.retain(|a| a.strong_count() != 0);
@@ -203,6 +210,21 @@ impl Hub {
 
     pub(crate) fn previews(&self) -> Previews {
         Previews { from: self.previews.subscribe(), seen: vec![], remote: false, batch: None }
+    }
+
+    /// Masked, bounded, non-durable. Byte ranges tell the reader where a
+    /// dropped update left a gap. The command owns the lifetime of its pieces.
+    pub(crate) fn command_preview(&self, session: &str, task: &str, token: &Arc<()>, payload: &Value) {
+        let event = Event {
+            seq: 0,
+            at: now(),
+            session: session.to_owned(),
+            task: Some(task.to_owned()),
+            kind: "command.output".into(),
+            payload: redact_json(payload),
+            v: 1,
+        };
+        let _ = self.previews.send(Piece { answer: Arc::downgrade(token), first: false, event: Arc::new(event) });
     }
 
     /// Provider callbacks must never wait for a database write. The text of

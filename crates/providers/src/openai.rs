@@ -162,7 +162,7 @@ impl Acc {
         // Services name it differently.
         let thought = |k: &str| d[k].as_str().is_some_and(|t| !t.is_empty());
         if ["reasoning_content", "reasoning"].iter().any(|k| thought(k)) && !std::mem::replace(&mut self.thinks, true) {
-            sink(StreamEvent::Thinking { seen: true });
+            sink(StreamEvent::Thinking { seen: choice.get("delta").is_some() });
         }
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
             self.text.push_str(t);

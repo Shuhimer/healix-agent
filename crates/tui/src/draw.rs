@@ -26,13 +26,20 @@ const ASCII: border::Set<'static> = border::Set {
 };
 
 struct Look {
+    theme: healix_core::config::Theme,
     color: bool,
     ascii: bool,
 }
 impl Look {
     fn tone(&self, t: Tone) -> Style {
         let s = Style::default();
+        use healix_core::config::Theme;
         match (t, self.color) {
+            (Tone::Busy, true) if self.theme == Theme::Light => s.fg(Color::Blue),
+            (Tone::Warn, true) if self.theme == Theme::Light => s.fg(Color::Magenta),
+            (Tone::Dim, true) if self.theme == Theme::Dark => s.fg(Color::Gray),
+            (Tone::Busy, true) if self.theme == Theme::Dark => s.fg(Color::LightCyan),
+            (Tone::Good, true) if self.theme == Theme::Dark => s.fg(Color::LightGreen),
             (Tone::Plain, _) => s,
             (Tone::Strong, _) => s.add_modifier(Modifier::BOLD),
             (Tone::Dim, true) => s.fg(Color::DarkGray),
@@ -80,7 +87,7 @@ fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, s: &str, style: Style) {
 }
 
 pub fn draw(f: &mut Frame, ui: &mut Ui) {
-    let look = Look { color: ui.color, ascii: ui.ascii };
+    let look = Look { theme: ui.theme, color: ui.color, ascii: ui.ascii };
     let area = f.area();
     ui.size = (area.width, area.height);
     if area.width < 20 || area.height < 5 {
@@ -846,6 +853,9 @@ fn facts(ui: &Ui, r: &Ref) -> Vec<(String, String, Tone)> {
             let (s, t) = cell("risk");
             add("risk", s, t);
             add("session", cell("session").0, Tone::Plain);
+            if v["agent_role"].is_string() {
+                add("agent", format!("{} · {}", raw("agent_role"), raw("agent_id")), Tone::Strong);
+            }
             add("tool", raw("tool"), Tone::Plain);
             add("reason", ui.lang.reason(&raw("reason")), Tone::Plain);
             add("agent_says", clean(str(&v["context"], "why")), Tone::Plain);
@@ -1296,6 +1306,9 @@ fn review(ui: &Ui, r: &Ref, v: &Value) -> Vec<(String, String, Tone)> {
         if c["privileged"] == true { Tone::Bad } else { Tone::Plain },
     );
     add("tool", s(v, "tool"), Tone::Plain);
+    if v["agent_role"].is_string() {
+        add("agent", format!("{} · {}", s(v, "agent_role"), s(v, "agent_id")), Tone::Strong);
+    }
     add("operation", s(c, "summary"), Tone::Strong);
     add("risk", s(v, "risk"), rows::cell(h, Kind::Approval, v, "risk").1);
     for k in ["reason", "impact", "validation", "rollback", "kubernetes_context"] {

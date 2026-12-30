@@ -242,7 +242,11 @@ impl Acc {
                 self.stop = v["stop_reason"].as_str().map(String::from);
                 self.done = true;
                 for b in v["content"].as_array().into_iter().flatten() {
-                    if let Some(t) = b["text"].as_str() {
+                    if matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")) {
+                        sink(StreamEvent::Thinking { seen: false });
+                    } else if b["type"] == "text"
+                        && let Some(t) = b["text"].as_str()
+                    {
                         sink(StreamEvent::Text(t.into()));
                     }
                     self.blocks.push((b.clone(), String::new()));

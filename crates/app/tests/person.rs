@@ -930,6 +930,8 @@ fn a_named_file_goes_to_the_model() {
     t.line("compare @notes.md, and @.env with me@example.org please");
     let s = t.wait("@.env · not attached");
     assert!(s.contains("@notes.md, · 1 lines") && !s.contains("example.org ·"), "{s}");
+    // Attachment previews precede the commit. Verify delivery before exporting.
+    t.wait("I heard you.");
     let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
     let all = e.json(&["session", "export", &id]).to_string();
     assert!(all.contains("the secret word is mango") && !all.contains("TOKEN=1"), "{all}");
@@ -1056,7 +1058,7 @@ fn a_change_is_shown_before_and_after_it_is_approved() {
     for part in [
         "A │ B",
         "x │ y",
-        "● Read a.txt",
+        "✓ Read a.txt",
         "⎿ 9 lines",
         "Edit a.txt",
         "5 - line 5",
@@ -1072,7 +1074,7 @@ fn a_change_is_shown_before_and_after_it_is_approved() {
     assert!(std::fs::read_to_string(e.work().join("a.txt")).unwrap().contains("line 5"));
     t.answer("");
     let s = t.wait("6 + line six");
-    assert!(s.contains("● Edit a.txt") && s.contains("⎿ +1 -1"), "{s}");
+    assert!(s.contains("✓ Edit a.txt") && s.contains("⎿ +1 -1"), "{s}");
     t.answer("n");
     let s = t.wait("Finished.");
     assert!(s.contains("⎿ DENIED by the operator") && !s.contains("6 + line six"), "{s}");

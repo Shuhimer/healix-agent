@@ -106,3 +106,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0097 | [Lower reasoning effort only after a value rejection](docs/adr/0097-provider-effort.md) |
 | 0098 | [Choose reasoning effort at a session or task boundary](docs/adr/0098-session-effort.md) |
 | 0099 | [Keep optional work off the first response path](docs/adr/0099-interactive-delivery.md) |
+| 0100 | [Inspect work through the session that owns it](docs/adr/0100-live-activity.md) |

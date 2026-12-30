@@ -243,7 +243,7 @@ conversation, `/model` switches between models.
 | --- | --- |
 | Esc | interrupts the work; twice clears the input, as Ctrl+C does (↑ brings it back), or in an empty input goes back to an earlier prompt |
 | Shift+Tab | what happens without a question |
-| Ctrl+O | all of the latest result that was shortened, then of the one before; for an open approval all its details |
+| Ctrl+O | open or close activity details, or show the full pending approval |
 | Ctrl+T | shows or hides the steps of the work |
 | Ctrl+R | search earlier prompts ([privacy and retention](configuration.md#local-input-history)) |
 | Ctrl+G | write the prompt in `$VISUAL` or `$EDITOR` |
@@ -724,7 +724,7 @@ You review changes. Name each mistake with its file and line.
 ```
 
 The agent starts it when the description fits, or when you ask for it by name.
-`/agents` or `healix agent definitions` lists them with everything that does not work
+`/agents definitions` or `healix agent definitions` lists them with everything that does not work
 here as it is written. [All fields](configuration.md#subagents)
 
 The agent hears the result of a subagent when it has finished, or with your next
@@ -1068,3 +1068,29 @@ Signed and encrypted reasoning blocks stay in live memory. After restart
 the conversation can resume without those blocks, subject to the provider's
 requirements. Cache reuse may differ. Older transcripts and backups are not
 rewritten. Keep them private.
+
+### Inspect work while it runs
+
+Press Ctrl+O or enter `/activity [TASK]`. Tab switches categories, Up and
+Down select, Enter folds, Page Up and Page Down scroll and End follows
+the tail. Use / to filter the retained items. Escape or Ctrl+O restores
+your draft. During approval Ctrl+O shows the full request instead.
+Use `/jobs` for commands, `/logs TASK` for logged events, `/agents` for
+child activity and `/agents definitions` for available roles.
+In a browser use the activity panel. Live previews can have gaps.
+Only explicitly supported public summaries can appear. A waiting model
+may provide no thinking signal or duration.
+
+![Filtering activity to a public summary in the browser](../images/web/activity.png)
+
+For a controllable running item press x and confirm with y. This does
+not interrupt the whole session. Existing background processes are
+inspectable. A running command cannot be moved to the background.
+On supported approvals you can decline once, stop after declining,
+or explain the refusal and continue. An explanation grants no permission.
+
+Use `/theme light`, `/theme dark`, `/theme mono` or `/theme auto`.
+Use `/title off` to keep your terminal title. Restore it with `/title on`.
+The interface now follows the system locale. Set `healix.language.interface`
+to `en` or `ko` to keep a particular language. This does not change the
+language requested from the model.

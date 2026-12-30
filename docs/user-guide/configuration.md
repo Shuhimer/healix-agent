@@ -498,7 +498,7 @@ the top wins.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `interface` | `"en"` |  |
+| `interface` | `"auto"` | Use the system locale or specify en or ko. |
 | `conversation` | `"auto"` |  |
 | `notification` | `"auto"` |  |
 | `report` | `"auto"` |  |
@@ -839,6 +839,13 @@ red from 90%.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `theme` | `"auto"` | auto, light, dark or mono |
+| `title` | `true` | Use the terminal title for status only. |
+| `notify_unfocused` | `false` | Bell on completion or approval after focus loss. |
+| `ascii` | `false` | Use plain role markers. |
+| `reduce_motion` | `false` | Replace the animated status marker. |
+| `screen_reader` | `false` | Keep changing timers out of the status label. |
+| `density` | `"normal"` | compact, normal or detailed |
 | `on_resize` | `"redraw"` | When the width of the terminal changes: `redraw` clears it with its scrollback and draws the conversation at the new width, `keep` never clears the scrollback and leaves older output to the terminal. Version 0.1.5 does not know this key and refuses a file that has it. |
 
 ### `updates`

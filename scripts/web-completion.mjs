@@ -269,3 +269,16 @@ test("effort uses the guarded session picker only on capable servers", async () 
     assert.deepEqual(p.actions, caps.length === 2 ? [["effort"]] : []);
   }
 });
+
+test("activity commands only open pane-local views",async()=>{
+  for (const [name,arg] of [["activity","TASK"],["jobs",""],["agents",""]]) {
+    const p=pane(async method => {
+      assert.equal(method, "command.list");
+      return {commands:[{name, description:"project command"}]};
+    });
+    const query="/"+name+(arg?" "+arg:"");
+    p.type(query);
+    assert.equal(await p.submit(query),true);
+    assert.deepEqual(p.actions,[[name,arg]]);
+  }
+});
