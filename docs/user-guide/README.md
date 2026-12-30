@@ -153,6 +153,19 @@ in advance survive a restart of the daemon. The emergency pause, reading only, p
 A [sandbox](configuration.md#sandbox) limits what a command can do after you said yes. It is off until
 you set `sandbox.enabled`.
 
+Run `healix doctor --for sandbox --json` in the workspace on the host that
+will run commands. The `sandbox support` check probes this system even when
+the setting is off. Look for `available` and, if true, `means`, `signals`
+and `devices`. The separate `sandbox` check reports the effective `state`.
+Only `on` meets this requirement. `off`, `refused` and `without` (explicit
+permission to run unprotected when unavailable) exit with code 1. Missing
+signal or device controls are warnings. Ordinary doctor still allows `off`.
+
+On Linux check Landlock and seccomp. On macOS check Seatbelt. Native Windows
+has no supported backend. If isolation is required, run HEALIX inside a
+supported Linux VM and check again there. The check does not inspect a
+running daemon or prove that a VM isolates shared files or networking.
+
 Everything else about approvals is in [SECURITY.md](../../SECURITY.md).
 
 `@src/main.rs` in a prompt gives the model that file along with it, up to a size

@@ -1,3 +1,4 @@
+import { timeline } from "./feed.js";
 import { layout } from "./layout.js";
 import { completion } from "./completion.js";
 import { Wire } from "./wire.js";
@@ -421,7 +422,6 @@ function pane(sid, summary, watch = false) {
   let last = 0,
     waiting = [],
     question,
-    stream,
     attached = false,
     epoch = 0,
     delivery = {},
@@ -816,42 +816,29 @@ function pane(sid, summary, watch = false) {
     arm();
   }
 
-  // Keep a bounded event window and only mount the visible end of it. Mutations
-  // to previous rows (tool results and text deltas) are collected per frame.
-  const records = [],
-    tools = new Map(),
-    mounted = new Map();
+  // Each pane owns its DOM and schedules at most one render per frame.
+  const mounted = new Map();
   let frame = 0,
     trimmed = false,
     limit = 140;
+  const { records, push, reset, trim } = timeline({
+    t,
+    budget: () => Math.floor(12000 / Math.max(1, tabs.size)),
+    evict(gone) {
+      mounted.get(gone)?.remove();
+      mounted.delete(gone);
+      trimmed = true;
+    },
+  });
   function resetFeed() {
-    records.length = 0;
-    tools.clear();
+    reset();
     mounted.clear();
-    stream = null;
     trimmed = false;
     limit = 140;
     last = 0;
     cancelAnimationFrame(frame);
     frame = 0;
     feed.replaceChildren();
-  }
-  function add(row) {
-    records.push(row);
-    trim();
-    return row;
-  }
-  function trim() {
-    const budget = Math.floor(12000 / Math.max(1, tabs.size));
-    if (records.length > budget) {
-      for (const gone of records.splice(0, records.length - budget + 100)) {
-        if (gone.call) tools.delete(gone.call);
-        if (gone === stream) stream = null;
-        mounted.get(gone)?.remove();
-        mounted.delete(gone);
-      }
-      trimmed = true;
-    }
   }
   function render() {
     frame = 0;
@@ -916,48 +903,7 @@ function pane(sid, summary, watch = false) {
     if (e.session !== sid || (e.seq && e.seq <= last)) return;
     if (e.seq) last = e.seq;
     const p = e.payload || {};
-    switch (e.kind) {
-      case "message.user":
-        stream = null;
-        add({ kind: "user", text: p.text });
-        break;
-      case "message.delta":
-        stream ??= add({ kind: "assistant", text: "" });
-        stream.text += p.text || "";
-        stream.changed = true;
-        break;
-      case "message.assistant":
-        if (stream) {
-          stream.text = p.text;
-          stream.changed = true;
-          stream = null;
-        } else if (p.text) add({ kind: "assistant", text: p.text });
-        break;
-      case "message.reset":
-        if (stream) {
-          records.splice(records.indexOf(stream), 1);
-          stream = null;
-        }
-        break;
-      case "tool.started":
-        tools.set(p.call_id, add({ kind: "tool", title: p.summary || p.tool, call: p.call_id, text: "" }));
-        break;
-      case "tool.output":
-      case "tool.completed":
-      case "tool.failed": {
-        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, text: "" });
-        item.text = (item.text + (p.chunk || "")).slice(-64000) || p.preview || p.brief || "";
-        item.done = e.kind !== "tool.output";
-        item.failed = e.kind === "tool.failed";
-        item.diff = p.diff;
-        item.changed = true;
-        if (item.done) tools.delete(p.call_id);
-        break;
-      }
-      case "task.failed":
-        add({ kind: "failure", text: p.error || t("failed") });
-        break;
-    }
+    push(e.kind, p);
     if (snapshot) return;
     if (e.kind === "approval.scope_ended") {
       current.auto_approve = null;

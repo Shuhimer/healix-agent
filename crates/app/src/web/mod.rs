@@ -118,6 +118,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/completion.css" => ("text/css", include_bytes!("../../../../web/completion.css")),
         "/layout.css" => ("text/css", include_bytes!("../../../../web/layout.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/app.js")),
+        "/feed.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/feed.js")),
         "/completion.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/completion.js")),
         "/layout.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/layout.js")),
         "/wire.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/wire.js")),
@@ -311,6 +312,7 @@ mod browser_tests {
         for path in [
             "/",
             "/app.js",
+            "/feed.js",
             "/completion.css",
             "/completion.js",
             "/layout.css",
