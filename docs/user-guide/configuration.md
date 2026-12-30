@@ -44,7 +44,7 @@ change. Running work continues.
 | Key | Meaning here |
 | --- | --- |
 | `model`, `fallbackModel` | `provider/model`, or only the model's name if there is one provider. Short names such as `opus` are not known. |
-| `effortLevel` | sent to `openai` and `anthropic` providers |
+| `effortLevel` | Preferred reasoning effort for supported models. Defaults to `medium`. A provider-specific effort in `extra_body` takes precedence. |
 | `apiKeyHelper` | a program that prints the key, for `anthropic` providers without `api_key`; run without a shell |
 | `language` | language of the answers |
 | `env` | variables for the programs that the agent starts. Names that look like credentials are ignored, see below. |
@@ -529,6 +529,7 @@ the top wins.
 | `temperature` |  |  |
 | `supports_tools` | `true` |  |
 | `supports_streaming` | `true` |  |
+| `supports_effort` |  | Override model recognition for this provider. Set `true` for compatible aliases, `false` to omit effort. See [ADR 97](../adr/0097-provider-effort.md) for the three wire formats and retry limits. |
 | `supports_images` |  | Whether the models take images. Unless set: yes for `openai` and `anthropic`, no for `openai_compatible`, where nobody can know. |
 | `reports_cost_usd` |  | Whether `cost` in the usage of an answer is what the service charged, in US dollars. Unless set: only for `https://openrouter.ai`, as others may mean another currency or an estimate. Not for `anthropic`. |
 | `max_tokens_field` | `"max_tokens"` | Name of the output limit field for `openai_compatible`; some servers want `max_completion_tokens`. |

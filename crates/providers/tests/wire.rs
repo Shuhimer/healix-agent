@@ -825,3 +825,168 @@ async fn a_failure_that_was_charged_for_is_told() {
     assert_eq!(*got.lock().unwrap(), [Some(500_000_000_000)]);
     open.abort();
 }
+
+fn effort_error(status: u16, field: &str, code: &str) -> (u16, &'static str, String) {
+    (
+        status,
+        "application/json",
+        json!({"error":{
+            "code":code, "type":"invalid_request_error", "param":field, "message":"Rejected"
+        }})
+        .to_string(),
+    )
+}
+
+fn chat_done() -> (u16, &'static str, String) {
+    (200, "application/json", json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}).to_string())
+}
+
+#[tokio::test]
+async fn effort_defaults_to_medium_only_on_recognized_models_in_each_wire_format() {
+    for (kind, model, path) in [
+        (ProviderKind::OpenaiCompatible, "gpt-5.2", "/reasoning_effort"),
+        (ProviderKind::Openai, "o3-mini", "/reasoning/effort"),
+        (ProviderKind::Anthropic, "claude-sonnet-4-6", "/output_config/effort"),
+    ] {
+        let refusal = || effort_error(400, "other", "unsupported_value");
+        let (url, seen) = serve(vec![refusal(), refusal()]).await;
+        let p = create("test", &cfg(kind, &url)).unwrap();
+        for id in [model, "unknown"] {
+            let req = ChatRequest { model: id.to_owned(), ..tool_history() };
+            assert!(p.chat(&req, &|_| {}, &CancellationToken::new()).await.is_err());
+        }
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["body"].pointer(path), Some(&json!("medium")), "{kind:?}");
+        assert!(sent[1]["body"].pointer(path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn effort_retries_only_lower_values_with_the_same_messages() {
+    let unsupported = |status| effort_error(status, "reasoning_effort", "unsupported_value");
+    let (url, seen) = serve(vec![unsupported(400), unsupported(422), unsupported(400), chat_done()]).await;
+    let mut c = cfg(ProviderKind::OpenaiCompatible, &url);
+    c.extra_body.insert("reasoning_effort".into(), json!("xhigh"));
+    let p = create("local", &c).unwrap();
+    let r = p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap();
+    assert_eq!(r.text, "done");
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    for (wire, level) in sent.iter().zip(["xhigh", "high", "medium", "low"]) {
+        let mut expected = sent[0]["body"].clone();
+        expected["reasoning_effort"] = json!(level);
+        assert_eq!(wire["body"], expected);
+    }
+}
+
+#[tokio::test]
+async fn effort_preserves_nested_options_and_accepts_an_anthropic_validation_error() {
+    let (url,seen) = serve(vec![
+        (400,"application/json",json!({"error":{"type":"invalid_request_error","message":"output_config.effort: 'xhigh' is not supported for this model"}}).to_string()),
+        (200,"application/json",json!({"type":"message","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}).to_string()),
+    ]).await;
+    let mut c = cfg(ProviderKind::Anthropic, &url);
+    c.supports_streaming = false;
+    c.extra_body.insert("output_config".into(), json!({"effort":"xhigh","other":"keep"}));
+    let p = create("a", &c).unwrap();
+    p.chat(&tool_history(), &|_| {}, &CancellationToken::new()).await.unwrap();
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["body"]["output_config"], json!({"effort":"high","other":"keep"}));
+}
+
+#[tokio::test]
+async fn effort_session_choice_beats_provider_level_without_mutating_other_requests() {
+    let ok = || {
+        (
+            200,
+            "text/event-stream",
+            sse(&[json!({"type":"response.completed","response":{"status":"completed","output":[]}})]),
+        )
+    };
+    let (url, seen) = serve(vec![effort_error(422, "reasoning.effort", "invalid_value"), ok(), ok(), ok()]).await;
+    let mut c = cfg(ProviderKind::Openai, &url);
+    c.extra_body.insert("reasoning".into(), json!({"effort":"max","summary":"auto"}));
+    let p = create("o", &c).unwrap();
+    let got = Mutex::new(Vec::new());
+    let req = ChatRequest { effort: Some("medium".into()), ..tool_history() };
+    let sink = |e| {
+        if let StreamEvent::EffortLowered { from, to } = e {
+            got.lock().unwrap().push((from, to));
+        }
+    };
+    p.chat(&req, &sink, &CancellationToken::new()).await.unwrap();
+    p.chat(&tool_history(), &sink, &CancellationToken::new()).await.unwrap();
+    c.supports_effort = Some(false);
+    create("off", &c).unwrap().chat(&req, &sink, &CancellationToken::new()).await.unwrap();
+    assert_eq!(*got.lock().unwrap(), [("medium".to_owned(), "low".to_owned())]);
+    let sent = seen.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    for (wire, level) in sent.iter().zip(["medium", "low", "max"]) {
+        assert_eq!(wire["body"]["reasoning"], json!({"effort":level,"summary":"auto"}));
+    }
+    assert_eq!(sent[3]["body"]["reasoning"], json!({"summary":"auto"}));
+}
+
+#[tokio::test]
+async fn effort_does_not_resend_for_other_errors_or_after_streaming() {
+    let decline = |message: &str| {
+        (400, "application/json", json!({"error":{"type":"invalid_request_error","message":message}}).to_string())
+    };
+    for error in [
+        effort_error(400, "reasoning_effort", "unsupported_parameter"),
+        effort_error(400, "temperature", "unsupported_value"),
+        effort_error(401, "reasoning_effort", "unsupported_value"),
+        effort_error(403, "reasoning_effort", "unsupported_value"),
+        effort_error(408, "reasoning_effort", "unsupported_value"),
+        effort_error(429, "reasoning_effort", "unsupported_value"),
+        effort_error(503, "reasoning_effort", "unsupported_value"),
+        decline("reasoning_effort is not supported by the medium model"),
+        decline("Other option not supported. The reasoning_effort value is medium."),
+        (
+            200,
+            "text/event-stream",
+            sse(&[
+                json!({"choices":[{"delta":{"content":"partial"}}]}),
+                json!({"error":{"code":"unsupported_value","param":"reasoning_effort"}}),
+            ]),
+        ),
+    ] {
+        let (url, seen) = serve(vec![error, chat_done()]).await;
+        let mut c = cfg(ProviderKind::OpenaiCompatible, &url);
+        c.supports_effort = Some(true);
+        let p = create("local", &c).unwrap();
+        let sink = |e| assert!(!matches!(e, StreamEvent::EffortLowered { .. }));
+        assert!(p.chat(&tool_history(), &sink, &CancellationToken::new()).await.is_err());
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["body"]["reasoning_effort"], "medium");
+    }
+}
+
+#[tokio::test]
+async fn effort_stops_at_low_and_respects_cancellation_between_attempts() {
+    for level in ["low", "xhigh"] {
+        let (url, seen) = serve(vec![effort_error(400, "reasoning_effort", "unsupported_value"), chat_done()]).await;
+        let mut c = cfg(ProviderKind::OpenaiCompatible, &url);
+        c.supports_effort = Some(true);
+        let p = create("proxy", &c).unwrap();
+        let cancel = CancellationToken::new();
+        let req = ChatRequest { effort: Some(level.into()), ..tool_history() };
+        let err = p
+            .chat(
+                &req,
+                &|e| {
+                    if matches!(e, StreamEvent::EffortLowered { .. }) {
+                        cancel.cancel()
+                    }
+                },
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(matches!(err, ProviderError::Cancelled), level == "xhigh");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}

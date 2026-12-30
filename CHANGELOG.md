@@ -7,6 +7,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Use medium reasoning effort on supported models and try lower levels
+  when a provider explicitly rejects the requested level.
 - Choose a model and approval mode for an idle browser session from
   the composer, `/model` or `/permissions`. The server checks control and
   the settings you saw before applying a change.

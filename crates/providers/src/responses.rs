@@ -270,8 +270,9 @@ impl Provider for Responses {
     ) -> Result<ChatResponse, ProviderError> {
         let limit = Duration::from_secs(self.0.cfg.request_timeout_secs);
         let until = tokio::time::Instant::now() + limit;
-        let send = self.0.request(reqwest::Method::POST, "/responses", &req.owner).json(&self.body(req));
-        let resp = sse::open(send, until, cancel).await?;
+        let mut effort = crate::effort::Effort::new(&self.0.cfg, req);
+        let send = || self.0.request(reqwest::Method::POST, "/responses", &req.owner);
+        let resp = effort.open(send, self.body(req), until, cancel, sink).await?;
         let mut acc = Acc { usd: self.0.cfg.costs_in_usd(), ..Default::default() };
         let bad = |e: serde_json::Error| ProviderError::Malformed(e.to_string());
         let read = if self.0.cfg.supports_streaming {

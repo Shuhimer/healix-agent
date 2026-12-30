@@ -2826,3 +2826,4 @@
 "progress.pending_save" = "Result not saved to the database. Check storage and task status before retrying."
 "progress.approval" = "Open the session to review the approval request."
 "progress.input" = "Open the session to answer."
+"provider.effort_lowered" = "The model rejected {from} effort. Trying {to} for this request."

@@ -3500,5 +3500,47 @@
       "The previous browser had no model button. The previous server ignored an expected mode when a non-controller requested read-only access.",
       "Chromium with a local daemon and two mock models exercised control loss, split panes, mobile width, draft preservation and explicit approval review."
     ]
+  },
+  {
+    "id": "A-66",
+    "title": "Negotiate model reasoning effort",
+    "description": "Choose the effort field per provider and retry only a rejected level, within the original deadline.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-01"
+    ],
+    "acceptance": [
+      "Default supported models to medium and omit effort for unknown models unless configured",
+      "Lower only on a value refusal and stop at low or on cancellation",
+      "Leave unrelated body fields and earlier messages unchanged"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/providers/tests/wire.rs::effort_defaults_to_medium_only_on_recognized_models_in_each_wire_format",
+      "crates/providers/tests/wire.rs::effort_retries_only_lower_values_with_the_same_messages",
+      "crates/providers/tests/wire.rs::effort_preserves_nested_options_and_accepts_an_anthropic_validation_error",
+      "crates/providers/tests/wire.rs::effort_session_choice_beats_provider_level_without_mutating_other_requests",
+      "crates/providers/tests/wire.rs::effort_does_not_resend_for_other_errors_or_after_streaming",
+      "crates/providers/tests/wire.rs::effort_stops_at_low_and_respects_cancellation_between_attempts",
+      "crates/core/src/settings.rs::imported_effort_is_a_preference_and_does_not_imply_support"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/core/src/config.rs",
+      "crates/core/src/settings.rs",
+      "crates/providers/src/effort.rs",
+      "crates/providers/src/types.rs",
+      "crates/agent/src/runtime.rs"
+    ],
+    "limitations": [
+      "Local HTTP fixtures only. Unknown models need explicit opt-in and future validation formats can require updates."
+    ],
+    "evidence": [
+      "Before the change local servers observed a missing medium default and no lower-level retry for both OpenAI-compatible and Anthropic validation errors."
+    ]
   }
 ]

@@ -554,6 +554,7 @@ impl Runtime {
             let written = partial.clone();
             let void = move || written.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let written = partial.clone();
+            let lang = self.config.language.interface();
             let sink = move |e: StreamEvent| match e {
                 StreamEvent::Text(delta) => {
                     written.lock().unwrap_or_else(|e| e.into_inner()).push_str(&delta);
@@ -564,6 +565,10 @@ impl Runtime {
                     void();
                     sink_ui.event(AgentEvent::TextReset);
                     sink_ui.event(AgentEvent::ProviderRetry { attempt, max, delay_ms: delay.as_millis() as u64 });
+                }
+                StreamEvent::EffortLowered { from, to } => {
+                    let message = Said::new("provider.effort_lowered").with("from", from).with("to", to).text(lang);
+                    sink_ui.event(AgentEvent::Notice { message });
                 }
                 StreamEvent::Fallback { from, to } => {
                     sink_fell.store(true, Relaxed);
