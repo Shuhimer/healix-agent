@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-31
+
 ### Added
 
 - Add SDK session settings, task effort, local model discovery, branching,
