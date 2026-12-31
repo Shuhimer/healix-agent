@@ -1165,3 +1165,29 @@ fn explicit_bash_preserves_the_program_boundary() {
     }
     assert_eq!(pair("rm -rf /", json!({})), (Refused, Refused));
 }
+
+/// Replacing a structured invocation with its script erases the program
+/// and tool names that the operator's rules match.
+#[test]
+fn explicit_shells_keep_exec_rules_after_normalization() {
+    let pipe = "ls | wc -l";
+    let check = |e: &Env, program: &str, line: &str| {
+        let mut tool = String::from("exec");
+        let mut args = json!({"program":program,"args":["-c",line]});
+        tools::as_meant(&mut tool, &mut args, |_| true);
+        e.decide(&tool, args)
+    };
+    for program in ["bash", "sh"] {
+        let rule = format!("exec({program} -c {pipe})");
+        let deny = env(|c| c.shared.deny = vec![format!("exec({program} *)")]);
+        let allow = env(|c| c.shared.allow = vec![rule]);
+        let blocked = env(|c| c.policy.deny_tools = vec!["exec".into()]);
+        let plain = env(|_| {});
+        assert_eq!(check(&deny, program, pipe), Refused);
+        assert_eq!(check(&blocked, program, pipe), Refused);
+        assert_eq!(check(&plain, program, pipe), Asks);
+        assert_eq!(check(&allow, program, pipe), Runs);
+        assert_ne!(check(&allow, program, "cargo test"), Runs);
+        assert_eq!(check(&allow, program, "rm -rf /"), Refused);
+    }
+}

@@ -173,6 +173,11 @@ fn join(top: &str, lines: &[(String, bool)], width: usize) -> String {
     out
 }
 
+/// The platform capture and the program status can each report lost bytes.
+pub(crate) fn capture_clipped(preview: &str) -> bool {
+    preview.contains("bytes not captured ...]") || preview.contains("[output exceeded the capture limit;")
+}
+
 /// A finished call. `call` is missing if it was refused before it began, then
 /// `asked` may know what it was.
 pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value, ok: bool, lang: Lang) -> Block {
@@ -218,7 +223,22 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     };
     // The preview may be a part of the result already.
     let missing = (p["lines"].as_u64().unwrap_or(0) as usize).saturating_sub(preview.lines().count());
-    let total = all.len() + if program { 0 } else { missing };
+    // The completion counts the capture before the preview is shortened.
+    // A clipped capture has no true total, and a combined count cannot
+    // recover separate stdout and stderr counts.
+    let snapshot = p["program_output"] == true;
+    let unknown = program
+        && (capture_clipped(&preview)
+            || snapshot && !p["lines"].is_u64()
+            || !snapshot && all.iter().any(|line| line.contains("bytes omitted ...]")));
+    let output_omitted = |n: usize, split: bool| {
+        if unknown || (split && missing > 0) {
+            dim(&lang.t("chat.output_omitted"))
+        } else {
+            dim(&lang.tf("chat.more_lines", &[("n", &n.to_string())]))
+        }
+    };
+    let total = all.len().saturating_add(if program && !snapshot { 0 } else { missing });
     let (from, to) = match () {
         _ if p["diff"] == true => (DIFF, 0),
         _ if program => OUTPUT,
@@ -231,7 +251,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     if from == 0 {
         lines.push((dim(&brief), false));
         cut |= total > 0;
-    } else if all.len() <= from + to + 1 && total <= all.len() {
+    } else if all.len() <= from + to + 1 && (program || total <= all.len()) {
         lines.extend(all.iter().map(fit));
     } else if program && let Some(i) = all.iter().position(|line| text::strip_ansi(line) == "[stderr]") {
         // A large stderr must not push the last stdout line out of the view.
@@ -242,14 +262,13 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
                 continue;
             }
             lines.extend(part[..head].iter().map(fit));
-            let n = (part.len() - head - tail).to_string();
-            lines.push((dim(&lang.tf("chat.more_lines", &[("n", &n)])), false));
+            lines.push((output_omitted(part.len() - head - tail, true), false));
             lines.extend(part[part.len() - tail..].iter().map(fit));
             cut = true;
         }
     } else {
         lines.extend(all.iter().take(from).map(fit));
-        lines.push((dim(&lang.tf("chat.more_lines", &[("n", &total.saturating_sub(from + to).to_string())])), false));
+        lines.push((output_omitted(total.saturating_sub(from + to), false), false));
         lines.extend(all[all.len().saturating_sub(to)..].iter().map(fit));
         cut = true;
     }
@@ -257,7 +276,7 @@ pub fn finished(call: Option<&Call>, asked: Option<(String, String)>, p: &Value,
     let widest = lines.iter().filter(|l| l.1).map(|l| text::width(&text::strip_ansi(&l.0))).max().unwrap_or(0);
     let missing = total.saturating_sub(all.len());
     let mut whole: Vec<(String, bool)> = all.into_iter().map(|l| (l, false)).collect();
-    if missing > 0 {
+    if !program && missing > 0 {
         whole.push((dim(&lang.tf("chat.more_for_model", &[("n", &missing.to_string())])), false));
     }
     // A command is shown whole as well.
@@ -409,6 +428,37 @@ mod tests {
         let b = super::finished(c, asked, p, ok, l);
         let full = b.full.shortened(w).then(|| b.full.text.clone());
         Seen { small: b.small, full, text: b.source().at(w) }
+    }
+
+    #[test]
+    fn count_program_lines_before_truncating_the_preview() {
+        let numbers = (1..=40000).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+        let whole = format!("[exit 2]\n{numbers}\nFINAL-LINE\n");
+        let (preview, cut) = text::truncate_middle(&whole, 32_000);
+        assert!(cut);
+        let mut p = json!({"tool":"shell","preview":preview,"program_output":true,"lines":whole.lines().count()});
+        let display = |p: &Value, l| finished(None, None, p, false, 80, l).text;
+        let s = display(&p, Lang::En);
+        assert!(s.contains("… +39994 lines") && s.contains("FINAL-LINE") && s.contains("exit 2"), "{s}");
+        assert!(display(&p, Lang::Ko).contains("… +39994줄"));
+        assert!(finished(None, None, &p, true, 80, Lang::En).text.contains("… +39993 lines"));
+        let split = json!({"tool":"exec", "preview":format!("{preview}[stderr]\nerror"), "program_output":true, "lines":whole.lines().count()+2});
+        let s = display(&split, Lang::En);
+        assert!(
+            s.contains("Output omitted") && s.contains("FINAL-LINE") && s.contains("error") && !s.contains("… +"),
+            "{s}"
+        );
+        p["lines"] = Value::Null;
+        let s = display(&p, Lang::En);
+        assert!(s.contains("Output omitted") && !s.contains("… +"), "{s}");
+        p["preview"] = json!(format!(
+            "[exit 2]\n{}[... 100 bytes not captured ...]\n{}FINAL-LINE",
+            "x\n".repeat(30),
+            "y\n".repeat(30)
+        ));
+        p["lines"] = json!(63);
+        let s = display(&p, Lang::En);
+        assert!(s.contains("Output omitted") && !s.contains("… +"), "{s}");
     }
 
     #[test]

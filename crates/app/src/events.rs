@@ -320,12 +320,18 @@ impl Printer {
                 let mut out = format!("{} {}", cyan("!"), bold(&s("command")));
                 let split = l.iter().position(|line| *line == "[stderr]").unwrap_or(l.len());
                 let limit = if split == l.len() { SHELL_LINES } else { SHELL_LINES / 2 };
+                // Operator events have only a preview and no original count.
+                let partial = show::capture_clipped(body) || body.contains("bytes omitted ...]");
                 for pipe in [&l[..split], &l[split..]] {
                     let omitted = pipe.len().saturating_sub(limit);
                     for (i, line) in pipe.iter().enumerate() {
                         if omitted > 0 && i == limit / 2 {
-                            let more = [("n", &*omitted.to_string())];
-                            out.push_str(&dim(&format!("\n{}", self.lang.tf("chat.note.more_output", &more))));
+                            let message = if partial {
+                                self.lang.t("chat.output_omitted")
+                            } else {
+                                self.lang.tf("chat.note.more_output", &[("n", &omitted.to_string())])
+                            };
+                            out.push_str(&dim(&format!("\n{message}")));
                         }
                         if !(limit / 2..limit / 2 + omitted).contains(&i) {
                             out.push_str(&format!("\n{line}"));
@@ -411,6 +417,27 @@ mod tests {
             e.payload = json!({"id":"one","state":"completed","pending_save":true});
             assert!(p.event(&e).unwrap().contains(&lang.t("progress.pending_save")));
         }
+    }
+
+    #[test]
+    fn an_operator_preview_cannot_count_lines_beyond_its_capture() {
+        let whole = format!("[exit 2]\n{}FINAL-LINE\n", "x\n".repeat(40000));
+        let (preview, cut) = text::truncate_middle(&whole, 16 * 1024);
+        assert!(cut);
+        let event = Event {
+            seq: 1,
+            at: String::new(),
+            kind: "shell.completed".into(),
+            session: String::new(),
+            task: None,
+            payload: json!({"command":"example","ok":false,"text":preview}),
+            v: 1,
+        };
+        let shown = Printer::default().event(&event).unwrap();
+        assert!(
+            shown.contains("Output omitted") && shown.contains("FINAL-LINE") && !shown.contains("more lines"),
+            "{shown}"
+        );
     }
 
     #[test]

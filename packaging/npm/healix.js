@@ -80,6 +80,7 @@ const request = path.join(tmpdir(), `healix-${process.pid}-${randomBytes(12).toS
 const env = {
   ...process.env,
   HEALIX_NPM_NODE: process.execPath,
+  HEALIX_NPM_PID: String(process.pid),
   HEALIX_NPM_LAUNCHER: __filename,
   HEALIX_NPM_REQUEST: request,
   HEALIX_NPM_GLOBAL: prefix ? "1" : "0",

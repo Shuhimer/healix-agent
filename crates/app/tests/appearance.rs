@@ -15,15 +15,15 @@ fn appearance_defaults_follow_the_locale_and_explicit_language_wins() {
 
 #[cfg(unix)]
 #[test]
-fn appearance_titles_use_only_state_and_restore_on_disable() {
+fn appearance_titles_use_state_and_workspace_leaf_and_restore_on_disable() {
     let e = Env::new();
     let t = e.tui(&[]);
     t.wait("Ask for something");
     assert!(t.has_written("\x1b[22;0t"));
-    assert!(t.has_written("\x1b]2;HEALIX · idle\x1b\\"));
+    assert!(t.has_written("\x1b]2;HEALIX · idle · 작업 dir\x1b\\"));
     t.line("메모 private");
     t.wait("Approve?");
-    assert!(t.has_written("\x1b]2;HEALIX · Waiting for approval\x1b\\"));
+    assert!(t.has_written("\x1b]2;HEALIX · Waiting for approval · 작업 dir\x1b\\"));
     t.send("\x03");
     t.wait("cancelled by");
     t.line("/title off");

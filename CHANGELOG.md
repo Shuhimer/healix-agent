@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Show the workspace folder in chat titles, keep child timers advancing,
+  and omit uncertain line counts. Render italics and visible link destinations
+  in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
+
 ### Fixed
 
 - Keep sentences and pasted text at approval prompts as drafts. Open the

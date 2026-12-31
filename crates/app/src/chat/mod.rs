@@ -679,7 +679,8 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             // timer behind the inspector would keep waking this loop.
             () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()),
                 if c.activity.window.is_none() && settle.due().is_some() => {}
-            _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some() || !c.link_state.is_live()
+            _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some()
+                || c.activity.active_children() > 0 || !c.link_state.is_live()
                 || c.shortcut.as_ref().is_some_and(|p| !p.expired()) || c.info["auto_approve"]["minutes"].as_u64().unwrap_or(0) > 0 => {}
             // The terminal was closed or the program was asked to end.
             _ = &mut quit => break Outcome::Exit,

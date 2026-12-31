@@ -1,4 +1,4 @@
-//! Local terminal state. Titles are selected from fixed translations, so
+//! Local terminal state. Only translated states and a bounded workspace leaf enter titles;
 //! session names, prompts and tool arguments cannot become terminal commands.
 use super::Chat;
 use crate::{connect::App, view};
@@ -16,6 +16,20 @@ pub(super) struct Terminal {
     unfocused: bool,
     last_approval: String,
     last_done: String,
+}
+
+fn workspace_label(path: &str) -> String {
+    // A remote daemon may use the other platform's separators.
+    let leaf = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    if matches!(leaf, "" | "." | "..") || leaf.ends_with(':') {
+        return String::new();
+    }
+    let clean: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && healix_core::text::unseen(c.encode_utf8(&mut [0; 4])).is_none())
+        .collect();
+    let redacted = healix_core::redact::redact(clean.trim());
+    healix_core::text::fit(&redacted.chars().take(64).collect::<String>(), 32)
 }
 
 impl Terminal {
@@ -98,7 +112,12 @@ impl Chat<'_> {
             return;
         }
         let save = if self.terminal.shown.is_none() { "\x1b[22;0t" } else { "" };
-        let status = self.t(key);
+        let mut status = self.t(key);
+        let leaf = workspace_label(self.info["workspace"].as_str().unwrap_or_default());
+        if !leaf.is_empty() {
+            status.push_str(" · ");
+            status.push_str(&leaf);
+        }
         self.terminal.shown = Some(key);
         let _ =
             write!(stdout(), "{save}\x1b]2;{} · {status}\x1b\\", brand::DISPLAY_NAME).and_then(|()| stdout().flush());
@@ -124,5 +143,20 @@ impl Chat<'_> {
             view::appearance(theme, self.app.config.ui.ascii);
             self.print(self.app.lang.tf("chat.theme", &[("theme", arg)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_label;
+
+    #[test]
+    fn title_uses_only_a_bounded_safe_workspace_leaf() {
+        assert_eq!(workspace_label("/private/parent/my-app/"), "my-app");
+        assert_eq!(workspace_label("C:\\private\\work\u{202e}\x07\x1b\u{2067}\n"), "work");
+        assert_eq!(workspace_label("/"), "");
+        assert_eq!(workspace_label("C:\\"), "");
+        assert!(healix_core::text::width(&workspace_label(&"가".repeat(100))) <= 32);
+        assert!(workspace_label(&"\u{301}".repeat(200)).chars().count() <= 64);
     }
 }
