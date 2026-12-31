@@ -1,16 +1,16 @@
 # Progress
 
-As of 2026-12-29, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
+As of 2026-12-31, brought up to date with each release. What may come next: [ROADMAP.md](ROADMAP.md).
  Details: `cargo xtask status`, `.harness/tasks`.
 
-All parts of version 0.1 are written. 0.1.7 is released on
-GitHub and npm ([evidence](.harness/evidence/2026-12-29-npm-0.1.7.md)); what is new in it
+All parts of version 0.1 are written. 0.1.8 is released on
+GitHub and npm ([evidence](.harness/evidence/2026-12-31-npm-0.1.8.md)); what is new in it
 is in the [changelog](CHANGELOG.md).
 
 ## Verified, and where
 
-CI run 52503117719 tested the 0.1.7 release commit 3bd4f59. See the
-[evidence](.harness/evidence/2026-12-29-npm-0.1.7.md).
+CI run 52943472521 tested the 0.1.8 release commit bbb3b2b. See the
+[evidence](.harness/evidence/2026-12-31-npm-0.1.8.md).
 "Yes" means that it ran there and passed.
 
 | | Linux x86_64 | Linux aarch64 | macOS 15 aarch64 | Windows Server 2025 x86_64 | Windows 11 aarch64 |
@@ -32,7 +32,8 @@ the test suites did not run there.
 
 - **Real language models.** CI uses scripted answers or local servers.
   [Three models were tried with 0.1.4](.harness/evidence/2026-12-25-real-models.md)
-  through the OpenAI-compatible provider. No live model was tested for this release.
+  through the OpenAI-compatible provider. A read-only file task passed on 0.1.7 and 0.1.8
+  with DeepSeek via OpenRouter.
 - The setup with a real service: its lists were tried with a small local server.
 - Settings of other agents as real installations have them. The tests use files
   written from the documentation and source of those programs.
