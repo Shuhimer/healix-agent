@@ -136,6 +136,12 @@ impl Chat<'_> {
         if self.plans() {
             return format!("{} → {}", bold("plan"), view::cell(&self.info["permission_after"]));
         }
+        if self.info["auto_approve"].is_object() {
+            return bold("auto-approve");
+        }
+        if self.info["accept_edits"] == true {
+            return bold("accept_edits");
+        }
         bold(&view::cell(&self.info["permission"]))
     }
 }

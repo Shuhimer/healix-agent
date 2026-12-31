@@ -9,6 +9,7 @@ pub(crate) mod copy;
 mod delivery;
 mod events;
 mod grants;
+mod guide;
 pub mod history;
 pub(crate) mod input_history;
 pub(crate) mod list;
@@ -54,6 +55,11 @@ use tokio::sync::mpsc;
 use transcript::{Source, Transcript};
 use visit::{Back, Watched};
 pub use visit::{Drafts, Edit, Entry, Outcome, clear, create, enter, leave, pick, session_loop, visit, watched};
+
+/// The same usage strings and locale keys for every client.
+pub(crate) fn command_guide() -> &'static [(&'static str, &'static str)] {
+    slash::HELP
+}
 
 /// A pasted text longer than this is shown as one word.
 const PASTE: (usize, usize) = (8, 1000);
@@ -165,6 +171,7 @@ struct Chat<'a> {
     /// Name, description and what to write after it.
     commands: Vec<(String, String, String)>,
     menu: Option<Menu>,
+    recent_commands: Vec<&'static str>,
     /// The open approval or question as a list.
     choice: Option<Choice>,
     /// What can be approved in advance: the open list, the one that was put
@@ -296,6 +303,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         again: false,
         commands: vec![],
         menu: None,
+        recent_commands: Vec::new(),
         choice: None,
         list: Value::Null,
         put_off: Value::Null,
@@ -651,7 +659,10 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
             () = tokio::time::sleep_until(c.bar.due().unwrap_or_else(Instant::now).into()), if c.bar.due().is_some() => {
                 c.run_program();
             }
-            () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()), if settle.due().is_some() => {}
+            // Only the main screen consumes the resize deadline. An expired
+            // timer behind the inspector would keep waking this loop.
+            () = tokio::time::sleep_until(settle.due().unwrap_or_else(Instant::now).into()),
+                if c.activity.window.is_none() && settle.due().is_some() => {}
             _ = tick.tick(), if c.activity.window.is_some() || c.running.is_some() || !c.link_state.is_live()
                 || c.shortcut.as_ref().is_some_and(|p| !p.expired()) || c.info["auto_approve"]["minutes"].as_u64().unwrap_or(0) > 0 => {}
             // The terminal was closed or the program was asked to end.
@@ -1040,6 +1051,9 @@ impl Chat<'_> {
             } else {
                 format!(" ({took})")
             }));
+            if self.activity.has_live_details() {
+                out.push_str(&dim(&format!(" · {}", self.t("chat.details_hint"))));
+            }
             let counts = self.app.lang.attempt_counts(i);
             if !counts.is_empty() {
                 out.push_str(&dim(&format!(" · {counts}")));
@@ -1050,6 +1064,8 @@ impl Chat<'_> {
             dim(&self.t("chat.esc_clears"))
         } else if self.going_back() {
             dim(&self.t("chat.esc_rewinds"))
+        } else if self.activity.has_live_details() {
+            dim(&self.t("chat.details_hint"))
         } else {
             String::new()
         }
@@ -1181,6 +1197,31 @@ impl Chat<'_> {
                     self.op(Slash::try_parse_from(["session", "list"]).ok()?.op);
                     None
                 }
+                _ => None,
+            };
+        }
+        if let KeyCode::F(n) = k.code
+            && k.modifiers.is_empty()
+            && self.asking_switch.is_none()
+            && self.approvals.is_empty()
+            && self.question.is_none()
+            && self.offer.is_none()
+            && let Some(action) = self.app.config.ui.shortcuts.get(&format!("F{n}"))
+        {
+            // Never expand configured text into a prompt or arbitrary command.
+            return match action.as_str() {
+                "activity" => {
+                    self.inspect(0, "");
+                    None
+                }
+                "steps" => {
+                    self.toggle_steps();
+                    None
+                }
+                "history" => Some(Outcome::Past),
+                "status" => self.slash("status"),
+                "context" => self.slash("context"),
+                "help" => self.slash("help"),
                 _ => None,
             };
         }
@@ -1678,6 +1719,15 @@ impl Chat<'_> {
         let first = s.split_whitespace().next().unwrap_or("");
         if first.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
             self.save_history(&s, &with);
+            // Only keep public, argument-free command names in this chat.
+            // Never use the saved input history to suggest actions.
+            if !matches!(first, "/undo" | "/review")
+                && let Some(name) = guide::COMMON.iter().copied().find(|name| *name == first)
+            {
+                self.recent_commands.retain(|other| *other != name);
+                self.recent_commands.insert(0, name);
+                self.recent_commands.truncate(4);
+            }
             return self.slash(&s[1..]);
         }
         if self.mode != "interactive" {

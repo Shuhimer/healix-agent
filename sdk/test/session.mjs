@@ -194,3 +194,38 @@ test("results span UTF-8 pages but lists stay short", async (t) => {
   assert.equal(summary.result_truncated, true);
   assert.ok(Buffer.byteLength(summary.result) < 4100);
 });
+
+test("reviewed changes, guarded session settings and per-run effort", { timeout: 90000 }, async (t) => {
+  const f = fixture(t);
+  const client = await createHealix(f);
+  f.shutdown.push(() => client.close());
+  const s = await client.sessions.create({ cwd: f.cwd, permission: "interactive", model: "mock/mock" });
+  const initial = await s.get();
+  assert.ok((await client.models.list()).includes("mock/mock"));
+  assert.equal((await s.setEffort("high", initial)).effort, "high");
+  await assert.rejects(s.setPermission("read_only", initial), { code: "RPC" });
+  assert.equal((await s.setPermission("read_only", await s.get())).permission, "read_only");
+  assert.equal((await s.setPermission("interactive", await s.get())).permission, "interactive");
+  assert.equal((await s.setModel("mock/mock", await s.get())).model, "mock/mock");
+  const child = await s.fork("review-fork");
+  assert.notEqual(child.id, s.id);
+  assert.equal(child.name, "review-fork");
+  for await (const e of s.run("change", { effort: "low" })) {
+    if (e.type === "approval") await e.approve();
+  }
+  assert.equal((await s.get()).effort, "high");
+  const [file] = await s.fileChanges();
+  assert.equal(file.relative, "change.txt");
+  assert.equal(file.can_undo, true);
+  await assert.rejects(s.undoFile(file), { code: "DENIED" });
+  await assert.rejects(s.undoFile({ ...file }, { confirm: true }), { code: "DENIED" });
+  assert.ok(existsSync(join(f.cwd, "change.txt")));
+  await s.undoFile(file, { confirm: true });
+  assert.ok(!existsSync(join(f.cwd, "change.txt")));
+  await assert.rejects(s.undoFile(file, { confirm: true }), { code: "DENIED" });
+  const view = await client.sessions.resume(s.id, true);
+  await assert.rejects(view.setModel("mock/mock", await view.get()), { code: "DENIED" });
+  await assert.rejects(view.compact(), { code: "DENIED" });
+  await assert.rejects(view.fork(), { code: "DENIED" });
+  await assert.rejects(view.undoFile(file, { confirm: true }), { code: "DENIED" });
+});

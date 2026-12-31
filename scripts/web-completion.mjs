@@ -41,7 +41,7 @@ class Element extends EventTarget {
 }
 globalThis.document = { createElement: () => new Element() };
 
-function pane(call, capabilities = ["commands", "files", "mcp", "undo"]) {
+function pane(call, capabilities = ["commands", "files", "mcp", "undo"], catalog = {}) {
   const draft = new Element(),
     form = new Element(),
     actions = [];
@@ -53,6 +53,7 @@ function pane(call, capabilities = ["commands", "files", "mcp", "undo"]) {
     hello: { role: "operator", hostname: "local", capabilities },
   };
   const api = completion({
+    catalog: () => catalog,
     draft,
     form,
     context: () => ctx,
@@ -281,4 +282,59 @@ test("activity commands only open pane-local views",async()=>{
     assert.equal(await p.submit(query),true);
     assert.deepEqual(p.actions,[[name,arg]]);
   }
+});
+
+test("familiar aliases stay local and a custom command retains precedence", async () => {
+  const p = pane(async method => {
+    assert.equal(method,"session.get");
+    return {input_tokens:123,cost:{totals:[]}};
+  },["undo","models","session.guarded_update"]);
+  for (const [alias,action] of [["resume","sessions"],["diff","changes"],["models","model"]]) {
+    p.type("/"+alias);
+    await p.submit(p.draft.value);
+    assert.equal(p.actions.at(-1)?.[0],action);
+  }
+  p.type("/cost");
+  await p.submit("/cost");
+  assert.match(p.find("cmd-result").textContent,/123/);
+  const custom = pane(async method => method==="command.list" ? {commands:[{name:"cost",source:"local"}]} : {prompt:"mine"});
+  custom.type("/cost");
+  await custom.submit("/cost");
+  assert.equal(custom.find("cmd-preview").textContent,"mine");
+});
+
+test("changing commands require a fresh explicit click and cannot follow a tab switch", async () => {
+  for (const name of ["fork","plan","compact","review","undo"]) {
+    const read = async method => {
+      if (method === "command.list") return {commands:[{name:"review",source:"built-in"}]};
+      if (method === "command.expand") return {prompt:"Check the diff"};
+      return {name:"A"};
+    };
+    const p=pane(read,["session.undo_file","sessions","plan","session.guarded_update","tasks","commands"]);
+    p.type("/"+name);
+    await p.submit(p.draft.value);
+    assert.deepEqual(p.actions,[]);
+    const button=p.find("cmd-confirm");
+    assert.ok(button,name);
+    p.ctx.sid="other";
+    await button.onclick();
+    assert.deepEqual(p.actions,[]);
+    const q=pane(read,p.ctx.hello.capabilities);
+    q.type("/"+name);
+    await q.submit(q.draft.value);
+    await q.find("cmd-confirm").onclick();
+    assert.equal(q.actions.length,1);
+    if (name === "review") assert.deepEqual(q.actions[0], ["review","Check the diff"]);
+  }
+});
+
+test("a terminal-only command links to terminal help without sending a prompt", async () => {
+  const p = pane(() => assert.fail(), [], {doctor:"Check the installation"});
+  p.type("/doctor");
+  await p.submit("/doctor");
+  assert.match(p.find("cmd-result").textContent,/Check the installation/);
+  assert.deepEqual(p.actions, []);
+  p.type("/help doctor");
+  await p.submit("/help doctor");
+  assert.match(p.find("cmd-result").textContent,/doctor/);
 });

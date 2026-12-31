@@ -174,9 +174,15 @@ impl Keys {
 #[derive(Default)]
 pub struct Input {
     keys: Keys,
+    batch: Batch,
+}
+
+#[derive(Default)]
+struct Batch {
     /// Collected and not yet understood. Kept here, because `next` may be
     /// given up at any time.
     held: Vec<Event>,
+    deadline: Option<tokio::time::Instant>,
     ready: VecDeque<Event>,
 }
 
@@ -185,21 +191,44 @@ impl Input {
         if !cfg!(windows) {
             return Some(self.keys.next().await);
         }
+        self.batch.next(|| self.keys.next()).await
+    }
+}
+
+impl Batch {
+    async fn next<F: Future<Output = io::Result<Event>>>(
+        &mut self,
+        mut read: impl FnMut() -> F,
+    ) -> Option<io::Result<Event>> {
         loop {
             if let Some(e) = self.ready.pop_front() {
                 return Some(Ok(e));
             }
             if self.held.is_empty() {
-                match self.keys.next().await {
+                match read().await {
                     Ok(e) => self.held.push(e),
                     e => return Some(e),
                 }
                 continue;
             }
-            match tokio::time::timeout(patience(&self.held), self.keys.next()).await {
-                Ok(Ok(e)) => self.held.push(e),
+            // A redraw can cancel next(). Only another input event extends
+            // the gap. Drain already available keys first, even after a slow
+            // redraw, so a paste cannot become separate submitted lines.
+            let due = *self.deadline.get_or_insert_with(|| tokio::time::Instant::now() + patience(&self.held));
+            let next = tokio::select! {
+                biased;
+                event = read() => event.ok(),
+                () = async {
+                    if tokio::time::Instant::now() < due {
+                        tokio::time::sleep_until(due).await;
+                    }
+                } => None,
+            };
+            self.deadline = None;
+            match next {
+                Some(e) => self.held.push(e),
                 // What was typed before comes first; the stream says it again.
-                _ => self.ready.extend(bundle(std::mem::take(&mut self.held))),
+                None => self.ready.extend(bundle(std::mem::take(&mut self.held))),
             }
         }
     }
@@ -287,6 +316,34 @@ fn lines(run: Vec<Event>, all: &str) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn redraws_do_not_restart_the_wait_for_a_key() {
+        let mut batch = Batch::default();
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let mut first = Some(Ok(esc.clone()));
+        let mut read = || {
+            let item = first.take();
+            async move {
+                match item {
+                    Some(e) => e,
+                    None => std::future::pending().await,
+                }
+            }
+        };
+        // A redraw wins the select after the key arrived, before its gap elapsed.
+        tokio::select! {
+            biased;
+            _ = batch.next(&mut read) => panic!("returned before the gap"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::sleep(GAP * 2).await;
+        tokio::select! {
+            biased;
+            e = batch.next(&mut read) => assert_eq!(e.unwrap().unwrap(), esc),
+            () = std::future::ready(()) => panic!("redraw restarted the gap"),
+        }
+    }
 
     fn keys(s: &str) -> Vec<Event> {
         let code = |c| match c {

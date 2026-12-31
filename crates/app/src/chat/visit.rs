@@ -61,6 +61,7 @@ pub enum Outcome {
     Past,
     /// Go back to one of the prompts of this conversation.
     Rewind,
+    UndoFile(String),
     /// A request was refused with a question to the person.
     Sure(&'static str, healix_client::proto::RpcError),
     /// The list of earlier sessions.
@@ -300,6 +301,7 @@ async fn aside(app: &App, conn: &Conn, session: &str, what: &Outcome, drafts: &m
                 Err(e) => warn(red(&view::clean(&view::error(&e)))),
             }
         }
+        Outcome::UndoFile(path) => rewind::one_file(app, conn, session, path).await,
         Outcome::Sure(method, e) => rewind::again(app, conn, session, method, e).await,
         Outcome::Rewind => {
             if let Some(t) = rewind::back(app, conn, session).await
@@ -452,6 +454,7 @@ pub async fn session_loop(
             | Outcome::StatusLine(_)
             | Outcome::Past
             | Outcome::Rewind
+            | Outcome::UndoFile(_)
             | Outcome::Sure(..) => {}
             Outcome::History => match history::choose(app, &conn).await {
                 Ok(Some(id)) => session = id,

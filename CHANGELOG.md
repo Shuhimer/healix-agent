@@ -7,6 +7,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Add SDK session settings, task effort, local model discovery, branching,
+  compaction and confirmed per-file restoration.
+- Render Markdown in streaming and replayed web conversations. Keep commands, decisions and diffs literal.
+
+- Search shared terminal and web command help, inspect session and approval
+  status, bind function keys to views and review or restore one recorded
+  file. Add more fenced code languages and browser session controls.
+
 - Highlight common code fences and suspend a foreground Unix daemon
   client with Ctrl+Z. Reduce duplicate title requests and workspace
   observations. Optionally use temporary OpenRouter session affinity.
@@ -69,6 +77,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   Improve command suggestions and Korean model setup errors.
 
 ### Fixed
+
+- Keep Windows key input responsive when the activity inspector redraws after a resize.
 
 - Keep the command exit status when a reader such as `head` closes a status report or run stream early.
 

@@ -266,6 +266,40 @@ pub struct SessionSummary {
     pub permission: healix_core::config::Profile,
     pub controller: Option<String>,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_edits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve: Option<Value>,
+}
+
+/// Review fields can be absent for paths no longer safe to restore.
+#[derive(Debug, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub state: String,
+    pub changed_since: bool,
+    pub diff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_undo: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Compaction {
+    pub compacted: bool,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
 }
 
 /// A complete run of UTF-8 characters starting at a requested byte offset.

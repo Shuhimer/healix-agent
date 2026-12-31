@@ -62,6 +62,28 @@ export interface SessionSummary {
   permission: Profile;
   controller: string | null;
   updated_at: string;
+  effort?: string | null;
+  effort_default?: string | null;
+  accept_edits?: boolean | null;
+  planning?: boolean | null;
+  auto_approve?: unknown | null;
+}
+
+export interface FileChange {
+  path: string;
+  state: string;
+  changed_since: boolean;
+  diff: string;
+  relative?: string | null;
+  file_id?: number | null;
+  last?: number | null;
+  can_undo?: boolean | null;
+}
+
+export interface Compaction {
+  compacted: boolean;
+  before: number | null;
+  after: number | null;
 }
 
 export interface TaskSummary {

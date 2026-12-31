@@ -761,6 +761,47 @@ npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작�
 씁니다. 서비스로 실행하는 데몬은 서비스 설정을 따릅니다. 교체되지 않는 나머지 경우는
 [설치 안내](../installation/README.md#the-daemon-after-an-update)에 있습니다.
 
+## SDK에서 세션 설정과 변경 검토
+
+`client.models.list()`는 설정된 모델을 조회합니다. `session.get()`으로 본 상태를
+두 번째 인자로 전달해 `setModel`, `setEffort`, `setPermission`을 호출하세요.
+`session.run(prompt, {effort:"high"})`는 해당 요청에만 적용됩니다.
+`session.fork(name)`은 새 세션 정보를 반환하고 `session.compact(focus)`는
+모델 비용이 들 수 있습니다. `session.fileChanges()`로 경로와 변경을 보여 준 뒤
+사람이 확인했을 때만 원래 항목으로 `session.undoFile(file, {confirm:true})`을
+호출하세요. 상태가 바뀌거나 연결이 끊겼다면 다시 검토하세요.
+
+## 웹에서 Markdown 읽기
+
+입력한 메시지와 답변은 스트리밍 중에도, 다시 열 때도 제목, 강조, 취소선,
+목록, 할 일 표시, 인용, 표, 인라인 코드와 코드 블록을 지원합니다. 넓은 표와
+코드는 해당 영역에서 좌우로 스크롤하세요. HTTP와 HTTPS 링크에는 실제 호스트가
+표시됩니다. HTML과 이미지는 원문으로 남습니다. 승인, 계획 확인, 명령 출력과
+diff도 원문으로 표시합니다. Markdown 문법 일부를 지원하며, 아주 길거나 복잡한
+메시지는 일반 텍스트로 표시합니다.
+
+## 명령 찾기와 파일 검토
+
+`/help`에서 자주 쓰는 명령을 보고 `/help files`로 분류를 열거나 `/help 모델`로
+검색하세요. `/help all`은 전체 목록, `/help keys`는 단축키입니다. `/status`는 세션,
+`/status daemon`은 호스트, Ctrl+O는 실행 세부 정보를 보여 줍니다. 하단에 자동 승인
+범위가 표시됩니다. 요청한 추론 수준과 제공자가 실제 적용한 수준은 다를 수 있습니다.
+
+사용자 설정 예시는 `{"healix":{"ui":{"shortcuts":{"F6":"status","F7":"activity"}}}}`입니다.
+F1부터 F12까지 help, status, context, steps, activity, history를 지정할 수 있습니다.
+터미널이 먼저 처리하는 키는 다른 키로 바꾸세요.
+
+`/diff src/lib.rs`로 확인한 뒤 `/undo src/lib.rs`로 파일 하나만 복구할 수 있습니다.
+스크립트에서는 `healix session changes NAME --latest`를 검토한 뒤
+`healix session undo NAME --file src/lib.rs --yes`를 사용하세요. 최근 변경 묶음에서
+기록된 파일만 대상으로 합니다. 이후 외부 수정이 있으면 중단합니다. 셸이 바꾼 파일은
+누락될 수 있습니다.
+
+웹의 `/help`에서도 같은 명령을 검색할 수 있고 터미널 전용 명령은 표시됩니다.
+`/resume`, `/diff`, `/usage`, `/cost`, `/models`, `/plan`, `/fork`, `/compact`,
+`/review`, `/cancel`, `/undo`를 쓸 수 있습니다. 검토 요청과 대화 압축은 모델 비용이
+발생할 수 있습니다. 파일 복구에는 최신 데몬과 파일별 확인이 필요합니다.
+
 ## 스크립트에서 한 번만 요청하기
 
 `head` 등이 파이프를 먼저 닫아도 `healix daemon status`와

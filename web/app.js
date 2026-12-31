@@ -1,11 +1,13 @@
-import { settings } from "./settings.js";
+import { settings, snapshot as modeSnapshot } from "./settings.js";
 import { activity as sessionActivity, denial, timeline } from "./feed.js";
 import { layout } from "./layout.js";
 import { completion } from "./completion.js";
 import { Wire } from "./wire.js";
+import { markdown } from "./markdown.js";
 import { seen } from "./text.js";
 const $ = (id) => document.getElementById(id);
 const words = await fetch("/words.json", { cache: "no-store" }).then((r) => r.json());
+const terminalCommands = { en: JSON.parse(words.en.terminalCommands), ko: JSON.parse(words.ko.terminalCommands) };
 let lang = navigator.language.startsWith("ko") ? "ko" : "en";
 const t = (k) => words[lang][k] ?? k;
 const icons = {
@@ -874,14 +876,23 @@ function pane(sid, summary, watch = false) {
     });
     parent.append(read, report);
   }
-  $("changes").onclick = guarded(async () => {
+  $("changes").onclick = guarded(() => showFiles(false));
+  async function showFiles(latest) {
     const key = epoch;
-    const files = await link.call("session.changes", { session: sid });
+    const socket = link;
+    const files = await socket.call(latest ? "session.file_changes" : "session.changes", { session: sid });
     if (key !== epoch || sid !== focused || disposed || !online || $("files").open) return;
     const diff = $("diff");
     diff.replaceChildren(said("p", [current?.name, sid].filter(Boolean).join(" · ")));
     if (hello.capabilities.includes("workspaces")) gitStatus(diff, key);
-    diff.append(node("h3", "", t("sessionDiff") + " · " + files.length));
+    if (!latest && hello.capabilities.includes("session.undo_file")) {
+      diff.append(button(t("cmd_undo"), guarded(async () => {
+        if (key !== epoch || sid !== focused || !online || disposed) return;
+        $("files").close();
+        await showFiles(true);
+      })));
+    }
+    diff.append(node("h3", "", t(latest ? "cmd_undo" : "sessionDiff") + " · " + files.length));
     const states = new Map([["created", "fileAdded"], ["changed", "fileModified"], ["deleted", "fileDeleted"]]);
     for (const f of files) {
       const block = node("details");
@@ -891,13 +902,35 @@ function pane(sid, summary, watch = false) {
       const render = () => {
         if (block.open && !block.querySelector("pre")) showDiff(block, f.diff || t("empty"));
       };
+      if (latest && f.can_undo && !f.changed_since && canAct() && !active &&
+          Number.isSafeInteger(f.file_id) && Number.isSafeInteger(f.last)) {
+        const valid = () => key === epoch && socket === link && canAct() && !active && !question &&
+          !waiting.length && !delivery.pending && sid === focused && $("files").open && diff.contains(block);
+        const undo = button(t("cmdRestore"), guarded(async () => {
+          if (!valid() || undo.disabled) return;
+          const scope = [hello.hostname, current?.name, sid, f.path].map(seen).join("\n");
+          if (!confirm(t("cmdRestore") + "\n" + scope) || !valid()) return;
+          undo.disabled = true;
+          try {
+            await socket.call("session.undo_file", {session:sid, file_id:f.file_id, last:f.last}, true);
+          } catch (error) {
+            if (valid()) $("files").close();
+            throw error;
+          }
+          if (key !== epoch || sid !== focused || !diff.contains(block)) return;
+          $("files").close();
+          notice(t("cmdRestored"));
+          await reload();
+        }));
+        block.append(undo);
+      }
       block.ontoggle = render;
       render();
       diff.append(block);
     }
     if (!files.length) diff.append(node("p", "", t("empty")));
     $("files").showModal();
-  });
+  }
   // A click so soon after a request appeared was meant for the one before it.
   // The terminal waits as long: PAUSE in crates/app/src/chat/choice.rs.
   const PAUSE = 500;
@@ -1135,7 +1168,10 @@ function pane(sid, summary, watch = false) {
           label.prepend(node("span", "avatar"));
           el.append(label);
         }
-        el.append(node("div", "body", r.text));
+        const body = node("div", "body");
+        if (r.kind === "assistant" || r.kind === "user") markdown(body, r.text);
+        else body.textContent = r.text;
+        el.append(body);
       }
       r.changed = false;
       mounted.set(r, el);
@@ -1308,6 +1344,7 @@ function pane(sid, summary, watch = false) {
     sync();
   });
   const commands = completion({
+    catalog: () => terminalCommands[lang],
     draft,
     form: $("compose"),
     t,
@@ -1329,6 +1366,31 @@ function pane(sid, summary, watch = false) {
       if (!canAct()) return false;
       if (name === "model" || name === "effort" || name === "permission") return pickerSettings.open(name);
       if (name === "new") return $("new").click();
+      if (["undo","compact","review","plan","fork"].includes(name)) {
+        if (active || changing || delivery.pending || waiting.length || question || sid !== focused) {
+          notice(t("cmdUnavailable"));
+          return false;
+        }
+        if (name === "undo") return showFiles(true);
+        if (name === "review") return send(text);
+        const key = epoch, socket = link;
+        const valid = () => key === epoch && socket === link && canAct() && sid === focused;
+        if (name === "plan") {
+          const row = await socket.call("session.update", {
+            session:sid, planning:true, expected_mode:modeSnapshot(current)
+          }, true);
+          if (valid() && row.id === sid) { current = row; sync(); }
+        } else if (name === "compact") {
+          const row = await socket.call("session.compact", {session:sid,focus:text}, true);
+          if (valid()) notice(t(row.compacted ? "cmdCompressed" : "cmdUnchanged"));
+        } else {
+          if (!space()) return false;
+          const row = await socket.call("session.fork", {session:sid,history:true,name:text || undefined}, true);
+          if (valid()) await reload();
+          if (valid() && row.id) await attach(row.id);
+        }
+        return;
+      }
       if (name === "stop") return link.call("session.interrupt", { session: sid }, true);
       if (name === "send" && text && !question && !waiting.length && !delivery.pending) return send(text);
       return false;

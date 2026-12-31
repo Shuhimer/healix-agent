@@ -550,6 +550,10 @@ async function exercise() {
     await promptBox.press("Enter");
     await page.locator(".cmd-result").filter({ hasText: "release-notes" }).waitFor();
     assert.equal(await promptBox.inputValue(), "");
+    await send("/cost");
+    await page.locator(".cmd-result").filter({hasText:"Input"}).waitFor();
+    await send("/help doctor");
+    await page.locator(".cmd-result").filter({hasText:"/doctor"}).waitFor();
     await send("/inspect changes");
     await page.locator(".cmd-preview").filter({ hasText: "Inspect changes" }).waitFor();
     assert.equal(await page.evaluate(() => window.submits), beforeMenu);
@@ -748,6 +752,13 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.injected), undefined);
     await page.keyboard.press("Escape");
 
+    await send("/undo");
+    await page.locator(".cmd-confirm").click();
+    await diff.getByRole("button", { name: "Undo this file" }).click();
+    await until(() => !fs.existsSync(join(cwd,fileName)), "undo one reviewed file");
+    await page.locator("#files").waitFor({state:"hidden"});
+    console.log("Web command catalog, cost and selective undo passed.");
+
     // The fastest second click there can be: in the moment when the next
     // request is drawn, with the host name typed where that is asked for.
     // Refusing is possible at that moment.
@@ -859,6 +870,29 @@ async function exercise() {
     console.log("Typing while another request arrives passed.");
     await page.locator("#answer").press("Enter");
     await state(active.id, "ask");
+    const md = page.locator("#feed .assistant .body").last();
+    await arrive("message.delta", { text: "## Markdown test\n\n**Strong** and `inline`" });
+    await md.locator("h2").waitFor({timeout:4000});
+    assert.equal(await md.locator("strong").innerText(), "Strong");
+    await arrive("message.delta", { text: "\n\n```rust\nlet a = 1;" });
+    await md.locator("pre code").waitFor();
+    await arrive("message.assistant", { text: [
+      "## Markdown test", "", "> quoted", "", "- [x] ready", "- *item*", "", "1. one", "",
+      "| File | Status |", "| --- | --- |", "| a.rs | **ok** |", "",
+      "```rust", "let x = \"<script>\";", "```", "",
+      "[docs](https://example.org/doc) ![bad](https://outside.invalid/img)",
+      "[bad](data:text/html,abc) [bad](javascript:alert) <img src=x onerror=alert()>",
+    ].join("\n") });
+    await md.locator("td strong").waitFor();
+    assert.equal(await md.locator("blockquote").innerText(), "quoted");
+    assert.equal(await md.locator("ul em").innerText(), "item");
+    assert.equal(await md.locator("ol li").innerText(), "one");
+    assert.equal(await md.locator("pre code").textContent(), 'let x = "<script>";');
+    assert.equal(await md.locator("script,img,iframe,object").count(), 0);
+    assert.equal(await md.locator("a").count(), 1);
+    assert.equal(await md.locator("a").getAttribute("href"), "https://example.org/doc");
+    assert.ok((await md.locator("a").getAttribute("rel")).includes("noreferrer"));
+    console.log("Streaming Markdown, tables, code and hostile content passed.");
     // Feed a public summary and an untrusted child result through the
     // real browser subscription without contacting a provider.
     await arrive("thinking.started", {});

@@ -2311,3 +2311,40 @@ fn interrupt_approval_after_taking_control() {
     assert!(e.json(&["approval", "list"]).as_array().unwrap().is_empty());
     assert!(!e.work().join("메모.txt").exists());
 }
+
+#[test]
+fn one_file_review_requires_a_fresh_confirmation() {
+    let e = Env::new();
+    e.daemon();
+    let mut t = e.tui(&[]);
+    t.wait("Ask for something");
+    t.line("메모 one");
+    t.wait("Approve?");
+    t.answer("y");
+    t.wait("메모.txt 파일을 만들었습니다.");
+    t.wait_until("idle", |s| !s.contains("Esc interrupts") && s.contains("Ask for something"));
+    t.line("/diff 메모.txt");
+    t.wait("+안녕하세요");
+    t.line("/undo 메모.txt");
+    t.wait("Undo only");
+    t.wait("› No");
+    t.send("\r");
+    t.wait("Nothing was changed.");
+    t.wait("Ask for something");
+    t.line("/exit");
+    assert_eq!(t.exit_code(), 0);
+    let id = e.json(&["session", "list"])[0]["id"].as_str().unwrap().to_string();
+    let v = e.json(&["session", "changes", &id, "--file", "메모.txt"]);
+    assert_eq!(v[0]["can_undo"], true, "{v}");
+    let file = e.work().join("메모.txt");
+    for args in [&["--file", "absent.txt", "--yes"][..], &["--file", "메모.txt"], &["--file", "메모.txt", "--force"]]
+    {
+        let mut cmd = e.cmd(&["session", "undo", &id]);
+        assert!(!cmd.args(args).output().unwrap().status.success());
+        assert!(file.exists());
+    }
+    e.ok(&["session", "undo", &id, "--file", "메모.txt", "--yes"]);
+    assert!(!file.exists());
+    e.ok(&["session", "redo", &id]);
+    assert!(file.exists());
+}

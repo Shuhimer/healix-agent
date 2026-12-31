@@ -185,6 +185,7 @@ impl Shell for Host<'_> {
                 | Outcome::StatusLine(_)
                 | Outcome::Past
                 | Outcome::Rewind
+                | Outcome::UndoFile(_)
                 | Outcome::Sure(..) => End::Back,
                 Outcome::Exit => End::Quit,
                 Outcome::Update => {

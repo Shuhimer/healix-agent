@@ -101,6 +101,41 @@ pub fn changes(v: &Value, most: usize) -> String {
     out.join("\n")
 }
 
+async fn reviewed(link: &Link, session: &str, path: Option<&str>) -> Result<Value> {
+    if !link.hello().capabilities.iter().any(|s| s == "session.undo_file") {
+        bail!(view::tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]));
+    }
+    let mut v = link.get("session.file_changes", json!({"session": session})).await?;
+    if let Some(path) = path {
+        let files = v.as_array_mut().context(view::t("undo.file_missing"))?;
+        files.retain(|f| f["relative"] == path || f["path"] == path);
+        if files.len() != 1 {
+            bail!(view::t("undo.file_missing"));
+        }
+    }
+    Ok(v)
+}
+
+/// A selective undo cannot be downgraded to whole-prompt undo by an old host.
+pub async fn undo_file(
+    link: &Link,
+    session: &str,
+    path: &str,
+    confirm: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<Value>> {
+    let v = reviewed(link, session, Some(path)).await?;
+    let file = &v[0];
+    if file["can_undo"] != true {
+        bail!(view::t("undo.unavailable"));
+    }
+    let question = view::tf("undo.file_ask", &[("path", &view::cell(&file["relative"]))]);
+    if !confirm(&changes(&v, usize::MAX), &question)? {
+        return Ok(None);
+    }
+    let p = json!({"session":session, "file_id":file["file_id"], "last":file["last"]});
+    Ok(Some(link.act_now("session.undo_file", p).await?))
+}
+
 pub fn undone(v: &Value) -> String {
     let files: Vec<String> = v["files"].as_array().into_iter().flatten().map(view::cell).collect();
     let of = v["prompt"].as_str().filter(|p| !p.is_empty()).map(|p| format!("  ({})", view::clean(p)));
@@ -1436,9 +1471,21 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
                 None => (out.write)(&t),
             }
         }
-        SessionCmd::Changes { session } => {
-            let v = link.get("session.changes", json!({"session": session})).await?;
+        SessionCmd::Changes { session, latest, file } => {
+            let v = if latest || file.is_some() {
+                reviewed(link, &session, file.as_deref()).await?
+            } else {
+                link.get("session.changes", json!({"session": session})).await?
+            };
             out.put(&v, |v| changes(v, usize::MAX));
+        }
+        SessionCmd::Undo { session, file: Some(path), yes, .. } => {
+            let v = undo_file(link, &session, &path, |diff, question| {
+                Ok(yes || out.confirm.is_some_and(|ask| ask(&format!("{diff}\n{question}"))))
+            })
+            .await?
+            .ok_or_else(|| Exit(exit::USAGE, out.lang.t("undo.file_confirm")))?;
+            out.put(&v, undone);
         }
         SessionCmd::Undo { session, leave_files: true, .. } => {
             let v = link.act("session.leave_files", json!({"session": session})).await?;

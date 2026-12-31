@@ -24,6 +24,7 @@ fn move_an_operator_command_from_the_inspector_and_stop_the_job() {
     t.wait("? keys");
     t.line(if cfg!(windows) { "!ping -n 61 127.0.0.1" } else { "!sleep 60" });
     t.wait("Running");
+    t.wait("Ctrl+O details");
     t.send("\x0f");
     t.wait("b background");
     t.send("b");
@@ -31,7 +32,21 @@ fn move_an_operator_command_from_the_inspector_and_stop_the_job() {
     t.send("x");
     t.wait("y confirm");
     t.send("y");
-    t.wait_until("job stopped", |s| s.contains("proc_") && !s.contains("x stop"));
+    // The confirmation itself already hides "x stop". Sending Esc in
+    // that frame can combine with the preceding y in a terminal input batch.
+    t.wait_until("job stopped", |s| {
+        !s.contains("x stop")
+            && !s.contains("y confirm")
+            && s.lines()
+                .any(|line| line.contains("proc_") && (line.contains(" · Failed") || line.contains(" · Completed")))
+    });
+    // Check that the inspector still handles input after the process exits.
+    // Wait for a fresh frame with the stopped job selected before leaving.
+    t.send("\r");
+    t.wait_until("selected stopped job", |s| {
+        s.lines().any(|line| line.contains("> proc_") && (line.contains(" · Failed") || line.contains(" · Completed")))
+    });
     t.send("\x1b");
     t.wait("? keys");
+    assert!(!t.alternate());
 }

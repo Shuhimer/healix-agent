@@ -176,6 +176,17 @@ impl Server {
         Ok(v)
     }
 
+    /// A file preview grants no rights. Look again when applying it.
+    pub(crate) fn can_undo_file(&self, i: &SessionInfo) -> Result<bool> {
+        Ok(i.kind == "chat"
+            && i.status == "active"
+            && !i.planning
+            && i.profile != healix_core::config::Profile::ReadOnly
+            && !self.safe_mode
+            && !self.rt.policy.paused()
+            && self.workspace_policy(&i.workspace)? != "read_only")
+    }
+
     /// Take back what was ordered, all of it or nothing. The caller has
     /// reserved the session. `last` is the newest message that the person knew.
     pub(crate) async fn go_back(
@@ -189,6 +200,7 @@ impl Server {
         let steps = self.steps_or_none(&i.id);
         let (method, seq) = match order.what {
             What::Undo => ("session.undo", None),
+            What::File(_) => ("session.undo_file", None),
             What::Redo => ("session.redo", None),
             What::Since(seq) => ("session.rewind", Some(seq)),
         };

@@ -2,7 +2,7 @@
 // together, so a late reply cannot change the next pane or connection.
 import { seen } from "./text.js";
 
-function snapshot(row) {
+export function snapshot(row) {
   return {
     model: row.model,
     permission: row.permission,

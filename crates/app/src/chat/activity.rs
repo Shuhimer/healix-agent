@@ -455,6 +455,21 @@ impl Activity {
             _ => {}
         }
     }
+    pub(super) fn active_children(&self) -> usize {
+        self.rows.iter().filter(|row| row.tab == 1 && matches!(row.status.as_str(), "approval" | "running")).count()
+    }
+
+    pub(super) fn has_live_details(&self) -> bool {
+        self.rows.iter().any(|row| matches!(row.status.as_str(), "approval" | "running"))
+    }
+
+    pub(super) fn edits(&self, task: &str) -> impl Iterator<Item = &str> {
+        self.rows
+            .iter()
+            .filter(move |r| r.task == task && r.tab == 5 && r.status == "completed")
+            .map(|r| r.title.as_str())
+    }
+
     pub fn live(&self, lang: Lang, room: usize, width: usize) -> Vec<String> {
         let mut rows = self
             .rows

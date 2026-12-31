@@ -2,13 +2,12 @@
 use super::auto::{Action, METHOD};
 use super::transcript::Source;
 use super::visit::{Edit, Outcome};
-use super::{Chat, FILE, HOOKS, Msg, context, copy, keys_text, remember};
+use super::{Chat, FILE, HOOKS, Msg, context, copy, remember};
 use crate::cli::{Op, Slash};
 use crate::connect::Kind;
 use crate::ops::{self, Out};
-use crate::view::{self, bold, cyan, dim, green, red, yellow};
+use crate::view::{self, bold, dim, green, red, yellow};
 use clap::Parser;
-use healix_core::text;
 use serde_json::{Value, json};
 
 // No-argument lookups only. A user-defined command takes precedence.
@@ -23,8 +22,8 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/clear", "chat.help.clear"),
     ("/resume, /history", "chat.help.resume"),
     ("/compact [FOCUS]", "chat.help.compact"),
-    ("/diff", "chat.help.diff"),
-    ("/undo", "chat.help.undo"),
+    ("/diff [PATH]", "chat.help.diff"),
+    ("/undo [PATH]", "chat.help.undo"),
     ("/redo", "chat.help.redo"),
     ("/rewind", "chat.help.rewind"),
     ("/plan [TEXT]", "chat.help.plan"),
@@ -137,16 +136,9 @@ impl Chat<'_> {
         }
         let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
         match cmd {
-            "help" | "?" => {
-                let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
-                let or = format!(" {} ", self.t("said.or"));
-                let t: Vec<String> = HELP
-                    .iter()
-                    .map(|(c, k)| format!("{}  {}", cyan(&text::pad(&c.replace(" or ", &or), w)), self.t(k)))
-                    .collect();
-                let (t, lang) = (t.join("\n"), self.app.lang);
-                self.print(Source::laid(t.len(), move |w| format!("{t}\n\n{}", keys_text(lang, w))));
-            }
+            "help" | "?" => self.guide(rest),
+            "status" if rest.is_empty() => self.session_status(),
+            "status" if rest == "daemon" => self.op(Op::Status),
             "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
             "detach" => return self.leave(Outcome::Detached),
             "dashboard" => return self.leave(Outcome::Dashboard),
@@ -379,6 +371,22 @@ impl Chat<'_> {
                         "redo" => self.call("session.redo", me, show),
                         _ => self.query("session.changes", me, |v, _| ops::changes(v, 400)),
                     }
+                }
+            }
+            "diff" => {
+                if self.need("session.undo_file") {
+                    self.op(Op::Session {
+                        cmd: crate::cli::SessionCmd::Changes { session: me, latest: true, file: Some(rest.into()) },
+                    });
+                }
+            }
+            "undo" => {
+                if self.need("session.undo_file") {
+                    if self.may_rewind() {
+                        return Some(Outcome::UndoFile(rest.into()));
+                    }
+                    let m = self.t(if self.mode == "interactive" { "chat.busy" } else { "chat.need_control" });
+                    self.print(yellow(&m));
                 }
             }
             "rewind" if rest.is_empty() => {
