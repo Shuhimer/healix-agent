@@ -748,6 +748,25 @@ npm으로 설치했다면 새 버전을 스스로 찾아 알려 주고, 시작�
 씁니다. 서비스로 실행하는 데몬은 서비스 설정을 따릅니다. 교체되지 않는 나머지 경우는
 [설치 안내](../installation/README.md#the-daemon-after-an-update)에 있습니다.
 
+## SDK에서 세션 설정과 변경 검토
+
+`client.models.list()`는 설정된 모델을 조회합니다. `session.get()`으로 본 상태를
+두 번째 인자로 전달해 `setModel`, `setEffort`, `setPermission`을 호출하세요.
+`session.run(prompt, {effort:"high"})`는 해당 요청에만 적용됩니다.
+`session.fork(name)`은 새 세션 정보를 반환하고 `session.compact(focus)`는
+모델 비용이 들 수 있습니다. `session.fileChanges()`로 경로와 변경을 보여 준 뒤
+사람이 확인했을 때만 원래 항목으로 `session.undoFile(file, {confirm:true})`을
+호출하세요. 상태가 바뀌거나 연결이 끊겼다면 다시 검토하세요.
+
+## 웹에서 Markdown 읽기
+
+입력한 메시지와 답변은 스트리밍 중에도, 다시 열 때도 제목, 강조, 취소선,
+목록, 할 일 표시, 인용, 표, 인라인 코드와 코드 블록을 지원합니다. 넓은 표와
+코드는 해당 영역에서 좌우로 스크롤하세요. HTTP와 HTTPS 링크에는 실제 호스트가
+표시됩니다. HTML과 이미지는 원문으로 남습니다. 승인, 계획 확인, 명령 출력과
+diff도 원문으로 표시합니다. Markdown 문법 일부를 지원하며, 아주 길거나 복잡한
+메시지는 일반 텍스트로 표시합니다.
+
 ## 명령 찾기와 파일 검토
 
 `/help`에서 자주 쓰는 명령을 보고 `/help files`로 분류를 열거나 `/help 모델`로

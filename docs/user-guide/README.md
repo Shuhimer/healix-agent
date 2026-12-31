@@ -3,6 +3,20 @@
 [Configuration](configuration.md) · [Dashboard](dashboard.md) · [한국어](ko.md) ·
 [Skills](skills.md)
 
+## Control sessions from Node
+
+The [SDK guide](../../sdk/README.md) covers listing models, changing session
+settings, task effort, branching, compaction and reviewing individual edits.
+
+## Read Markdown in the browser
+
+Prompts and replies support headings, emphasis, strikethrough, lists, task
+markers, quotes, tables, inline code and fenced code while streaming and
+when reopened. Scroll wide tables and code inside the pane. HTTP and HTTPS
+links show their host. HTML and images stay literal. Approvals, plans,
+command output and diffs always show the source. Very large or complex
+messages fall back to plain text. This is a subset of Markdown.
+
 ## Find a command and review work
 
 Open `/help` for common commands, `/help files` for a category, `/help all`

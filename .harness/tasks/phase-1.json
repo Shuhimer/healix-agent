@@ -3709,10 +3709,15 @@
       "Show active scope and session details",
       "Search localized help and support safe key bindings",
       "Require fresh file review and guard restoration",
-      "Reject stale browser decisions"
+      "Reject stale browser decisions",
+      "Expose guarded SDK settings, per-task effort and confirmed file restoration",
+      "Render streaming Markdown without running markup or loading images",
+      "Keep Windows key deadlines across inspector redraws"
     ],
     "status": "implemented",
     "tests": [
+      "crates/tui/src/input.rs::redraws_do_not_restart_the_wait_for_a_key",
+      "crates/app/tests/activity.rs::move_an_operator_command_from_the_inspector_and_stop_the_job",
       "crates/app/tests/appearance.rs::clarity_session_help_and_effort",
       "crates/app/tests/person.rs::one_file_review_requires_a_fresh_confirmation",
       "crates/server/tests/person.rs::a_reviewed_file_is_undone_alone_and_only_while_current",
@@ -3724,6 +3729,8 @@
     ],
     "files": [
       "web/app.js",
+      "web/markdown.js",
+      "scripts/web-browser.cjs",
       "web/completion.js",
       "crates/app/src/chat/guide.rs",
       "crates/agent/src/undo.rs"
