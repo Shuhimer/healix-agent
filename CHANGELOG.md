@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Search shared terminal and web command help, inspect session and approval
+  status, bind function keys to views and review or restore one recorded
+  file. Add more fenced code languages and browser session controls.
+
 - Highlight common code fences and suspend a foreground Unix daemon
   client with Ctrl+Z. Reduce duplicate title requests and workspace
   observations. Optionally use temporary OpenRouter session affinity.

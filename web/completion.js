@@ -4,7 +4,10 @@ import { seen } from "./text.js";
 /** @typedef {import('./proto').Hello} Hello */
 /** @typedef {{sid:string, hello:Hello, link:{call:(method:string, params:object) => Promise<any>}, online:boolean, canAct:boolean}} Context */
 const views = ["help", "sessions", "activity", "agents", "jobs", "status", "context", "changes", "mcp", "permissions", "model", "effort"];
-const builtins = [...views, "new", "stop"];
+const aliases = new Map(Object.entries({resume:"sessions",history:"sessions",diff:"changes",cancel:"stop",models:"model",cost:"usage"}));
+const operations = new Map(Object.entries({fork:"sessions",compact:"sessions",plan:"session.guarded_update",review:"commands",undo:"session.undo_file"}));
+views.push("usage");
+const builtins = [...views, "new", "stop", ...operations.keys()];
 const terminal = ["shell", "editor", "login", "logout", "settings", "config"];
 const commandName = /^[\p{L}\p{N}_.:-]+$/u;
 const capable = (s, name) => s.hello.capabilities?.includes(name);
@@ -62,8 +65,8 @@ function paths(names, query) {
 }
 
 /** @param {{draft:HTMLTextAreaElement, form:HTMLFormElement, t:(key:string)=>string,
- * context:()=>Context|null, action:(name:string, argument?:string)=>Promise<unknown>}} options */
-export function completion({ draft, form, t, context, action }) {
+ * context:()=>Context|null, catalog?:()=>Record<string,string>, action:(name:string, argument?:string)=>Promise<unknown>}} options */
+export function completion({ draft, form, t, context, action, catalog = () => ({}) }) {
   const panel = node("div", "cmd-panel");
   panel.hidden = true;
   form.before(panel);
@@ -223,7 +226,12 @@ export function completion({ draft, form, t, context, action }) {
   function slash(s, extra = []) {
     const query = s.text.slice(1, s.pos).toLowerCase();
     const names = builtins.map((name) => ({ name, description: t("cmd_" + name) }));
-    const items = [...names, ...extra]
+    const shortcuts = [...aliases].filter(([name]) => !extra.some(c => c.name === name))
+      .map(([name, target]) => ({name, description: t("cmd_" + target)}));
+    const local = Object.entries(catalog())
+      .filter(([name]) => !builtins.includes(name) && !aliases.has(name) && !extra.some(c => c.name === name))
+      .map(([name,description]) => ({name,description,source:t("cmdTerminal")}));
+    const items = [...names, ...shortcuts, ...extra, ...local]
       .filter(
         ({ name, description }) =>
           name.toLowerCase().startsWith(query) || (query && description?.toLowerCase().includes(query)),
@@ -331,6 +339,18 @@ export function completion({ draft, form, t, context, action }) {
   }
 
   function result(name, data) {
+    if (name === "usage") {
+      const cost = data.cost;
+      const amounts = Object.entries(cost?.amounts || {});
+      return [
+        t("input") + " · " + seen(data.input_tokens ?? "—"),
+        t("output") + " · " + seen(data.output_tokens ?? "—"),
+        ...amounts.map(([currency,value]) => seen(currency) + " " + seen(value)),
+        ...(!amounts.length || cost?.unpriced ? [t("cmdUnpriced")] : []),
+        ...(cost?.unknown ? [t("cmdMissing") + " " + seen(cost.unknown)] : []),
+        ...(Object.keys(cost?.estimated || {}).length || (amounts.length && !cost?.reported) ? [t("cmdEstimatedCost")] : []),
+      ].join("\n");
+    }
     if (name === "permissions") {
       const scope = data.auto_approve;
       const lines = [scope ? t("autoFiles") + " · " + t("autoScope") : t("autoInactive")];
@@ -382,9 +402,47 @@ export function completion({ draft, form, t, context, action }) {
     const call = (method, params) => s.link.call(method, { session: s.sid, ...params });
     const done = () => (fromMenu ? dismiss() : clear(s));
     try {
+      if (aliases.has(name) && !(await custom(s)).some(c => c.name === name)) name = aliases.get(name);
+      if (!current(s)) return;
+      if (name === "help") {
+        const query = args === "all" ? "" : args.replace(/^\//,"").toLowerCase();
+        const rows = [
+          ...builtins.map(k => "/" + k + " · " + t("cmd_" + k)),
+          ...[...aliases].map(([k,target]) => "/" + k + " → /" + target),
+          ...Object.entries(catalog()).filter(([k]) => !builtins.includes(k) && !aliases.has(k))
+            .map(([k,value]) => "/" + k + " · " + value + " · " + t("cmdTerminal")),
+        ].filter(row => row.toLowerCase().includes(query));
+        done();
+        open(t("cmdMenu"), node("p","cmd-help",t("cmdHelp")),node("pre","cmd-result",rows.join("\n") || t("cmdUnknown")));
+        return;
+      }
+      if (operations.has(name)) {
+        if (!editable(s) || !capable(s, operations.get(name)) || (name === "plan" && !capable(s,"plan")) ||
+            (args && !["review","compact","fork"].includes(name))) return open(t("cmdUnavailable"));
+        const data = await call("session.get");
+        if (!editable(s)) return;
+        let argument = args;
+        let source = "";
+        if (name === "review") {
+          const reply = await call("command.list");
+          const review = reply.commands.find(c => c.name === "review");
+          if (!review || !editable(s)) return;
+          source = seen(review.source);
+          argument = (await call("command.expand", {name, arguments:args})).prompt;
+          if (!editable(s) || typeof argument !== "string" || !argument.trim()) return;
+        }
+        open(t("cmd_" + name),
+          node("p","cmd-source",[s.hello.hostname,data.name,s.sid,source].filter(Boolean).map(seen).join(" · ")),
+          node("pre","cmd-preview",seen(argument || t("cmd_" + name))),
+          confirm(s,t("cmd_" + name),() => action(name,argument)));
+        return;
+      }
       if (!builtins.includes(name)) {
         const found = commandName.test(name) && (await custom(s)).find((c) => c.name === name);
         if (!editable(s)) return;
+        if (!found && Object.hasOwn(catalog(),name)) {
+          return open(t("cmdTerminal"),node("pre","cmd-result","/" + name + " · " + catalog()[name]));
+        }
         if (!found) return open(t("cmdUnknown"), literal(s));
         const { prompt } = await call("command.expand", { name, arguments: args });
         if (!editable(s)) return;
@@ -414,11 +472,6 @@ export function completion({ draft, form, t, context, action }) {
       }
       if (["new", "changes", "sessions", "model", "effort"].includes(name)) {
         if ((await action(name)) !== false && current(s)) done();
-        return;
-      }
-      if (name === "help") {
-        done();
-        open(t("cmdMenu"), node("p", "cmd-help", t("cmdHelp")));
         return;
       }
       const method =

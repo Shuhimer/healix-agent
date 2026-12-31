@@ -103,10 +103,20 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     static WORDS: LazyLock<Vec<u8>> = LazyLock::new(|| {
         let words = |src: &str| {
             let table: std::collections::BTreeMap<String, String> = toml::from_str(src).expect("tested locale");
-            table
+            let mut catalog = std::collections::BTreeMap::new();
+            for &(usage, key) in crate::chat::command_guide() {
+                if let Some(name) = usage.strip_prefix('/').and_then(|u| u.split([' ', ',']).next())
+                    && let Some(label) = table.get(key)
+                {
+                    catalog.entry(name).or_insert(label.clone());
+                }
+            }
+            let mut browser = table
                 .into_iter()
                 .filter_map(|(key, value)| Some((key.strip_prefix("browser.")?.to_owned(), value)))
-                .collect::<std::collections::BTreeMap<_, _>>()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            browser.insert("terminalCommands".into(), json!(catalog).to_string());
+            browser
         };
         let en = words(include_str!("../../../core/locales/en.toml"));
         let ko = words(include_str!("../../../core/locales/ko.toml"));

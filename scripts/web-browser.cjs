@@ -550,6 +550,10 @@ async function exercise() {
     await promptBox.press("Enter");
     await page.locator(".cmd-result").filter({ hasText: "release-notes" }).waitFor();
     assert.equal(await promptBox.inputValue(), "");
+    await send("/cost");
+    await page.locator(".cmd-result").filter({hasText:"Input"}).waitFor();
+    await send("/help doctor");
+    await page.locator(".cmd-result").filter({hasText:"/doctor"}).waitFor();
     await send("/inspect changes");
     await page.locator(".cmd-preview").filter({ hasText: "Inspect changes" }).waitFor();
     assert.equal(await page.evaluate(() => window.submits), beforeMenu);
@@ -747,6 +751,13 @@ async function exercise() {
     assert.equal(await page.locator("#feed script,#feed img,#feed a,#diff img,#decision img").count(), 0);
     assert.equal(await page.evaluate(() => window.injected), undefined);
     await page.keyboard.press("Escape");
+
+    await send("/undo");
+    await page.locator(".cmd-confirm").click();
+    await diff.getByRole("button", { name: "Undo this file" }).click();
+    await until(() => !fs.existsSync(join(cwd,fileName)), "undo one reviewed file");
+    await page.locator("#files").waitFor({state:"hidden"});
+    console.log("Web command catalog, cost and selective undo passed.");
 
     // The fastest second click there can be: in the moment when the next
     // request is drawn, with the host name typed where that is asked for.

@@ -3699,6 +3699,43 @@
     ]
   },
   {
+    "id": "A-75",
+    "title": "Review sessions and individual edits",
+    "description": "Make terminal and browser controls discoverable while keeping authority on the daemon.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [],
+    "acceptance": [
+      "Show active scope and session details",
+      "Search localized help and support safe key bindings",
+      "Require fresh file review and guard restoration",
+      "Reject stale browser decisions"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/appearance.rs::clarity_session_help_and_effort",
+      "crates/app/tests/person.rs::one_file_review_requires_a_fresh_confirmation",
+      "crates/server/tests/person.rs::a_reviewed_file_is_undone_alone_and_only_while_current",
+      "crates/app/src/markdown/code.rs::language_hints_detect_types_calls_comments_and_diff_without_changing_source"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "web/app.js",
+      "web/completion.js",
+      "crates/app/src/chat/guide.rs",
+      "crates/agent/src/undo.rs"
+    ],
+    "limitations": [
+      "File restoration covers tracked edits only."
+    ],
+    "evidence": [
+      "Use mock tasks, temporary files, browser command tests and PTY fixtures."
+    ]
+  },
+  {
     "id": "A-71",
     "title": "Keep live work under its original session",
     "description": "Scope child output and move eligible commands without starting them again.",

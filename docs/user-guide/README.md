@@ -3,6 +3,33 @@
 [Configuration](configuration.md) · [Dashboard](dashboard.md) · [한국어](ko.md) ·
 [Skills](skills.md)
 
+## Find a command and review work
+
+Open `/help` for common commands, `/help files` for a category, `/help all`
+for the catalog or `/help keys` for bindings. Search with `/help model`.
+Use `/status` for the session, `/status daemon` for the host, and Ctrl+O for
+activity. The footer distinguishes temporary approval from the underlying
+mode. A requested effort is not proof of provider behavior.
+
+In user settings, for example, set
+`{"healix":{"ui":{"shortcuts":{"F6":"status","F7":"activity"}}}}`.
+Use F1 through F12 for help, status, context, steps, activity or history.
+Existing keys still work. The terminal may reserve a function key.
+
+Use `/diff src/lib.rs` to inspect a file and `/undo src/lib.rs` to restore
+only that file after confirmation. In scripts, review
+`healix session changes NAME --latest` before
+`healix session undo NAME --file src/lib.rs --yes`. This is limited to
+recorded edits in the latest change group. A later external edit blocks
+restoration. Shell writes may be absent.
+
+In the browser use `/help` to search the shared catalog. Terminal-only
+actions are labeled. Try `/resume`, `/diff`, `/usage`, `/cost`, `/models`,
+`/plan`, `/fork`, `/compact`, `/review`, `/cancel` and `/undo`.
+Review sends a prompt. Compact may use billable tokens. Undo opens the
+file review and requires a separate confirmation before restoring a file.
+The web client requires a current daemon for file restoration.
+
 ## Instructions and usage
 
 Use [file rules](configuration.md#rules-for-files) to scope instructions to
